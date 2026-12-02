@@ -99,17 +99,12 @@ pub async fn rotate_token(
     let record = AdminTokenRecord::from_plaintext(&body.new_token);
     if let Err(e) = state.admin_token_store.save(&record) {
         tracing::error!(error = ?e, "failed to persist rotated admin token");
-        let _ = super::admin_audit::record_admin_action(
+        super::admin_audit::record_admin_abort(
             &state,
             identity_ref,
             "admin.token.rotate",
             "admin-token",
-            None,
-            Some(serde_json::json!({
-                "phase": "aborted",
-                "rotated": false,
-                "reason": "save_failed",
-            })),
+            "save_failed",
         );
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -537,20 +532,27 @@ pub async fn post_smtp(
                     message: "server has no resolvable data directory".into(),
                 }),
             ))?;
-            SmtpSecretStore::new(&data_dir).save(pw).map_err(|e| {
-                (
+            if let Err(e) = SmtpSecretStore::new(&data_dir).save(pw) {
+                super::admin_audit::record_admin_abort(
+                    &state,
+                    identity_ref,
+                    "admin.smtp.update",
+                    "smtp",
+                    "password_save_failed",
+                );
+                return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorBody {
                         code: "save_failed",
                         message: e.to_string(),
                     }),
-                )
-            })?;
+                ));
+            }
         }
     }
 
     let path = require_config_path(&state)?;
-    crate::config::write_mutation(&path, |value| {
+    let config_write = crate::config::write_mutation(&path, |value| {
         let obj = value
             .as_object_mut()
             .ok_or_else(|| eyre::eyre!("config.json root is not a JSON object"))?;
@@ -582,16 +584,23 @@ pub async fn post_smtp(
             auth_obj.insert("allow_self_registration".into(), serde_json::json!(allow));
         }
         Ok(())
-    })
-    .map_err(|e| {
-        (
+    });
+    if let Err(e) = config_write {
+        super::admin_audit::record_admin_abort(
+            &state,
+            identity_ref,
+            "admin.smtp.update",
+            "smtp",
+            "config_save_failed",
+        );
+        return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorBody {
                 code: "save_failed",
                 message: e.to_string(),
             }),
-        )
-    })?;
+        ));
+    }
 
     // Refresh the in-memory SMTP config so the test endpoint and subsequent OTP
     // sends pick up the new values without a server restart.
@@ -886,19 +895,6 @@ pub async fn get_deployment_mode_detect(
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    fn set_record_dir_mode(state: &AppState, mode: u32) {
-        use std::os::unix::fs::PermissionsExt;
-        let parent = state
-            .admin_token_store
-            .path()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        std::fs::create_dir_all(&parent).unwrap();
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
-    }
-
     fn state(dir: &std::path::Path) -> Arc<AppState> {
         let mut state = AppState::empty_for_tests();
         state.admin_audit_store = Some(Arc::new(
@@ -929,7 +925,6 @@ mod tests {
     /// alan0x (T-0937 rework): the two-phase audit is restart-durable; a
     /// failed token save leaves an intent+abort pair and NO rotated token.
     #[tokio::test]
-    #[cfg_attr(unix, allow(unsafe_code))]
     async fn rotate_audit_intent_outcome_durable_and_save_failure_aborts_accountably() {
         let temp = tempfile::tempdir().unwrap();
         let state = state(temp.path());
@@ -943,15 +938,18 @@ mod tests {
             )
         };
 
-        // Block the token save: the record's parent directory is read-only
-        // (tmp-file creation fails; the record path itself never exists, so
-        // `exists()` stays false). Root ignores mode bits — skip there.
-        #[cfg(unix)]
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-        #[cfg(unix)]
-        set_record_dir_mode(&state, 0o555);
+        // alan0x: platform-independent failure fixture — a regular file at
+        // the would-be record directory. The save's create_dir_all fails,
+        // the record path itself never exists (`exists()` stays false), and
+        // this also fails as root (no permission bits involved).
+        let record_dir = state
+            .admin_token_store
+            .path()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let _ = std::fs::remove_dir_all(&record_dir);
+        std::fs::write(&record_dir, b"blocked").unwrap();
         let err = rotate(&state).await.unwrap_err();
         assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(!state.admin_token_store.exists(), "no token may persist");
@@ -961,8 +959,7 @@ mod tests {
 
         // Unblock: the retry succeeds; redb commits are durable at commit
         // time, so the same handle reads what a restart would see.
-        #[cfg(unix)]
-        set_record_dir_mode(&state, 0o755);
+        std::fs::remove_file(&record_dir).unwrap();
         rotate(&state).await.unwrap();
         assert!(state.admin_token_store.exists());
         let mut phases = audit_phases(&state);

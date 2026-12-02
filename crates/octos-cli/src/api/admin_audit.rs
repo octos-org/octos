@@ -140,6 +140,26 @@ pub(crate) fn record_admin_outcome(
     }
 }
 
+/// The aborted half of a two-phase audit: a known change failure must not
+/// be indistinguishable from an interrupted operation (alan0x). Non-fatal —
+/// the intent is already durable.
+pub(crate) fn record_admin_abort(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
+    action: &str,
+    target_id: impl Into<String>,
+    reason: &str,
+) {
+    let _ = record_admin_action(
+        state,
+        identity,
+        action,
+        target_id,
+        None,
+        Some(serde_json::json!({ "phase": "aborted", "reason": reason })),
+    );
+}
+
 pub(crate) fn record_admin_action(
     state: &AppState,
     identity: Option<&AuthIdentity>,
