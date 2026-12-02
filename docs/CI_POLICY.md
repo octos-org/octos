@@ -69,6 +69,17 @@ JSON, images and `crates/octos-cli/static/`.
    @anantheparty, @ymote or @alan0x. Their own PRs and net-deletion PRs
    merge with no review.
 
+8. Added lines in source files must not mention sha256, fingerprint,
+   checksum or digest outside auth, crypto, signature, updater, download or
+   release code (`crypto-ok` label for a real cryptography need).
+9. No new file, struct, enum, trait or mod named with Gate, Latch, Receipt,
+   Evidence, Attestation, Provenance, Contract, Enforcer, Preflight or Ratchet.
+10. Only @BH3GEI, @anantheparty, @ymote and @alan0x add new files under
+    `scripts/` or `.github/`.
+
+Rules 8–10 skip net-deletion PRs. See also the hard rules at the top of
+`AGENTS.md`.
+
 After editing the body, labels or reviews, re-run the failed `CI required`
 job.
 

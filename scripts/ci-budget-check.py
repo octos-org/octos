@@ -10,6 +10,9 @@ PR_JOBS = ["check", "frontend", "kept-tests", "smoke"]
 TRUSTED = {"BH3GEI", "anantheparty", "ymote"}
 REVIEWERS = TRUSTED | {"alan0x"}
 NOT_SOURCE = (".lock", ".md", ".json", ".svg", ".png", ".jpg", ".pdf")
+HASH_WORDS = r"sha256|fingerprint|checksum|digest"
+HASH_OK_PATHS = r"auth|crypto|oauth|secret|signature|signing|updater|download|webhook|release|install|ci-budget-check"
+CEREMONY = {"gate", "latch", "receipt", "evidence", "attestation", "provenance", "contract", "enforcer", "preflight", "ratchet"}
 errors = []
 
 
@@ -98,6 +101,24 @@ if number:
                                   "-H", "Accept: application/vnd.github.raw"], capture_output=True, text=True).stdout
             if old.count("\n") > 1500:
                 errors.append(f"{f['filename']} is over 1500 lines and grows by {f['additions'] - f['deletions']} (max 30)")
+    def words(name):
+        return {w.lower() for w in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name)}
+
+    if sum(f["additions"] for f in files) > sum(f["deletions"] for f in files):  # net-deletion PRs are exempt
+        for f in source:
+            path = f["filename"]
+            for line in (f.get("patch") or "").splitlines():
+                if not line.startswith("+"):
+                    continue
+                if re.search(HASH_WORDS, line, re.I) and not re.search(HASH_OK_PATHS, path, re.I) and "crypto-ok" not in labels:
+                    errors.append(f"{path}: adds a hash/fingerprint outside auth or crypto code: {line[1:].strip()[:100]}")
+                m = re.search(r"\b(struct|enum|trait|mod)\s+(\w+)", line)
+                if m and words(m.group(2)) & CEREMONY:
+                    errors.append(f"{path}: new {m.group(1)} {m.group(2)}; no Gate/Latch/Receipt/Evidence/Contract-style wrappers")
+            if f["status"] == "added" and words(os.path.basename(path)) & CEREMONY:
+                errors.append(f"new file {path}; no Gate/Latch/Receipt/Evidence/Contract-style modules")
+            if f["status"] == "added" and path.startswith(("scripts/", ".github/")) and author not in REVIEWERS:
+                errors.append(f"new file {path}; only core maintainers add scripts or CI files")
     if grows > 0 and author not in TRUSTED and not approved & REVIEWERS:
         errors.append(f"{author} grows the source; needs an approval on this head from one of {sorted(REVIEWERS)}")
 
