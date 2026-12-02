@@ -330,14 +330,6 @@ impl OpenAIProvider {
         }
     }
 
-    /// Make a provider for a single attributed billing scope. Sharing the base provider's
-    /// credentials and configuration does not change accounting for its other callers.
-    pub fn for_billing_scope(&self, accounting: std::sync::Arc<dyn OpenAiBilling>) -> Self {
-        let mut provider = self.clone();
-        provider.billing = Some(billing::Billing::new(accounting, self.connect_timeout_secs));
-        provider
-    }
-
     /// Create a provider using the OPENAI_API_KEY environment variable.
     pub fn from_env() -> Result<Self> {
         let api_key = std::env::var("OPENAI_API_KEY")
@@ -501,30 +493,6 @@ impl OpenAIProvider {
             .header("Content-Type", "application/json")
             .json(&body);
         self.send_chat(builder, true).await
-    }
-
-    async fn send_chat(
-        &self,
-        builder: reqwest::RequestBuilder,
-        streaming: bool,
-    ) -> Result<(reqwest::Response, Option<billing::Attempt>)> {
-        if let Some(billing) = &self.billing {
-            let (response, attempt) = billing.send(builder).await?;
-            return Ok((response, Some(attempt)));
-        }
-        builder
-            .send()
-            .await
-            .map(|response| (response, None))
-            .inspect_err(|error| crate::provider::log_android_transport_failure(error, streaming))
-            .wrap_err_with(|| {
-                crate::provider::transport_error_message(
-                    streaming,
-                    &self.provider_label,
-                    &self.model,
-                    crate::provider::ApiStyle::OpenAiChatCompletions,
-                )
-            })
     }
 
     /// Lane-attributed wording for operational failures (see
@@ -1071,25 +1039,7 @@ impl LlmProvider for OpenAIProvider {
             .into());
         }
 
-        let api_response: OpenAIResponse = if let Some(attempt) = attempt {
-            let body: serde_json::Value = response.json().await?;
-            let usage = body.get("usage").cloned();
-            let reply: OpenAIResponse = serde_json::from_value(body).wrap_err_with(|| {
-                self.operational_message(crate::provider::OperationalStage::ParseResponse)
-            })?;
-            if reply
-                .choices
-                .first()
-                .is_some_and(|choice| !choice.finish_reason.is_empty())
-            {
-                attempt.settle(usage.as_ref()).await?;
-            }
-            reply
-        } else {
-            response.json().await.wrap_err_with(|| {
-                self.operational_message(crate::provider::OperationalStage::ParseResponse)
-            })?
-        };
+        let api_response = self.decode_chat_response(response, attempt).await?;
 
         let choice = api_response.choices.into_iter().next().ok_or_else(|| {
             eyre::Report::msg(

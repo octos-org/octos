@@ -3,12 +3,12 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use eyre::{Result, eyre};
+use eyre::{Result, WrapErr, eyre};
 use futures::{Stream, StreamExt};
 use reqwest::{Client, RequestBuilder, Response, Url};
 use serde_json::Value;
 
-use super::{SseEvent, parse_openai_sse_with_usage};
+use super::{OpenAIProvider, OpenAIResponse, SseEvent, parse_openai_sse_with_usage};
 use crate::{ChatStream, StreamEvent};
 
 #[async_trait]
@@ -19,6 +19,66 @@ pub trait OpenAiBilling: Send + Sync {
 
     /// Settle from the route's definitive usage. Missing billing fields must retain the hold.
     async fn settle(&self, attempt: &str, usage: &Value) -> Result<()>;
+}
+
+impl OpenAIProvider {
+    /// Make a provider for a single attributed billing scope. Sharing the base provider's
+    /// credentials and configuration does not change accounting for its other callers.
+    pub fn for_billing_scope(&self, accounting: Arc<dyn OpenAiBilling>) -> Self {
+        let mut provider = self.clone();
+        provider.billing = Some(Billing::new(accounting, self.connect_timeout_secs));
+        provider
+    }
+
+    pub(super) async fn send_chat(
+        &self,
+        builder: reqwest::RequestBuilder,
+        streaming: bool,
+    ) -> Result<(reqwest::Response, Option<Attempt>)> {
+        if let Some(billing) = &self.billing {
+            let (response, attempt) = billing.send(builder).await?;
+            return Ok((response, Some(attempt)));
+        }
+        builder
+            .send()
+            .await
+            .map(|response| (response, None))
+            .inspect_err(|error| crate::provider::log_android_transport_failure(error, streaming))
+            .wrap_err_with(|| {
+                crate::provider::transport_error_message(
+                    streaming,
+                    &self.provider_label,
+                    &self.model,
+                    crate::provider::ApiStyle::OpenAiChatCompletions,
+                )
+            })
+    }
+
+    pub(super) async fn decode_chat_response(
+        &self,
+        response: Response,
+        attempt: Option<Attempt>,
+    ) -> Result<OpenAIResponse> {
+        if let Some(attempt) = attempt {
+            let body: serde_json::Value = response.json().await?;
+            let usage = body.get("usage").cloned();
+            let reply: OpenAIResponse = serde_json::from_value(body).wrap_err_with(|| {
+                self.operational_message(crate::provider::OperationalStage::ParseResponse)
+            })?;
+            if reply
+                .choices
+                .first()
+                .is_some_and(|choice| !choice.finish_reason.is_empty())
+            {
+                attempt.settle(usage.as_ref()).await?;
+            }
+            Ok(reply)
+        } else {
+            response.json().await.wrap_err_with(|| {
+                self.operational_message(crate::provider::OperationalStage::ParseResponse)
+            })
+        }
+    }
 }
 
 #[derive(Clone)]

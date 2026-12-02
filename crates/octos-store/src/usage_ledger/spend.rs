@@ -2,6 +2,11 @@
 //! Call from a blocking worker. The caller owns authorization, first-activation
 //! draining and a provider-enforced bound for the exact physical request.
 
+mod consent;
+pub use consent::{
+    BlockedSpend, SpendAdmission, SpendApproval, SpendDecision, SpendQuote, SpendScope,
+};
+
 use chrono::{NaiveDate, Utc};
 use eyre::{Result, ensure};
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
@@ -74,6 +79,144 @@ fn limits_key(profile: &str, job: Option<&str>) -> Result<String> {
     Ok(serde_json::to_string(&(profile, job))?)
 }
 
+fn new_attempt(
+    tx: &WriteTransaction,
+    profile: &str,
+    session: &str,
+    job: Option<&str>,
+    attempt_id: &str,
+    maximum: u64,
+) -> Result<Option<Attempt>> {
+    ensure!(
+        maximum <= MAX_SAFE_INTEGER,
+        "spend bound exceeds the wire range"
+    );
+    ensure!(
+        tx.open_table(ACTIVATIONS)?.get(profile)?.is_some(),
+        "missing spend accounting activation"
+    );
+    let attempts = tx.open_table(ATTEMPTS)?;
+    if let Some(stored) = attempts.get((profile, attempt_id))? {
+        let previous: Attempt = serde_json::from_str(stored.value())?;
+        ensure!(
+            previous.session == session
+                && previous.job.as_deref() == job
+                && previous.maximum == maximum,
+            "attempt identity already used for different spend"
+        );
+        return Ok(None);
+    }
+    Ok(Some(Attempt {
+        session: session.into(),
+        job: job.map(str::to_owned),
+        day: Utc::now().date_naive(),
+        maximum,
+        charged: None,
+    }))
+}
+
+struct AccountFunds {
+    key: String,
+    scope: SpendScope,
+    charged: u64,
+    reserved: u64,
+    limit: Option<u64>,
+}
+
+struct Funds {
+    accounts: Vec<AccountFunds>,
+    profile_revision: u64,
+    job_revision: u64,
+}
+
+impl Attempt {
+    fn funds(&self, tx: &WriteTransaction, profile: &str) -> Result<Funds> {
+        let profile_policy = policy(tx, &limits_key(profile, None)?)?;
+        let profile_revision = profile_policy.as_ref().map_or(0, |p| p.revision);
+        let (daily, session) = match profile_policy.map(|p| p.limits) {
+            Some(SpendLimits::Profile { daily, per_session }) => (daily, per_session),
+            None => (None, None),
+            _ => return Err(eyre::eyre!("invalid profile spend policy")),
+        };
+        let mut job_revision = 0;
+        let mut job_limit = None;
+        if let Some(id) = &self.job
+            && let Some(policy) = policy(tx, &limits_key(profile, Some(id))?)?
+        {
+            let SpendLimits::Job { lifetime } = policy.limits else {
+                return Err(eyre::eyre!("invalid job spend policy"));
+            };
+            job_revision = policy.revision;
+            job_limit = lifetime;
+        }
+        let balances = tx.open_table(BALANCES)?;
+        let mut accounts = Vec::new();
+        for (key, (scope, limit)) in self.accounts(profile)?.into_iter().zip([
+            (SpendScope::Day(self.day), daily),
+            (SpendScope::Session, session),
+            (SpendScope::Job, job_limit),
+        ]) {
+            let (charged, reserved) = balances.get(key.as_str())?.map_or((0, 0), |v| v.value());
+            accounts.push(AccountFunds {
+                key,
+                scope,
+                charged,
+                reserved,
+                limit,
+            });
+        }
+        Ok(Funds {
+            accounts,
+            profile_revision,
+            job_revision,
+        })
+    }
+}
+
+impl Funds {
+    fn blocked(&self, maximum: u64) -> Vec<BlockedSpend> {
+        self.accounts
+            .iter()
+            .filter_map(|a| {
+                let limit = a.limit?;
+                let remaining = limit.saturating_sub(a.charged).saturating_sub(a.reserved);
+                let extra = maximum.checked_sub(remaining).filter(|v| *v > 0)?;
+                Some(BlockedSpend {
+                    scope: a.scope.clone(),
+                    limit,
+                    charged: a.charged,
+                    reserved: a.reserved,
+                    extra,
+                })
+            })
+            .collect()
+    }
+
+    fn reserve(
+        &self,
+        tx: &WriteTransaction,
+        profile: &str,
+        id: &str,
+        attempt: &Attempt,
+    ) -> Result<()> {
+        let mut balances = tx.open_table(BALANCES)?;
+        for a in &self.accounts {
+            let new_reserved = a
+                .reserved
+                .checked_add(attempt.maximum)
+                .ok_or_else(|| eyre::eyre!("spend balance overflow"))?;
+            ensure!(
+                a.charged.checked_add(new_reserved).is_some(),
+                "spend balance overflow"
+            );
+            balances.insert(a.key.as_str(), (a.charged, new_reserved))?;
+        }
+        tx.open_table(ATTEMPTS)?
+            .insert((profile, id), serde_json::to_string(attempt)?.as_str())?;
+        Ok(())
+    }
+}
+
 impl PersistentUsageLedger {
     /// Replace both profile ceilings or one job ceiling. A new target starts at revision zero.
     pub fn replace_spend_limits(
@@ -123,72 +266,19 @@ impl PersistentUsageLedger {
         attempt_id: &str,
         maximum_microusd: u64,
     ) -> Result<Reservation> {
-        ensure!(
-            maximum_microusd <= MAX_SAFE_INTEGER,
-            "spend bound exceeds the wire range"
-        );
         let db = Self::open_database(&self.path)?;
         let tx = db.begin_write()?;
-        ensure!(
-            tx.open_table(ACTIVATIONS)?.get(profile)?.is_some(),
-            "missing spend accounting activation"
-        );
+        let Some(attempt) = new_attempt(&tx, profile, session, job, attempt_id, maximum_microusd)?
+        else {
+            return Ok(Reservation::AlreadyRecorded);
+        };
+        let funds = attempt.funds(&tx, profile)?;
+        if consent::has_decision(&tx, profile, attempt_id)?
+            || !funds.blocked(maximum_microusd).is_empty()
         {
-            let mut attempts = tx.open_table(ATTEMPTS)?;
-            if let Some(stored) = attempts.get((profile, attempt_id))? {
-                let previous: Attempt = serde_json::from_str(stored.value())?;
-                ensure!(
-                    previous.session == session
-                        && previous.job.as_deref() == job
-                        && previous.maximum == maximum_microusd,
-                    "attempt identity already used for different spend"
-                );
-                return Ok(Reservation::AlreadyRecorded);
-            }
-            let attempt = Attempt {
-                session: session.into(),
-                job: job.map(str::to_owned),
-                day: Utc::now().date_naive(),
-                maximum: maximum_microusd,
-                charged: None,
-            };
-            let (daily, per_session) =
-                match policy(&tx, &limits_key(profile, None)?)?.map(|p| p.limits) {
-                    Some(SpendLimits::Profile { daily, per_session }) => (daily, per_session),
-                    None => (None, None),
-                    _ => return Err(eyre::eyre!("invalid profile spend policy")),
-                };
-            let job_limit = if let Some(id) = job {
-                match policy(&tx, &limits_key(profile, Some(id))?)?.map(|p| p.limits) {
-                    Some(SpendLimits::Job { lifetime }) => lifetime,
-                    None => None,
-                    _ => return Err(eyre::eyre!("invalid job spend policy")),
-                }
-            } else {
-                None
-            };
-            let mut balances = tx.open_table(BALANCES)?;
-            for (key, limit) in
-                attempt
-                    .accounts(profile)?
-                    .into_iter()
-                    .zip([daily, per_session, job_limit])
-            {
-                let (charged, reserved) = balances.get(key.as_str())?.map_or((0, 0), |v| v.value());
-                let total = charged
-                    .checked_add(reserved)
-                    .and_then(|v| v.checked_add(maximum_microusd))
-                    .ok_or_else(|| eyre::eyre!("spend balance overflow"))?;
-                if maximum_microusd > 0 && limit.is_some_and(|cap| total > cap) {
-                    return Ok(Reservation::InsufficientBudget);
-                }
-                balances.insert(key.as_str(), (charged, reserved + maximum_microusd))?;
-            }
-            attempts.insert(
-                (profile, attempt_id),
-                serde_json::to_string(&attempt)?.as_str(),
-            )?;
+            return Ok(Reservation::InsufficientBudget);
         }
+        funds.reserve(&tx, profile, attempt_id, &attempt)?;
         tx.commit()?;
         Ok(Reservation::Reserved)
     }
