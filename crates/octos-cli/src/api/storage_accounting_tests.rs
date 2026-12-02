@@ -1,11 +1,11 @@
 //! T-0988 (UPCR-2026-R9F618644): cleanup safety invariants.
 #[test]
 fn delete_snapshots_removes_only_the_planned_refs() {
-    if std::process::Command::new("git")
+    let no_git = std::process::Command::new("git")
         .arg("--version")
         .output()
-        .is_err()
-    {
+        .is_err();
+    if no_git {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -22,11 +22,7 @@ fn delete_snapshots_removes_only_the_planned_refs() {
         .delete_snapshots(&[first.clone(), octos_agent::SnapshotId::new("0".repeat(40))])
         .unwrap();
     assert_eq!(removed, vec![first.clone()], "unknown ids are skipped");
-    let remaining: Vec<String> = manager
-        .list_snapshots()
-        .unwrap()
-        .iter()
-        .map(|s| s.id.as_str().to_string())
-        .collect();
-    assert_eq!(remaining, vec![second.as_str().to_string()]);
+    let remaining = manager.list_snapshots().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, second);
 }

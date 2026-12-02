@@ -3,7 +3,6 @@
 use super::super::external_turns::tests::{Fixture, ScriptedLlm, scripted, serve, unique};
 use super::super::tests::test_support::*;
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 const BOT: i64 = 900;
 const SECOND_CHAT: i64 = ME + 1;
@@ -17,8 +16,6 @@ const STOP_TOO_LATE: &str = "Nothing sent before this /stop is running.";
 #[derive(Default)]
 pub(crate) struct FakeChannel {
     sent: StdMutex<Vec<(i64, String, Option<i64>)>>,
-    fail: AtomicBool,
-    lose_ack: AtomicBool,
     /// Callback data for each keyboard in delivery order.
     buttoned: StdMutex<Vec<Vec<String>>>,
     /// Each callback ACK: whether it was an alert.
@@ -34,9 +31,6 @@ impl ImChannel for FakeChannel {
         }
     }
     async fn send(&self, chat: i64, text: &str, reply_to: Option<i64>) -> eyre::Result<()> {
-        if self.fail.load(Ordering::SeqCst) {
-            eyre::bail!("the platform did not answer");
-        }
         self.sent
             .lock()
             .unwrap()
@@ -68,7 +62,6 @@ impl ImChannel for FakeChannel {
 
     async fn answer_callback(&self, _id: &str, _text: &str, alert: bool) -> eyre::Result<()> {
         self.acked.lock().unwrap().push(alert);
-        eyre::ensure!(!self.lose_ack.swap(false, Ordering::SeqCst), "ACK lost");
         Ok(())
     }
 }

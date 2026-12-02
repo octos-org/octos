@@ -101,13 +101,6 @@ mod serve_host_managed {
     /// A scripted OpenAI-compatible model: records the tool names of every
     /// request and answers "ok" (streamed or not).
     fn mock_model() -> (u16, std::sync::Arc<Mutex<Vec<Vec<String>>>>) {
-        mock_model_with_delay(Duration::ZERO)
-    }
-
-    #[cfg(feature = "api")]
-    /// [`mock_model`] that holds every completion for `delay` first, so a
-    /// turn stays running.
-    fn mock_model_with_delay(delay: Duration) -> (u16, std::sync::Arc<Mutex<Vec<Vec<String>>>>) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -160,7 +153,6 @@ mod serve_host_managed {
                         })
                         .unwrap_or_default();
                     record.lock().unwrap().push(tools);
-                    std::thread::sleep(delay);
                     if request["stream"] == true {
                         let chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#;
                         let done = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
