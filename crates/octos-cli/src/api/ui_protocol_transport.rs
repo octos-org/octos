@@ -6776,90 +6776,6 @@ async fn ui_protocol_connection(
         }
 
         match command {
-            UiCommand::ProfileLocalCreate(params) => {
-                match create_or_get_local_solo_profile(&state, params) {
-                    Ok(result) => {
-                        let _ =
-                            send_ui_rpc_result(&ws, id, UiRpcResult::ProfileLocalCreate(result));
-                    }
-                    Err(error) => {
-                        let _ = send_rpc_error(&ws, Some(id), error);
-                    }
-                }
-            }
-            UiCommand::SessionExecutionEnvironmentRead(params) => {
-                handle_session_execution_environment_read(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::WorkspaceList(_) => {
-                super::workspace_protocol::handle_workspace_list(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    id,
-                )
-                .await;
-            }
-            UiCommand::WorkspaceRegister(params) => {
-                super::workspace_protocol::handle_workspace_register(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::WorkspaceGet(params) => {
-                super::workspace_protocol::handle_workspace_get(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::CatalogBootstrap(params) => {
-                let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
-                super::workspace_protocol::handle_catalog_bootstrap(
-                    &ws,
-                    &state,
-                    connection_identity.as_ref(),
-                    connection_profile_id,
-                    routed_profile_id,
-                    connection_is_external,
-                    id,
-                    busy_sessions,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionCreate(params) => {
-                handle_session_create(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &contracts.approvals,
-                    &contracts.user_questions,
-                    &live_forwarders,
-                    connection_profile_id,
-                    connection_profile_id,
-                    features,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionChatCreate(params) => {
-                handle_session_chat_create(&ws, &state, connection_profile_id, id, params).await;
-            }
             UiCommand::LaunchResolve(params) => {
                 handle_ws_launch_resolve(
                     &ws,
@@ -6953,655 +6869,26 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
-            UiCommand::TurnInterrupt(params) => {
-                handle_turn_interrupt(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &active_turns,
-                    &contracts,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ApprovalRespond(params) => {
-                handle_approval_respond(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &contracts,
-                    connection_profile_id,
-                    connection_is_external.then(|| ws.connection_id()),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ApprovalScopesList(params) => {
-                handle_approval_scopes_list(
-                    &ws,
-                    &contracts.scopes,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ApprovalScopesRevoke(params) => {
-                handle_approval_scopes_revoke(
-                    &ws,
-                    &contracts.scopes,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::UserQuestionRespond(params) => {
-                handle_user_question_respond(
-                    &ws,
-                    &state,
-                    &contracts,
-                    connection_profile_id,
-                    connection_is_external.then(|| ws.connection_id()),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::DiffPreviewGet(params) => {
-                let store = diff_preview_store(&state, contracts.as_ref()).await;
-                handle_diff_preview_get(&ws, store.as_ref(), connection_profile_id, id, params)
-                    .await;
-            }
-            UiCommand::TaskOutputRead(params) => {
-                handle_task_output_read(&ws, &state, connection_profile_id, id, params).await;
-            }
-            UiCommand::TaskArtifactList(params) => {
-                handle_task_artifact_list(&ws, &state, connection_profile_id, features, id, params)
-                    .await;
-            }
-            UiCommand::TaskArtifactRead(params) => {
-                handle_task_artifact_read(&ws, &state, connection_profile_id, features, id, params)
-                    .await;
-            }
-            UiCommand::TaskList(params) => {
-                handle_task_list(&ws, &state, connection_profile_id, id, params).await;
-            }
-            UiCommand::TaskCancel(params) => {
-                handle_task_cancel(&ws, &state, connection_profile_id, id, params).await;
-            }
-            UiCommand::TaskRestartFromNode(params) => {
-                handle_task_restart_from_node(&ws, &state, connection_profile_id, id, params).await;
-            }
-            UiCommand::SessionHydrate(params) => {
-                handle_session_hydrate(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &contracts.approvals,
-                    &contracts.user_questions,
-                    &active_turns,
-                    connection_profile_id,
-                    routed_profile_id,
+            command => {
+                let cx = UiCommandCx {
+                    ws: &ws,
+                    state: &state,
+                    ledger: &ledger,
+                    contracts: &contracts,
+                    active_turns: &active_turns,
+                    live_forwarders: &live_forwarders,
                     features,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionRollback(params) => {
-                handle_session_rollback(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &active_turns,
-                    connection_profile_id,
+                    headers: &connection_headers,
+                    identity: connection_identity.as_ref(),
+                    profile_id: connection_profile_id,
                     routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionAppendMessage(params) => {
-                handle_session_append_message(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionFork(params) => {
-                handle_session_fork(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ThreadGraphGet(params) => {
-                handle_thread_graph_get(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &active_turns,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::TurnStateGet(params) => {
-                handle_turn_state_get(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &active_turns,
-                    connection_profile_id,
-                    routed_profile_id,
-                    features,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionBtw(params) => {
-                let aside = handle_session_btw(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &active_turns,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-                if let Some(task) = aside {
-                    btw_aside_tasks.retain(|task| !task.is_finished());
-                    btw_aside_tasks.push(task);
-                }
-            }
-            UiCommand::PermissionProfileList(params) => {
-                match permission_profile_list_result(
-                    &state,
-                    params,
-                    connection_profile_id,
-                    routed_profile_id,
-                )
-                .await
-                {
-                    Ok(result) => {
-                        let _ =
-                            send_ui_rpc_result(&ws, id, UiRpcResult::PermissionProfileList(result));
-                    }
-                    Err(error) => {
-                        let _ = send_rpc_error(&ws, Some(id), error);
-                    }
-                }
-            }
-            UiCommand::PermissionProfileSet(params) => {
-                match permission_profile_set_result(
-                    &state,
-                    params,
-                    connection_profile_id,
-                    routed_profile_id,
-                )
-                .await
-                {
-                    Ok(result) => {
-                        let _ =
-                            send_ui_rpc_result(&ws, id, UiRpcResult::PermissionProfileSet(result));
-                    }
-                    Err(error) => {
-                        let _ = send_rpc_error(&ws, Some(id), error);
-                    }
-                }
-            }
-            // -------- M12 Phase D-1 auxiliary REST → WS dispatchers -------- Each arm below
-            // delegates to the same REST handler in `crates/octos-cli/src/api/handlers.rs` (or
-            // `auth_handlers.rs`) that the REST route uses.
-            UiCommand::SessionList(params) => {
-                handle_session_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    connection_profile_id,
-                    connection_is_external,
-                    features,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionSnapshot(params) => {
-                handle_session_snapshot(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionMessagesPage(params) => {
-                handle_session_messages_page(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionStatusGet(params) => {
-                handle_session_status_get(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    connection_profile_id,
-                    routed_profile_id,
-                    features,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionFilesList(params) => {
-                handle_session_files_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionFilesRead(params) => {
-                if connection_is_external
-                    && let Err(error) = super::host_managed::external_session_file_read_permitted(
-                        &external_opened_sessions,
-                        &params.session_id,
-                    )
-                {
-                    let _ = send_rpc_error(&ws, Some(id), error);
-                } else {
-                    handle_session_files_read(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        connection_identity.as_ref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-            }
-            UiCommand::SessionTasksList(params) => {
-                handle_session_tasks_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionWorkspaceGet(params) => {
-                handle_session_workspace_get(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionTitleSet(params) => {
-                handle_session_title_set(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionDelete(params) => {
-                handle_session_delete(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    &live_forwarders,
-                    &ledger,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SystemStatusGet(params) => {
-                handle_system_status_get(&ws, &state, id, params).await;
-            }
-            UiCommand::ImStatusGet(params) => {
-                im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
-                    .await;
-            }
-            UiCommand::ContentList(params) => {
-                handle_content_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ContentDelete(params) => {
-                handle_content_delete(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ContentBulkDelete(params) => {
-                handle_content_bulk_delete(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryOverview(params) => {
-                handle_memory_overview(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryEntity(params) => {
-                handle_memory_entity(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemorySearch(params) => {
-                handle_memory_search(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryLoad(params) => {
-                handle_memory_load(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryRequest(params) => {
-                handle_memory_request(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryPromote(params) => {
-                handle_memory_promote(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryEntries(params) => {
-                handle_memory_entries(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryEdit(params) => {
-                handle_memory_edit(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            command @ (UiCommand::MemoryRecords(_)
-            | UiCommand::MemoryRecordSources(_)
-            | UiCommand::MemoryRecordDelete(_)) => {
-                memory_records::handle(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    command,
-                )
-                .await;
-            }
-            UiCommand::MemoryDelete(params) => {
-                handle_memory_delete(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryIngest(params) => {
-                handle_memory_ingest(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::CronCreate(params) => {
-                handle_cron_create(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::CronDelete(params) => {
-                handle_cron_delete(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::CronList(params) => {
-                handle_cron_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::CronToggle(params) => {
-                handle_cron_toggle(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::RouterSetMode(params) => {
-                handle_router_set_mode(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::RouterGetMetrics(params) => {
-                handle_router_get_metrics(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SmartHomeStatusGet(params) => {
-                handle_smart_home_status_get(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SmartHomeDeviceList(params) => {
-                handle_smart_home_device_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SmartHomeDeviceCommand(params) => {
-                handle_smart_home_device_command(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SmartHomeCameraStreamStart(params) => {
-                handle_smart_home_camera_stream_start(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SmartHomeCameraStreamStop(params) => {
-                handle_smart_home_camera_stream_stop(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
+                    pinned_profile_id: connection_profile_id,
+                    fallback_profile_id: routed_profile_id,
+                    external_opened_sessions: connection_is_external
+                        .then_some(&external_opened_sessions),
+                    close_on_auth_unavailable: true,
+                };
+                dispatch_ui_command(&cx, &mut btw_aside_tasks, id, command).await;
             }
         }
     }
@@ -7657,6 +6944,721 @@ async fn ui_protocol_connection(
 
 /// Cap on how long stdio shutdown waits for in-flight turns to finalize.
 const STDIO_SHUTDOWN_TURN_DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a connection hands [`dispatch_ui_command`]. The WS and stdio
+/// transports differ only in these values.
+struct UiCommandCx<'a> {
+    ws: &'a WsConnection,
+    state: &'a Arc<AppState>,
+    ledger: &'a Arc<UiProtocolLedger>,
+    contracts: &'a Arc<UiProtocolContractStores>,
+    active_turns: &'a SharedActiveTurns,
+    live_forwarders: &'a SharedLiveForwarders,
+    features: ConnectionUiFeatures,
+    headers: &'a HeaderMap,
+    identity: Option<&'a AuthIdentity>,
+    /// Profile the connection acts as: the WS upgrade's profile, or stdio's last opened one.
+    profile_id: Option<&'a str>,
+    /// WS resolution fallback for raw session ids; `None` on stdio.
+    routed_profile_id: Option<&'a str>,
+    /// Authenticated tenant scope pinned at WS upgrade; `None` on stdio.
+    pinned_profile_id: Option<&'a str>,
+    /// Profile-settings fallback: the WS routed profile, or stdio's connection profile.
+    fallback_profile_id: Option<&'a str>,
+    /// Sessions an external (host-managed) client opened; `None` for trusted connections.
+    external_opened_sessions: Option<&'a HashSet<String>>,
+    /// WS closes with 1008 when auth is missing so the SPA re-authenticates.
+    close_on_auth_unavailable: bool,
+}
+
+impl UiCommandCx<'_> {
+    fn external_owner(&self) -> Option<ConnectionId> {
+        self.external_opened_sessions
+            .is_some()
+            .then(|| self.ws.connection_id())
+    }
+}
+
+/// Dispatch a typed command shared by both transports. `session/open`,
+/// `turn/start` and `launch/resolve` carry per-transport connection state and
+/// are handled by the caller.
+async fn dispatch_ui_command(
+    cx: &UiCommandCx<'_>,
+    btw_aside_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    id: String,
+    command: UiCommand,
+) {
+    match command {
+        UiCommand::ProfileLocalCreate(params) => {
+            match create_or_get_local_solo_profile(cx.state, params) {
+                Ok(result) => {
+                    let _ = send_ui_rpc_result(cx.ws, id, UiRpcResult::ProfileLocalCreate(result));
+                }
+                Err(error) => {
+                    let _ = send_rpc_error(cx.ws, Some(id), error);
+                }
+            }
+        }
+        UiCommand::SessionExecutionEnvironmentRead(params) => {
+            handle_session_execution_environment_read(cx.ws, cx.state, cx.profile_id, id, params)
+                .await;
+        }
+        UiCommand::WorkspaceList(_) => {
+            super::workspace_protocol::handle_workspace_list(cx.ws, cx.state, cx.profile_id, id)
+                .await;
+        }
+        UiCommand::WorkspaceRegister(params) => {
+            super::workspace_protocol::handle_workspace_register(
+                cx.ws,
+                cx.state,
+                cx.profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::WorkspaceGet(params) => {
+            super::workspace_protocol::handle_workspace_get(
+                cx.ws,
+                cx.state,
+                cx.profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::CatalogBootstrap(params) => {
+            let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
+            super::workspace_protocol::handle_catalog_bootstrap(
+                cx.ws,
+                cx.state,
+                cx.identity,
+                cx.profile_id,
+                cx.routed_profile_id,
+                cx.external_opened_sessions.is_some(),
+                id,
+                busy_sessions,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionCreate(params) => {
+            handle_session_create(
+                cx.ws,
+                cx.state,
+                cx.ledger,
+                &cx.contracts.approvals,
+                &cx.contracts.user_questions,
+                cx.live_forwarders,
+                cx.profile_id,
+                cx.pinned_profile_id,
+                cx.features,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionChatCreate(params) => {
+            handle_session_chat_create(cx.ws, cx.state, cx.profile_id, id, params).await;
+        }
+        UiCommand::TurnInterrupt(params) => {
+            handle_turn_interrupt(
+                cx.ws,
+                cx.state,
+                cx.ledger,
+                cx.active_turns,
+                cx.contracts,
+                cx.profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::ApprovalRespond(params) => {
+            handle_approval_respond(
+                cx.ws,
+                cx.state,
+                cx.ledger,
+                cx.contracts,
+                cx.profile_id,
+                cx.external_owner(),
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::ApprovalScopesList(params) => {
+            handle_approval_scopes_list(cx.ws, &cx.contracts.scopes, cx.profile_id, id, params)
+                .await;
+        }
+        UiCommand::ApprovalScopesRevoke(params) => {
+            handle_approval_scopes_revoke(cx.ws, &cx.contracts.scopes, cx.profile_id, id, params)
+                .await;
+        }
+        UiCommand::UserQuestionRespond(params) => {
+            handle_user_question_respond(
+                cx.ws,
+                cx.state,
+                cx.contracts,
+                cx.profile_id,
+                cx.external_owner(),
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::DiffPreviewGet(params) => {
+            let store = diff_preview_store(cx.state, cx.contracts.as_ref()).await;
+            handle_diff_preview_get(cx.ws, store.as_ref(), cx.profile_id, id, params).await;
+        }
+        UiCommand::TaskOutputRead(params) => {
+            handle_task_output_read(cx.ws, cx.state, cx.profile_id, id, params).await;
+        }
+        UiCommand::TaskArtifactList(params) => {
+            handle_task_artifact_list(cx.ws, cx.state, cx.profile_id, cx.features, id, params)
+                .await;
+        }
+        UiCommand::TaskArtifactRead(params) => {
+            handle_task_artifact_read(cx.ws, cx.state, cx.profile_id, cx.features, id, params)
+                .await;
+        }
+        UiCommand::TaskList(params) => {
+            handle_task_list(cx.ws, cx.state, cx.profile_id, id, params).await;
+        }
+        UiCommand::TaskCancel(params) => {
+            handle_task_cancel(cx.ws, cx.state, cx.profile_id, id, params).await;
+        }
+        UiCommand::TaskRestartFromNode(params) => {
+            handle_task_restart_from_node(cx.ws, cx.state, cx.profile_id, id, params).await;
+        }
+        UiCommand::SessionHydrate(params) => {
+            handle_session_hydrate(
+                cx.ws,
+                cx.state,
+                cx.ledger,
+                &cx.contracts.approvals,
+                &cx.contracts.user_questions,
+                cx.active_turns,
+                cx.profile_id,
+                cx.routed_profile_id,
+                cx.features,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionRollback(params) => {
+            handle_session_rollback(
+                cx.ws,
+                cx.state,
+                cx.ledger,
+                cx.active_turns,
+                cx.profile_id,
+                cx.routed_profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionAppendMessage(params) => {
+            handle_session_append_message(
+                cx.ws,
+                cx.state,
+                cx.profile_id,
+                cx.routed_profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionFork(params) => {
+            handle_session_fork(
+                cx.ws,
+                cx.state,
+                cx.profile_id,
+                cx.routed_profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::ThreadGraphGet(params) => {
+            handle_thread_graph_get(
+                cx.ws,
+                cx.state,
+                cx.ledger,
+                cx.active_turns,
+                cx.profile_id,
+                cx.routed_profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::TurnStateGet(params) => {
+            handle_turn_state_get(
+                cx.ws,
+                cx.state,
+                cx.ledger,
+                cx.active_turns,
+                cx.profile_id,
+                cx.routed_profile_id,
+                cx.features,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionBtw(params) => {
+            let aside = handle_session_btw(
+                cx.ws,
+                cx.state,
+                cx.ledger,
+                cx.active_turns,
+                cx.profile_id,
+                cx.routed_profile_id,
+                id,
+                params,
+            )
+            .await;
+            if let Some(task) = aside {
+                btw_aside_tasks.retain(|task| !task.is_finished());
+                btw_aside_tasks.push(task);
+            }
+        }
+        UiCommand::PermissionProfileList(params) => {
+            match permission_profile_list_result(
+                cx.state,
+                params,
+                cx.pinned_profile_id,
+                cx.fallback_profile_id,
+            )
+            .await
+            {
+                Ok(result) => {
+                    let _ =
+                        send_ui_rpc_result(cx.ws, id, UiRpcResult::PermissionProfileList(result));
+                }
+                Err(error) => {
+                    let _ = send_rpc_error(cx.ws, Some(id), error);
+                }
+            }
+        }
+        UiCommand::PermissionProfileSet(params) => {
+            match permission_profile_set_result(
+                cx.state,
+                params,
+                cx.pinned_profile_id,
+                cx.fallback_profile_id,
+            )
+            .await
+            {
+                Ok(result) => {
+                    let _ =
+                        send_ui_rpc_result(cx.ws, id, UiRpcResult::PermissionProfileSet(result));
+                }
+                Err(error) => {
+                    let _ = send_rpc_error(cx.ws, Some(id), error);
+                }
+            }
+        }
+        // -------- M12 Phase D-1 auxiliary REST → WS dispatchers -------- Each arm below
+        // delegates to the same REST handler in `crates/octos-cli/src/api/handlers.rs` (or
+        // `auth_handlers.rs`) that the REST route uses.
+        UiCommand::SessionList(params) => {
+            handle_session_list(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.profile_id,
+                cx.external_opened_sessions.is_some(),
+                cx.features,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionSnapshot(params) => {
+            handle_session_snapshot(cx.ws, cx.state, cx.headers, cx.identity, id, params).await;
+        }
+        UiCommand::SessionMessagesPage(params) => {
+            handle_session_messages_page(cx.ws, cx.state, cx.headers, cx.identity, id, params)
+                .await;
+        }
+        UiCommand::SessionStatusGet(params) => {
+            handle_session_status_get(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.profile_id,
+                cx.routed_profile_id,
+                cx.features,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionFilesList(params) => {
+            handle_session_files_list(cx.ws, cx.state, cx.headers, cx.identity, id, params).await;
+        }
+        UiCommand::SessionFilesRead(params) => {
+            if let Some(opened) = cx.external_opened_sessions
+                && let Err(error) = super::host_managed::external_session_file_read_permitted(
+                    opened,
+                    &params.session_id,
+                )
+            {
+                let _ = send_rpc_error(cx.ws, Some(id), error);
+            } else {
+                handle_session_files_read(cx.ws, cx.state, cx.headers, cx.identity, id, params)
+                    .await;
+            }
+        }
+        UiCommand::SessionTasksList(params) => {
+            handle_session_tasks_list(cx.ws, cx.state, cx.headers, cx.identity, id, params).await;
+        }
+        UiCommand::SessionWorkspaceGet(params) => {
+            handle_session_workspace_get(cx.ws, cx.state, cx.headers, cx.identity, id, params)
+                .await;
+        }
+        UiCommand::SessionTitleSet(params) => {
+            handle_session_title_set(cx.ws, cx.state, cx.headers, cx.identity, id, params).await;
+        }
+        UiCommand::SessionDelete(params) => {
+            handle_session_delete(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.live_forwarders,
+                cx.ledger,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SystemStatusGet(params) => {
+            handle_system_status_get(cx.ws, cx.state, id, params).await;
+        }
+        UiCommand::ImStatusGet(params) => {
+            im_status::handle_im_status_get(cx.ws, cx.state, cx.profile_id, id, params).await;
+        }
+        UiCommand::ContentList(params) => {
+            handle_content_list(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::ContentDelete(params) => {
+            handle_content_delete(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::ContentBulkDelete(params) => {
+            handle_content_bulk_delete(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::MemoryOverview(params) => {
+            handle_memory_overview(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::MemoryEntity(params) => {
+            handle_memory_entity(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::MemorySearch(params) => {
+            handle_memory_search(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::MemoryLoad(params) => {
+            handle_memory_load(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::MemoryRequest(params) => {
+            handle_memory_request(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::MemoryPromote(params) => {
+            handle_memory_promote(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::MemoryEntries(params) => {
+            handle_memory_entries(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::MemoryEdit(params) => {
+            handle_memory_edit(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        command @ (UiCommand::MemoryRecords(_)
+        | UiCommand::MemoryRecordSources(_)
+        | UiCommand::MemoryRecordDelete(_)) => {
+            memory_records::handle(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                command,
+            )
+            .await;
+        }
+        UiCommand::MemoryDelete(params) => {
+            handle_memory_delete(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::MemoryIngest(params) => {
+            handle_memory_ingest(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::CronCreate(params) => {
+            handle_cron_create(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::CronDelete(params) => {
+            handle_cron_delete(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::CronList(params) => {
+            handle_cron_list(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::CronToggle(params) => {
+            handle_cron_toggle(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::RouterSetMode(params) => {
+            handle_router_set_mode(
+                cx.ws,
+                cx.state,
+                cx.pinned_profile_id,
+                cx.fallback_profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::RouterGetMetrics(params) => {
+            handle_router_get_metrics(
+                cx.ws,
+                cx.state,
+                cx.pinned_profile_id,
+                cx.fallback_profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SmartHomeStatusGet(params) => {
+            handle_smart_home_status_get(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SmartHomeDeviceList(params) => {
+            handle_smart_home_device_list(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SmartHomeDeviceCommand(params) => {
+            handle_smart_home_device_command(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SmartHomeCameraStreamStart(params) => {
+            handle_smart_home_camera_stream_start(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SmartHomeCameraStreamStop(params) => {
+            handle_smart_home_camera_stream_stop(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                params,
+            )
+            .await;
+        }
+        command @ (UiCommand::SessionOpen(_)
+        | UiCommand::TurnStart(_)
+        | UiCommand::LaunchResolve(_)) => {
+            let _ = send_rpc_error(
+                cx.ws,
+                Some(id),
+                RpcError::internal_error(format!(
+                    "{} is dispatched by the transport",
+                    command.method()
+                )),
+            );
+        }
+    }
+}
 
 /// Wait (bounded by `max`) until none of THIS connection's turns is still
 /// live in the process-global `active_turns` registry.
@@ -7920,30 +7922,6 @@ where
             };
 
             match command {
-                UiCommand::ProfileLocalCreate(params) => {
-                    match create_or_get_local_solo_profile(&state, params) {
-                        Ok(result) => {
-                            let _ = send_ui_rpc_result(
-                                &ws,
-                                id,
-                                UiRpcResult::ProfileLocalCreate(result),
-                            );
-                        }
-                        Err(error) => {
-                            let _ = send_rpc_error(&ws, Some(id), error);
-                        }
-                    }
-                }
-                UiCommand::SessionExecutionEnvironmentRead(params) => {
-                    handle_session_execution_environment_read(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
                 UiCommand::LaunchResolve(params) => {
                     // Stdio has no authenticated identity. A prior session/open
                     // must not narrow this probe or apply admin-owned sticky rules.
@@ -7951,70 +7929,6 @@ where
                         &ws,
                         &state,
                         connection_profile_id_owned.as_deref(),
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::WorkspaceList(_) => {
-                    super::workspace_protocol::handle_workspace_list(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                    )
-                    .await;
-                }
-                UiCommand::WorkspaceRegister(params) => {
-                    super::workspace_protocol::handle_workspace_register(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::WorkspaceGet(params) => {
-                    super::workspace_protocol::handle_workspace_get(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionChatCreate(params) => {
-                    let profile_id = connection_profile_id_owned.as_deref();
-                    handle_session_chat_create(&ws, &state, profile_id, id, params).await;
-                }
-                UiCommand::CatalogBootstrap(params) => {
-                    let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
-                    super::workspace_protocol::handle_catalog_bootstrap(
-                        &ws,
-                        &state,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        false,
-                        id,
-                        busy_sessions,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionCreate(params) => {
-                    handle_session_create(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &contracts.approvals,
-                        &contracts.user_questions,
-                        &live_forwarders,
-                        connection_profile_id_owned.as_deref(),
-                        None,
                         features,
                         id,
                         params,
@@ -8071,573 +7985,25 @@ where
                     )
                     .await;
                 }
-                UiCommand::TurnInterrupt(params) => {
-                    handle_turn_interrupt(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &active_turns,
-                        &contracts,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::ApprovalRespond(params) => {
-                    // The stdio peer is the process owner, never external.
-                    handle_approval_respond(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &contracts,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::ApprovalScopesList(params) => {
-                    handle_approval_scopes_list(
-                        &ws,
-                        &contracts.scopes,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::ApprovalScopesRevoke(params) => {
-                    handle_approval_scopes_revoke(
-                        &ws,
-                        &contracts.scopes,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::UserQuestionRespond(params) => {
-                    handle_user_question_respond(
-                        &ws,
-                        &state,
-                        &contracts,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::DiffPreviewGet(params) => {
-                    let store = diff_preview_store(&state, contracts.as_ref()).await;
-                    handle_diff_preview_get(
-                        &ws,
-                        store.as_ref(),
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskOutputRead(params) => {
-                    handle_task_output_read(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskArtifactList(params) => {
-                    handle_task_artifact_list(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
+                command => {
+                    let cx = UiCommandCx {
+                        ws: &ws,
+                        state: &state,
+                        ledger: &ledger,
+                        contracts: &contracts,
+                        active_turns: &active_turns,
+                        live_forwarders: &live_forwarders,
                         features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskArtifactRead(params) => {
-                    handle_task_artifact_read(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskList(params) => {
-                    handle_task_list(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskCancel(params) => {
-                    handle_task_cancel(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskRestartFromNode(params) => {
-                    handle_task_restart_from_node(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionHydrate(params) => {
-                    handle_session_hydrate(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &contracts.approvals,
-                        &contracts.user_questions,
-                        &active_turns,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionRollback(params) => {
-                    handle_session_rollback(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &active_turns,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionAppendMessage(params) => {
-                    handle_session_append_message(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionFork(params) => {
-                    handle_session_fork(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::ThreadGraphGet(params) => {
-                    handle_thread_graph_get(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &active_turns,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TurnStateGet(params) => {
-                    handle_turn_state_get(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &active_turns,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionBtw(params) => {
-                    let aside = handle_session_btw(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &active_turns,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                    if let Some(task) = aside {
-                        btw_aside_tasks.retain(|task| !task.is_finished());
-                        btw_aside_tasks.push(task);
-                    }
-                }
-                UiCommand::PermissionProfileList(params) => {
-                    match permission_profile_list_result(
-                        &state,
-                        params,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(result) => {
-                            let _ = send_ui_rpc_result(
-                                &ws,
-                                id,
-                                UiRpcResult::PermissionProfileList(result),
-                            );
-                        }
-                        Err(error) => {
-                            let _ = send_rpc_error(&ws, Some(id), error);
-                        }
-                    }
-                }
-                UiCommand::PermissionProfileSet(params) => {
-                    match permission_profile_set_result(
-                        &state,
-                        params,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(result) => {
-                            let _ = send_ui_rpc_result(
-                                &ws,
-                                id,
-                                UiRpcResult::PermissionProfileSet(result),
-                            );
-                        }
-                        Err(error) => {
-                            let _ = send_rpc_error(&ws, Some(id), error);
-                        }
-                    }
-                }
-                UiCommand::SessionList(params) => {
-                    handle_session_list(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                        false,
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionSnapshot(params) => {
-                    handle_session_snapshot(&ws, &state, &connection_headers, None, id, params)
-                        .await;
-                }
-                UiCommand::SessionMessagesPage(params) => {
-                    handle_session_messages_page(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionStatusGet(params) => {
-                    handle_session_status_get(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionFilesList(params) => {
-                    handle_session_files_list(&ws, &state, &connection_headers, None, id, params)
-                        .await;
-                }
-                UiCommand::SessionFilesRead(params) => {
-                    handle_session_files_read(&ws, &state, &connection_headers, None, id, params)
-                        .await;
-                }
-                UiCommand::SessionTasksList(params) => {
-                    handle_session_tasks_list(&ws, &state, &connection_headers, None, id, params)
-                        .await;
-                }
-                UiCommand::SessionWorkspaceGet(params) => {
-                    handle_session_workspace_get(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionTitleSet(params) => {
-                    handle_session_title_set(&ws, &state, &connection_headers, None, id, params)
-                        .await;
-                }
-                UiCommand::SessionDelete(params) => {
-                    handle_session_delete(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        &live_forwarders,
-                        &ledger,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SystemStatusGet(params) => {
-                    handle_system_status_get(&ws, &state, id, params).await;
-                }
-                UiCommand::ImStatusGet(params) => {
-                    im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
-                        .await;
-                }
-                UiCommand::ContentList(params) => {
-                    handle_content_list(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::ContentDelete(params) => {
-                    handle_content_delete(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::ContentBulkDelete(params) => {
-                    handle_content_bulk_delete(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::MemoryOverview(params) => {
-                    handle_memory_overview(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::MemoryEntity(params) => {
-                    handle_memory_entity(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::MemorySearch(params) => {
-                    handle_memory_search(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::MemoryLoad(params) => {
-                    handle_memory_load(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::MemoryRequest(params) => {
-                    handle_memory_request(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::MemoryPromote(params) => {
-                    handle_memory_promote(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::MemoryEntries(params) => {
-                    handle_memory_entries(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::MemoryEdit(params) => {
-                    handle_memory_edit(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                command @ (UiCommand::MemoryRecords(_)
-                | UiCommand::MemoryRecordSources(_)
-                | UiCommand::MemoryRecordDelete(_)) => {
-                    let _ = send_rpc_error(&ws, Some(id), auth_unavailable_error(command.method()));
-                }
-                UiCommand::MemoryDelete(params) => {
-                    handle_memory_delete(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::MemoryIngest(params) => {
-                    handle_memory_ingest(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::CronCreate(params) => {
-                    handle_cron_create(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::CronDelete(params) => {
-                    handle_cron_delete(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::CronList(params) => {
-                    handle_cron_list(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::CronToggle(params) => {
-                    handle_cron_toggle(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::RouterSetMode(params) => {
-                    // stdio is a local single-user transport with no authenticated
-                    // tenant scope, so `connection_profile_id` is `None` (no
-                    // cross-tenant enforcement); `connection_profile_id_owned`
-                    // remains the resolution fallback. Only the hosted WS path,
-                    // which carries an authenticated `connection_profile_id`,
-                    // enforces the tenant gate.
-                    handle_router_set_mode(
-                        &ws,
-                        &state,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::RouterGetMetrics(params) => {
-                    handle_router_get_metrics(
-                        &ws,
-                        &state,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SmartHomeStatusGet(params) => {
-                    handle_smart_home_status_get(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SmartHomeDeviceList(params) => {
-                    handle_smart_home_device_list(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SmartHomeDeviceCommand(params) => {
-                    handle_smart_home_device_command(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SmartHomeCameraStreamStart(params) => {
-                    handle_smart_home_camera_stream_start(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SmartHomeCameraStreamStop(params) => {
-                    handle_smart_home_camera_stream_stop(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
+                        headers: &connection_headers,
+                        identity: None,
+                        profile_id: connection_profile_id_owned.as_deref(),
+                        routed_profile_id: None,
+                        pinned_profile_id: None,
+                        fallback_profile_id: connection_profile_id_owned.as_deref(),
+                        external_opened_sessions: None,
+                        close_on_auth_unavailable: false,
+                    };
+                    dispatch_ui_command(&cx, &mut btw_aside_tasks, id, command).await;
                 }
             }
         }
