@@ -33905,6 +33905,65 @@ fn native_review_tools(
     (Arc::new(tools), external_permissions)
 }
 
+/// Send `turn/started`. A connection-bound transport that cannot deliver it settles the turn as
+/// errored and evicts its scope; `false` tells the caller to stop.
+async fn announce_turn_started(
+    ws: &dyn TurnConnection,
+    ledger: &UiProtocolLedger,
+    contracts: &UiProtocolContractStores,
+    turn_state: &TokioMutex<TurnState>,
+    session_id: &SessionKey,
+    turn_id: &TurnId,
+    steer_buffer: Option<&octos_agent::SharedSteerBuffer>,
+) -> bool {
+    let started = UiNotification::TurnStarted(octos_core::ui_protocol::TurnStartedEvent {
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        timestamp: Utc::now(),
+        topic: None,
+    });
+    if send_notification_lifecycle(ws, ledger, started).is_ok() || ws.server_owns_turns() {
+        return true;
+    }
+    let _ = transition_to_terminal_settling_steers(
+        turn_state,
+        TerminalReason::Errored,
+        steer_buffer,
+        SteerReturnSink::Live { ws, ledger },
+        session_id,
+        turn_id,
+    )
+    .await;
+    contracts.scopes.evict_turn(session_id, turn_id);
+    false
+}
+
+/// Resolve a turn's effective permissions (epoch sampled first) and its cached session runtime.
+/// `Err((code, message))` is the errored terminal the caller emits.
+async fn turn_session_runtime(
+    state: &Arc<AppState>,
+    profile_runtime: &Arc<crate::runtime::ProfileRuntime>,
+    session_id: &SessionKey,
+    active_profile_id: Option<&str>,
+    hint: Option<PathBuf>,
+) -> Result<Arc<crate::runtime::SessionRuntime>, (&'static str, String)> {
+    let permissions_epoch = state.session_cache.session_generation(session_id);
+    let permissions = effective_permissions_for_session(state, session_id, active_profile_id)
+        .await
+        .map_err(|error| ("permission_denied", error.message))?;
+    state
+        .session_cache
+        .get_or_init_with_permissions(
+            profile_runtime,
+            session_id.clone(),
+            hint,
+            permissions,
+            permissions_epoch,
+        )
+        .await
+        .map_err(|error| ("runtime_unavailable", error.to_string()))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_native_code_review_turn(
     ws: WsConnection,
@@ -33940,26 +33999,17 @@ async fn run_native_code_review_turn(
             return;
         }};
     }
-    let started = UiNotification::TurnStarted(octos_core::ui_protocol::TurnStartedEvent {
-        session_id: session_id.clone(),
-        turn_id: turn_id.clone(),
-        timestamp: Utc::now(),
-        topic: None,
-    });
-    if send_notification_lifecycle(&ws, &ledger, started).is_err() && !ws.server_owns_turns() {
-        let _ = transition_to_terminal_settling_steers(
-            &turn_state,
-            TerminalReason::Errored,
-            None,
-            SteerReturnSink::Live {
-                ws: &ws,
-                ledger: &ledger,
-            },
-            &session_id,
-            &turn_id,
-        )
-        .await;
-        contracts.scopes.evict_turn(&session_id, &turn_id);
+    if !announce_turn_started(
+        &ws,
+        &ledger,
+        &contracts,
+        &turn_state,
+        &session_id,
+        &turn_id,
+        None,
+    )
+    .await
+    {
         return;
     }
 
@@ -33984,31 +34034,18 @@ async fn run_native_code_review_turn(
         };
     let workspace_profile_id = workspace_profile_scope(active_profile_id.as_deref(), &session_id);
     let hint = session_workspaces().runtime_hint(&workspace_profile_id, &session_id);
-    let permissions_epoch = state.session_cache.session_generation(&session_id);
-    let permissions =
-        match effective_permissions_for_session(&state, &session_id, active_profile_id.as_deref())
-            .await
-        {
-            Ok(permissions) => permissions,
-            Err(error) => {
-                let message = error.message.clone();
-                fail_turn!("permission_denied", message.as_str(), None, None);
-            }
-        };
-    let session_runtime = match state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile_runtime,
-            session_id.clone(),
-            hint,
-            permissions,
-            permissions_epoch,
-        )
-        .await
+    let session_runtime = match turn_session_runtime(
+        &state,
+        &profile_runtime,
+        &session_id,
+        active_profile_id.as_deref(),
+        hint,
+    )
+    .await
     {
         Ok(runtime) => runtime,
-        Err(error) => {
-            fail_turn!("runtime_unavailable", &error.to_string(), None, None);
+        Err((code, message)) => {
+            fail_turn!(code, message.as_str(), None, None);
         }
     };
     // Per-project ledger isolation (#1666): the review turn appends durable
@@ -34028,6 +34065,31 @@ async fn run_native_code_review_turn(
     let review_runtime_policy_stamp =
         octos_agent::RoleTemplate::for_name(octos_agent::ROLE_REVIEWER)
             .map(|template| template.runtime_policy_stamp("supervisor", "native_review", None));
+    macro_rules! review_task_update {
+        ($state:expr, $detail:expr, $summary:expr) => {
+            let _ = send_notification_durable(
+                &ws,
+                &ledger,
+                UiNotification::TaskUpdated(TaskUpdatedEvent {
+                    session_id: session_id.clone(),
+                    topic: None,
+                    task_id: task_id.clone(),
+                    title: "Native code review specialist swarm".to_owned(),
+                    state: $state,
+                    tool_call_id: None,
+                    runtime_detail: $detail,
+                    source: Some("supervisor".to_owned()),
+                    role: Some(octos_agent::ROLE_REVIEWER.to_owned()),
+                    summary: $summary,
+                    artifact_count: Some(0),
+                    runtime_policy_stamp: review_runtime_policy_stamp.clone(),
+                    started_at: None,
+                    relaunched_from: None,
+                    turn_id: Some(turn_id.clone()),
+                }),
+            );
+        };
+    }
     let workspace_root = session_runtime.workspace_root.clone();
     let llm_provider = session_runtime.profile.llm.clone();
     let memory_store = session_runtime.memory.episodes.clone();
@@ -34061,29 +34123,10 @@ async fn run_native_code_review_turn(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let _ = send_notification_durable(
-        &ws,
-        &ledger,
-        UiNotification::TaskUpdated(TaskUpdatedEvent {
-            session_id: session_id.clone(),
-            topic: None,
-            task_id: task_id.clone(),
-            title: "Native code review specialist swarm".to_owned(),
-            state: UiTaskRuntimeState::Running,
-            tool_call_id: None,
-            runtime_detail: Some("launching model-backed native specialists".to_owned()),
-            source: Some("supervisor".to_owned()),
-            role: Some(octos_agent::ROLE_REVIEWER.to_owned()),
-            summary: Some("Launching native code review specialists".to_owned()),
-            artifact_count: Some(0),
-            runtime_policy_stamp: review_runtime_policy_stamp.clone(),
-            // Not BackgroundTask-backed: no server start clock or
-            // relaunch lineage to mirror onto the wire.
-            started_at: None,
-            relaunched_from: None,
-            // C1 step 4: stamp the originating turn.
-            turn_id: Some(turn_id.clone()),
-        }),
+    review_task_update!(
+        UiTaskRuntimeState::Running,
+        Some("launching model-backed native specialists".to_owned()),
+        Some("Launching native code review specialists".to_owned())
     );
     let _ = send_notification_durable(
         &ws,
@@ -34223,28 +34266,7 @@ async fn run_native_code_review_turn(
                         );
                     }
                 }
-                let _ = send_notification_durable(
-                    &ws,
-                    &ledger,
-                    UiNotification::TaskUpdated(TaskUpdatedEvent {
-                        session_id: session_id.clone(),
-                        topic: None,
-                        task_id: task_id.clone(),
-                        title: "Native code review specialist swarm".to_owned(),
-                        state: UiTaskRuntimeState::Cancelled,
-                        tool_call_id: None,
-                        runtime_detail: Some("interrupted by client".to_owned()),
-                        source: Some("supervisor".to_owned()),
-                        role: Some(octos_agent::ROLE_REVIEWER.to_owned()),
-                        summary: Some("Code review interrupted".to_owned()),
-                        artifact_count: Some(0),
-                        runtime_policy_stamp: review_runtime_policy_stamp.clone(),
-                        started_at: None,
-                        relaunched_from: None,
-                        // C1 step 4: stamp the originating turn.
-                        turn_id: Some(turn_id.clone()),
-                    }),
-                );
+                review_task_update!(UiTaskRuntimeState::Cancelled, Some("interrupted by client".to_owned()), Some("Code review interrupted".to_owned()));
                 try_emit_terminal(
                     &turn_state,
                     TerminalReason::Interrupted,
@@ -34350,39 +34372,20 @@ async fn run_native_code_review_turn(
         .iter()
         .filter(|result| result.status == "completed")
         .count();
-    let _ = send_notification_durable(
-        &ws,
-        &ledger,
-        UiNotification::TaskUpdated(TaskUpdatedEvent {
-            session_id: session_id.clone(),
-            topic: None,
-            task_id,
-            title: "Native code review specialist swarm".to_owned(),
-            state: if persistence_error.is_some() {
-                UiTaskRuntimeState::Failed
-            } else {
-                UiTaskRuntimeState::Completed
-            },
-            tool_call_id: None,
-            runtime_detail: Some(persistence_error.clone().unwrap_or_else(|| {
-                format!("{completed}/{expected_results} specialists completed")
-            })),
-            source: Some("supervisor".to_owned()),
-            role: Some(octos_agent::ROLE_REVIEWER.to_owned()),
-            summary: Some(if persistence_error.is_some() {
-                "Review output is partial/degraded; its final summary was not persisted".to_owned()
-            } else {
-                format!(
-                    "Scatter-join complete: {completed}/{expected_results} specialists completed"
-                )
-            }),
-            artifact_count: Some(0),
-            runtime_policy_stamp: review_runtime_policy_stamp,
-            started_at: None,
-            relaunched_from: None,
-            // C1 step 4: stamp the originating turn.
-            turn_id: Some(turn_id.clone()),
-        }),
+    review_task_update!(
+        if persistence_error.is_some() {
+            UiTaskRuntimeState::Failed
+        } else {
+            UiTaskRuntimeState::Completed
+        },
+        Some(persistence_error.clone().unwrap_or_else(|| {
+            format!("{completed}/{expected_results} specialists completed")
+        })),
+        Some(if persistence_error.is_some() {
+            "Review output is partial/degraded; its final summary was not persisted".to_owned()
+        } else {
+            format!("Scatter-join complete: {completed}/{expected_results} specialists completed")
+        })
     );
     let terminal_reason = if persistence_error.is_some() {
         TerminalReason::Errored
@@ -35422,6 +35425,36 @@ const WITHHELD_APP_CONTEXT_PROMPT: &str = "You are an assistant. This session be
     to an app, and this connection is not the app's host, so no app context, memory or \
     tools are available here.";
 
+/// Push a `session/goal/updated` JSON payload to `ws` (ephemeral, owning connection only); a payload
+/// that does not parse is logged with `what`.
+fn send_goal_updated_event(
+    ws: &dyn TurnConnection,
+    ledger: &UiProtocolLedger,
+    session_id: &SessionKey,
+    event: Value,
+    what: &'static str,
+) {
+    match serde_json::from_value::<octos_core::ui_protocol::SessionGoalUpdatedEvent>(event) {
+        Ok(event) => {
+            let _ =
+                send_notification_ephemeral(ws, ledger, UiNotification::SessionGoalUpdated(event));
+        }
+        Err(err) => tracing::warn!(error = %err, session_id = %session_id, "{what}"),
+    }
+}
+
+/// Add a progress event's `tokens_in` + `tokens_out` + `tokens_cache` (each 0 when absent) to
+/// `total`, returning `(tokens_in, tokens_out)`.
+fn add_event_tokens(event: &Value, total: &mut u64) -> (u64, u64) {
+    let field = |key: &str| event.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (tokens_in, tokens_out) = (field("tokens_in"), field("tokens_out"));
+    *total = total
+        .saturating_add(tokens_in)
+        .saturating_add(tokens_out)
+        .saturating_add(field("tokens_cache"));
+    (tokens_in, tokens_out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_standalone_turn(
     ws: Arc<dyn TurnConnection>,
@@ -35534,31 +35567,17 @@ async fn run_standalone_turn(
             return;
         }};
     }
-    let started = UiNotification::TurnStarted(octos_core::ui_protocol::TurnStartedEvent {
-        session_id: session_id.clone(),
-        turn_id: turn_id.clone(),
-        timestamp: Utc::now(),
-        // UPCR-2026-014 (M9-α-9): legacy WS turn-start path; topic is
-        // not in scope here (the SSE bridge surfaces it via α-9).
-        topic: None,
-    });
-    // An accepted WebSocket turn keeps running even if its initial lifecycle
-    // delivery races a disconnect. The ledger already contains turn/started.
-    // Connection-bound transports keep their existing fail-closed behavior.
-    if send_notification_lifecycle(&ws, &ledger, started).is_err() && !ws.server_owns_turns() {
-        let _ = transition_to_terminal_settling_steers(
-            &turn_state,
-            TerminalReason::Errored,
-            steer_buffer.as_ref(),
-            SteerReturnSink::Live {
-                ws: &ws,
-                ledger: &ledger,
-            },
-            &session_id,
-            &turn_id,
-        )
-        .await;
-        contracts.scopes.evict_turn(&session_id, &turn_id);
+    if !announce_turn_started(
+        &ws,
+        &ledger,
+        &contracts,
+        &turn_state,
+        &session_id,
+        &turn_id,
+        steer_buffer.as_ref(),
+    )
+    .await
+    {
         return;
     }
 
@@ -35681,41 +35700,18 @@ async fn run_standalone_turn(
             }),
         );
     }
-    let permissions_epoch = state.session_cache.session_generation(&session_id);
-    let permissions =
-        match effective_permissions_for_session(&state, &session_id, active_profile_id.as_deref())
-            .await
-        {
-            Ok(permissions) => permissions,
-            Err(error) => {
-                let message = error.message.clone();
-                fail_turn!(
-                    "permission_denied",
-                    message.as_str(),
-                    steer_buffer.as_ref(),
-                    None
-                );
-            }
-        };
-    let session_runtime = match state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile_runtime,
-            session_id.clone(),
-            hint,
-            permissions,
-            permissions_epoch,
-        )
-        .await
+    let session_runtime = match turn_session_runtime(
+        &state,
+        &profile_runtime,
+        &session_id,
+        active_profile_id.as_deref(),
+        hint,
+    )
+    .await
     {
-        Ok(rt) => rt,
-        Err(error) => {
-            fail_turn!(
-                "runtime_unavailable",
-                &error.to_string(),
-                steer_buffer.as_ref(),
-                None
-            );
+        Ok(runtime) => runtime,
+        Err((code, message)) => {
+            fail_turn!(code, message.as_str(), steer_buffer.as_ref(), None);
         }
     };
     #[cfg(unix)]
@@ -39538,6 +39534,55 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
         (None, None)
     };
 
+    // Terminal-branch tails shared by `done`, `error` and the lost-terminal path below.
+    macro_rules! record_peer_turn_result {
+        ($outcome:expr, $text:expr) => {{
+            let text: &str = $text;
+            if let Err(error) = state.ui_protocol.workspace_teams.record_result(
+                &session_runtime.profile.data_dir,
+                &session_runtime.workspace_root,
+                &session_id,
+                &turn_id.0.to_string(),
+                text,
+            ) {
+                tracing::warn!(%error, "failed to persist workspace peer result");
+            }
+            write_peer_result_if_peer_session(
+                &state,
+                &session_id,
+                &turn_id,
+                $outcome,
+                text,
+                final_tokens_consumed,
+                peer_lifetime_turn.as_ref(),
+            );
+            maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
+        }};
+    }
+    macro_rules! master_fleet_synthesis {
+        () => {
+            maybe_enqueue_peer_fleet_synthesis_for_master(
+                &state,
+                &session_id,
+                &session_runtime.profile.profile_id,
+            )
+            .await
+        };
+    }
+    macro_rules! turn_end_hooks {
+        () => {{
+            flush_replay_lossy(&ws, &ledger, &session_id, &progress_dropped);
+            crate::session_actor::emit_lifecycle_hook_payload(
+                turn_end_hooks.as_ref(),
+                &session_id,
+                octos_agent::HookPayload::on_turn_end(
+                    turn_end_summary.clone(),
+                    Some(&turn_end_hook_ctx),
+                ),
+            )
+            .await;
+        }};
+    }
     loop {
         // Race progress events against the interrupt signal so an interrupt
         // can wake us out of `progress_rx.recv()` even if the agent task is
@@ -39589,41 +39634,9 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                     turn = %turn_id.0,
                     "agent task ended without a terminal event; emitting terminal_lost"
                 );
-                if let Err(error) = state.ui_protocol.workspace_teams.record_result(
-                    &session_runtime.profile.data_dir,
-                    &session_runtime.workspace_root,
-                    &session_id,
-                    &turn_id.0.to_string(),
-                    lost_message,
-                ) {
-                    tracing::warn!(%error, "failed to persist workspace peer result");
-                }
-                write_peer_result_if_peer_session(
-                    &state,
-                    &session_id,
-                    &turn_id,
-                    TurnTerminalOutcome::Errored,
-                    lost_message,
-                    final_tokens_consumed,
-                    peer_lifetime_turn.as_ref(),
-                );
-                maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
-                maybe_enqueue_peer_fleet_synthesis_for_master(
-                    &state,
-                    &session_id,
-                    &session_runtime.profile.profile_id,
-                )
-                .await;
-                flush_replay_lossy(&ws, &ledger, &session_id, &progress_dropped);
-                crate::session_actor::emit_lifecycle_hook_payload(
-                    turn_end_hooks.as_ref(),
-                    &session_id,
-                    octos_agent::HookPayload::on_turn_end(
-                        turn_end_summary.clone(),
-                        Some(&turn_end_hook_ctx),
-                    ),
-                )
-                .await;
+                record_peer_turn_result!(TurnTerminalOutcome::Errored, lost_message);
+                master_fleet_synthesis!();
+                turn_end_hooks!();
                 try_emit_terminal(
                     &turn_state,
                     TerminalReason::Errored,
@@ -39673,20 +39686,7 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                 // observe the SAME numbers that flow through the cost
                 // accountant / supervisor hooks. Saturating add keeps the
                 // accumulator total-safe for malformed payloads.
-                let tokens_in = event.get("tokens_in").and_then(Value::as_u64).unwrap_or(0);
-                let tokens_out = event.get("tokens_out").and_then(Value::as_u64).unwrap_or(0);
-                // #1650 — include cache reads/writes (disjoint from
-                // `tokens_in`) so a cache-heavy turn charges the goal its
-                // TRUE token cost instead of just the uncached suffix +
-                // output. Absent on older/malformed payloads → treated as 0.
-                let tokens_cache = event
-                    .get("tokens_cache")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                final_tokens_consumed = final_tokens_consumed
-                    .saturating_add(tokens_in)
-                    .saturating_add(tokens_out)
-                    .saturating_add(tokens_cache);
+                let (tokens_in, tokens_out) = add_event_tokens(&event, &mut final_tokens_consumed);
                 // Issue #1332: thread `done` payload data into the
                 // `turn/completed` lifecycle event. Tokens come from the
                 // same `response.token_usage` values the cost accountant
@@ -39733,49 +39733,15 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                 // turn's accumulated spend (folded from this `done` event
                 // just above) rides along so a goal-bound peer charges the
                 // master goal's budget.
-                if let Err(error) = state.ui_protocol.workspace_teams.record_result(
-                    &session_runtime.profile.data_dir,
-                    &session_runtime.workspace_root,
-                    &session_id,
-                    &turn_id.0.to_string(),
-                    event.get("content").and_then(Value::as_str).unwrap_or(""),
-                ) {
-                    tracing::warn!(%error, "failed to persist workspace peer result");
-                }
-                write_peer_result_if_peer_session(
-                    &state,
-                    &session_id,
-                    &turn_id,
+                record_peer_turn_result!(
                     TurnTerminalOutcome::Completed,
-                    event.get("content").and_then(Value::as_str).unwrap_or(""),
-                    final_tokens_consumed,
-                    peer_lifetime_turn.as_ref(),
+                    event.get("content").and_then(Value::as_str).unwrap_or("")
                 );
-                // Peer-fleet auto-synthesis: a peer COMPLETING may be the last
-                // of its master's fleet — evaluate the fleet and, when every
-                // owned peer is done and the master is idle, fire ONE autonomous
-                // synthesis turn on the master (no user prompt). No-op for
-                // non-peer sessions and incomplete fleets. Only the Completed
-                // arm triggers the evaluation; an errored/interrupted peer's
-                // result still counts toward readiness (it does not block) but
-                // does not itself kick off a synthesis.
-                maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
                 // #2003 — also evaluate on the MASTER-idle edge. No-ops for a peer
                 // session (handled just above) and for a session with no fleet.
                 // FIX-04: flush any accumulated drops before the lifecycle
                 // terminal so the client knows the cursor is incomplete.
-                flush_replay_lossy(&ws, &ledger, &session_id, &progress_dropped);
-                // #2244 — the turn reached its outcome; fire `on_turn_end`
-                // BEFORE the terminal frame (see the binding above).
-                crate::session_actor::emit_lifecycle_hook_payload(
-                    turn_end_hooks.as_ref(),
-                    &session_id,
-                    octos_agent::HookPayload::on_turn_end(
-                        turn_end_summary.clone(),
-                        Some(&turn_end_hook_ctx),
-                    ),
-                )
-                .await;
+                turn_end_hooks!();
                 // Keep continuation admission out of the terminal→receipt gap.
                 // The dispatcher takes this same registry lock before claiming
                 // a queued synthesis. No provider work is awaited under it.
@@ -39812,12 +39778,7 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                     tracing::warn!(?error, "failed to commit peer consumption receipts");
                 }
                 drop(admission);
-                maybe_enqueue_peer_fleet_synthesis_for_master(
-                    &state,
-                    &session_id,
-                    &session_runtime.profile.profile_id,
-                )
-                .await;
+                master_fleet_synthesis!();
                 break;
             }
             Some("error") => {
@@ -39837,16 +39798,7 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                 // turn that burned tokens before failing charges its real spend
                 // instead of under-charging 0. Absent (older/malformed payload,
                 // or a non-loop error with no carrier) → 0, as before.
-                let tokens_in = event.get("tokens_in").and_then(Value::as_u64).unwrap_or(0);
-                let tokens_out = event.get("tokens_out").and_then(Value::as_u64).unwrap_or(0);
-                let tokens_cache = event
-                    .get("tokens_cache")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                final_tokens_consumed = final_tokens_consumed
-                    .saturating_add(tokens_in)
-                    .saturating_add(tokens_out)
-                    .saturating_add(tokens_cache);
+                add_event_tokens(&event, &mut final_tokens_consumed);
                 // Voice fail-fast: a classified `TurnFailure` rode the side
                 // channel. Speak a short apology through the SAME TTS worker as
                 // a normal reply, and DRAIN the worker before the terminal so
@@ -39899,50 +39851,11 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
                 // turn's real accumulated spend (folded from this event's token
                 // fields just above), so a goal-bound peer that rate-limited
                 // mid-run charges the master goal instead of 0.
-                if let Err(error) = state.ui_protocol.workspace_teams.record_result(
-                    &session_runtime.profile.data_dir,
-                    &session_runtime.workspace_root,
-                    &session_id,
-                    &turn_id.0.to_string(),
-                    &wire_msg,
-                ) {
-                    tracing::warn!(%error, "failed to persist workspace peer result");
-                }
-                write_peer_result_if_peer_session(
-                    &state,
-                    &session_id,
-                    &turn_id,
-                    turn_outcome,
-                    &wire_msg,
-                    final_tokens_consumed,
-                    peer_lifetime_turn.as_ref(),
-                );
-                // codex #2 — an ERRORED/interrupted/rate-limited peer still
-                // wrote a result.md; evaluate the fleet here too so a fleet
-                // whose LAST peer errors still triggers synthesis (the error
-                // body is part of what the master consolidates). Same fleet
-                // gate as the completed arm; no-op for non-peer sessions.
-                maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
+                record_peer_turn_result!(turn_outcome, &wire_msg);
                 // #2003 — also evaluate on the MASTER-idle edge. No-ops for a peer
                 // session (handled just above) and for a session with no fleet.
-                maybe_enqueue_peer_fleet_synthesis_for_master(
-                    &state,
-                    &session_id,
-                    &session_runtime.profile.profile_id,
-                )
-                .await;
-                flush_replay_lossy(&ws, &ledger, &session_id, &progress_dropped);
-                // #2244 — the turn reached its outcome; fire `on_turn_end`
-                // BEFORE the terminal frame (see the binding above).
-                crate::session_actor::emit_lifecycle_hook_payload(
-                    turn_end_hooks.as_ref(),
-                    &session_id,
-                    octos_agent::HookPayload::on_turn_end(
-                        turn_end_summary.clone(),
-                        Some(&turn_end_hook_ctx),
-                    ),
-                )
-                .await;
+                master_fleet_synthesis!();
+                turn_end_hooks!();
                 try_emit_terminal(
                     &turn_state,
                     TerminalReason::Errored,
@@ -40119,47 +40032,13 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
             // ledger under the (profile-checked) owning profile's data dir.
             Some(session_runtime.profile.data_dir.as_path()),
         ) {
-            match serde_json::from_value::<octos_core::ui_protocol::SessionGoalUpdatedEvent>(
+            send_goal_updated_event(
+                &ws,
+                &ledger,
+                &session_id,
                 goal_event_json,
-            ) {
-                Ok(event) => {
-                    // Deliver to the OWNING connection via an
-                    // ephemeral direct-send to `ws` (codex P1): a
-                    // durable ledger append is fanned to EVERY
-                    // session subscriber by their live forwarder,
-                    // which does not filter on `profile_id`, and
-                    // would leak this profile's goal state to a
-                    // different profile that co-opened the same
-                    // unprofiled session id. `ws` is the turn's own
-                    // connection, already proven by the charge-side
-                    // profile match to belong to the goal's owner.
-                    //
-                    // A backpressure drop of a token-count update
-                    // self-heals: the next interactive turn re-pushes
-                    // the fresh count while the goal stays `active`.
-                    // The one exception (codex P2, tracked as a
-                    // follow-up) is the `budget_limited` TRANSITION
-                    // push — once the goal leaves `active`,
-                    // `active_goal_id` returns `None` and no later
-                    // turn re-pushes, so a dropped transition frame
-                    // leaves the chip stale until an explicit
-                    // `goal/get`. A durable-but-owning-connection-only
-                    // delivery (or a retry of the terminal transition)
-                    // would close it without reopening the leak.
-                    let _ = send_notification_ephemeral(
-                        &ws,
-                        &ledger,
-                        UiNotification::SessionGoalUpdated(event),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        session_id = %session_id,
-                        "interactive goal charge produced an unparseable update event",
-                    );
-                }
-            }
+                "interactive goal charge produced an unparseable update event",
+            )
         }
         // #1935 — interactive sentinel detection: a completed
         // interactive turn whose final reply claims `<goal:complete>`
@@ -40475,12 +40354,7 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
         maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
         // #2003 — also evaluate on the MASTER-idle edge. No-ops for a peer
         // session (handled just above) and for a session with no fleet.
-        maybe_enqueue_peer_fleet_synthesis_for_master(
-            &state,
-            &session_id,
-            &session_runtime.profile.profile_id,
-        )
-        .await;
+        master_fleet_synthesis!();
     }
 
     agent_finished.await;
@@ -41156,24 +41030,13 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
         if let Some(goal_event_json) =
             orchestrator.session_goal_updated_event_json(goal_key, &goal_ctx.profile_id)
         {
-            match serde_json::from_value::<octos_core::ui_protocol::SessionGoalUpdatedEvent>(
+            send_goal_updated_event(
+                &ws,
+                &ledger,
+                &session_id,
                 goal_event_json,
-            ) {
-                Ok(event) => {
-                    let _ = send_notification_ephemeral(
-                        &ws,
-                        &ledger,
-                        UiNotification::SessionGoalUpdated(event),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        session_id = %session_id,
-                        "autonomous goal accountant produced an unparseable update event",
-                    );
-                }
-            }
+                "autonomous goal accountant produced an unparseable update event",
+            )
         }
         // #1140 codex P2 re-review #5: do NOT call
         // `clear_goal_dispatch_in_flight` explicitly here. The RAII
@@ -41207,24 +41070,13 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
         if let Some(goal_event_json) = default_agent_orchestrator()
             .session_goal_updated_event_json(&turn_pinned_goal_key, &usage_profile_id)
         {
-            match serde_json::from_value::<octos_core::ui_protocol::SessionGoalUpdatedEvent>(
+            send_goal_updated_event(
+                &ws,
+                &ledger,
+                &session_id,
                 goal_event_json,
-            ) {
-                Ok(event) => {
-                    let _ = send_notification_ephemeral(
-                        &ws,
-                        &ledger,
-                        UiNotification::SessionGoalUpdated(event),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        session_id = %session_id,
-                        "interactive goal chip repaint produced an unparseable update event",
-                    );
-                }
-            }
+                "interactive goal chip repaint produced an unparseable update event",
+            )
         }
     }
 
