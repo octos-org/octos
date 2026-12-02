@@ -13,9 +13,9 @@ For the next hardening/generalization round after the runtime refactor, see [OCT
   - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`, `octos-swarm`
   - Host and execution: `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
   - Bindings: `octos-ffi`, `octos-uniffi`, `octos-pyo3`, `octos-wasm`
-- **7 app-skill workspace crates**, of which **5 are auto-bootstrapped at gateway startup** (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`):
+- **6 app-skill workspace crates**, of which **5 are auto-bootstrapped at gateway startup** (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`):
   - **Bundled (5)**: news, deep-search, deep-crawl, weather, smart-home
-  - **Not bundled (2)**: `office`, `wechat-bridge`
+  - **Not bundled (1)**: `office`
 - **1 platform-skill crate**: voice (auto-bootstrapped)
 
 Current internal dependency directions (consumer → dependency), including the two layering exceptions still being removed:
@@ -609,8 +609,6 @@ Triggered when estimated tokens exceed 80% of context window / 1.2 safety margin
 
 `PLATFORM_SKILLS` adds one more entry — `voice` — bootstrapped once by `octos serve` at admin-bot startup and shared across all gateway profiles. Its ASR leg uses `ASR_API_URL` when configured or OminiX otherwise; TTS and model-management operations remain on OminiX. Voice cloning is **not** part of the platform voice skill — it is handled by the separate `mofa-fm` skill (`fm_tts`).
 
-The other workspace `app-skills/*` crates (`wechat-bridge`) are **not** in `BUNDLED_APP_SKILLS`. They build as part of `cargo build --workspace` but are not auto-installed by the gateway; `wechat-bridge` is a WebSocket transport helper rather than a tool-providing skill.
-
 ### Bootstrap (`bootstrap.rs`)
 
 `bootstrap.rs` writes the contents of each `BUNDLED_APP_SKILLS` entry into `<octos_home>/bundled-app-skills/<dir>/` (constant: `BUNDLED_APP_SKILLS_DIR = "bundled-app-skills"`) at gateway startup, then drops the matching binary alongside it. Platform skills live under `<octos_home>/platform-skills/`, while operator or sideloaded custom skills are installed per profile under `~/.octos/profiles/<id>/data/skills/`. Legacy HOME-rooted globals such as `~/.octos/skills/` are migration-only; current profile gateways no longer scan them as a normal install location.
@@ -1171,7 +1169,6 @@ pub trait Channel: Send + Sync {
 | **Matrix** | Matrix Application Service (MSC4357 finish_stream) | `matrix` | AS token + HS URL | event_id |
 | **Feishu** | WebSocket (tokio-tungstenite) | `feishu` | App ID + Secret → tenant token (TTL 6000s) | HashSet (10K cap, clear on overflow) |
 | **Email** | IMAP poll + SMTP send | `email` | Username/password, rustls TLS | IMAP UNSEEN flag |
-| **WeChat** | WeChat OA (via `wechat-bridge` skill) | `wechat` | Bridged credentials | message_id |
 | **WeCom** | WeCom/WeChat Work API (corp app) | `wecom` | Corp ID + Agent Secret | message_id |
 | **WeCom Bot** | WeCom group-bot webhook | `wecom_bot` | Webhook key | seq |
 | **QQ Bot** | QQ Open Platform bot | `qq_bot` | App ID + Token | message_id |
@@ -1562,12 +1559,10 @@ crates/
 ├── octos-swarm/src/
 │   └── lib.rs, dispatcher.rs, ledger.rs, topology.rs,
 │       persistence.rs, result.rs
-├── app-skills/    (6 workspace crates; only 5 are auto-bootstrapped via
+├── app-skills/    (5 workspace crates, all auto-bootstrapped via
 │                    BUNDLED_APP_SKILLS:
 │                      news, deep-search, deep-crawl,
-│                      weather, smart-home.
-│                    Workspace-only (not bundled):
-│                      wechat-bridge)
+│                      weather, smart-home.)
 └── platform-skills/voice/   (batch ASR via ASR_API_URL or OminiX fallback;
                               preset-voice TTS via OminiX. Cloning lives in
                               mofa-fm / fm_tts, not here.)

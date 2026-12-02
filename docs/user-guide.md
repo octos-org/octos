@@ -22,7 +22,6 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
     - [Deep Search](#122-deep-search)
     - [Deep Crawl](#123-deep-crawl)
     - [Weather](#127-weather)
-    - [WeChat Bridge](#128-wechat-bridge)
     - [Smart Home](#129-smart-home)
 13. [Platform Skills (ASR/TTS)](#13-platform-skills-asrtts)
 14. [Custom Skill Installation](#14-custom-skill-installation)
@@ -1243,7 +1242,6 @@ Bundled app skills ship as compiled binaries alongside the `octos` binary. On ga
 
 > **Bundled (auto-installed):** news, deep-search, deep-crawl, weather, smart-home. Plus the platform-skill `voice`.
 
-Section 12.8 (WeChat Bridge) below describes a **workspace crate** under `crates/app-skills/` that is *not* in `BUNDLED_APP_SKILLS` — it ships in the source tree as a transport helper, not as an auto-installed runtime skill.
 
 ### 12.1 News Fetch
 
@@ -1487,12 +1485,6 @@ Bot: [uses get_forecast with city="New York, US", days=5]
      - Sunday: Clear skies, 10°C/18°C
      Looks like Saturday might have some light rain, but Sunday should be clear!
 ```
-
-### 12.8 WeChat Bridge
-
-**Binary:** `wechat-bridge`
-
-WebSocket bridge for WeChat personal accounts. Connects to the WeChat client via WebSocket and forwards messages to the gateway.
 
 ### 12.9 Smart Home
 
@@ -2228,7 +2220,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
     └── chat_history            # Readline history (CLI)
 ```
 
-> **Not present in the runtime tree:** `wechat-bridge` is a workspace-only utility crate under `crates/app-skills/`. It builds with `cargo build --workspace` but is not part of `BUNDLED_APP_SKILLS`, so the gateway never copies it into `~/.octos/bundled-app-skills/`.
 
 ---
 

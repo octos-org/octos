@@ -22,7 +22,6 @@
     - [深度搜索](#122-深度搜索)
     - [深度爬取](#123-深度爬取)
     - [天气](#127-天气)
-    - [微信桥接](#128-微信桥接wechat-bridge)
     - [智能家居](#129-智能家居)
 13. [平台技能 (ASR/TTS)](#13-平台技能-asrtts)
 14. [自定义技能安装](#14-自定义技能安装)
@@ -1089,7 +1088,6 @@ octos cron enable <job-id> --disable
 
 > **自动安装的内置技能：** news、deep-search、deep-crawl、weather、smart-home。加上平台技能 `voice`。
 
-下文的 12.8（微信桥接）描述的是 `crates/app-skills/` 下**仅在 workspace 中的 crate**，并未列入 `BUNDLED_APP_SKILLS`。它以源码形式随仓库分发，作为传输助手，不会被 gateway 自动安装为运行时技能。
 
 ### 12.1 新闻获取
 
@@ -1326,12 +1324,6 @@ octos cron enable <job-id> --disable
        - 周日：晴朗，10°C/18°C
        看起来周六可能有些小雨，但周日应该是晴天！
 ```
-
-### 12.8 微信桥接（WeChat Bridge）
-
-**二进制：** `wechat-bridge`
-
-为微信个人号提供 WebSocket 桥接 —— 通过 WebSocket 与微信客户端通信并把消息转发给 gateway。
 
 ### 12.9 智能家居
 
@@ -2036,7 +2028,6 @@ chmod +x .octos/skills/translator/main
     └── chat_history            # Readline 历史（CLI）
 ```
 
-> **运行时目录里看不到**：`wechat-bridge` 是仅在 workspace 中的工具 crate，位于 `crates/app-skills/`。它能被 `cargo build --workspace` 编译，但不在 `BUNDLED_APP_SKILLS` 中，因此 gateway 不会把它写入 `~/.octos/bundled-app-skills/`。
 
 ---
 
