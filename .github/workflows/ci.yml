@@ -218,6 +218,7 @@ jobs:
       - name: Run smoke flows
         run: |
           npm install --no-save --no-package-lock --prefix e2e/smoke ws@8
+          echo "gate verification: deliberate smoke failure"; exit 1
           node e2e/smoke/smoke.mjs --bin "${CARGO_TARGET_DIR:-$PWD/target}/debug/octos"
 
   # One stable status for the merge queue and branch protection.
