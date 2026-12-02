@@ -3155,23 +3155,6 @@ impl Tool for SpawnTool {
             // here, against the parent's workspace root, restores the
             // invariant: any required validator failure demotes the
             // response to a typed failure before it leaves the tool.
-            //
-            // octos #997 (round-4 fix): run both the session-scope and
-            // project-scope validator blocks BEFORE
-            // `resolve_contract_terminal_files`. With
-            // `terminal_output.required_artifact_kind = "presentation"`
-            // (real `slides_delivery` shape),
-            // `resolve_contract_terminal_files` calls
-            // `inspect_workspace_contract_at_root` which reads the project
-            // ledger at
-            // `<session>/<kind>/<slug>/.octos/validator_outcomes.jsonl`.
-            // If validators run AFTER that gate, the gate returns
-            // `ready = false` (empty ledger) and the agent_mcp branch
-            // early-returns at `Err(error) => return Ok(...)` before
-            // either validator block executes. Re-ordering ensures the
-            // project ledger is populated first, so the contract gate
-            // inside `resolve_contract_terminal_files` sees the real
-            // `Pass` rows.
             let mut mcp_success = success;
             let mut mcp_output_override: Option<String> = None;
             if mcp_success {
