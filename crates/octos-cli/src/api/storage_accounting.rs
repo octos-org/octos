@@ -110,9 +110,6 @@ struct StorageCleanupPreviewParams {
 #[derive(Deserialize)]
 struct StorageCleanupApplyParams {
     plan_id: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    _reject_extra: Option<Value>,
 }
 
 /// The profile this call may account for: the connection's own scope. A
@@ -362,22 +359,9 @@ fn residue_candidates(data_dir: &Path) -> std::io::Result<Vec<ResidueCandidate>>
     Ok(out)
 }
 
-/// Read-only tombstone check, mirroring `lifecycle::is_deleted` (private
-/// to octos-bus): `<data_dir>/.session-lifecycle/<sha256(key)>/state.json`.
+/// Read-only tombstone preflight (the authoritative lifecycle record).
 fn lifecycle_is_deleted(data_dir: &Path, key: &SessionKey) -> Result<bool, eyre::Report> {
-    use sha2::Digest;
-    let path = data_dir
-        .join(".session-lifecycle")
-        .join(format!("{:x}", sha2::Sha256::digest(key.0.as_bytes())))
-        .join("state.json");
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            let state: Value = serde_json::from_slice(&bytes)?;
-            Ok(state["deleted"].as_bool().unwrap_or(false))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    octos_bus::SessionManager::session_was_deleted_in_data_dir(data_dir, key)
 }
 
 fn new_plan_id() -> String {
