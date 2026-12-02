@@ -73,11 +73,13 @@ JSON, images and `crates/octos-cli/static/`.
    The same paths are the only ones that may add inode checks (`.ino()`,
    `inode`) or confirm/authorized/marker files (`*.confirm`, `*.authorized`,
    `*.approved`, `*.marker` names, `marker_file`).
-9. No new file, struct, enum, trait or mod named with Gate, Guard, Guardrail,
-   Barrier, Sentinel, Audit, Ledger, Proof, Manifest, Verifier, Invariant,
-   Checkpoint, Fence, Latch, Receipt, Evidence, Attestation, Provenance, Contract,
-   Enforcer, Preflight or Ratchet (plurals too). No label exempts it: rename
-   or delete and resubmit.
+9. No new file, struct, enum, trait or mod named with Gate, Latch, Receipt,
+   Evidence, Attestation, Provenance, Contract, Enforcer, Preflight, Ratchet,
+   Sentinel, Proof or Invariant (plurals too). No label exempts it: rename
+   or delete and resubmit. Names such as Guard, Manifest, Checkpoint, Audit,
+   Ledger, Verifier, Barrier and Fence are judged in review by what the code
+   does (an RAII guard, a plugin manifest, a session checkpoint, an audit log
+   are fine).
 10. Only @BH3GEI, @anantheparty, @ymote and @alan0x add new files under
     `scripts/` or `.github/`.
 11. No smoke tests (Yao 12-01): no new file, CI job, test or function named
