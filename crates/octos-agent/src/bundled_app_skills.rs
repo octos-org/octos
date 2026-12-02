@@ -31,12 +31,6 @@ pub const BUNDLED_APP_SKILLS: &[(&str, &str, &str, &str)] = &[
         include_str!("../../app-skills/send-email/manifest.json"),
     ),
     (
-        "account-manager",
-        "account_manager",
-        include_str!("../../app-skills/account-manager/SKILL.md"),
-        include_str!("../../app-skills/account-manager/manifest.json"),
-    ),
-    (
         "clock",
         "clock",
         include_str!("../../app-skills/time/SKILL.md"),
@@ -66,12 +60,6 @@ pub const BUNDLED_APP_SKILLS: &[(&str, &str, &str, &str)] = &[
     // mismatch for correctness-critical logic. Its inline replacement was
     // later removed with the unused pipeline crate; see git history and PR
     // #962 for the design rationale.
-    (
-        "skill-evolve",
-        "skill-evolve",
-        include_str!("../../app-skills/skill-evolve/SKILL.md"),
-        include_str!("../../app-skills/skill-evolve/manifest.json"),
-    ),
 ];
 
 /// Platform skills: bootstrapped once by `octos serve` (admin bot) at startup,

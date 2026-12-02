@@ -124,21 +124,6 @@ impl PendingApprovalStore {
         }
     }
 
-    /// Decide an approval and snapshot the metadata the audit/ledger path
-    /// needs. Equivalent to [`Self::respond`] for callers that don't care
-    /// about the captured request.
-    #[cfg(test)]
-    pub(crate) fn respond_with_context(
-        &self,
-        params: ApprovalRespondParams,
-    ) -> Result<RespondOutcome, RpcError> {
-        self.respond_with_context_and_persist(params, |_| Ok::<(), std::convert::Infallible>(()))
-            .map_err(|error| match error {
-                ApprovalRespondPersistError::Rpc(error) => error,
-                ApprovalRespondPersistError::Persist(never) => match never {},
-            })
-    }
-
     /// Persist a decision BEFORE changing its pending state or waking the
     /// waiting runtime. A persistence error leaves both untouched so the same
     /// response can be retried without executing an unlogged approval.

@@ -286,14 +286,6 @@ Returns current date, time, day of week, and UTC offset for any IANA timezone.
 |-----------|------|---------|-------------|
 | `timezone` | string | server local | IANA timezone name (e.g., `Asia/Shanghai`, `US/Eastern`) |
 
-### Account Manager
-
-**Tool:** `manage_account`
-
-Manages sub-accounts under the current profile. Actions: `list`, `create`, `update`, `delete`, `info`, `start`, `stop`, `restart`.
-
----
-
 ## Platform Skills (ASR/TTS)
 
 Platform skills provide on-device voice transcription and synthesis. They require the OminiX backend running on Apple Silicon (M1/M2/M3/M4).

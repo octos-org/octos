@@ -15,7 +15,7 @@ on:
 # on Linux alone. Everything else is guarded by the compiler and by a daily
 # real-model run with coverage.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   # Runs on main are not cancelled, so every merge gets its Windows and
   # macOS compile result.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}

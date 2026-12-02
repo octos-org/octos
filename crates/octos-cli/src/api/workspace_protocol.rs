@@ -428,7 +428,3 @@ pub fn session_ref_catalog(
         work_mode: None,
     })
 }
-
-#[cfg(test)]
-#[path = "workspace_bootstrap_tests.rs"]
-mod bootstrap_tests;

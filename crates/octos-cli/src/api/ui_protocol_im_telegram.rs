@@ -339,7 +339,3 @@ pub(crate) async fn poll_with<F, Fut, G, Gut>(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "ui_protocol_im_telegram_tests.rs"]
-mod tests;

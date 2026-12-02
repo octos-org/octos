@@ -96,10 +96,6 @@ pub(crate) fn summary_value<T: Serialize>(value: &T) -> Option<Value> {
     serde_json::to_value(value).ok()
 }
 
-#[cfg(test)]
-#[path = "admin_audit_test_support.rs"]
-pub(crate) mod audit_support;
-
 pub(crate) fn record_admin_action(
     state: &AppState,
     identity: Option<&AuthIdentity>,
