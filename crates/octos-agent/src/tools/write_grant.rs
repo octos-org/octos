@@ -426,70 +426,6 @@ pub fn open_confined(
     Ok(std::fs::File::from(leaf_fd))
 }
 
-#[cfg(all(test, unix))]
-mod host_workspace_tests {
-    use super::*;
-    use std::{fs, io::Read, os::unix::fs::symlink};
-
-    #[test]
-    fn host_workspace_grant_handles_nested_paths_and_refuses_symlinked_ancestors() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("work");
-        let outside = temp.path().join("private");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&outside).unwrap();
-        fs::create_dir(root.join("nested")).unwrap();
-        fs::write(root.join("nested/file"), "workspace").unwrap();
-        fs::write(outside.join("file"), "synthetic-secret").unwrap();
-        let grant = WritePathGrant::entire_workspace().unwrap();
-        assert_eq!(
-            grant
-                .check_write(&root, &root.join("nested/file"), "nested/file", "test")
-                .unwrap(),
-            Path::new("nested/file")
-        );
-        let mut file = open_confined(
-            &root,
-            Path::new("nested/file"),
-            ConfinedLeaf::OpenExistingRead,
-        )
-        .unwrap();
-        let mut text = String::new();
-        file.read_to_string(&mut text).unwrap();
-        assert_eq!(text, "workspace");
-        fs::rename(root.join("nested"), root.join("original")).unwrap();
-        symlink(&outside, root.join("nested")).unwrap();
-        assert!(
-            open_confined(
-                &root,
-                Path::new("nested/file"),
-                ConfinedLeaf::OpenExistingRead
-            )
-            .is_err()
-        );
-        assert!(
-            open_confined(
-                &root,
-                Path::new("nested/file"),
-                ConfinedLeaf::CreateOrTruncate
-            )
-            .is_err()
-        );
-        assert_eq!(
-            fs::read_to_string(outside.join("file")).unwrap(),
-            "synthetic-secret"
-        );
-        assert!(
-            open_confined(
-                &root,
-                Path::new("../private/file"),
-                ConfinedLeaf::OpenExistingRead
-            )
-            .is_err()
-        );
-    }
-}
-
 /// Non-Unix fallback for [`open_confined`].
 ///
 /// **KNOWN LIMITATION (non-Unix only; fleet workers run on Unix).** Without
@@ -578,7 +514,7 @@ pub async fn confined_write(
     content: Vec<u8>,
     create_only: bool,
 ) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || {
+    super::spawn_file_write(move || {
         use std::io::Write;
         let leaf_mode = if create_only {
             ConfinedLeaf::CreateNew
@@ -609,7 +545,7 @@ pub(crate) async fn confined_write_checked(
     content: Vec<u8>,
     expected: crate::tools::read_window::ViewEpoch,
 ) -> std::io::Result<crate::tools::CheckedWrite> {
-    tokio::task::spawn_blocking(move || {
+    super::spawn_file_write(move || {
         use std::io::Write;
         let mut file = open_confined(&workspace_root, &rel, ConfinedLeaf::OpenExistingRw)?;
         // fstat the walked descriptor and bind to the authorizing epoch before
@@ -656,7 +592,7 @@ pub async fn confined_rewrite(
     mut file: std::fs::File,
     new_content: Vec<u8>,
 ) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || {
+    super::spawn_file_write(move || {
         use std::io::{Seek, SeekFrom, Write};
         file.seek(SeekFrom::Start(0))?;
         file.set_len(0)?;

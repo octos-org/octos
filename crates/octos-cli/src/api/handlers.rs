@@ -2809,43 +2809,6 @@ fn shared_session_gateway<'a>(
     Ok(same_store.then_some(endpoint))
 }
 
-// Helper for `ui_protocol_transport::handle_session_title_set` (M12 Phase D-5).
-// The REST route `PATCH /api/sessions/{id}/title` was retired; this
-// function survives as the implementation backing the WS
-// `session/title.set` RPC method.
-/// Backing request shape for the WS `session/title.set` RPC method
-/// (formerly the body of `PATCH /api/sessions/{id}/title`). The title
-/// persists across new messages — auto-derivation from the first user
-/// message no longer overrides it once a manual title is set.
-#[allow(dead_code)]
-#[derive(Deserialize)]
-pub struct UpdateTitleRequest {
-    pub title: String,
-}
-
-/// Backing impl for the WS `session/title.set` RPC method.
-#[allow(dead_code)]
-pub async fn update_session_title(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    identity: Option<Extension<AuthIdentity>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    Json(body): Json<UpdateTitleRequest>,
-) -> Response {
-    match SessionQueryService::new(state)
-        .title(
-            &headers,
-            identity.as_ref().map(|ext| &ext.0),
-            &id,
-            &body.title,
-        )
-        .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => error.into_response(),
-    }
-}
-
 async fn update_session_title_response(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -3714,7 +3677,19 @@ pub async fn mutate_file(
         FileMutation::Delete => None,
         FileMutation::Rename { filename } => Some(filename),
     };
+    #[cfg(unix)]
+    let chat_root = session.chat;
     let result = tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let _writer = chat_root
+            .as_deref()
+            .filter(|chat| path.starts_with(chat))
+            .map(|root| {
+                let workspace = octos_bus::session::delivery::DeliveryWorkspace::open(root)?;
+                workspace.try_writer_lease()?;
+                Ok::<_, std::io::Error>(workspace)
+            })
+            .transpose()?;
         super::file_mutations::mutate(&root, &path, filename.as_deref())
     })
     .await;
