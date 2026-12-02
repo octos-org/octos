@@ -1452,6 +1452,9 @@ pub mod methods {
     /// Replaces `GET /api/status` — agent/server status (distinct from
     /// `/api/auth/status` which stays REST).
     pub const SYSTEM_STATUS_GET: &str = "system/status.get";
+    pub const NOTIFICATION_GET: &str = "notification/get";
+    pub const NOTIFICATION_SET: &str = "notification/set";
+    pub const NOTIFICATION_RESOLVE: &str = "notification/resolve";
     /// UPCR-2026-R0181A057: authenticated, redacted, read-only IM status.
     pub const IM_STATUS_GET: &str = "im/status/get";
     /// Replaces `GET /api/my/content` — content gallery listing.

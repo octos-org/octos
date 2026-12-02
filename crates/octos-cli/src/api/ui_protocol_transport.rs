@@ -642,9 +642,9 @@ const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT
 const APPUI_EXTRA_METHODS: &[&str] = &[
     EDIT_OPEN,
     EDIT_SAVE,
-    notification_rpc::GET,
-    notification_rpc::SET,
-    notification_rpc::RESOLVE,
+    octos_core::ui_protocol::methods::NOTIFICATION_GET,
+    octos_core::ui_protocol::methods::NOTIFICATION_SET,
+    octos_core::ui_protocol::methods::NOTIFICATION_RESOLVE,
     APPUI_METHOD_CLIENT_HELLO,
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,

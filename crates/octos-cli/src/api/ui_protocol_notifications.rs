@@ -7,10 +7,9 @@ use octos_core::notifications as wire;
 use octos_core::ui_protocol::rpc_error_codes;
 use octos_store::notification_outbox::{Delivery, NotificationOutbox, SendResult, SetResult};
 
-pub(super) const GET: &str = "notification/get";
-pub(super) const SET: &str = "notification/set";
-pub(super) const RESOLVE: &str = "notification/resolve";
-pub(super) const METHODS: [&str; 3] = [GET, SET, RESOLVE];
+use octos_core::ui_protocol::methods::{NOTIFICATION_GET, NOTIFICATION_RESOLVE, NOTIFICATION_SET};
+
+pub(super) const METHODS: [&str; 3] = [NOTIFICATION_GET, NOTIFICATION_SET, NOTIFICATION_RESOLVE];
 
 pub(super) fn watch_continuation(
     ws: &WsConnection,
@@ -211,14 +210,14 @@ pub(super) async fn rpc(
 ) -> Result<Value, RpcError> {
     let identity = identity.ok_or_else(not_found)?;
     let events = &ledger.notifications;
-    if request.method == RESOLVE {
+    if request.method == NOTIFICATION_RESOLVE {
         let p: wire::ResolveParams = serde_json::from_value(request.params.clone())
             .map_err(|_| RpcError::invalid_params("Expected an event ID"))?;
         return resolve(state, events, identity, connection_profile, p.event_id)
             .await
             .map(|(r, _)| json!(r));
     }
-    let (p, change) = if request.method == SET {
+    let (p, change) = if request.method == NOTIFICATION_SET {
         let p: wire::SetParams = serde_json::from_value(request.params.clone())
             .map_err(|_| RpcError::invalid_params("Invalid notification subscription"))?;
         (
