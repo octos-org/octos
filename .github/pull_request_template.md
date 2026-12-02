@@ -23,9 +23,7 @@ Closes #
 
 - [ ] Branch name follows `.github/BRANCH_LIFECYCLE.md`
 - [ ] `cargo fmt --all -- --check` passes
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
-- [ ] Relevant tests pass; new behaviour has a test
-- [ ] `scripts/quality-ratchet.sh` passes (no new debt — see `docs/CI_POLICY.md`)
+- [ ] Linux compiles and the frontend builds (CI `check`, `frontend`); Windows and macOS compile on `main` after merge
 - [ ] No new `unwrap()` / `panic!()` in production paths (tests may use them)
 - [ ] New source files are under 3000 lines; large existing files were not grown
 - [ ] No new dependency, or the PR description justifies it

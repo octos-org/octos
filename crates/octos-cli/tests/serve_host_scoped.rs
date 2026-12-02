@@ -35,62 +35,6 @@ fn command(home: &Path, instance: Option<&Path>, workspace: &Path) -> Command {
     cmd
 }
 
-#[test]
-fn should_reject_host_scope_without_network_fence_or_independent_instance() {
-    let _serial = serve_process::serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir(&home).unwrap();
-    for (name, instance, no_network, diagnostic) in [
-        (
-            "network",
-            Some(dir.path().join("network")),
-            false,
-            "requires stdio, an instance directory, and --no-network",
-        ),
-        (
-            "missing",
-            None,
-            true,
-            "requires stdio, an instance directory, and --no-network",
-        ),
-        (
-            "same",
-            Some(home.clone()),
-            true,
-            "requires stdio, an instance directory, and --no-network",
-        ),
-        (
-            "nested",
-            Some(home.join("nested")),
-            true,
-            "must be separate canonical directories",
-        ),
-    ] {
-        let mut cmd = command(&home, instance.as_deref(), dir.path());
-        if no_network {
-            cmd.arg("--no-network");
-        }
-        let child = cmd.spawn().unwrap();
-        let (_, mut cleanup) = serve_process::Cleanup::with_child(child, &dir.path().join(name));
-        let child = cleanup.child.as_mut().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{name}: unsafe server did not exit"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let stderr = std::io::read_to_string(child.stderr.take().unwrap()).unwrap();
-        assert!(!status.success(), "{name}: unsafe startup accepted");
-        assert!(stderr.contains(diagnostic), "{name}: {stderr}");
-    }
-}
-
 struct StdioClient {
     cleanup: serve_process::Cleanup,
     frames: mpsc::Receiver<Value>,

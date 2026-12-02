@@ -145,6 +145,7 @@ pub(crate) struct CronListApplicationResult {
     pub(crate) count: usize,
     pub(crate) truncated: bool,
     pub(crate) gateway_running: bool,
+    pub(crate) folder_trigger_supported: bool,
 }
 
 #[derive(Debug)]
@@ -159,6 +160,10 @@ pub(crate) enum CronApplicationError {
     ProfileReadFailed,
     ProfileNotFound,
     AuthScopeViolation,
+    InvalidFolder,
+    FolderUnavailable,
+    FolderTooLarge,
+    FolderJobLimit,
     MessageRequired,
     EveryMsMustBePositive,
     InvalidAtMs,
@@ -179,7 +184,11 @@ impl CronApplicationError {
             Self::ProfileReadFailed | Self::CronStoreIo => StatusCode::INTERNAL_SERVER_ERROR,
             Self::ProfileNotFound | Self::JobNotFound => StatusCode::NOT_FOUND,
             Self::AuthScopeViolation => StatusCode::FORBIDDEN,
-            Self::MessageRequired
+            Self::InvalidFolder
+            | Self::FolderUnavailable
+            | Self::FolderTooLarge
+            | Self::FolderJobLimit
+            | Self::MessageRequired
             | Self::EveryMsMustBePositive
             | Self::InvalidAtMs
             | Self::InvalidEveryMs
@@ -197,6 +206,16 @@ impl CronApplicationError {
             Self::ProfileReadFailed => "profile_read_failed",
             Self::ProfileNotFound => "profile_not_found",
             Self::AuthScopeViolation => "auth_scope_violation",
+            Self::InvalidFolder => {
+                "folder_invalid: select a relative workspace subdirectory in agent mode"
+            }
+            Self::FolderUnavailable => {
+                "folder_unavailable: open the original session and select an accessible folder"
+            }
+            Self::FolderTooLarge => "folder_too_large: select a folder with at most 512 entries",
+            Self::FolderJobLimit => {
+                "folder_job_limit: delete an existing folder task (16 per profile)"
+            }
             Self::MessageRequired => "message_required",
             Self::EveryMsMustBePositive => "every_ms_must_be_positive",
             Self::InvalidAtMs => {
@@ -240,6 +259,19 @@ fn cap_cron_row(mut row: serde_json::Value) -> serde_json::Value {
         }
     }
     row
+}
+
+fn folder_workspace(
+    state: &AppState,
+    profile: &str,
+    session: &octos_core::SessionKey,
+) -> Option<PathBuf> {
+    if !live_cron_service(state, profile)?.is_running()
+        || !crate::autonomy::agent_orchestrator::default_agent_orchestrator().has_supervisor_store()
+    {
+        return None;
+    }
+    super::ui_protocol_transport::session_workspace_root_for_profile(Some(profile), session)
 }
 
 fn mutation_service(state: &AppState, profile_id: &str, cron_path: PathBuf) -> Arc<CronService> {
@@ -384,7 +416,8 @@ impl CronApplicationService {
         session_id: Option<&octos_core::SessionKey>,
     ) -> Result<CronListApplicationResult, CronApplicationError> {
         let profile_id = self.resolve_profile_id(identity, headers, session_id)?;
-        let cron_path = cron_path_for(&self.profile_data_dir(&profile_id)?);
+        let data_dir = self.profile_data_dir(&profile_id)?;
+        let cron_path = cron_path_for(&data_dir);
         let running = gateway_running(&self.state, &profile_id).await;
         // The FILE is the freshest honest view: every owner persists
         // synchronously after each mutation, while the parent service's
@@ -399,14 +432,25 @@ impl CronApplicationService {
         // Bound the serialized list so `cron/list` always fits one WS frame:
         // cap each row's string fields, stop before the byte budget, and signal
         // via `truncated` with `count` = true total.
-        let total = jobs.len();
+        let mut folders = Vec::new();
+        let mut folder_trigger_supported = false;
+        if let Some(session) = session_id {
+            folder_trigger_supported =
+                !running && folder_workspace(&self.state, &profile_id, session).is_some();
+            if super::folder_jobs::exists(&data_dir).await? {
+                let session = session.clone();
+                folders =
+                    super::folder_jobs::access(data_dir, move |s| Ok(s.list(&session))).await?;
+            }
+        }
+        let total = jobs.len() + folders.len();
         let mut rendered: Vec<serde_json::Value> = Vec::new();
         let mut bytes = 0usize;
-        for job in jobs.iter() {
+        for row in jobs.iter().map(|job| job_json(job, now_ms)).chain(folders) {
             if rendered.len() >= MAX_CRON_PANEL_JOBS {
                 break;
             }
-            let row = cap_cron_row(job_json(job, now_ms));
+            let row = cap_cron_row(row);
             let size = serde_json::to_string(&row).map(|s| s.len()).unwrap_or(0);
             // Always include at least one capped row so an empty list never
             // masks a present job.
@@ -421,6 +465,7 @@ impl CronApplicationService {
             count: total,
             jobs: rendered,
             gateway_running: running,
+            folder_trigger_supported,
         })
     }
 
@@ -453,6 +498,28 @@ impl CronApplicationService {
         }
         let now_ms = Utc::now().timestamp_millis();
         let schedule = match params.schedule {
+            CronCreateSchedule::Folder { path } => {
+                if params.mode != CronCreateMode::Agent
+                    || params.timezone.is_some()
+                    || params.deliver
+                    || params.channel.is_some()
+                    || params.chat_id.is_some()
+                {
+                    return Err(CronApplicationError::InvalidFolder);
+                }
+                let _mutation = CRON_MUTATION_LOCK.lock().await;
+                if gateway_running(&self.state, &profile_id).await {
+                    return Err(CronApplicationError::GatewayRunning);
+                }
+                let root = folder_workspace(&self.state, &profile_id, &params.session_id)
+                    .ok_or(CronApplicationError::FolderUnavailable)?;
+                let prompt = message.to_owned();
+                let job = super::folder_jobs::access(data_dir, move |s| {
+                    s.add(params.session_id, root, path, prompt)
+                })
+                .await?;
+                return Ok(CronJobApplicationResult { job });
+            }
             CronCreateSchedule::At { at_ms } => {
                 if !octos_bus::cron_types::is_supported_cron_run_at_ms(at_ms) {
                     return Err(CronApplicationError::InvalidAtMs);
@@ -538,6 +605,13 @@ impl CronApplicationService {
         if gateway_running(&self.state, &profile_id).await {
             return Err(CronApplicationError::GatewayRunning);
         }
+        if job_id.starts_with("folder-") {
+            let id = job_id.to_owned();
+            return super::folder_jobs::access(data_dir, move |s| {
+                s.delete(&params.session_id, &id)
+            })
+            .await;
+        }
         let service = mutation_service(&self.state, &profile_id, cron_path_for(&data_dir));
         let existed = service.list_all_jobs().iter().any(|job| job.id == job_id);
         if existed && !service.remove_job(job_id) {
@@ -562,6 +636,20 @@ impl CronApplicationService {
         // be respected, not written under.
         if gateway_running(&self.state, &profile_id).await {
             return Err(CronApplicationError::GatewayRunning);
+        }
+        if job_id.starts_with("folder-") {
+            let session = session_id
+                .cloned()
+                .ok_or(CronApplicationError::JobNotFound)?;
+            if enabled && folder_workspace(&self.state, &profile_id, &session).is_none() {
+                return Err(CronApplicationError::FolderUnavailable);
+            }
+            let id = job_id.to_owned();
+            let job = super::folder_jobs::access(data_dir, move |s| {
+                s.toggle(&session, &profile_id, &id, enabled)
+            })
+            .await?;
+            return Ok(CronJobApplicationResult { job });
         }
         let outcome = if let Some(service) = live_cron_service(&self.state, &profile_id) {
             toggle_via_service(&service, job_id, enabled)

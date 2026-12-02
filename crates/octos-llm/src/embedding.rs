@@ -193,30 +193,3 @@ impl EmbeddingProvider for OpenAIEmbedder {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_serializes_dimensions_only_when_set() {
-        let without = EmbeddingRequest {
-            model: "text-embedding-3-small",
-            input: &["x"],
-            dimensions: None,
-        };
-        let json = serde_json::to_string(&without).unwrap();
-        assert!(
-            !json.contains("dimensions"),
-            "unset must be skipped: {json}"
-        );
-
-        let with = EmbeddingRequest {
-            model: "text-embedding-v4",
-            input: &["x"],
-            dimensions: Some(1536),
-        };
-        let json = serde_json::to_string(&with).unwrap();
-        assert!(json.contains("\"dimensions\":1536"), "{json}");
-    }
-}

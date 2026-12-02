@@ -8,7 +8,6 @@ description = "Shared, product-agnostic diagnostics + update-planning for octos 
 
 [dependencies]
 octos-core = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 eyre = { workspace = true }
 # Stage 2: blocking GitHub Releases client. OPTIONAL — pulled in ONLY when the
@@ -29,6 +28,3 @@ github = ["dep:reqwest"]
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tempfile = { workspace = true }

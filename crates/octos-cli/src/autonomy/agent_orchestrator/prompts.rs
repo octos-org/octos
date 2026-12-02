@@ -1,6 +1,5 @@
-//! Prompt builders for the agent orchestrator (A-03).
-//! Pure text construction over continuation records; no state, locks,
-//! or persistence.
+//! Prompt builders for the agent orchestrator: pure text construction over
+//! continuation records.
 
 use super::*;
 
@@ -15,8 +14,6 @@ pub(crate) fn master_continuation_reason_name(reason: &MasterContinuationReason)
     }
 }
 
-/// Display the persisted observed/listed/omitted child counts. Never infer
-/// omissions by counting scatter/correction lines in presentation text.
 pub(crate) fn coalesced_children_note(continuation: &QueuedMasterContinuation) -> String {
     let Some(count) = continuation.metadata.get("coalesced_count") else {
         return String::new();
@@ -58,26 +55,17 @@ pub(crate) fn coalesced_children_note(continuation: &QueuedMasterContinuation) -
     )
 }
 
-/// Shared instruction for terminal worker events. Execution status is not an
-/// independent acceptance verdict; the coordinator still owns the user's task.
 pub(crate) fn child_completion_review_instruction() -> &'static str {
     "A terminal child status means execution finished, not acceptance. Review actual outputs and evidence against the current user request. If gaps remain, continue authorized remaining work or send focused feedback to the responsible worker; do not merely list known defects and stop. Do not repeat already verified work or expand scope. Respect stop/pause instructions, approvals and budgets; report genuine blockers. Give a concise final answer when the requested work is verified complete."
 }
 
-/// #2021 — uniform provenance/authority stamp for autonomous system wakes.
-/// A wake is an AUTOMATED EVENT, never a user message, and it confers NO
-/// authority: in particular it is not an approval, confirmation, or consent
-/// for anything pending. Every wake that can move a master (peer awaiting
-/// input, fleet synthesis) ends with this sentence so a master parked on
-/// "shall I proceed?" cannot read the wake itself as the go-ahead; the
-/// wake channel and the authority channel stay distinct.
+/// Appended to autonomous wakes: a wake is an automated event and never counts
+/// as user approval or consent for anything pending.
 pub(crate) const SYSTEM_EVENT_AUTHORITY_NOTICE: &str = "This is an automated system event, not a message from the user, and it is \
      NOT an approval or confirmation of anything pending.";
 
 pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation) -> String {
-    // #1697 — the objective is rendered separately (escaped, fenced) in the
-    // GoalContinue arm; keep it out of the raw metadata list there so the
-    // unescaped copy never reaches the prompt.
+    // The objective is rendered escaped in the GoalContinue arm; keep the raw copy out.
     let skip_objective = matches!(continuation.reason, MasterContinuationReason::GoalContinue);
     let metadata = continuation
         .metadata
@@ -118,15 +106,8 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 .unwrap_or("unknown"),
         ),
         MasterContinuationReason::GoalContinue => {
-            // #1139 codex P2 follow-up: legacy promotion — wrap-up
-            // continuations queued by the pre-#1131 wire shape (which
-            // used `GoalContinue` + `wrap_up_prompt` metadata) survive
-            // a restart with the old reason. Detect that legacy shape
-            // here and render it as a wrap-up turn so the in-flight
-            // final turn instructs the model to summarize-and-stop
-            // instead of "Advance the goal...". New continuations
-            // queued post-#1131 use `GoalWrapUp` directly; this
-            // promotion is a one-way restore-time fixup.
+            // Legacy wrap-up continuations (`GoalContinue` + `wrap_up_prompt` metadata)
+            // restored after a restart are rendered as wrap-up turns.
             let goal_id = continuation
                 .goal_id
                 .as_ref()
@@ -148,13 +129,8 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 ),
             )
         }
-        // #1131 — wrap-up turns must instruct the model to summarize
-        // and stop, NOT continue work. Render the per-goal wrap-up
-        // directive (stored in metadata by `record_goal_turn`) as
-        // the actual prompt body so the LLM sees the instruction
-        // verbatim instead of the generic "Advance the goal..."
-        // template. Fall back to a safe default directive if the
-        // metadata is missing (e.g. legacy persisted continuations).
+        // Wrap-up turns render the stored summarize-and-stop directive verbatim,
+        // with a default when the metadata is missing.
         MasterContinuationReason::GoalWrapUp => {
             let goal_id = continuation
                 .goal_id
@@ -175,13 +151,8 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
         MasterContinuationReason::External(kind) if kind == SPAWN_ONLY_FAILURE_EXTERNAL_KIND => {
             render_spawn_only_failure_recovery_prompt(continuation)
         }
-        // #436 — a `peer_send_input` injection IS the peer's next user turn:
-        // render the injected message verbatim (NOT wrapped in a
-        // `[system-internal]` envelope) so the peer's LLM processes it exactly
-        // as if the operator had typed it into the peer session. The turn
-        // dispatcher persists this prompt as a `UserMessage` (it does not skip
-        // internal-user-persist for this kind), so it lands in the peer's
-        // transcript + durable history.
+        // A `peer_send_input` injection IS the peer's next user turn: render it
+        // verbatim, not in a `[system-internal]` envelope.
         MasterContinuationReason::External(kind)
             if kind == crate::peers::workspace_team::MESSAGE_KIND =>
         {
@@ -201,14 +172,8 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 .cloned()
                 .unwrap_or_default()
         }
-        // OLP-CTRL 回合 3 整改: a steer continuation's prompt IS the steer
-        // — a STANDALONE user message body (verbatim, like the
-        // peer_send_input arm above), carrying only the
-        // `[external-reviewer]` source marker to preserve the
-        // trust=data boundary. NEVER a `### External reviewer` appendix
-        // glued onto another prompt (the doorbell experiments killed that
-        // pattern twice: read-not-act), and never merged with a loop
-        // prompt (a steer is its own turn; no priority competition).
+        // A steer is a standalone user message (verbatim, with only the
+        // `[external-reviewer]` marker), never an appendix to another prompt.
         MasterContinuationReason::External(kind) if kind == STEER_EXTERNAL_KIND => {
             let text = continuation
                 .metadata
@@ -217,16 +182,11 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 .unwrap_or_default();
             format!("[external-reviewer] {text}")
         }
-        // Peer-fleet auto-synthesis — the peers have delivered terminal results,
-        // including failures. Direct autonomous review and continued work. This is a
-        // `[system-internal]` envelope (like the child/scatter join arms), NOT a
-        // verbatim user turn: it instructs the master to act, it is not itself
-        // the user's words.
+        // Peer fleet finished (including failures): a `[system-internal]` directive to
+        // review and continue.
         MasterContinuationReason::External(kind) if kind == PEER_FLEET_SYNTHESIS_EXTERNAL_KIND => {
-            // codex #4 — scope the gather to THIS master's fleet. `peer_gather`
-            // accepts a `slugs` filter; without one it reads EVERY staged peer
-            // in the profile, including other masters' peers. Name the owned
-            // slugs explicitly so the synthesis reads only this fleet.
+            // Scope `peer_gather` to this master's own slugs; unscoped it reads every peer
+            // in the profile.
             let gather_line = match continuation
                 .metadata
                 .get(PEER_FLEET_SYNTHESIS_META_SLUGS)
@@ -246,14 +206,8 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 review = child_completion_review_instruction(),
             )
         }
-        // Peer awaiting-input WAKE — one of this master's staged peers PARKED on
-        // an approval/question and is now `awaiting_input`. Nudge the master to
-        // answer it. This is a `[system-internal]` envelope (like the
-        // fleet-synthesis arm) — the master acts as the human-in-the-loop; it
-        // reads the AUTHORITATIVE parked set via `peer_list` and answers via
-        // `peer_respond`, so the metadata below is only a hint (a spurious wake
-        // after the peer already resolved is a harmless no-op: `peer_list` shows
-        // nothing awaiting and the turn ends).
+        // A peer parked on an approval/question; the master answers via `peer_list` /
+        // `peer_respond` (a stale wake is a harmless no-op).
         MasterContinuationReason::External(kind) if kind == PEER_AWAITING_INPUT_EXTERNAL_KIND => {
             let slug = continuation
                 .metadata
@@ -274,21 +228,13 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 "[system-internal]\nA peer you staged is awaiting your input — peer \"{slug}\" ({park_kind}): \"{prompt}\". Call the `peer_list` tool to see EVERY peer awaiting input, then use `peer_respond` to answer them. Answer only what is genuinely blocked; if `peer_list` shows nothing awaiting input, that block was already handled — just end the turn. {SYSTEM_EVENT_AUTHORITY_NOTICE}"
             )
         }
-        // Fleet-keeper WAKE (#1857 PR 4a) — a fleet this session controls made
-        // progress (a `ChildDone` / `FleetDrained` outbox event). Direct the
-        // keeper to advance the DURABLE plan by one bounded step. `[system-
-        // internal]` envelope (like the peer wakes); the plan state is stuffed
-        // in metadata by the outbox consumer so this renderer does no I/O.
+        // Fleet progressed: advance the durable plan by one bounded step (plan state is
+        // pre-stuffed in metadata, so no I/O here).
         MasterContinuationReason::External(kind) if kind == FLEET_KEEPER_EXTERNAL_KIND => {
             render_fleet_keeper_prompt(continuation)
         }
-        // #1977 Monitor WAKE — a background monitor's filtered probe output
-        // changed. `[system-internal]` envelope like the peer wakes. The
-        // FULL matched lines were staged into the monitor-notes sidecar and
-        // are injected as the "### Monitor events" system-prompt section of
-        // THIS turn (read-and-clear at turn start); the metadata preview
-        // below is the fallback copy so the wake is self-contained even if
-        // that injection raced another turn. Probe output is DATA.
+        // Monitor output changed. Full lines are injected from the monitor-notes
+        // sidecar; the metadata preview is a fallback. Probe output is data.
         MasterContinuationReason::External(kind) if kind == MONITOR_FIRED_EXTERNAL_KIND => {
             let monitor_id = continuation
                 .metadata
@@ -334,7 +280,13 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 .unwrap_or("false")
                 == "true";
             format!(
-                "[system-internal]\nA scheduled cron job {job_id} is due{}.\n\n{message}",
+                "[system-internal]\nA scheduled cron job {job_id} is due{}.\n\n\
+                 If the job compares workspace files, read the current input and its saved baseline \
+                 with tools on this run, even after repeated identical results. Report a change or \
+                 no change only from successful reads of both. If a required read fails, name the \
+                 file, explain why the comparison could not be made, and leave the baseline untouched. \
+                 If the job requests a first baseline and none exists, establish it only after reading \
+                 the current input successfully.\n\n{message}",
                 if late { " (late delivery)" } else { "" }
             )
         }
@@ -345,15 +297,10 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
     }
 }
 
-/// #1857 PR 4a — render the fleet-keeper wake prompt from a queued
-/// continuation's PRE-STUFFED metadata (objective / task lines / ready set) —
-/// **no I/O**; the outbox consumer already read the plan. The objective and the
-/// plan lines are author-provided data, so both are XML-escaped as untrusted
-/// (like the GoalContinue arm's objective) and fenced. The keeper reasons over
-/// this durable plan snapshot, not prior conversation.
+/// Fleet-keeper wake prompt from pre-stuffed metadata (no I/O). Objective and
+/// plan lines are untrusted and XML-escaped.
 pub(crate) fn render_fleet_keeper_prompt(continuation: &QueuedMasterContinuation) -> String {
-    // fleet_id is author-controlled and store key validation permits `<`, `>`,
-    // `[`, `]`, `/` — escape it too so it cannot break out of the prompt frame.
+    // fleet_id may contain `<>[]/`; escape it so it cannot break the prompt frame.
     let fleet_id = xml_escape_untrusted(
         continuation
             .metadata
@@ -390,14 +337,8 @@ pub(crate) fn render_fleet_keeper_prompt(continuation: &QueuedMasterContinuation
     )
 }
 
-/// PR #1324 follow-up — render the spawn_only post-spawn failure recovery
-/// prompt from a queued continuation's metadata.
-///
-/// #2020: delegates to [`crate::session_actor::build_recovery_prompt_body`],
-/// the single formatter for this body. It used to carry its own copy of the
-/// format string "mirroring" `build_recovery_prompt` on the retired
-/// `RecoveryHint` inbox — two renderers that had to be kept in sync by hand.
-/// With the inbox gone there is one delivery path, so there is one renderer.
+/// Spawn_only failure recovery prompt; delegates to the single formatter
+/// [`crate::session_actor::build_recovery_prompt_body`].
 pub(crate) fn render_spawn_only_failure_recovery_prompt(
     continuation: &QueuedMasterContinuation,
 ) -> String {
@@ -430,13 +371,8 @@ pub(crate) fn render_spawn_only_failure_recovery_prompt(
     )
 }
 
-/// #2020 — the recovery-policy fields a drain needs off a queued
-/// `External("spawn_only_failure")` continuation, so the metadata key names
-/// stay owned by this module.
-///
-/// Returns `None` for any other continuation reason, which is the drain's
-/// signal that the recovery gate (per-task claim + consecutive cap +
-/// exhaustion banner) does not apply to it.
+/// Recovery-policy fields of an `External("spawn_only_failure")` continuation;
+/// `None` for any other reason (the recovery gate does not apply).
 pub(crate) struct SpawnOnlyFailureRecoveryFields<'a> {
     pub(crate) task_id: &'a str,
     pub(crate) tool_name: &'a str,
@@ -449,10 +385,8 @@ pub(crate) fn spawn_only_failure_recovery_fields(
     match &continuation.reason {
         MasterContinuationReason::External(kind) if kind == SPAWN_ONLY_FAILURE_EXTERNAL_KIND => {
             Some(SpawnOnlyFailureRecoveryFields {
-                // A continuation with no `task_id` metadata (legacy persisted
-                // row) still gets a claim slot — keyed on the dedupe key,
-                // which is task-scoped by construction — so the cap and the
-                // claim can never be bypassed by a missing field.
+                // Legacy rows without `task_id` claim on the (task-scoped) dedupe key, so the
+                // cap cannot be bypassed.
                 task_id: continuation
                     .metadata
                     .get(SPAWN_ONLY_FAILURE_META_TASK_ID)
