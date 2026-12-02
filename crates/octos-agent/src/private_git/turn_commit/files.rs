@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path};
 
-use rustix::fs::{AtFlags, Mode, OFlags, linkat, mkdirat, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, linkat, mkdirat, openat, unlinkat};
 
 use super::{Result, UNAVAILABLE};
 
@@ -24,9 +24,25 @@ pub(super) fn directory(path: &Path) -> Result<File> {
         .map_err(|_| UNAVAILABLE)
 }
 
-pub(super) fn identity(dir: &File) -> Result<(u64, u64)> {
-    let m = dir.metadata().map_err(|_| UNAVAILABLE)?;
-    Ok((m.dev(), m.ino()))
+/// A child Git process needs a pathname for a file or directory opened without
+/// following workspace links. Keep the File alive while Git uses this path.
+pub(super) fn file_path(dir: &File) -> Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        Ok(format!("/proc/{}/fd/{}", std::process::id(), dir.as_raw_fd()).into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let path = rustix::fs::getpath(dir).map_err(|_| UNAVAILABLE)?;
+        Ok(OsString::from_vec(path.into_bytes()).into())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = dir;
+        Err(UNAVAILABLE)
+    }
 }
 
 pub(super) struct Entry {
@@ -79,59 +95,62 @@ impl Entry {
         self.read_name(&self.name, limit)
     }
 
-    /// Stage a fresh inode before linking or renaming into an agent-writable
-    /// directory. An exclusive open and NOFOLLOW protect the temporary file.
-    pub fn install(&self, bytes: &[u8], mode: u32, replace: bool) -> io::Result<()> {
-        let preserved_mode = if replace {
-            match rustix::fs::statat(&self.parent, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(st)
-                    if rustix::fs::FileType::from_raw_mode(st.st_mode)
-                        == rustix::fs::FileType::RegularFile =>
-                {
-                    Some(u32::from(st.st_mode as u16) & 0o777)
-                }
-                Ok(_) => return Err(io::Error::other("unsupported Git publication target")),
-                Err(rustix::io::Errno::NOENT) => None,
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            None
+    pub fn open_reflog(root: &File, path: &Path, create: bool) -> Result<Option<File>> {
+        let open = || -> io::Result<File> {
+            let entry = Self::at(root, path, create)?;
+            let flags = OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC
+                | if create {
+                    OFlags::CREATE
+                } else {
+                    OFlags::empty()
+                };
+            Ok(File::from(openat(
+                &entry.parent,
+                &entry.name,
+                flags,
+                Mode::from_raw_mode(0o644),
+            )?))
         };
+        match open() {
+            Ok(file) => {
+                let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
+                if !meta.is_file() || meta.nlink() != 1 {
+                    return Err(UNAVAILABLE);
+                }
+                Ok(Some(file))
+            }
+            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
+    /// Publish a loose Git object by linking a complete read-only file.
+    pub fn install_object(&self, bytes: &[u8]) -> io::Result<()> {
         let tmp = format!(".octos-{}.tmp", octos_core::ui_protocol::TurnId::new().0);
         let mut f = File::from(openat(
             &self.parent,
             tmp.as_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(mode as rustix::fs::RawMode),
+            Mode::from_raw_mode(0o444),
         )?);
         let result = (|| {
             f.write_all(bytes)?;
-            if let Some(previous) = preserved_mode {
-                f.set_permissions(std::fs::Permissions::from_mode(previous))?;
-            }
             f.sync_all()?;
-            if replace {
-                renameat(&self.parent, tmp.as_str(), &self.parent, &self.name)?;
-            } else {
-                linkat(
-                    &self.parent,
-                    tmp.as_str(),
-                    &self.parent,
-                    &self.name,
-                    AtFlags::empty(),
-                )?;
-            }
+            linkat(
+                &self.parent,
+                tmp.as_str(),
+                &self.parent,
+                &self.name,
+                AtFlags::empty(),
+            )?;
             self.parent.sync_all()
         })();
         let _ = unlinkat(&self.parent, tmp.as_str(), AtFlags::empty());
         result
-    }
-
-    pub fn release(&self, token: &[u8]) {
-        if self.read(256).is_ok_and(|(v, _)| v == token) {
-            let _ = unlinkat(&self.parent, &self.name, AtFlags::empty());
-            let _ = self.parent.sync_all();
-        }
     }
 }
 

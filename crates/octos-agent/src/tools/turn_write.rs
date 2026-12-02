@@ -149,7 +149,10 @@ impl<'a> TurnWriter<'a> {
 
     pub(super) async fn remove(&self) -> io::Result<()> {
         if self.mutate(None, None).await?.is_none() {
-            tokio::fs::remove_file(self.path).await?;
+            let path = self.path.to_owned();
+            super::spawn_file_write(move || std::fs::remove_file(path))
+                .await
+                .map_err(io::Error::other)??;
         }
         Ok(())
     }
@@ -188,11 +191,9 @@ impl<'a> TurnWriter<'a> {
                 rel.to_owned(),
                 content.map(str::to_owned),
             );
-            tokio::task::spawn_blocking(move || {
-                mutate_confined(&root, &rel, content.as_deref(), epoch)
-            })
-            .await
-            .map_err(io::Error::other)??
+            super::spawn_file_write(move || mutate_confined(&root, &rel, content.as_deref(), epoch))
+                .await
+                .map_err(io::Error::other)??
         };
         #[cfg(not(unix))]
         let observation: Option<WriteObservation> = {

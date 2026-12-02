@@ -538,8 +538,7 @@ impl WriteFileTool {
             {
                 Ok(super::CheckedWrite::Written) => {}
                 Ok(super::CheckedWrite::EpochChanged { found }) => {
-                    // The inode we were authorized against is gone;
-                    // forget the now-invalid coverage and refuse.
+                    // The authorized file changed. Clear its read coverage.
                     if let Some(session) =
                         ctx.parent_session_key.as_deref().filter(|s| !s.is_empty())
                     {

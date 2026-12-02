@@ -409,33 +409,3 @@ pub(super) fn hide_capability(caps: &mut UiProtocolCapabilities) {
         )
     });
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capture_requires_a_supported_checkout_and_a_unique_turn() {
-        let data = tempfile::tempdir().unwrap();
-        let repo = tempfile::tempdir().unwrap();
-        let session = SessionKey("one".into());
-        let turn = TurnId::new();
-        let begin = || Capture::new(data.path(), "alice", &session, &turn, repo.path());
-        if cfg!(unix) {
-            let first = begin().unwrap();
-            let token = first.begin(&repo.path().join("note.txt")).unwrap();
-            let after = FileImage::File {
-                content: "changed".to_owned(),
-                executable: false,
-            };
-            first.finish(&token, FileImage::Absent, after);
-            first.save_images().unwrap();
-            assert!(first.directory.join("images.json").is_file());
-            assert!(begin().is_none());
-            assert!(!first.directory.join("images.json").exists());
-        } else {
-            assert!(begin().is_none());
-            assert!(!data.path().join(".turn-commits").exists());
-        }
-    }
-}

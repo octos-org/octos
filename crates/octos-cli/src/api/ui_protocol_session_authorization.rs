@@ -1,5 +1,6 @@
 //! Ownership and session-manager guards shared by authenticated follow-up operations.
 use super::*;
+use crate::api::workspace_registry::preflight_session_record;
 
 /// Authorize an existing-session follow-up and resolve its authoritative store.
 /// UPCR-2026-RC81B9296: ownership and existence precede permission reads/writes.
@@ -10,22 +11,6 @@ pub(super) struct AuthorizedExistingSession {
     // Hold the authoritative manager through the follow-up read/write so a
     // concurrent DELETE cannot tombstone and clear between the check and SET.
     pub(super) _sessions_guard: tokio::sync::OwnedMutexGuard<octos_bus::SessionManager>,
-}
-
-fn preflight_session_record(data_dir: &Path, session_id: &SessionKey) -> Result<(), RpcError> {
-    match octos_bus::SessionManager::session_was_deleted_in_data_dir(data_dir, session_id) {
-        Ok(true) => return Err(RpcError::unknown_session(session_id.0.clone())),
-        Ok(false) => {}
-        Err(_) => {
-            return Err(runtime_unavailable_error(
-                "Session storage is unavailable; please retry",
-            ));
-        }
-    }
-    if !octos_bus::SessionManager::session_known_in_data_dir(data_dir, session_id) {
-        return Err(RpcError::unknown_session(session_id.0.clone()));
-    }
-    Ok(())
 }
 
 async fn authorize_with_session_manager(

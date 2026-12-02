@@ -24912,7 +24912,8 @@ async fn open_session_result_with_mode(
             .await
         {
             Ok(runtime) => {
-                commit_writable = turn_commit::writable(state, &params.session_id, &runtime);
+                commit_writable = permissions.file_access.allows_write()
+                    && turn_commit::writable(state, &params.session_id, &runtime);
                 // Per-project ledger isolation (#1666): registered BEFORE the
                 // `replay_after_with_head` below, so this open replays (and
                 // this session's turns later append) under the per-cwd

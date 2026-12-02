@@ -2,15 +2,16 @@
 //! The workspace object database is a read-only alternate for these commands.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, Write};
+use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::super::{PrivateGitDir, ProjectHead, is_object_id};
-use super::files::{directory, identity, maybe_read};
+use super::config::GitConfig;
+use super::files::{directory, maybe_read};
 use super::{FileImage, Images, Result, UNAVAILABLE};
 
 pub(super) const STALE: &str = "turn_commit_stale";
@@ -19,8 +20,6 @@ const PATCH_LIMIT: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub(super) struct Binding {
-    root: (u64, u64),
-    git: (u64, u64),
     pub branch: String,
     pub head: String,
 }
@@ -35,19 +34,20 @@ pub(super) struct Repository {
     pub objects: PathBuf,
     source_objects: PathBuf,
     private_worktree: PathBuf,
-    index_mode: u32,
 }
-
-pub(super) type Entries = BTreeMap<String, (Option<String>, Option<String>)>;
 
 pub(super) struct Candidate {
     pub tree: String,
     pub files: Vec<Value>,
-    pub entries: Entries,
-    pub identity: (String, String),
+    pub config: GitConfig,
 }
 
-fn run(mut cmd: Command, args: &[&str], input: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn run(
+    mut cmd: Command,
+    args: &[&str],
+    input: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<u8>> {
     if let Some(input) = input {
         let mut file = tempfile::tempfile_in(cmd.get_current_dir().ok_or(UNAVAILABLE)?)
             .map_err(|_| UNAVAILABLE)?;
@@ -58,38 +58,40 @@ fn run(mut cmd: Command, args: &[&str], input: Option<&[u8]>, limit: usize) -> R
     } else {
         cmd.stdin(Stdio::null());
     }
+    cmd.args(args);
+    read_child(cmd, move |stdout, _| {
+        let mut bytes = Vec::new();
+        stdout
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| UNAVAILABLE)?;
+        (bytes.len() <= limit).then_some(bytes).ok_or(UNAVAILABLE)
+    })
+}
+
+fn read_child<T: Send + 'static>(
+    mut cmd: Command,
+    read: impl FnOnce(ChildStdout, Option<ChildStdin>) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let mut child = cmd
-        .args(args)
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|_| UNAVAILABLE)?;
-    let mut output = child
-        .stdout
-        .take()
-        .ok_or(UNAVAILABLE)?
-        .take(limit as u64 + 1);
-    // A broken pack or stalled repository filesystem must not park a Code
-    // session indefinitely. Drain the bounded pipe while the watchdog owns
-    // the child, including when it closes stdout before exiting.
+    let stdout = child.stdout.take().ok_or(UNAVAILABLE)?;
+    let stdin = child.stdin.take();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let read = output.read_to_end(&mut bytes).map(|_| bytes);
-        let _ = tx.send(read);
+        let _ = tx.send(read(stdout, stdin));
     });
     let result = (|| {
-        let bytes = rx
+        let output = rx
             .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .map_err(|_| UNAVAILABLE)?
             .map_err(|_| UNAVAILABLE)?;
-        if bytes.len() > limit {
-            return Err(UNAVAILABLE);
-        }
         loop {
             if let Some(status) = child.try_wait().map_err(|_| UNAVAILABLE)? {
-                return status.success().then_some(bytes).ok_or(UNAVAILABLE);
+                return Ok((output, status.success()));
             }
             if std::time::Instant::now() >= deadline {
                 return Err(UNAVAILABLE);
@@ -97,11 +99,16 @@ fn run(mut cmd: Command, args: &[&str], input: Option<&[u8]>, limit: usize) -> R
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+    match result {
+        Ok((output, success)) => {
+            output.and_then(|value| success.then_some(value).ok_or(UNAVAILABLE))
+        }
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
     }
-    result
 }
 
 impl Repository {
@@ -168,8 +175,6 @@ impl Repository {
         }
         let tip = read_tip(&git, branch)?.ok_or(UNAVAILABLE)?;
         let binding = Binding {
-            root: identity(&work)?,
-            git: identity(&git)?,
             branch: branch.to_owned(),
             head: tip.clone(),
         };
@@ -188,8 +193,7 @@ impl Repository {
         if executable.starts_with(workspace) {
             return Err(UNAVAILABLE);
         }
-        let (raw, index_mode) =
-            maybe_read(&git, Path::new("index"), INDEX_LIMIT)?.ok_or(UNAVAILABLE)?;
+        let (raw, _) = maybe_read(&git, Path::new("index"), INDEX_LIMIT)?.ok_or(UNAVAILABLE)?;
         let index = private.dir.path().join("working-index");
         fs::write(&index, &raw).map_err(|_| UNAVAILABLE)?;
         let objects = private.dir.path().join("objects");
@@ -210,7 +214,6 @@ impl Repository {
             objects,
             source_objects,
             private_worktree,
-            index_mode,
         };
         run(
             repo.command(&repo.index),
@@ -230,11 +233,7 @@ impl Repository {
         Ok(repo)
     }
 
-    pub fn index_mode(&self) -> u32 {
-        self.index_mode
-    }
-
-    fn command(&self, index: &Path) -> Command {
+    pub(super) fn command(&self, index: &Path) -> Command {
         let mut cmd = self.private.command_with_git(&self.executable);
         cmd.current_dir(&self.private_worktree)
             .env("GIT_WORK_TREE", &self.private_worktree)
@@ -254,119 +253,6 @@ impl Repository {
             .map_err(|_| UNAVAILABLE)?
             .trim_end();
         is_object_id(oid).then(|| oid.to_owned()).ok_or(UNAVAILABLE)
-    }
-
-    // Parse data only, with Git's own quoting rules and includes disabled.
-    // Unknown includes could change identity, encoding, filters or signing.
-    fn identity_config(&self) -> Result<(String, String)> {
-        let mut config = BTreeMap::new();
-        let mut inputs = Vec::new();
-        let mut global = Vec::new();
-        let xdg = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|p| p.join(".config")));
-        if let Some(xdg) = xdg {
-            let attrs = xdg.join("git/attributes");
-            if attrs.exists() && fs::metadata(&attrs).map_err(|_| UNAVAILABLE)?.len() != 0 {
-                return Err(UNAVAILABLE);
-            }
-            global.push(xdg.join("git/config"));
-        }
-        if let Some(home) = dirs::home_dir() {
-            global.push(home.join(".gitconfig"));
-        }
-        let mut system = self.command(&self.index);
-        system.env_remove("GIT_CONFIG_NOSYSTEM");
-        let system = run(system, &["var", "GIT_CONFIG_SYSTEM"], None, 4096)?;
-        let system = Path::new(
-            std::str::from_utf8(&system)
-                .map_err(|_| UNAVAILABLE)?
-                .trim_end(),
-        );
-        if !system.is_absolute() {
-            return Err(UNAVAILABLE);
-        }
-        global.insert(0, system.to_path_buf());
-        for path in global {
-            match File::open(path) {
-                Ok(file) => {
-                    let mut bytes = Vec::new();
-                    file.take(1024 * 1024 + 1)
-                        .read_to_end(&mut bytes)
-                        .map_err(|_| UNAVAILABLE)?;
-                    if bytes.len() > 1024 * 1024 {
-                        return Err(UNAVAILABLE);
-                    }
-                    inputs.push(bytes);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(UNAVAILABLE),
-            }
-        }
-        inputs.push(
-            maybe_read(&self.git, Path::new("config"), 1024 * 1024)?
-                .ok_or(UNAVAILABLE)?
-                .0,
-        );
-        for bytes in inputs {
-            let fields = run(
-                self.command(&self.index),
-                &["config", "--null", "--no-includes", "--file", "-", "--list"],
-                Some(&bytes),
-                2 * 1024 * 1024,
-            )?;
-            for field in std::str::from_utf8(&fields)
-                .map_err(|_| UNAVAILABLE)?
-                .split_terminator('\0')
-            {
-                let (k, v) = field.split_once('\n').unwrap_or((field, "true"));
-                let k = k.to_ascii_lowercase();
-                if k.starts_with("include.") || k.starts_with("includeif.") {
-                    return Err(UNAVAILABLE);
-                }
-                config.insert(k, v.to_owned());
-            }
-        }
-        for k in [
-            "commit.gpgsign",
-            "core.autocrlf",
-            "core.sparsecheckout",
-            "core.splitindex",
-            "core.bare",
-        ] {
-            if config.get(k).is_some_and(|v| {
-                !matches!(
-                    v.to_ascii_lowercase().as_str(),
-                    "false" | "off" | "no" | "0"
-                )
-            }) {
-                return Err(UNAVAILABLE);
-            }
-        }
-        if config.get("core.filemode").is_some_and(|v| {
-            !matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
-        }) || config.contains_key("core.attributesfile")
-            || config.contains_key("core.worktree")
-            || config
-                .keys()
-                .any(|k| k.starts_with("extensions.") && k != "extensions.objectformat")
-        {
-            return Err(UNAVAILABLE);
-        }
-        let ident = |key: &str| {
-            config
-                .get(key)
-                .filter(|v| {
-                    !v.trim().is_empty()
-                        && v.len() <= 1024
-                        && !v.contains(['<', '>'])
-                        && !v.chars().any(char::is_control)
-                })
-                .cloned()
-                .ok_or("turn_commit_identity_missing")
-        };
-        Ok((ident("user.name")?, ident("user.email")?))
     }
 
     fn entry(&self, image: &FileImage) -> Result<Option<String>> {
@@ -450,11 +336,12 @@ impl Repository {
     }
 
     pub fn candidate(&self, images: &Images) -> Result<Candidate> {
-        let identity = self.identity_config()?;
+        let config = self.config()?;
         let branch_index = self.private.dir.path().join("branch-index");
         let head = &self.binding.head;
         run(self.command(&branch_index), &["read-tree", head], None, 0)?;
-        let mut entries = Entries::new();
+        let index_rows = self.index_rows(&self.index)?;
+        let staged = index_entries(&index_rows)?;
         let mut edits = Vec::new();
         let mut names = BTreeSet::new();
         for (p, (before, after)) in images {
@@ -482,9 +369,6 @@ impl Repository {
                     .expect("Git entry contains mode and object ID");
                 format!("{mode} blob {id}\t{path}\0")
             });
-            if parent != expected.as_bytes() {
-                return Err(STALE);
-            }
             let disk = maybe_read(&self.work, p, 256 * 1024)?;
             let matches = match (after, disk) {
                 (FileImage::Absent, None) => true,
@@ -497,12 +381,15 @@ impl Repository {
                 ) => content.as_bytes() == bytes && *executable == (mode & 0o100 != 0),
                 _ => false,
             };
-            if !matches {
+            let index_entry = before.as_ref().map(|entry| format!("H {entry} 0"));
+            if parent != expected.as_bytes()
+                || !matches
+                || staged.get(path.as_bytes()).copied() != index_entry.as_deref().map(str::as_bytes)
+            {
                 return Err(STALE);
             }
             let next = self.entry(after)?;
             append_index_entry(&mut edits, path, next.as_deref(), head.len());
-            entries.insert(path.to_owned(), (before, next));
             names.insert(path);
         }
         if names.is_empty() {
@@ -514,7 +401,6 @@ impl Repository {
             Some(&edits),
             0,
         )?;
-        self.advance_index(&entries, false)?;
         let tree = self.oid(&["write-tree"], &branch_index, None)?;
         let changed = run(
             self.command(&branch_index),
@@ -535,6 +421,15 @@ impl Repository {
         {
             return Err(STALE);
         }
+        // Git's two-tree merge rejects overlapping staged changes, including
+        // directory/file conflicts. Use only the private index during review.
+        run(
+            self.command(&self.index),
+            &["read-tree", "-i", "-m", head, &tree],
+            None,
+            0,
+        )
+        .map_err(|_| STALE)?;
         let mut files = Vec::new();
         let mut left = PATCH_LIMIT;
         for path in names {
@@ -569,57 +464,12 @@ impl Repository {
         Ok(Candidate {
             tree,
             files,
-            entries,
-            identity,
+            config,
         })
     }
 
-    /// Advance only entries still at the reviewed parent version. During
-    /// recovery they may already match the committed version. Rebuilding from
-    /// the *latest* index retains unrelated staging, even across restart.
-    pub fn advance_index(&self, entries: &Entries, recovering: bool) -> Result<Option<Vec<u8>>> {
-        let rows = self.index_rows(&self.index)?;
-        let mut old = index_entries(&rows)?;
-        let mut edits = Vec::new();
-        for (path, (before, after)) in entries {
-            let actual = old.remove(path.as_bytes());
-            let expected = |e: &Option<String>| e.as_ref().map(|entry| format!("H {entry} 0"));
-            if recovering && actual == expected(after).as_deref().map(str::as_bytes) {
-                continue;
-            }
-            if actual != expected(before).as_deref().map(str::as_bytes) {
-                return Err(STALE);
-            }
-            append_index_entry(&mut edits, path, after.as_deref(), self.binding.head.len());
-        }
-        if edits.is_empty() {
-            return Ok(None);
-        }
-        let dest = self.private.dir.path().join("updated-index");
-        fs::copy(&self.index, &dest).map_err(|_| UNAVAILABLE)?;
-        run(
-            self.command(&dest),
-            &["update-index", "-z", "--index-info"],
-            Some(&edits),
-            0,
-        )?;
-        let new = self.index_rows(&dest)?;
-        let mut new = index_entries(&new)?;
-        for (path, (_, after)) in entries {
-            let expected = after.as_ref().map(|entry| format!("H {entry} 0"));
-            if new.remove(path.as_bytes()) != expected.as_deref().map(str::as_bytes) {
-                return Err(STALE);
-            }
-        }
-        // A directory/file collision could implicitly remove a different path.
-        if old != new {
-            return Err(STALE);
-        }
-        fs::read(dest).map(Some).map_err(|_| UNAVAILABLE)
-    }
-
     pub fn make_commit(&self, candidate: &Candidate, message: &str) -> Result<String> {
-        let (name, email) = &candidate.identity;
+        let GitConfig { name, email, .. } = &candidate.config;
         let mut command = self.command(&self.index);
         let date = format!("@{} +0000", chrono::Utc::now().timestamp());
         for k in ["AUTHOR", "COMMITTER"] {
@@ -638,6 +488,120 @@ impl Repository {
             .map_err(|_| UNAVAILABLE)?
             .trim_end();
         is_object_id(id).then(|| id.to_owned()).ok_or(UNAVAILABLE)
+    }
+
+    /// Give Git only the destination ref directory. Its configuration, hooks,
+    /// and object lookup still come from the private Git directory. Git appends
+    /// to the real reflogs through pinned ordinary files.
+    pub fn update_ref(
+        &self,
+        branch: &str,
+        commit: &str,
+        expected: &str,
+        message: &str,
+        config: &GitConfig,
+    ) -> Result<()> {
+        let reference = format!("refs/heads/{branch}");
+        let entry = super::files::Entry::at(&self.git, Path::new(&reference), true)
+            .map_err(|_| UNAVAILABLE)?;
+        let private = self.private.dir.path();
+        let parent = Path::new(&reference).parent().ok_or(UNAVAILABLE)?;
+        fs::remove_dir_all(private.join("refs/heads")).map_err(|_| UNAVAILABLE)?;
+        let link = private.join(parent);
+        fs::create_dir_all(link.parent().ok_or(UNAVAILABLE)?).map_err(|_| UNAVAILABLE)?;
+        std::os::unix::fs::symlink(super::files::file_path(&entry.parent)?, link)
+            .map_err(|_| UNAVAILABLE)?;
+        // Git reads packed refs as data from the private directory. Once it
+        // holds the loose ref lock, compare this snapshot with the live file
+        // in case a concurrent pack-refs pruned a newly updated loose ref.
+        let packed = maybe_read(&self.git, Path::new("packed-refs"), 16 * 1024 * 1024)?;
+        if let Some((bytes, _)) = &packed {
+            fs::write(private.join("packed-refs"), bytes).map_err(|_| UNAVAILABLE)?;
+        }
+        let mut logs = Vec::new();
+        let branch_log = Path::new("logs").join(&reference);
+        let mut paths = vec![branch_log.as_path()];
+        if branch == self.binding.branch {
+            paths.push(Path::new("logs/HEAD"));
+        }
+        for path in paths {
+            if let Some(log) =
+                super::files::Entry::open_reflog(&self.git, path, config.create_reflogs)?
+            {
+                let link = private.join(path);
+                fs::create_dir_all(link.parent().ok_or(UNAVAILABLE)?).map_err(|_| UNAVAILABLE)?;
+                std::os::unix::fs::symlink(super::files::file_path(&log)?, link)
+                    .map_err(|_| UNAVAILABLE)?;
+                logs.push(log);
+            }
+        }
+        let mut command = self.command(&self.index);
+        command
+            .env("GIT_COMMITTER_NAME", &config.name)
+            .env("GIT_COMMITTER_EMAIL", &config.email);
+        let reason = format!(
+            "commit: {}",
+            message.trim().lines().next().unwrap_or_default()
+        );
+        let git = self.git.try_clone().map_err(|_| UNAVAILABLE)?;
+        let checked_out = self.binding.branch.clone();
+        let update = format!("update {reference} {commit} {expected}\nprepare\n");
+        command
+            .args(["update-ref", "--no-deref", "-m", &reason, "--stdin"])
+            .stdin(Stdio::piped());
+        let updated = read_child(command, move |stdout, stdin| {
+            let mut stdin = stdin.ok_or(UNAVAILABLE)?;
+            stdin
+                .write_all(update.as_bytes())
+                .map_err(|_| UNAVAILABLE)?;
+            let mut reply = String::new();
+            let mut output = BufReader::new(stdout);
+            output.read_line(&mut reply).map_err(|_| UNAVAILABLE)?;
+            if reply != "prepare: ok\n" {
+                return Err(UNAVAILABLE);
+            }
+            if !is_checked_out(&git, &checked_out)?
+                || maybe_read(&git, Path::new("packed-refs"), 16 * 1024 * 1024)? != packed
+            {
+                // EOF aborts the prepared Git transaction and releases the ref lock.
+                return Err(STALE);
+            }
+            stdin.write_all(b"commit\n").map_err(|_| UNAVAILABLE)?;
+            drop(stdin);
+            reply.clear();
+            output.read_line(&mut reply).map_err(|_| UNAVAILABLE)?;
+            (reply == "commit: ok\n").then_some(()).ok_or(UNAVAILABLE)
+        });
+        match updated {
+            Ok(_) => Ok(()),
+            Err(STALE) => Err(STALE),
+            Err(_) => match self.tip(branch)? {
+                Some(tip) if tip == commit => Ok(()),
+                Some(_) if expected.bytes().all(|b| b == b'0') => Err("turn_commit_branch_exists"),
+                tip if tip.as_deref() != Some(expected) && !expected.bytes().all(|b| b == b'0') => {
+                    Err(STALE)
+                }
+                _ => Err(UNAVAILABLE),
+            },
+        }
+    }
+
+    pub fn is_checked_out(&self, branch: &str) -> Result<bool> {
+        is_checked_out(&self.git, branch)
+    }
+
+    pub fn update_index(&self, old: &str, new: &str) -> Result<()> {
+        let index = super::files::file_path(&self.git)?.join("index");
+        // read-tree locks the live index itself. Its two-tree merge retains
+        // unrelated staging and refuses a competing edit to a reviewed path.
+        run(
+            self.command(&index),
+            &["read-tree", "-i", "-m", old, new],
+            None,
+            0,
+        )
+        .map(|_| ())
+        .map_err(|_| UNAVAILABLE)
     }
 
     pub fn tip(&self, branch: &str) -> Result<Option<String>> {
@@ -662,19 +626,6 @@ fn index_entries(rows: &[u8]) -> Result<BTreeMap<&[u8], &[u8]>> {
         }
     }
     Ok(entries)
-}
-
-impl Binding {
-    pub fn git_directory(&self, workspace: &Path) -> Result<File> {
-        let git = directory(&workspace.join(".git"))?;
-        if identity(&directory(workspace)?)? != self.root || identity(&git)? != self.git {
-            return Err(STALE);
-        }
-        Ok(git)
-    }
-    pub fn same_repository(&self, other: &Self) -> bool {
-        self.root == other.root && self.git == other.git
-    }
 }
 
 impl Repository {
@@ -740,6 +691,13 @@ fn append_index_entry(buffer: &mut Vec<u8>, path: &str, entry: Option<&str>, has
         write!(buffer, "0 {}", "0".repeat(hash_length)).expect("write to Vec")
     }
     write!(buffer, "\t{path}\0").expect("write to Vec");
+}
+
+fn is_checked_out(git: &File, branch: &str) -> Result<bool> {
+    let head = maybe_read(git, Path::new("HEAD"), 1024)?
+        .ok_or(UNAVAILABLE)?
+        .0;
+    Ok(head.trim_ascii_end() == format!("ref: refs/heads/{branch}").as_bytes())
 }
 
 fn read_tip(git: &File, branch: &str) -> Result<Option<String>> {

@@ -14,6 +14,8 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 const UNAVAILABLE: &str = "turn_commit_unavailable";
 #[cfg(unix)]
+mod config;
+#[cfg(unix)]
 mod files;
 #[cfg(unix)]
 mod repository;
