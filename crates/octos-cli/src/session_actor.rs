@@ -1,5 +1,8 @@
-//! Session actor: per-session tokio task that owns tools and processes messages. Per-session
-//! ownership avoids the `set_context()` race where shared tools routed to the wrong chat.
+//! Session actor: per-session tokio task that owns tools and processes messages.
+//!
+//! Replaces the spawn-per-message model in the gateway, eliminating the
+//! `set_context()` race condition where shared tools could route messages
+//! to the wrong chat.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -114,8 +117,11 @@ pub(crate) struct SpawnParams<'a> {
     system_prompt_override: Option<String>,
     sender_user_id: Option<String>,
     ticket: Arc<ConstructionTicket>,
-    /// Resolved dispatch profile: the authoritative owning tenant. Not the factory's `profile_id`
-    /// (`None` on the current-profile gateway); falls back to the current gateway profile.
+    /// Resolved DISPATCH profile = the authoritative owning tenant for this
+    /// actor (#1377 codex P1.2). NOT the top-level factory's `profile_id`,
+    /// which is `None` for the current-profile gateway — `resolve_dispatch_
+    /// profile_id` falls back to the current gateway profile, so this is
+    /// `Some(profile)` on a single-profile deploy (e.g. the dspfac fleet).
     tenant_id: Option<String>,
 }
 
@@ -161,8 +167,11 @@ pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 1800;
 /// Maximum concurrent overflow tasks per session.
 const MAX_OVERFLOW_TASKS: u32 = 5;
 
-/// How often a token-producing turn re-stamps its in-flight marker. Well under
-/// `IN_FLIGHT_STALE_AFTER_MS` so one missed beat never marks a live turn abandoned.
+/// #2003 — how often a running turn re-stamps its in-flight marker, gated on
+/// the turn actually producing tokens. Comfortably under
+/// `IN_FLIGHT_STALE_AFTER_MS` (30 min) so a producing turn is never a single
+/// missed beat away from being judged abandoned, while being far too coarse to
+/// matter for contention.
 const IN_FLIGHT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Abort a spawned task when this guard drops, so a helper task cannot outlive
@@ -190,8 +199,11 @@ const BACKGROUND_RESULT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound live outbound fanout so persistence never waits indefinitely on a slow channel.
 const BACKGROUND_RESULT_FANOUT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Debounce window for adaptive-router failover pushes: at most one line per window, so a thrashing
-/// router can't spam the bus while real failovers still surface within seconds.
+/// Wave-4 B3.4 — debounce window for adaptive-router failover push messages.
+/// At most one failover line lands on the channel per window so a thrashing
+/// router does not spam the bus. Short enough that fallback-to-tertiary or
+/// recovery-to-primary inside an incident still surface within a few
+/// seconds; long enough to absorb back-to-back retries on the same lane.
 const FAILOVER_PUSH_DEBOUNCE: Duration = Duration::from_secs(5);
 
 // ── Peer inbox registry (#436) ─────────────────────────────────────────────
@@ -201,8 +213,11 @@ const FAILOVER_PUSH_DEBOUNCE: Duration = Duration::from_secs(5);
 /// `Arc` and lock independently.
 type PeerInboxMap = Arc<StdMutex<HashMap<String, mpsc::Sender<ActorMessage>>>>;
 
-/// Global map `"{profile_id}:peer:{slug}"` → inbox sender for running peer sessions; read by
-/// [`PeerSendInputTool`] to deliver cross-session messages. Removed on session death/deletion.
+/// Global registry mapping `"{profile_id}:peer:{slug}"` → inbox sender for
+/// running peer sessions. Populated by [`ActorRegistry::dispatch`] when a
+/// peer session actor spawns; removed on session death / deletion. The
+/// [`PeerSendInputTool`] callback reads this to deliver cross-session
+/// messages without a TUI round-trip.
 static PEER_INBOX_REGISTRY: OnceLock<PeerInboxMap> = OnceLock::new();
 
 /// Get (or init) the global peer inbox registry.
@@ -221,9 +236,27 @@ const DEFAULT_CONTEXT_COMPACT_RATIO_NUMERATOR: usize = 7;
 const DEFAULT_CONTEXT_COMPACT_RATIO_DENOMINATOR: usize = 10;
 const DEFAULT_CONTEXT_COMPACT_KEEP_ITEMS: usize = 16;
 
-/// Cap on CONSECUTIVE spawn_only failure-recovery turns (distinct tasks; per-task dedup is
-/// separate). Reset on a user turn; applied in [`SessionActor::admit_spawn_only_failure_recovery`].
-/// Env `OCTOS_MAX_CONSECUTIVE_RECOVERY_TURNS`, clamped to `[1, 10]` to prevent runaway loops.
+/// Maximum number of CONSECUTIVE auto-recovery turns the session actor will
+/// dispatch in response to spawn_only post-spawn failures before bailing
+/// out. The dedup-on-task-id (`recovered_tasks` HashSet) caps repeated
+/// signals from the SAME task at 1; this is a separate cap on the chain of
+/// distinct task failures (LLM retries the same broken approach with new
+/// tool_call_ids and they all fail). Reset to 0 on a user-initiated turn.
+///
+/// #2020: both caps are applied by
+/// [`SessionActor::admit_spawn_only_failure_recovery`] on the continuation
+/// queue drain — the single re-entry path — rather than by the retired
+/// `ActorMessage::RecoveryHint` handler.
+///
+/// Default 2 = the LLM gets up to two corrective rounds before the actor
+/// gives up and emits a final UI banner ("Background failure could not be
+/// recovered after N attempts"). Higher values risk runaway loops on
+/// pathological inputs; lower values short-circuit legitimate two-step
+/// recoveries (e.g. "pick a valid voice → MiniMax rate-limit on retry").
+///
+/// Configurable at runtime via `OCTOS_MAX_CONSECUTIVE_RECOVERY_TURNS`. Clamped
+/// to `[1, 10]` so a misconfigured env var cannot disable the cap or
+/// runaway the loop.
 const MAX_CONSECUTIVE_RECOVERY_TURNS: u32 = 2;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -238,8 +271,11 @@ struct PersistedSessionMessage {
 // append and fails closed, so bus persist Err always means NOT committed;
 // the old committed-but-seq-unknown case no longer exists.
 
-/// Sidecar path for a session's persisted retry-bucket state:
-/// `{data_dir}/sessions/retry_state_{sha256(key)}.json`.
+/// Review A F-015: resolve the JSON sidecar path for a session's persistent
+/// retry-bucket state. Lives under `{data_dir}/sessions/retry_state_{id}.json`
+/// where `id` is a filesystem-safe hash of the session key. A collision-free
+/// URL-safe encoding would be more correct, but SHA-256 over the raw key is
+/// stable, short, and avoids any weird characters so we prefer it.
 fn retry_state_sidecar_path(
     data_dir: &std::path::Path,
     session_key: &SessionKey,
@@ -284,8 +320,11 @@ fn verifier_flag_value_enabled(value: Option<&str>) -> bool {
     value.is_some_and(|value| matches!(value, "1" | "true" | "TRUE" | "on" | "ON"))
 }
 
-/// Load a session's persisted `LoopRetryState`; any read/parse failure yields the default (safe to
-/// reset — only cross-turn accumulation is lost).
+/// Review A F-015: read a session's persistent `LoopRetryState` from disk.
+/// Returns `LoopRetryState::default()` when the file is missing, empty,
+/// unreadable, or malformed — the schema is advisory (the state is safe to
+/// reset; the only downside is losing cross-turn accumulation for that
+/// session).
 fn load_retry_state(path: &std::path::Path) -> LoopRetryState {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return LoopRetryState::default();
@@ -451,8 +490,13 @@ fn mark_context_manager_compaction_persistence_failed(
     }
 }
 
-/// Build a per-child [`ContextManager`] by forking the parent's context (same as the AppUI path) so
-/// children inherit a sanitised parent transcript. The result is persisted for resume.
+/// Build a per-child [`ContextManager`] by forking the parent session's
+/// context (mirroring the AppUI path in
+/// `crates/octos-cli/src/api/ui_protocol.rs`). Centralises the wiring so
+/// `SessionActor`-spawned children and AppUI-spawned children both
+/// inherit a sanitised slice of the parent transcript instead of starting
+/// from an ad-hoc empty context. The returned manager is also persisted
+/// so resume-from-disk sees the forked state.
 fn build_forked_child_context_for_session_actor(
     parent_manager: &Arc<StdMutex<ContextManager>>,
     parent_data_dir: &Path,
@@ -494,8 +538,20 @@ fn build_forked_child_context_for_session_actor(
     (child_session_key, child_manager)
 }
 
-/// Build a [`ChildPromptContextManagerFactory`] for [`octos_agent::DelegateTool`] that forks the
-/// parent context per child, like SpawnTool. `None` means the parent has no managed context.
+/// #1020 / M17-B — Build a [`ChildPromptContextManagerFactory`] suitable
+/// for [`octos_agent::DelegateTool`] that snapshots the parent's
+/// `ContextManager` per child via [`build_forked_child_context_for_session_actor`].
+///
+/// Mirrors the SpawnTool factory wiring at
+/// `session_actor.rs:2704` so delegated children inherit the same
+/// sanitised parent transcript fork — without this, `delegate_task`
+/// children silently start from an ad-hoc empty context and the
+/// audit-trail diverges from the AppUI / SpawnTool paths.
+///
+/// Returning `None` from the factory keeps legacy callers (no managed
+/// `ContextManager` for the parent) on the un-managed code path; the
+/// child surfaces this absence via the existing `external_context_*`
+/// markers downstream rather than panicking.
 pub(crate) fn build_session_actor_delegate_tool_factory(
     parent_manager: Arc<StdMutex<ContextManager>>,
     parent_data_dir: PathBuf,
@@ -557,6 +613,10 @@ async fn persist_user_row(
     client_message_id: Option<&str>,
     summary_from: Option<&str>,
 ) -> (Option<usize>, chrono::DateTime<chrono::Utc>) {
+    // When the inbound carries a cmid, build the user message via the
+    // typed constructor — `user_with_cmid` requires the `ClientMessageId`
+    // argument so the cmid cannot be silently dropped. `thread_id` stays
+    // `None` here because `add_message_with_seq` runs its own derivation.
     let mut user_msg = match client_message_id {
         Some(cmid) if !cmid.is_empty() => {
             Message::user_with_cmid(content, octos_core::ClientMessageId::new(cmid))
@@ -776,9 +836,15 @@ impl PromptContextManager for SessionActorPromptContextBridge {
                 .any(|(left, right)| !prompt_message_matches(left, right));
         *messages = frame.messages;
         if let Some(system) = runtime_system {
-            // Merge into a leading System message: `normalize_system_messages` already ran
-            // upstream, so extra System messages would reach the provider unmerged (Anthropic
-            // rejects them).
+            // Merge in place when the frame leads with a System (legacy
+            // guard — compaction summaries now render as protected User
+            // rows). `normalize_system_messages` runs BEFORE this bridge
+            // in the agent loop (`loop_compaction.rs:35`), so
+            // multi-System payloads produced here would reach the
+            // provider unmerged. Anthropic in particular rejects them
+            // outright. See the AppUI analogue in
+            // `api::ui_protocol_transport::AppUiPromptContextBridge::prepare_prompt`
+            // for the rationale.
             match messages.first_mut() {
                 Some(first) if first.role == MessageRole::System => {
                     let existing = std::mem::take(&mut first.content);
@@ -866,8 +932,15 @@ fn text_outbound(
     }
 }
 
-/// Pick a `thread_id` for an Assistant row with none supplied: the most recent User's, else a fresh
-/// UUIDv7. Only for foreground turns on linear single-channel transcripts (one user at a time).
+/// PR F (M8.10): pick a `thread_id` for an Assistant row when the caller
+/// didn't supply one and we want to honor the new-write fail-closed split.
+/// Walks `history` backwards for the most-recent User; falls back to a
+/// freshly-synthesized UUIDv7 (mirrors the legacy synthesizer's
+/// `synth_{seq}` shape but with temporal ordering).
+///
+/// Use ONLY for foreground turns on linear single-channel transcripts
+/// (CLI / telegram / discord) — these never have the concurrent-sibling
+/// problem #649 documented (one user at a time on the wire).
 fn fallback_thread_id_for_assistant(history: &[Message]) -> String {
     history
         .iter()
@@ -891,9 +964,30 @@ async fn persist_assistant_message(
     media: Vec<String>,
     thread_id: Option<String>,
 ) -> Option<PersistedSessionMessage> {
-    // Pre-stamp `thread_id` before persisting: the fallback derivation picks the most recent user,
-    // which is wrong for late background results. Callers must supply it for Assistant rows; only
-    // linear single-channel foreground turns may derive it from the latest user.
+    // PR A: prefer the typed constructor when the originating thread is
+    // known so the type system rejects a future regression that drops the
+    // pre-stamp. `assistant_with_thread` is the structural fix Codex's
+    // critique called out for the M8.10 thread-binding bug class
+    // (#649 → #664 → #673 → #680 → #738 → #740).
+    //
+    // M8.10 follow-up (#649): pre-stamp `thread_id` BEFORE handing the
+    // message to the canonical persist helper. `add_message_with_seq`'s
+    // derivation falls back to "most recent user in history" — for a
+    // late-arriving background result that's the WRONG user (a later turn
+    // that happened after the originating one). When the caller knows the
+    // originating turn (background results carry `originating_thread_id`
+    // through `BackgroundResultPayload`), passing it here pins the
+    // persisted JSONL row to the correct thread so reload pairs the
+    // assistant under the originating user bubble.
+    //
+    // PR F (M8.10): the fail-closed split in
+    // `derive_thread_id_for_new_write` means callers MUST supply
+    // `thread_id` for Assistant rows. Foreground turns on linear
+    // single-channel transcripts (CLI / telegram / discord) where the
+    // session_actor has no `client_message_id` to forward fall back to
+    // the load-style derivation here — those channels never have the
+    // concurrent-sibling problem #649 documented (one user at a time on
+    // the wire), so deriving from the most-recent user is safe.
     let thread_id = match thread_id {
         Some(tid) if !tid.is_empty() => tid,
         _ => fallback_thread_id_for_assistant(&session_handle.lock().await.session().messages),
@@ -958,8 +1052,19 @@ fn append_history_persistence_warning(content: String, error: Option<&str>) -> S
     }
 }
 
-/// Poll the session log briefly for the primary turn's assistant reply, then return fresh history,
-/// so speculative-overflow turns see the primary's answer. Gives up at the deadline.
+/// Poll the session log briefly for the primary turn's assistant reply, then
+/// return the freshest history snapshot.
+///
+/// This exists to fix a stale-history bug on the speculative-overflow path:
+/// when a user sends a follow-up while the primary turn is still running, the
+/// overflow agent used to read a snapshot taken BEFORE the primary turn
+/// started, missing the answer the primary just produced. Polling for a new
+/// assistant message lets the overflow re-use that fresh context.
+///
+/// `pre_primary_assistant_count` is the number of assistant messages observed
+/// before the primary turn began. The loop exits once the live snapshot has
+/// strictly more, or once the deadline elapses (so a slow primary never blocks
+/// the overflow indefinitely — it just runs with whatever context it has).
 async fn wait_for_primary_assistant_reply(
     session_handle: &Arc<Mutex<SessionHandle>>,
     max_history: usize,
@@ -1019,9 +1124,20 @@ fn inbound_is_recovery_turn(inbound: &InboundMessage) -> bool {
     inbound_bool_metadata(inbound, "_recovery_turn")
 }
 
-/// Runtime-synthesised inbounds (directives, not user turns): no durable user row or summary.
-/// Recovery continuations are excluded: their prompt is the only record of why the assistant
-/// re-engaged, and the model must see it next turn.
+/// Inbounds the runtime synthesised for itself, whose prompt is a directive
+/// rather than a turn the user took — so no durable user row and no session
+/// summary derived from it.
+///
+/// #2020 — a spawn_only-failure RECOVERY continuation is deliberately
+/// excluded. Unlike a goal/loop/child continuation it is not a bare
+/// directive: the recovery prompt is the only record of WHY the assistant
+/// suddenly re-engaged, and the M8.9 "Design A" constraint requires the model
+/// to see it on its next turn. The retired `ActorMessage::RecoveryHint`
+/// inbound carried no `_master_continuation` marker and so persisted by
+/// default; without this exclusion, moving recovery onto the continuation
+/// queue would have silently stopped persisting it — the turn would still
+/// run, but the transcript would show an assistant reply with no visible
+/// cause and the next turn would lose the failure context entirely.
 fn runtime_internal_inbound(inbound: &InboundMessage) -> bool {
     if inbound_is_recovery_turn(inbound) {
         return false;
@@ -1130,9 +1246,19 @@ fn runtime_inbound(
     }
 }
 
-/// Whether forced-workflow keyword detection may run: only on external user traffic. Synthetic
-/// messages contain workflow labels and would respawn the workflow they report on (unbounded loop).
-/// `origin` is the real gate; the `_completion_review` check is defense in depth.
+/// Decide whether forced-workflow keyword detection may run on this turn.
+///
+/// #1455: detection must only see EXTERNAL user traffic. Synthetic
+/// self-messages (child-completion notices, master continuations, recovery
+/// turns) embed workflow labels in their text — a deep-research completion
+/// notice always contains "Deep research" — so running detection on them
+/// respawns the workflow they report on: an unbounded feedback loop that is
+/// independent of child success/failure.
+///
+/// The `_completion_review` metadata check predates `MessageOrigin` and
+/// stays as defense in depth; `origin` is the load-bearing gate because it
+/// covers every synthetic producer by construction instead of requiring
+/// each one to opt out by flag.
 fn forced_workflow_detection_allowed(
     inbound: &InboundMessage,
     actor_channel: &str,
@@ -1329,8 +1455,18 @@ fn record_retry(reason: &'static str) {
     counter!("octos_retry_total", "reason" => reason.to_string()).increment(1);
 }
 
-/// Concatenate per-node cost rows (`structured_metadata["node_costs"]`) from all tool results for
-/// the SSE `done` event. Empty when none; the caller then omits the key to keep the legacy shape.
+/// Collect per-node cost rows from a turn's tool-result side-channel
+/// metadata into a flat array suitable for the SSE `done` event.
+///
+/// Bug 3 / W1.G4 — tools (today: `run_pipeline`) surface per-node cost
+/// rows via `ToolResult.structured_metadata` keyed under `"node_costs"`.
+/// The session actor walks every tool result and concatenates the rows so
+/// the dashboard CostBreakdown panel sees one cost row per pipeline node
+/// regardless of how many `run_pipeline` calls fired during the turn.
+///
+/// Returns an empty vector when no tool surfaced cost rows — the caller
+/// only writes the `node_costs` key on the SSE event when this is
+/// non-empty so legacy clients keep their byte-for-byte payload shape.
 fn collect_node_costs(tool_results: &[(String, serde_json::Value)]) -> Vec<serde_json::Value> {
     let mut all_node_costs: Vec<serde_json::Value> = Vec::new();
     for (_tool_call_id, meta) in tool_results {
@@ -1515,8 +1651,11 @@ async fn persist_child_session_lifecycle(
         };
         let note = child_session_terminal_note(payload, join_state.clone());
         if !has_note(&child, MessageRole::Assistant, &note) {
-            // Synthetic Assistant terminal note: derive thread_id from the child's history (or
-            // a new UUIDv7).
+            // PR F (M8.10): the child session terminal note is a
+            // synthetic Assistant row injected by the lifecycle
+            // helper. Use the linear-channel fallback to derive a
+            // thread_id from the child's history (or synthesize
+            // a UUIDv7 if the child is brand new).
             let tid = fallback_thread_id_for_assistant(&child.session().messages);
             let note_msg = Message::assistant_with_thread(note, octos_core::ThreadId::new(tid));
             child.add_message(note_msg).await?;
@@ -1534,10 +1673,13 @@ async fn persist_child_session_lifecycle(
         contract.output_files = payload.output_files.clone();
         if parent_exists { "joined" } else { "orphaned" }
     };
-    // Must use the locked path: contract writes are whole-file read-modify-write on the shared
-    // parent session, so concurrent child terminations with stale handles would erase each other
-    // (two children completing together each rewrote the parent from a stale snapshot, and the
-    // loser's terminal contract reverted to pre-terminal).
+    // Canonical locked path: a contract write is a whole-file
+    // read-modify-write, and every fanout child stamps the SHARED
+    // parent session — two children terminating together with their
+    // own stale handles silently erase each other's contract (the
+    // stuck-un-Joined race; in the terminal case the loser's contract
+    // reverted to pre-terminal). The helper holds the per-key persist
+    // lock across open→mutate→rewrite.
     let _ = octos_bus::session::upsert_child_contract_through_canonical_path(
         data_dir,
         &child_key,
@@ -1601,9 +1743,15 @@ pub(crate) use crate::pending_messages::{PendingBufferResult, PendingMessages};
 /// Shared lookup table for session-scoped background task supervisors.
 #[derive(Default, Clone)]
 pub struct SessionTaskQueryStore {
-    /// Per-session live supervisors, oldest-first. Several coexist when an earlier turn's
-    /// spawn_only worker keeps its supervisor alive; `cancel_task` must reach the one whose token
-    /// the worker polls.
+    /// Per-session list of registered supervisors, oldest-first. A session
+    /// accumulates more than one when a long-running `spawn_only` task spawned
+    /// in an earlier turn is still live (its worker holds that turn's
+    /// supervisor alive via `Arc<ToolRegistry>`) while a later turn registers a
+    /// fresh supervisor — `ToolRegistry::snapshot_excluding` builds a NEW
+    /// `TaskSupervisor` per turn. Keeping all live ones (rather than
+    /// overwriting) lets `cancel_task` reach the supervisor whose cancel token
+    /// the live worker actually polls; cancelling through a later turn's
+    /// supervisor would only fire a useless fresh token.
     supervisors: Arc<StdMutex<HashMap<String, Vec<SessionTaskQueryEntry>>>>,
 }
 
@@ -1661,8 +1809,12 @@ fn sanitize_task_for_response(
         "child_join_state": task.child_join_state,
         "child_joined_at": task.child_joined_at,
         "child_failure_action": task.child_failure_action,
-        // Optional BackgroundTask projection fields; absent values serialize as null
-        // (backward-compatible).
+        // #966 / M13-B — surface the new BackgroundTask projection
+        // fields. Each is Option-typed; absent values serialize as
+        // null, which the AppUI TaskListProjection treats as None
+        // (its fields use `#[serde(default)]`). Existing snapshots
+        // without these fields surface as null/None, so the wire
+        // shape stays backwards-compatible.
         "source": task.source,
         "role": task.role,
         "summary": task.summary,
@@ -1690,17 +1842,30 @@ fn install_gateway_task_status_sinks(
     });
 }
 
-/// Forward a supervisor `BackgroundTask` snapshot into the actor's bounded inbox. Terminal updates
-/// must not be dropped (UI would stick on `running`): on full inbox fall back to a spawned send
-/// bounded by [`BACKGROUND_RESULT_ACK_TIMEOUT`]. Non-terminal ones use `try_send`.
+/// Forward a `BackgroundTask` snapshot from the supervisor's
+/// `set_on_change` callback into the session actor's bounded inbox.
+///
+/// **Terminal updates** (`completed` / `failed` / `cancelled`) MUST NOT
+/// be dropped under inbox backpressure — dropping one leaves any SSE /
+/// UI consumer stuck on `running` (M9 review finding #6). On try_send
+/// failure the helper upgrades to a spawned `tx.send().await` bounded
+/// by [`BACKGROUND_RESULT_ACK_TIMEOUT`] so the update is durable
+/// through transient backpressure but does not pile up zombies if the
+/// actor is permanently gone.
+///
+/// **Non-terminal updates** are coalesce-friendly (the next update
+/// overwrites) and stay on the non-blocking `try_send` fast-path.
 fn forward_task_status_to_actor_inbox(
     orchestrator: &InProcessAgentOrchestrator,
     tx: &tokio::sync::mpsc::Sender<ActorMessage>,
     data_dir: &Path,
     task: &octos_agent::BackgroundTask,
 ) {
-    // Channel actor keys embed the profile (`profile:channel:chat`), so the key-derived fallback
-    // resolves it; the AppUI bare-key path passes the profile explicitly.
+    // Channel/gateway SessionActor keys carry the profile
+    // (`profile:channel:chat`), so the key-derived fallback inside
+    // `upsert_background_task_agent` resolves the right profile here; the
+    // AppUI/serve bare-key path threads its runtime profile explicitly
+    // (see `forward_task_progress_to_channel`).
     if let Err(error) = orchestrator.upsert_background_task_agent(task, None) {
         // This observer mirrors an existing source task. Report failure while
         // still forwarding that task's truthful status to its owning actor.
@@ -1762,8 +1927,11 @@ impl SessionTaskQueryStore {
     ) {
         let mut guard = self.supervisors.lock().unwrap_or_else(|e| e.into_inner());
         let entries = guard.entry(session_key.to_string()).or_default();
-        // Prune dropped supervisors, refresh an existing entry, else append to keep oldest-first
-        // order (`cancel_task` prefers the oldest, which the live worker polls).
+        // Drop entries whose supervisor has been dropped (its turn ended with
+        // no live task holding it), then dedup: if this exact supervisor is
+        // already registered, just refresh its data_dir. Otherwise append at
+        // the end so the per-session order stays oldest-first — `cancel_task`
+        // scans oldest-first to prefer the supervisor the live worker polls.
         entries.retain(|entry| entry.supervisor.strong_count() > 0);
         for entry in entries.iter_mut() {
             if let Some(existing) = entry.supervisor.upgrade() {
@@ -1779,7 +1947,11 @@ impl SessionTaskQueryStore {
         });
     }
 
-    /// Live supervisors + data dirs for `session_key`, oldest-first, pruning dropped entries.
+    /// Return every live supervisor + data dir registered for `session_key`,
+    /// oldest-first, pruning entries whose `Arc<TaskSupervisor>` has dropped
+    /// (and the session key entirely when none remain). A session has more
+    /// than one when an earlier turn's supervisor is still alive — a live
+    /// `spawn_only` worker holds it — alongside a later turn's fresh one.
     fn live_entries_for_session(&self, session_key: &str) -> Vec<(Arc<TaskSupervisor>, PathBuf)> {
         let mut guard = self.supervisors.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entries) = guard.get_mut(session_key) else {
@@ -1799,8 +1971,19 @@ impl SessionTaskQueryStore {
         live
     }
 
-    /// JSON task list for `session_key` and every reachable descendant session, following
-    /// `child_session_key` (BFS with a visited guard). Descendants inherit the parent's auth check.
+    /// Return the JSON task list for `session_key` and every reachable
+    /// descendant session. The walk follows each task's
+    /// [`octos_agent::BackgroundTask::child_session_key`] to the next
+    /// supervisor (when one is registered and still alive) so that, e.g., a
+    /// `run_pipeline` task running inside a child session shows up in its
+    /// parent's `/api/sessions/:id/tasks` view. Without this, UIs cannot
+    /// correlate the parent's rendered tool_call_id bubble with the actual
+    /// child-session task.
+    ///
+    /// Traversal is breadth-first with a `visited` guard so cycles or
+    /// duplicate child keys do not trigger redundant work. Auth/ownership
+    /// checks happen at the API layer for the parent — descendants inherit
+    /// access by virtue of being spawned from the authorized parent.
     pub fn query_json(&self, session_key: &str) -> serde_json::Value {
         serde_json::Value::Array(
             self.raw_tasks_for_session(session_key)
@@ -1810,9 +1993,16 @@ impl SessionTaskQueryStore {
         )
     }
 
-    /// Raw [`octos_agent::BackgroundTask`] snapshots (with owning `data_dir`) for `session_key` and
-    /// its descendants, so `session/open` can replay them as `task/updated` via the live emission
-    /// path.
+    /// C8 / GAP A: return the raw [`octos_agent::BackgroundTask`] snapshots for
+    /// `session_key` (and every reachable descendant session), each paired with
+    /// the owning supervisor's `data_dir` for path encoding. Mirrors
+    /// [`Self::query_json`]'s breadth-first traversal but yields the raw task
+    /// structs so the WS `session/open` handler can replay each one as a
+    /// `task/updated` event through the SAME emission path live updates use
+    /// (`background_task_to_progress_json`). A reconnecting / freshly-opening
+    /// TUI starts with an empty `session.tasks` and only applies incremental
+    /// updates, so without this replay the existing task list is invisible
+    /// until the next live transition.
     pub fn raw_tasks_for_session(
         &self,
         session_key: &str,
@@ -1882,9 +2072,12 @@ impl SessionTaskQueryStore {
     fn live_supervisors(&self) -> Vec<Arc<TaskSupervisor>> {
         let mut guard = self.supervisors.lock().unwrap_or_else(|e| e.into_inner());
         let mut alive = Vec::new();
-        // Flatten oldest-first, pruning dropped entries: the earlier (live) supervisor must be
-        // tried first so cancel fires the token the worker actually polls, not a later turn's
-        // restored copy.
+        // Flatten every session's supervisor list, oldest-first within each
+        // session, pruning dropped entries (and now-empty sessions).
+        // Oldest-first matters for `cancel_task`: when a task spawned in an
+        // earlier turn has a restored copy in a later turn's supervisor, the
+        // earlier (live) supervisor must be tried first so cancel fires the
+        // token the worker is actually polling.
         guard.retain(|_, entries| {
             entries.retain(|entry| match entry.supervisor.upgrade() {
                 Some(supervisor) => {
@@ -1898,8 +2091,18 @@ impl SessionTaskQueryStore {
         alive
     }
 
-    /// Mark the parent task owning `child_session_key` as failed (e.g. child refused resume because
-    /// its worktree vanished), so it isn't stuck `Running`. Returns whether a task was updated.
+    /// M8 fix-first item 8 (gap 3): mark the parent task that owns a
+    /// child session as failed.
+    ///
+    /// When a child session refuses to resume because its worktree has
+    /// disappeared, the in-memory transcript is cleared as a safety floor
+    /// (M8.6 fix-first item 3) but the parent task that spawned this
+    /// child is left in `Running`. Dashboards then show a stuck task that
+    /// will never make progress. This method walks every registered
+    /// supervisor, looking for a `BackgroundTask` whose
+    /// `child_session_key` matches `child_session_key`, and calls
+    /// [`TaskSupervisor::mark_failed`] on it. Returns `true` when a
+    /// matching task was found and updated; `false` otherwise.
     pub fn mark_child_session_failed(&self, child_session_key: &str, error: &str) -> bool {
         for supervisor in self.live_supervisors() {
             for task in supervisor.get_all_tasks() {
@@ -1995,8 +2198,20 @@ async fn dispatch_background_result_to_actor(
     }
 }
 
-/// Build the `[system-internal]` recovery prompt for a failed `spawn_only` task, asking the LLM to
-/// offer a path forward. The single formatter: the signal is flattened into continuation metadata.
+/// Build the synthetic `[system-internal]` recovery prompt body for a
+/// `spawn_only` task that transitioned to `Failed` (M8.9). The prompt
+/// frames the failure for the LLM and asks it to offer a path forward —
+/// alternatives parsed from the error, or a safer fallback the model can
+/// attempt itself.
+///
+/// #2020: the SINGLE formatter for this body. There used to be two — this
+/// one, fed a live `SpawnOnlyFailureSignal` on the `ActorMessage::
+/// RecoveryHint` inbox, and a hand-synchronised copy of the same format
+/// string in `agent_orchestrator::render_spawn_only_failure_recovery_prompt`
+/// fed a queued continuation's metadata. The duplicate existed only because
+/// the two re-entry paths rendered independently. With the inbox retired
+/// there is one delivery path, so the signal is flattened into metadata by
+/// `enqueue_spawn_only_failure_continuation` and rendered here, once.
 pub(crate) fn build_recovery_prompt_body(
     tool_name: &str,
     error_message: &str,
@@ -2023,16 +2238,22 @@ pub(crate) fn build_recovery_prompt_body(
     )
 }
 
-/// Prototype gate (env `OCTOS_AUTO_REVIEW_BACKGROUND`): a delivered background result triggers one
-/// review turn. Off by default; should become a profile config field.
+/// Prototype gate (env `OCTOS_AUTO_REVIEW_BACKGROUND`): when truthy, a
+/// delivered background-task result triggers ONE agent turn so the model
+/// reviews/summarizes it instead of waiting for the user to type "check".
+/// Off by default — this is the event-driven completion-acknowledgment
+/// prototype; graduate it to a profile config field before GA.
 fn auto_review_background_completions_enabled() -> bool {
     std::env::var("OCTOS_AUTO_REVIEW_BACKGROUND")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false)
 }
 
-/// Build the `[system-internal]` prompt asking the LLM to review a delivered background result
-/// (success sibling of [`build_recovery_prompt`]); inlines a bounded preview.
+/// Build the synthetic `[system-internal]` prompt enqueued when a background
+/// task's result is delivered, so the LLM reviews it and summarizes for the
+/// user. Success-path sibling of [`build_recovery_prompt`]. A bounded preview
+/// of the result is inlined so the model has the gist without the actor
+/// re-reading the (possibly large) output.
 pub(crate) fn build_completion_review_prompt(
     task_label: &str,
     content: &str,
@@ -2065,8 +2286,12 @@ pub(crate) fn build_completion_review_prompt(
     )
 }
 
-/// Run an observe-only lifecycle hook (`on_resume` / `on_turn_end`). Fires after the fact, so
-/// deny/modify and infra failures are only logged as warnings.
+/// Run one observe-only lifecycle hook payload (`on_resume` / `on_turn_end`)
+/// and log — never honor — blocking outcomes: these events fire after the
+/// fact, so a deny/modify cannot stop anything and is a warning, and an
+/// infrastructure failure surfaces as a warning rather than aborting the
+/// turn. Shared by the `SessionActor` chat path and the ui_protocol OUP turn
+/// path (#2244).
 pub(crate) async fn emit_lifecycle_hook_payload(
     hooks: Option<&Arc<HookExecutor>>,
     session_key: &SessionKey,
@@ -2278,11 +2503,19 @@ pub enum ActorMessage {
         kind: BackgroundResultKind,
         /// Media files attached to this terminal background result.
         media: Vec<String>,
-        /// `client_message_id` of the originating user turn; stamped as `metadata.thread_id` so SSE
-        /// events land under the originating bubble after later turns. `None` for legacy callers.
+        /// M8.10 follow-up (#649): the user message's `client_message_id`
+        /// from the turn that originated this background task. Stamped onto
+        /// the outbound's `metadata.thread_id` so wire-side SSE events land
+        /// under the originating bubble even after subsequent unrelated user
+        /// turns have rotated the per-chat sticky thread_id. `None` for
+        /// legacy callers and tests that pre-date #649.
         originating_thread_id: Option<String>,
-        /// Explicit terminal supervisor status of the producing task, so the review gate needn't
-        /// infer success from rendered content. `None` for legacy callers.
+        /// C1 step 3: the explicit terminal supervisor status
+        /// (`Completed`/`Failed`/`Cancelled`) for the producing task, carried
+        /// through from `BackgroundResultPayload::terminal_status`. The
+        /// completion-review success gate can read this instead of inferring
+        /// success from the rendered `"✗"` content heuristic. `None` for
+        /// legacy callers and tests that do not track it.
         terminal_status: Option<octos_agent::TaskStatus>,
         /// Completion acknowledgment for durable persistence.
         ack: Option<oneshot::Sender<bool>>,
@@ -3095,8 +3328,11 @@ pub struct ActorFactory {
     pub llm_for_compaction: Arc<dyn LlmProvider>,
     /// Strong-only provider chain for slides sessions (kimi + deepseek + minimax).
     pub llm_strong: Arc<dyn LlmProvider>,
-    /// Independent goal-completion verifier (`sub_providers.goal_verifier`). `None` = unconfigured,
-    /// so self-grading applies; configured build failures become fail-closed providers.
+    /// #1935 — the INDEPENDENT goal-completion verifier lane (profile
+    /// `sub_providers` key `goal_verifier`, resolved at factory build via
+    /// `crate::runtime::profile::build_goal_verifier_provider`). `None` ⇒
+    /// genuinely unconfigured, so the pre-#1935 self-grading default remains;
+    /// configured construction failures are persistent fail-closed providers.
     pub goal_verifier_llm: Option<Arc<dyn LlmProvider>>,
     pub memory: Arc<EpisodeStore>,
     pub system_prompt: Arc<std::sync::RwLock<crate::commands::gateway::prompt::GatewayPromptParts>>,
@@ -3121,8 +3357,14 @@ pub struct ActorFactory {
     pub sandbox_config: octos_agent::SandboxConfig,
     /// Provider policy for SpawnTool and PipelineTool.
     pub provider_policy: Option<ToolPolicy>,
-    /// Global `tool_policy`, re-applied after per-session tools (e.g. `run_pipeline`) are
-    /// registered, since the base registry's policy was applied before they existed.
+    /// Global `tool_policy` from config. The base registry has this applied
+    /// at construction time, but per-session tools (notably `run_pipeline`)
+    /// are registered later by [`ActorFactory::spawn`]. Re-applying after
+    /// per-session registration ensures globally denied tools cannot slip
+    /// in through the per-session registration path. See PR #688 follow-up
+    /// (MEDIUM #4): `gateway_runtime.rs` calls `apply_policy` BEFORE the
+    /// `ActorFactory` adds `run_pipeline`, so without this re-application
+    /// the global deny is bypassed for spawn_only-marked tools.
     pub tool_policy: Option<ToolPolicy>,
     /// Worker system prompt for SpawnTool subagents.
     pub worker_prompt: Option<String>,
@@ -3154,8 +3396,17 @@ pub struct ActorFactory {
     /// capture-policy text and the per-turn refresh provider.
     pub memory_inject_tokens: usize,
     pub memory_refresh_enabled: bool,
-    /// Profile id (= tenant id) for building each gateway actor's [`SessionScope`]; without it file
-    /// tools fall back to the workspace-only resolver. `None` for the admin factory and tests.
+    /// Profile id (= tenant id in [`SessionScope::multi_tenant`]). Used
+    /// to construct a per-session [`SessionScope`] when spawning gateway
+    /// session actors. `None` for the top-level admin factory (the
+    /// admin path constructs its own scope) and for test fixtures that
+    /// don't exercise the scope wiring.
+    ///
+    /// Codex round-2 MAJOR 3 (PR #1327 review): without this the
+    /// gateway-spawned session actors had `ctx.session_scope = None`,
+    /// so `read_file` fell back to the workspace-only legacy resolver
+    /// and couldn't reach the per-profile skill_dirs the SKILL.md
+    /// auto-inject teaches the agent about.
     pub profile_id: Option<String>,
     /// Plugin directories for SpawnTool subagents to load plugin tools.
     pub plugin_dirs: Vec<std::path::PathBuf>,
@@ -3174,9 +3425,17 @@ pub struct ActorFactory {
     pub subagent_output_router: Arc<octos_agent::SubAgentOutputRouter>,
 }
 
-/// Creates per-session pipeline tool instances. `create` takes the session-effective sandbox (known
-/// only after bootstrap) so pipeline validators can't regain writes/network that the profile
-/// default allowed.
+/// Trait for creating per-session pipeline tool instances.
+///
+/// #1607 (codex round 4): `create` takes the SESSION-effective sandbox so the
+/// produced `run_pipeline` tool (and every spawn-child instance) confines its
+/// pipeline command validators to the sandbox that is actually in force for
+/// this session — NOT a profile-time default captured when the factory was
+/// built. In the AppUI path the effective sandbox is only known after
+/// `SessionRuntime::bootstrap_with_permissions_and_sandbox` resolves the
+/// permission/override, so passing it in at `create` time is the only correct
+/// binding: a read-only session's pipeline validators must not regain writes
+/// or network the profile default allowed.
 pub trait PipelineToolFactory: Send + Sync {
     fn create(&self, sandbox: &octos_agent::SandboxConfig) -> Arc<dyn octos_agent::tools::Tool>;
 
@@ -3224,9 +3483,28 @@ impl SnapshotToolRegistryFactory {
     }
 }
 
-/// Build the gateway actor's [`SessionScope`], rooted at the encoded on-disk workspace so
-/// channel-prefixed ids are tenant-scoped too. `None` (legacy resolver) without `profile_id` or on
-/// builder rejection; plugin dirs failing canonicalize are dropped.
+/// Codex round-2 MAJOR 3 (PR #1327 review): construct the per-session
+/// [`SessionScope`] for gateway-routed actors. Factored out of
+/// `ActorFactory::spawn` so the wiring can be unit-tested without
+/// having to drive an entire actor through a tokio mpsc channel.
+///
+/// Returns `Some(scope)` when `profile_id` is `Some` (per-profile actors
+/// created by `ProfileFactory::build` always supply it; the admin / test
+/// ActorFactory leaves it `None`). The scope is rooted at the session's
+/// REAL on-disk workspace (`<data>/users/<encoded base_key>/workspace`),
+/// so BOTH SPA `web-/slides-/site-` shapes AND channel-prefixed `api:...`
+/// shapes get a tenant-bound scope (#1377 Phase-3-B — the gateway/actor
+/// sibling of the serve `SessionRuntime` fix). Channel-prefixed ids used
+/// to skip scope construction and fall onto the unscoped legacy resolver
+/// (which decodes process-global `up/` upload handles with no tenant
+/// check); rooting at the encoded workspace closes that gap.
+///
+/// Returns `None` (= legacy resolver) only for the admin path (no
+/// `profile_id`) or when the scope builder rejects the inputs entirely.
+///
+/// Fail-closed canonicalisation per round-2 BLOCKER 2: any
+/// `plugin_dir` that fails canonicalize is dropped (logged at `warn`).
+/// Mirrors `runtime/session.rs` and `commands/chat.rs`.
 pub(crate) fn build_gateway_session_scope(
     profile_id: Option<&str>,
     data_dir: &std::path::Path,
@@ -3242,9 +3520,18 @@ pub(crate) fn build_gateway_session_scope(
         return None;
     };
 
-    // Root the scope at the encoded on-disk workspace (same path as `user_workspace`), not the raw
-    // id: channel-prefixed ids would otherwise escape scoping and the tenant check in
-    // `resolve_for_scope`. Safe ids get a byte-identical scope.
+    // #1377 Phase-3-B (gateway/actor sibling of the serve `SessionRuntime`
+    // fix): bind the scope to the session's REAL on-disk workspace —
+    // `<data>/users/<encoded base_key>/workspace`, the SAME path the actor
+    // computes for `user_workspace` — rather than re-deriving it from the
+    // raw id. This closes the channel-prefixed (`:`) gap: those ids fail
+    // `is_safe_session_id`, so the old `multi_tenant_with_default_zones`
+    // (which uses the raw id and percent-encoding-mismatched path) skipped
+    // them, leaving actor file tools on the unscoped legacy resolver that
+    // decodes process-global `up/` handles with no tenant check. The
+    // workspace path is the encoded form, so it matches the actor and the
+    // tenant-ownership gate in `resolve_for_scope` now applies. Safe-id
+    // sessions get a byte-identical scope (encode == raw, sanitize == raw).
     let encoded_base = octos_bus::session::encode_path_component(&session_id_raw);
     let workspace = data_dir.join("users").join(&encoded_base).join("workspace");
     let scope_session_id = crate::runtime::session::sanitize_scope_session_id(&session_id_raw);
@@ -3359,8 +3646,23 @@ impl ActorFactory {
         // it directly. The same Arc is later wired into Agent::new so the
         // recovered file-identity claims actually reach the file tools.
         let file_state_cache = Arc::new(octos_agent::FileStateCache::new());
-        // Sanitize the loaded transcript to avoid provider 400s; must precede create_dir_all, which
-        // would mask a missing workspace. Skip for fresh sessions (no dir yet would falsely fail).
+        // M8.6: sanitize the loaded transcript. Dropping unresolved tool
+        // calls, orphan thinking, and whitespace-only messages here
+        // prevents the provider from 400-ing on the first request after a
+        // resume. Pass the user_workspace so the sanitizer can detect a
+        // missing-on-disk workspace and hard-refuse — must run BEFORE
+        // create_dir_all below, otherwise the recreate would mask the
+        // missing-workspace condition we want to catch.
+        //
+        // Skip the worktree check entirely when there is no loaded
+        // transcript: every brand-new session (including pipeline workers
+        // and spawn_only children) hits this path before its workspace
+        // dir is materialised, and firing WorktreeMissing on a fresh
+        // session causes the is_child branch below to falsely
+        // mark_child_session_failed on the parent task — breaking
+        // run_pipeline. The check is only meaningful when there are
+        // messages whose tool-result references could be invalidated by a
+        // missing worktree.
         let has_loaded_messages = !session_handle.get_history(1).is_empty();
         let workspace_root_for_sanitize: Option<&Path> = if has_loaded_messages {
             Some(&user_workspace)
@@ -3379,8 +3681,12 @@ impl ActorFactory {
                         "resume sanitize applied"
                     );
                 }
-                // Seed FileStateCache with recovered replacement refs before any LLM call, so
-                // post-resume reads don't return false FILE_UNCHANGED stubs.
+                // M8.4/M8.6 fix-first item 7 + M8 fix-first item 8 (gap 1):
+                // hand-off complete and now WIRED. Seed the per-actor
+                // FileStateCache with the recovered replacement refs
+                // before any LLM call so post-resume reads consult the
+                // recovered hashes instead of returning false
+                // FILE_UNCHANGED stubs.
                 let seeded = file_state_cache.seed_from_replacement_refs(&refs);
                 if seeded > 0 {
                     info!(
@@ -3391,9 +3697,21 @@ impl ActorFactory {
                 }
             }
             Err(error) => {
-                // Refused sanitize = worktree gone; the transcript can't be trusted. Clear the
-                // in-memory copy (disk JSONL kept for recovery); for child sessions also fail the
-                // parent task so it isn't stuck Running.
+                // M8.6 fix-first item 3: a refused sanitize means the
+                // worktree is gone and the loaded transcript references
+                // state we cannot trust. The legacy "warn and continue"
+                // path silently fed the unsafe transcript into the first
+                // LLM call. We now hard-refuse:
+                //
+                // - top-level sessions: drop the in-memory transcript so
+                //   the actor restarts with an empty session. The disk
+                //   JSONL is left untouched so an operator can recover
+                //   it; only the in-memory copy is cleared.
+                // - child / background sessions: M8 fix-first item 8
+                //   (gap 3) — mark the owning parent task as failed via
+                //   the supervisor lookup so dashboards see the cascade
+                //   instead of a stuck Running entry. The transcript
+                //   clear stays as the safety floor underneath.
                 let is_child = session_handle.is_child_session();
                 session_handle.clear_messages_for_unsafe_resume();
                 let octos_bus::SanitizeError::WorktreeMissing { path, .. } = &error;
@@ -3546,9 +3864,38 @@ impl ActorFactory {
             )
         };
         let supervisor = tools.supervisor();
-        // Wire both supervisor callbacks BEFORE `enable_persistence`: its orphan sweep fires them
-        // synchronously. `on_failure` is still needed for fail-before-ack; it shares the dedupe key
-        // with `on_terminal`, so one continuation results.
+        // Wire BOTH supervisor callbacks (on_failure_signal AND on_change)
+        // BEFORE `enable_persistence`. The orphan-task sweep at
+        // `task_supervisor.rs` (the `mark_failed("orphaned across restart")`
+        // sweep) can `mark_failed` resurrected tasks during
+        // `enable_persistence`, which fires BOTH callbacks synchronously
+        // via `notify_failure` AND `notify_change`. Wiring either callback
+        // AFTER `enable_persistence` (pre-#1324-followup ordering for
+        // `on_failure`; the dominant C1 bug for `on_change`) made the
+        // orphan-sweep transitions silently dropped — the callback slot was
+        // still `None` and the notify no-op'd. For `on_change` that left the
+        // TUI task count stuck at "N running" forever (chip stuck
+        // "Orchestrating") because the `task_updated` WS event the sweep
+        // should have produced never fired. The PR #1324 follow-up + C1 fix
+        // reorder both this gateway path and the WS `run_standalone_turn`
+        // path to wire the callbacks first so every terminal path —
+        // orphan-sweep, live `mark_failed`/`mark_completed`, cascade-fail —
+        // reaches the recovery queue and the SSE/WS task-status consumers.
+        //
+        // #2020 — this used to push `ActorMessage::RecoveryHint` onto the
+        // actor inbox: a SECOND re-entry channel running in parallel with the
+        // continuation queue. It now enqueues onto the queue, exactly like the
+        // WS path, so failure and success re-enter through one transport.
+        //
+        // The callback is still wired (rather than deleted in favour of the
+        // unified `on_terminal` sink alone) because `on_failure` is the ONLY
+        // delivery for a fail-BEFORE-ack failure: `notify_terminal` samples
+        // `synth_ack_emitted = false` at `mark_failed` time and the consumer
+        // prompt-suppresses it, while the supervisor's two-phase stash
+        // re-emits the deferred signal here once `mark_synth_ack_emitted`
+        // lands. Both producers share the `external/<kind>/<session>/<task>`
+        // dedupe key, so an acked failure (where both fire) still yields
+        // exactly one continuation.
         let publish: ActorPublish = Box::new({
             let supervisor = supervisor.clone();
             let session_key = session_key.clone();
@@ -3591,18 +3938,52 @@ impl ActorFactory {
                     );
                 }
             });
-                // Also wired before `enable_persistence`. Terminal states must survive inbox
-                // backpressure or UI/SSE consumers stay stuck on `running`; see
-                // [`forward_task_status_to_actor_inbox`].
+                // Wire supervisor on_change callback to push task status via SSE,
+                // ALSO before `enable_persistence` (see the combined ordering note
+                // above). M9-06: terminal lifecycle states (Completed/Failed/
+                // Cancelled) MUST NOT be silently dropped under inbox backpressure
+                // (32 slots), or the UI / SSE consumers stay stuck on `running`.
+                // See [`forward_task_status_to_actor_inbox`].
                 install_gateway_task_status_sinks(
                     &supervisor,
                     tx.clone(),
                     data_dir.clone(),
                     default_agent_orchestrator().clone(),
                 );
-                // Shared installer: ledger row on register, settled by a named change-feed listener
-                // (`cancel` emits only `notify_change`); goal resolved at callback time. Unstamped peer
-                // bind is intentional (no workspace here); /stop matches `workspace: None`.
+                // #2055 — create the goal-ledger task row at registration time,
+                // wired next to the unified terminal sink above (whose settle half,
+                // #2054, flips the row at terminal). The gateway actor wires its
+                // callbacks ONCE at init while goals come and go over the session's
+                // life, so the goal binding resolves at CALLBACK time via
+                // `active_goal_id` — the same resolver the #1935 interactive
+                // binding snapshot uses on the WS path. No active goal ⇒ no row;
+                // that is correct behavior, not an error. The recorder swallows
+                // every ledger error (registration must never fail, block, or panic
+                // on ledger I/O). `self.data_dir` is the profile data dir this path
+                // already hands to the goal-ledger sync (see
+                // `maybe_advance_goal_runtime_after_turn`).
+                // Round 3 — the SHARED installer wires both halves (recorder +
+                // change-feed settle listener), so this site cannot drift from the
+                // WS / cached-supervisor wiring or from the effect tests. The settle
+                // rides the change feed as a NAMED listener (not the `on_terminal`
+                // sink below): `cancel` emits only `notify_change`, and the sink's
+                // once-per-task dedupe would swallow the owner's failed→complete
+                // correction. Inherited by nested child supervisors.
+                // #8 — the COMPOSED restore observer: the gateway supervisor is the
+                // one peer tasks register against (`bind_peer_supervised_task`), so
+                // its restore must also adopt parked `peer_handoff` orphans whose
+                // `result.md` already sits on the blackboard. Same goal resolvers,
+                // one shared `on_restore` callback.
+                // #15 RA-1 — this path INTENTIONALLY stays on the UNSTAMPED
+                // `bind_peer_supervised_task` (no `_with_workspace`): the actor's
+                // `ActorFactory` carries `self.data_dir` (the profile data dir), NOT
+                // the session's workspace root — that value only exists per-turn on
+                // the WS `emit_staged` registration site (`ui_protocol_transport`),
+                // which DOES stamp it. Gateway-registered peer tasks therefore keep
+                // the pre-#13r2 `output_files`-derived cwd, and the /stop purge
+                // matches them only under a `workspace: None` scope — see the
+                // unstamped-registration comment in
+                // `clear_pending_terminal_continuations_for_session`.
                 crate::autonomy::agent_orchestrator::install_peer_restore_observers_resolving_at_callback(
             &supervisor,
             &session_key,
@@ -3625,9 +4006,12 @@ impl ActorFactory {
                         "failed to enable task supervisor persistence"
                     );
                 }
-                // Periodic reaper for in-flight tasks whose worker is alive but stuck (startup sweep
-                // only covers restarts). Idempotent across re-initialized sessions on a shared
-                // supervisor.
+                // Issue #1920: start the heartbeat-based in-flight orphan reaper.
+                // The startup sweep above only reaps orphans left by a process
+                // restart; this periodic reaper covers the long-running-supervisor
+                // case where a worker future is alive but permanently stuck (never
+                // bumps `updated_at`, never reaches a terminal state). Idempotent,
+                // so a re-initialized session on a shared supervisor is safe.
                 supervisor.start_reaper();
                 task_query_store.register(&session_key, &supervisor, &data_dir);
             }
@@ -3638,16 +4022,23 @@ impl ActorFactory {
             supervisor.clone(),
             session_key.to_string(),
         ));
-        // Lets the LLM grep/head/tail spawn_only output via its `task_handle` without filling
-        // context.
+        // M10 Phase 4 — agent context isolation. The LLM gets a small
+        // `task_handle` envelope when it invokes a spawn_only tool; this
+        // tool is how it grep/head/tails the actual output without
+        // re-polluting context. Reads from the M8.7 router file plus
+        // (for `file` mode) the per-user workspace.
         tools.register(ReadTaskOutputTool::new(
             supervisor.clone(),
             session_key.to_string(),
             Some(self.subagent_output_router.clone()),
             user_workspace.clone(),
         ));
-        // Recall an evicted tool output by tool_call_id from this session's ledger
-        // (session-scoped).
+        // RFC-0 (#1289): LRU tool deferral was removed — `read_task_output`
+        // (like every enabled tool) is emitted every turn, so no base-tool
+        // pin is needed.
+        // #2131: recall an evicted tool output by its tool_call_id from THIS
+        // session's content-addressed ledger. Registered per-session (like the
+        // task tools above) because the ContextManager is session-scoped.
         tools.register(octos_agent::tools::RecallTool::new(Arc::new(
             SessionToolOutputLedger(context_manager.clone()),
         )));
@@ -3680,8 +4071,11 @@ impl ActorFactory {
             chat_id,
         )
         .with_provider_policy(self.provider_policy.clone())
-        // Same sandbox as the parent registry, so child completion `Command` validators don't run
-        // on host.
+        // #1607 (codex-review follow-up): thread the same sandbox config the
+        // parent `ToolRegistry` was built with (`create_sandbox(&sandbox)`
+        // above) so the spawn/agent_mcp child completion path confines
+        // workspace-declared `Command` validators instead of running them on
+        // the host.
         .with_sandbox(sandbox.clone())
         .with_agent_config(self.agent_config.clone())
         .with_task_supervisor(
@@ -3727,9 +4121,17 @@ impl ActorFactory {
             spawn_tool = spawn_tool
                 .with_child_tool_factory(Arc::new(move || pipeline_factory.create(&child_sandbox)));
         }
-        // Child SendFileTool on the parent's `proxy_tx` so spawn_only `files_to_send` uses the
-        // canonical persist path; subagents declaring `send_file` in `allowed_tools` fail preflight
-        // without it.
+        // Child SendFileTool factory (gateway parity with AppUI). Every
+        // spawned subagent's registry gets a fresh `SendFileTool` wired
+        // to the SAME `proxy_tx` channel as the parent, so spawn_only
+        // `files_to_send` deliveries land via the canonical session
+        // persist path. Pre-fix the gateway child registry was missing
+        // `send_file` (only `with_builtins + plugins + pipeline_factory`),
+        // and any workspace-contract subagent declaring `send_file` in
+        // `allowed_tools` (slides post-completion delivery, etc.) hit
+        // spawn preflight "required tool(s) not available on this host:
+        // send_file" at `spawn.rs:1344` — same regression as on the
+        // AppUI path, surfaced by codex review of PR #1079.
         spawn_tool = spawn_tool.with_child_tool_factory(Arc::new(move || {
             Arc::new(make_send_file_tool()) as Arc<dyn octos_agent::tools::Tool>
         }));
@@ -3767,8 +4169,12 @@ impl ActorFactory {
             },
         ));
 
-        // Fork the parent `ContextManager` per child (as AppUI does) so children get the sanitised
-        // fork (no parent reasoning/tool calls/outputs/injections) instead of an empty context.
+        // Issue #1019: wire the same per-child `ContextManager` fork that
+        // AppUI already installs at `api/ui_protocol.rs:13741`. Without
+        // this factory, gateway/session-actor-spawned children start from
+        // an ad-hoc empty context — diverging from the AppUI path and
+        // silently bypassing the fork sanitiser that drops parent
+        // reasoning, tool calls, tool outputs and context injections.
         let child_context_parent = context_manager.clone();
         let child_context_parent_session = session_key.clone();
         let child_context_data_dir = self.data_dir.clone();
@@ -3793,7 +4199,13 @@ impl ActorFactory {
 
         tools.register(spawn_tool);
 
-        // DelegateTool with the per-child context fork factory, matching SpawnTool/AppUI.
+        // #1020 / M17-B — register DelegateTool with the per-child
+        // `ContextManager` fork factory wired in. Mirrors the SpawnTool
+        // wiring above so synchronous `delegate_task` children inherit a
+        // sanitised slice of the parent transcript instead of starting
+        // from an ad-hoc empty context. Without this, `delegate_task`
+        // silently diverges from the SpawnTool / AppUI paths and the
+        // M17-B acceptance bullet fails for delegated children.
         let delegate_factory = build_session_actor_delegate_tool_factory(
             context_manager.clone(),
             self.data_dir.clone(),
@@ -3818,6 +4230,13 @@ impl ActorFactory {
 
         tools.set_background_result_sender(background_result_sender);
 
+        // (PR #1324 follow-up + C1 fix moved BOTH the `set_on_failure_signal`
+        // AND `set_on_change` wiring to immediately after
+        // `let supervisor = tools.supervisor();` above so the orphan-task
+        // sweep that runs during `enable_persistence` reaches the recovery
+        // inbox AND the SSE task-status consumers, instead of hitting
+        // `on_failure: None` / `on_change: None` callback slots.)
+        
         let cron_tool_ref = if let Some(ref cron_service) = self.cron_service {
             let cron_tool = Arc::new(CronTool::with_context(
                 cron_service.clone(),
@@ -3844,8 +4263,14 @@ impl ActorFactory {
             );
         }
 
-        // Re-apply global tool_policy now that `run_pipeline` is registered; otherwise a config
-        // deny of it is ignored on gateway actors.
+        // PR #688 follow-up — MEDIUM #4: re-apply the global tool_policy
+        // AFTER the per-session pipeline tool was registered. The base
+        // registry already had `apply_policy` invoked during construction
+        // (in `gateway_runtime.rs`), but `run_pipeline` is only registered
+        // here at session-spawn time. Without this second pass, a config
+        // `tool_policy.deny: ["run_pipeline"]` is silently ignored on
+        // gateway-spawned actors. Mirrors the chat.rs pattern that already
+        // applies policy AFTER registering the pipeline tool.
         if let Some(ref policy) = self.tool_policy {
             tools.apply_policy(policy);
         }
@@ -3860,9 +4285,17 @@ impl ActorFactory {
             .topic()
             .is_some_and(|t| t == "site" || t.starts_with("site "));
         if is_slides {
-            // Hide every `mofa_*` tool except `mofa_slides` so weaker fallback models can't
-            // misroute the slides workflow; other tools are unaffected (see
-            // `keep_tool_in_slides_session`).
+            // Structural guardrail (fix/slides-session-tool-allowlist):
+            // hide every `mofa_*` plugin tool except `mofa_slides` so a
+            // weaker fallback model (e.g. kimi-k2.6 on mini1 dspfac,
+            // 2026-05-24) cannot misroute the slides workflow to
+            // `mofa_site` / `mofa_youtube` / etc. when the
+            // "ALWAYS use mofa_slides" rule buried in
+            // `prompts/slides_default.txt` is not strong enough on its
+            // own. The non-`mofa_*` tool surface (web_search, file
+            // tools, shell, send_file, contract / task checks)
+            // is unaffected — see
+            // `tools::policy::keep_tool_in_slides_session`.
             tools.retain(octos_agent::keep_tool_in_slides_session);
 
             // Scaffold slides project INTO the workspace so file tools
@@ -3974,8 +4407,17 @@ impl ActorFactory {
             );
         }
 
-        // Per-actor AgentSummaryGenerator bound to this registry's supervisor; the router is shared
-        // across actors. The same Arc is given to SpawnTool so children use the parent's generator.
+        // M8 fix-first item 8 (gap 2): build a per-actor
+        // AgentSummaryGenerator now that the supervisor handle and the
+        // shared SubAgentOutputRouter are both in scope. The generator
+        // binds the per-registry supervisor (so it can mark_terminal /
+        // start a watcher / etc. for THIS actor's tasks); the router
+        // is shared across actors via the factory.
+        //
+        // M8 Runtime Parity W2.B1: the same Arc is also threaded onto
+        // the SpawnTool via `with_parent_subagent_summary_generator`
+        // (above) so child agents observe the same generator the
+        // parent does.
         let subagent_summary_generator = Arc::new(octos_agent::AgentSummaryGenerator::new(
             self.llm_for_compaction.clone(),
             self.subagent_output_router.clone(),
@@ -4009,8 +4451,14 @@ impl ActorFactory {
                 Some(episode_handoff.clone()),
             ));
 
-        // Per-session SessionScope so `read_file` can reach per-profile skill_dirs instead of
-        // falling back to the workspace-only resolver.
+        // Codex round-2 MAJOR 3 (PR #1327 review): construct a
+        // per-session SessionScope so gateway-spawned actors get the
+        // same skill_read_zones wiring that `runtime/session.rs` gives
+        // SPA web sessions. Without this the agent's `ctx.session_scope`
+        // stayed `None` for every gateway-routed session, so
+        // `read_file` fell back to the workspace-only legacy resolver
+        // and could not reach the per-profile skill_dirs the
+        // SKILL.md auto-inject teaches the agent to use.
         let session_scope_arc = build_gateway_session_scope(
             // #1377 P1.2: use the DISPATCH tenant (the top-level factory's
             // `profile_id` is None for the current-profile gateway).
@@ -4038,9 +4486,20 @@ impl ActorFactory {
             agent = agent.with_session_scope(scope);
         }
 
-        // Memory is a named per-turn segment (fresh each turn). Always register the provider: this
-        // sync builder can't pre-seed, so the first turn-start refresh injects it (snapshot if
-        // off).
+        // Memory as a NAMED per-agent prompt segment (chat.rs pattern):
+        // the factory's base prompt String no longer inlines it, so both
+        // gateway channel actors and serve WS/stdio actors read a fresh
+        // block each turn instead of whatever was on disk at
+        // build_system_prompt time (gateway persona tick = 6h; serve
+        // profile bootstrap = forever). This builder is synchronous, so
+        // the segment is not pre-seeded: the provider composes it during
+        // the turn-start refresh, which runs BEFORE the first model call.
+        // The provider is ALWAYS registered — this synchronous builder
+        // cannot pre-seed the segment, so the provider's first turn-start
+        // refresh is what injects memory at all. The refresh-disabled
+        // contract ("no per-turn memory re-read") is honored via snapshot
+        // mode: one render, then silence — parity with the old
+        // inlined-at-build behavior, minus the staleness.
         if let Some(ref memory_store) = self.memory_store {
             // RESERVE the named slot before the post tail lands: set_named
             // on a missing segment APPENDS, so without this the provider's
@@ -4102,9 +4561,11 @@ impl ActorFactory {
             }
         }
 
-        // Persistent retry-state handle so LoopRetryState accumulates across calls for this
-        // session. JSON sidecar so operators can inspect/purge it; the agent loop owns
-        // read-through/write-back.
+        // Review A F-015: attach a cross-turn persistent retry state handle
+        // so LoopRetryState buckets accumulate across consecutive
+        // `process_message` / `run_task` calls for this session. The sidecar
+        // is JSON so operators can inspect or purge it without opening redb;
+        // the handle is read-through / write-back owned by the agent loop.
         let retry_state_path = retry_state_sidecar_path(&self.data_dir, &session_key);
         let persistent_retry_state = Arc::new(StdMutex::new(load_retry_state(&retry_state_path)));
         agent = agent.with_persistent_retry_state(persistent_retry_state.clone());
@@ -4122,8 +4583,11 @@ impl ActorFactory {
         // back-reference now that tools are in Arc.
         agent.wire_mofa_make_dispatcher();
 
-        // Session-cumulative usage base read by `cost_update` (base + live turn); seeded from the
-        // ledger at run() start and folded per run, so session totals don't reset or get re-priced.
+        // Session-cumulative usage base: the agent READS it when emitting
+        // `cost_update` progress (base + live turn); this actor seeds it
+        // from the usage ledger at run() start and folds every completed
+        // run back in. Without it the wire's `session_*` figures reset to
+        // zero each turn and past turns were re-priced at the latest model.
         let session_usage = octos_agent::SharedSessionUsage::default();
         let agent = agent.with_session_usage_base(session_usage.clone());
 
@@ -4332,8 +4796,11 @@ async fn forward_router_failovers(
             }
         };
 
-        // Drop None-originator events: they can't be proven to belong to this session and would
-        // leak to every session on the shared router.
+        // Strict per-session filter: drop None-originator events too.
+        // None-originator means the publisher did not call
+        // `with_router_context`, so we cannot prove the event belongs
+        // to this session. Leaking it to every session on a shared
+        // profile-scoped router was a real bug (codex review).
         let Some(ref originator) = event.originating_session_id else {
             debug!(
                 session = %session_key,
@@ -4347,8 +4814,11 @@ async fn forward_router_failovers(
             continue;
         }
 
-        // Record each real lane switch of this session as a best-effort `fallback_switch` event
-        // BEFORE the notice debounce, so a suppressed notice doesn't suppress the event row.
+        // #48a — OLP observability: every REAL lane switch of THIS session
+        // appends a `fallback_switch` event row, best-effort, BEFORE the
+        // client-notice debounce below (a suppressed notice must not
+        // suppress the event row; other sessions' events were dropped above
+        // and never reach this write).
         {
             let detail = format!(
                 "router failover: {} -> {} ({}, {}ms)",
@@ -4398,7 +4868,10 @@ async fn forward_router_failovers(
 
 // ── Router chat-command formatters ──────────────────────────────────────────
 //
-// Free functions so tests can check the exact bus message. Keep output chat-readable.
+// Free functions so unit tests can verify the exact bus-message shape without
+// having to spin up a full SessionActor + channel plumbing. Both formatters
+// must stay chat-line readable: status fits in one or two lines, metrics
+// renders as a compact code-block suitable for Slack / Telegram MarkdownV2.
 
 /// One-or-two-line summary suitable for any bus channel:
 ///   "Adaptive routing: <mode> · provider <p> · qos=<bool> · lanes <k> · breakers <closed/open>"
@@ -4474,7 +4947,11 @@ pub(crate) fn format_router_metrics(router: &AdaptiveRouter) -> String {
     out
 }
 
-/// One-line bus push for a router failover, shared by `SessionActor::run` and tests:
+/// Build the bus push payload for a router failover. Kept as a free
+/// function so the failover branch in `SessionActor::run` and the unit
+/// test below share one format definition. Format mirrors the
+/// [`RouterFailoverEvent`] protocol notice but compresses to one line for
+/// chat channels:
 ///   "↺ Router failover: from `<from>` to `<to>` (`<reason>`, <ms>ms)"
 pub(crate) fn format_failover_push(event: &FailoverEvent) -> String {
     format!(
@@ -4497,8 +4974,18 @@ fn master_continuation_reason_name(reason: &MasterContinuationReason) -> &str {
     }
 }
 
-/// Delegates to the canonical renderer so AppUI and gateway continuation prompts are identical; it
-/// escapes and fences the goal objective (avoids objective injection).
+/// Canonicalized (codex HIGH): delegate to the single renderer in
+/// [`crate::autonomy::agent_orchestrator::master_continuation_prompt`] so both
+/// continuation-render paths — the AppUI / WS path and this SessionActor
+/// gateway path — emit byte-identical prompts.
+///
+/// This SessionActor copy had drifted from the canonical renderer: its
+/// `GoalContinue` arm lacked the richer goal steering (Fidelity / Completion
+/// audit / tangent-pollution guard) AND rendered the raw, unescaped objective
+/// through the generic metadata list — an objective-injection gap the
+/// canonical renderer closes by escaping and fencing the objective and
+/// dropping it from the raw metadata. Forwarding eliminates the drift and
+/// prevents it from recurring (the two renderers can no longer diverge).
 fn master_continuation_prompt(continuation: &QueuedMasterContinuation) -> String {
     crate::autonomy::agent_orchestrator::master_continuation_prompt(continuation)
 }
@@ -4546,8 +5033,12 @@ struct SessionActor {
     /// Durable per-profile usage ledger. `None` only in tests or if startup
     /// deliberately omitted usage accounting.
     usage_ledger: Option<Arc<PersistentUsageLedger>>,
-    /// Session-cumulative usage base shared with the agent. Seeded from `usage_ledger` at run()
-    /// start (survives cache eviction on model switch); each run folded at its own model's price.
+    /// Session-cumulative usage base shared with the agent (see the
+    /// `octos_agent::session_usage` module docs). Seeded from
+    /// `usage_ledger` at run() start so it survives the runtime-cache
+    /// eviction a `profile/llm/select` model switch triggers; folded
+    /// after every completed run, each run priced at the model that
+    /// ran it.
     session_usage: octos_agent::SharedSessionUsage,
     /// Profile/account id used for usage analytics rollups.
     usage_profile_id: String,
@@ -4566,8 +5057,13 @@ struct SessionActor {
     responsiveness: ResponsivenessObserver,
     /// Side-channel to AdaptiveRouter for toggling auto-protection.
     adaptive_router: Option<Arc<AdaptiveRouter>>,
-    /// Per-profile topic→lane overrides; `None` = built-in defaults. Stored on the actor so a
-    /// profile hot-reload can't race the lane-context build in the agent_task spawn.
+    /// RFC-3 (#1292) — per-profile topic→lane overrides. `None`
+    /// means "use built-in defaults"; built-ins still apply on
+    /// every turn via `LaneContext::for_topic(topic, None)`.
+    /// Stashed on the actor (not re-resolved off ProfileRuntime
+    /// every turn) so a hot-reload that swaps the profile's
+    /// `lane_routing` field doesn't race the lane-context build
+    /// inside the agent_task spawn.
     lane_routing: Option<octos_llm::LaneRoutingConfig>,
     /// Memory store for saving long research reports out-of-band.
     memory_store: Option<Arc<MemoryStore>>,
@@ -4618,16 +5114,32 @@ struct SessionActor {
     /// turn (M8.9). Caps recovery at one attempt per task so a recovery
     /// turn that itself fails cannot ignite a runaway loop.
     recovered_tasks: Arc<StdMutex<std::collections::HashSet<String>>>,
-    /// CONSECUTIVE spawn_only recovery turns dispatched; reset on a user turn. At
-    /// [`MAX_CONSECUTIVE_RECOVERY_TURNS`] emit a final banner instead of another recovery.
+    /// Counter of CONSECUTIVE recovery turns the actor has dispatched in
+    /// response to spawn_only post-spawn failures (PR
+    /// feat/spawn-only-failure-feedback-loop). Reset to 0 on a
+    /// user-initiated turn; incremented every time a drained
+    /// `External("spawn_only_failure")` continuation drives an inbound (see
+    /// [`Self::admit_spawn_only_failure_recovery`]). When the counter reaches
+    /// [`MAX_CONSECUTIVE_RECOVERY_TURNS`] the actor emits a final UI
+    /// banner instead of dispatching another recovery so the loop cannot
+    /// run away on pathological LLM retries with new tool_call_ids.
     consecutive_recovery_turns: Arc<StdMutex<u32>>,
-    /// cmid of the inbound being handled by `try_handle_command`, so `send_reply` stamps the
-    /// originating `thread_id` instead of the sticky per-chat map (misroutes under interleave).
-    /// `None` otherwise.
+    /// Codex pre-merge review of #748 P1.2: cmid of the inbound currently
+    /// being handled by `try_handle_command`. `send_reply` reads this so
+    /// slash-command replies + `_completion` events stamp `thread_id` from
+    /// the originating turn instead of falling back to the per-chat sticky
+    /// map (which would mis-route replies to a sibling turn under
+    /// rapid-fire interleave). Set at the top of `try_handle_command`,
+    /// cleared at the end. `None` outside command handling — `send_reply`
+    /// then falls back to legacy behavior (stamping no thread_id).
     current_command_cmid: Option<String>,
 
-    /// Total tokens of the most recent `process_inbound` turn, charged to goal token budgets. Reset
-    /// to 0 at turn start so a failed turn charges nothing.
+    /// Total tokens (input + output) attributed to the MOST RECENT turn run
+    /// by `process_inbound`. Set on every LLM turn; read by
+    /// `maybe_advance_goal_runtime_after_turn` so a goal continuation's token
+    /// budget is charged the turn's real usage instead of a hardcoded 0
+    /// (which let a goal recur past its token budget). Reset to 0 at the top
+    /// of each turn so a failed/no-response turn charges nothing.
     last_turn_total_tokens: u64,
 
     /// #1935 — the INDEPENDENT goal-completion verifier lane, threaded from
@@ -4661,8 +5173,12 @@ async fn record_run_usage(
         .map(|meta| meta.model.clone())
         .or_else(|| agent.and_then(|agent| non_empty(agent.model_id())));
     let usage = &response.token_usage;
-    // Use the agent loop's per-response spend; re-pricing at the final model mispriced
-    // cross-model turns (failover, verifier). Reprice fallback is only for legacy paths.
+    // The turn's spend as attributed by the agent loop: each response
+    // priced at the model that produced it. Re-pricing token_usage at
+    // the FINAL provider_metadata model here (the old form) mispriced
+    // any turn that crossed models (failover, verifier) — and then
+    // persisted the wrong number in the ledger (codex #1632 P1). The
+    // fallback reprice covers legacy paths that predate the field.
     let estimated_cost_usd = response.estimated_spend_usd.or_else(|| {
         let pricing = model.as_deref().and_then(model_pricing)?;
         let (input, output) = (usage.input_tokens, usage.output_tokens);
@@ -4683,8 +5199,12 @@ async fn record_run_usage(
             ),
         })
     });
-    // Fold into the session base first (works without a ledger), using the same numbers the
-    // ledger records so a ledger re-seed reproduces the live figure exactly.
+    // Fold this run into the shared session base FIRST — the live
+    // display must accumulate across turns even when no ledger is
+    // configured. Uses the SAME numbers the ledger event records
+    // (turn totals priced at the run's model), so re-seeding from the
+    // ledger after a runtime rebuild reproduces exactly the sum of
+    // these folds — no drift between the live figure and the seed.
     session_usage.fold_run(
         u64::from(usage.input_tokens),
         u64::from(usage.output_tokens),
@@ -4795,8 +5315,11 @@ impl SessionActor {
         my_topic == active_topic
     }
 
-    /// Reserve the single recovery slot for `task_id`; `false` means already recovered, drop
-    /// signal.
+    /// Reserve a recovery slot for a task. Returns `true` if this is the
+    /// first recovery for the given task ID and the caller should proceed,
+    /// `false` if a recovery has already been triggered (and the second
+    /// signal should be dropped). Cap is one recovery attempt per task —
+    /// see M8.9.
     fn claim_recovery_slot(&self, task_id: &str) -> bool {
         let mut guard = self
             .recovered_tasks
@@ -4817,8 +5340,15 @@ impl SessionActor {
         MAX_CONSECUTIVE_RECOVERY_TURNS
     }
 
-    /// Begin a recovery turn: increment the consecutive counter; `false` once it exceeds the cap.
-    /// Per-task slots dedupe one task; this caps chains of distinct failing tasks.
+    /// Try to begin a recovery turn. Increments the consecutive-recovery
+    /// counter and returns `true` if the new count is `<= max`. Returns
+    /// `false` once the cap is exceeded so the caller can emit a final
+    /// banner instead of dispatching another LLM turn.
+    ///
+    /// Companion to [`Self::claim_recovery_slot`]: the per-task slot
+    /// dedupes repeated signals from the same task, while this counter
+    /// caps the chain of *distinct* failed tasks (LLM retries the same
+    /// broken approach with new tool_call_ids and they keep failing).
     fn try_begin_recovery_turn(&self) -> bool {
         let mut guard = self
             .consecutive_recovery_turns
@@ -4832,9 +5362,29 @@ impl SessionActor {
         true
     }
 
-    /// Runaway-recovery gate for drained `External("spawn_only_failure")` continuations: one
-    /// recovery per task id (queue dedupe ends at drain), a cap on consecutive distinct failures
-    /// (reset on user turn), and a banner when the cap trips. Others always pass.
+    /// #2020 — the runaway-recovery gate, applied to a drained continuation
+    /// before it is dispatched as a turn.
+    ///
+    /// This is the policy the retired `ActorMessage::RecoveryHint` handler
+    /// owned, moved onto the queue drain so it guards the SINGLE re-entry
+    /// path instead of one of two. Returns `true` when the continuation may
+    /// proceed. Non-recovery continuations (goal, loop, child, peer …) are
+    /// always admitted — the gate is scoped to
+    /// `External("spawn_only_failure")`.
+    ///
+    /// Three rejections, all preserved verbatim from the inbox handler:
+    ///
+    /// 1. **Per-task claim** — one recovery per task id, so a recovery turn
+    ///    that itself fails cannot ignite a runaway loop. The queue's
+    ///    task-scoped dedupe key collapses repeated `mark_failed` calls while
+    ///    a continuation is still pending, but says nothing once it has been
+    ///    drained; this claim is what survives the drain.
+    /// 2. **Consecutive-recovery cap** — bounds the chain of DISTINCT failing
+    ///    tasks (the LLM retrying its broken approach under new
+    ///    tool_call_ids), which no per-task key can catch. Reset on a
+    ///    user-initiated turn by `process_inbound`.
+    /// 3. **Exhaustion banner** — when the cap trips the user is TOLD. A
+    ///    silent stop is indistinguishable from the task having succeeded.
     async fn admit_spawn_only_failure_recovery(
         &mut self,
         continuation: &QueuedMasterContinuation,
@@ -5009,9 +5559,11 @@ impl SessionActor {
         frame.messages
     }
 
-    /// Synthetic inbound for the completion-review turn. `_completion_review` keeps
-    /// `process_inbound` from resetting the auto-turn cap; optional originating id threads it under
-    /// its bubble.
+    /// Synthetic `InboundMessage` for the completion-review turn. Stamped
+    /// `_completion_review` so `process_inbound` does NOT reset the
+    /// consecutive-auto-turn cap (the review is server-driven, not user
+    /// re-engagement); the optional originating id threads the review under
+    /// the bubble that started the work.
     fn synthetic_completion_review_inbound(
         &self,
         prompt: String,
@@ -5033,9 +5585,22 @@ impl SessionActor {
             "continuation_id": continuation.id.as_u64(),
             "continuation_reason": master_continuation_reason_name(&continuation.reason),
         });
-        // Recovery continuation markers: `_recovery_turn` keeps the consecutive counter and makes
-        // the prompt durable history; `client_message_id` keeps the retry's output under the
-        // original bubble.
+        // #2020 — a spawn_only failure recovery continuation IS the recovery
+        // turn that `ActorMessage::RecoveryHint` used to build, so it must
+        // carry the same two markers the retired inbox stamped:
+        //
+        //  * `_recovery_turn` — load-bearing in TWO places. It tells
+        //    `process_inbound` not to reset the consecutive-recovery counter
+        //    (which `_master_continuation` would also do), and it tells
+        //    `runtime_internal_inbound` this prompt IS durable user history —
+        //    which `_master_continuation` alone would suppress, silently
+        //    dropping the recovery prompt from the transcript.
+        //  * `client_message_id` (#738) — the originating user turn's cmid,
+        //    threaded through the continuation's metadata by
+        //    `enqueue_spawn_only_failure_continuation`. Without it
+        //    `process_inbound` mints a fresh server UUIDv7 and the eventual
+        //    successful retry's deliverables land under an orphan thread_id
+        //    with no DOM bubble in the SPA.
         if let Some(fields) =
             crate::autonomy::agent_orchestrator::spawn_only_failure_recovery_fields(continuation)
         {
@@ -5064,9 +5629,18 @@ impl SessionActor {
             .profile_id()
             .unwrap_or(MAIN_PROFILE_ID)
             .to_owned();
-        // Drain and claim the in-flight marker under ONE lock: claiming before self-suppresses our
-        // own due-goal enqueue; after opens a duplicate-turn race with AppUI. Guard clears on any
-        // exit.
+        // Cross-subsystem occupancy (#1529): drain AND claim the in-flight
+        // marker under a SINGLE state lock (see
+        // `drain_and_claim_ready_continuation_for_session`). This is the only
+        // race-free ordering — setting the marker before the drain
+        // self-suppresses the actor's own due-goal enqueue; setting it after
+        // the drain opens a window for a concurrent AppUI tick to re-enqueue
+        // and spawn a duplicate turn (both caught by codex re-review). A
+        // session already in-flight (an AppUI goal turn running) drains
+        // nothing and yields no guard, so the actor defers. The guard is held
+        // across the whole turn and clears the marker on ANY exit at the end
+        // of the loop iteration, suppressing the AppUI due-scan/drain until
+        // the turn completes.
         let (continuations, _in_flight_guard) = default_agent_orchestrator()
             .drain_and_claim_ready_continuation_for_session(
                 &self.session_key,
@@ -5082,7 +5656,12 @@ impl SessionActor {
                 reason = master_continuation_reason_name(&continuation.reason),
                 "draining queued master continuation into session actor"
             );
-            // Rejected recovery: mark completed (no requeue, no start) with a suppression reason.
+            // #2020 — runaway-recovery policy, applied on the ONE re-entry
+            // path. A rejected continuation is marked completed (not
+            // re-queued) so the queue does not redeliver it forever.
+            // Deliberately NO matching `mark_continuation_started`: no turn
+            // ran, so the ledger records a resolution with an explicit
+            // suppression reason rather than a phantom start.
             if !self.admit_spawn_only_failure_recovery(&continuation).await {
                 default_agent_orchestrator().mark_continuation_completed(
                     &continuation,
@@ -5090,16 +5669,24 @@ impl SessionActor {
                 );
                 continue;
             }
-            // `GoalWrapUp` counts as a goal turn for accounting; recording is idempotent on
-            // `wrap_up_emitted`.
+            // #1131 — `GoalWrapUp` is the final goal turn under
+            // budget exhaustion. Treat it as a goal turn for runtime
+            // accounting so per-turn elapsed time is still recorded;
+            // `record_goal_turn_internal` is idempotent against the
+            // already-set `wrap_up_emitted` flag and will NOT
+            // re-enqueue a second wrap-up.
             let is_goal_turn = matches!(
                 continuation.reason,
                 MasterContinuationReason::GoalContinue | MasterContinuationReason::GoalWrapUp,
             );
             let goal_turn_start = Instant::now();
             default_agent_orchestrator().mark_continuation_started(&continuation);
-            // Capture the loop id before consuming `continuation`, to reschedule from
-            // `<<loop-next-in:>>`.
+            // #977 bullet 4 — capture the loop id (if any) BEFORE we
+            // consume `continuation` into `synthetic_master_continuation_inbound`,
+            // so we can re-schedule the loop's next fire from the
+            // model's `<<loop-next-in: …>>` reply hint. We only snapshot
+            // assistant-reply count for LoopFire continuations to keep
+            // the non-loop fast-path unchanged.
             let loop_id_for_self_paced = match continuation.reason {
                 MasterContinuationReason::LoopFire => continuation
                     .loop_id
@@ -5119,8 +5706,11 @@ impl SessionActor {
             } else {
                 None
             };
-            // Tag cron jobs created this turn with the loop so deleting the loop finds them. Clear
-            // right after: a stale tag would make the reap delete the user's own jobs.
+            // Stamp the loop onto anything the cron tool creates during this
+            // turn, so deleting the loop can find those jobs again. Set right
+            // before the turn and cleared right after: a stale value would tag a
+            // user's own job with a loop it has nothing to do with, and the reap
+            // would then delete a schedule the user asked for.
             if let Some(ref cron) = self.cron_tool {
                 cron.set_origin(octos_bus::CronOrigin {
                     session_id: Some(self.session_key.to_string()),
@@ -5141,8 +5731,16 @@ impl SessionActor {
             // `apply_self_paced_response` no-ops for fixed_interval mode,
             // so this is safe to call for every LoopFire continuation.
             if let (Some(loop_id), Some(pre)) = (loop_id_for_self_paced, pre_assistant_count) {
-                // Take the LAST non-empty assistant message: tool-call stubs are persisted before
-                // the final reply, which carries the `<<loop-next-in:>>` hint.
+                // #1128 codex P2 follow-up: the prior shape used
+                // `.nth(pre)` to find the new assistant reply, but
+                // `process_inbound` persists assistant tool-call stubs
+                // BEFORE the final text reply. For loop turns that
+                // used tools, `.nth(pre)` selected the first new
+                // assistant tool-call message and missed the
+                // `<<loop-next-in: ...>>` hint that lives in the
+                // final text reply. Walk from the back instead and
+                // pick the LAST assistant message with non-empty
+                // content, which is the actual final reply.
                 let assistant_reply: Option<String> = {
                     let handle = self.session_handle.lock().await;
                     handle
@@ -5155,9 +5753,23 @@ impl SessionActor {
                         .last()
                         .map(|(_, message)| message.content.clone())
                 };
-                // Reschedule even without a reply (default delay); skipping parks the loop at
-                // `next_run_at_ms: None` forever. Here blank and error replies are
-                // indistinguishable, so liveness wins (unlike AppUI).
+                // A reply-less fire (interrupt / agent error / empty content)
+                // still reschedules: the empty reply carries no
+                // `<<loop-next-in: …>>` sentinel, so the orchestrator applies
+                // the DEFAULT self-paced delay. Skipping here parked the loop
+                // at `next_run_at_ms: None`, which the due-scan never visits
+                // again — one failed turn silently killed the loop.
+                //
+                // Deliberate divergence from the AppUI path (codex round-1):
+                // AppUI captures the EndTurn payload and can distinguish a
+                // DELIBERATE blank reply (skip, #1134 contract) from a true
+                // no-reply (reschedule). This path has no capture —
+                // `process_inbound` doesn't persist empty assistant content
+                // and the history scan filters empties — so blank and error
+                // are indistinguishable here, and liveness wins: a blank
+                // loop turn retries at the default delay instead of dying.
+                // An explicit model stop should be a sentinel (follow-up),
+                // not an unpersistable blank.
                 let reply = assistant_reply.unwrap_or_default();
                 if let Err(err) = default_agent_orchestrator().apply_self_paced_response(
                     &loop_id,
@@ -5195,8 +5807,19 @@ impl SessionActor {
         drained
     }
 
-    /// After a goal continuation turn: charge its time and real tokens (`last_turn_total_tokens`)
-    /// to the goal, stop on the completion sentinel, and re-queue only if idle and policy allows.
+    /// #979 / M15-C2 — after a goal-driven continuation turn finishes,
+    /// (1) record the turn against the goal's `continuations_used` and
+    /// `time_used_seconds` counters so future fires see the updated
+    /// rate-limit + budget state, (2) detect the model's completion
+    /// sentinel and stop re-queueing if matched, (3) re-queue another
+    /// continuation only when the runtime stays idle AND the per-goal
+    /// policy still allows another fire.
+    ///
+    /// The goal record's `tokens_used` is charged this turn's real token
+    /// usage (`last_turn_total_tokens`, set by `process_inbound` from the LLM
+    /// response's input+output tokens — the same per-turn total the AppUI
+    /// dispatch path attributes). Passing 0 here previously let the token
+    /// budget gate never trip, so a goal recurred past its token budget.
     async fn maybe_advance_goal_runtime_after_turn(
         &mut self,
         profile_id: &str,
@@ -5239,8 +5862,18 @@ impl SessionActor {
                 .map(|msg| msg.content.clone())
                 .unwrap_or_default()
         };
-        // Call the independent verifier only when the agent claims completion. goal_id and
-        // objective are snapshotted under one lock (TOCTOU) and re-checked after the await.
+        // Loop-engineering completion gate: only spend the INDEPENDENT
+        // verifier LLM call when the agent actually CLAIMS completion — and
+        // only when a goal snapshot exists to verify against.
+        //
+        // #1935 codex round 3 (TOCTOU): the goal_id and the objective are
+        // captured together under ONE state lock
+        // (`goal_verification_snapshot`), so a clear/recreate between two
+        // separate reads can no longer pair the OLD objective with the NEW
+        // goal_id (or a same-objective recreate slip both checks).
+        // `maybe_complete_goal_from_model` re-checks BOTH snapshot fields
+        // after the verifier await. No goal / wrong profile ⇒ no snapshot ⇒
+        // no verifier spend and nothing to complete.
         let verification = if orchestrator.goal_completion_claimed(&assistant_tail) {
             orchestrator.goal_verification_snapshot(&self.session_key, profile_id)
         } else {
@@ -5255,9 +5888,13 @@ impl SessionActor {
                 &self.goal_verifier_llm,
                 self.agent.llm_provider(),
             );
-            // Restore originating-session attribution around the verifier (outside turn scopes) so
-            // failovers are attributed. The wrapper handles gating/charging/retry, so nothing is
-            // charged here.
+            // #1958 (codex #3) — restore originating-session attribution around
+            // the sentinel verifier (it runs outside the turn's routing scopes),
+            // so a failover attributes to this session instead of publishing
+            // unattributed. Autonomous turns are Normal policy → router only.
+            // evo-goal-verifier: the wrapper owns gate/charge/retry/ledger;
+            // per-attempt usage is charged inside it, so nothing is charged
+            // here anymore.
             let outcome = octos_llm::with_router_context(
                 octos_llm::RouterContext {
                     session_id: Some(self.session_key.to_string()),
@@ -5285,17 +5922,28 @@ impl SessionActor {
             ) {
                 return;
             }
-            // Surface the failure kind for an unverified completion, same format as goal_update's
-            // output.
+            // evo-goal-verifier M1 (cross A1): a claimed-but-UNVERIFIED
+            // completion must surface the structured failure kind on the
+            // sentinel path too — session_actor previously dropped
+            // `outcome.kind` entirely. The canonical Display line keeps the
+            // format identical to goal_update's ToolResult output.
             if !outcome.is_done() {
                 tracing::warn!(
                     session_id = %self.session_key,
                     goal_id = %snapshot.goal_id,
                     "sentinel goal completion not verified: {outcome}"
                 );
-                // Persist the note idempotently by goal id + evidence digest: replays recover a
-                // missing note and never duplicate. RAM mirrors only the durable row returned (no
-                // phantom on failed append).
+                // evening 2026-09-10 (PR #2283 follow-up): the note is
+                // persisted IDEMPOTENTLY under a stable per-verdict identity
+                // — goal id + the same evidence digest the wrapper gates on
+                // (objective ‖ evidence ‖ revision). The `!replayed` gate is
+                // GONE: a replay whose note never landed (crash window or a
+                // previous persist failure) now recovers it, while an
+                // already-persisted note is returned as-is (original
+                // timestamp/content) and never duplicated. RAM mirrors ONLY
+                // the durable row the helper returns — a failed append
+                // leaves no phantom. Goal status, charging and TTL live in
+                // the wrapper and are untouched.
                 let digest = crate::autonomy::agent_orchestrator::verifier_evidence_digest(
                     &snapshot.objective,
                     &assistant_tail,
@@ -5344,8 +5992,11 @@ impl SessionActor {
                 }
             }
         }
-        // Re-queue only if idle (same gate as `drain_master_continuations`) so goal turns don't
-        // jump ahead of pending user input.
+        // Re-queue another continuation only if we are still idle AND
+        // policy allows. The idle gate matches `drain_master_continuations`'s
+        // entry idle gate so a goal turn that filled the inbox does not
+        // immediately enqueue another goal turn ahead of pending user
+        // input.
         let idle_state = crate::autonomy::goal_loop_runtime::RuntimeIdleState::idle()
             .with_user_input_pending(!self.inbox.is_empty());
         let _ =
@@ -5422,8 +6073,11 @@ impl SessionActor {
         .await;
     }
 
-    /// Persist a resolved approval's outcome as a system message so the next LLM turn sees the real
-    /// result, not just the "[APPROVAL REQUESTED]" placeholder.
+    /// Persist the outcome of a resolved approval into session history as a
+    /// system message so the NEXT LLM turn sees that the gated tool ran and
+    /// what it produced. Without this, history keeps only the
+    /// "[APPROVAL REQUESTED]" placeholder tool-result and the model never
+    /// learns the real result (review finding #5).
     async fn persist_approval_outcome(&self, content: String) {
         let mut handle = self.session_handle.lock().await;
         match handle.add_message_with_seq(Message::system(content)).await {
@@ -5434,8 +6088,11 @@ impl SessionActor {
         }
     }
 
-    /// Append the decision to the shared approvals JSONL audit log. `request_id` goes in
-    /// `client_note`; UUIDs are minted per record since the gateway has no protocol-level ids.
+    /// Append the decision to the shared approvals JSONL audit log (same
+    /// record shape as the UI-protocol approval path). The human-readable
+    /// `request_id` rides in `client_note` for correlation; the UUID ids are
+    /// minted per record because the gateway flow has no protocol-level
+    /// approval/turn UUIDs.
     fn audit_approval_decision(
         &self,
         pending: &PendingApproval,
@@ -5643,8 +6300,11 @@ impl SessionActor {
         true
     }
 
-    /// Seed the session usage base from the ledger before the first turn, so a model-switch rebuild
-    /// doesn't zero the displayed session spend.
+    /// Hydrate the session-cumulative usage base from the durable ledger.
+    /// Runs BEFORE the first turn so cost emissions include prior runs:
+    /// the runtime cache evicts and rebuilds this actor on a
+    /// `profile/llm/select` model switch — without the re-seed every
+    /// switch would zero the displayed session spend.
     async fn hydrate_session_usage_from_ledger(&self) {
         let Some(ledger) = self.usage_ledger.as_ref() else {
             return;
@@ -5757,9 +6417,17 @@ impl SessionActor {
         // Startup hydration/resume replay always precedes the first inbox read.
         self.hydrate_session_usage_from_ledger().await;
         self.emit_resume_hook().await;
-        // Forward router failovers to the bus from a dedicated task, so they appear mid-turn (an
-        // inline select! branch would wait for `process_inbound` to finish). It exits when its
-        // receiver closes.
+        // Wave-4 B3.4 — surface adaptive-router failovers on the bus so
+        // operators on a chat channel SEE when the router escalated
+        // *mid-conversation*. Spawn a dedicated forwarder task so the
+        // push lands while `process_inbound().await` is still running —
+        // if the loop checked failover_rx inline, the outer select!
+        // would not poll the branch until the turn completed, which
+        // defeats the "mid-conversation" requirement (codex review).
+        //
+        // The forwarder owns its own broadcast receiver, debounce state,
+        // and a clone of `out_tx`; the actor itself drops out at shutdown
+        // and the forwarder follows when its receiver closes.
         let failover_forwarder = self.adaptive_router.as_ref().map(|router| {
             tokio::spawn(forward_router_failovers(
                 router.subscribe_failover(),
@@ -5843,9 +6511,14 @@ impl SessionActor {
                                 )
                                 .await;
 
-                            // Drop cross-tenant uploads from the fully merged media set (incl.
-                            // drained turns) before vision, ASR or workspace copy: the only point
-                            // where all media is present but still unread.
+                            // #1377 codex P1.1: drop cross-tenant uploads from the
+                            // fully-merged media set (this turn + any drained queued
+                            // turns) BEFORE vision encoding / ASR / workspace copy —
+                            // `drain_queue` only concatenates media strings, so this
+                            // is the single point where ALL inbound media is present
+                            // yet still unread. A foreign image handle would otherwise
+                            // reach the vision encoder, and foreign audio the ASR, via
+                            // `process_inbound*` below.
                             let final_media = self.drop_foreign_uploads(final_media);
                             let final_attachment_media =
                                 self.drop_foreign_uploads(final_attachment_media);
@@ -5855,8 +6528,11 @@ impl SessionActor {
                             let final_attachment_media =
                                 self.copy_media_to_workspace(final_attachment_media);
 
-                            // Contract-owned slides/site sessions stay serialized: overflow could
-                            // replay artifact-producing turns and duplicate final deliveries.
+                            // Most API sessions use speculative overflow so the web
+                            // client stays responsive during long tool calls. Contract-
+                            // owned slides/site sessions are the exception: allowing
+                            // overflow there can replay artifact-producing turns and
+                            // duplicate final deliveries, so keep those serialized.
                             if !topic_requires_serial_delivery(self.session_key.topic())
                                 && (self.queue_mode == QueueMode::Speculative
                                     || self.channel == "api")
@@ -5905,9 +6581,33 @@ impl SessionActor {
                                     ack,
                                 )
                                 .await;
-                            // Gated auto-review: one review turn when a background result lands
-                            // while idle, under the shared auto-turn cap (skipped silently).
-                            // Success only: failures already drive recovery.
+                            // Event-driven completion review (prototype, gated by
+                            // OCTOS_AUTO_REVIEW_BACKGROUND): the actor is idle and a
+                            // background task's result just landed — exactly the case
+                            // where the user otherwise has to type "check". Dispatch
+                            // ONE agent turn so the model reviews/summarizes the
+                            // result. Bounded by the shared consecutive-auto-turn cap
+                            // (MAX_CONSECUTIVE_RECOVERY_TURNS), which resets on the
+                            // next user turn, so a review that spawns more work cannot
+                            // run away; silently skipped (no banner) when the cap is
+                            // hit, since a missed review is harmless.
+                            //
+                            // SUCCESS ONLY (codex P2): a FAILED spawn_only task already
+                            // drives the queued recovery continuation AND emits a failure
+                            // BackgroundResult — reviewing that would (a) summarize a
+                            // failure the recovery turn is already handling and (b) burn
+                            // a shared recovery-cap slot a real recovery needs.
+                            //
+                            // This gate now reads the AUTHORITATIVE terminal status that
+                            // C1 (subagent-terminal-propagation) threads onto the
+                            // BackgroundResult message from the SAME mark_completed /
+                            // mark_failed match the producer used (spawn.rs /
+                            // execution.rs). A completion is a success iff the supervisor
+                            // marked the task `Completed`; `Failed` / `Cancelled` / a
+                            // legacy `None` (callers/tests that don't track status) all
+                            // suppress the review. This replaces the previous "✗ content
+                            // prefix" heuristic — the rendered body is not load-bearing
+                            // anymore, the explicit terminal status is.
                             let is_success_completion =
                                 matches!(terminal_status, Some(octos_agent::TaskStatus::Completed));
                             if persisted
@@ -5920,8 +6620,12 @@ impl SessionActor {
                                     task_label,
                                     "dispatching synthetic completion-review turn"
                                 );
-                                // Reference artifacts in place; copying into the workspace could
-                                // truncate a file onto itself.
+                                // Reference the delivered artifacts by path (they
+                                // already exist where the task produced them). Do NOT
+                                // re-copy into the workspace: copy_media_to_workspace
+                                // targets user_workspace/<basename>, so an artifact
+                                // already there would be truncated by std::fs::copy
+                                // onto itself (codex P1).
                                 let prompt = build_completion_review_prompt(
                                     &task_label,
                                     &content,
@@ -5978,8 +6682,11 @@ impl SessionActor {
             }
         }
 
-        // Release this session's router escalation entry (avoids unbounded growth); may restore the
-        // mode.
+        // Wave-4c: release the per-session entry in the router's auto-
+        // escalation state map so long-lived gateway processes do not
+        // grow that HashMap unboundedly across short-lived sessions.
+        // `forget_session` also restores the router mode if this session
+        // was the only one that escalated.
         if let Some(ref router) = self.adaptive_router {
             router.forget_session(&self.session_key.to_string());
         }
@@ -6003,8 +6710,15 @@ impl SessionActor {
             return false;
         }
 
-        // Stash the turn's cmid so `send_reply` stamps `thread_id`; otherwise the sticky per-chat
-        // map can route reply A under bubble B. Cleared at function end.
+        // Codex pre-merge review of #748 P1.2: stash the originating turn's
+        // cmid so `send_reply` can stamp `thread_id` in metadata. Without
+        // this, slash-command replies + `_completion` events emit with
+        // empty metadata and `ApiChannel::send` falls back to the per-chat
+        // sticky map — which has been seeded by every queued/overlapping
+        // user message, so reply A can land under bubble B.
+        //
+        // Set here, cleared at end of this function (and on early returns
+        // via the same drop pattern).
         self.current_command_cmid = message
             .metadata
             .get("client_message_id")
@@ -6160,7 +6874,10 @@ impl SessionActor {
         self.send_reply(&reply).await;
     }
 
-    /// `/router` — inspect or switch adaptive router state from any bus channel.
+    /// Wave-4 B3 — `/router` chat-command surface for the gateway. Mirrors
+    /// the Wave-4-A UI-protocol `RouterStatusEvent` / `RouterFailoverEvent`
+    /// pair so bus users (Telegram, Discord, Slack, Feishu, WeChat, …) can
+    /// inspect or switch the adaptive router state from any channel.
     ///
     /// Usage:
     ///   /router                  — alias for `/router status`
@@ -6262,8 +6979,11 @@ impl SessionActor {
         }
     }
 
-    /// `/reset` — reset queue mode to default (collect) and clear this session's history.
-    /// Leaves the adaptive router alone (gateway-wide shared resource).
+    /// `/reset` — reset session state for test isolation.
+    ///
+    /// Resets queue mode to default (collect) and clears conversation
+    /// history for the current session. Does NOT touch the adaptive
+    /// router — that's a gateway-level shared resource.
     async fn handle_reset_command(&mut self) {
         // Reset queue mode to default
         self.queue_mode = QueueMode::default();
@@ -6319,8 +7039,13 @@ impl SessionActor {
         }
     }
 
-    /// Send a short command reply. Stamps `thread_id` from `current_command_cmid` when set, so it
-    /// doesn't fall back to the sticky per-chat map and land under another bubble.
+    /// Send a short reply to the user (for command responses).
+    ///
+    /// Codex pre-merge review of #748 P1.2: when the reply is to a slash
+    /// command (i.e. `try_handle_command` set `current_command_cmid`),
+    /// stamp `thread_id` in metadata so `ApiChannel::send` does NOT fall
+    /// back to the per-chat sticky map. Without this, queued/overlapping
+    /// command A could be emitted with sticky B and land under bubble B.
     async fn send_reply(&self, content: &str) {
         let cmid = self
             .current_command_cmid
@@ -6341,8 +7066,13 @@ impl SessionActor {
         }
     }
 
-    /// Drain queued messages and merge per queue mode: Followup = as-is; Collect = batch into one
-    /// prompt; Steer/Interrupt = use the newest queued message.
+    /// Drain any already-queued messages from the inbox and combine them
+    /// with the current message according to the configured queue mode.
+    ///
+    /// - Followup: return the message as-is (queued messages processed next iteration)
+    /// - Collect: batch all queued messages into one combined prompt
+    /// - Steer: discard current message, use the newest queued message instead
+    /// - Interrupt: same as Steer (cancellation already handled at dispatch level)
     async fn drain_queue(
         &mut self,
         message: InboundMessage,
@@ -6430,8 +7160,15 @@ impl SessionActor {
         (message, media, attachment_media, attachment_prompt)
     }
 
-    /// Persist an assistant-visible background result and emit its session-result event metadata.
-    /// `originating_thread_id` routes the SSE event under the originating turn.
+    /// Persist an assistant-visible background result and emit the matching
+    /// committed session-result event metadata for the web/runtime surfaces.
+    ///
+    /// M8.10 follow-up (#649): `originating_thread_id` is the
+    /// `client_message_id` of the user message that started the background
+    /// task. When present it is stamped onto the OutboundMessage metadata
+    /// so the api_channel routes the wire-side SSE event under the correct
+    /// turn — even when subsequent unrelated user turns have rotated the
+    /// per-chat sticky thread_id.
     async fn deliver_background_notification(
         &self,
         content: String,
@@ -6476,8 +7213,15 @@ impl SessionActor {
             }
         });
 
-        // Stamp `thread_id` explicitly; the sticky-map fallback gives late results a later turn's
-        // id. Skip `Some("")`, matching `persist_assistant_message`, so wire and disk agree.
+        // M8.10 follow-up (#649): stamp `thread_id` onto the OutboundMessage
+        // metadata so the api_channel resolves it via the explicit-metadata
+        // path (NOT the per-chat sticky-map fallback). Without this stamp,
+        // a deep_research / spawn_only result that completes after later
+        // user turns inherits the WRONG turn's thread_id from the sticky
+        // map (cf. live mini3 trace, 2026-04-29). The non-empty guard mirrors
+        // `persist_assistant_message`'s — wire and disk agree on what counts
+        // as a usable origin id, so a degenerate `Some("")` falls through to
+        // the api_channel sticky-map fallback rather than poisoning routing.
         let tid = originating_thread_id
             .as_deref()
             .filter(|tid| !tid.is_empty());
@@ -6585,9 +7329,18 @@ impl SessionActor {
         }
     }
 
-    /// Drop staged uploads in `media` not owned by this actor's tenant. Runs on raw merged media
-    /// before vision/ASR/workspace copy, which read uploads directly. Non-upload paths and solo
-    /// sessions (`tenant_id == None`) keep everything.
+    /// Copy media files from their original location (e.g. profile media_dir)
+    /// into the agent's sandboxed `user_workspace` so that `read_file` and
+    /// other cwd-bound tools can access them.  Returns the updated paths.
+    /// Drop any staged upload in `media` NOT owned by this actor's tenant.
+    ///
+    /// #1377 codex P1.1: this runs on the RAW merged media set (image +
+    /// attachment) the moment a turn is assembled — BEFORE vision encoding,
+    /// ASR transcription, or the workspace copy — because a foreign image
+    /// handle is read directly by the vision encoder and audio is transcribed
+    /// before `copy_media_to_workspace`. Non-upload entries (workspace /
+    /// external paths, which `resolve_upload_reference` returns `None` for)
+    /// are kept unchanged. Solo sessions (`tenant_id == None`) keep everything.
     fn drop_foreign_uploads(&self, media: Vec<String>) -> Vec<String> {
         media
             .into_iter()
@@ -6617,8 +7370,14 @@ impl SessionActor {
         media
             .into_iter()
             .filter_map(|path| {
-                // Tenant isolation: drop staged uploads owned by another tenant before copying into
-                // the workspace. Non-upload entries resolve to `None` and are kept.
+                // #1377 tenant isolation (gateway/actor analog of the serve
+                // `materialize_turn_uploads` ownership check): a media entry may
+                // reference a STAGED upload (`up/` handle or upload-tmpdir path).
+                // Resolve it and, in a multi-tenant session, DROP any upload
+                // owned by ANOTHER tenant before copying it into this session's
+                // workspace — otherwise a pasted foreign handle would copy
+                // another tenant's file in. Non-upload entries (workspace /
+                // external paths) resolve to `None` and are kept unchanged.
                 let resolved = match octos_bus::file_handle::resolve_upload_reference(&path) {
                     Some(candidate) => {
                         if !octos_bus::file_handle::upload_owned_by_tenant(
@@ -6800,8 +7559,11 @@ impl SessionActor {
         )
         .await;
 
-        // Emit session_result for the forced-background user message so spawn_only progress binds
-        // to this bubble, not a stale primary.
+        // Restore the forced-background user-message session_result emission
+        // dropped by 14ac3f3a. Same reasoning as the overflow path: the web
+        // client needs a routing signal so the workflow's spawn_only progress
+        // events bind to this user message's bubble, not a stale primary.
+        // See #616.
         if let Some(seq) = user_seq {
             let metadata = user_session_result_metadata(
                 &self.session_key,
@@ -6866,8 +7628,11 @@ impl SessionActor {
         true
     }
 
-    /// Narrow the shared registry to the host's durable per-session tool list, re-read each turn.
-    /// No list: unchanged; unreadable list: no tools (fail closed). Never widens.
+    /// #2605 (UPCR-2026-035 "Durable host session tool list"): narrow the
+    /// actor's shared registry to the host's durable, exact kernel tool list
+    /// for this session, re-read at every turn start so a change applies from
+    /// the next turn. No list: the roster stays as the profile policy built
+    /// it; an unreadable list keeps no tools (fail closed). It never widens.
     fn apply_host_session_tool_list(&self) {
         let allowed = crate::peers::session_tool_list::read_session_tool_list(
             &self.data_dir,
@@ -7324,8 +8089,13 @@ impl SessionActor {
         if !self.admit_turn_incarnation(inbound).await {
             return None;
         }
-        // Per-turn worktree check: the spawn-time sanitize runs once, so if the workspace vanished
-        // between turns, clear the stale transcript and recreate the workspace.
+        // M8.6 per-turn worktree-missing check: the spawn-time sanitize runs
+        // exactly once when the actor is created and cached in
+        // ActorRegistry. If the workspace dir is deleted out-of-band between
+        // turns, the cached actor would otherwise serve a stale in-memory
+        // transcript whose tool calls reference state that no longer exists.
+        // Clear the transcript and recreate the workspace so the next LLM
+        // call starts from a known-empty state.
         if check_worktree && !self.user_workspace.exists() {
             warn!(
                 session = %self.session_key,
@@ -7425,15 +8195,22 @@ impl SessionActor {
             return;
         };
 
-        // Capture ContextManager history before persisting the user message (the agent appends it).
-        // Resolve the probed context window first so a resumed session doesn't compact by a stale
-        // value.
+        // M16-D2: capture ContextManager-derived prompt history before
+        // persisting this turn's user message, because the agent appends the
+        // current user message internally.
+        // #2135 round-3 P1: resolve a lazily-probed context window before
+        // the ContextManager threshold below reads it — a resumed gateway
+        // session must not PERSIST a compaction sized by the stale catalog
+        // value. Immediate no-op for non-probing providers, once resolved.
         self.agent.llm_provider().ensure_ready().await;
         let history_for_agent: Vec<Message> =
             self.context_history_for_agent("pre_turn_speculative");
 
-        // Persist the user message (image + attachment media) BEFORE spawning so overflow sees it
-        // and later turns can re-reference attachments.
+        // Save the primary user message to session history BEFORE spawning
+        // so overflow reads see it in context (chronological ordering).
+        // Persist BOTH image_media and attachment_media so future turns can
+        // re-reference uploaded audio/files. Without this, attachments only
+        // survived as TurnAttachmentContext for the current turn.
         let client_message_id = inbound_client_message_id(&inbound);
         if is_master_continuation {
             debug!(
@@ -7474,16 +8251,31 @@ impl SessionActor {
         );
         let tracker = Arc::clone(&token_tracker);
         let session_timeout = self.session_timeout;
-        // Stamp session/turn into `RouterContext`; the failover forwarder filters on
-        // `originating_session_id`, so unstamped failovers never surface.
+        // Wave-4 B3.4 — stamp session_id / turn_id into the task-local
+        // `RouterContext` so AdaptiveRouter::publish_failover attributes
+        // every emitted FailoverEvent to this session. The forwarder
+        // task filters strictly on `originating_session_id`, so without
+        // this stamp the gateway's failover surfacing would never fire.
         let router_session_id = self.session_key.to_string();
         let router_turn_id = client_message_id.clone();
-        // Map the session topic to a capability lane for the router. Must match the WS path in
-        // `ui_protocol.rs` so model selection is identical; no `lane_routing` = built-in defaults.
+        // RFC-3 (#1292): resolve the session's topic to a capability
+        // lane (slides/code/research/etc. → InstructionStrong /
+        // CodeCapable / etc.) and pass it to the AdaptiveRouter via
+        // `with_lane_context`. The WS turn path in `ui_protocol.rs`
+        // does the same — both paths must stay in lockstep so
+        // model selection is identical whether a session is opened
+        // through gateway or web. Pre-RFC-3 behavior persists for
+        // profiles without `lane_routing` config (built-in defaults
+        // resolve unknown prefixes to General, which is a no-op).
         let lane_ctx =
             octos_llm::LaneContext::for_topic(self.session_key.topic(), self.lane_routing.as_ref());
 
-        // Overflow snapshot excludes the primary user message, or the LLM re-answers it too.
+        // Snapshot for overflow tasks: conversation context BEFORE the
+        // primary task, EXCLUDING the primary user message.  Overflow needs
+        // identity, preferences, and prior exchanges, but must NOT see the
+        // primary question — otherwise the LLM re-answers it alongside the
+        // overflow question.  Same base as history_for_agent (primary user
+        // message stripped).
         let overflow_history = history_for_agent.clone();
 
         let mut agent_task = tokio::spawn(async move {
@@ -7536,9 +8328,13 @@ impl SessionActor {
                         Err(e) => {
                             warn!(session = %self.session_key, error = %e, "agent task panicked");
                             self.send_reply("Internal error during processing.").await;
-                            // Don't set `cancelled`: the panicked task was the producer, and this
-                            // arm returns before the per-turn reset, so it would turn a recoverable
-                            // panic into actor teardown.
+                            // Do NOT set `cancelled` here: the panicked task
+                            // WAS the producer, and any straggler send is
+                            // released by the forwarder abort → receiver close.
+                            // Setting the flag would also break the actor loop
+                            // (this arm returns before the per-turn reset),
+                            // silently turning a recoverable panic into actor
+                            // teardown — a behavior change main never had.
                             if let Some(ref handle) = stream_forwarder {
                                 handle.abort();
                             }
@@ -7583,9 +8379,11 @@ impl SessionActor {
                                     elapsed_ms = elapsed.as_millis(),
                                     "interrupt: aborting primary task for new message"
                                 );
-                                // Set the flag BEFORE the aborts: abort can't reach code parked in
-                                // block_in_place; the forwarder abort closes the receiver and
-                                // releases any blocked send.
+                                // Set the flag BEFORE the aborts: abort cannot
+                                // reach code parked inside block_in_place, so
+                                // the flag stops the agent loop at its next
+                                // check; the forwarder abort closes the receiver
+                                // and releases any blocked reliable send.
                                 self.cancelled.store(true, Ordering::Release);
                                 agent_task.abort();
                                 if let Some(ref handle) = stream_forwarder {
@@ -7630,9 +8428,11 @@ impl SessionActor {
                                 })).await;
                         }
                         None => {
-                            // All senders dropped (shutdown). Set the flag BEFORE the aborts: abort
-                            // can't reach code parked in block_in_place; the forwarder abort
-                            // releases any blocked send.
+                            // All senders dropped — actor shutting down. Set the
+                            // cancel flag FIRST so the agent loop stops at its
+                            // next check (abort alone cannot reach code parked
+                            // inside block_in_place); the forwarder abort closes
+                            // the receiver and releases any blocked reliable send.
                             self.cancelled.store(true, Ordering::Release);
                             agent_task.abort();
                             if let Some(ref handle) = stream_forwarder {
@@ -7658,7 +8458,12 @@ impl SessionActor {
         // Drop the semaphore permit before &mut self operations below.
         drop(_permit);
 
-        // Flush retry-bucket state to its sidecar for the next turn. Best-effort: log on failure.
+        // Review A F-015: flush the cross-turn persistent retry-bucket state
+        // to its JSON sidecar so the next `process_message` call on this
+        // session sees the accumulated buckets. The in-memory `Arc<Mutex<..>>`
+        // has already been mutated by the agent loop's guard; we just need
+        // to persist it before the next turn loads. Best-effort: if the
+        // sidecar write fails we log and carry on.
         if let Some(ref retry_path) = self.retry_state_path {
             let snapshot = self
                 .persistent_retry_state
@@ -7752,13 +8557,22 @@ impl SessionActor {
                     });
                 self.record_usage_event(cr, client_message_id.as_deref())
                     .await;
-                // Session-cumulative cost, read after the fold so it includes this run (clients
-                // merge it into session stats despite living in per-message metadata).
+                // Session-cumulative, read AFTER the fold above so it
+                // includes the run that just completed. Despite living in
+                // per-message metadata this field is named `session_cost`,
+                // and clients merge it into session stats — it used to
+                // carry only THIS turn priced at the final model, silently
+                // shrinking the displayed spend after every model switch.
                 let session_cost = {
                     let snapshot = self.session_usage.snapshot();
                     (snapshot.priced_runs > 0).then_some(snapshot.spend_usd)
                 };
-                // Forward per-node tool cost rows to the SSE `done` event for the cost panel.
+                // Bug 3 / W1.G4 cost panel — collect per-node cost rows that
+                // tools (today: `run_pipeline`) surfaced through their
+                // `ToolResult.structured_metadata` side-channel. Without this
+                // accumulator the data was being silently dropped between
+                // the tool boundary and the SSE `done` event, leaving the
+                // dashboard's CostBreakdown panel data-blind in production.
                 let all_node_costs = collect_node_costs(&cr.tool_results);
                 let mut meta_obj = serde_json::json!({
                     "_completion": true,
@@ -7989,8 +8803,11 @@ impl SessionActor {
         let user_workspace = self.user_workspace.clone();
         let data_dir = self.data_dir.clone();
         let overflow_client_message_id = inbound_client_message_id(msg);
-        // Overflow runs are detached from the actor; clone usage plumbing so they fold and record
-        // usage like foreground turns.
+        // codex #1632 P2: overflow runs consume real tokens but never
+        // reached `record_usage_event` (they run detached from the actor),
+        // so both the live session-usage base and the durable ledger
+        // omitted them. Clone the plumbing so the completion arm below can
+        // fold + record with the same numbers a foreground turn would.
         let overflow_session_usage = self.session_usage.clone();
         let overflow_usage_ledger = self.usage_ledger.clone();
         let overflow_usage_profile_id = self.usage_profile_id.clone();
@@ -8010,8 +8827,15 @@ impl SessionActor {
             )
             .await;
 
-            // Emit session_result for overflow user message B so its streamed reply routes to B's
-            // bubble. Non-api channels ignore `_session_result`.
+            // Restore the overflow user-message session_result emission that
+            // was removed by 14ac3f3a — without it the web client has no signal
+            // that user message B has a response slot, so streaming tokens for
+            // B's reply bind to A's bubble (or render nowhere). The
+            // timestamp-primary comparator handles ORDERING client-side; this
+            // session_result handles ROUTING server-side. The two are
+            // complementary, not exclusive. See #616. Channel-side fanout
+            // (api_channel.rs) only honours `_session_result` for the api
+            // channel; non-api adapters (telegram/etc) ignore it harmlessly.
             if let Some(seq) = user_seq_for_overflow {
                 let metadata = user_session_result_metadata(
                     &session_key,
@@ -8035,9 +8859,19 @@ impl SessionActor {
                 .await;
             }
 
-            // Refresh history so overflow sees the primary's reply if it landed. Bounded 2s wait;
-            // otherwise keep the snapshot that excludes the primary user message (avoids
-            // re-answering it).
+            // Refresh the history snapshot so the overflow LLM sees the
+            // primary turn's assistant reply if it has already landed. The
+            // pre_primary_history_vec snapshot was captured before the primary
+            // agent even started, so it would otherwise miss any answer the
+            // primary just produced (e.g. a weather lookup the user asked
+            // about right before sending the overflow follow-up).
+            //
+            // Bounded wait: 2s is enough for typical primary turns to flush
+            // their final message; long-running primaries fall through with
+            // the original pre_primary_history snapshot to preserve the
+            // pre-fix safety property (overflow never sees the primary user
+            // message in isolation, which would tempt the LLM to re-answer
+            // it alongside the overflow question).
             let fresh_snapshot = wait_for_primary_assistant_reply(
                 &session_handle,
                 max_history,
@@ -8095,7 +8929,9 @@ impl SessionActor {
 
             // ── Run agent with task-local reporter override ─────────────────
             //
-            // Stamp `RouterContext` so overflow failovers are attributed to this session.
+            // Wave-4 B3.4 — stamp `RouterContext` so the overflow agent's
+            // failovers are attributed to this session. The forwarder
+            // task filters strictly on `originating_session_id`.
             let reporter_for_scope = overflow_reporter.clone();
             let router_ctx_session = session_key.to_string();
             let router_ctx_turn = overflow_client_message_id.clone();
@@ -8134,7 +8970,11 @@ impl SessionActor {
                 handle.stop().await;
             }
 
-            // Account usage BEFORE any response-suppression exit: tokens were spent regardless.
+            // Codex #1632 r2 P2: account BEFORE any response-suppression
+            // exit (slash-command cancellation, pending-approval refusal)
+            // — the tokens were consumed regardless of whether the reply
+            // is shown. Same numbers, same attribution rules as
+            // `record_usage_event` on foreground turns.
             if let Some(conv_response) =
                 result.as_ref().ok().and_then(ConversationOutcome::response)
             {
@@ -8181,8 +9021,11 @@ impl SessionActor {
                         partial: conv_response,
                     },
                 ) => {
-                    // Overflow turns have no pending-approval store, so approval can't suspend
-                    // here; tell the user to retry serially instead of dropping silently.
+                    // Phase 4 (docs/ROBRIX-PHASE4-APPROVAL-FLOW-ADR.md):
+                    // concurrent overflow turns have no pending-approval
+                    // store (they run detached from the actor), so a
+                    // rule-matched tool call cannot suspend here. Tell the
+                    // user to retry serially instead of dropping silently.
                     if conv_response.pending_approval.is_some() {
                         let _ = out_tx
                             .send(text_outbound(
@@ -8203,14 +9046,38 @@ impl SessionActor {
                         &conv_response,
                         incomplete,
                     );
-                    // Save only the final reply: concurrent overflow tasks' tool_call ids could
-                    // collide. Keep its seq and timestamp for `_session_result`, which routes via
-                    // watchers after the primary SSE closes.
+                    // Save ONLY the final assistant reply to session history.
+                    // Intermediate tool_call/tool_result messages are NOT saved
+                    // to avoid tool_call ID collisions when multiple overflow
+                    // tasks run concurrently (e.g. two deep_search_0 IDs).
+                    //
+                    // Capture the committed seq + timestamp so the outbound
+                    // fanout below can carry `_session_result` metadata. The
+                    // ApiChannel routes that metadata through
+                    // `broadcast_session_event` → watchers, which survives
+                    // the primary turn's SSE stream completion. Without this,
+                    // the overflow reply would only route through
+                    // `pending[session_id]` — already removed when the
+                    // primary turn completed — and would be silently dropped
+                    // (FA-11 defect B).
                     let final_reply_timestamp = chrono::Utc::now();
-                    // Pre-stamp `thread_id` with this overflow's cmid: out-of-order finalisation
-                    // would otherwise bind the reply to the latest user message on reload.
+                    // PR A: typed assistant-message construction for the
+                    // speculative-overflow path. Issue #740 fix: pre-stamp
+                    // `thread_id` with the overflow user's own cmid.
+                    // Without this, when multiple rapid-fire overflow tasks
+                    // finalise in an out-of-order sequence (e.g. Q2's reply
+                    // lands after Q5's user message has been persisted),
+                    // `add_message_with_seq`'s derivation fallback picks
+                    // the latest user (Q5) instead of THIS overflow's
+                    // originating user (Q2), and the persisted JSONL row
+                    // mis-binds the reply under Q5's bubble on reload.
+                    // Mirrors PR #739's BackgroundResult fix for the
+                    // speculative-overflow code path.
                     let thread_id = match overflow_client_message_id.as_deref() {
                         Some(tid) if !tid.is_empty() => tid.to_string(),
+                        // Non-API channels arrive without cmid: derive from history under
+                        // the session lock so the persist succeeds with the fail-closed
+                        // split. See `fallback_thread_id_for_assistant`.
                         _ => fallback_thread_id_for_assistant(
                             &session_handle.lock().await.session().messages,
                         ),
@@ -8288,9 +9155,21 @@ impl SessionActor {
                             .as_ref()
                             .is_some_and(|sr| sr.suppressed_by_app_reply);
 
-                    // `already_streamed` is unreliable for ApiChannel (always `Some`). With a
-                    // committed seq always emit `_session_result` (durable watcher fanout); empty
-                    // body if already rendered, to avoid duplicates.
+                    // FA-12 defect C: `already_streamed` is an unreliable
+                    // "content already delivered" signal for ApiChannel —
+                    // its `send_with_id` always returns `Some("sse-{chat_id}")`
+                    // so the first stream_forwarder flush marks the overflow
+                    // as "streamed", even if subsequent chunks silently no-op
+                    // because `pending[chat_id]` was removed by the primary
+                    // turn's `_completion`. Decouple the durable metadata
+                    // emission from the user-facing content rendering: when
+                    // we have a committed seq, always emit `_session_result`
+                    // metadata so `ApiChannel::send` routes via
+                    // `broadcast_session_event` → watchers (the durable
+                    // fanout that survives primary-turn completion). When
+                    // the channel already rendered the content inline, emit
+                    // with empty body so non-API channels don't produce a
+                    // duplicate bubble and the web side doesn't double-render.
                     let have_durable_metadata = committed_seq.is_some();
                     let should_emit = !reply.trim().is_empty()
                         && !app_reply_suppressed
@@ -8330,8 +9209,13 @@ impl SessionActor {
                         } else {
                             reply
                         };
-                        // Tag wire events with the overflow's cmid; its done event is the
-                        // primary's, so the overflow may render before the primary completes.
+                        // M8.10 PR #2: tag the overflow assistant reply
+                        // with the overflow user's cmid so any wire events
+                        // ApiChannel emits (replace, file, …) carry the
+                        // correct thread_id. The done event for the overflow
+                        // is the primary completion's done — that one is
+                        // tagged with the primary's cmid, so an overflow
+                        // can render before the primary completes.
                         set_thread_id(&mut metadata, overflow_client_message_id.as_deref());
                         let _ = out_tx
                             .send(text_outbound(
@@ -8396,8 +9280,15 @@ impl SessionActor {
         // response charges 0 to the goal budget (set to the real usage below
         // once the LLM response is in hand).
         self.last_turn_total_tokens = 0;
-        // User-initiated turns reset the consecutive-recovery cap. Recovery and master
-        // continuations are server-driven, so they don't.
+        // Consecutive-recovery cap reset
+        // (feat/spawn-only-failure-feedback-loop): user-initiated turns
+        // break the "recovery chain" — once the user re-engages we no
+        // longer count the prior auto-recoveries against the cap. Master
+        // continuations are server-driven and don't represent user
+        // re-engagement, so they're excluded too. The recovery path stamps
+        // `_recovery_turn = true` in metadata via
+        // `synthetic_master_continuation_inbound`; any inbound without that
+        // flag counts as user-initiated for this reset.
         let is_recovery_turn = inbound_is_recovery_turn(&inbound);
         // A completion-review turn (event-driven background acknowledgment) is
         // server-driven too — it must NOT reset the consecutive-auto-turn cap,
@@ -8451,8 +9342,12 @@ impl SessionActor {
             return;
         };
 
-        // Pre-turn history from ContextManager (may install a compacted generation; raw history
-        // untouched). Resolve the provider first: the threshold depends on context_window().
+        // M16-D2: the production pre-turn prompt history comes from the
+        // ContextManager. If the active context is over threshold this installs
+        // a compacted generation before the model call; raw session history
+        // remains durable and unchanged.
+        // #2135 round-3 P1: same readiness requirement as the speculative
+        // path above — the threshold derives from context_window().
         self.agent.llm_provider().ensure_ready().await;
         let history: Vec<Message> = self.context_history_for_agent("pre_turn");
 
@@ -8460,9 +9355,33 @@ impl SessionActor {
         let (status_handle, stream_forwarder) =
             self.begin_turn_stream(&inbound, status_prompt, &client_message_id, &token_tracker);
 
-        // Stamp `RouterContext`: the failover forwarder filters on `originating_session_id`.
-        // Refresh the in-flight marker only while tokens advance, so a wedged turn still ages out;
-        // blocked-on-subagent liveness is checked in `is_goal_dispatch_in_flight`.
+        // Process through agent (potentially long LLM call).
+        //
+        // Wave-4 B3.4 — stamp `RouterContext` so AdaptiveRouter's failover
+        // publisher attributes events to this session. The gateway-side
+        // failover forwarder filters strictly on `originating_session_id`
+        // (a `None` stamp would leak failovers to every concurrent
+        // session on a shared profile-scoped router), so we MUST set it
+        // here.
+        // #2003 — keep this session's in-flight marker fresh WHILE the turn is
+        // genuinely producing, so a legitimately long turn is never mistaken
+        // for an abandoned one and un-protected mid-flight.
+        //
+        // The refresh is gated on OBSERVABLE PROGRESS (the shared TokenTracker
+        // advancing), not on the turn merely existing. A plain timer would keep
+        // re-stamping in exactly the case the staleness horizon is for — a turn
+        // wedged forever awaiting something that never resolves — and would
+        // silently revert #2004. A turn that has stopped producing tokens stops
+        // being refreshed and ages out normally.
+        //
+        // `touch_goal_dispatch_in_flight` is a no-op when this session has no
+        // marker (an ordinary interactive turn), so this costs nothing there.
+        // Refresh gated on the turn's own LLM work PRODUCING. The other proof
+        // of life — this session having non-terminal background-task agents,
+        // i.e. a turn blocked awaiting sub-agents, which emits no tokens at all
+        // — is evaluated inside `is_goal_dispatch_in_flight` itself, next to
+        // the marker, because the orchestrator already receives that state via
+        // `upsert_background_task_agent` and needs no plumbing to see it.
         let in_flight_heartbeat = {
             let tracker = Arc::clone(&token_tracker);
             let session_key = self.session_key.clone();
@@ -8563,8 +9482,16 @@ impl SessionActor {
         if let Some(cr) = result.as_ref().ok().and_then(ConversationOutcome::response) {
             self.record_usage_event(cr, client_message_id.as_deref())
                 .await;
-            // Record this turn's real tokens incl. cache reads/writes, so goal budgets charge true
-            // cost.
+            // Attribute this turn's real token usage so a goal continuation
+            // charges its budget correctly (read by
+            // `maybe_advance_goal_runtime_after_turn`).
+            //
+            // #1650 — include cache reads/writes (disjoint from
+            // `input_tokens`) so a cache-heavy `GoalContinue` drained
+            // through this SessionActor (CLI/gateway) path charges the
+            // goal its TRUE cost, matching the AppUI `run_standalone_turn`
+            // sum. Without this, cache-heavy goal turns on this path
+            // undercount `tokens_used` and can slip past `token_budget`.
             self.last_turn_total_tokens = u64::from(cr.token_usage.input_tokens)
                 .saturating_add(u64::from(cr.token_usage.output_tokens))
                 .saturating_add(u64::from(cr.token_usage.cache_read_tokens))
