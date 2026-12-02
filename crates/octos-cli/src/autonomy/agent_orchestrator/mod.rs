@@ -163,28 +163,6 @@ fn goal_task_settle_backoff(attempt: u32) -> std::time::Duration {
     capped.min(std::time::Duration::from_secs(2))
 }
 
-/// #2055 review round 5 — settle blocking-core entries, keyed PER TASK so a
-/// contention test's release gate observes exactly ITS chain's attempts:
-/// the earlier process-global counter could be satisfied by parallel tests'
-/// attempts before this task's retry ever entered (a false pass).
-#[cfg(test)]
-fn goal_task_settle_attempt_counts() -> &'static StdMutex<HashMap<String, u64>> {
-    static COUNTS: OnceLock<StdMutex<HashMap<String, u64>>> = OnceLock::new();
-    COUNTS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-/// #2091 — parks the REAL settle attempt after its flight hold and generation
-/// fence, before SQLite I/O. The test must receive the hook's acknowledgement;
-/// a timeout is a failed setup, never evidence that the chain was in flight.
-#[cfg(test)]
-type GoalTaskSettleAttemptHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
-
-#[cfg(test)]
-fn goal_task_settle_attempt_hook() -> &'static StdMutex<Option<GoalTaskSettleAttemptHook>> {
-    static HOOK: OnceLock<StdMutex<Option<GoalTaskSettleAttemptHook>>> = OnceLock::new();
-    HOOK.get_or_init(|| StdMutex::new(None))
-}
-
 /// #2055 review round 7 (W2) — the single source of binding generations: a
 /// process-wide monotonic counter, so a generation value can never repeat
 /// for any entry, ever — including a remove-then-re-stash of the SAME task
@@ -2051,18 +2029,6 @@ impl InProcessAgentOrchestrator {
                 cwd_hash,
                 epoch: join.join_epoch.saturating_add(1),
             });
-        // The full child and optional epoch are one checked ledger event. A
-        // write failure cannot leave a valid epoch-only admission behind.
-        // Keep the append under the state lock so two admissions cannot pick
-        // the same next epoch. No-store runtimes explicitly admit in memory.
-        #[cfg(test)]
-        if state.force_admission_persist_failure {
-            state.force_admission_persist_failure = false;
-            return Err(agent_persist_error(
-                &agent,
-                std::io::Error::other("forced admission persist failure"),
-            ));
-        }
         persist_agent_admission(&state, &agent, cohort.clone())
             .map_err(|error| agent_persist_error(&agent, error))?;
         if let Some(cohort) = cohort {
@@ -2695,14 +2661,6 @@ impl InProcessAgentOrchestrator {
         Ok(autonomy_agent_json(&agent))
     }
 
-    /// #2066 round 3 (codex fix 2) — TEST ONLY: the non-atomic pop lost its
-    /// last production caller when the AppUI runner moved to
-    /// [`Self::drain_and_claim_ready_continuation_for_session`]. Popping
-    /// without claiming is exactly the pop-before-claim hazard fix 2 removed
-    /// (a dispatcher that pops and then loses the claim race completes the
-    /// popped one-shot unexecuted), so no production path may use this; the
-    /// AppUI source guard additionally forbids it at the runner site. Tests
-    /// keep it as a convenient queue-inspection harness.
     #[cfg(test)]
     pub(crate) fn drain_ready_continuations_for_session(
         &self,
@@ -2739,7 +2697,6 @@ impl InProcessAgentOrchestrator {
     /// no other subsystem can re-enqueue for the session until the guard drops
     /// at the end of the turn. A session already in-flight drains nothing (its
     /// enqueue is suppressed) → the caller defers.
-    #[cfg_attr(test, track_caller)]
     pub(crate) fn drain_and_claim_ready_continuation_for_session(
         &'static self,
         session_id: &SessionKey,
@@ -2750,15 +2707,6 @@ impl InProcessAgentOrchestrator {
         Vec<QueuedMasterContinuation>,
         Option<GoalDispatchInFlightGuard>,
     ) {
-        #[cfg(test)]
-        if session_id.0.starts_with("session-actor-tests:")
-            && !std::panic::Location::caller()
-                .file()
-                .ends_with("session_actor.rs")
-        {
-            // These tests drive their own SessionActor; other drains must not steal its turns.
-            return (Vec::new(), None);
-        }
         let mut state = self.state();
         // Defer ENTIRELY if a turn is already in flight for this session —
         // before draining anything. The enqueue suppression only covers
@@ -7932,14 +7880,6 @@ impl InProcessAgentOrchestrator {
         attempt: u32,
         flight: GoalTaskSettleFlightGuard,
     ) {
-        #[cfg(test)]
-        {
-            *goal_task_settle_attempt_counts()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(task_id.to_owned())
-                .or_insert(0) += 1;
-        }
         // Round 6 (V2b) / round 7 — this attempt's flight hold is released
         // on EVERY exit path (success, exhaustion, fence-kill,
         // panic-unwind) by the RECEIVED guard's Drop, and nowhere else: one
@@ -7964,18 +7904,6 @@ impl InProcessAgentOrchestrator {
                     "goal task-row settle chain is stale (binding removed or re-stashed); dying"
                 );
                 return;
-            }
-        }
-        #[cfg(test)]
-        {
-            let hook = goal_task_settle_attempt_hook()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            // Drop the slot lock BEFORE the hook: the test clears the global
-            // hook before releasing its parked attempt.
-            if let Some(hook) = hook {
-                hook(task_id);
             }
         }
         let ledger_dir = Self::goal_ledger_dir(&binding.profile_data_dir);
@@ -11397,16 +11325,6 @@ impl InProcessAgentOrchestrator {
         let queued = {
             let mut state = self.state();
             let store = state.supervisor_store.clone();
-            // Round-3 lost-update-race test hook: simulate a `monitor/resume`
-            // landing in the unlocked gap by resetting the window here, right
-            // before the accounting recompute reads the CURRENT record.
-            #[cfg(test)]
-            if state.reset_window_before_accounting {
-                if let Some(record) = state.monitors.get_mut(monitor_id) {
-                    record.rate_window_start_ms = now;
-                    record.rate_window_count = 0;
-                }
-            }
             let enqueue_outcome = state.continuations.enqueue(request);
             let durable = match &enqueue_outcome {
                 // A Duplicate collapsed onto an ALREADY-persisted wake (this
@@ -11798,28 +11716,6 @@ fn monitor_expired_budget_slot() -> &'static StdMutex<HashMap<String, OriginBudg
     BUDGETS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
-#[cfg(not(test))]
-fn monitor_expired_now() -> Instant {
-    Instant::now()
-}
-
-// Budget-window tests must not depend on the host's wall time: on a heavily
-// loaded CI machine (72 cores running 8 runner slots × 16-way cargo builds)
-// the emission loop can be descheduled long enough to straddle the 60s
-// window, which is a scheduling artifact, not a budget-semantics change.
-#[cfg(test)]
-thread_local! {
-    static MONITOR_EXPIRED_NOW_FOR_TEST: std::cell::Cell<Option<Instant>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-fn monitor_expired_now() -> Instant {
-    MONITOR_EXPIRED_NOW_FOR_TEST
-        .with(|slot| slot.get())
-        .unwrap_or_else(Instant::now)
-}
-
 /// Hand a `monitor/expired` event to the installed sink. Best-effort: no
 /// sink (or a poisoned slot) drops the event with a trace line — the durable
 /// status transition has already happened, so nothing is lost for the model.
@@ -11855,7 +11751,7 @@ fn emit_monitor_expired(event: MonitorExpiredEvent) {
         cap_admit(
             &mut budgets,
             &key,
-            monitor_expired_now(),
+            Instant::now(),
             MONITOR_EXPIRED_WINDOW,
             MONITOR_EXPIRED_MAX_PER_WINDOW,
         )
@@ -11883,8 +11779,7 @@ fn emit_monitor_expired(event: MonitorExpiredEvent) {
     }
 }
 
-#[derive(Debug)]
-#[allow(clippy::derivable_impls)] // see the manual-Default comment below (#7 round 3)
+#[derive(Debug, Default)]
 struct AutonomyRuntimeState {
     agents: HashMap<String, AutonomyAgentRecord>,
     /// Refs #2102 (Gap 3) — per-COHORT scatter-join bookkeeping. `join_epoch`
@@ -12083,107 +11978,6 @@ struct AutonomyRuntimeState {
     /// died without charging — is inert: the charge paths consult it only
     /// when the key has no live goal, profile-checked and goal-id-bound).
     cleared_goal_tombstones: std::collections::HashMap<SessionKey, ClearedGoalTombstone>,
-    /// #1977 codex round 2 — test-only switch that makes the next monitor wake
-    /// persist be treated as FAILED, simulating a crash exactly at the durable
-    /// wake write. Per-instance (fresh `InProcessAgentOrchestrator::default()`
-    /// per test), so it never leaks across parallel tests.
-    #[cfg(test)]
-    force_wake_persist_failure: bool,
-    /// #1707 round 2 (codex Blocker 1, fix 3) — test-only switch that makes
-    /// `persist_continuation_coalesced_checked` fail BEFORE touching the store,
-    /// exercising the fold-ABORT path (no tombstones, extras requeued, batch
-    /// delivered as-is). Per-instance, like `force_wake_persist_failure`.
-    #[cfg(test)]
-    force_coalesce_persist_failure: bool,
-    /// #1707 round 4 (codex Should-fix 3) — test-only switch: the FIRST folded
-    /// -extra tombstone batch attempt fails (the hook, not the store, returns
-    /// the failure), so the checked warn + exactly-once retry path is
-    /// exercised end-to-end. Self-disarming (reset on use), per-instance.
-    #[cfg(test)]
-    force_tombstone_failure_once: bool,
-    /// #1977 codex round 3 — test-only switch that resets the firing monitor's
-    /// rate window right before phase-2 accounting, simulating a concurrent
-    /// `monitor/resume` landing in the unlocked gap (defect 2). Per-instance.
-    #[cfg(test)]
-    reset_window_before_accounting: bool,
-    /// #1707 round 7 (board item #12, codex round-2 B4 residue) — test-only
-    /// switch that makes the SCATTER persist (`persist_scatter_queued_checked`)
-    /// fail BEFORE touching the store, so the crash window "child record
-    /// persisted, scatter persist failed, restart" is exercised end-to-end
-    /// (marks NOT advanced; restore rebuild re-emits the join). Self-disarms
-    /// after one use; per-instance, like `force_coalesce_persist_failure`.
-    #[cfg(test)]
-    force_scatter_persist_failure: bool,
-    /// #20 (round-4 B2) — test-only switch that makes the CHECKED cohort-
-    /// admission write (`record_agent_admitted`) fail BEFORE touching the
-    /// store, so the admission path's genuine `Err` handling (no in-memory
-    /// bump, no child insert, no half-state) is exercised end-to-end.
-    /// Self-disarms after one use; per-instance, like the other force hooks.
-    #[cfg(test)]
-    force_admission_persist_failure: bool,
-    /// One-shot durable carrier read failure during a terminal correction.
-    #[cfg(test)]
-    force_correction_carrier_read_failure: bool,
-    /// #27 (round-4, #18 SF3) — test-only switch: after the armed scatter
-    /// persist fails and the key is recorded in `pending_unpersisted_scatters`,
-    /// the FIRST checked retry ALSO fails, so the retry loop itself (not just
-    /// the initial failure) is exercised. Self-disarms after one use.
-    #[cfg(test)]
-    force_scatter_retry_failure_once: bool,
-}
-
-// Manual `Default` (NOT derived): the `#[cfg(test)]`-gated fields below
-// cannot coexist with `#[derive(Default)]`, so the cold path is spelled out —
-// every collection/flag defaults empty/zero. (#7 round 3 removed the last
-// non-zero init, `boot_instant_ms`; clippy's derive suggestion is a false
-// positive under cfg-gating.)
-#[allow(clippy::derivable_impls)]
-impl Default for AutonomyRuntimeState {
-    fn default() -> Self {
-        Self {
-            agents: HashMap::new(),
-            scatter_join_state: HashMap::new(),
-            delivered_child_marks: HashMap::new(),
-            continuation_revisions: HashMap::new(),
-            workspace_message_occurrences: HashSet::new(),
-            delivered_scatter_marks: HashMap::new(),
-            pending_unpersisted_scatters: std::collections::HashMap::new(),
-            goals: HashMap::new(),
-            loops: HashMap::new(),
-            monitors: HashMap::new(),
-            continuations: MasterContinuationScheduler::default(),
-            supervisor_store: None,
-            fleet_store: None,
-            cron_service: None,
-            fleet_pool: None,
-            fleet_ledger_data_dir: None,
-            next_goal_seq: 0,
-            next_loop_seq: 0,
-            next_monitor_seq: 0,
-            goal_event_generation: 0,
-            goal_event_scope_index: HashMap::new(),
-            goal_event_scope_fifo: std::collections::VecDeque::new(),
-            cancellations: HashMap::new(),
-            in_flight_goal_sessions: std::collections::HashMap::new(),
-            cleared_goal_tombstones: std::collections::HashMap::new(),
-            #[cfg(test)]
-            force_wake_persist_failure: false,
-            #[cfg(test)]
-            force_coalesce_persist_failure: false,
-            #[cfg(test)]
-            force_tombstone_failure_once: false,
-            #[cfg(test)]
-            reset_window_before_accounting: false,
-            #[cfg(test)]
-            force_scatter_persist_failure: false,
-            #[cfg(test)]
-            force_admission_persist_failure: false,
-            #[cfg(test)]
-            force_correction_carrier_read_failure: false,
-            #[cfg(test)]
-            force_scatter_retry_failure_once: false,
-        }
-    }
 }
 
 impl InProcessAgentOrchestrator {
@@ -12509,21 +12303,6 @@ impl InProcessAgentOrchestrator {
         if entries.is_empty() {
             return 0;
         }
-        // Test hook: "fail" the FIRST batch attempt without touching the
-        // store (self-disarming flag read + cleared BEFORE borrowing the
-        // store) so the warn + exactly-once retry path is exercised
-        // end-to-end. The hook is shared with the fold path; whichever path
-        // runs first consumes it.
-        #[cfg(test)]
-        let force_first_attempt_failure = {
-            let armed = state.force_tombstone_failure_once;
-            if armed {
-                state.force_tombstone_failure_once = false;
-            }
-            armed
-        };
-        #[cfg(not(test))]
-        let force_first_attempt_failure = false;
         if let Some(store) = state.supervisor_store.as_ref() {
             // #15 SF3 — mirror the fold path's exactly-once retry
             // (`coalesce_terminal_continuations`). The tombstone batch's
@@ -12539,34 +12318,23 @@ impl InProcessAgentOrchestrator {
             // call count, is the serialization point. The forced-failure
             // flag itself was read (and self-disarmed) before this borrow;
             // see above.
-            let first_attempt_failed = if force_first_attempt_failure {
-                tracing::warn!(
-                    session_key = %session_id.0,
-                    count = entries.len(),
-                    reason,
-                    "/stop purge tombstone batch failed (forced, test hook); \
-                     retrying the batch once"
-                );
-                true
-            } else {
-                match store.record_continuations_coalesced(&entries) {
-                    Ok(()) => false,
-                    Err(err) => {
-                        // Checked, not swallowed: a restart replays the
-                        // purged items from their still-Queued durable
-                        // records (duplicate notification — the safe
-                        // direction). The in-memory purge and delivered
-                        // marks above still hold for THIS process.
-                        tracing::warn!(
-                            ?err,
-                            session_key = %session_id.0,
-                            count = entries.len(),
-                            reason,
-                            "/stop purge tombstone batch failed; retrying the batch once \
-                             (already-persisted entries dedup on replay)"
-                        );
-                        true
-                    }
+            let first_attempt_failed = match store.record_continuations_coalesced(&entries) {
+                Ok(()) => false,
+                Err(err) => {
+                    // Checked, not swallowed: a restart replays the
+                    // purged items from their still-Queued durable
+                    // records (duplicate notification — the safe
+                    // direction). The in-memory purge and delivered
+                    // marks above still hold for THIS process.
+                    tracing::warn!(
+                        ?err,
+                        session_key = %session_id.0,
+                        count = entries.len(),
+                        reason,
+                        "/stop purge tombstone batch failed; retrying the batch once \
+                         (already-persisted entries dedup on replay)"
+                    );
+                    true
                 }
             };
             if first_attempt_failed && let Err(err) = store.record_continuations_coalesced(&entries)
@@ -15289,36 +15057,6 @@ fn coalesce_terminal_continuations(
         retire_scatter_retry(state, item);
     }
     retire_scatter_retry(state, &primary);
-    // Carrier is durable — NOW tombstone the folded extras. A tombstone-write
-    // failure is NOT undone: the extra stays `Queued` and is re-enqueued on
-    // restart, which is the safe direction (a duplicate notification, never a
-    // lost one).
-    //
-    // Should-fix 3 — ONE batched append instead of N per-item appends: the
-    // fold runs under the global `AutonomyRuntimeState` lock, so N
-    // independent `record_continuation_completed` calls serialised N
-    // file-lock waits (and up to N snapshot compactions) while every
-    // orchestrator operation blocked. `record_continuations_coalesced`
-    // acquires the store append lock ONCE for the whole batch. Failures are
-    // checked, warned, and retried exactly once (the codex text's floor:
-    // "至少对失败记录 error/warn 并安排重试"). The retry rewrites the FULL
-    // batch; every entry's event id is stable (`continuation_completed:
-    // {group}:{id}:{completed_at_ms}`), so replay's `applied_event_ids`
-    // dedup makes rewriting an already-persisted entry a no-op — no
-    // double-application from a partial first batch.
-    //
-    // Test hook: "fail" the FIRST batch attempt without touching the store
-    // (self-disarming flag read + cleared BEFORE borrowing the store), so
-    // the checked warn + exactly-once retry path below is exercised
-    // end-to-end.
-    #[cfg(test)]
-    let force_first_attempt_failure = {
-        let armed = state.force_tombstone_failure_once;
-        if armed {
-            state.force_tombstone_failure_once = false;
-        }
-        armed
-    };
     if let Some(store) = state.supervisor_store.as_ref() {
         let result = format!("coalesced into {}", primary.dedupe_key.as_str());
         let entries: Vec<CoalescedTombstoneEntry> = folded_keys
@@ -15333,36 +15071,7 @@ fn coalesce_terminal_continuations(
                 attempt: 0,
             })
             .collect();
-        #[cfg(test)]
-        let needs_first_attempt = {
-            if force_first_attempt_failure {
-                tracing::warn!(
-                    session_key = %session_id.0,
-                    profile_id = %profile_id,
-                    carrier = %primary.dedupe_key.as_str(),
-                    count = entries.len(),
-                    "folded-extra tombstone batch failed (forced, test hook); \
-                     retrying the batch once"
-                );
-                if let Err(err) = store.record_continuations_coalesced(&entries) {
-                    tracing::warn!(
-                        ?err,
-                        session_key = %session_id.0,
-                        profile_id = %profile_id,
-                        carrier = %primary.dedupe_key.as_str(),
-                        count = entries.len(),
-                        "folded-extra tombstone batch retry also failed; the extras may \
-                         re-appear after a restart (safe direction — duplicate, not loss)"
-                    );
-                }
-                false
-            } else {
-                true
-            }
-        };
-        #[cfg(not(test))]
-        let needs_first_attempt = true;
-        if needs_first_attempt && let Err(err) = store.record_continuations_coalesced(&entries) {
+        if let Err(err) = store.record_continuations_coalesced(&entries) {
             tracing::warn!(
                 ?err,
                 session_key = %session_id.0,
@@ -15497,15 +15206,6 @@ fn enqueue_agent_terminal_continuations(
             if carried_coalesced.is_none()
                 && let Some(store) = state.supervisor_store.as_ref()
             {
-                #[cfg(test)]
-                let snapshot = if std::mem::take(&mut state.force_correction_carrier_read_failure) {
-                    Err(std::io::Error::other(
-                        "forced correction carrier read failure",
-                    ))
-                } else {
-                    store.load_state()
-                };
-                #[cfg(not(test))]
                 let snapshot = store.load_state();
                 match snapshot.and_then(|snapshot| {
                     durable_correction_carrier_metadata(&snapshot, agent, &group_id, &child_key)
@@ -16011,15 +15711,6 @@ fn persist_pending_scatter(state: &mut AutonomyRuntimeState, join_key: &str, _is
     let Some(store) = state.supervisor_store.as_ref() else {
         return;
     };
-    #[cfg(test)]
-    if (_is_retry && state.force_scatter_retry_failure_once) || state.force_scatter_persist_failure
-    {
-        if _is_retry {
-            state.force_scatter_retry_failure_once = false;
-        }
-        state.force_scatter_persist_failure = false;
-        return;
-    }
     let attempt = next_continuation_attempt(state, join_key);
     let outcome = store
         .record_continuation_queued_if_not_completed(queued_continuation_record(&item, attempt));
@@ -16415,15 +16106,6 @@ fn persist_continuation_coalesced_checked(
     state: &mut AutonomyRuntimeState,
     carrier: &QueuedMasterContinuation,
 ) -> std::io::Result<()> {
-    // #1707 round 2 (codex Blocker 1 fix 3) — test hook: fail BEFORE touching
-    // the store so the fold-abort path is exercised end-to-end (no tombstones
-    // written, extras requeued). Analogous to `force_wake_persist_failure`.
-    #[cfg(test)]
-    if state.force_coalesce_persist_failure {
-        return Err(std::io::Error::other(
-            "forced coalesced-carrier persist failure (test hook)",
-        ));
-    }
     let attempt = next_continuation_attempt(state, carrier.dedupe_key.as_str());
     let result = persist_continuation_queued_with_attempt(state, carrier, attempt);
     if result.is_ok() {
@@ -16445,20 +16127,6 @@ fn persist_continuation_queued_with_attempt(
     continuation: &QueuedMasterContinuation,
     attempt: u32,
 ) -> std::io::Result<()> {
-    // codex round 3 — the monitor crash-window test drives THIS real error
-    // path (not a parallel forced branch): when the hook is armed, the durable
-    // persist itself returns an error, so `handle_monitor_batch` exercises its
-    // genuine `Err` handling (roll back + WakeUndelivered). Scoped to the
-    // monitor wake kind so it never perturbs an unrelated continuation persist.
-    #[cfg(test)]
-    if state.force_wake_persist_failure
-        && matches!(&continuation.reason,
-            MasterContinuationReason::External(kind) if kind == MONITOR_FIRED_EXTERNAL_KIND)
-    {
-        return Err(std::io::Error::other(
-            "forced monitor wake persist failure (test hook)",
-        ));
-    }
     let Some(store) = state.supervisor_store.as_ref() else {
         return Ok(());
     };
