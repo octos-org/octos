@@ -10,7 +10,7 @@ use metrics::counter;
 use octos_core::{AgentId, InboundMessage, SessionScope, Task, TaskContext, TaskKind, TaskResult};
 use octos_llm::{ContextWindowOverride, LlmProvider, ProviderRouter};
 use octos_memory::EpisodeStore;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tracing::{info, warn};
 
 use super::mcp_agent::{
@@ -4577,7 +4577,7 @@ impl Tool for SpawnTool {
                             task_label.clone(),
                             parent_session_key.clone(),
                             child_session_key.clone(),
-                            None,
+                            None::<String>,
                             verify_phase.clone(),
                             Some("candidate terminal outputs resolved"),
                             terminal_files
@@ -4623,7 +4623,7 @@ impl Tool for SpawnTool {
                                 task_label.clone(),
                                 parent_session_key.clone(),
                                 child_session_key.clone(),
-                                None,
+                                None::<String>,
                                 verify_phase.clone(),
                                 Some("terminal outputs resolved"),
                                 tracked_output_files.clone(),
@@ -4798,7 +4798,7 @@ impl Tool for SpawnTool {
                                     task_label.clone(),
                                     parent_session_key.clone(),
                                     child_session_key.clone(),
-                                    None,
+                                    None::<String>,
                                     Some("deliver_result".to_string()),
                                     Some(terminal_result_text.clone()),
                                     tracked_output_files.clone(),
@@ -4819,8 +4819,8 @@ impl Tool for SpawnTool {
                                     task_label.clone(),
                                     parent_session_key.clone(),
                                     child_session_key.clone(),
-                                    None,
-                                    None,
+                                    None::<String>,
+                                    None::<String>,
                                     terminal_result_text.clone(),
                                     tracked_output_files.clone(),
                                     failure_action,
