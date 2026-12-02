@@ -389,9 +389,8 @@ async fn the_entry_answers_and_stops_only_its_own_turns_and_records_no_scope() {
     let session = chat.session_id().clone();
 
     let (ws, _frames) = ws_connection_for_test(1024);
-    let raise =
-        |connection| g1_raise_approval(connection, &fx.ledger, &fx.contracts, &fx.state, &session);
-    let (theirs_task, theirs) = raise(&ws).await;
+    let (theirs_task, theirs) =
+        g1_raise_approval(&ws, &fx.ledger, &fx.contracts, &fx.state, &session).await;
     let (ours_task, ours) = g1_raise_approval(
         &fx.entry.connection,
         &fx.ledger,
@@ -401,12 +400,12 @@ async fn the_entry_answers_and_stops_only_its_own_turns_and_records_no_scope() {
     )
     .await;
     let approve = |approval_id| octos_core::ui_protocol::ApprovalRespondParams {
-        session_id: session.clone(),
-        approval_id,
-        decision: ApprovalDecision::Approve,
         approval_scope: Some("approve_for_session".into()),
-        notification_event_id: None,
-        client_note: None,
+        ..octos_core::ui_protocol::ApprovalRespondParams::new(
+            session.clone(),
+            approval_id,
+            ApprovalDecision::Approve,
+        )
     };
     assert!(
         fx.entry
