@@ -64,7 +64,6 @@ mod subprocess_env;
 pub use subprocess_env::{register_secret_env_names, sanitize_default_subprocess_env};
 pub(crate) mod private_git;
 pub mod summarizer;
-pub mod swarm;
 pub mod task_inputs;
 pub mod task_supervisor;
 pub mod tools;
@@ -199,10 +198,6 @@ pub use subagent_summary::{
     DEFAULT_SUBAGENT_SUMMARY_WINDOW, SubAgentSummaryRegistry, SubAgentSummaryWatcher,
 };
 pub use summarizer::{ExtractiveSummarizer, Summarizer};
-pub use swarm::{
-    FileMailbox, InProcessMailbox, MAILBOX_SCHEMA_VERSION, MailboxBackend, MailboxEnvelope,
-    MailboxMessage, MailboxRecovery,
-};
 pub use task_supervisor::{
     BackgroundTask, RegisterTaskError, RelaunchOpts, RelaunchRequest, SpawnOnlyFailureSignal,
     TaskCancelError, TaskCancelToken, TaskLifecycleState, TaskLivenessLease, TaskRelaunchError,

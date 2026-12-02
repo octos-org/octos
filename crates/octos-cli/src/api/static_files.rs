@@ -28,11 +28,10 @@ impl AssetStore for EmbeddedAssets {
     }
 }
 
-/// The three SPA entry files, shared by the serve-time branches below and
+/// The two SPA entry files, shared by the serve-time branches below and
 /// the doctor introspection so the two surfaces cannot drift apart.
 const WEB_INDEX: &str = "web/index.html";
 const ADMIN_INDEX: &str = "admin/index.html";
-const SWARM_INDEX: &str = "swarm/index.html";
 
 /// Doctor introspection (#2384): one web UI bundle's availability to this
 /// binary, with the script that produces it — the same remediation the 503
@@ -50,15 +49,15 @@ pub(crate) struct UiBundleStatus {
 }
 
 /// Which web UI bundles this binary can serve. The SPAs live in gitignored
-/// `static/{web,admin,swarm}/` and only exist when their build scripts ran
+/// `static/{web,admin}/` and only exist when their build scripts ran
 /// before the cargo build, so a fresh-clone build has none of the three UI
 /// bundles and every UI route serves the 503 JSONs below — doctor surfaces
 /// that before the first `octos serve` instead of at it (#2384).
-pub(crate) fn embedded_ui_bundles() -> [UiBundleStatus; 3] {
+pub(crate) fn embedded_ui_bundles() -> [UiBundleStatus; 2] {
     ui_bundles_from_store(&EmbeddedAssets)
 }
 
-fn ui_bundles_from_store(assets: &dyn AssetStore) -> [UiBundleStatus; 3] {
+fn ui_bundles_from_store(assets: &dyn AssetStore) -> [UiBundleStatus; 2] {
     let mut admin = bundle_status(
         assets,
         "admin (/admin)",
@@ -82,12 +81,6 @@ fn ui_bundles_from_store(assets: &dyn AssetStore) -> [UiBundleStatus; 3] {
             WEB_INDEX,
         ),
         admin,
-        bundle_status(
-            assets,
-            "swarm (/swarm)",
-            "./scripts/build-swarm-app.sh",
-            SWARM_INDEX,
-        ),
     ]
 }
 
@@ -108,17 +101,9 @@ fn bundle_status(
 /// The admin dashboard SPA handles all UI routes (login, profiles, users, etc.).
 ///
 /// The React SPA uses `basename="/admin"`, so all UI paths must start with `/admin/`.
-/// The swarm-app SPA uses `basename="/swarm"` and is served from the parallel
-/// `/swarm/` mount for the M7.6 PM+supervisor orchestrator. Non-matching
-/// paths are redirected to the default UI — `/app/` (octos-web) when its
+/// Non-matching paths are redirected to the default UI — `/app/` (octos-web) when its
 /// bundle is embedded, `/admin/` otherwise — so that React Router can
 /// handle them.
-///
-/// If a `/swarm/*` path is requested but the swarm-app bundle wasn't
-/// embedded at build time (i.e. `static/swarm/index.html` is missing),
-/// the handler returns `503 Service Unavailable` with a structured JSON
-/// body pointing the operator at `scripts/build-swarm-app.sh` rather
-/// than silently redirecting to `/admin/`.
 pub async fn static_handler(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     serve_with(&EmbeddedAssets, &state, uri.path()).await
 }
@@ -162,44 +147,14 @@ async fn serve_with<A: AssetStore>(assets: &A, state: &AppState, request_path: &
         return redirect_to_default_ui_or_503(assets);
     }
 
-    // Serve exact embedded asset (e.g. admin/assets/index-xxx.js or
-    // swarm/assets/index-xxx.js).
+    // Serve exact embedded asset (e.g. admin/assets/index-xxx.js).
     if let Some(data) = assets.get(path) {
         return serve_file(path, &data);
     }
 
-    // Swarm-app SPA: under /swarm/* with its own asset tree. If the
-    // bundle wasn't embedded, short-circuit with a 503 so operators
-    // discover the misconfiguration instead of landing on the admin
-    // redirect.
-    //
-    // Segment-match rather than `starts_with("swarm")` so sibling paths
-    // like `/swarmish` or `/swarm-config` fall through to the admin
-    // redirect instead of hijacking the 503 branch.
-    if path == "swarm" || path.starts_with("swarm/") {
-        let swarm_path = format!("swarm/{}", path.trim_start_matches("swarm/"));
-        if let Some(data) = assets.get(&swarm_path) {
-            return serve_file(&swarm_path, &data);
-        }
-        if let Some(data) = assets.get(SWARM_INDEX) {
-            return serve_file(SWARM_INDEX, &data);
-        }
-        let body = serde_json::json!({
-            "error": "swarm_bundle_missing",
-            "message":
-                "Run ./scripts/build-swarm-app.sh + rebuild octos-cli to include the swarm dashboard.",
-        });
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "application/json")],
-            body.to_string(),
-        )
-            .into_response();
-    }
-
     // octos-web SPA: under /app/* with its own asset tree (built by
     // scripts/build-web-app.sh into static/web/ with BASE_URL=/app/). Same
-    // pattern as the swarm branch: segment-match so `/application` etc. fall
+    // pattern as the admin branch: segment-match so `/application` etc. fall
     // through to admin; serve the embedded asset, else the SPA index for
     // client-side routes, else a 503 naming the build script when the bundle
     // wasn't embedded. The app is same-origin (`API_BASE=""`) so it talks to
@@ -250,8 +205,7 @@ async fn serve_with<A: AssetStore>(assets: &A, state: &AppState, request_path: &
     }
 
     // Admin SPA fallback. Segment-match rather than `starts_with("admin")`
-    // (see the C-003 swarm fix for the same class of issue with
-    // `/swarmish`). When the bundle is present, serve `admin/index.html`
+    // so `/administrator` etc. do not match). When the bundle is present, serve `admin/index.html`
     // so React Router can handle client-side routing. When the bundle
     // is missing — Bug 2 against release/coding-blue: binaries shipped
     // without running `scripts/build-dashboard.sh` leave `static/admin/`
