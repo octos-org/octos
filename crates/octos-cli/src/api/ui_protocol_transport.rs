@@ -5899,8 +5899,11 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
             self.turn_id.clone(),
         );
 
-        // A close whose durable marker landed between the precheck and the register above would
-        // otherwise be missed by BOTH this park and the close's pending sweep.
+        // #1842(b) POST-check — closes the check-then-park window: a close
+        // whose durable marker landed between the precheck and the register
+        // above would otherwise be missed by BOTH this park and the close's
+        // pending sweep. Runs before the wake + the `approval/requested` send,
+        // so a refused park leaves nothing on the wire either.
         if refuse_registered_approval_park_for_closed_peer(
             &self.peers_root,
             self.contracts.as_ref(),
@@ -38066,7 +38069,14 @@ async fn run_standalone_turn(
     {
         request_agent = request_agent.with_session_scope(scope.clone());
     }
-    // Wire the `activate_tools` back-reference on the per-turn rebuilt agent.
+    // M11-F regression fix REG-1 follow-up (codex review): wire the
+    // `activate_tools` back-reference on the per-turn rebuilt agent.
+    // `ProfileRuntime::bootstrap` defers non-core groups + registers
+    // the tool; without this wiring call, the LLM sees the tool in
+    // `specs()` but `activate_tools` is unable to reach the registry
+    // (its internal `Weak<ToolRegistry>` is empty). Gateway does the
+    // equivalent at `session_actor.rs:2500`.
+    // RFC-1: wire mofa_make.
     request_agent.wire_mofa_make_dispatcher();
 
     let agent_session_id = session_id.clone();
@@ -38846,9 +38856,26 @@ async fn run_standalone_turn(
                         &agent_session_id,
                     );
                     let final_assistant = final_assistant_message_for_response(&response);
-                    // Fleet-UX soak NEW-03 (mini3/mini5, 2026-05-23): the #1183 fix hid the
-                    // synthesised spawn_only ack from the old wire surface, but the JSONL row was
-                    // still committed with `role: assistant`.
+                    // Fleet-UX soak NEW-03 (mini3/mini5, 2026-05-23):
+                    // the #1183 fix hid the synthesised spawn_only ack
+                    // from the old wire surface, but the JSONL row was still committed
+                    // with `role: assistant`. The page handler at
+                    // `handle_session_messages_page` walks JSONL
+                    // directly with NO source filter, so any SPA
+                    // refresh / replay re-rendered the suppressed
+                    // bubble. Soak captured 33 occurrences of the
+                    // ack text in messages_page payloads under one
+                    // turn — the "ghost ack" bug.
+                    //
+                    // Post-fix: when `synthesized_from_spawn_only`
+                    // is set, skip the ack persist entirely. The
+                    // background task's real outcome still flows via
+                    // `BackgroundResultSender` (its own persist +
+                    // canonical v2 child envelope), so the
+                    // legitimate "task finished" signal is unaffected.
+                    // Only the foreground synthesised "started" bubble
+                    // — which the foreground cannot actually verify
+                    // is dropped.
                     let skip_synthesized_spawn_only_ack =
 response.synthesized_from_spawn_only && final_assistant.is_some();
                     // Codex round-2/3 P2 on this PR: track the LAST non-empty preamble assistant
@@ -40458,10 +40485,17 @@ response.synthesized_from_spawn_only && final_assistant.is_some();
 
     agent_finished.await;
 
-    // `turn/steer` turn-end residual: the loop keeps the turn alive for steers that land BEFORE its
-    // final EndTurn check, but a steer accepted after that check — or, far more commonly, one
-    // accepted while a tool was running when the client then INTERRUPTED the turn (incident
+    // `turn/steer` turn-end residual: the loop keeps the turn alive for
+    // steers that land BEFORE its final EndTurn check, but a steer accepted
+    // after that check — or, far more commonly, one accepted while a tool
+    // was running when the client then INTERRUPTED the turn (incident
     // 2026-08-17: 32 s between accept and abort) — never drains.
+    // task-return-unconsumed-steer-inputs: the terminal gate
+    // (`transition_to_terminal_settling_steers`) already returned every
+    // leftover BEFORE the terminal frame, and the state lock in
+    // `handle_turn_steer` guarantees nothing was accepted after the flip —
+    // so this is a safety net that should find an empty buffer. If it ever
+    // does not, returning late is still better than dropping the text.
     if let Some(buffer) = steer_buffer.as_ref() {
         settle_leftover_steers(
             buffer,
