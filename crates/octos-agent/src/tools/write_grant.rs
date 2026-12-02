@@ -363,6 +363,41 @@ pub(crate) fn open_confined(
     rel: &Path,
     leaf_mode: ConfinedLeaf,
 ) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, RawMode, openat};
+
+    let create_parents = matches!(
+        leaf_mode,
+        ConfinedLeaf::CreateNew | ConfinedLeaf::CreateOrTruncate
+    );
+    let (dir, leaf) = confined_parent(workspace_root, rel, create_parents)?;
+    let leaf_flags = OFlags::NOFOLLOW
+        | OFlags::CLOEXEC
+        | match leaf_mode {
+            ConfinedLeaf::OpenExistingRead => OFlags::RDONLY,
+            // Inert for regular files; prevents a swapped FIFO/device from
+            // trapping callers before descriptor metadata can reject it.
+            ConfinedLeaf::OpenExistingReadNonblocking => OFlags::RDONLY | OFlags::NONBLOCK,
+            ConfinedLeaf::CreateNew => OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            ConfinedLeaf::CreateOrTruncate => OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+            ConfinedLeaf::OpenExistingRw => OFlags::RDWR,
+            ConfinedLeaf::OpenExistingRwNonblocking => OFlags::RDWR | OFlags::NONBLOCK,
+        };
+    let leaf_fd = openat(
+        &dir,
+        leaf,
+        leaf_flags,
+        Mode::from_raw_mode(0o644 as RawMode),
+    )?;
+    Ok(std::fs::File::from(leaf_fd))
+}
+
+/// Open the parent directory once. Subsequent leaf opens and removals use this descriptor.
+#[cfg(unix)]
+pub(super) fn confined_parent<'a>(
+    workspace_root: &Path,
+    rel: &'a Path,
+    create_parents: bool,
+) -> std::io::Result<(std::os::fd::OwnedFd, &'a std::ffi::OsStr)> {
     use rustix::fs::{Mode, OFlags, RawMode, mkdirat, openat};
     use std::ffi::OsStr;
     use std::io;
@@ -402,10 +437,6 @@ pub(crate) fn open_confined(
         Mode::empty(),
     )?;
 
-    let create_parents = matches!(
-        leaf_mode,
-        ConfinedLeaf::CreateNew | ConfinedLeaf::CreateOrTruncate
-    );
     let dir_mode = Mode::from_raw_mode(0o755 as RawMode);
     for name in ancestors {
         dir = match openat(&dir, *name, dir_flags, Mode::empty()) {
@@ -420,25 +451,7 @@ pub(crate) fn open_confined(
         };
     }
 
-    let leaf_flags = OFlags::NOFOLLOW
-        | OFlags::CLOEXEC
-        | match leaf_mode {
-            ConfinedLeaf::OpenExistingRead => OFlags::RDONLY,
-            // Inert for regular files; prevents a swapped FIFO/device from
-            // trapping callers before descriptor metadata can reject it.
-            ConfinedLeaf::OpenExistingReadNonblocking => OFlags::RDONLY | OFlags::NONBLOCK,
-            ConfinedLeaf::CreateNew => OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-            ConfinedLeaf::CreateOrTruncate => OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
-            ConfinedLeaf::OpenExistingRw => OFlags::RDWR,
-            ConfinedLeaf::OpenExistingRwNonblocking => OFlags::RDWR | OFlags::NONBLOCK,
-        };
-    let leaf_fd = openat(
-        &dir,
-        *leaf,
-        leaf_flags,
-        Mode::from_raw_mode(0o644 as RawMode),
-    )?;
-    Ok(std::fs::File::from(leaf_fd))
+    Ok((dir, *leaf))
 }
 
 /// Non-Unix fallback for [`open_confined`].

@@ -632,6 +632,7 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
   negotiate `session.delivered_text.html.v1` can open and save HTML source with
   the same conditions ([HTML extension](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R7A4DF6A5_DELIVERED_HTML_SOURCE.md)). See the
   [edit contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R36BA863C_DELIVERED_TEXT_EDIT.md).
+- `session/turn_commit/prepare`, `session/turn_commit/apply` (gate `session.turn_commit.v1`, UPCR-2026-RF89F478A)
 - `session/files/read` (gate `session.files.read.v1`, accepted `UPCR-2026-057`)
 - `workspace/list`, `workspace/register`, `workspace/get`, `session/create` (gate `workspace.session_refs.v1`, accepted `UPCR-2026-060`)
 - `catalog/bootstrap` (gate `catalog.bootstrap.v1`, UPCR-2026-R9631FCFB)
@@ -2647,6 +2648,12 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   A session that is not a chat never lists any profile's chat folders, even
   when its workspace holds them (UPCR-2026-R1EFC56A3); a `prefix` inside
   them fails with `data.kind = "chat_workspace_reserved"`.
+
+#### Local Git commit for one Code turn
+
+An authenticated client explicitly requests `session.turn_commit.v1`. For a writable, idle Code session with a local repository, `session/turn_commit/prepare` takes `{ session_id, turn_id }` and returns `{ session_id, turn_id, review_id, branch, head, files: [{ path, patch }], suggested_message }`, or the existing receipt. Only complete tool-writer images from the completed turn can authorize a file. The review covers at most 100 paths and 256 KiB of complete UTF-8 patches.
+
+After the user has seen the patch, branch and editable message, `session/turn_commit/apply` takes `{ session_id, turn_id, review_id, message, new_branch }`. Pass null for the current branch or an unused name to create a local branch without changing the checkout. The receipt contains `{ session_id, turn_id, review_id, branch, commit }`. Retry the identical request after disconnect. Scope, exact file-state comparisons, error kinds and publication recovery are specified in [UPCR-2026-RF89F478A](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RF89F478A_CODE_TURN_LOCAL_COMMIT.md).
 
 #### `session/files/read`
 

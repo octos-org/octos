@@ -218,10 +218,30 @@ pub fn agent_progress_message(
     }
 }
 
+/// Complete raw UTF-8 contents and Git executable bit observed at a file mutation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FileImage {
+    Absent,
+    File { content: String, executable: bool },
+}
+
+/// Private writer-side channel. Images never enter model output or progress events.
+/// A host must reject unfinished or lost captures, including after restart.
+pub trait TurnWriteSink: Send + Sync {
+    fn begin(&self, path: &std::path::Path) -> Option<String>;
+    fn finish(&self, token: &str, before: FileImage, after: FileImage);
+    fn invalidate(&self);
+}
+
 /// Trait for receiving progress updates.
 pub trait ProgressReporter: Send + Sync {
     /// Called when a progress event occurs.
     fn report(&self, event: ProgressEvent);
+
+    /// Only a turn-bound native writer uses this channel.
+    fn turn_write_sink(&self) -> Option<&dyn TurnWriteSink> {
+        None
+    }
 
     /// M8.10 follow-up (#649): the per-turn `thread_id` (typically the user
     /// message's `client_message_id`) bound to this reporter. Tools that

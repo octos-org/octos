@@ -7,6 +7,7 @@ use eyre::{Result, WrapErr};
 use serde::Deserialize;
 use tracing::warn;
 
+use super::turn_write::{Source, TurnWriter};
 use super::{ConcurrencyClass, Tool, ToolContext, ToolResult};
 use crate::policy::{FileAccessMode, FilesystemScope};
 
@@ -45,6 +46,10 @@ struct DiffEditInput {
 
 #[async_trait]
 impl Tool for DiffEditTool {
+    fn records_turn_writes(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "diff_edit"
     }
@@ -185,7 +190,11 @@ impl Tool for DiffEditTool {
             }
         };
 
-        if let Err(e) = super::write_no_follow(&path, new_content.as_bytes()).await {
+        if let Err(e) = TurnWriter::new(ctx, &self.base_dir, &path)
+            .with_source(Source::edited(previous_content.as_deref()))
+            .write(&new_content, None)
+            .await
+        {
             return Ok(super::file_io_error(e, &input.path));
         }
 

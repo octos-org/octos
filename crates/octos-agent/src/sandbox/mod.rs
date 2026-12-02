@@ -510,6 +510,12 @@ pub trait Sandbox: Send + Sync {
     /// Wrap a shell command string into a sandboxed `Command`.
     fn wrap_command(&self, shell_command: &str, cwd: &Path) -> Command;
 
+    /// Run the same shell with no host workspace writes or other write grants.
+    /// Backends that cannot enforce this must leave the command to the caller.
+    fn wrap_read_only_command(&self, _command: &str, _cwd: &Path) -> Option<Command> {
+        None
+    }
+
     /// Wrap a shell call with its current harness-held build-cache slot.
     /// Backends without a contextual slot grant keep their existing behavior.
     /// A supporting backend treats this option as authoritative, including
@@ -1414,6 +1420,13 @@ impl Sandbox for HiddenFolderGuard {
             return self.refuse(cwd, &conflict);
         }
         self.inner.wrap_command(shell_command, cwd)
+    }
+
+    fn wrap_read_only_command(&self, command: &str, cwd: &Path) -> Option<Command> {
+        if let Some(conflict) = self.hidden_conflict(cwd) {
+            return Some(self.refuse(cwd, &conflict));
+        }
+        self.inner.wrap_read_only_command(command, cwd)
     }
 
     fn wrap_command_with_build_cache_slot(
