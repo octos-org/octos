@@ -272,6 +272,24 @@ async fn monitor_process(browser: Weak<SessionBrowser>, generation: u64) {
     }
 }
 
+fn process_memory(process: &sysinfo::Process) -> u64 {
+    // Chrome maps many of the same pages into its renderer and helper processes.
+    // Sum proportional resident memory when the kernel exposes it.
+    #[cfg(target_os = "linux")]
+    if let Ok(rollup) = std::fs::read_to_string(format!("/proc/{}/smaps_rollup", process.pid()))
+        && let Some(kib) = rollup.lines().find_map(|line| {
+            line.strip_prefix("Pss:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+    {
+        return kib.saturating_mul(1024);
+    }
+    process.memory()
+}
+
 fn usage(pid: sysinfo::Pid, directory: &Path) -> Result<(u64, u64)> {
     use sysinfo::{ProcessRefreshKind, RefreshKind, System};
     let system = System::new_with_specifics(
@@ -289,7 +307,7 @@ fn usage(pid: sysinfo::Pid, directory: &Path) -> Result<(u64, u64)> {
     let mut memory = 0;
     let mut pending = vec![pid];
     while let Some(process) = pending.pop() {
-        memory += system.process(process).map_or(0, |p| p.memory());
+        memory += system.process(process).map_or(0, process_memory);
         pending.extend(children.remove(&process).unwrap_or_default());
     }
     let mut bytes = 0;
