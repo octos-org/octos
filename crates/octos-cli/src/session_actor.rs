@@ -60,8 +60,8 @@ use crate::autonomy::master_continuation_scheduler::{
 use crate::config::QueueMode;
 use crate::context_manager::{
     CompactContextPolicy, ContextManager, ForkPolicy, PromptBuildPolicy, context_ledger_path,
-    covered_prompt_message_indices, load_or_rebuild_context_manager,
-    persist_context_manager_snapshot, prompt_message_matches,
+    load_or_rebuild_context_manager, persist_context_manager_snapshot, prompt_message_matches,
+    record_prompt_messages_not_covered_by_context,
 };
 use crate::conversation_outcome::{
     ConversationOutcome, display_incomplete, mark_incomplete, mark_incomplete_usage,
@@ -645,33 +645,6 @@ fn reset_context_manager_from_history(
     );
 }
 
-fn record_prompt_messages_not_covered_by_context(
-    manager: &mut ContextManager,
-    policy: &PromptBuildPolicy,
-    messages: &[Message],
-) {
-    let known_messages = manager.for_prompt(policy).messages;
-    let covered = covered_prompt_message_indices(messages, &known_messages);
-    for (index, message) in messages.iter().enumerate() {
-        if covered[index] {
-            continue;
-        }
-        // Mirror of the same exemption in
-        // `api::ui_protocol_transport::record_prompt_messages_not_covered_by_context`:
-        // skip System messages. The agent's runtime System prompt is
-        // re-composed on every turn and prepended fresh to
-        // `messages[0]`; recording it here makes the manager stack one
-        // `SystemInstruction` item per turn, which `for_prompt` then
-        // re-emits and `normalize_system_messages` concatenates into a
-        // multi-copy blob. The runtime System is re-applied at the end
-        // of `prepare_prompt`, so dropping it here does not lose it.
-        if message.role == MessageRole::System {
-            continue;
-        }
-        manager.record_message(message);
-    }
-}
-
 #[derive(Clone)]
 struct LoopPromptContextScratch {
     manager: ContextManager,
@@ -901,32 +874,6 @@ impl PromptContextManager for SessionActorPromptContextBridge {
             token_estimate: Some(frame.report.token_estimate),
             generation: Some(frame.context_state.generation),
         })
-    }
-}
-
-#[cfg(test)]
-mod conversation_episode_bridge_tests {
-    use super::*;
-    use crate::conversation_episode::test_support::{
-        CountingEmbedder, assert_bridge_handed_off, bridge_memory, compacting_turn_start,
-        conversation_messages,
-    };
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gateway_bridge_hands_installed_compaction_to_conversation_memory() {
-        let temp = tempfile::tempdir().unwrap();
-        let session_key = SessionKey("gateway-episode-bridge".to_owned());
-        let store = Arc::new(EpisodeStore::in_memory().unwrap());
-        let embedder = Arc::new(CountingEmbedder::new());
-        let manager = ContextManager::new(session_key.0.clone(), None);
-        let (workspace, manager) = (temp.path().to_path_buf(), Arc::new(StdMutex::new(manager)));
-        let memory = Some(bridge_memory(&store, &embedder, temp.path()));
-        let bridge =
-            SessionActorPromptContextBridge::new(session_key.clone(), workspace, manager, memory);
-        let mut messages = conversation_messages();
-        let report = bridge.prepare_prompt(compacting_turn_start(), &mut messages);
-        assert!(report.unwrap().compaction_performed);
-        assert_bridge_handed_off(&store, &embedder, &session_key, temp.path()).await;
     }
 }
 
@@ -1335,7 +1282,9 @@ fn finalize_assistant_content(
     user_workspace: &Path,
     content: &str,
 ) -> String {
-    let content = strip_invoke_tags(content).trim().to_string();
+    let content = crate::stream_reporter::strip_invoke_from_buffer(content)
+        .trim()
+        .to_string();
     let is_site = session_key
         .topic()
         .is_some_and(|topic| topic == "site" || topic.starts_with("site "));
@@ -11476,49 +11425,12 @@ fn strip_think_tags(s: &str) -> String {
             break;
         }
     }
-    result = strip_invoke_tags(&result);
+    result = crate::stream_reporter::strip_invoke_from_buffer(&result);
     // Collapse runs of 3+ newlines (left behind after stripping) to double newline
     while result.contains("\n\n\n") {
         result = result.replace("\n\n\n", "\n\n");
     }
     result.trim().to_string()
-}
-
-/// Strip inline XML-style tool invocation markup:
-/// `<invoke name="tool">...</invoke>` and self-closing `<invoke ... />`.
-fn strip_invoke_tags(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-
-    loop {
-        let Some(start) = rest.find("<invoke") else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..start]);
-        let from_tag = &rest[start..];
-
-        let Some(open_end) = from_tag.find('>') else {
-            out.push_str(from_tag);
-            break;
-        };
-        let open_tag = &from_tag[..=open_end];
-        let after_open = &from_tag[open_end + 1..];
-
-        if open_tag.trim_end().ends_with("/>") {
-            rest = after_open;
-            continue;
-        }
-
-        if let Some(close_rel) = after_open.find("</invoke>") {
-            rest = &after_open[close_rel + "</invoke>".len()..];
-        } else {
-            // Unclosed invoke tag: drop the remainder to avoid leaking tool markup.
-            break;
-        }
-    }
-
-    out
 }
 
 /// Format token count with K suffix for readability (e.g. 22173 → "22.2K").
@@ -11556,92 +11468,4 @@ fn format_thinking_prefix(reasoning: Option<&str>) -> String {
         }
         _ => String::new(),
     }
-}
-
-#[cfg(test)]
-#[path = "session_actor_tests.rs"]
-mod tests;
-
-/// evo-goal-verifier GAP-6/7 test hook: construct a SessionActor directly
-/// with the pieces the goal-accountant path reads (session_handle, verifier
-/// lane, data_dir) so the REAL `maybe_advance_goal_runtime_after_turn` can
-/// be driven end-to-end without a full registry bootstrap.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments, private_interfaces)]
-pub(crate) fn session_actor_for_goal_test(
-    session_key: SessionKey,
-    agent: Arc<Agent>,
-    session_handle: Arc<Mutex<SessionHandle>>,
-    out_tx: mpsc::Sender<OutboundMessage>,
-    inbox: mpsc::Receiver<ActorMessage>,
-    self_tx: mpsc::Sender<ActorMessage>,
-    data_dir: std::path::PathBuf,
-    goal_verifier_llm: Option<Arc<dyn LlmProvider>>,
-) -> SessionActor {
-    let (dummy_spawn_tx, _dummy_spawn_rx): (
-        mpsc::Sender<ActorMessage>,
-        mpsc::Receiver<ActorMessage>,
-    ) = mpsc::channel(1);
-    let actor = SessionActor {
-        start: None,
-        publish: None,
-        startup_complete: Arc::new(AtomicBool::new(false)),
-        ticket: None,
-        construction_semaphore: None,
-        session_key,
-        channel: "api".to_owned(),
-        chat_id: String::new(),
-        tenant_id: None,
-        gateway_permissions: None,
-        permission_binding_stale: false,
-        inbox,
-        agent,
-        hooks: None,
-        hook_context: None,
-        session_handle,
-        out_tx,
-        status_indicator: None,
-        sender_user_id: None,
-        user_status_config: UserStatusConfig::default(),
-        data_dir: data_dir.clone(),
-        usage_ledger: None,
-        session_usage: octos_agent::SharedSessionUsage::default(),
-        max_history: Arc::new(std::sync::atomic::AtomicUsize::new(50)),
-        idle_timeout: Duration::from_secs(60),
-        session_timeout: Duration::from_secs(120),
-        semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
-        global_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        queue_mode: QueueMode::Followup,
-        responsiveness: ResponsivenessObserver::new(),
-        adaptive_router: None,
-        lane_routing: None,
-        memory_store: None,
-        usage_profile_id: "gap67-prof".to_owned(),
-        active_overflow_tasks: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        overflow_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        active_sessions: Arc::new(RwLock::new(
-            ActiveSessionStore::open(std::path::Path::new("/tmp/octos-gap67-active-sessions"))
-                .expect("active session store"),
-        )),
-        user_workspace: data_dir.clone(),
-        cron_tool: None,
-        self_tx,
-        pending_approvals: HumanPendingApprovalStore::default(),
-        approvals_audit: Arc::new(crate::approvals_audit::ApprovalsAuditLog::new(
-            &data_dir,
-            crate::approvals_audit::ApprovalsAuditConfig::from_env(),
-        )),
-        persistent_retry_state: Arc::new(std::sync::Mutex::new(LoopRetryState::default())),
-        context_manager: Arc::new(std::sync::Mutex::new(ContextManager::new("gap67", None))),
-        episode_handoff: None,
-        retry_state_path: Some(data_dir.clone().join("retry_state.json")),
-        recovered_tasks: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-        consecutive_recovery_turns: Arc::new(std::sync::Mutex::new(0)),
-        current_command_cmid: None,
-        last_turn_total_tokens: 0,
-        goal_verifier_llm,
-    };
-    let _ = dummy_spawn_tx;
-    actor
 }

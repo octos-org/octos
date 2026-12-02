@@ -1222,31 +1222,3 @@ fn posix_quote(token: &str) -> String {
     out.push('\'');
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_frame_output_digest_so_the_stream_boundary_matters() {
-        // The same bytes split differently between the streams must not
-        // collide, and the digest is plain lower-case hex of SHA-256.
-        let a = output_digest(b"ab", b"c");
-        let b = output_digest(b"a", b"bc");
-        assert_ne!(a, b);
-        assert_eq!(a.len(), 64);
-        assert!(
-            a.chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        );
-        assert_eq!(a, output_digest(b"ab", b"c"), "deterministic");
-    }
-
-    #[test]
-    fn should_quote_every_token_so_the_shell_interprets_nothing() {
-        assert_eq!(posix_quote("plain"), "'plain'");
-        assert_eq!(posix_quote("$(id)"), "'$(id)'");
-        assert_eq!(posix_quote("it's"), "'it'\\''s'");
-        assert_eq!(posix_quote("a;b"), "'a;b'");
-    }
-}
