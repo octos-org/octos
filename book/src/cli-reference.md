@@ -152,7 +152,7 @@ Key options:
 | `--config <P>` | Config file path |
 | `--swarm-backend <stdio\|http>` | Enable the `/api/swarm/*` contract-authoring endpoints (pairs with `--swarm-backend-cmd` / `--swarm-backend-url`) |
 
-Serves the embedded SPAs at `/app/` (chat/studio) and `/admin/` (operator dashboard) plus the WS UI Protocol at `/api/ui-protocol/ws`. A `/metrics` endpoint provides Prometheus-format metrics (`octos_tool_calls_total`, `octos_tool_call_duration_seconds`, `octos_llm_tokens_total`). Multiple instances can run in parallel with distinct `--data-dir` + `--port`.
+Serves the embedded `/admin/` operator dashboard plus the WS UI Protocol at `/api/ui-protocol/ws`. A `/metrics` endpoint provides Prometheus-format metrics (`octos_tool_calls_total`, `octos_tool_call_duration_seconds`, `octos_llm_tokens_total`). Multiple instances can run in parallel with distinct `--data-dir` + `--port`.
 
 ---
 

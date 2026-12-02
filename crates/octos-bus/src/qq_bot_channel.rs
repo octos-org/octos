@@ -390,21 +390,6 @@ impl QQBotChannel {
         })
     }
 
-    /// Build a TLS connector for the WebSocket connection.
-    fn make_tls_connector() -> Result<tokio_tungstenite::Connector> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut root_store = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            root_store.add(cert).ok();
-        }
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .wrap_err("QQBot: failed to configure TLS")?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
-    }
-
     /// Connect, identify, and process messages. Returns on disconnect/error.
     async fn run_connection(&self, inbound_tx: &mpsc::Sender<InboundMessage>) -> Result<()> {
         let token = self.get_access_token().await?;
@@ -412,7 +397,7 @@ impl QQBotChannel {
 
         info!(url = %gateway_url, "QQBot: connecting to gateway");
 
-        let connector = Self::make_tls_connector()?;
+        let connector = crate::channel_shared::make_tls_connector("QQBot")?;
         let (ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
             &gateway_url,
             None,

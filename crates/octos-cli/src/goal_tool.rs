@@ -1496,10 +1496,7 @@ impl Tool for GoalUpdateTool {
                 .map(|dd| orchestrator.model_goal_ledger_findings(dd, &snapshot.goal_id))
                 .unwrap_or_default();
             let evidence = completion_evidence_with_ledger(reason, &ledger_findings);
-            // evo-goal-verifier — the SINGLE shared recovery entry: digest
-            // gate → single call → per-attempt charge → budget gate →
-            // bounded retry (≤2 calls) → ledger append. The wrapper owns
-            // the charge; this call site no longer charges directly.
+            // The wrapper charges each verifier call (≤2) to the goal.
             let outcome = orchestrator
                 .verify_goal_completion_bounded(
                     &session_id,

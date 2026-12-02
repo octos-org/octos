@@ -11,8 +11,8 @@ use eyre::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 /// SSH port pool range for tunnel tenants.
-pub const SSH_PORT_START: u16 = 6001;
-pub const SSH_PORT_END: u16 = 6999;
+pub(crate) const SSH_PORT_START: u16 = 6001;
+pub(crate) const SSH_PORT_END: u16 = 6999;
 
 /// A tunnel tenant — a remote machine accessible via frp tunnel.
 ///

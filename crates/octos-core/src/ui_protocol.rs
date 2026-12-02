@@ -26,7 +26,7 @@ pub const UI_PROTOCOL_V1: &str = "octos-ui/v1alpha1";
 pub const UI_PROTOCOL_SCHEMA_VERSION: u32 = 1;
 
 /// Durable schema version for the advertised capability payload.
-pub const UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION: u32 = 2;
+pub(crate) const UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION: u32 = 2;
 
 /// JSON-RPC version used by UI protocol v1 wire envelopes.
 pub const JSON_RPC_VERSION: &str = "2.0";
@@ -209,10 +209,11 @@ pub const UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1: &str = "catalog.bootstrap.v1
 
 /// Feature flag for UPCR-2026-061: bounded redacted write paths in v2 tool
 /// replay. Optional fields are omitted for clients that do not support them.
-pub const UI_PROTOCOL_FEATURE_PROJECTION_WRITE_PATH_V1: &str = "projection.write_path.v1";
+pub(crate) const UI_PROTOCOL_FEATURE_PROJECTION_WRITE_PATH_V1: &str = "projection.write_path.v1";
 
 /// UPCR-2026-066: retained file mutations and their preview IDs in hydrate.
-pub const UI_PROTOCOL_FEATURE_SESSION_FILE_MUTATIONS_V1: &str = "state.session_file_mutations.v1";
+pub(crate) const UI_PROTOCOL_FEATURE_SESSION_FILE_MUTATIONS_V1: &str =
+    "state.session_file_mutations.v1";
 
 /// UPCR-2026-062: profile-scoped MCP connector management.
 pub const UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1: &str = "mcp.connector.manage.v1";
@@ -338,7 +339,7 @@ pub const UI_PROTOCOL_FEATURE_PLAN_TODOS_V1: &str = "plan.todos.v1";
 /// so the profile's bridge credentials never reach the browser; camera video
 /// itself still streams directly browser-to-bridge (these methods only
 /// return the playback URL).
-pub const UI_PROTOCOL_FEATURE_SMART_HOME_V1: &str = "smart_home.v1";
+pub(crate) const UI_PROTOCOL_FEATURE_SMART_HOME_V1: &str = "smart_home.v1";
 
 /// Record-only retries check the full live transcript, including sealed
 /// history outside the resident window, and echo the original thread binding.
@@ -411,51 +412,6 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
     UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
     UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
-];
-
-/// The features an `octos serve --stdio` connection has without negotiating.
-///
-/// A host that moves a native client from the stdio pipe to the WebSocket of
-/// `octos serve --host-managed` sends exactly these in `X-Octos-Ui-Features`
-/// to keep that client's contract. `voice.asr_admission.v1`,
-/// `skill.actions.v1` and `skill.action_jobs.v1` are server-local AppUI
-/// features without an entry in [`UI_PROTOCOL_KNOWN_FEATURES`]. octos-cli
-/// tests that this list and its stdio defaults stay equal.
-pub const UI_PROTOCOL_STDIO_DEFAULT_FEATURES: &[&str] = &[
-    UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
-    UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1,
-    UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
-    UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1,
-    UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1,
-    UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
-    UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1,
-    UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1,
-    UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1,
-    UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
-    UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1,
-    UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1,
-    "voice.asr_admission.v1",
-    UI_PROTOCOL_FEATURE_PLAN_TODOS_V1,
-    UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1,
-    UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
-    UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
-    UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
-    UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
-    UI_PROTOCOL_FEATURE_PROJECTION_WRITE_PATH_V1,
-    UI_PROTOCOL_FEATURE_SESSION_FILE_MUTATIONS_V1,
-    UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
-    UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
-    UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
-    UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
-    UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1,
-    UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1,
-    UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1,
-    UI_PROTOCOL_FEATURE_REVIEW_START_V1,
-    UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1,
-    UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
-    "skill.actions.v1",
-    "skill.action_jobs.v1",
-    UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1,
 ];
 
 /// Returns the feature flag that gates `method` per spec § 7 capability
@@ -583,7 +539,7 @@ pub mod approval_scopes {
 ///
 /// `unspecified` is intentionally distinct from `low`: the server does not
 /// silently downgrade unknown tool risk.
-pub const RISK_UNSPECIFIED: &str = "unspecified";
+pub(crate) const RISK_UNSPECIFIED: &str = "unspecified";
 
 /// Normalize a manifest-declared tool risk.
 ///
@@ -623,14 +579,6 @@ pub fn tool_approval_risk(tool_name: &str) -> String {
 fn tool_approval_risk_registry() -> &'static RwLock<HashMap<String, String>> {
     static REGISTRY: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-#[doc(hidden)]
-pub fn clear_tool_approval_risks_for_test() {
-    tool_approval_risk_registry()
-        .write()
-        .expect("tool approval risk registry poisoned")
-        .clear();
 }
 
 /// JSON-RPC and Octos-application error codes (spec §10 "Error Model").
@@ -2272,7 +2220,7 @@ pub enum UiResultKind {
     UnsupportedCapability,
 }
 
-pub fn first_server_result_kind_for_method(method: &str) -> Option<UiResultKind> {
+pub(crate) fn first_server_result_kind_for_method(method: &str) -> Option<UiResultKind> {
     match method {
         methods::PROFILE_LOCAL_CREATE => Some(UiResultKind::ProfileLocalCreate),
         methods::SESSION_OPEN => Some(UiResultKind::SessionOpen),
@@ -3281,6 +3229,7 @@ pub struct TaskOutputReadResult {
 /// `include` filter. Unknown tokens are silently dropped per UPCR-2026-009.
 pub mod hydrate_sections {
     pub const MESSAGES: &str = "messages";
+    pub const COMPLETE_MESSAGES: &str = "complete_messages";
     pub const THREADS: &str = "threads";
     pub const TURNS: &str = "turns";
     pub const PENDING_APPROVALS: &str = "pending_approvals";

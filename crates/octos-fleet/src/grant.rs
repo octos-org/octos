@@ -38,7 +38,7 @@ pub const BASE_TOOLS: &[&str] = &[
 /// network content tools. A grant naming anything outside this catalog is
 /// rejected at validation — the operator cannot grant a tool the host cannot
 /// build. Extensible (message/etc.) in later PRs.
-pub const GRANTABLE_TOOLS: &[&str] = &[
+pub(crate) const GRANTABLE_TOOLS: &[&str] = &[
     "read_file",
     "write_file",
     "edit_file",
@@ -54,7 +54,7 @@ pub const GRANTABLE_TOOLS: &[&str] = &[
 /// The network content tools — buildable ONLY under a network grant (`Hosts`
 /// or `Full`). Granting one under [`NetworkGrant::None`] is an incoherent grant
 /// (a network tool with no network) and is rejected at validation.
-pub const WEB_TOOLS: &[&str] = &["cargo_fetch", "web_fetch", "web_search"];
+pub(crate) const WEB_TOOLS: &[&str] = &["cargo_fetch", "web_fetch", "web_search"];
 
 /// The network egress a worker is granted.
 ///
@@ -101,7 +101,7 @@ impl NetworkGrant {
     }
 
     /// Whether this grant permits building the web (network) tools at all.
-    pub fn permits_web_tools(&self) -> bool {
+    pub(crate) fn permits_web_tools(&self) -> bool {
         !matches!(self, NetworkGrant::None)
     }
 }
@@ -219,13 +219,6 @@ impl WorkerGrant {
             create_only: false,
             cargo_registry_credentials: false,
         }
-    }
-
-    /// #1976 — whether this grant carries a per-path write fence.
-    /// `Some(_)` (even the empty read-only list) is a fence; `None` is the
-    /// pre-#1976 binary behaviour.
-    pub fn has_write_fence(&self) -> bool {
-        self.write_paths.is_some()
     }
 
     /// The granted tool names, deduplicated + sorted — the closed-worker audit

@@ -7,9 +7,8 @@
 //!
 //! - [`Scope`]: an app's grant, parsed from its manifest request.
 //! - [`Scope::search_args`] / [`Scope::crawl_args`]: a tool call narrowed to
-//!   the grant, or refused with a reason. `deep_research` runs the
-//!   `deep-search` skill with the narrowed search arguments; `deep_crawl`
-//!   runs the `deep-crawl` skill with the narrowed crawl arguments.
+//!   the grant, or refused with a reason. `deep_crawl` runs the `deep-crawl`
+//!   skill with the narrowed crawl arguments.
 //! - [`Toolbox::search`] and [`Toolbox::web_read`]: run in-library and
 //!   write an [`ItemsDocument`] into the app's folder, returning a short
 //!   summary and item references for the agent.
@@ -280,43 +279,6 @@ impl Scope {
             filters,
             notes,
         })
-    }
-
-    /// The narrowed call as `deep-search` skill arguments (`deep_research`).
-    pub fn research_args(&self, args: &Value, now: DateTime<Utc>) -> Result<Value, String> {
-        let s = self.search_args(args, now)?;
-        let mut out = json!({
-            "query": s.query,
-            "category": s.category,
-            "max_results": s.count.min(20),
-            "output": "items",
-        });
-        if !s.langs.is_empty() {
-            out["lang"] = json!(s.langs);
-        }
-        if !s.query_by_lang.is_empty() {
-            out["query_by_lang"] = json!(s.query_by_lang);
-        }
-        if let Some(r) = s.region {
-            out["region"] = json!(r);
-        }
-        if let Some(since) = &s.since {
-            out["since"] = json!(
-                since
-                    .cutoff
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            );
-        }
-        if !s.filters.domains_allow.is_empty() {
-            out["domains_allow"] = json!(s.filters.domains_allow);
-        }
-        if !s.filters.domains_deny.is_empty() {
-            out["domains_deny"] = json!(s.filters.domains_deny);
-        }
-        if let Some(depth) = args.get("depth").and_then(Value::as_u64) {
-            out["depth"] = json!(depth.clamp(1, 3));
-        }
-        Ok(out)
     }
 
     /// Narrow a `deep_crawl` call: the site must be inside the domain grant,

@@ -80,7 +80,7 @@ pub struct DoraToolMapping {
 /// name that satisfies the LLM provider tool-name pattern `^[a-zA-Z0-9_-]+$`.
 /// Any character outside the allowed set becomes `_`. Empty input returns
 /// `_` to keep the result non-empty.
-pub fn sanitize_tool_name(raw: &str) -> String {
+pub(crate) fn sanitize_tool_name(raw: &str) -> String {
     if raw.is_empty() {
         return "_".to_string();
     }

@@ -15,13 +15,13 @@ pub enum PolicyDecision {
 }
 
 /// Metric counter name for policy denials.
-pub const POLICY_DENIAL_COUNTER: &str = "octos_tool_policy_denial_total";
+pub(crate) const POLICY_DENIAL_COUNTER: &str = "octos_tool_policy_denial_total";
 
 /// Deny reason label used when a robot-tier group gates a tool.
-pub const ROBOT_TIER_GATE_REASON: &str = "robot_tier_gate";
+pub(crate) const ROBOT_TIER_GATE_REASON: &str = "robot_tier_gate";
 
 /// Deny reason label used for a non-robot policy deny.
-pub const GENERIC_DENY_REASON: &str = "policy_deny";
+pub(crate) const GENERIC_DENY_REASON: &str = "policy_deny";
 
 /// Tool policy with allow/deny lists and tag-based filtering. Deny always wins over allow.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -114,37 +114,6 @@ impl ToolPolicy {
         };
         counter!(POLICY_DENIAL_COUNTER, "reason" => reason).increment(1);
         PolicyDecision::Deny { reason }
-    }
-
-    /// Check if a tool is permitted by both name policy and tag requirements.
-    /// When `require_tags` is non-empty, the tool must have at least one matching tag.
-    ///
-    /// SECURITY / BEHAVIOR CHANGE (peer-review fix): untagged tools FAIL a
-    /// non-empty `require_tags` gate. The previous rule ("tools with no tags
-    /// are universal") made the gate fail open on exactly the inputs least
-    /// likely to be audited — plugin/skill binaries, MCP server tools, and
-    /// newly added builtins all default to `tags() == &[]`, so a profile
-    /// confined to `require_tags: [..]` silently exposed all of them. Any
-    /// tool that should pass a tag filter must now declare a matching tag.
-    /// No compat shim: this deployment does not label tools at all (every
-    /// agent is a universal replica of the master, so `require_tags` goes
-    /// unused and the blast radius is zero here), and fail-closed is the
-    /// defensible default for anyone who does opt in.
-    pub fn is_allowed_with_tags(&self, tool_name: &str, tool_tags: &[&str]) -> bool {
-        if !self.is_allowed(tool_name) {
-            return false;
-        }
-
-        // If no tag requirements, pass
-        if self.require_tags.is_empty() {
-            return true;
-        }
-
-        // Tool must have at least one matching required tag. An empty
-        // `tool_tags` therefore never matches — fail closed, per above.
-        tool_tags
-            .iter()
-            .any(|tag| self.require_tags.iter().any(|req| req == tag))
     }
 
     /// True if the policy has no restrictions.
@@ -352,7 +321,7 @@ pub const TOOL_GROUPS: &[ToolGroupInfo] = &[
 ];
 
 /// Look up group info by name.
-pub fn tool_group_info(name: &str) -> Option<&'static ToolGroupInfo> {
+pub(crate) fn tool_group_info(name: &str) -> Option<&'static ToolGroupInfo> {
     TOOL_GROUPS.iter().find(|g| g.name == name)
 }
 

@@ -118,13 +118,6 @@ impl ShellTool {
         self
     }
 
-    /// Set a custom command policy.
-    /// #28b — set the bash file-writes knob (defaults to `Allow`).
-    pub fn with_bash_file_writes(mut self, mode: crate::tools::policy::BashFileWrites) -> Self {
-        self.bash_file_writes = mode;
-        self
-    }
-
     pub fn with_policy(mut self, policy: Arc<dyn CommandPolicy>) -> Self {
         self.policy = policy;
         self
@@ -542,7 +535,7 @@ pub struct MainTreeSovereigntyContext {
 /// the `static` slot nor the setter signature trips `clippy::type_complexity`.
 /// Called once per shell execution with the calling session's goal id;
 /// returns `None` to disable the guard.
-pub type MainTreeSovereigntyProvider =
+pub(crate) type MainTreeSovereigntyProvider =
     Arc<dyn Fn(Option<&str>) -> Option<MainTreeSovereigntyContext> + Send + Sync>;
 
 /// Host-wired provider for the #20b guard. Called once per shell execution
@@ -559,18 +552,6 @@ pub fn set_main_tree_sovereignty_provider(provider: Option<MainTreeSovereigntyPr
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *slot = provider;
-}
-
-/// Snapshot the currently-installed #20b sovereignty provider, if any. The
-/// shell tool itself reads the slot on the execution path; this accessor
-/// exists for host-side wiring tests (octos-cli #20c) that must invoke the
-/// INSTALLED provider — not a re-implemented closure — to prove the
-/// scan/claim/deny wiring end to end.
-pub fn main_tree_sovereignty_provider() -> Option<MainTreeSovereigntyProvider> {
-    MAIN_TREE_SOVEREIGNTY_PROVIDER
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
 }
 
 /// The HEAD-moving target of a `git checkout` / `git switch` segment:
@@ -671,7 +652,7 @@ fn git_head_move_target(segment: &[String], cwd: &Path) -> Option<Option<String>
 /// `pub` so the octos-cli #20c dual-goal fixture can exercise the real
 /// decision against a real provider-shaped context (cross-goal checkout
 /// refused, owner goal passes through) instead of a re-implemented copy.
-pub fn tree_sovereignty_denial(
+pub(crate) fn tree_sovereignty_denial(
     command: &str,
     effective_cwd: &Path,
     ctx: &MainTreeSovereigntyContext,

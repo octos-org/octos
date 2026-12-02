@@ -618,7 +618,9 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
   `session.delivered_text.edit.v1`, UPCR-2026-R36BA863C). On a local Unix
   WebSocket, a confirmed writable Chat can edit a delivered Markdown or CSV
   original when Core can coordinate its writers. An identical save returns
-  its durable receipt across reconnects and permission changes. See the
+  its durable receipt across reconnects and permission changes. Clients that also
+  negotiate `session.delivered_text.html.v1` can open and save HTML source with
+  the same conditions ([HTML extension](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R7A4DF6A5_DELIVERED_HTML_SOURCE.md)). See the
   [edit contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R36BA863C_DELIVERED_TEXT_EDIT.md).
 - `session/files/read` (gate `session.files.read.v1`, accepted `UPCR-2026-057`)
 - `workspace/list`, `workspace/register`, `workspace/get`, `session/create` (gate `workspace.session_refs.v1`, accepted `UPCR-2026-060`)
@@ -878,7 +880,10 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   use the same active profile runtime as `session/open` and `turn/start`.)
 - `profile/skills/list`, `profile/skills/registry/search`,
   `profile/skills/install`, `profile/skills/remove` (server-handled skills
-  management)
+  management). Installed list rows may include a package-local plain-text
+  `description` (up to 1,024 UTF-8 bytes), omitted when unavailable.
+  See [UPCR-2026-R54FDFF12](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R54FDFF12_INSTALLED_SKILL_DESCRIPTION.md)
+  for source precedence, account/version binding, and compatibility.
 - `profile/skills/install_reviewed` (gate `profile.skills.reviewed_install.v1`,
   accepted `UPCR-2026-R48CB467B`; strict opt-in review-bound install: params
   `{profile_id?, package, repo, source_commit, reviewed_at, platform,
@@ -1335,6 +1340,12 @@ position and persistence timestamp. Chunk reads do not advance live replay.
 On overflow the canonical, background, and tool replay arrays and the thread
 checkpoints are withdrawn together. Thread and turn omission markers report
 counts and positions without a continuation cursor.
+
+For a conversation export, request `include: ["complete_messages"]` without
+`after` (UPCR-2026-R2B71E5ED). The `messages` result then includes the
+session's visible sealed history. A server that does not recognize this
+selection omits `messages`. A recognized selection returns an array, including
+an empty array for an empty session, or a read error. If the encoded complete response exceeds the transport frame limit, Core returns `FRAME_TOO_LARGE` (-32005) with `data.limit_bytes` and no partial result.
 
 Optional result fields from the M16 `context.lifecycle.v1` contract:
 
@@ -2153,6 +2164,16 @@ Clients must use that method list to enable or disable slash commands.
 
 - provide the model/provider management surface used by TUI onboarding and
   slash-command flows
+- successful `profile/llm/select`, `upsert`, and `delete` persist the profile
+  selection and replace its runtime for the next turn, including profiles
+  loaded at startup. Active turns retain their original provider and context.
+  The choice is a profile default shared by its sessions, not a per-session override.
+- `applied` reports persistence; `runtime_disposition` reports `reloaded`,
+  `deferred` (no runnable selection), `persisted_but_not_live` (with
+  `runtime_error`), or `unchanged`. `restart_required` is false for store-backed
+  replacements. Clients must not infer restart from a cached runtime model
+  differing from the saved default. Failed replacements never restore a
+  retired startup provider; a later turn retries bootstrap.
 - `profile/llm/test` must execute a minimal provider API probe using either
   the supplied raw `api_key` or the saved `route.api_key_env` value from the
   profile. It returns the same mutation-shaped provider state as
