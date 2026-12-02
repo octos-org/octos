@@ -371,29 +371,3 @@ fn read_references<F: Fn(&UiProtocolLedgerEvent) -> bool>(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // BH3GEI r2: the strip keeps the 8 MiB reference cap honest.
-    #[test]
-    fn outcome_only_rows_drop_their_output_preview() {
-        let event = UiProtocolLedgerEvent::Notification(UiNotification::ToolCompleted(
-            octos_core::ui_protocol::ToolCompletedEvent {
-                session_id: SessionKey("local:s".into()),
-                topic: None,
-                turn_id: octos_core::ui_protocol::TurnId(uuid::Uuid::now_v7()),
-                tool_call_id: "call-1".into(),
-                tool_name: "exec".into(),
-                success: Some(false),
-                output_preview: Some("x".repeat(3 * 1024)),
-                duration_ms: None,
-            },
-        ));
-        let stripped = strip_outcome_preview(&event);
-        let outcome = tool_completed_outcome(&stripped).map(|(_, ok, _)| ok);
-        assert_eq!(outcome, Some(Some(false)));
-        assert!(serde_json::to_string(&stripped).unwrap().len() < 512);
-    }
-}

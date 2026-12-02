@@ -38,7 +38,7 @@ pub struct RemoteBinaryProof<'a> {
 /// Canonical bytes a hub publisher signs for one downloadable artifact.
 /// The URL is intentionally excluded so a reviewed artifact may move to a
 /// mirror. Direct manifest downloads use `-` for the two registry-only fields.
-pub fn remote_binary_signing_message(
+pub(crate) fn remote_binary_signing_message(
     package: &str,
     platform: &str,
     sha256: &str,

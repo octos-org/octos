@@ -57,7 +57,7 @@ use octos_core::{PathClassification, SessionScope};
 /// callers should include the underlying detail plus a schema hint the model
 /// can use to self-repair on the next turn.
 #[derive(Debug, Clone)]
-pub struct ToolInputError(String);
+pub(crate) struct ToolInputError(String);
 
 /// Upper bound on a [`ToolInputError`]'s model-facing message. The message can
 /// embed caller-controlled content (unknown parameter names), so it is bounded
@@ -136,7 +136,7 @@ impl Default for ToolPermissions {
 
 impl ToolPermissions {
     /// Allow-all permissions — the zero-value default carried by the context.
-    pub fn allow_all() -> Self {
+    pub(crate) fn allow_all() -> Self {
         Self {
             mode: crate::profile::PermissionMode::Default,
             denied_tools: HashSet::new(),
@@ -152,7 +152,7 @@ impl ToolPermissions {
     /// matches the registry filter from M8.3. The resulting record is
     /// consulted at every tool boundary (see
     /// [`ToolPermissions::is_tool_allowed`]).
-    pub fn from_profile(profile: &crate::profile::ProfileDefinition) -> Self {
+    pub(crate) fn from_profile(profile: &crate::profile::ProfileDefinition) -> Self {
         use crate::profile::ProfileTools;
         let mut denied: HashSet<String> = HashSet::new();
         let mut allowed: Option<HashSet<String>> = None;
@@ -185,7 +185,7 @@ impl ToolPermissions {
     /// Returns `false` when:
     /// - the tool is on the profile's deny list, or
     /// - the profile carries an allow list and the tool is not in it.
-    pub fn is_tool_allowed(&self, tool: &str) -> bool {
+    pub(crate) fn is_tool_allowed(&self, tool: &str) -> bool {
         if self.denied_tools.contains(tool) {
             return false;
         }
@@ -518,7 +518,7 @@ pub struct TurnAttachmentContext {
 
 tokio::task_local! {
     /// Task-local per-turn attachment context, scoped to the current agent run.
-    pub static TURN_ATTACHMENT_CTX: TurnAttachmentContext;
+    pub(crate) static TURN_ATTACHMENT_CTX: TurnAttachmentContext;
 }
 
 /// Progress update from a long-running tool execution.
@@ -821,6 +821,14 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether the tool spends model tokens of its own (a sub-agent, an LLM
+    /// synthesis) and reports them in [`ToolResult::tokens_used`] when it
+    /// finishes. A turn stopped while such a tool runs cannot know its total
+    /// usage. Default: `false`.
+    fn reports_token_usage(&self) -> bool {
+        false
+    }
+
     /// Where the tool's code runs ([`ToolOrigin`]). The registry records it
     /// at registration, so a filter can select by origin instead of by
     /// name. Default: [`ToolOrigin::Builtin`].
@@ -912,6 +920,7 @@ pub mod write_grant;
 
 pub mod admin;
 pub mod browser;
+pub mod cargo_fetch;
 pub mod check;
 pub mod check_background_tasks;
 pub mod check_workspace_contract;
@@ -928,15 +937,12 @@ pub mod code_structure;
 pub use apply_patch::ApplyPatchTool;
 pub use ask_user_question::AskUserQuestionTool;
 pub use coding_tools::{
-    BashTool, CloseAgentTool, DelegateAliasTool, ExecCommandTool, ImageGenerationTool,
-    RequestUserInputTool, ResumeAgentTool, SendInputTool, SpawnAgentTool, ToolCatalogEntry,
-    ToolSearchTool, ToolSuggestTool, UpdatePlanTool, ViewImageTool, WaitAgentTool, WriteStdinTool,
+    CloseAgentTool, ExecCommandTool, ImageGenerationTool, RequestUserInputTool, ResumeAgentTool,
+    SendInputTool, SpawnAgentTool, ToolCatalogEntry, ToolSearchTool, ToolSuggestTool,
+    UpdatePlanTool, ViewImageTool, WaitAgentTool, WriteStdinTool,
 };
 pub use deep_search::DeepSearchTool;
-pub use delegate::{
-    DELEGATED_DENY_GROUP, DELEGATION_METRIC, DelegateTool, DelegationEvent, DelegationOutcome,
-    DepthBudget, MAX_DEPTH, build_delegated_child_policy,
-};
+pub use delegate::DelegateTool;
 pub use diff_edit::DiffEditTool;
 pub use edit_file::EditFileTool;
 pub use glob_tool::GlobTool;
@@ -945,30 +951,28 @@ pub use http::HttpTool;
 pub use list_dir::ListDirTool;
 pub use manage_skills::ManageSkillsTool;
 pub use mcp_agent::{
-    DEFAULT_DISPATCH_TIMEOUT_SECS, DEFAULT_HTTP_CONNECT_TIMEOUT_SECS,
-    DEFAULT_HTTP_READ_TIMEOUT_SECS, DispatchContextContract, DispatchOutcome, DispatchRequest,
-    DispatchResponse, HttpMcpAgent, McpAgentBackend, McpAgentBackendConfig, SharedBackend,
-    StdioMcpAgent, build_backend_from_config, build_dispatch_event_payload, dispatch_with_metrics,
-    record_dispatch,
+    DispatchContextContract, DispatchOutcome, DispatchRequest, DispatchResponse, HttpMcpAgent,
+    McpAgentBackend, McpAgentBackendConfig, SharedBackend, StdioMcpAgent,
+    build_backend_from_config, record_dispatch,
 };
 pub use memory_load::MemoryLoadTool;
 pub use memory_note::MemoryNoteTool;
 pub use memory_search::MemorySearchTool;
 pub use message::MessageTool;
 pub use peer_close::{PeerCloseCallback, PeerCloseTool};
-pub use peer_fork::{PeerForkCallback, PeerForkTool};
+pub use peer_fork::PeerForkTool;
 pub use peer_gather::{PeerGatherCallback, PeerGatherTool};
 mod peer_publish;
 pub use peer_handoff::{
     PeerHandoffCallback, PeerHandoffRequest, PeerHandoffStaged, PeerHandoffTool,
 };
 pub use peer_host_tool::{
-    HOST_TOOL_MAX_ARGS_BYTES, HostRoutedTool, HostToolAudit, HostToolCall, HostToolCallOutcome,
-    HostToolCaller, HostToolConfirm, HostToolDecl, HostToolRisk, HostToolRouter, OccurrenceClaim,
+    HostRoutedTool, HostToolAudit, HostToolCall, HostToolCallOutcome, HostToolCaller,
+    HostToolConfirm, HostToolDecl, HostToolRisk, HostToolRouter, OccurrenceClaim,
 };
 pub use peer_list::{PeerListCallback, PeerListTool};
-pub use peer_publish::{PeerPublishCallback, PeerPublishTool};
-pub use peer_reopen::{PeerReopenCallback, PeerReopenTool};
+pub use peer_publish::PeerPublishTool;
+pub use peer_reopen::PeerReopenTool;
 pub use peer_respond::{
     PeerRespondAnswer, PeerRespondCallback, PeerRespondRequest, PeerRespondTool,
 };
@@ -991,11 +995,10 @@ pub use watch_external_job::WatchExternalJobTool;
 pub use web_fetch::WebFetchTool;
 pub use web_search::WebSearchTool;
 pub use write_file::WriteFileTool;
-pub use write_grant::{
-    DENIED_MARKER, WriteGrantViolation, WriteGrantViolationSink, WritePathGrant,
-};
+pub use write_grant::{WriteGrantViolation, WriteGrantViolationSink, WritePathGrant};
 
 pub use browser::BrowserTool;
+pub use cargo_fetch::CargoFetchTool;
 pub use check::CheckTool;
 pub use check_background_tasks::CheckBackgroundTasksTool;
 pub use check_workspace_contract::CheckWorkspaceContractTool;
@@ -1086,7 +1089,7 @@ pub fn resolve_path(base_dir: &Path, user_path: &str) -> Result<PathBuf> {
 /// resolves relative paths against `base_dir`. The workspace fence is
 /// explicitly bypassed — the safety guarantee comes from the gating on
 /// `PermissionProfile::DangerFullAccess` + `RuntimeMode::Solo`.
-pub fn resolve_path_with_scope(
+pub(crate) fn resolve_path_with_scope(
     base_dir: &Path,
     user_path: &str,
     filesystem_scope: FilesystemScope,
@@ -1173,7 +1176,7 @@ pub fn refuse_git_internal_path(path: &Path) -> std::result::Result<(), String> 
 /// lexical normalization and (when it exists) its canonical target are all
 /// judged, so `..`, a leading `/../..` or a workspace symlink cannot slip
 /// past. System-wide `/proc` files such as `/proc/cpuinfo` stay readable.
-pub fn is_process_secret_path(path: &Path) -> bool {
+pub(crate) fn is_process_secret_path(path: &Path) -> bool {
     fn private_view(path: &Path) -> bool {
         let text = path.to_string_lossy();
         let text = text.trim_end_matches('/');
@@ -1230,7 +1233,7 @@ pub fn is_process_secret_path(path: &Path) -> bool {
 /// so callers can pass it back to `read_no_follow`/`write_no_follow`
 /// without re-resolving — the canonicalization here is for
 /// classification only.
-pub fn resolve_path_for_session_scope_read(
+pub(crate) fn resolve_path_for_session_scope_read(
     scope: &SessionScope,
     user_path: &str,
 ) -> Result<PathBuf, &'static str> {
@@ -1484,7 +1487,7 @@ pub async fn reject_symlink(path: &Path) -> Option<ToolResult> {
 }
 
 /// Check if an I/O error indicates a symlink was rejected (ELOOP from O_NOFOLLOW).
-pub fn is_symlink_error(e: &std::io::Error) -> bool {
+pub(crate) fn is_symlink_error(e: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
         e.raw_os_error() == Some(libc::ELOOP)
@@ -1814,7 +1817,7 @@ pub(crate) async fn write_no_follow_checked(
 // divergence, so it is intentionally absent here.
 
 /// Convert a file I/O error to a ToolResult, handling symlink and not-found cases.
-pub fn file_io_error(e: std::io::Error, display_path: &str) -> ToolResult {
+pub(crate) fn file_io_error(e: std::io::Error, display_path: &str) -> ToolResult {
     if is_symlink_error(&e) {
         ToolResult {
             output: "Symlinks are not allowed".to_string(),

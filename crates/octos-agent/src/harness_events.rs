@@ -27,12 +27,12 @@ use crate::task_supervisor::TaskSupervisor;
 use crate::validators::VALIDATOR_RESULT_SCHEMA_VERSION;
 
 pub const HARNESS_EVENT_SCHEMA_V1: &str = "octos.harness.event.v1";
-pub const OCTOS_EVENT_SINK_ENV: &str = "OCTOS_EVENT_SINK";
-pub const OCTOS_SESSION_ID_ENV: &str = "OCTOS_SESSION_ID";
-pub const OCTOS_TASK_ID_ENV: &str = "OCTOS_TASK_ID";
-pub const OCTOS_HARNESS_SESSION_ID_ENV: &str = "OCTOS_HARNESS_SESSION_ID";
-pub const OCTOS_HARNESS_TASK_ID_ENV: &str = "OCTOS_HARNESS_TASK_ID";
-pub const MAX_HARNESS_EVENT_LINE_BYTES: usize = 16 * 1024;
+pub(crate) const OCTOS_EVENT_SINK_ENV: &str = "OCTOS_EVENT_SINK";
+pub(crate) const OCTOS_SESSION_ID_ENV: &str = "OCTOS_SESSION_ID";
+pub(crate) const OCTOS_TASK_ID_ENV: &str = "OCTOS_TASK_ID";
+pub(crate) const OCTOS_HARNESS_SESSION_ID_ENV: &str = "OCTOS_HARNESS_SESSION_ID";
+pub(crate) const OCTOS_HARNESS_TASK_ID_ENV: &str = "OCTOS_HARNESS_TASK_ID";
+pub(crate) const MAX_HARNESS_EVENT_LINE_BYTES: usize = 16 * 1024;
 const MAX_SESSION_ID_BYTES: usize = 256;
 const MAX_TASK_ID_BYTES: usize = 128;
 /// Maximum byte length the validator accepts for the `workflow` (pipeline id)
@@ -42,7 +42,7 @@ const MAX_TASK_ID_BYTES: usize = 128;
 /// pipeline executor's DOT graph id) MUST truncate it to this cap at the emit
 /// site, or the event silently drops. Exposed so the producer references the
 /// canonical limit instead of a drifting magic number (Gap 4.2 / Blocker 3).
-pub const MAX_WORKFLOW_BYTES: usize = 128;
+pub(crate) const MAX_WORKFLOW_BYTES: usize = 128;
 const MAX_PHASE_BYTES: usize = 64;
 const MAX_MESSAGE_BYTES: usize = 2 * 1024;
 const MAX_CREDENTIAL_ID_BYTES: usize = 256;
@@ -85,7 +85,7 @@ impl std::error::Error for HarnessEventError {}
 type HarnessResult<T> = std::result::Result<T, HarnessEventError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HarnessEventSinkContext {
+pub(crate) struct HarnessEventSinkContext {
     pub session_id: String,
     pub task_id: String,
 }
@@ -204,25 +204,14 @@ fn register_sink_context(sink: String, context: HarnessEventSinkContext) {
     contexts.insert(sink, context);
 }
 
-/// Test-only wrapper around [`register_sink_context`] for crates that need
-/// to assert against a sink without booting a full [`HarnessEventSink`].
-#[doc(hidden)]
-pub fn attach_event_sink_context(sink: String, context: HarnessEventSinkContext) {
-    register_sink_context(sink, context);
-}
-
-/// Test-only wrapper around `unregister_sink_context`.
-#[doc(hidden)]
-pub fn detach_event_sink_context(sink: &str) {
-    unregister_sink_context(sink);
-}
-
 fn unregister_sink_context(sink: &str) {
     let mut contexts = sink_contexts().lock().unwrap_or_else(|e| e.into_inner());
     contexts.remove(sink);
 }
 
-pub fn lookup_event_sink_context(raw_sink: impl AsRef<str>) -> Option<HarnessEventSinkContext> {
+pub(crate) fn lookup_event_sink_context(
+    raw_sink: impl AsRef<str>,
+) -> Option<HarnessEventSinkContext> {
     let raw_sink = raw_sink.as_ref();
     let contexts = sink_contexts().lock().unwrap_or_else(|e| e.into_inner());
     contexts
@@ -249,13 +238,16 @@ pub fn write_event_to_sink(raw_sink: impl AsRef<str>, event: &HarnessEvent) -> s
 /// Used by the plugin protocol-v2 shim, which builds events from the wire
 /// format on a hot reader path. Callers MUST pass a single well-formed
 /// JSON object; the writer adds a trailing newline.
-pub fn write_event_line_to_sink(raw_sink: impl AsRef<str>, line: &str) -> std::io::Result<()> {
+pub(crate) fn write_event_line_to_sink(
+    raw_sink: impl AsRef<str>,
+    line: &str,
+) -> std::io::Result<()> {
     let path = sink_path_from_raw(raw_sink.as_ref());
     // Blocker 3 — same atomic whole-line append as `write_event_to_sink`.
     append_line_atomic(&path, line)
 }
 
-pub fn emit_registered_progress_event(
+pub(crate) fn emit_registered_progress_event(
     raw_sink: impl AsRef<str>,
     workflow: Option<&str>,
     phase: &str,
@@ -275,85 +267,6 @@ pub fn emit_registered_progress_event(
         progress,
     );
     write_event_to_sink(raw_sink, &event).is_ok()
-}
-
-/// Emit a `Progress` event carrying additive structured `extra` fields to a
-/// registered sink (Gap 4.2). Same lookup/write path as
-/// [`emit_registered_progress_event`] but threads the structured
-/// node/eta/preview map through [`HarnessEvent::progress_with_extra`].
-/// Returns `true` when the sink accepted the write.
-pub fn emit_registered_progress_event_with_extra(
-    raw_sink: impl AsRef<str>,
-    workflow: Option<&str>,
-    phase: &str,
-    message: &str,
-    progress: Option<f64>,
-    extra: HashMap<String, Value>,
-) -> bool {
-    let raw_sink = raw_sink.as_ref();
-    let Some(context) = lookup_event_sink_context(raw_sink) else {
-        return false;
-    };
-    let event = HarnessEvent::progress_with_extra(
-        context.session_id,
-        context.task_id,
-        workflow.map(ToOwned::to_owned),
-        phase.to_string(),
-        Some(message.to_string()),
-        progress,
-        extra,
-    );
-    write_event_to_sink(raw_sink, &event).is_ok()
-}
-
-/// Emit a credential rotation event to a registered sink (M6.5). Returns
-/// `true` when the sink accepted the write. Used by the harness-layer sink
-/// adapter that forwards `octos_llm::CredentialRotationEvent` into the
-/// structured event stream.
-pub fn emit_registered_credential_rotation_event(
-    raw_sink: impl AsRef<str>,
-    credential_id: &str,
-    reason: &str,
-    strategy: &str,
-) -> bool {
-    let raw_sink = raw_sink.as_ref();
-    let Some(context) = lookup_event_sink_context(raw_sink) else {
-        return false;
-    };
-    let event = HarnessEvent::credential_rotation(
-        context.session_id,
-        context.task_id,
-        credential_id,
-        reason,
-        strategy,
-    );
-    write_event_to_sink(raw_sink, &event).is_ok()
-}
-
-/// Sink adapter that forwards octos-llm credential rotation events to a
-/// registered harness event sink identified by `raw_sink`. Implementations
-/// typically create one of these per task when a pool is attached.
-pub struct HarnessCredentialRotationSink {
-    raw_sink: String,
-}
-
-impl HarnessCredentialRotationSink {
-    pub fn new(raw_sink: impl Into<String>) -> Self {
-        Self {
-            raw_sink: raw_sink.into(),
-        }
-    }
-}
-
-impl octos_llm::RotationEventSink for HarnessCredentialRotationSink {
-    fn emit(&self, event: &octos_llm::CredentialRotationEvent) {
-        let _ = emit_registered_credential_rotation_event(
-            &self.raw_sink,
-            &event.credential_id,
-            &event.reason,
-            &event.strategy,
-        );
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -857,42 +770,6 @@ impl HarnessEvent {
         }
     }
 
-    /// Build a `Progress` event carrying additive structured fields in the
-    /// flattened `extra` map (Gap 4.2). The canonical `phase`/`message`/
-    /// `progress` keep working for consumers that ignore `extra`; producers
-    /// (e.g. the pipeline executor) attach structured per-node fields —
-    /// `node`, `node_index`, `node_total`, `eta_secs`, `preview` — so the
-    /// SPA/TUI can render real per-node progress instead of an opaque chip.
-    ///
-    /// `extra` is purely additive on the v1 wire (a HashMap flatten that
-    /// round-trips); no schema-version bump is needed and consumers that
-    /// don't read the keys are unaffected.
-    pub fn progress_with_extra(
-        session_id: impl Into<String>,
-        task_id: impl Into<String>,
-        workflow: Option<impl Into<String>>,
-        phase: impl Into<String>,
-        message: Option<impl Into<String>>,
-        progress: Option<f64>,
-        extra: HashMap<String, Value>,
-    ) -> Self {
-        Self {
-            schema: HARNESS_EVENT_SCHEMA_V1.to_string(),
-            payload: HarnessEventPayload::Progress {
-                data: HarnessProgressEvent {
-                    schema_version: HARNESS_PROGRESS_EVENT_SCHEMA_VERSION,
-                    session_id: session_id.into(),
-                    task_id: task_id.into(),
-                    workflow: workflow.map(Into::into),
-                    phase: phase.into(),
-                    message: message.map(Into::into),
-                    progress,
-                    extra,
-                },
-            },
-        }
-    }
-
     /// Convenience builder for a `SubAgentDispatch` event. Takes a
     /// pre-populated [`HarnessSubAgentDispatchEvent`] so callers pay
     /// the construction cost once and this helper stays below clippy's
@@ -931,7 +808,7 @@ impl HarnessEvent {
         }
     }
 
-    pub fn phase_event(
+    pub(crate) fn phase_event(
         session_id: impl Into<String>,
         task_id: impl Into<String>,
         workflow: Option<impl Into<String>>,
@@ -954,7 +831,7 @@ impl HarnessEvent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn mcp_server_call(
+    pub(crate) fn mcp_server_call(
         session_id: impl Into<String>,
         task_id: impl Into<String>,
         tool: impl Into<String>,
@@ -976,64 +853,6 @@ impl HarnessEvent {
                     outcome: outcome.into(),
                     contract: contract.map(Into::into),
                     error: error.map(Into::into),
-                    extra: HashMap::new(),
-                },
-            },
-        }
-    }
-
-    /// Build a `routing.decision` event for the content-classified smart router (M6.6).
-    pub fn routing_decision(
-        session_id: impl Into<String>,
-        task_id: impl Into<String>,
-        workflow: Option<impl Into<String>>,
-        tier: impl Into<String>,
-        reasons: Vec<String>,
-        input_chars: usize,
-    ) -> Self {
-        Self {
-            schema: HARNESS_EVENT_SCHEMA_V1.to_string(),
-            payload: HarnessEventPayload::RoutingDecision {
-                data: HarnessRoutingDecisionEvent {
-                    session_id: session_id.into(),
-                    task_id: task_id.into(),
-                    workflow: workflow.map(Into::into),
-                    phase: None,
-                    tier: tier.into(),
-                    lane: None,
-                    reasons,
-                    input_chars,
-                    extra: HashMap::new(),
-                },
-            },
-        }
-    }
-
-    /// Construct a `SessionSanitized` event from a
-    /// [`octos_core::SessionSanitizeReport`] (M8.6). The caller supplies
-    /// session_id/task_id/workflow from its runtime context; the rest of
-    /// the fields come straight from the report.
-    pub fn session_sanitized(
-        session_id: impl Into<String>,
-        task_id: impl Into<String>,
-        workflow: Option<impl Into<String>>,
-        report: &octos_core::SessionSanitizeReport,
-    ) -> Self {
-        Self {
-            schema: HARNESS_EVENT_SCHEMA_V1.to_string(),
-            payload: HarnessEventPayload::SessionSanitized {
-                data: HarnessSessionSanitizedEvent {
-                    session_id: session_id.into(),
-                    task_id: task_id.into(),
-                    workflow: workflow.map(Into::into),
-                    input_len: report.input_len,
-                    output_len: report.output_len,
-                    unresolved_tool_uses_dropped: report.unresolved_tool_uses_dropped,
-                    orphan_thinking_dropped: report.orphan_thinking_dropped,
-                    whitespace_only_dropped: report.whitespace_only_dropped,
-                    content_replacements_restored: report.content_replacements_restored,
-                    worktree_missing: report.worktree_missing,
-                    warnings: report.warnings.clone(),
                     extra: HashMap::new(),
                 },
             },
@@ -1088,7 +907,7 @@ impl HarnessEvent {
         }
     }
 
-    pub fn from_json_line(line: &str) -> HarnessResult<Self> {
+    pub(crate) fn from_json_line(line: &str) -> HarnessResult<Self> {
         if line.len() > MAX_HARNESS_EVENT_LINE_BYTES {
             return Err(HarnessEventError(format!(
                 "harness event line exceeded {MAX_HARNESS_EVENT_LINE_BYTES} bytes"
@@ -1753,7 +1572,7 @@ fn is_valid_phase_name(phase: &str) -> bool {
 }
 
 /// Local sink that feeds structured child events into a task supervisor.
-pub struct HarnessEventSink {
+pub(crate) struct HarnessEventSink {
     sink_file: tempfile::NamedTempFile,
     sink_key: String,
     stop: Arc<AtomicBool>,

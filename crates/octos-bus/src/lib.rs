@@ -22,13 +22,7 @@ pub mod telegram_api;
 
 #[cfg(feature = "api")]
 pub mod api_channel;
-#[cfg(any(
-    feature = "line",
-    feature = "dingtalk",
-    feature = "feishu",
-    feature = "qq-bot",
-    feature = "wecom-bot"
-))]
+#[cfg(any(feature = "dingtalk", feature = "feishu", feature = "wecom-bot"))]
 mod channel_shared;
 #[cfg(feature = "dingtalk")]
 pub mod dingtalk_channel;
@@ -38,14 +32,10 @@ pub mod discord_channel;
 pub mod email_channel;
 #[cfg(feature = "feishu")]
 pub mod feishu_channel;
-#[cfg(feature = "line")]
-pub mod line_channel;
 #[cfg(feature = "matrix")]
 pub mod matrix_channel;
 #[cfg(feature = "matrix")]
 pub mod matrix_user_channel;
-#[cfg(feature = "qq-bot")]
-pub mod qq_bot_channel;
 #[cfg(feature = "slack")]
 pub mod slack_channel;
 #[cfg(feature = "telegram")]
@@ -92,8 +82,6 @@ pub use discord_channel::DiscordChannel;
 pub use email_channel::EmailChannel;
 #[cfg(feature = "feishu")]
 pub use feishu_channel::FeishuChannel;
-#[cfg(feature = "line")]
-pub use line_channel::LineChannel;
 #[cfg(feature = "matrix")]
 pub use matrix_channel::{
     BotEntry, BotManager, BotRouter, BotVisibility, MatrixChannel, MatrixEventId, MatrixRoomId,
@@ -105,8 +93,6 @@ pub use matrix_user_channel::{
     MatrixAutoJoin, MatrixGroupPolicy, MatrixInviteStore, MatrixMentionPolicy, MatrixPendingInvite,
     MatrixUserChannel,
 };
-#[cfg(feature = "qq-bot")]
-pub use qq_bot_channel::QQBotChannel;
 #[cfg(feature = "slack")]
 pub use slack_channel::SlackChannel;
 #[cfg(feature = "telegram")]

@@ -35,10 +35,10 @@ pub const BASE_TOOLS: &[&str] = &[
 ];
 
 /// Every tool a master MAY grant a worker in PR A: the base file tools plus the
-/// two network content tools. A grant naming anything outside this catalog is
+/// network content tools. A grant naming anything outside this catalog is
 /// rejected at validation — the operator cannot grant a tool the host cannot
 /// build. Extensible (message/etc.) in later PRs.
-pub const GRANTABLE_TOOLS: &[&str] = &[
+pub(crate) const GRANTABLE_TOOLS: &[&str] = &[
     "read_file",
     "write_file",
     "edit_file",
@@ -46,6 +46,7 @@ pub const GRANTABLE_TOOLS: &[&str] = &[
     "grep",
     "list_dir",
     "shell",
+    "cargo_fetch",
     "web_fetch",
     "web_search",
 ];
@@ -53,7 +54,7 @@ pub const GRANTABLE_TOOLS: &[&str] = &[
 /// The network content tools — buildable ONLY under a network grant (`Hosts`
 /// or `Full`). Granting one under [`NetworkGrant::None`] is an incoherent grant
 /// (a network tool with no network) and is rejected at validation.
-pub const WEB_TOOLS: &[&str] = &["web_fetch", "web_search"];
+pub(crate) const WEB_TOOLS: &[&str] = &["cargo_fetch", "web_fetch", "web_search"];
 
 /// The network egress a worker is granted.
 ///
@@ -100,7 +101,7 @@ impl NetworkGrant {
     }
 
     /// Whether this grant permits building the web (network) tools at all.
-    pub fn permits_web_tools(&self) -> bool {
+    pub(crate) fn permits_web_tools(&self) -> bool {
         !matches!(self, NetworkGrant::None)
     }
 }
@@ -187,6 +188,10 @@ pub struct WorkerGrant {
     /// `octos_agent::sandbox::SandboxConfig::write_allow_globs`).
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub create_only: bool,
+    /// Separate opt-in to read host `CARGO_REGISTRIES_*` credentials. Network
+    /// and artifact-write grants never imply access to those secrets.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub cargo_registry_credentials: bool,
 }
 
 fn base_tools_vec() -> Vec<String> {
@@ -212,14 +217,8 @@ impl WorkerGrant {
             // #1976: no per-path fence — the binary fs scope governs writes.
             write_paths: None,
             create_only: false,
+            cargo_registry_credentials: false,
         }
-    }
-
-    /// #1976 — whether this grant carries a per-path write fence.
-    /// `Some(_)` (even the empty read-only list) is a fence; `None` is the
-    /// pre-#1976 binary behaviour.
-    pub fn has_write_fence(&self) -> bool {
-        self.write_paths.is_some()
     }
 
     /// The granted tool names, deduplicated + sorted — the closed-worker audit
@@ -261,6 +260,9 @@ impl WorkerGrant {
                     return Err(GrantError::WebToolWithoutNetwork(tool.clone()));
                 }
             }
+        }
+        if self.cargo_registry_credentials && !self.tools.iter().any(|tool| tool == "cargo_fetch") {
+            return Err(GrantError::CargoCredentialsWithoutTool);
         }
         // #1976 — per-path write fence coherence:
         // - a fence under `fs: Host` is incoherent (Host lets the shell reach
@@ -361,6 +363,8 @@ pub enum GrantError {
     UnknownTool(String),
     /// A web tool was granted under [`NetworkGrant::None`].
     WebToolWithoutNetwork(String),
+    /// Host Cargo credentials were granted without the tool that uses them.
+    CargoCredentialsWithoutTool,
     /// A [`NetworkGrant::Hosts`] grant with an empty allowlist (fail-open trap).
     EmptyHostAllowlist,
     /// #1976 — a per-path write fence combined with `fs: Host` (incoherent:
@@ -390,6 +394,10 @@ impl std::fmt::Display for GrantError {
                 f,
                 "tool `{tool}` needs a network grant — set network to `hosts` (allowlist) \
                  or `full`, or drop the tool"
+            ),
+            GrantError::CargoCredentialsWithoutTool => write!(
+                f,
+                "cargo_registry_credentials requires the `cargo_fetch` tool grant"
             ),
             GrantError::EmptyHostAllowlist => write!(
                 f,
