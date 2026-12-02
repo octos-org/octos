@@ -1095,7 +1095,9 @@ impl Tool for ShellTool {
         }
         // #28a — BEFORE snapshot for the file-change receipt (git-status
         // level; None on non-git/fail-open omits the receipt entirely).
-        let dirty_before = snapshot_dirty_paths(effective_cwd);
+        let dirty_before =
+            super::turn_write::snapshot_command_paths(ctx, self.sandbox.as_ref(), effective_cwd)
+                .await;
 
         // #20b — main-tree sovereignty: refuse a cross-branch `git checkout`
         // / `git switch` on the owned main tree BEFORE policy, approval, or
@@ -1237,6 +1239,7 @@ impl Tool for ShellTool {
         }
 
         if is_background_command(&input.command, input.background) {
+            super::turn_write::unsupported(ctx);
             return Ok(self
                 .execute_background(ctx, &input.command, effective_cwd)
                 .await);
@@ -1272,11 +1275,19 @@ impl Tool for ShellTool {
             }
         };
         let slot = resolve_build_cache_slot(ctx);
-        let mut cmd = self.sandbox.wrap_command_with_build_cache_slot(
+        let mut cmd = super::turn_write::shell_inspection(
+            ctx,
+            self.sandbox.as_ref(),
             &input.command,
             effective_cwd,
-            slot.as_deref(),
-        );
+        )
+        .unwrap_or_else(|| {
+            self.sandbox.wrap_command_with_build_cache_slot(
+                &input.command,
+                effective_cwd,
+                slot.as_deref(),
+            )
+        });
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         apply_frontend_tool_env(&mut cmd, effective_cwd);
         apply_quarto_tool_env(&mut cmd, &input.command, effective_cwd);
@@ -1386,7 +1397,16 @@ impl Tool for ShellTool {
                 // #28a — file-change receipt: AFTER snapshot + diff,
                 // appended ONCE to THIS result's tail (never the system
                 // prompt, never a history rewrite — prompt-cache stable).
-                let receipt = diff_to_receipt(dirty_before, snapshot_dirty_paths(effective_cwd));
+                let receipt = diff_to_receipt(
+                    ctx,
+                    dirty_before,
+                    super::turn_write::snapshot_command_paths(
+                        ctx,
+                        self.sandbox.as_ref(),
+                        effective_cwd,
+                    )
+                    .await,
+                );
                 if let Some(receipt) = receipt.as_deref() {
                     result_text.push_str(receipt);
                     // #28b — warn knob: nudge ONLY when files actually
@@ -1637,6 +1657,10 @@ pub(crate) fn snapshot_dirty_paths(cwd: &Path) -> Option<Vec<String>> {
         ])
         .output()
         .ok()?;
+    dirty_paths(out)
+}
+
+pub(super) fn dirty_paths(out: std::process::Output) -> Option<Vec<String>> {
     if !out.status.success() {
         return None; // not a git work tree (or git absent) — omit silently.
     }
@@ -1660,6 +1684,7 @@ pub(crate) fn snapshot_dirty_paths(cwd: &Path) -> Option<Vec<String>> {
 pub(crate) const CHANGE_RECEIPT_MAX_LISTED: usize = 20;
 
 pub(crate) fn diff_to_receipt(
+    ctx: &ToolContext,
     before: Option<Vec<String>>,
     after: Option<Vec<String>>,
 ) -> Option<String> {
@@ -1676,6 +1701,9 @@ pub(crate) fn diff_to_receipt(
     if changed.is_empty() {
         return Some("\nfiles_changed: 0".to_owned());
     }
+    // A receipt with actual reported paths is an unproved mutation even if
+    // another writer changed the checkout during a read-only command.
+    super::turn_write::unsupported(ctx);
     let total = changed.len();
     changed.sort();
     changed.dedup();

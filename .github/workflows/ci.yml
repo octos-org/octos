@@ -27,7 +27,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.97.1"
-  FEATURES: "api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3"
+  FEATURES: "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
 
 jobs:
   # Linux: formatting plus a full-workspace compile, default features and
@@ -51,11 +51,33 @@ jobs:
         with:
           shared-key: check
           add-rust-environment-hash-key: false
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Compile workspace
         run: cargo check --workspace --all-targets --locked
+
+  check-features:
+    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    env:
+      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && '16' || '4' }}
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Prepare pinned presentation fonts
+        run: source scripts/prepare-pptx-fonts.sh
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: runner.environment == 'github-hosted'
+        with:
+          shared-key: check-features
+          add-rust-environment-hash-key: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compile octos-cli with release features
         run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
 
@@ -81,6 +103,7 @@ jobs:
         with:
           shared-key: windows
           add-rust-environment-hash-key: false
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compile workspace
         run: cargo check --workspace --all-targets --locked
@@ -108,14 +131,14 @@ jobs:
         with:
           shared-key: darwin
           add-rust-environment-hash-key: false
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Compile workspace
         run: cargo check --workspace --all-targets --locked
       - name: Compile octos-cli with release features
         run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
 
-  # Web frontends: typecheck + production build. The embedded swarm-app copy
-  # under crates/octos-cli/static/swarm must match what its build produces.
+  # Web frontends: typecheck + production build.
   frontend:
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -130,22 +153,8 @@ jobs:
           npm ci
           npm run typecheck
           npm run build
-      - name: Swarm-app typecheck and build
-        working-directory: swarm-app
-        run: |
-          npm ci
-          npm run typecheck
-          npm run build
       - name: Dashboard build script runs cleanly
         run: ./scripts/build-dashboard.sh
-      - name: Embedded swarm-app assets are up to date
-        run: |
-          ./scripts/build-swarm-app.sh
-          if [ -n "$(git status --porcelain -- crates/octos-cli/static/swarm)" ]; then
-            echo "Embedded swarm-app assets are out of date. Run ./scripts/build-swarm-app.sh and commit the result."
-            git status --short -- crates/octos-cli/static/swarm
-            exit 1
-          fi
 
   # The kept Rust tests (keep_tests.md v2): the 12 tests that caught real
   # regressions in the last 90 days. Each group must run exactly the listed
@@ -170,6 +179,7 @@ jobs:
         with:
           shared-key: kept-tests
           add-rust-environment-hash-key: false
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run the kept tests
         run: |
@@ -216,7 +226,7 @@ jobs:
   ci-required:
     name: CI required
     if: always()
-    needs: [check, frontend, kept-tests]
+    needs: [check, check-features, frontend, kept-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

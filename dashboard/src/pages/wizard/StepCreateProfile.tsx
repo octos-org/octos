@@ -30,7 +30,7 @@ export default function StepCreateProfile() {
 
       <div className="bg-background/60 border border-gray-700/50 rounded-lg p-4 text-xs text-gray-400">
         <div className="text-gray-200 text-sm font-medium mb-1">When to create another profile</div>
-        Profiles tie together an LLM, channels (Telegram / Discord / Slack / WhatsApp / Email / WeChat),
+        Profiles tie together an LLM, channels (Telegram / Discord / Feishu / Email),
         tools, and skills. The admin profile is fine for personal use; create another one for a
         different user, a public-facing bot, or a profile with a unique subdomain.
       </div>

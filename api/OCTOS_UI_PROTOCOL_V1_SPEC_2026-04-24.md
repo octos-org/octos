@@ -632,6 +632,7 @@ M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
   negotiate `session.delivered_text.html.v1` can open and save HTML source with
   the same conditions ([HTML extension](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R7A4DF6A5_DELIVERED_HTML_SOURCE.md)). See the
   [edit contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R36BA863C_DELIVERED_TEXT_EDIT.md).
+- `session/turn_commit/prepare`, `session/turn_commit/apply` (gate `session.turn_commit.v1`, UPCR-2026-RF89F478A)
 - `session/files/read` (gate `session.files.read.v1`, accepted `UPCR-2026-057`)
 - `workspace/list`, `workspace/register`, `workspace/get`, `session/create` (gate `workspace.session_refs.v1`, accepted `UPCR-2026-060`)
 - `catalog/bootstrap` (gate `catalog.bootstrap.v1`, UPCR-2026-R9631FCFB)
@@ -2555,6 +2556,7 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
 - `workspace/list` returns the authenticated profile's durable Workspace summaries; `workspace/register {path,display_name?}` canonicalizes and registers an existing directory; `workspace/get {workspace_id}` resolves one summary. Registration is limited to the actual `serve --cwd` and explicit `OCTOS_WORKSPACE_ALLOWED_ROOTS`, never implicitly the whole home directory or `/`.
 - `session/create {workspace_id,profile_id?}` creates a session in a registered, available Workspace and returns `session_ref` plus `created: true`. `session/open {session_ref}` resumes only and returns `created: false`; an unknown ref is `session_not_found` and never creates a session.
 - With this feature negotiated, `session/list {workspace_id?,cursor?,limit?}` returns `SessionRefRecord` rows. Each row has an opaque `session_ref`, legacy `session_id`, optional Workspace summary, `profile_id`, title, timestamps, `storage_kind`, and `active_turn`. An unfiltered catalog includes both cwd-scoped and profile-global records; legacy sessions without reliable cwd remain `workspace_id = null`. `cursor` is an opaque keyset continuation over `(updated_at_ms DESC, session_ref ASC)`, so insertion ahead of a returned page cannot shift the next page's offset.
+- A client negotiating both workspace features can still request project history with `session/list {cwd, profile_id?}`. A nonblank cwd selects the existing project-list response unless the request specifies `workspace_id`, `cursor`, or `limit`.
 - Catalog migration reads only existing `session-workspaces` and known session metadata. It never crawls the filesystem for `.octos` directories and never rewrites transcripts. Known rows are reconciled in one batch; source activity timestamps and existing refs are preserved, discovery does not set `last_opened_at`, unchanged listings do not rewrite catalogs, and live `active_turn` is projected without a disk write. Malformed, unreadable, or over-8-MiB catalogs fail closed rather than being replaced with an empty catalog.
 - External host-managed connections cannot enumerate this catalog, register Workspaces, or create sessions; only the ref already bound to that connection may be resumed. Other refs are refused.
 - Legacy clients that do not negotiate the feature keep the old `session/open` and `session/list` paths unchanged. SessionRef fields are additive and only emitted on the negotiated path; `workspace.session_refs.v1` is not enabled by default for stdio clients that send no feature list.
@@ -2647,6 +2649,12 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   A session that is not a chat never lists any profile's chat folders, even
   when its workspace holds them (UPCR-2026-R1EFC56A3); a `prefix` inside
   them fails with `data.kind = "chat_workspace_reserved"`.
+
+#### Local Git commit for one Code turn
+
+An authenticated client explicitly requests `session.turn_commit.v1`. For a writable, idle Code session with a local repository, `session/turn_commit/prepare` takes `{ session_id, turn_id }` and returns `{ session_id, turn_id, review_id, branch, head, files: [{ path, patch }], suggested_message }`, or the existing receipt. Only complete tool-writer images from the completed turn can authorize a file. The review covers at most 100 paths and 256 KiB of complete UTF-8 patches.
+
+After the user has seen the patch, branch and editable message, `session/turn_commit/apply` takes `{ session_id, turn_id, review_id, message, new_branch }`. Pass null for the current branch or an unused name to create a local branch without changing the checkout. The receipt contains `{ session_id, turn_id, review_id, branch, commit }`. Retry the identical request after disconnect. Scope, exact file-state comparisons, error kinds and publication recovery are specified in [UPCR-2026-RF89F478A](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RF89F478A_CODE_TURN_LOCAL_COMMIT.md).
 
 #### `session/files/read`
 

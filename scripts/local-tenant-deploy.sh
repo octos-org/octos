@@ -5,7 +5,7 @@
 # Options:
 #   --minimal          CLI + chat only (no channels, no dashboard)
 #   --full             All channels + dashboard + app-skills
-#   --channels LIST    Comma-separated channels (telegram,discord,dingtalk,slack,whatsapp,feishu,email,twilio,wecom)
+#   --channels LIST    Comma-separated channels (telegram,discord,feishu,email,wecom)
 #   --no-skills        Skip building app-skills
 #   --no-service       Skip launchd/systemd service setup
 #   --uninstall        Remove binaries and service files
@@ -310,9 +310,9 @@ esac
 
 # Optional deps
 if command -v node &>/dev/null; then
-    ok "Node.js $(node --version) (for WhatsApp bridge, pptxgenjs)"
+    ok "Node.js $(node --version) (for pptxgenjs)"
 else
-    warn "Node.js not found (optional: WhatsApp bridge, pptxgenjs)"
+    warn "Node.js not found (optional: pptxgenjs)"
 fi
 
 if command -v ffmpeg &>/dev/null; then
@@ -332,7 +332,7 @@ case "$MODE" in
         echo "    Mode: minimal (CLI + chat only)"
         ;;
     full)
-        CLI_FEATURES="api,telegram,discord,dingtalk,slack,whatsapp,feishu,email,twilio,wecom,audio_mp3"
+        CLI_FEATURES="api,telegram,discord,feishu,email,wecom,audio_mp3"
         echo "    Mode: full (all channels + dashboard + skills)"
         ;;
 esac

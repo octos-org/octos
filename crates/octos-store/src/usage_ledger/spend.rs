@@ -97,10 +97,6 @@ impl PersistentUsageLedger {
         let key = limits_key(profile, job)?;
         let revision = policy(&tx, &key)?.map_or(0, |p| p.revision);
         ensure!(revision == expected_revision, "stale spend policy revision");
-        ensure!(
-            revision < MAX_SAFE_INTEGER,
-            "spend policy revision exhausted"
-        );
         if amounts.into_iter().any(|amount| amount.is_some()) {
             let mut activations = tx.open_table(ACTIVATIONS)?;
             if activations.get(profile)?.is_none() {
@@ -124,7 +120,6 @@ impl PersistentUsageLedger {
         profile: &str,
         session: &str,
         job: Option<&str>,
-        utc_day: NaiveDate,
         attempt_id: &str,
         maximum_microusd: u64,
     ) -> Result<Reservation> {
@@ -138,13 +133,6 @@ impl PersistentUsageLedger {
             tx.open_table(ACTIVATIONS)?.get(profile)?.is_some(),
             "missing spend accounting activation"
         );
-        let attempt = Attempt {
-            session: session.into(),
-            job: job.map(str::to_owned),
-            day: utc_day,
-            maximum: maximum_microusd,
-            charged: None,
-        };
         {
             let mut attempts = tx.open_table(ATTEMPTS)?;
             if let Some(stored) = attempts.get((profile, attempt_id))? {
@@ -157,6 +145,13 @@ impl PersistentUsageLedger {
                 );
                 return Ok(Reservation::AlreadyRecorded);
             }
+            let attempt = Attempt {
+                session: session.into(),
+                job: job.map(str::to_owned),
+                day: Utc::now().date_naive(),
+                maximum: maximum_microusd,
+                charged: None,
+            };
             let (daily, per_session) =
                 match policy(&tx, &limits_key(profile, None)?)?.map(|p| p.limits) {
                     Some(SpendLimits::Profile { daily, per_session }) => (daily, per_session),

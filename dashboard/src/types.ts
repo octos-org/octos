@@ -194,16 +194,13 @@ export interface BulkActionResponse {
   count: number
 }
 
-export type ChannelType = 'telegram' | 'discord' | 'dingtalk' | 'slack' | 'whatsapp' | 'feishu' | 'email'
+export type ChannelType = 'telegram' | 'discord' | 'feishu' | 'email'
 
-export const CHANNEL_TYPES: ChannelType[] = ['telegram', 'discord', 'dingtalk', 'slack', 'whatsapp', 'feishu', 'email']
+export const CHANNEL_TYPES: ChannelType[] = ['telegram', 'discord', 'feishu', 'email']
 
 export const CHANNEL_COLORS: Record<ChannelType, string> = {
   telegram: 'bg-blue-500',
   discord: 'bg-indigo-500',
-  dingtalk: 'bg-sky-500',
-  slack: 'bg-purple-500',
-  whatsapp: 'bg-green-500',
   feishu: 'bg-cyan-500',
   email: 'bg-orange-500',
 }
@@ -211,9 +208,6 @@ export const CHANNEL_COLORS: Record<ChannelType, string> = {
 export const CHANNEL_LABELS: Record<ChannelType, string> = {
   telegram: 'TG',
   discord: 'DC',
-  dingtalk: 'DT',
-  slack: 'SL',
-  whatsapp: 'WA',
   feishu: 'FS',
   email: 'EM',
 }
@@ -323,15 +317,6 @@ export interface SoloCreateResult {
   created: boolean
   runtime_mode: string
   token: string
-}
-
-export interface BridgeQrInfo {
-  qr: string | null
-  status: 'waiting' | 'connected' | 'disconnected' | 'logged_out'
-  ws_port: number
-  http_port: number
-  phone_number: string | null
-  lid: string | null
 }
 
 // ── Provider QoS Metrics ─────────────────────────────────────────────

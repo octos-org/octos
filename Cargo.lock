@@ -5878,7 +5878,6 @@ dependencies = [
  "colored 2.2.0",
  "dirs",
  "dunce",
- "ed25519-dalek",
  "eyre",
  "flate2",
  "fs2",
@@ -5917,7 +5916,6 @@ dependencies = [
  "reqwest 0.12.28",
  "rmcp",
  "rpassword",
- "rusqlite",
  "rust-embed",
  "rustix",
  "rustls",
@@ -5933,7 +5931,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
- "tokio-test",
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "toml",
@@ -5941,11 +5938,9 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-appender",
- "tracing-core",
  "tracing-subscriber",
  "url",
  "uuid",
- "wiremock",
  "zip",
 ]
 
@@ -6206,6 +6201,7 @@ dependencies = [
  "getrandom 0.2.17",
  "octos-core",
  "redb",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -10177,18 +10173,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22cfaf3c063993ff62e73cb4311efde4db1efb31ab78a3e5c457939ad5cc0bed"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "wechat-bridge"
-version = "2.1.0"
-dependencies = [
- "clap",
- "futures-util",
- "reqwest 0.12.28",
- "serde_json",
- "tokio",
- "tokio-tungstenite 0.26.2",
 ]
 
 [[package]]

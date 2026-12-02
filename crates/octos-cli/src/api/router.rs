@@ -28,7 +28,6 @@ use super::purge;
 use super::session_ingress;
 use super::solo_auth;
 use super::static_files;
-use super::swarm as swarm_api;
 use super::ui_protocol_transport;
 use super::usage;
 use super::user_admin;
@@ -469,18 +468,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/my/profile/logs", get(auth_handlers::my_gateway_logs))
         .route(
-            "/api/my/profile/whatsapp/qr",
-            get(auth_handlers::my_whatsapp_qr),
-        )
-        .route(
-            "/api/my/profile/wechat/qr-start",
-            get(auth_handlers::my_wechat_qr_start),
-        )
-        .route(
-            "/api/my/profile/wechat/qr-poll",
-            post(auth_handlers::my_wechat_qr_poll),
-        )
-        .route(
             "/api/my/profile/metrics",
             get(auth_handlers::my_provider_metrics),
         )
@@ -595,18 +582,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/admin/profiles/{id}/usage/sessions/{session_id}",
             get(usage::admin_profile_session_usage),
-        )
-        .route(
-            "/api/admin/profiles/{id}/whatsapp/qr",
-            get(admin::whatsapp_qr),
-        )
-        .route(
-            "/api/admin/profiles/{id}/wechat/qr-start",
-            get(admin::wechat_qr_start),
-        )
-        .route(
-            "/api/admin/profiles/{id}/wechat/qr-poll",
-            post(admin::wechat_qr_poll),
         )
         .route("/api/admin/test-provider", post(admin::test_provider))
         // `octos serve --host-managed`: the host enables a one-time pairing
@@ -822,21 +797,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/admin/tenants/{id}/setup-script",
             get(admin::tenant_setup_script),
-        )
-        // M7.6 — contract-authoring + swarm dispatch dashboard
-        .route("/api/swarm/dispatch", post(swarm_api::dispatch_swarm))
-        .route("/api/swarm/dispatches", get(swarm_api::list_dispatches))
-        .route(
-            "/api/swarm/dispatches/{id}",
-            get(swarm_api::dispatch_detail),
-        )
-        .route(
-            "/api/swarm/dispatches/{id}/review",
-            post(swarm_api::submit_review),
-        )
-        .route(
-            "/api/cost/attributions/{dispatch_id}",
-            get(swarm_api::cost_attributions),
         );
 
     // Conditionally enable admin shell endpoint (disabled by default).
@@ -873,20 +833,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         my_api.merge(chat_api).merge(admin_api)
     };
 
-    // Webhook proxy routes (unauthenticated — Feishu/Twilio servers can't authenticate)
-    let webhook_routes = Router::new()
-        .route(
-            "/webhook/feishu/{profile_id}",
-            post(webhook_proxy::feishu_webhook_proxy),
-        )
-        .route(
-            "/webhook/dingtalk/{profile_id}",
-            post(webhook_proxy::dingtalk_webhook_proxy),
-        )
-        .route(
-            "/webhook/twilio/{profile_id}",
-            post(webhook_proxy::twilio_webhook_proxy),
-        );
+    // Webhook proxy routes (unauthenticated — Feishu servers can't authenticate)
+    let webhook_routes = Router::new().route(
+        "/webhook/feishu/{profile_id}",
+        post(webhook_proxy::feishu_webhook_proxy),
+    );
 
     // Metrics route — protected when auth is configured, public otherwise
     let metrics_route = Router::new().route("/metrics", get(metrics::metrics_handler));

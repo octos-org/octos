@@ -160,7 +160,7 @@ impl ConfigWatcher {
             if let Some(defaults) = defaults {
                 profile.config = merge_profile_defaults(&profile.config, defaults);
             }
-            let mut c = crate::profiles::config_from_profile(&profile, None, None);
+            let mut c = crate::profiles::config_from_profile(&profile, None);
             crate::config::merge_env_plugin_policy_pub(&mut c);
             c
         };
