@@ -1,6 +1,6 @@
 # LLM 服务商与路由
 
-Octos 开箱即用地支持 17 家 LLM 服务商。每个服务商需要一个存储在环境变量中的 API 密钥（本地服务商如 Ollama、以及使用服务账号 JSON 的 Vertex AI 除外）。
+Octos 开箱即用地支持多家 LLM 服务商。每个服务商需要一个存储在环境变量中的 API 密钥（本地服务商如 Ollama、以及使用服务账号 JSON 的 Vertex AI 除外）。
 
 ## 支持的服务商
 
@@ -17,6 +17,7 @@ Octos 开箱即用地支持 17 家 LLM 服务商。每个服务商需要一个�
 | `dashscope` | `DASHSCOPE_API_KEY` | qwen-max | OpenAI 兼容 | `qwen` |
 | `minimax` | `MINIMAX_API_KEY` | MiniMax-M3 | OpenAI 兼容 | -- |
 | `minimax-cn` | `MINIMAX_CN_API_KEY` | MiniMax-M3 | OpenAI 兼容 | `minimaxi` |
+| `minimax-coding` | `MINIMAX_CODING_API_KEY` | MiniMax-M3.1-Flash-Preview | OpenAI 兼容 | `minimax-m-plan`、`minimax-token-plan` |
 | `zhipu` | `ZHIPU_API_KEY` | glm-4-plus | OpenAI 兼容 | `glm` |
 | `zai` | `ZAI_API_KEY` | glm-5-turbo | OpenAI 兼容 | `z.ai` |
 | `r9s` | `R9S_API_KEY` | claude-sonnet-4-6 | 自动（Anthropic/OpenAI） | `r9s.ai` |
@@ -26,7 +27,9 @@ Octos 开箱即用地支持 17 家 LLM 服务商。每个服务商需要一个�
 
 **`vertex`** 使用 Google 服务账号 JSON 认证（通过 `VERTEX_SA_JSON` 解析——钥匙串标记、配置值或环境变量），而非 API 密钥；GCP 项目从 JSON 中读取，区域固定为 `global`。必须显式选择（`provider: "vertex"`）——裸的 `gemini-*` 模型名仍会解析到 AI Studio 的 `gemini` 服务商。**`r9s`** 是多协议代理：`claude-*` 模型自动走 Anthropic Messages API，其余走 OpenAI Chat Completions。
 
-**`minimax-cn`** 是 MiniMax 的中国区服务商（`https://api.minimaxi.com/v1`，而非国际站 `https://api.minimax.io/v1`）。MiniMax Token 套餐订阅密钥由中国平台（platform.minimaxi.com）签发且有区域绑定，只能用于 `minimax-cn`；国际站密钥仍使用 `minimax`。MiniMax Coding 套餐密钥（`sk-cp-` 前缀）还必须使用 Anthropic 协议：在 `octos init` 中选择 **Anthropic** 协议，或设置 `api_type: "anthropic"` 并将 `base_url` 指向 `https://api.minimaxi.com/anthropic`——走默认的 OpenAI 协议会返回 401（见 octos#2115）。
+**`minimax-cn`** 选择中国区端点（`https://api.minimaxi.com/v1`）。端点区域需与签发密钥的账号保持一致。
+
+**`minimax-coding`** 选择国际站 M 套餐（原 Token/Coding 套餐）：订阅密钥放在 `MINIMAX_CODING_API_KEY`，端点为 `https://api.minimax.io/v1`。[官方模型指南](https://platform.minimax.io/docs/guides/text-generation)记载 `MiniMax-M3.1-Flash-Preview` 可通过 M 套餐和 MiniMax Code 使用，同时提供 OpenAI 兼容与 Anthropic 兼容 API。独立的服务商族让订阅凭证与普通 MiniMax 密钥互不混淆。此族需显式配置；裸的 MiniMax 模型名仍自动识别为 `minimax`。配置完成后，下一轮对话即可切换模型，无需重启 Octos。
 
 其他任何 OpenAI 或 Anthropic 兼容端点（如 `wisemodel`、Together、Fireworks、Azure）可通过在服务商上设置 `base_url` 接入——见[自定义端点](#自定义端点)。
 
