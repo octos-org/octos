@@ -1519,27 +1519,7 @@ impl ToolRegistry {
         };
         let sink = ctx.reporter.turn_write_sink();
         if let Some(sink) = sink {
-            // Unknown built-ins, extensions, and delegated workers may write
-            // without a file_modified result, or after returning. The shell
-            // tools separately require a verified read-only execution backend.
-            let accounted = tool.records_turn_writes()
-                || matches!(
-                    name,
-                    "read_file"
-                        | "list_dir"
-                        | "glob"
-                        | "grep"
-                        | "code_structure"
-                        | "tool_search"
-                        | "tool_suggest"
-                        | "update_plan"
-                        | "ask_user_question"
-                        | "request_user_input"
-                        | "shell"
-                        | "bash"
-                        | "exec_command"
-                );
-            if !accounted
+            if !super::turn_write::accounts_for_builtin(name, tool.as_ref())
                 || self.origin(name) != Some(ToolOrigin::Builtin)
                 || self.is_spawn_only(name)
             {

@@ -484,7 +484,8 @@ impl ExecCommandTool {
         }
 
         let dirty_before =
-            super::shell::snapshot_command_paths(ctx, self.sandbox.as_ref(), &snapshot_root).await;
+            super::turn_write::snapshot_command_paths(ctx, self.sandbox.as_ref(), &snapshot_root)
+                .await;
         let mut cmd =
             super::turn_write::shell_inspection(ctx, self.sandbox.as_ref(), &command, &cwd)
                 .unwrap_or_else(|| self.sandbox.wrap_command(&command, &cwd));
@@ -537,7 +538,7 @@ impl ExecCommandTool {
                 if let Some(receipt) = super::shell::diff_to_receipt(
                     ctx,
                     dirty_before,
-                    super::shell::snapshot_command_paths(
+                    super::turn_write::snapshot_command_paths(
                         ctx,
                         self.sandbox.as_ref(),
                         &snapshot_root,
@@ -2215,7 +2216,8 @@ impl Tool for BashTool {
         }
 
         let dirty_before =
-            super::shell::snapshot_command_paths(ctx, self.sandbox.as_ref(), &snapshot_root).await;
+            super::turn_write::snapshot_command_paths(ctx, self.sandbox.as_ref(), &snapshot_root)
+                .await;
         let mut cmd =
             super::turn_write::shell_inspection(ctx, self.sandbox.as_ref(), &command, &cwd)
                 .unwrap_or_else(|| self.sandbox.wrap_command(&command, &cwd));
@@ -2276,7 +2278,7 @@ impl Tool for BashTool {
                 if let Some(receipt) = super::shell::diff_to_receipt(
                     ctx,
                     dirty_before,
-                    super::shell::snapshot_command_paths(
+                    super::turn_write::snapshot_command_paths(
                         ctx,
                         self.sandbox.as_ref(),
                         &snapshot_root,

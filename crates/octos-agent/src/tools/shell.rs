@@ -1095,7 +1095,9 @@ impl Tool for ShellTool {
         }
         // #28a — BEFORE snapshot for the file-change receipt (git-status
         // level; None on non-git/fail-open omits the receipt entirely).
-        let dirty_before = snapshot_command_paths(ctx, self.sandbox.as_ref(), effective_cwd).await;
+        let dirty_before =
+            super::turn_write::snapshot_command_paths(ctx, self.sandbox.as_ref(), effective_cwd)
+                .await;
 
         // #20b — main-tree sovereignty: refuse a cross-branch `git checkout`
         // / `git switch` on the owned main tree BEFORE policy, approval, or
@@ -1398,7 +1400,12 @@ impl Tool for ShellTool {
                 let receipt = diff_to_receipt(
                     ctx,
                     dirty_before,
-                    snapshot_command_paths(ctx, self.sandbox.as_ref(), effective_cwd).await,
+                    super::turn_write::snapshot_command_paths(
+                        ctx,
+                        self.sandbox.as_ref(),
+                        effective_cwd,
+                    )
+                    .await,
                 );
                 if let Some(receipt) = receipt.as_deref() {
                     result_text.push_str(receipt);
@@ -1632,26 +1639,6 @@ impl ChangeReceipt {
     }
 }
 
-/// A Git status probe can consult configured clean filters. During a
-/// reviewed turn, confine the receipt's probes to the same read-only view.
-pub(super) async fn snapshot_command_paths(
-    ctx: &ToolContext,
-    sandbox: &dyn Sandbox,
-    cwd: &Path,
-) -> Option<Vec<String>> {
-    if let Some(sink) = ctx.reporter.turn_write_sink() {
-        if let Some(mut probe) = sandbox.wrap_read_only_command(
-            "git --no-optional-locks status --porcelain --untracked-files=all --ignore-submodules=all",
-            cwd,
-        ) {
-            sanitize_command_env(&mut probe, &EnvAllowlist::empty());
-            return dirty_paths(probe.output().await.ok()?);
-        }
-        sink.invalidate();
-    }
-    snapshot_dirty_paths(cwd)
-}
-
 /// #28a — snapshot the repo-relative dirty paths (modified + untracked,
 /// i.e. `git status --porcelain` lines) at `git status` cost (ms-scale, no
 /// index refresh beyond what status itself does; no new dependencies).
@@ -1673,7 +1660,7 @@ pub(crate) fn snapshot_dirty_paths(cwd: &Path) -> Option<Vec<String>> {
     dirty_paths(out)
 }
 
-fn dirty_paths(out: std::process::Output) -> Option<Vec<String>> {
+pub(super) fn dirty_paths(out: std::process::Output) -> Option<Vec<String>> {
     if !out.status.success() {
         return None; // not a git work tree (or git absent) — omit silently.
     }

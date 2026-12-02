@@ -7,10 +7,52 @@ use std::{io, path::Path};
 use super::{CheckedWrite, ToolContext, read_window::ViewEpoch};
 use crate::progress::FileImage;
 
+// The shell tools check the execution backend for each command. Other built-ins
+// can keep a turn reviewable only if they record writes or have no write effects.
+pub(super) fn accounts_for_builtin(name: &str, tool: &dyn super::Tool) -> bool {
+    tool.records_turn_writes()
+        || matches!(
+            name,
+            "read_file"
+                | "list_dir"
+                | "glob"
+                | "grep"
+                | "code_structure"
+                | "tool_search"
+                | "tool_suggest"
+                | "update_plan"
+                | "ask_user_question"
+                | "request_user_input"
+                | "shell"
+                | "bash"
+                | "exec_command"
+        )
+}
+
 pub(super) fn unsupported(ctx: &ToolContext) {
     if let Some(sink) = ctx.reporter.turn_write_sink() {
         sink.invalidate();
     }
+}
+
+/// A Git status probe can consult configured clean filters. During a
+/// reviewed turn, confine the receipt's probes to the same read-only view.
+pub(super) async fn snapshot_command_paths(
+    ctx: &ToolContext,
+    sandbox: &dyn crate::sandbox::Sandbox,
+    cwd: &Path,
+) -> Option<Vec<String>> {
+    if let Some(sink) = ctx.reporter.turn_write_sink() {
+        if let Some(mut probe) = sandbox.wrap_read_only_command(
+            "git --no-optional-locks status --porcelain --untracked-files=all --ignore-submodules=all",
+            cwd,
+        ) {
+            crate::subprocess_env::sanitize_command_env(&mut probe, &crate::subprocess_env::EnvAllowlist::empty());
+            return super::shell::dirty_paths(probe.output().await.ok()?);
+        }
+        sink.invalidate();
+    }
+    super::shell::snapshot_dirty_paths(cwd)
 }
 
 /// Only select the read-only backend for literal inspection requests. The
