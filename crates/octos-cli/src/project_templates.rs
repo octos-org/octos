@@ -663,14 +663,14 @@ impl std::fmt::Display for BuildOutputDirError {
 impl std::error::Error for BuildOutputDirError {}
 
 /// Per-template scaffold output directories. The values come from
-/// [`crate::workflow_runtime::workflow_families::SiteTemplate::output_dir`]
+/// [`crate::workflows::site_delivery::SiteTemplate::output_dir`]
 /// — keep the two lists in sync. Updating an existing template's
 /// output dir requires updating both.
 ///
 /// NOTE: this constant is the *global* allow-list and is kept as a
 /// defence-in-depth gate. The authoritative check is per-template
 /// equality against
-/// [`crate::workflow_runtime::workflow_families::SiteTemplate::output_dir`]
+/// [`crate::workflows::site_delivery::SiteTemplate::output_dir`]
 /// — see [`validated_build_output_dir_form`] for the strict-equality
 /// pass.
 const ALLOWED_BUILD_OUTPUT_DIRS: &[&str] = &["dist", "out", "docs"];
@@ -733,7 +733,7 @@ fn validated_build_output_dir_form(
     // handler can map it to HTTP 400.
     let template_slug = metadata.template.trim();
     let template =
-        crate::workflow_runtime::workflow_families::SiteTemplate::from_slug_strict(template_slug)
+        crate::workflows::site_delivery::SiteTemplate::from_slug_strict(template_slug)
             .ok_or_else(|| BuildOutputDirError::UnknownTemplate(template_slug.to_string()))?;
     if raw != template.output_dir() {
         return Err(BuildOutputDirError::TemplateMismatch);
