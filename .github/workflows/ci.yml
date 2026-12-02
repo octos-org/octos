@@ -259,8 +259,7 @@ jobs:
             .github
             scripts/ci-budget-check.py
           sparse-checkout-cone-mode: false
-      # Duration budget and workflow ownership (docs/CI_POLICY.md).
-      - name: CI budget and workflow ownership
+      - name: CI budget and PR rules (docs/CI_POLICY.md)
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
