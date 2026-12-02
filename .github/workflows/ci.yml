@@ -81,6 +81,29 @@ jobs:
       - name: Compile octos-cli with release features
         run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
 
+  check-no-default:
+    # After merge and nightly only; not part of CI required.
+    if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && github.event_name == 'push' && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && github.event_name == 'push' && '16' || '4' }}
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: runner.environment == 'github-hosted'
+        with:
+          shared-key: no-default
+          add-rust-environment-hash-key: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Compile octos-cli without default features
+        run: cargo check -p octos-cli --no-default-features --locked
+
   check-windows:
     # After merge and nightly only; not part of CI required.
     if: github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

@@ -31,7 +31,7 @@ pub struct QuantizedVector {
 
 impl QuantizedVector {
     /// Quantise symmetrically around zero with a per-vector absmax scale.
-    pub fn from_f32(v: &[f32]) -> Self {
+    pub(crate) fn from_f32(v: &[f32]) -> Self {
         let absmax = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         if absmax < f32::EPSILON {
             return Self {
@@ -47,7 +47,7 @@ impl QuantizedVector {
         Self { scale, data }
     }
 
-    pub fn to_f32(&self) -> Vec<f32> {
+    pub(crate) fn to_f32(&self) -> Vec<f32> {
         self.data.iter().map(|&q| q as f32 * self.scale).collect()
     }
 

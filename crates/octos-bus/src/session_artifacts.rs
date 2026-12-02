@@ -21,7 +21,7 @@ use octos_core::SessionKey;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-pub const DEFAULT_DELIVERED_MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_DELIVERED_MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
 /// Per-profile retention bounds for external delivered copies. Entry count is
 /// unlimited unless explicitly configured; no TTL or implicit count default.
@@ -49,13 +49,13 @@ impl Default for ArtifactRetentionPolicy {
 
 /// `<data_dir>/users/<encoded base key>/workspace` — a session's tenant-owned
 /// workspace in the canonical multi-tenant layout.
-pub fn session_workspace_dir(data_dir: &Path, key: &SessionKey) -> PathBuf {
+pub(crate) fn session_workspace_dir(data_dir: &Path, key: &SessionKey) -> PathBuf {
     let encoded = crate::session::encode_path_component(key.base_key());
     data_dir.join("users").join(encoded).join("workspace")
 }
 
 /// Where delivered files are copied for download.
-pub fn session_artifact_dir(data_dir: &Path, key: &SessionKey) -> PathBuf {
+pub(crate) fn session_artifact_dir(data_dir: &Path, key: &SessionKey) -> PathBuf {
     session_workspace_dir(data_dir, key).join(".artifacts")
 }
 
@@ -684,15 +684,6 @@ pub fn open_delivered_download(
     })
 }
 
-/// Store a downloadable copy of each delivered file that the tenant cannot
-/// already download (anything outside `data_dir`). A re-delivery of the same
-/// path replaces the copy, so the download is the latest delivered bytes. A
-/// file that cannot be read or copied is logged and skipped: the delivery is
-/// still recorded, it just has no browser download.
-pub fn store_delivered_copies(data_dir: &Path, key: &SessionKey, media: &[String]) {
-    store_delivered_copies_with_policy(data_dir, key, media, ArtifactRetentionPolicy::default());
-}
-
 pub fn store_delivered_copies_with_policy(
     data_dir: &Path,
     key: &SessionKey,
@@ -773,7 +764,7 @@ pub fn store_delivered_copies_with_policy(
 /// Copy each file into `artifact_dir` unless it is already inside it, reusing
 /// a byte-identical earlier copy of the same name. Returns the path to use for
 /// each input (the input itself when it cannot be copied).
-pub fn copy_into_artifact_dir(artifact_dir: &Path, media: &[String]) -> Vec<String> {
+pub(crate) fn copy_into_artifact_dir(artifact_dir: &Path, media: &[String]) -> Vec<String> {
     if let Err(error) = std::fs::create_dir_all(artifact_dir) {
         warn!(
             path = %artifact_dir.display(),

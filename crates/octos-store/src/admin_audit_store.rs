@@ -7,7 +7,7 @@ use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const ADMIN_AUDIT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const ADMIN_AUDIT_SCHEMA_VERSION: u32 = 1;
 
 const ADMIN_AUDIT_TABLE: TableDefinition<&str, &str> = TableDefinition::new("admin_audit_v1");
 const DEFAULT_AUDIT_LIMIT: usize = 50;
@@ -62,7 +62,7 @@ impl Default for AdminAuditQuery {
 }
 
 impl AdminAuditQuery {
-    pub fn bounded_limit(&self) -> usize {
+    pub(crate) fn bounded_limit(&self) -> usize {
         self.limit.clamp(1, MAX_AUDIT_LIMIT)
     }
 

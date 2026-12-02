@@ -23,7 +23,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 pub const USAGE_LEDGER_FILE: &str = "usage_ledger.redb";
-pub const USAGE_EVENT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const USAGE_EVENT_SCHEMA_VERSION: u32 = 1;
 
 const USAGE_EVENTS_TABLE: TableDefinition<'static, &str, &str> =
     TableDefinition::new("usage_events");
@@ -31,7 +31,7 @@ const USAGE_PROFILE_INDEX_TABLE: TableDefinition<'static, &str, &str> =
     TableDefinition::new("usage_profile_index");
 const USAGE_SESSION_INDEX_TABLE: TableDefinition<'static, &str, &str> =
     TableDefinition::new("usage_session_index");
-pub const QOS_EVENT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const QOS_EVENT_SCHEMA_VERSION: u32 = 1;
 const QOS_EVENTS_TABLE: TableDefinition<'static, &str, &str> =
     TableDefinition::new("qos_attempt_events");
 const QOS_PROFILE_INDEX_TABLE: TableDefinition<'static, &str, &str> =
@@ -347,7 +347,7 @@ pub struct UsageTotals {
 }
 
 impl UsageTotals {
-    pub fn add_event(&mut self, event: &UsageEvent) {
+    pub(crate) fn add_event(&mut self, event: &UsageEvent) {
         self.run_count = self.run_count.saturating_add(1);
         self.input_tokens = self.input_tokens.saturating_add(event.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(event.output_tokens);
@@ -491,12 +491,6 @@ pub struct UsageQuery {
     pub to: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsageBackfillReport {
-    pub imported: u64,
-    pub skipped_duplicates: u64,
-}
-
 #[derive(Clone)]
 pub struct PersistentUsageLedger {
     path: PathBuf,
@@ -635,54 +629,11 @@ impl PersistentUsageLedger {
         Ok(events)
     }
 
-    pub async fn qos_analytics(&self, query: UsageQuery) -> Result<QosAnalytics> {
+    pub(crate) async fn qos_analytics(&self, query: UsageQuery) -> Result<QosAnalytics> {
         Ok(QosAnalytics::from_events(&self.qos_events(query).await?))
     }
 
-    pub async fn backfill_events(&self, events: Vec<UsageEvent>) -> Result<UsageBackfillReport> {
-        let db_path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            let db = Self::open_database(&db_path)?;
-            let write_txn = db.begin_write()?;
-            let mut imported_events = Vec::new();
-            let mut skipped_duplicates = 0_u64;
-            {
-                let mut table = write_txn.open_table(USAGE_EVENTS_TABLE)?;
-                for event in events {
-                    if table.get(event.event_id.as_str())?.is_some() {
-                        skipped_duplicates = skipped_duplicates.saturating_add(1);
-                        continue;
-                    }
-                    let body = serde_json::to_string(&event)
-                        .wrap_err("failed to serialize usage event")?;
-                    table.insert(event.event_id.as_str(), body.as_str())?;
-                    imported_events.push(event);
-                }
-            }
-            for event in &imported_events {
-                Self::append_index(
-                    &write_txn,
-                    USAGE_PROFILE_INDEX_TABLE,
-                    &event.profile_id,
-                    &event.event_id,
-                )?;
-                Self::append_index(
-                    &write_txn,
-                    USAGE_SESSION_INDEX_TABLE,
-                    &event.session_id,
-                    &event.event_id,
-                )?;
-            }
-            write_txn.commit()?;
-            Ok::<_, eyre::Report>(UsageBackfillReport {
-                imported: imported_events.len() as u64,
-                skipped_duplicates,
-            })
-        })
-        .await?
-    }
-
-    pub async fn list_all(&self) -> Result<Vec<UsageEvent>> {
+    pub(crate) async fn list_all(&self) -> Result<Vec<UsageEvent>> {
         let db_path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let db = Self::open_database(&db_path)?;
@@ -692,7 +643,7 @@ impl PersistentUsageLedger {
         .await?
     }
 
-    pub async fn list_for_profile(&self, profile_id: &str) -> Result<Vec<UsageEvent>> {
+    pub(crate) async fn list_for_profile(&self, profile_id: &str) -> Result<Vec<UsageEvent>> {
         self.list_by_index(USAGE_PROFILE_INDEX_TABLE, profile_id)
             .await
     }

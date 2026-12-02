@@ -51,7 +51,7 @@
 下列才适合作为**插件 hook**（仅在它属于**可选增强**、缺失也不影响工具本身的情况下）：
 
 - **指标 / 审计** hooks（after_tool_call）：把 cost / latency 上报到外部系统。失败也没事 — 工具该跑还是跑了。
-- **频道侧通知**：完成时 ping Slack。可选。
+- **频道侧通知**：完成时 ping Telegram。可选。
 
 ### pipeline-guard 案例研究（历史）
 

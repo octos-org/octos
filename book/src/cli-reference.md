@@ -270,7 +270,6 @@ Manage messaging channels.
 
 ```bash
 octos channels status    # Show channel compile/config status
-octos channels login     # WhatsApp QR code login
 ```
 
 The status command shows a table with channel name, compile status (feature flags), and config summary (env vars set/missing).
