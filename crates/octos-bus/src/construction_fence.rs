@@ -112,7 +112,7 @@ impl Drop for PendingDeletion {
 }
 
 /// Holds deletion exclusion for the complete filesystem/registry cleanup.
-pub struct ConstructionDeletion {
+pub(crate) struct ConstructionDeletion {
     fence: Arc<KeyFence>,
     _guard: OwnedRwLockWriteGuard<()>,
 }
@@ -126,7 +126,7 @@ impl Drop for ConstructionDeletion {
 /// Cancel every live construction and exclude replacements until the returned
 /// guard is dropped. All delete/mutation entry points must hold this guard for
 /// their entire cleanup, not only while setting a flag.
-pub async fn begin_session_deletion(key: &SessionKey) -> ConstructionDeletion {
+pub(crate) async fn begin_session_deletion(key: &SessionKey) -> ConstructionDeletion {
     let fence = key_fence(key);
     fence.deleting.fetch_add(1, Ordering::AcqRel);
     let mut pending = PendingDeletion {

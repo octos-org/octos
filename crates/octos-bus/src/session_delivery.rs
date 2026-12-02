@@ -222,7 +222,7 @@ impl WorkspaceDelivery {
 
 pub const MAX_EDIT_BYTES: usize = 256 * 1024;
 
-pub fn validate_text(bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn validate_text(bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > MAX_EDIT_BYTES || bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -35,7 +35,7 @@
 Octos 是一个 Rust 原生的 AI 智能体平台，支持三种运行模式：
 
 - **`octos serve`** — 控制面板 + 管理仪表盘 + 约 140 个 REST 端点。管理多个 **配置文件**（机器人实例），每个实例作为独立的 gateway 子进程运行，拥有独立的配置、记忆、会话和消息通道。首次启动且无管理员配置时，嵌入式仪表盘会运行**首次设置向导**。
-- **`octos gateway`** — 单个 gateway 实例，服务于各消息通道（Telegram、Discord、Slack、WhatsApp、Matrix、飞书、邮件、微信、企业微信、企业微信群机器人、QQ 机器人、Twilio）。
+- **`octos gateway`** — 单个 gateway 实例，服务于各消息通道（Telegram、Discord、Matrix、飞书、邮件、企业微信、企业微信群机器人）。
 - **`octos chat`** — 交互式 CLI 聊天，用于开发和测试。
 
 chat 和 `octos acp` 通过进程内连接使用与 OctosCode 相同的 OUP 会话 runtime，
@@ -49,8 +49,8 @@ ACP 支持 `session/load` 回放和工具权限请求；OUP 结构化用户提�
 ```
 octos serve（控制面板 + 仪表盘，约 140 个 REST 端点）
   ├── 首次设置向导 /api/admin/setup/{state,step,complete,skip}
-  ├── 配置 A → gateway 进程（Telegram、WhatsApp）
-  ├── 配置 B → gateway 进程（飞书、Slack、Matrix）
+  ├── 配置 A → gateway 进程（Telegram、Discord）
+  ├── 配置 B → gateway 进程（飞书、Matrix）
   └── 配置 C → gateway 进程（CLI）
        │
        ├── LLM 提供商（15 家，AdaptiveRouter → ProviderChain → RetryProvider）
@@ -150,7 +150,6 @@ export SMTP_PASSWORD="your-app-password"
 - **配置管理** — 创建、编辑、启动、停止、重启和删除配置文件
 - **日志查看** — 每个 gateway 进程的实时 SSE 日志流
 - **提供商测试** — 在部署前测试 LLM 提供商/模型/API 密钥组合
-- **WhatsApp 二维码** — 扫描二维码绑定 WhatsApp 号码
 - **平台技能** — 监控并管理 ASR/TTS 服务；mofa-fm 克隆音色通过 voice_profiles 部署脚本注册
 - **Swarm 调度** — 查看进行中的扇出调度、产物以及单次调度账本
 - **Pipeline 运行** — 节点树、单节点成本、对进行中的运行进行取消/重启
@@ -684,7 +683,7 @@ export PERPLEXITY_API_KEY="pplx-your-key"
 
 1. 在仪表盘上点击"新建配置文件"
 2. 填写：ID（标识符）、显示名称、提供商、模型、API 密钥环境变量
-3. 添加通道（Telegram 令牌、WhatsApp 桥接 URL 等）
+3. 添加通道（Telegram 令牌、飞书应用凭据等）
 4. 设置系统提示词
 5. 点击"创建"
 
@@ -1959,8 +1958,6 @@ chmod +x .octos/skills/translator/main
 | **通道** | |
 | `TELEGRAM_BOT_TOKEN` | Telegram 机器人令牌 |
 | `DISCORD_BOT_TOKEN` | Discord 机器人令牌 |
-| `SLACK_BOT_TOKEN` | Slack 机器人令牌 |
-| `SLACK_APP_TOKEN` | Slack 应用级令牌 |
 | `FEISHU_APP_ID` | 飞书应用 ID |
 | `FEISHU_APP_SECRET` | 飞书应用密钥 |
 | `WECOM_CORP_ID` | 企业微信企业 ID |

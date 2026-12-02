@@ -35,7 +35,7 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
 Octos is a Rust-native AI agent platform that runs in three modes:
 
 - **`octos serve`** — Control plane with admin dashboard + ~140 REST endpoints. Manages multiple **profiles** (bot instances), each running as an isolated gateway child process with its own config, memory, sessions, and messaging channels. On first launch with no admin profile, the embedded dashboard runs the **setup wizard**.
-- **`octos gateway`** — A single gateway instance serving messaging channels (Telegram, Discord, DingTalk, Slack, WhatsApp, Matrix, Feishu, Email, WeChat, WeCom, WeCom Bot, QQ Bot, Twilio).
+- **`octos gateway`** — A single gateway instance serving messaging channels (Telegram, Discord, Matrix, Feishu, Email, WeCom, WeCom Bot).
 - **`octos chat`** — Interactive CLI chat for development and testing.
 
 Chat and `octos acp` use the same OUP session runtime as OctosCode, via an
@@ -49,8 +49,8 @@ permissions; structured OUP user questions remain a terminal/OctosCode feature.
 ```
 octos serve (control plane + dashboard, ~140 REST endpoints)
   ├── First-run wizard /api/admin/setup/{state,step,complete,skip}
-  ├── Profile A → gateway process (Telegram, WhatsApp)
-  ├── Profile B → gateway process (Feishu, Slack, Matrix)
+  ├── Profile A → gateway process (Telegram, Discord)
+  ├── Profile B → gateway process (Feishu, Matrix)
   └── Profile C → gateway process (CLI)
        │
        ├── LLM Provider (15 providers via AdaptiveRouter → ProviderChain → RetryProvider)
@@ -224,7 +224,6 @@ Once logged in, the dashboard provides:
 - **Profile Management** — Create, edit, start, stop, restart, and delete profiles
 - **Log Viewer** — Real-time SSE log streaming for each gateway process
 - **Provider Testing** — Test LLM provider/model/API key combinations before deploying
-- **WhatsApp QR** — Scan QR code to link a WhatsApp number
 - **Platform Skills** — Monitor and manage ASR/TTS services; mofa-fm voice-clone registration via the voice_profiles deploy script
 - **Swarm Dispatch** — Inspect running fan-out dispatches, artifacts, and per-dispatch ledger
 - **Pipeline Runs** — Node tree, per-node cost, cancel/restart for in-flight runs
@@ -797,7 +796,7 @@ Profiles are bot instances managed through the admin dashboard or API. Each prof
 
 1. Click "New Profile" on the dashboard
 2. Fill in: ID (slug), display name, provider, model, API key env var
-3. Add channels (Telegram token, WhatsApp bridge URL, etc.)
+3. Add channels (Telegram token, Feishu app credentials, etc.)
 4. Set system prompt
 5. Click "Create"
 
@@ -2145,10 +2144,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | **Channels** | |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token |
 | `DISCORD_BOT_TOKEN` | Discord bot token |
-| `DINGTALK_BOT_WEBHOOK` | DingTalk custom robot webhook URL |
-| `DINGTALK_BOT_SECRET` | DingTalk robot signing secret |
-| `SLACK_BOT_TOKEN` | Slack bot token |
-| `SLACK_APP_TOKEN` | Slack app-level token |
 | `FEISHU_APP_ID` | Feishu/Lark app ID |
 | `FEISHU_APP_SECRET` | Feishu/Lark app secret |
 | `WECOM_CORP_ID` | WeCom corp ID |

@@ -13,6 +13,7 @@ Owner: repo maintainers. See also
 | `check-features` | octos-cli compiles with the release feature set on Linux (`cargo check -p octos-cli --all-targets --features $FEATURES --locked`) |
 | `check-windows` | the same compile on Windows; on `main` after merge and nightly only |
 | `check-darwin` | the same compile on macOS; on `main` after merge and nightly only |
+| `check-no-default` | octos-cli compiles with `--no-default-features` on Linux; on `main` after merge and nightly only |
 | `frontend` | dashboard, swarm-app and octos-web typecheck; dashboard and swarm-app production builds; the embedded swarm-app assets match their build |
 | `kept-tests` | the kept Rust tests, run by exact name. The run must pass exactly the listed count, so a deleted or renamed kept test fails the job |
 | `CI required` | succeeds only when `check`, `check-features`, `frontend` and `kept-tests` succeeded; also runs `scripts/ci-budget-check.py` |
