@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use eyre::Result;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
@@ -106,29 +105,6 @@ pub struct PluginTool {
     /// Only honoured when the tool's manifest opts in via
     /// `x-octos-host-config-keys: ["synthesis_config"]`.
     synthesis_config: Option<SynthesisConfig>,
-    /// Section C: SHA-256 (lowercase hex) of the verified-exe bytes computed
-    /// at load time. Stored alongside the executable path so the pre-spawn
-    /// re-hash gate in `execute()` can confirm the bytes have not been
-    /// swapped between load and exec (closes the load→exec TOCTOU window).
-    /// `None` when no hash was computed (legacy code paths).
-    verified_exe_sha256: Option<String>,
-    /// Section C (codex review round-5 P1.1): SHA-256 (lowercase hex) of
-    /// the manifest.json bytes computed at load time. Under strict
-    /// signing this acts as a "load-time tamper anchor" — manifest
-    /// declarations (`risk`, `env`, tool schemas) are NOT covered by
-    /// `manifest.sha256`, so we hash the manifest separately at load
-    /// time and re-check on every invocation. A mismatch catches runtime
-    /// tampering of the manifest after the runtime started. Tampering
-    /// BEFORE the loader runs remains an operator responsibility
-    /// (filesystem integrity tooling).
-    manifest_sha256: Option<String>,
-    /// Section C: the resolved manifest.json path so the pre-spawn
-    /// re-hash gate can rehash it. Set alongside `manifest_sha256`.
-    manifest_path: Option<PathBuf>,
-    /// Section C: when `true`, the pre-spawn re-hash gate ALWAYS fires (and
-    /// `verified_exe_sha256` must be `Some`). When `false`, the gate is
-    /// skipped on unverified plugins to keep the legacy path cheap.
-    require_signed: bool,
     /// yolo GAP #2: runtime approval behavior for the manifest risk gate.
     /// Threaded from the session's `EffectivePermissions::approval_policy`
     /// (same as `ShellTool`). Under [`ApprovalPolicy::Never`] a `high`/
@@ -162,10 +138,6 @@ impl PluginTool {
             work_dir: None,
             timeout: Self::DEFAULT_TIMEOUT,
             synthesis_config: None,
-            verified_exe_sha256: None,
-            manifest_sha256: None,
-            manifest_path: None,
-            require_signed: false,
             approval_policy: ApprovalPolicy::Ask,
             auto_approve_high_risk: false,
         }
@@ -193,29 +165,6 @@ impl PluginTool {
     /// session (whose policy is `Never`) still runs high-risk plugins.
     pub fn with_auto_approve_high_risk(mut self, auto_approve: bool) -> Self {
         self.auto_approve_high_risk = auto_approve;
-        self
-    }
-
-    /// Attach the load-time SHA-256 of the verified-exe bytes so the pre-spawn
-    /// re-hash gate in [`Self::execute`] can detect a swap between load and
-    /// exec. Pass `require_signed = true` when the host config has enabled
-    /// strict integrity — the gate will then run unconditionally and an
-    /// invocation with a missing hash hard-errors.
-    pub fn with_verified_sha256(mut self, hash: String, require_signed: bool) -> Self {
-        self.verified_exe_sha256 = Some(hash);
-        self.require_signed = require_signed;
-        self
-    }
-
-    /// Section C (codex review round-5 P1.1): attach the load-time
-    /// SHA-256 of the manifest.json bytes. Only consulted under
-    /// `require_signed`. A mismatch at invocation refuses to spawn —
-    /// catches manifest tampering between load and invocation (which
-    /// could otherwise reduce `risk`, expand `env`, or alter tool
-    /// schemas without invalidating the executable hash).
-    pub fn with_manifest_sha256(mut self, hash: String, manifest_path: PathBuf) -> Self {
-        self.manifest_sha256 = Some(hash);
-        self.manifest_path = Some(manifest_path);
         self
     }
 
@@ -277,112 +226,6 @@ impl PluginTool {
         self
     }
 
-    /// Section C: re-read the verified-exe bytes and recompute SHA-256.
-    /// Returned as lowercase hex to match what the loader stored. Errors
-    /// propagate as eyre wrappers so the caller can surface a precise
-    /// reason in the refusal output.
-    fn rehash_verified_exe(path: &Path) -> Result<String> {
-        let bytes = std::fs::read(path).map_err(|e| eyre::eyre!("read {}: {e}", path.display()))?;
-        Ok(format!("{:x}", Sha256::digest(&bytes)))
-    }
-
-    /// Section C (codex review round-5 P2 + P1.1): single source of truth
-    /// for the pre-spawn re-hash gate. Returns `Some(ToolResult)` when
-    /// the gate refuses (executable mismatch / manifest mismatch /
-    /// missing hash under strict mode / I/O error); `None` when the
-    /// gate passes or is intentionally skipped.
-    ///
-    /// Called twice in `execute()`: once before the approval round-trip
-    /// (so a tampered-at-load binary or manifest is detected
-    /// immediately) and once immediately before `cmd.spawn()` (so the
-    /// approval delay window cannot be used to swap either file).
-    fn check_verified_exe_hash(&self) -> Option<ToolResult> {
-        // Executable check.
-        if let Some(expected) = &self.verified_exe_sha256 {
-            match Self::rehash_verified_exe(&self.executable) {
-                Ok(actual) if actual == *expected => {
-                    tracing::debug!(
-                        plugin = %self.plugin_name,
-                        tool = %self.tool_def.name,
-                        "pre-spawn re-hash matched"
-                    );
-                }
-                Ok(actual) => {
-                    return Some(ToolResult {
-                        output: format!(
-                            "Plugin '{}' refused to spawn: verified executable hash mismatch \
-                             (expected {expected}, got {actual}). The on-disk binary changed \
-                             between load and invocation.",
-                            self.plugin_name
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-                Err(err) => {
-                    return Some(ToolResult {
-                        output: format!(
-                            "Plugin '{}' refused to spawn: failed to re-hash verified executable: {err}",
-                            self.plugin_name
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            }
-        } else if self.require_signed {
-            // Fail closed: strict policy is on but the load-time hash was
-            // never recorded. This indicates a wiring bug — never let an
-            // unhashed plugin invoke under `require_signed = true`.
-            return Some(ToolResult {
-                output: format!(
-                    "Plugin '{}' refused to spawn: `plugins.require_signed` is enabled but \
-                     no load-time hash was recorded for this tool (internal wiring error).",
-                    self.plugin_name
-                ),
-                success: false,
-                ..Default::default()
-            });
-        }
-
-        // Section C (codex review round-5 P1.1): manifest check. Under
-        // strict signing, we hashed manifest.json at load time and
-        // stored the digest. A mismatch now means the manifest was
-        // tampered with between load and invocation — refuse to spawn
-        // because `manifest.tools[].risk` / `env` / schemas may have
-        // been altered to bypass the approval gate or to widen the env
-        // allowlist.
-        if let (Some(expected), Some(path)) = (&self.manifest_sha256, &self.manifest_path) {
-            match Self::rehash_verified_exe(path) {
-                Ok(actual) if actual == *expected => {}
-                Ok(actual) => {
-                    return Some(ToolResult {
-                        output: format!(
-                            "Plugin '{}' refused to spawn: manifest.json hash mismatch \
-                             (expected {expected}, got {actual}). The manifest changed \
-                             between load and invocation.",
-                            self.plugin_name
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-                Err(err) => {
-                    return Some(ToolResult {
-                        output: format!(
-                            "Plugin '{}' refused to spawn: failed to re-hash manifest.json: {err}",
-                            self.plugin_name
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-
-        None
-    }
-
     /// Create a copy of this plugin tool with a different work directory.
     /// Used to give each user session its own workspace for plugin output.
     pub fn clone_with_work_dir(&self, work_dir: PathBuf) -> Self {
@@ -397,10 +240,6 @@ impl PluginTool {
             work_dir: Some(work_dir),
             timeout: self.timeout,
             synthesis_config: self.synthesis_config.clone(),
-            verified_exe_sha256: self.verified_exe_sha256.clone(),
-            manifest_sha256: self.manifest_sha256.clone(),
-            manifest_path: self.manifest_path.clone(),
-            require_signed: self.require_signed,
             approval_policy: self.approval_policy,
             auto_approve_high_risk: self.auto_approve_high_risk,
         }
@@ -428,10 +267,6 @@ impl PluginTool {
             work_dir: self.work_dir.clone(),
             timeout: self.timeout,
             synthesis_config: self.synthesis_config.clone(),
-            verified_exe_sha256: self.verified_exe_sha256.clone(),
-            manifest_sha256: self.manifest_sha256.clone(),
-            manifest_path: self.manifest_path.clone(),
-            require_signed: self.require_signed,
             approval_policy,
             auto_approve_high_risk,
         }
@@ -2444,26 +2279,6 @@ impl Tool for PluginTool {
             "spawning plugin process"
         );
 
-        // Section C: pre-spawn re-hash gate. When a load-time hash was
-        // recorded — either because the manifest declared `sha256` OR
-        // because `require_signed` was on — re-read the verified-exe
-        // bytes, recompute SHA-256, and compare against what we approved
-        // at load time. A mismatch means the verified copy on disk has
-        // been swapped between load and invocation; refuse to run.
-        //
-        // When neither path applied (no manifest hash AND
-        // `require_signed = false`) the gate is skipped so the legacy
-        // unverified path stays cheap. Under `require_signed = true` the
-        // loader guarantees `verified_exe_sha256` is populated for every
-        // tool that reached the registry.
-        //
-        // First call: detect a tampered-at-load binary before we issue an
-        // approval prompt that the user might wait on for minutes. Cheap
-        // up-front rejection of obvious tampering.
-        if let Some(refusal) = self.check_verified_exe_hash() {
-            return Ok(refusal);
-        }
-
         // Phase 2-B: snapshot `ToolContext` up front so the approval
         // prompt below (P3 codex fix) can reflect the effective CWD,
         // not the construction-time `self.work_dir`.
@@ -2834,16 +2649,6 @@ impl Tool for PluginTool {
                 });
             }
         };
-
-        // Section C (codex review round-5 P2): RE-CHECK the verified-exe
-        // hash immediately before spawn. The approval round-trip above
-        // can take arbitrarily long; if the verified copy on disk was
-        // swapped while the user was being prompted, we must NOT spawn
-        // the swapped bytes. This second check closes the
-        // approval→spawn TOCTOU window.
-        if let Some(refusal) = self.check_verified_exe_hash() {
-            return Ok(refusal);
-        }
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
