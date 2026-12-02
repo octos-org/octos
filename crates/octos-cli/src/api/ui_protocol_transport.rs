@@ -28337,8 +28337,11 @@ async fn handle_approval_scopes_list(
     send_serialized_rpc_result(ws, id, "approval/scopes/list", result);
 }
 
-/// `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0): remove one remembered scope entry for the
-/// caller's session.
+/// `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0): remove one remembered
+/// scope entry for the caller's session. Same ownership validation as the
+/// list; a malformed `(scope, scope_match)` pair is invalid params, an
+/// absent entry is an honest `revoked: false` receipt, and a revoked
+/// `tool`/`session` entry makes the next matching request ask again.
 async fn handle_approval_scopes_revoke(
     ws: &WsConnection,
     scopes: &ScopePolicy,
@@ -34189,9 +34192,10 @@ async fn run_native_code_review_turn(
             fail_turn!("runtime_unavailable", &error.to_string(), None, None);
         }
     };
-    // Per-project ledger isolation (#1666): the review turn appends durable task/turn events for
-    // this session — same idempotent registration as `run_standalone_turn`, covering runtimes that
-    // re-materialized without a fresh `session/open`.
+    // Per-project ledger isolation (#1666): the review turn appends durable
+    // task/turn events for this session — same idempotent registration as
+    // `run_standalone_turn`, covering runtimes that re-materialized without
+    // a fresh `session/open`.
     register_session_ledger_scope(&state, &ledger, &session_runtime);
 
     let profile_id = session_id
