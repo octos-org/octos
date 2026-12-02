@@ -65,9 +65,11 @@ async fn handle_session_list(cx: &UiCommandCx<'_>, connection_is_external: bool,
         .as_ref()
         .map(|scope| scope.profile_id.as_str())
         .or(connection_profile_id);
-    // Per-session busy state. Read from the PROCESS-global registry, not this connection's
-    // `connection_turns`, so the flag is honest about a session another client — the TUI next to
-    // this browser tab — is mid-turn in but this connection never opened.
+    // Per-session busy state. Read from the PROCESS-global registry, not this
+    // connection's `connection_turns`, so the flag is honest about a session
+    // another client — the TUI next to this browser tab — is mid-turn in but
+    // this connection never opened. Taken as one snapshot BEFORE the listing
+    // so no sessions lock is ever held while the registry lock is.
     let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
     let result = super::handlers::SessionQueryService::new(state.clone())
         .list(
@@ -267,9 +269,10 @@ fn resolve_session_list_cwd_root(
             "feature": UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
         })));
     }
-    // Profile precedence mirrors session/open (`validate_session_scope`): a user connection is
-    // frozen to its own profile and may only restate it; an admin/token connection (no connection
-    // profile) may name the profile it opens sessions under, so the listing reads the SAME
+    // Profile precedence mirrors session/open (`validate_session_scope`): a
+    // user connection is frozen to its own profile and may only restate it;
+    // an admin/token connection (no connection profile) may name the profile
+    // it opens sessions under, so the listing reads the SAME
     // `<cwd>/.octos/<profile>` store those sessions were written to.
     let requested_profile_id = params.profile_id.as_deref();
     if requested_profile_id.is_some_and(str::is_empty) {
@@ -361,7 +364,10 @@ fn stamp_session_work_modes(sessions: &mut Value, negotiated: bool) {
     }
 }
 
-/// The `session/list` result body.
+/// The `session/list` result body. A scoped listing attests the root and
+/// profile it read (see `SessionListResult::workspace_root`); a legacy
+/// listing stays the byte-identical `{ sessions }` it always was, which is
+/// how a client tells the two apart for the same `{cwd}` request.
 fn session_list_result_value(sessions: Value, scope: Option<&SessionListScope>) -> Value {
     serde_json::to_value(octos_core::ui_protocol::SessionListResult {
         sessions,

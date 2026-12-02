@@ -76,9 +76,12 @@ pub(super) async fn resolve_memory_profile_runtime(
     method: &str,
 ) -> Result<(String, Arc<crate::runtime::ProfileRuntime>), RpcError> {
     let profile_id = resolve_memory_profile_id(state, headers, identity, session_id, method)?;
-    // Boxed on purpose: the runtime lookup embeds the whole cold-bootstrap future
-    // (`ProfileRuntime::bootstrap_with_host_plugins`), and the three Recall handlers are inlined
-    // into the WS and stdio dispatch state machines.
+    // Boxed on purpose: the runtime lookup embeds the whole cold-bootstrap
+    // future (`ProfileRuntime::bootstrap_with_host_plugins`), and the three
+    // Recall handlers are inlined into the WS and stdio dispatch state
+    // machines. Keeping that future on the heap keeps the dispatch futures
+    // — which tests await on a 2 MiB thread stack — from growing by three
+    // bootstraps.
     match Box::pin(ensure_session_profile_runtime(state, Some(&profile_id))).await? {
         Some(runtime) => Ok((profile_id, runtime)),
         None => Err(runtime_unavailable_error(
