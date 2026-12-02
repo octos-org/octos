@@ -28,27 +28,21 @@ mod feishu;
 mod matrix;
 #[cfg(feature = "telegram")]
 mod telegram;
-#[cfg(feature = "wechat")]
-mod wechat;
 #[cfg(feature = "wecom")]
 mod wecom;
 #[cfg(feature = "wecom-bot")]
 mod wecom_bot;
-#[cfg(feature = "whatsapp")]
-mod whatsapp;
 
 /// Re-export `settings_str` so individual adapter files can `use super::settings_str`.
 #[allow(unused_imports)]
 #[cfg(any(
     feature = "telegram",
     feature = "discord",
-    feature = "whatsapp",
     feature = "email",
     feature = "feishu",
     feature = "wecom",
     feature = "wecom-bot",
-    feature = "matrix",
-    feature = "wechat"
+    feature = "matrix"
 ))]
 pub(crate) use super::prompt::settings_str;
 
@@ -92,7 +86,6 @@ pub struct ChannelRegistrationCtx<'a> {
     pub task_relaunch: Option<TaskRelaunchCb>,
     pub gateway_profile_id: Option<&'a str>,
     pub api_port_override: Option<u16>,
-    pub wechat_bridge_url: Option<&'a str>,
     /// Callback to stop the session actor when a session is deleted via API.
     pub on_session_deleted: Option<SessionDeletedCallback>,
     #[cfg(feature = "matrix")]
@@ -126,8 +119,6 @@ pub fn register_all(
             )?,
             #[cfg(feature = "discord")]
             "discord" => discord::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
-            #[cfg(feature = "whatsapp")]
-            "whatsapp" => whatsapp::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
             #[cfg(feature = "email")]
             "email" => email::register(channel_mgr, entry, ctx.shutdown)?,
             #[cfg(feature = "feishu")]
@@ -167,8 +158,6 @@ pub fn register_all(
                 ctx.shutdown,
                 ctx.data_dir,
             )?,
-            #[cfg(feature = "wechat")]
-            "wechat" => wechat::register(channel_mgr, entry, ctx.shutdown, ctx.wechat_bridge_url)?,
             other => {
                 tracing::warn!(channel = other, "channel not supported, skipping");
             }

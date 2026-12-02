@@ -4,22 +4,18 @@ import CategoryTabs from '../../components/CategoryTabs'
 import SaveFooter from '../../components/SaveFooter'
 import TelegramTab from '../../components/tabs/TelegramTab'
 import DiscordTab from '../../components/tabs/DiscordTab'
-import WhatsAppTab from '../../components/tabs/WhatsAppTab'
 import FeishuTab from '../../components/tabs/FeishuTab'
 import WeComBotTab from '../../components/tabs/WeComBotTab'
-import WeChatTab from "../../components/tabs/WeChatTab"
 
 const TABS = [
   { key: 'telegram', label: 'Telegram' },
   { key: 'discord', label: 'Discord' },
-  { key: 'whatsapp', label: 'WhatsApp' },
   { key: 'feishu', label: 'Feishu' },
   { key: 'wecom-bot', label: 'WeCom' },
-  { key: "wechat", label: "WeChat" },
 ]
 
 export default function MessagingPage() {
-  const { config, setConfig, save, saving, loading, status, profileId, isOwn } = useProfile()
+  const { config, setConfig, save, saving, loading, profileId } = useProfile()
   const [activeTab, setActiveTab] = useState('telegram')
 
   if (loading) {
@@ -29,8 +25,6 @@ export default function MessagingPage() {
       </div>
     )
   }
-
-  const isRunning = status?.running === true
 
   return (
     <div>
@@ -42,10 +36,8 @@ export default function MessagingPage() {
         <div className="p-5">
           {activeTab === 'telegram' && <TelegramTab config={config} onChange={setConfig} />}
           {activeTab === 'discord' && <DiscordTab config={config} onChange={setConfig} />}
-          {activeTab === 'whatsapp' && <WhatsAppTab config={config} onChange={setConfig} isRunning={isRunning} />}
           {activeTab === 'feishu' && <FeishuTab config={config} onChange={setConfig} profileId={profileId} />}
           {activeTab === 'wecom-bot' && <WeComBotTab config={config} onChange={setConfig} />}
-          {activeTab === "wechat" && <WeChatTab config={config} onChange={setConfig} profileId={isOwn ? undefined : profileId} />}
         </div>
         <SaveFooter onSave={save} saving={saving} />
       </div>

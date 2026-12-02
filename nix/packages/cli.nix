@@ -30,7 +30,6 @@ let
     "feishu"
     "telegram"
     "wecom"
-    "whatsapp"
   ];
   supportedFeatures = supportedChannels ++ [ "api" ];
 

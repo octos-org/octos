@@ -1764,11 +1764,9 @@ impl ServeCommand {
         let solo_in_process = (solo_login_enabled_flag || self.host_managed)
             && config.mode == crate::config::DeploymentMode::Local;
 
-        let bridge_js_path = data_dir.join("whatsapp-bridge").join("bridge.js");
         let process_manager = Arc::new(
             crate::process_manager::ProcessManager::new(profile_store.clone())
                 .with_solo_in_process(solo_in_process)
-                .with_bridge_js(bridge_js_path)
                 // Host-managed: gateways never start, and the host token
                 // stays out of every child's reach.
                 .with_serve_config(

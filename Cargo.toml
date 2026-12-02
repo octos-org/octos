@@ -21,7 +21,6 @@ members = [
     "crates/app-skills/office",
     "crates/app-skills/pptx-runtime",
     "crates/app-skills/smart-home",
-    "crates/app-skills/wechat-bridge",
     "crates/app-skills/harness-starter-generic",
     "crates/app-skills/harness-starter-report",
     "crates/app-skills/harness-starter-audio",
