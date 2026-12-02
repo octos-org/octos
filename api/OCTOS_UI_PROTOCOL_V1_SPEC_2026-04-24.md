@@ -2208,6 +2208,9 @@ Clients must use that method list to enable or disable slash commands.
   is `{ action_id, ok, batch_id, jobs }`; each `job_id` equals its supervised
   `task_id`, and `skill/action/job/updated` is derived from that task's state
   transitions
+- each queued job checks the session permission generation before it starts. A
+  change since admission cancels the job, including remaining items in a batch.
+  The cancellation appears in job reads, lists, and update notifications.
 - background actions require `skill.action_jobs.v1`; direct invocation without
   that negotiated capability fails with `method_not_supported`
 
