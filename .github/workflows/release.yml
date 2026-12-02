@@ -91,7 +91,6 @@ jobs:
           npm ci
           npm run build
           cd ..
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |
@@ -149,7 +148,6 @@ jobs:
           npm ci
           npm run build
           cd ..
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |
@@ -207,7 +205,6 @@ jobs:
           npm ci
           npm run build
           cd ..
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |
@@ -267,7 +264,6 @@ jobs:
           npm ci
           npm run build
           cd ..
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |

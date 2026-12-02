@@ -114,8 +114,7 @@ jobs:
       - name: Compile octos-cli with release features
         run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
 
-  # Web frontends: typecheck + production build. The embedded swarm-app copy
-  # under crates/octos-cli/static/swarm must match what its build produces.
+  # Web frontends: typecheck + production build.
   frontend:
     runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
@@ -130,22 +129,8 @@ jobs:
           npm ci
           npm run typecheck
           npm run build
-      - name: Swarm-app typecheck and build
-        working-directory: swarm-app
-        run: |
-          npm ci
-          npm run typecheck
-          npm run build
       - name: Dashboard build script runs cleanly
         run: ./scripts/build-dashboard.sh
-      - name: Embedded swarm-app assets are up to date
-        run: |
-          ./scripts/build-swarm-app.sh
-          if [ -n "$(git status --porcelain -- crates/octos-cli/static/swarm)" ]; then
-            echo "Embedded swarm-app assets are out of date. Run ./scripts/build-swarm-app.sh and commit the result."
-            git status --short -- crates/octos-cli/static/swarm
-            exit 1
-          fi
 
   # The kept Rust tests (keep_tests.md v2): the 12 tests that caught real
   # regressions in the last 90 days. Each group must run exactly the listed

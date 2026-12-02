@@ -64,7 +64,6 @@ mod subprocess_env;
 pub use subprocess_env::{register_secret_env_names, sanitize_default_subprocess_env};
 pub(crate) mod private_git;
 pub mod summarizer;
-pub mod swarm;
 pub mod task_inputs;
 pub mod task_supervisor;
 pub mod tools;
@@ -83,9 +82,8 @@ pub const MALFORMED_TOOLCALL_EXHAUSTED_MARKER: &str =
 pub use abi_schema::{
     HOOK_PAYLOAD_SCHEMA_VERSION, PROGRESS_EVENT_SCHEMA_VERSION, SESSION_SUMMARY_SCHEMA_VERSION,
     SWARM_DISPATCH_SCHEMA_VERSION, SWARM_REVIEW_DECISION_SCHEMA_VERSION,
-    SWARM_SUPERVISOR_CONFIG_SCHEMA_VERSION, TASK_RESULT_SCHEMA_VERSION,
-    UnsupportedSchemaVersionError, WORKSPACE_POLICY_SCHEMA_VERSION, check_supported,
-    default_credential_pool_config_schema_version,
+    TASK_RESULT_SCHEMA_VERSION, UnsupportedSchemaVersionError, WORKSPACE_POLICY_SCHEMA_VERSION,
+    check_supported, default_credential_pool_config_schema_version,
 };
 pub use agent::{
     Agent, AgentConfig, AssistantSegmentProvenance, ConversationResponse,
@@ -178,10 +176,6 @@ pub use subagent_summary::{
     AgentSummaryGenerator, SubAgentSummaryRegistry, SubAgentSummaryWatcher,
 };
 pub use summarizer::Summarizer;
-pub use swarm::{
-    FileMailbox, InProcessMailbox, MAILBOX_SCHEMA_VERSION, MailboxBackend, MailboxEnvelope,
-    MailboxMessage, MailboxRecovery,
-};
 pub use task_supervisor::{
     BackgroundTask, RegisterTaskError, RelaunchOpts, SpawnOnlyFailureSignal, TaskCancelError,
     TaskCancelToken, TaskLifecycleState, TaskLivenessLease, TaskRelaunchError, TaskRuntimeState,
