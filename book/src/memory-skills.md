@@ -276,16 +276,6 @@ export SMTP_FROM="your-email@gmail.com"
 | `city` | string | *(required)* | City name in English |
 | `days` | 1--16 | 7 | Forecast days (forecast only) |
 
-### Clock
-
-**Tool:** `get_time`
-
-Returns current date, time, day of week, and UTC offset for any IANA timezone.
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `timezone` | string | server local | IANA timezone name (e.g., `Asia/Shanghai`, `US/Eastern`) |
-
 ## Platform Skills (ASR/TTS)
 
 Platform skills provide on-device voice transcription and synthesis. They require the OminiX backend running on Apple Silicon (M1/M2/M3/M4).

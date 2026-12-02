@@ -276,16 +276,6 @@ export SMTP_FROM="your-email@gmail.com"
 | `city` | string | *（必填）* | 英文城市名 |
 | `days` | 1--16 | 7 | 预报天数（仅预报） |
 
-### 时钟
-
-**工具：** `get_time`
-
-返回任意 IANA 时区的当前日期、时间、星期和 UTC 偏移。
-
-| 参数 | 类型 | 默认值 | 说明 |
-|-----------|------|---------|-------------|
-| `timezone` | string | 服务器本地时区 | IANA 时区名称（如 `Asia/Shanghai`、`US/Eastern`） |
-
 ## 平台技能（ASR/TTS）
 
 平台技能提供设备端语音转写和合成。需要在 Apple Silicon（M1/M2/M3/M4）上运行 OminiX 后端。

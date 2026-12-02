@@ -918,16 +918,6 @@ Skills don't need to provide tools. Valid combinations:
 
 ## Examples
 
-### Example 1: Clock (Local, No Network)
-
-```
-crates/app-skills/time/
-├── Cargo.toml          # chrono, chrono-tz, serde, serde_json
-├── manifest.json       # 1 tool: get_time, timeout_secs: 5
-├── SKILL.md            # Triggers: time, clock
-└── src/main.rs         # System clock + timezone formatting
-```
-
 ### Example 2: Weather (Network API)
 
 ```

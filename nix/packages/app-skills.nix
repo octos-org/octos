@@ -20,7 +20,6 @@ let
     "deep-search"
     "deep-crawl"
     "send-email"
-    "clock"
     "weather"
     "smart-home"
   ];
@@ -29,7 +28,6 @@ let
     "deep-search"
     "deep_crawl"
     "send_email"
-    "clock"
     "weather"
     "smart_home"
   ];

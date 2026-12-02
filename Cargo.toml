@@ -16,7 +16,6 @@ members = [
     "crates/app-skills/deep-search",
     "crates/app-skills/deep-crawl",
     "crates/app-skills/send-email",
-    "crates/app-skills/time",
     "crates/app-skills/weather",
     "crates/app-skills/office",
     "crates/app-skills/pptx-runtime",

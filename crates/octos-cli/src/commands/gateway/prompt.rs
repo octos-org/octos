@@ -71,7 +71,6 @@ impl GatewayPromptParts {
             "web_fetch",
             "news_fetch",
             "get_weather",
-            "get_time",
             "podcast_generate",
             "podcast_voices",
             "voice_synthesize",
