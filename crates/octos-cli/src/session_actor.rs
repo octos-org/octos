@@ -1699,42 +1699,24 @@ async fn persist_child_session_lifecycle(
 }
 
 fn resolve_builtin_slides_styles_dir(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let current_profile_id = data_dir
+    let styles = |root: &Path| root.join("skills").join("mofa-slides").join("styles");
+    // Family root profile: the current profile id (the data dir's parent) up to its first `--`.
+    let family_root_profile = data_dir
         .parent()
         .and_then(|parent| parent.file_name())
         .and_then(|name| name.to_str())
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string());
-
-    let family_root_profile = current_profile_id
-        .as_deref()
         .and_then(|value| value.split("--").next())
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_string());
+        .filter(|value| !value.is_empty());
 
-    let octos_home = data_dir
-        .ancestors()
-        .nth(3)
-        .map(std::path::Path::to_path_buf);
-
-    let mut candidates = Vec::new();
-    candidates.push(data_dir.join("skills").join("mofa-slides").join("styles"));
-
-    if let Some(ref home) = octos_home {
-        candidates.push(home.join("skills").join("mofa-slides").join("styles"));
-
-        if let Some(ref root_profile) = family_root_profile {
-            candidates.push(
-                home.join("profiles")
-                    .join(root_profile)
-                    .join("data")
-                    .join("skills")
-                    .join("mofa-slides")
-                    .join("styles"),
-            );
+    let mut candidates = vec![styles(data_dir)];
+    if let Some(octos_home) = data_dir.ancestors().nth(3) {
+        candidates.push(styles(octos_home));
+        if let Some(root_profile) = family_root_profile {
+            candidates.push(styles(
+                &octos_home.join("profiles").join(root_profile).join("data"),
+            ));
         }
     }
-
     candidates.into_iter().find(|candidate| candidate.is_dir())
 }
 
@@ -4194,27 +4176,13 @@ impl ActorFactory {
         // an ad-hoc empty context — diverging from the AppUI path and
         // silently bypassing the fork sanitiser that drops parent
         // reasoning, tool calls, tool outputs and context injections.
-        let child_context_parent = context_manager.clone();
-        let child_context_parent_session = session_key.clone();
-        let child_context_data_dir = self.data_dir.clone();
-        spawn_tool = spawn_tool.with_child_prompt_context_manager_factory(Arc::new(
-            move |request: ChildPromptContextRequest| {
-                let (child_session_key, child_manager) =
-                    build_forked_child_context_for_session_actor(
-                        &child_context_parent,
-                        &child_context_data_dir,
-                        &child_context_parent_session,
-                        &request,
-                    );
-                Some(Arc::new(SessionActorPromptContextBridge::new(
-                    child_session_key,
-                    child_context_data_dir.clone(),
-                    Arc::new(StdMutex::new(child_manager)),
-                    // Child/spawn bridges do not hand off Conversation episodes.
-                    None,
-                )) as Arc<dyn PromptContextManager>)
-            },
-        ));
+        spawn_tool = spawn_tool.with_child_prompt_context_manager_factory(
+            build_session_actor_delegate_tool_factory(
+                context_manager.clone(),
+                self.data_dir.clone(),
+                session_key.clone(),
+            ),
+        );
 
         tools.register(spawn_tool);
 
@@ -8094,6 +8062,22 @@ impl SessionActor {
         .await;
     }
 
+    /// Tear down an abandoned turn's stream: abort the forwarder, detach the
+    /// reporter and stop the status bubble.
+    async fn abandon_turn_stream(
+        &self,
+        stream_forwarder: Option<&JoinHandle<StreamResult>>,
+        status_handle: Option<ComposerHandle>,
+    ) {
+        if let Some(handle) = stream_forwarder {
+            handle.abort();
+        }
+        self.detach_turn_reporter();
+        if let Some(handle) = status_handle {
+            handle.stop().await;
+        }
+    }
+
     fn detach_turn_reporter(&self) {
         self.agent
             .set_reporter(Arc::new(octos_agent::SilentReporter));
@@ -8401,13 +8385,8 @@ impl SessionActor {
                             // (this arm returns before the per-turn reset),
                             // silently turning a recoverable panic into actor
                             // teardown — a behavior change main never had.
-                            if let Some(ref handle) = stream_forwarder {
-                                handle.abort();
-                            }
-                            self.detach_turn_reporter();
-                            if let Some(handle) = status_handle {
-                                handle.stop().await;
-                            }
+                            self.abandon_turn_stream(stream_forwarder.as_ref(), status_handle)
+                                .await;
                             return;
                         }
                     }
@@ -8501,13 +8480,8 @@ impl SessionActor {
                             // the receiver and releases any blocked reliable send.
                             self.cancelled.store(true, Ordering::Release);
                             agent_task.abort();
-                            if let Some(ref handle) = stream_forwarder {
-                                handle.abort();
-                            }
-                            self.detach_turn_reporter();
-                            if let Some(handle) = status_handle {
-                                handle.stop().await;
-                            }
+                            self.abandon_turn_stream(stream_forwarder.as_ref(), status_handle)
+                                .await;
                             return;
                         }
                     }
