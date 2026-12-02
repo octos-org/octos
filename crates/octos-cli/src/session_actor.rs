@@ -29,7 +29,7 @@ use octos_agent::{
     workspace_policy_path, write_workspace_policy,
 };
 use octos_bus::{
-    ActiveSessionStore, SessionHandle, SessionManager,
+    ActiveSessionStore, SessionHandle,
     construction_fence::ConstructionTicket,
     session::{
         ChildSessionContract, ChildSessionFailureAction as PersistedChildSessionFailureAction,
@@ -2034,11 +2034,6 @@ async fn dispatch_background_result_to_actor(
             kind: payload.kind,
             media: payload.media,
             originating_thread_id: payload.originating_thread_id,
-            // C1 step 3: thread the task_id / tool_call_id / terminal_status
-            // from the payload onto the actor message so consumers can read
-            // an explicit terminal status instead of the content heuristic.
-            task_id: payload.task_id,
-            tool_call_id: payload.tool_call_id,
             terminal_status: payload.terminal_status,
             ack: Some(ack_tx),
         }),
@@ -2420,14 +2415,6 @@ pub enum ActorMessage {
         /// `client_message_id` of the originating user turn; stamped as `metadata.thread_id` so SSE
         /// events land under the originating bubble after later turns. `None` for legacy callers.
         originating_thread_id: Option<String>,
-        /// C1 step 3: the spawn_only task id that produced this completion,
-        /// carried through from `BackgroundResultPayload::task_id`. Lets the
-        /// actor attribute the terminal result to a specific background task.
-        /// `None` for legacy callers and tests that do not track it.
-        task_id: Option<String>,
-        /// C1 step 3: the originating tool_call_id, carried through from
-        /// `BackgroundResultPayload::tool_call_id`. `None` for legacy callers.
-        tool_call_id: Option<String>,
         /// Explicit terminal supervisor status of the producing task, so the review gate needn't
         /// infer success from rendered content. `None` for legacy callers.
         terminal_status: Option<octos_agent::TaskStatus>,
@@ -2442,8 +2429,6 @@ pub enum ActorMessage {
     /// A pending human-approval request reached its expiry deadline
     /// (Phase 4, docs/ROBRIX-PHASE4-APPROVAL-FLOW-ADR.md).
     ApprovalExpired { request_id: String },
-    /// Cancel the current operation.
-    Cancel,
 }
 
 // ── ActorHandle ─────────────────────────────────────────────────────────────
@@ -2452,7 +2437,6 @@ pub enum ActorMessage {
 pub struct ActorHandle {
     pub tx: mpsc::Sender<ActorMessage>,
     startup_complete: Arc<AtomicBool>,
-    pub created_at: Instant,
     join_handle: JoinHandle<()>,
     /// Outbound proxy consumer; aborted and joined before delete clears pending.
     forwarder_join_handle: JoinHandle<()>,
@@ -2654,42 +2638,11 @@ impl ActorRegistry {
         })
     }
 
-    async fn acquire_delivery_permit(&self) -> ActorDeliveryPermit {
-        let permit = self
-            .delivery_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("delivery semaphore is never closed");
-        ActorDeliveryPermit {
-            permit: Some(permit),
-            wake: self.delivery_wake.clone(),
-        }
-    }
-
     pub(crate) fn delivery_capacity_changed(
         &self,
     ) -> impl std::future::Future<Output = ()> + 'static {
         let wake = self.delivery_wake.clone();
         async move { wake.notified().await }
-    }
-
-    /// Route an inbound message to the correct actor, creating one if needed.
-    /// Direct callers use the same bounded admission semantics as the gateway;
-    /// production avoids this wait by disabling its inbound select arm at cap.
-    pub async fn dispatch(&mut self, params: DispatchParams<'_>) {
-        self.dispatch_admitted(params, None).await;
-    }
-
-    /// The channel lease covers actor incarnation capture, not inbox pressure.
-    pub async fn dispatch_admitted(
-        &mut self,
-        params: DispatchParams<'_>,
-        admission: Option<octos_bus::channel::InboundDispatchGuard>,
-    ) {
-        let delivery_permit = self.acquire_delivery_permit().await;
-        self.dispatch_admitted_with_permit(params, admission, delivery_permit)
-            .await;
     }
 
     pub(crate) async fn dispatch_admitted_with_permit(
@@ -3191,7 +3144,6 @@ impl ActorRegistry {
             ActorSlot::Running(ActorHandle {
                 tx,
                 startup_complete,
-                created_at: Instant::now(),
                 join_handle,
                 forwarder_join_handle,
                 retired_forwarders: starting.retired_forwarders,
@@ -3284,23 +3236,6 @@ impl ActorRegistry {
         self.pending_messages.remove_session(session_key);
     }
 
-    /// Cancel a specific session actor.
-    pub async fn cancel(&self, session_key: &str) {
-        let scoped_suffix = format!(":{session_key}");
-        let handles: Vec<_> = self
-            .actors
-            .iter()
-            .filter(|(key, _)| key.as_str() == session_key || key.ends_with(&scoped_suffix))
-            .filter_map(|(_, slot)| match slot {
-                ActorSlot::Running(handle) => Some(handle.tx.clone()),
-                ActorSlot::Starting(_) => None,
-            })
-            .collect();
-        for tx in handles {
-            let _ = tx.send(ActorMessage::Cancel).await;
-        }
-    }
-
     /// Shut down all actors gracefully.
     pub async fn shutdown_all(mut self) {
         let mut handles = Vec::new();
@@ -3360,30 +3295,6 @@ impl ActorRegistry {
         let _ = tokio::time::timeout(Duration::from_secs(10), drain).await;
         let _ = running.await;
     }
-
-    /// Flush buffered messages for a session key (called on `/s` switch).
-    /// Returns the number of messages flushed.
-    pub async fn flush_pending(&self, session_key: &str) -> usize {
-        let messages = self.pending_messages.take(session_key);
-        let count = messages.len();
-        for msg in messages {
-            let _ = self.out_tx.send(msg).await;
-        }
-        count
-    }
-
-    /// Number of active actors.
-    pub fn len(&self) -> usize {
-        self.actors
-            .values()
-            .filter(|slot| matches!(slot, ActorSlot::Running(_)))
-            .count()
-    }
-
-    /// Whether there are no active actors.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 // ── ActorFactory ────────────────────────────────────────────────────────────
@@ -3408,7 +3319,6 @@ pub struct ActorFactory {
     pub usage_ledger: Option<Arc<PersistentUsageLedger>>,
     /// Shared SessionManager for admin operations (/sessions, /new, /delete).
     /// NOT used by actors — only by the gateway main loop.
-    pub session_mgr: Arc<Mutex<SessionManager>>,
     pub out_tx: mpsc::Sender<OutboundMessage>,
     pub spawn_inbound_tx: mpsc::Sender<InboundMessage>,
     pub cron_service: Option<Arc<octos_bus::CronService>>,
@@ -6279,12 +6189,6 @@ impl SessionActor {
                             kind,
                             media,
                             originating_thread_id,
-                            // C1 step 3: the explicit terminal supervisor
-                            // status now drives the completion-review success
-                            // gate below (replacing the "✗" content heuristic).
-                            // `task_id` / `tool_call_id` are not consumed here.
-                            task_id: _,
-                            tool_call_id: _,
                             terminal_status,
                             ack,
                         }) => {
@@ -6345,11 +6249,6 @@ impl SessionActor {
                                     "topic": self.session_key.topic(),
                                     "_task_status": task_json
                                 })).await;
-                        }
-                        Some(ActorMessage::Cancel) => {
-                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
-                            debug!(session = %self.session_key, "cancel requested");
-                            self.cancelled.store(true, Ordering::Release);
                         }
                         None => {
                             // All senders dropped
@@ -7051,10 +6950,6 @@ impl SessionActor {
                 }
                 // Task status is pushed via the main loop.
                 Ok(ActorMessage::TaskStatusChanged { .. }) => {}
-                Ok(ActorMessage::Cancel) => {
-                    self.cancelled.store(true, Ordering::Release);
-                    break;
-                }
                 Err(_) => break,
             }
         }
@@ -8230,12 +8125,6 @@ impl SessionActor {
                                     "topic": self.session_key.topic(),
                                     "_task_status": task_json
                                 })).await;
-                        }
-                        Some(ActorMessage::Cancel) => {
-                            self.cancelled.store(true, Ordering::Release);
-                            if let Some(ref handle) = stream_forwarder {
-                                handle.abort();
-                            }
                         }
                         None => {
                             // All senders dropped (shutdown). Set the flag BEFORE the aborts: abort
