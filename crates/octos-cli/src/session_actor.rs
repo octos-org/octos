@@ -392,7 +392,11 @@ fn persist_context_manager_snapshot_for_session(
     if let Err(error) =
         try_persist_context_manager_snapshot_for_session(data_dir, session_key, manager)
     {
-        warn!(session = %session_key, error = %error, "failed to persist context manager snapshot");
+        warn!(
+            session = %session_key,
+            error = %error,
+            "failed to persist context manager snapshot"
+        );
     }
 }
 
@@ -744,7 +748,8 @@ impl PromptContextManager for SessionActorPromptContextBridge {
         *messages = frame.messages;
         if let Some(system) = runtime_system {
             // Merge into the leading System message: normalization already ran, and Anthropic
-            // rejects extra System messages.
+            // rejects
+            // extra System messages.
             match messages.first_mut() {
                 Some(first) if first.role == MessageRole::System => {
                     let existing = std::mem::take(&mut first.content);
@@ -887,7 +892,11 @@ async fn persist_assistant_message(
             })
         }
         Err(error) => {
-            warn!(session = %session_key, error = %error, "failed to persist assistant message");
+            warn!(
+                session = %session_key,
+                error = %error,
+                "failed to persist assistant message"
+            );
             None
         }
     }
@@ -2019,7 +2028,12 @@ pub(crate) async fn emit_lifecycle_hook_payload(
             );
         }
         HookResult::Error(error) => {
-            warn!(session = %session_key, event = ?event, error, "lifecycle hook failed");
+            warn!(
+                session = %session_key,
+                event = ?event,
+                error,
+                "lifecycle hook failed"
+            );
         }
         HookResult::GuardUnavailable(reason) => {
             warn!(
@@ -3234,13 +3248,21 @@ impl ActorFactory {
                     || report.content_replacements_restored > 0
                     || !report.warnings.is_empty()
                 {
-                    info!(session = %session_key, report = %report, "resume sanitize applied");
+                    info!(
+                        session = %session_key,
+                        report = %report,
+                        "resume sanitize applied"
+                    );
                 }
                 // Seed before any LLM call so post-resume reads don't return false FILE_UNCHANGED
                 // stubs.
                 let seeded = file_state_cache.seed_from_replacement_refs(&refs);
                 if seeded > 0 {
-                    info!(session = %session_key, seeded, "seeded FileStateCache from resume refs");
+                    info!(
+                        session = %session_key,
+                        seeded,
+                        "seeded FileStateCache from resume refs"
+                    );
                 }
             }
             Err(error) => {
@@ -4094,7 +4116,10 @@ async fn forward_router_failovers(
                 continue;
             }
             Err(RecvError::Closed) => {
-                debug!(session = %session_key, "failover broadcast closed; forwarder exiting");
+                debug!(
+                    session = %session_key,
+                    "failover broadcast closed; forwarder exiting"
+                );
                 break;
             }
         };
@@ -4150,7 +4175,10 @@ async fn forward_router_failovers(
             serde_json::json!({}),
         );
         if out_tx.send(outbound).await.is_err() {
-            debug!(session = %session_key, "outbound channel closed; failover forwarder exiting");
+            debug!(
+                session = %session_key,
+                "outbound channel closed; failover forwarder exiting"
+            );
             break;
         }
     }
@@ -4383,7 +4411,8 @@ async fn record_run_usage(
         .map(|meta| meta.model.clone())
         .or_else(|| agent.and_then(|agent| non_empty(agent.model_id())));
     let usage = &response.token_usage;
-    // Use the loop's per-response spend; repricing at the final model mis-prices cross-model turns.
+    // Use the loop's per-response spend; repricing at the final model mis-prices cross-model
+    // turns.
     let estimated_cost_usd = response.estimated_spend_usd.or_else(|| {
         let pricing = model.as_deref().and_then(model_pricing)?;
         let (input, output) = (usage.input_tokens, usage.output_tokens);
@@ -4770,7 +4799,8 @@ impl SessionActor {
             .unwrap_or(MAIN_PROFILE_ID)
             .to_owned();
         // Drain and claim in-flight under one lock: claiming before suppresses our own enqueue,
-        // after races AppUI.
+        // after races
+        // AppUI.
         let (continuations, _in_flight_guard) = default_agent_orchestrator()
             .drain_and_claim_ready_continuation_for_session(
                 &self.session_key,
@@ -5427,9 +5457,6 @@ impl SessionActor {
         loop {
             tokio::select! {
                 msg = self.inbox.recv() => {
-                    if msg.is_some() {
-                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
-                    }
                     match msg {
                         Some(ActorMessage::Inbound {
                             message,
@@ -5437,6 +5464,7 @@ impl SessionActor {
                             attachment_media,
                             attachment_prompt,
                         }) => {
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
                             if self.handle_approval_response_message(&message).await {
                                 continue;
                             }
@@ -5530,6 +5558,9 @@ impl SessionActor {
                             terminal_status,
                             ack,
                         }) => {
+                            idle_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + self.idle_timeout);
                             let review_origin = originating_thread_id.clone();
                             let review_media = media.clone();
                             let persisted = self
@@ -5570,9 +5601,11 @@ impl SessionActor {
                             let _ = self.drain_master_continuations().await;
                         }
                         Some(ActorMessage::ApprovalExpired { request_id }) => {
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
                             self.handle_approval_expired(&request_id).await;
                         }
                         Some(ActorMessage::TaskStatusChanged { task_json }) => {
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + self.idle_timeout);
                             // Push task status change to the web client via SSE
                             self.send_outbound(String::new(), None, serde_json::json!({
                                     "topic": self.session_key.topic(),
