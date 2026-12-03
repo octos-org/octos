@@ -168,10 +168,9 @@ pub(crate) const TRANSFORMED_VIEW_OVERWRITE_PREFIX: &str = "[TRANSFORMED_VIEW_OV
 
 /// Whether window enforcement is armed by the environment.
 ///
-/// Mirrors the #2126 probe's gate shape (`OCTOS_READ_PAGING_PROBE=1`). The
-/// test-side arming override is per-tool-instance
-/// (`with_window_enforcement`), NOT a process-global like the probe's
-/// `FORCED_ON`: arming CHANGES `read_file`'s output, so a global test switch
+/// The test-side arming override is per-tool-instance
+/// (`with_window_enforcement`), NOT a process-global: arming CHANGES
+/// `read_file`'s output, so a global test switch
 /// would leak windowed behaviour into every unarmed test running in parallel
 /// (`set_var` is `unsafe` under edition 2024 and this workspace denies
 /// unsafe, so tests cannot scope the env var either).
