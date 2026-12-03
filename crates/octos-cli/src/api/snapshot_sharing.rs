@@ -12,7 +12,14 @@ use axum::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Result, WrapErr, ensure};
-use octos_bus::session::Session;
+#[cfg(unix)]
+use octos_bus::session::delivery::{DeliveryWorkspace, WorkspaceDelivery};
+use octos_bus::{
+    session::Session,
+    session_artifacts::{
+        ArtifactRetentionPolicy, DeliveredDownloadOpen, open_delivered_for_message,
+    },
+};
 use octos_core::{MessageRole, SessionKey, snapshot_shares as wire};
 use octos_store::snapshot_share_auth::{Limits, Store};
 use std::{
@@ -231,8 +238,8 @@ fn current_owner(state: &AppState, profile: &str) -> Result<Option<String>> {
 struct Source {
     key: SessionKey,
     root: PathBuf,
-    #[cfg(unix)]
-    cwd: Option<PathBuf>,
+    profile_root: PathBuf,
+    chat_root: Option<PathBuf>,
 }
 
 fn source(state: &AppState, profile: &str, reference: &str) -> Result<Option<Source>> {
@@ -262,8 +269,8 @@ fn source(state: &AppState, profile: &str, reference: &str) -> Result<Option<Sou
     Ok(Some(Source {
         key,
         root,
-        #[cfg(unix)]
-        cwd,
+        profile_root,
+        chat_root: chat.map(|chat| chat.root),
     }))
 }
 
@@ -322,16 +329,13 @@ async fn manage(
                     .ok_or_else(|| eyre::eyre!("snapshot session unavailable or ambiguous"))?;
             let target = source(state, profile, &reference)?
                 .ok_or_else(|| eyre::eyre!("snapshot session unavailable"))?;
-            #[cfg(unix)]
             let delivery = match &params.source {
-                wire::Source::Artifact { reference } => Some(delivery(&target, reference).await?),
+                wire::Source::Artifact { reference } => {
+                    let origin = Delivery::resolve(state, profile, &target, reference).await?;
+                    Some((origin, reference.clone()))
+                }
                 wire::Source::Conversation => None,
             };
-            #[cfg(not(unix))]
-            ensure!(
-                matches!(params.source, wire::Source::Conversation),
-                "retained delivery unavailable"
-            );
             params.session_id = reference.clone();
             let publication = sharing.clone();
             let state = state.clone();
@@ -346,13 +350,14 @@ async fn manage(
                             && source(&state, &profile, &reference)?.is_some(),
                         "snapshot session no longer available"
                     );
-                    publication.store.create(&owner, &params, |budget| {
-                        #[cfg(unix)]
-                        if let Some(delivery) = delivery {
-                            return delivery.capture(&session, budget);
-                        }
-                        capture(session, budget)
-                    })
+                    publication
+                        .store
+                        .create(&owner, &params, |budget| match delivery {
+                            Some((origin, reference)) => {
+                                origin.capture(&session, &reference, budget)
+                            }
+                            None => capture(session, budget),
+                        })
                 },
             )
             .await?;
@@ -398,59 +403,92 @@ fn capture(session: Session, budget: usize) -> Result<(String, wire::Snapshot)> 
     ))
 }
 
-#[cfg(unix)]
-struct Delivery {
-    workspace: octos_bus::session::delivery::DeliveryWorkspace,
-    origin: octos_bus::session::delivery::WorkspaceDelivery,
-    timestamp: DateTime<Utc>,
-    reference: String,
+enum Delivery {
+    Retained(PathBuf, ArtifactRetentionPolicy),
+    #[cfg(unix)]
+    Chat(DeliveryWorkspace, WorkspaceDelivery, DateTime<Utc>),
 }
 
-#[cfg(unix)]
-async fn delivery(target: &Source, reference: &str) -> Result<Delivery> {
-    let cwd = target
-        .cwd
-        .as_ref()
-        .ok_or_else(|| eyre::eyre!("delivery workspace unavailable"))?;
-    let workspace = octos_bus::session::delivery::DeliveryWorkspace::open(cwd)?;
-    let (timestamp, origin) = octos_bus::SessionManager::open(&target.root)?
-        .committed_delivery_row(&target.key, &workspace, reference)
-        .await?
-        .ok_or_else(|| eyre::eyre!("retained delivery unavailable"))?;
-    Ok(Delivery {
-        workspace,
-        origin,
-        timestamp,
-        reference: reference.to_owned(),
-    })
-}
-
-#[cfg(unix)]
 impl Delivery {
-    fn capture(self, session: &Session, budget: usize) -> Result<(String, wire::Snapshot)> {
+    async fn resolve(
+        state: &AppState,
+        profile: &str,
+        target: &Source,
+        reference: &str,
+    ) -> Result<Self> {
+        let Some(chat_root) = target.chat_root.as_ref() else {
+            return Ok(Self::Retained(
+                target.profile_root.clone(),
+                super::delivered_media::retention_policy(state, profile),
+            ));
+        };
+        #[cfg(unix)]
+        {
+            let workspace = DeliveryWorkspace::open(chat_root)?;
+            let (timestamp, origin) = octos_bus::SessionManager::open(&target.root)?
+                .committed_delivery_row(&target.key, &workspace, reference)
+                .await?
+                .ok_or_else(|| eyre::eyre!("retained delivery unavailable"))?;
+            Ok(Self::Chat(workspace, origin, timestamp))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (chat_root, reference);
+            eyre::bail!("chat delivery unavailable")
+        }
+    }
+
+    fn capture(
+        self,
+        session: &Session,
+        reference: &str,
+        budget: usize,
+    ) -> Result<(String, wire::Snapshot)> {
         use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::io::Read;
+
         let mut rows = session.messages.iter().filter(|row| {
             row.role == MessageRole::Assistant
                 && row.source.is_none()
-                && row.media.contains(&self.reference)
+                && row.media.iter().any(|item| item == reference)
         });
-        ensure!(
-            rows.next()
-                .is_some_and(|row| row.timestamp == self.timestamp)
-                && rows.next().is_none(),
-            "retained delivery unavailable or ambiguous"
-        );
-        let path = Path::new(&self.reference);
+        let row = rows
+            .next()
+            .filter(|_| rows.next().is_none())
+            .ok_or_else(|| eyre::eyre!("retained delivery unavailable or ambiguous"))?;
+        let limit = (budget / 4 * 3) as u64;
+        let bytes = match self {
+            #[cfg(unix)]
+            Self::Chat(workspace, origin, timestamp) => {
+                ensure!(timestamp == row.timestamp, "delivery no longer available");
+                origin.snapshot_bytes(&workspace, reference, limit)?
+            }
+            Self::Retained(root, policy) => {
+                let DeliveredDownloadOpen::Present { file, .. } = open_delivered_for_message(
+                    &root,
+                    &session.key,
+                    reference,
+                    policy,
+                    row.timestamp,
+                )?
+                else {
+                    eyre::bail!("retained delivery unavailable");
+                };
+                let mut bytes = Vec::new();
+                file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() as u64 <= limit,
+                    "snapshot exceeds the byte limit"
+                );
+                bytes
+            }
+        };
+        let path = Path::new(reference);
         let filename = path
             .file_name()
             .and_then(|value| value.to_str())
             .ok_or_else(|| eyre::eyre!("delivery has no filename"))?
             .to_owned();
-        let bytes = self.origin.snapshot_bytes(
-            &self.workspace,
-            &self.reference,
-            (budget / 4 * 3) as u64,
-        )?;
         Ok((
             filename.clone(),
             wire::Snapshot::Artifact {
