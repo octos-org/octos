@@ -3249,6 +3249,14 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 - Timer rows include opaque `revision` and nullable UTC `starts_at_ms` (inclusive) and `ends_at_ms` (exclusive). A client that negotiates the feature may set the bounds on create. Timer configuration writers advance the revision. A disabled job remains disabled when edited. A change to timing recomputes the next eligible fire. A prompt-only change preserves the existing deadline and any delivery retry.
 - Weekdays and monthly recurrence use the existing six-field calendar syntax. The following [UPCR](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RDEDF83D1_CRON_MANAGEMENT_AND_RUN_HISTORY.md) describes the companion run management methods.
 
+#### `cron/run_now` and `cron/runs` (UPCR-2026-RDEDF83D1)
+
+- Gate: `cron.management.v1` and the advertised method, with the same authenticated profile scope as configuration. Folder triggers require a file batch.
+- `cron/run_now {session_id,job_id,request_id}` returns `{job_id,run_id}` after durable reservation. A repeat of the same caller's request returns the same id; an unrelated manual request conflicts with unsettled work. Manual execution cannot consume or advance the scheduled timer.
+- `cron/runs {session_id,job_id,limit?,cursor?}` returns `{job_id,runs,next_cursor}` with newest reservations first. The cursor belongs to that job and profile. History keeps the latest 100 finished rows plus unsettled rows, including after a one-shot completes.
+- A run advances from `queued` to `running` only as a specific turn is admitted. The terminal status, error and artifacts come from that turn. Cost is absent when Core cannot identify it exactly. A direct reminder has zero model cost, and its outcome is unknown without a delivery confirmation.
+- Scheduled delivery failures retry with the same occurrence identity; failure after admission does not replay the turn. Three consecutive failed scheduled turns pause recurrence. Interruption, manual outcomes and notification delivery are independent.
+
 #### `cron/toggle`
 
 - Gate: `auxiliary.rest_to_ws.v1`

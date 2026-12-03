@@ -336,6 +336,13 @@ fn cmd_remove(store_path: &std::path::Path, job_id: &str) -> Result<()> {
         ),
     };
     store.jobs.remove(index);
+    if let Some(runs) = store
+        .extra
+        .get_mut("runs")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        runs.retain(|run| run["job_id"].as_str() != Some(job_id));
+    }
     save_store(store_path, &store)?;
     println!("{} Removed job {}", "OK".green(), job_id.cyan());
     Ok(())

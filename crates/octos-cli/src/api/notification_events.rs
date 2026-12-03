@@ -23,9 +23,10 @@ pub(crate) struct NotificationEvents {
 }
 
 struct Watch {
-    outbox: Arc<NotificationOutbox>,
+    outbox: Option<Arc<NotificationOutbox>>,
     session: Option<(String, String)>,
     cron: Option<(String, String)>,
+    cron_run: Option<(Arc<octos_bus::CronService>, String)>,
     contracts: Arc<UiProtocolContractStores>,
 }
 
@@ -109,9 +110,10 @@ impl NotificationEvents {
         Ok(Some(PreparedWatch {
             key: (session.clone(), turn.clone()),
             watch: Arc::new(Watch {
-                outbox,
+                outbox: Some(outbox),
                 session: session_source,
                 cron: None,
+                cron_run: None,
                 contracts: contracts.clone(),
             }),
         }))
@@ -137,20 +139,39 @@ impl NotificationEvents {
         else {
             return Ok(None);
         };
-        let Some(mut prepared) =
-            self.prepare(state, contracts, profile, &runtime.data_dir, session, turn)?
-        else {
-            return Ok(None);
-        };
-        if continuation.group_id.as_str() == CRON_FIRE_GROUP
+        let cron_run = runtime
+            .cron_service
+            .clone()
+            .zip(continuation.metadata.get("cron_run_id").cloned());
+        let mut prepared =
+            match self.prepare(state, contracts, profile, &runtime.data_dir, session, turn)? {
+                Some(prepared) => prepared,
+                None if cron_run.is_some() => PreparedWatch {
+                    key: (session.clone(), turn.clone()),
+                    watch: Arc::new(Watch {
+                        outbox: None,
+                        session: None,
+                        cron: None,
+                        cron_run: None,
+                        contracts: contracts.clone(),
+                    }),
+                },
+                None => return Ok(None),
+            };
+        let watch = Arc::get_mut(&mut prepared.watch).expect("watch has not been activated");
+        if watch.outbox.is_some()
+            && continuation.group_id.as_str() == CRON_FIRE_GROUP
             && matches!(&continuation.reason, MasterContinuationReason::External(kind) if kind == CRON_FIRE_EXTERNAL_KIND)
             && let Some(job) = continuation.metadata.get(CRON_FIRE_META_JOB_ID)
         {
             let cron_key = source_key(state, profile, &Source::Cron(job.clone()))?;
-            Arc::get_mut(&mut prepared.watch)
-                .expect("watch has not been activated")
-                .cron = Some((cron_key, continuation.dedupe_key.as_str().to_owned()));
+            let id = cron_run
+                .as_ref()
+                .map(|(_, id)| id.clone())
+                .unwrap_or_else(|| continuation.dedupe_key.as_str().to_owned());
+            watch.cron = Some((cron_key, id));
         }
+        watch.cron_run = cron_run;
         Ok(Some(prepared))
     }
 
@@ -169,7 +190,7 @@ impl NotificationEvents {
         let UiProtocolLedgerEvent::Notification(notification) = &entry.event else {
             return Ok(());
         };
-        if entry.external_prompt || notification.topic().is_some() {
+        if entry.external_prompt {
             return Ok(());
         }
         let Some(occurred_at) = entry.recorded_at else {
@@ -177,9 +198,7 @@ impl NotificationEvents {
         };
         let (turn, kind, approval) = match notification {
             UiNotification::TurnCompleted(e) => (&e.turn_id, EventKind::TurnCompleted, None),
-            UiNotification::TurnError(e) if e.code != "interrupted" => {
-                (&e.turn_id, EventKind::TurnFailed, None)
-            }
+            UiNotification::TurnError(e) => (&e.turn_id, EventKind::TurnFailed, None),
             UiNotification::ApprovalRequested(e) => (
                 &e.turn_id,
                 EventKind::ApprovalRequested,
@@ -197,6 +216,34 @@ impl NotificationEvents {
         let Some(watch) = watch else {
             return Ok(());
         };
+        use octos_bus::cron_types::CronRunStatus;
+        let interrupted =
+            matches!(notification, UiNotification::TurnError(event) if event.code == "interrupted");
+        if let Some((service, run_id)) = &watch.cron_run {
+            let terminal = match notification {
+                UiNotification::TurnCompleted(_) => Some((CronRunStatus::Succeeded, None)),
+                UiNotification::TurnError(event) => Some((
+                    if interrupted {
+                        CronRunStatus::Interrupted
+                    } else {
+                        CronRunStatus::Failed
+                    },
+                    Some(event.message.chars().take(256).collect()),
+                )),
+                _ => None,
+            };
+            if let Some((status, error)) = terminal
+                && let Err(failure) = service.finish_run(run_id, &turn.0.to_string(), status, error)
+            {
+                tracing::warn!(%failure, %run_id, "cannot persist terminal cron outcome");
+            }
+        }
+        let Some(outbox) = &watch.outbox else {
+            return Ok(());
+        };
+        if interrupted || notification.topic().is_some() {
+            return Ok(());
+        }
         if let Some(id) = approval {
             if watch.session.is_none() {
                 return Ok(());
@@ -225,7 +272,7 @@ impl NotificationEvents {
         };
         let now = Utc::now();
         if let Some((source, _)) = &watch.session {
-            watch.outbox.enqueue(source, event.clone(), now)?;
+            outbox.enqueue(source, event.clone(), now)?;
         }
         if let Some((job, occurrence)) = &watch.cron {
             let mut cron = event;
@@ -241,7 +288,7 @@ impl NotificationEvents {
                 }
                 _ => return Ok(()),
             }
-            watch.outbox.enqueue(job, cron, now)?;
+            outbox.enqueue(job, cron, now)?;
         }
         Ok(())
     }

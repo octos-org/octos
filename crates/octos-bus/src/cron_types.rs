@@ -122,6 +122,10 @@ pub struct CronJobState {
     /// backoff changes next_run_at_ms but must not change the dedupe key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_fire_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_run_id: Option<String>,
+    #[serde(default)]
+    pub failed_runs: u8,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +199,7 @@ impl CronJob {
         self.revision = self.revision.saturating_add(1);
         self.enabled = enabled;
         if enabled {
+            self.state.failed_runs = 0;
             self.compute_next_run(now_ms);
         } else {
             self.state.next_run_at_ms = None;
@@ -212,11 +217,76 @@ impl CronJob {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronRunStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
+    Unknown,
+}
+
+impl CronRunStatus {
+    pub(crate) fn settled(self) -> bool {
+        !matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CronRun {
+    pub job_id: String,
+    pub run_id: String,
+    pub at_ms: i64,
+    #[serde(default)]
+    pub(crate) revision: u64,
+    pub status: CronRunStatus,
+    pub ended_at_ms: Option<i64>,
+    pub error: Option<String>,
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    pub request: Option<(String, String)>,
+    pub(crate) attempt_at_ms: i64,
+    pub(crate) pending: Option<CronJob>,
+}
+
+impl CronRun {
+    pub(crate) fn new(mut job: CronJob, at_ms: i64, request: Option<(String, String)>) -> Self {
+        let cost_usd = (job.payload.mode == CronMode::Notify).then_some(0.0);
+        let run_id = uuid::Uuid::new_v4().to_string();
+        job.state.delivery_run_id = Some(run_id.clone());
+        if request.is_some() {
+            job.state.delivery_fire_at_ms = None;
+        }
+        Self {
+            job_id: job.id.clone(),
+            run_id,
+            at_ms,
+            revision: job.revision,
+            status: CronRunStatus::Queued,
+            ended_at_ms: None,
+            error: None,
+            turn_id: None,
+            artifacts: Vec::new(),
+            cost_usd,
+            request,
+            attempt_at_ms: at_ms,
+            pending: Some(job),
+        }
+    }
+}
+
 /// Persistent store format for all cron jobs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CronStore {
     pub version: u32,
     pub jobs: Vec<CronJob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<CronRun>,
 }
 
 impl Default for CronStore {
@@ -224,6 +294,7 @@ impl Default for CronStore {
         Self {
             version: 1,
             jobs: Vec::new(),
+            runs: Vec::new(),
         }
     }
 }

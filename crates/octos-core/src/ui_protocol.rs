@@ -193,6 +193,9 @@ pub const UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2: &str = "projection.envelop
 /// REST endpoints stay live for clients that do not negotiate this
 /// feature; D-1 is additive only. Phase D-5 retires the REST routes
 /// once `octos-web` has migrated (tracked separately).
+mod cron_runs;
+pub use cron_runs::{CronRunNowParams, CronRunsParams};
+
 pub const CRON_MANAGEMENT_FEATURE: &str = "cron.management.v1";
 pub const UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1: &str = "auxiliary.rest_to_ws.v1";
 
@@ -505,7 +508,9 @@ fn method_capability_gate(method: &str) -> Option<&'static str> {
         | methods::CRON_DELETE
         | methods::CRON_LIST
         | methods::CRON_TOGGLE => Some(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1),
-        methods::CRON_UPDATE => Some(CRON_MANAGEMENT_FEATURE),
+        methods::CRON_UPDATE | methods::CRON_RUN_NOW | methods::CRON_RUNS => {
+            Some(CRON_MANAGEMENT_FEATURE)
+        }
         methods::AGENT_LIST
         | methods::AGENT_STATUS_READ
         | methods::AGENT_OUTPUT_READ
@@ -1397,6 +1402,8 @@ pub mod methods {
     /// Replaces `GET /api/my/cron` — cron panel job listing.
     pub const CRON_CREATE: &str = "cron/create";
     pub const CRON_UPDATE: &str = "cron/update";
+    pub const CRON_RUN_NOW: &str = "cron/run_now";
+    pub const CRON_RUNS: &str = "cron/runs";
     pub const CRON_DELETE: &str = "cron/delete";
     pub const CRON_LIST: &str = "cron/list";
     /// Replaces `PUT /api/my/cron/{job_id}/enabled` — cron job toggle.
@@ -1611,6 +1618,8 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
     methods::CRON_UPDATE,
+    methods::CRON_RUN_NOW,
+    methods::CRON_RUNS,
     methods::CRON_DELETE,
     methods::CRON_LIST,
     methods::CRON_TOGGLE,
@@ -1772,6 +1781,8 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
     methods::CRON_UPDATE,
+    methods::CRON_RUN_NOW,
+    methods::CRON_RUNS,
     methods::CRON_DELETE,
     methods::CRON_LIST,
     methods::CRON_TOGGLE,
@@ -5252,6 +5263,8 @@ pub enum UiCommand {
     MemoryRecordDelete(MemoryRecordDeleteParams),
     CronCreate(CronCreateParams),
     CronUpdate(CronUpdateParams),
+    CronRunNow(CronRunNowParams),
+    CronRuns(CronRunsParams),
     CronDelete(CronDeleteParams),
     CronList(CronListParams),
     CronToggle(CronToggleParams),
@@ -5334,6 +5347,8 @@ impl UiCommand {
             Self::MemoryRecordDelete(_) => methods::MEMORY_RECORD_DELETE,
             Self::CronCreate(_) => methods::CRON_CREATE,
             Self::CronUpdate(_) => methods::CRON_UPDATE,
+            Self::CronRunNow(_) => methods::CRON_RUN_NOW,
+            Self::CronRuns(_) => methods::CRON_RUNS,
             Self::CronDelete(_) => methods::CRON_DELETE,
             Self::CronList(_) => methods::CRON_LIST,
             Self::CronToggle(_) => methods::CRON_TOGGLE,
@@ -5417,6 +5432,8 @@ impl UiCommand {
             Self::MemoryRecordDelete(params) => serde_json::to_value(params),
             Self::CronCreate(params) => serde_json::to_value(params),
             Self::CronUpdate(params) => serde_json::to_value(params),
+            Self::CronRunNow(params) => serde_json::to_value(params),
+            Self::CronRuns(params) => serde_json::to_value(params),
             Self::CronDelete(params) => serde_json::to_value(params),
             Self::CronList(params) => serde_json::to_value(params),
             Self::CronToggle(params) => serde_json::to_value(params),
@@ -5573,6 +5590,8 @@ impl UiCommand {
             }
             methods::CRON_CREATE => Ok(Self::CronCreate(decode_params(method, params)?)),
             methods::CRON_UPDATE => Ok(Self::CronUpdate(decode_params(method, params)?)),
+            methods::CRON_RUN_NOW => Ok(Self::CronRunNow(decode_params(method, params)?)),
+            methods::CRON_RUNS => Ok(Self::CronRuns(decode_params(method, params)?)),
             methods::CRON_DELETE => Ok(Self::CronDelete(decode_params(method, params)?)),
             methods::CRON_LIST => Ok(Self::CronList(decode_optional_params(method, params)?)),
             methods::CRON_TOGGLE => Ok(Self::CronToggle(decode_params(method, params)?)),

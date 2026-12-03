@@ -1697,29 +1697,29 @@ impl ProfileRuntime {
                 {
                     return Err("session_open_required".to_owned());
                 }
-                let scheduled_fire_at_ms = job
+                let scheduled_fire_at_ms = job.state.delivery_fire_at_ms;
+                let run_id = job
                     .state
-                    .delivery_fire_at_ms
-                    .or(job.state.next_run_at_ms)
-                    .unwrap_or(job.created_at_ms);
-                // Ordinary timer delivery is not "late" merely because the
-                // scheduled instant has arrived. Only startup catch-up or a
-                // delayed retry beyond the grace window is marked late.
-                let late = chrono::Utc::now().timestamp_millis()
-                    > scheduled_fire_at_ms.saturating_add(60_000);
-                match crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                    .delivery_run_id
+                    .as_deref()
+                    .ok_or("cron_run_missing")?;
+                let late = scheduled_fire_at_ms.is_some_and(|scheduled| {
+                    chrono::Utc::now().timestamp_millis() > scheduled.saturating_add(60_000)
+                });
+                crate::autonomy::agent_orchestrator::default_agent_orchestrator()
                     .enqueue_cron_fire_continuation(
                         &session,
                         &self.profile_id,
                         &job.id,
                         scheduled_fire_at_ms,
+                        run_id,
                         &job.payload.message,
                         late,
                     )
-                {
-                    crate::autonomy::master_continuation_scheduler::MasterContinuationEnqueueOutcome::Queued(_)
-                    | crate::autonomy::master_continuation_scheduler::MasterContinuationEnqueueOutcome::Duplicate { .. } => Ok(()),
-                }
+                    .map_err(|error| {
+                        tracing::warn!(%error, job_id = %job.id, "cron queue write failed");
+                        "continuation_store_unavailable".to_owned()
+                    })
             }
 
             #[cfg(not(feature = "api"))]
