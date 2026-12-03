@@ -5738,6 +5738,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "url",
+ "uuid",
  "walkdir",
  "webbrowser",
  "which 7.0.3",

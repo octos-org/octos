@@ -1650,6 +1650,12 @@ impl ToolRegistry {
         let exec = Arc::new(exec);
         self.register_arc(exec.clone());
         self.register(super::coding_tools::BashTool(exec));
+        self.register(
+            WriteStdinTool::new()
+                .with_policy(permissions.shell_command_policy())
+                .with_approval_policy(permissions.approval_policy)
+                .with_bash_file_writes(permissions.bash_file_writes),
+        );
     }
 
     /// Create a registry with built-in tools for the given working directory.
@@ -1686,7 +1692,6 @@ impl ToolRegistry {
                 .with_approval_policy(permissions.approval_policy),
         );
         registry.register_exec_tools(cwd, sandbox, permissions);
-        registry.register(WriteStdinTool);
         registry.register(
             WatchExternalJobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope),
         );

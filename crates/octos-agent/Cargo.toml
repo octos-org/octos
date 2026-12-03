@@ -18,6 +18,7 @@ octos-plugin = { workspace = true }
 # codex-linux-sandbox = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
+uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
