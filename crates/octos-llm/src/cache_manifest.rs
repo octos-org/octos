@@ -1037,7 +1037,7 @@ struct ToolSpecCacheEntry {
 // session. Weak entries retain no schemas after the last live snapshot drops;
 // SharedToolSpecs' private Vec prevents mutation while an entry names it. The
 // 32-entry bound prevents unbounded metadata retention and pointer-reuse ABA
-// is rejected by a failed Weak upgrade or an exact slice-identity check.
+// is rejected by a failed Weak upgrade after matching the slice address and length.
 const TOOL_SPEC_CACHE_CAPACITY: usize = 32;
 static TOOL_SPEC_CACHE: OnceLock<Mutex<VecDeque<ToolSpecCacheEntry>>> = OnceLock::new();
 
@@ -1065,9 +1065,7 @@ pub fn register_tool_spec_cache(
         segments: Arc::new(segments),
         estimated_context_tokens,
     });
-    let mut cache = tool_spec_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = lock_unpoisoned(tool_spec_cache());
     if let Some(position) = cache.iter().position(|entry| entry.key == key) {
         cache.remove(position);
     } else if cache.len() == TOOL_SPEC_CACHE_CAPACITY {
@@ -1087,18 +1085,11 @@ pub fn cached_tool_spec_artifacts(
     tools: &[crate::types::ToolSpec],
 ) -> Option<Arc<ToolSpecCacheArtifacts>> {
     let key = tool_spec_cache_key(tools);
-    let mut cache = tool_spec_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = lock_unpoisoned(tool_spec_cache());
     let position = cache.iter().position(|entry| entry.key == key)?;
-    let matches = cache[position].specs.upgrade().is_some_and(|specs| {
-        specs.as_slice().as_ptr() == tools.as_ptr() && specs.len() == tools.len()
-    });
-    if !matches {
-        cache.remove(position);
-        return None;
-    }
-    let entry = cache.remove(position).expect("cache position still exists");
+    let entry = cache.remove(position)?;
+    // A live immutable owner still has the address and length registered above.
+    entry.specs.upgrade()?;
     let artifacts = entry.artifacts.clone();
     cache.push_back(entry);
     Some(artifacts)

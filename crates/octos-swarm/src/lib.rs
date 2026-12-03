@@ -3,8 +3,7 @@
 //! `octos-swarm` formalises the PM + swarm supervisor pattern the
 //! octos harness has been running manually: a supervisor writes a
 //! contract, fans it out to N sub-agents, aggregates their artifacts,
-//! gates the aggregate through an M4.3 validator, rolls up cost via
-//! the M7.4 ledger (stubbed here until that work lands), and emits a
+//! rolls up cost from the configured ledger, and emits a
 //! typed [`HarnessEventPayload::SwarmDispatch`] event the operator
 //! dashboard and Matrix channel can render live.
 //!
@@ -76,15 +75,13 @@
 //!    dispatches nothing). Rounds that complete at least one new
 //!    sub-contract do not consume the budget — they are bounded by the
 //!    contract count.
-//! 6. Aggregate M4.3 validator runs AFTER every sub-contract reaches
-//!    terminal state.
-//! 7. Session-durable: redb-backed, supervisor can reload state and
+//! 6. Session-durable: redb-backed, supervisor can reload state and
 //!    resume after process restart.
-//! 8. Events emitted as
+//! 7. Events emitted as
 //!    [`HarnessEventPayload::SwarmDispatch`](octos_agent::harness_events::HarnessEventPayload::SwarmDispatch)
 //!    with [`SWARM_DISPATCH_SCHEMA_VERSION`](octos_agent::abi_schema::SWARM_DISPATCH_SCHEMA_VERSION)
 //!    pinned at 1.
-//! 9. Zero new `unsafe` — the workspace-wide `deny(unsafe_code)` lint
+//! 8. Zero new `unsafe` — the workspace-wide `deny(unsafe_code)` lint
 //!    is honoured.
 
 #![doc(html_root_url = "https://docs.rs/octos-swarm/0.1.0")]

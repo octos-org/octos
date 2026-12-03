@@ -113,8 +113,7 @@
 //! over-window overwrites (`record_view`/`note_full_write` are the single
 //! enforcement point; the guard adds only a clearer keyless message). This is
 //! deliberately NOT the #2126 probe's `LAST_READ` map — that one is
-//! observe-only, keyed to the probe's own env flag and 500/24KiB canary, and
-//! its per-path counters are `cfg(test)`.
+//! observe-only, keyed to the probe's own env flag and 500/24KiB canary.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -167,13 +166,6 @@ pub(crate) const REDACTED_VIEW_OVERWRITE_PREFIX: &str = "[REDACTED_VIEW_OVERWRIT
 pub(crate) const TRANSFORMED_VIEW_OVERWRITE_PREFIX: &str = "[TRANSFORMED_VIEW_OVERWRITE]";
 
 /// Whether window enforcement is armed by the environment.
-///
-/// The test-side arming override is per-tool-instance
-/// (`with_window_enforcement`), NOT a process-global: arming CHANGES
-/// `read_file`'s output, so a global test switch
-/// would leak windowed behaviour into every unarmed test running in parallel
-/// (`set_var` is `unsafe` under edition 2024 and this workspace denies
-/// unsafe, so tests cannot scope the env var either).
 pub(crate) fn armed_from_env() -> bool {
     std::env::var("OCTOS_READ_WINDOW").is_ok_and(|value| value == "1")
 }
