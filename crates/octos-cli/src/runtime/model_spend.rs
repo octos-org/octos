@@ -121,6 +121,27 @@ impl PricedAttempt {
     }
 }
 
+// The blocking writer can outlive the turn that is awaiting admission.
+// Only the live sender can take the attempt ID and proceed to HTTP.
+struct UnsentReservation {
+    db: PersistentUsageLedger,
+    profile: String,
+    id: Option<String>,
+}
+
+impl Drop for UnsentReservation {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let (db, profile) = (self.db.clone(), self.profile.clone());
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = db.settle_priced_attempt(&profile, &id, 0) {
+                    tracing::error!(%error, "could not release unsent model reservation");
+                }
+            });
+        }
+    }
+}
+
 struct PendingAttempt {
     waiting: tokio::sync::watch::Sender<usize>,
     dir: PathBuf,
@@ -212,7 +233,7 @@ impl OpenAiBilling for TurnSpend {
             );
             let prior = cancellation.take();
             let waiting = self.waiting.clone();
-            let (admission, pending) = tokio::task::spawn_blocking(move || {
+            let (admission, pending, mut unsent) = tokio::task::spawn_blocking(move || {
                 let db = PersistentUsageLedger::open_sync(&dir)?;
                 let id = quote.checkpoint.clone();
                 let admission = db.admit_attributed_spend(
@@ -239,6 +260,12 @@ impl OpenAiBilling for TurnSpend {
                         }))
                     },
                 )?;
+                let unsent =
+                    matches!(admission, SpendAdmission::Reserved).then(|| UnsentReservation {
+                        db,
+                        profile: profile.clone(),
+                        id: Some(id.clone()),
+                    });
                 let pending = match admission {
                     SpendAdmission::Pending(_) => Some(prior.unwrap_or_else(|| {
                         waiting.send_modify(|count| *count += 1);
@@ -252,12 +279,16 @@ impl OpenAiBilling for TurnSpend {
                     })),
                     _ => None,
                 };
-                Ok::<_, eyre::Report>((admission, pending))
+                Ok::<_, eyre::Report>((admission, pending, unsent))
             })
             .await??;
             cancellation = pending;
             match admission {
-                SpendAdmission::Reserved => return Ok(serde_json::to_string(&attempt)?),
+                SpendAdmission::Reserved => {
+                    let receipt = serde_json::to_string(&attempt)?;
+                    unsent.as_mut().expect("reserved attempt").id.take();
+                    return Ok(receipt);
+                }
                 SpendAdmission::Denied => {
                     self.denied.store(true, Ordering::Release);
                     eyre::bail!("Spending denied for this turn");
