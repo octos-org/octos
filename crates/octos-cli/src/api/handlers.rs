@@ -3781,6 +3781,17 @@ fn delivered_copy_for_request(
     };
     let profile_root = resolve_profile_data_dir_by_id(state, profile).ok()?;
     let retention = super::delivered_media::retention_policy(state, profile);
+    if filename.starts_with("bg-output/sr_")
+        && !super::delivered_media::admits_background_download(
+            state,
+            profile,
+            &profile_root,
+            session_id,
+            filename,
+        )
+    {
+        return None;
+    }
     let session = SessionKey(session_id.clone());
     let transcript_root =
         super::ui_protocol_transport::bound_session_transcript_root(state, profile, &session)
@@ -3865,7 +3876,7 @@ async fn read_file_no_follow(path: std::path::PathBuf) -> std::io::Result<Vec<u8
 }
 
 #[cfg(unix)]
-fn open_workspace_file(
+pub(super) fn open_workspace_file(
     root: &std::path::Path,
     relative: &std::path::Path,
 ) -> std::io::Result<std::fs::File> {
@@ -3913,7 +3924,7 @@ fn open_workspace_file(
 }
 
 #[cfg(not(unix))]
-fn open_workspace_file(
+pub(super) fn open_workspace_file(
     root: &std::path::Path,
     relative: &std::path::Path,
 ) -> std::io::Result<std::fs::File> {
@@ -4028,7 +4039,9 @@ async fn serve_file_impl(
     session: &FileRequestSession,
     delivered_copy: Option<DeliveredDownloadRequest>,
 ) -> Response {
-    let resolved = resolve_scoped_download_path(data_dir, filename, auth_profile, session);
+    let resolved = (!filename.starts_with("bg-output/sr_"))
+        .then(|| resolve_scoped_download_path(data_dir, filename, auth_profile, session))
+        .flatten();
     let (path, data) = if let Some(path) = resolved {
         // Keep the existing nofollow read for ordinary profile/workspace files.
         let data = match read_file_no_follow(path.clone()).await {

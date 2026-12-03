@@ -7,9 +7,11 @@
 //! task-control requests so clients can target a stable AppUI contract while
 //! backend support lands behind capabilities.
 
+pub mod background_runs;
 /// Negotiated local WebSocket extension for server-bound editable deliveries.
 pub mod delivered_text;
 mod git;
+
 pub use git::{
     TurnCommitApplyParams, TurnCommitApplyResult, TurnCommitFile, TurnCommitPrepareParams,
     TurnCommitPrepareResult, TurnCommitReview, UiGitHistoryItem, UiGitPaneSnapshot,

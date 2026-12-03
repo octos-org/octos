@@ -11,6 +11,7 @@
 pub mod admin_audit_store;
 pub mod admin_token_store;
 pub mod approvals_audit;
+pub mod background_runs;
 pub mod im_group_bindings;
 pub mod login_allowlist;
 pub mod notification_outbox;
