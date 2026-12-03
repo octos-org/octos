@@ -36,44 +36,26 @@ pub fn parse_ddg_results(html: &str, max: usize) -> Vec<(String, String, String)
             continue;
         }
 
-        // Title is between > and </a>
-        let title = match chunk.find('>') {
-            Some(gt) => {
-                let after = &chunk[gt + 1..];
-                match after.find("</a>") {
-                    Some(end) => strip_tags(&after[..end]),
-                    None => continue,
-                }
-            }
-            None => continue,
-        };
-
-        if title.is_empty() {
+        let Some(title) = anchor_text(chunk).filter(|title| !title.is_empty()) else {
             continue;
-        }
+        };
 
         // Snippet from class="result__snippet"
-        let snippet_marker = "class=\"result__snippet\"";
-        let snippet = if let Some(sp) = chunk.find(snippet_marker) {
-            let after_marker = &chunk[sp + snippet_marker.len()..];
-            match after_marker.find('>') {
-                Some(gt) => {
-                    let content = &after_marker[gt + 1..];
-                    match content.find("</a>") {
-                        Some(end) => strip_tags(&content[..end]),
-                        None => String::new(),
-                    }
-                }
-                None => String::new(),
-            }
-        } else {
-            String::new()
-        };
+        let snippet = chunk
+            .split_once("class=\"result__snippet\"")
+            .and_then(|(_, rest)| anchor_text(rest))
+            .unwrap_or_default();
 
         results.push((title, url, snippet));
     }
 
     results
+}
+
+fn anchor_text(after_marker: &str) -> Option<String> {
+    let (_, content) = after_marker.split_once('>')?;
+    let (text, _) = content.split_once("</a>")?;
+    Some(strip_tags(text))
 }
 
 /// Decode a DuckDuckGo redirect URL to extract the real destination.
