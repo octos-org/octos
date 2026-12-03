@@ -16,11 +16,8 @@ COPY crates/octos-agent/Cargo.toml crates/octos-agent/Cargo.toml
 COPY crates/octos-bus/Cargo.toml crates/octos-bus/Cargo.toml
 COPY crates/octos-cli/Cargo.toml crates/octos-cli/Cargo.toml
 COPY crates/octos-plugin/Cargo.toml crates/octos-plugin/Cargo.toml
-COPY crates/app-skills/news/Cargo.toml crates/app-skills/news/Cargo.toml
 COPY crates/app-skills/deep-search/Cargo.toml crates/app-skills/deep-search/Cargo.toml
 COPY crates/app-skills/deep-crawl/Cargo.toml crates/app-skills/deep-crawl/Cargo.toml
-COPY crates/app-skills/send-email/Cargo.toml crates/app-skills/send-email/Cargo.toml
-COPY crates/app-skills/time/Cargo.toml crates/app-skills/time/Cargo.toml
 COPY crates/app-skills/weather/Cargo.toml crates/app-skills/weather/Cargo.toml
 COPY crates/platform-skills/voice/Cargo.toml crates/platform-skills/voice/Cargo.toml
 
@@ -33,11 +30,8 @@ RUN mkdir -p crates/octos-core/src && echo "" > crates/octos-core/src/lib.rs && 
     mkdir -p crates/octos-bus/src && echo "" > crates/octos-bus/src/lib.rs && \
     mkdir -p crates/octos-cli/src && echo "fn main() {}" > crates/octos-cli/src/main.rs && \
     mkdir -p crates/octos-plugin/src && echo "" > crates/octos-plugin/src/lib.rs && \
-    mkdir -p crates/app-skills/news/src && echo "fn main() {}" > crates/app-skills/news/src/main.rs && \
     mkdir -p crates/app-skills/deep-search/src && echo "fn main() {}" > crates/app-skills/deep-search/src/main.rs && \
     mkdir -p crates/app-skills/deep-crawl/src && echo "fn main() {}" > crates/app-skills/deep-crawl/src/main.rs && \
-    mkdir -p crates/app-skills/send-email/src && echo "fn main() {}" > crates/app-skills/send-email/src/main.rs && \
-    mkdir -p crates/app-skills/time/src && echo "fn main() {}" > crates/app-skills/time/src/main.rs && \
     mkdir -p crates/app-skills/weather/src && echo "fn main() {}" > crates/app-skills/weather/src/main.rs && \
     mkdir -p crates/platform-skills/voice/src && echo "fn main() {}" > crates/platform-skills/voice/src/main.rs
 

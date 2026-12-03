@@ -246,7 +246,9 @@ pub struct Message {
     /// to the server-assigned sequence (`historySeq`). Plumbed end-to-end
     /// through `add_message_with_seq` and the `session_result` event so the
     /// web client can stamp the authoritative seq onto the right bubble
-    /// without a backfill round-trip. Legacy persisted rows omit this field.
+    /// without a backfill round-trip. Retained deliveries use a server-minted
+    /// UUID in this slot to associate the assistant row with its retained copy.
+    /// Legacy persisted rows may omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
     /// M8.10 thread grouping key (PR #1). Roots a thread on the user message

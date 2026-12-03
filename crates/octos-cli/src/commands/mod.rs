@@ -51,12 +51,6 @@ use clap::{Parser, Subcommand};
 use eyre::Result;
 
 pub use account::AccountCommand;
-// Test-support seam for the `octos acp` bridge: the end-to-end integration test
-// in `crates/octos-cli/tests/acp_integration.rs` drives the real ACP handler
-// wiring with a `MockLlm`-backed agent over an in-process transport. Hidden
-// from docs; not part of the stable surface.
-#[doc(hidden)]
-#[cfg(feature = "api")]
 pub use admin::AdminCommand;
 pub use auth::AuthCommand;
 pub use cache::CacheCommand;

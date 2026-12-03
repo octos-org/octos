@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! ~/.octos/platform-skills/       # Layer 1: platform-wide (asr, etc.)
-//! ~/.octos/bundled-app-skills/    # Layer 2: bundled app-skills (news, send-email, etc.)
+//! ~/.octos/bundled-app-skills/    # Layer 2: bundled app-skills (weather, etc.)
 //! ~/.octos/profiles/{id}/skills/  # Layer 3: per-profile custom installs
 //! ```
 
@@ -125,7 +125,7 @@ fn installed_main_is_current(path: &Path, src_hash: &str) -> bool {
 
 /// Resolve a bundled skill's source binary that sits beside the octos
 /// executable. Tries the bare `binary_name` first, then `binary_name.exe` on
-/// Windows — release bundles ship `weather.exe`, `news_fetch.exe`, … so a
+/// Windows — release bundles ship `weather.exe`, `deep-search.exe`, … so a
 /// bare-name-only lookup would falsely report every skill missing on Windows
 /// (and never bootstrap them). Returns the first existing path, or `None`.
 fn resolve_sibling_binary(exe_dir: &Path, binary_name: &str) -> Option<std::path::PathBuf> {

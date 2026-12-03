@@ -179,29 +179,6 @@ Octos 在编译时内置了 3 个系统技能：
 
 八个应用技能以编译后的二进制文件形式随 Octos 分发。它们在网关启动时自动部署到 `.octos/skills/`——无需手动安装。
 
-### 新闻获取
-
-**工具：** `news_fetch` | **常驻：** 是
-
-从 Google News RSS、Hacker News API、Yahoo News、Substack 和 Medium 抓取头条和全文内容。智能体会将原始数据整理为格式化的新闻摘要。
-
-**参数：**
-
-| 参数 | 类型 | 默认值 | 说明 |
-|-----------|------|---------|-------------|
-| `categories` | array | 全部 | 要获取的新闻分类 |
-| `language` | `"zh"` / `"en"` | `"zh"` | 输出语言 |
-
-分类：`politics`、`world`、`business`、`technology`、`science`、`entertainment`、`health`、`sports`
-
-**配置：**
-
-```
-/config set news_digest.language en
-/config set news_digest.hn_top_stories 50
-/config set news_digest.max_deep_fetch_total 30
-```
-
 ### 深度搜索
 
 **工具：** `deep_search` | **超时时间：** 600 秒
@@ -243,30 +220,6 @@ Octos 在编译时内置了 3 个系统技能：
 /config set deep_crawl.max_output_chars 100000
 ```
 
-### 发送邮件
-
-**工具：** `send_email`
-
-通过 SMTP 或飞书/Lark Mail API 发送邮件（根据可用的环境变量自动检测）。
-
-| 参数 | 类型 | 默认值 | 说明 |
-|-----------|------|---------|-------------|
-| `to` | string | *（必填）* | 收件人邮箱地址 |
-| `subject` | string | *（必填）* | 邮件主题 |
-| `body` | string | *（必填）* | 邮件正文（纯文本或 HTML） |
-| `html` | boolean | false | 将正文视为 HTML |
-| `attachments` | array | 无 | 文件附件（仅 SMTP） |
-
-**SMTP 环境变量：**
-
-```bash
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="465"
-export SMTP_USERNAME="your-email@gmail.com"
-export SMTP_PASSWORD="your-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
-
 ### 天气
 
 **工具：** `get_weather`、`get_forecast` | **API：** Open-Meteo（免费，无需密钥）
@@ -275,16 +228,6 @@ export SMTP_FROM="your-email@gmail.com"
 |-----------|------|---------|-------------|
 | `city` | string | *（必填）* | 英文城市名 |
 | `days` | 1--16 | 7 | 预报天数（仅预报） |
-
-### 时钟
-
-**工具：** `get_time`
-
-返回任意 IANA 时区的当前日期、时间、星期和 UTC 偏移。
-
-| 参数 | 类型 | 默认值 | 说明 |
-|-----------|------|---------|-------------|
-| `timezone` | string | 服务器本地时区 | IANA 时区名称（如 `Asia/Shanghai`、`US/Eastern`） |
 
 ## 平台技能（ASR/TTS）
 

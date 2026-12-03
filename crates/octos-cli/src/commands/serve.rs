@@ -2000,6 +2000,9 @@ impl ServeCommand {
             user_store: Some(user_store),
             allowlist_store: Some(allowlist_store),
             admin_audit_store: Some(admin_audit_store),
+            storage_cleanup_plans: std::sync::Mutex::new(
+                crate::api::storage_accounting::StorageCleanupPlans::new(),
+            ),
             auth_manager,
             http_client: reqwest::Client::new(),
             // If a config file was loaded, admin edits target that exact file.
@@ -2229,17 +2232,14 @@ impl ServeCommand {
             let pm = process_manager.clone();
             tokio::spawn(async move {
                 use crate::profiles::{ProfileChange, UserProfile, diff_profiles};
-                use sha2::{Digest, Sha256};
                 use std::collections::HashMap;
 
-                // Snapshot of known profile states: (hash, profile)
-                let mut known: HashMap<String, ([u8; 32], UserProfile)> = HashMap::new();
+                let mut known: HashMap<String, (Vec<u8>, UserProfile)> = HashMap::new();
                 // Seed with current profiles
                 if let Ok(list) = ps.list() {
                     for p in list {
                         if let Ok(bytes) = std::fs::read(ps.profile_path(&p.id)) {
-                            let hash: [u8; 32] = Sha256::digest(&bytes).into();
-                            known.insert(p.id.clone(), (hash, p));
+                            known.insert(p.id.clone(), (bytes, p));
                         }
                     }
                 }
@@ -2259,10 +2259,9 @@ impl ServeCommand {
                             Ok(b) => b,
                             Err(_) => continue,
                         };
-                        let hash: [u8; 32] = Sha256::digest(&bytes).into();
 
-                        if let Some((old_hash, old_profile)) = known.get(&profile.id) {
-                            if hash == *old_hash {
+                        if let Some((old_bytes, old_profile)) = known.get(&profile.id) {
+                            if bytes == *old_bytes {
                                 continue; // no change
                             }
                             let status = pm.status(&profile.id).await;
@@ -2347,7 +2346,7 @@ impl ServeCommand {
                                 );
                             }
                         }
-                        known.insert(profile.id.clone(), (hash, profile.clone()));
+                        known.insert(profile.id.clone(), (bytes, profile.clone()));
                     }
                 }
             });

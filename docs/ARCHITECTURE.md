@@ -12,10 +12,8 @@ For the next hardening/generalization round after the runtime refactor, see [OCT
   - Foundation and integrations: `octos-core`, `octos-diagnostics`, `octos-research`, `octos-plugin`, `octos-sandbox`
   - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`, `octos-swarm`
   - Host and execution: `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
-  - Bindings: `octos-ffi`, `octos-uniffi`, `octos-pyo3`, `octos-wasm`
-- **13 app-skill workspace crates**, of which **7 are auto-bootstrapped at gateway startup** (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`):
-  - **Bundled (7)**: news, deep-search, deep-crawl, send-email, time (binary `clock`), weather, smart-home
-  - **Not bundled (6)**: `office`, `wechat-bridge`, and the `harness-starter-{audio, coding, generic, report}` templates
+  - Bindings: `octos-ffi` (C ABI)
+- **5 app-skill workspace crates**, all auto-bootstrapped at gateway startup (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`): deep-search, deep-crawl, weather, office, smart-home
 - **1 platform-skill crate**: voice (auto-bootstrapped)
 
 Current internal dependency directions (consumer → dependency), including the two layering exceptions still being removed:
@@ -597,21 +595,16 @@ Triggered when estimated tokens exceed 80% of context window / 1.2 safety margin
 
 ### Bundled App Skills (`bundled_app_skills.rs`)
 
-`BUNDLED_APP_SKILLS` is a `&[(dir_name, binary_name, SKILL.md, manifest.json)]` slice of seven entries — the only app-skills that ship inside the `octos` binary and get auto-installed at gateway startup:
+`BUNDLED_APP_SKILLS` is a `&[(dir_name, binary_name, SKILL.md, manifest.json)]` slice of five entries — the only app-skills that ship inside the `octos` binary and get auto-installed at gateway startup:
 
 | dir | binary | purpose |
 |---|---|---|
-| `news` | `news_fetch` | News digest |
 | `deep-search` | `deep-search` | Multi-step research (plugin protocol v2) |
 | `deep-crawl` | `deep_crawl` | Site crawl + synthesis (plugin protocol v2) |
-| `send-email` | `send_email` | SMTP send |
-| `time` | `clock` | Time/timezone |
 | `weather` | `weather` | Weather API |
 | `smart-home` | `smart_home` | List/control smart-home devices via profile bridge |
 
 `PLATFORM_SKILLS` adds one more entry — `voice` — bootstrapped once by `octos serve` at admin-bot startup and shared across all gateway profiles. Its ASR leg uses `ASR_API_URL` when configured or OminiX otherwise; TTS and model-management operations remain on OminiX. Voice cloning is **not** part of the platform voice skill — it is handled by the separate `mofa-fm` skill (`fm_tts`).
-
-The other workspace `app-skills/*` crates (`harness-starter-{audio,coding,generic,report}`, `wechat-bridge`) are **not** in `BUNDLED_APP_SKILLS`. They build as part of `cargo build --workspace` but are not auto-installed by the gateway; harness-starters are templates new skill authors copy, and `wechat-bridge` is a WebSocket transport helper rather than a tool-providing skill.
 
 ### Bootstrap (`bootstrap.rs`)
 
@@ -1167,17 +1160,11 @@ pub trait Channel: Send + Sync {
 | **API** | HTTP/SSE (axum) | (always) | Bearer token | seq number |
 | **Telegram** | teloxide long-poll | `telegram` | Bot token (env) | teloxide built-in |
 | **Discord** | serenity gateway | `discord` | Bot token (env) | serenity built-in |
-| **DingTalk** | custom robot send + outgoing robot webhook | `dingtalk` | Webhook URL + signing secret | msgId |
-| **Slack** | Socket Mode (tokio-tungstenite) | `slack` | Bot token + App token | message_ts |
-| **WhatsApp** | WebSocket bridge (ws://localhost:3001) | `whatsapp` | Baileys bridge | HashSet (10K cap, clear on overflow) |
 | **Matrix** | Matrix Application Service (MSC4357 finish_stream) | `matrix` | AS token + HS URL | event_id |
 | **Feishu** | WebSocket (tokio-tungstenite) | `feishu` | App ID + Secret → tenant token (TTL 6000s) | HashSet (10K cap, clear on overflow) |
 | **Email** | IMAP poll + SMTP send | `email` | Username/password, rustls TLS | IMAP UNSEEN flag |
-| **WeChat** | WeChat OA (via `wechat-bridge` skill) | `wechat` | Bridged credentials | message_id |
 | **WeCom** | WeCom/WeChat Work API (corp app) | `wecom` | Corp ID + Agent Secret | message_id |
 | **WeCom Bot** | WeCom group-bot webhook | `wecom_bot` | Webhook key | seq |
-| **QQ Bot** | QQ Open Platform bot | `qq_bot` | App ID + Token | message_id |
-| **Twilio** | Twilio SMS/MMS | `twilio` | Account SID + Auth Token | message SID |
 
 **Email specifics**: IMAP `async-imap` with rustls for inbound (poll unseen, mark \Seen). SMTP `lettre` for outbound (port 465=implicit TLS, other=STARTTLS). `mailparse` for RFC822 body extraction. Body truncated via `truncate_utf8(max_body_chars)`.
 
@@ -1197,7 +1184,6 @@ Splits oversized messages into channel-safe chunks:
 |---|---|
 | Telegram | 4000 |
 | Discord | 1900 |
-| Slack | 3900 |
 
 **Break preference**: paragraph (`\n\n`) > newline (`\n`) > sentence (`. `) > space (` `) > hard cut.
 
@@ -1242,7 +1228,7 @@ Periodic check of `HEARTBEAT.md` (default: 30 min interval). Sends content to ag
 | `status` | Show config, provider, API keys, bootstrap files |
 | `auth login/logout/status` | OAuth PKCE (OpenAI), device code, paste-token |
 | `cron list/add/remove/enable` | CLI cron job management |
-| `channels status/login` | Channel compilation status, WhatsApp bridge setup |
+| `channels status` | Channel compilation status |
 | `skills list/install/remove` | Skill management, GitHub fetch |
 | `office` | Office/workspace management |
 | `account` | Account management |
@@ -1465,8 +1451,6 @@ System messages (cron, heartbeat, spawn results) flow through the same bus with 
 # octos-bus
 telegram = ["teloxide"]
 discord  = ["serenity"]
-slack    = ["tokio-tungstenite"]
-whatsapp = ["tokio-tungstenite"]
 feishu   = ["tokio-tungstenite"]
 email    = ["async-imap", "tokio-rustls", "rustls", "webpki-roots", "lettre", "mailparse"]
 
@@ -1477,18 +1461,14 @@ admin-bot = [...]                   # admin/ directory tools
 
 # octos-bus (additional)
 wecom    = [...]                    # WeCom/WeChat Work channel
-twilio   = [...]                    # Twilio SMS/MMS channel
 
 # octos-cli
 api      = ["axum", "tower-http", "futures"]
 telegram = ["octos-bus/telegram"]
 discord  = ["octos-bus/discord"]
-slack    = ["octos-bus/slack"]
-whatsapp = ["octos-bus/whatsapp"]
 feishu   = ["octos-bus/feishu"]
 email    = ["octos-bus/email"]
 wecom    = ["octos-bus/wecom"]
-twilio   = ["octos-bus/twilio"]
 ```
 
 ---
@@ -1543,10 +1523,9 @@ crates/
 ├── octos-bus/src/
 │   ├── lib.rs, bus.rs, channel.rs, session.rs, coalesce.rs, media.rs
 │   ├── api_channel.rs, cli_channel.rs, telegram_channel.rs,
-│   │  discord_channel.rs, slack_channel.rs, whatsapp_channel.rs,
-│   │  matrix_channel.rs, feishu_channel.rs, email_channel.rs,
-│   │  wechat_channel.rs, wecom_channel.rs, wecom_bot_channel.rs,
-│   │  qq_bot_channel.rs, twilio_channel.rs, markdown_html.rs
+│   │  discord_channel.rs, matrix_channel.rs, feishu_channel.rs,
+│   │  email_channel.rs, wecom_channel.rs, wecom_bot_channel.rs,
+│   │  markdown_html.rs
 │   └── cron_service.rs, cron_types.rs, heartbeat.rs, resume_policy.rs
 ├── octos-cli/src/
 │   ├── main.rs, config.rs, config_watcher.rs, cron_tool.rs, compaction.rs
@@ -1564,13 +1543,10 @@ crates/
 ├── octos-swarm/src/
 │   └── lib.rs, dispatcher.rs, ledger.rs, topology.rs,
 │       persistence.rs, result.rs
-├── app-skills/    (12 workspace crates; only 7 are auto-bootstrapped via
+├── app-skills/    (5 workspace crates, all auto-bootstrapped via
 │                    BUNDLED_APP_SKILLS:
-│                      news, deep-search, deep-crawl, send-email,
-│                      time, weather, smart-home.
-│                    Workspace-only (not bundled):
-│                      harness-starter-{audio, coding, generic, report},
-│                      wechat-bridge)
+│                      deep-search, deep-crawl,
+│                      weather, office, smart-home.)
 └── platform-skills/voice/   (batch ASR via ASR_API_URL or OminiX fallback;
                               preset-voice TTS via OminiX. Cloning lives in
                               mofa-fm / fm_tts, not here.)

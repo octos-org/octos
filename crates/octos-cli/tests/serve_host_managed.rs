@@ -6,23 +6,18 @@
 //! Serial CI step (the broad integration step skips it):
 //! `cargo test -p octos-cli --features api --test serve_host_managed -- --test-threads=1`
 //!
-//! It also holds the one fleet test that needs the real binary (macOS only):
-//! a worktree task survives a SIGKILL of the server and is recovered by the
-//! next one.
-//!
 //! Unix-only (descriptor passing and process control), like `serve_sigterm`.
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "api"))]
 #[path = "support/serve_process.rs"]
 mod serve_process;
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "api"))]
 #[allow(unsafe_code)]
 mod serve_host_managed {
     use super::serve_process::{octos_binary, serial_guard};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::{Child, Command, Stdio};
-    #[cfg(feature = "api")]
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -97,17 +92,9 @@ mod serve_host_managed {
         None
     }
 
-    #[cfg(feature = "api")]
     /// A scripted OpenAI-compatible model: records the tool names of every
     /// request and answers "ok" (streamed or not).
     fn mock_model() -> (u16, std::sync::Arc<Mutex<Vec<Vec<String>>>>) {
-        mock_model_with_delay(Duration::ZERO)
-    }
-
-    #[cfg(feature = "api")]
-    /// [`mock_model`] that holds every completion for `delay` first, so a
-    /// turn stays running.
-    fn mock_model_with_delay(delay: Duration) -> (u16, std::sync::Arc<Mutex<Vec<Vec<String>>>>) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -160,7 +147,6 @@ mod serve_host_managed {
                         })
                         .unwrap_or_default();
                     record.lock().unwrap().push(tools);
-                    std::thread::sleep(delay);
                     if request["stream"] == true {
                         let chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#;
                         let done = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
@@ -182,7 +168,6 @@ mod serve_host_managed {
         (port, seen)
     }
 
-    #[cfg(feature = "api")]
     fn write_mock_profile(dir: &std::path::Path, model_port: u16) {
         std::fs::create_dir_all(dir.join("profiles")).unwrap();
         std::fs::write(
@@ -198,12 +183,10 @@ mod serve_host_managed {
         .unwrap();
     }
 
-    #[cfg(feature = "api")]
     type Socket = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
 
-    #[cfg(feature = "api")]
     async fn connect(port: u16, token: &str) -> Socket {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("ws://127.0.0.1:{port}/api/ui-protocol/ws")
@@ -215,7 +198,6 @@ mod serve_host_managed {
         tokio_tungstenite::connect_async(request).await.unwrap().0
     }
 
-    #[cfg(feature = "api")]
     /// One JSON-RPC call; the response frame (result or error).
     async fn rpc(
         socket: &mut Socket,
@@ -246,7 +228,6 @@ mod serve_host_managed {
         }
     }
 
-    #[cfg(feature = "api")]
     /// Open the system conversation and start one turn over the real socket
     /// with `token`; return the tool names the model received for it.
     fn tools_for_a_turn(
@@ -278,7 +259,6 @@ mod serve_host_managed {
         seen.lock().unwrap()[before].clone()
     }
 
-    #[cfg(feature = "api")]
     #[test]
     fn serve_host_managed_gives_an_external_turn_only_the_allowlisted_tools() {
         let _serial = serial_guard();
@@ -358,10 +338,4 @@ mod serve_host_managed {
             "host turn must keep the core read/write surface: {host:?}"
         );
     }
-
-    // ── A fleet task that survives a SIGKILL of the server ─────────────────
-    //
-    // macOS only: the worker runs under the real `sandbox-exec` backend, which
-    // every macOS host has; on Linux the fleet worker pool needs bwrap, which a
-    // CI host may not offer.
 }

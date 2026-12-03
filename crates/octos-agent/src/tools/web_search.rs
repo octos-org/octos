@@ -1141,7 +1141,8 @@ impl WebSearchTool {
         count: u8,
         c: &FreeTierControls,
     ) -> Result<FreeTierAnswer, Vec<String>> {
-        let providers = free_tier_providers(c.news, metasearch_on(), self.searxng_base().is_some());
+        let mut providers =
+            free_tier_providers(c.news, metasearch_on(), self.searxng_base().is_some());
         if providers.is_empty() {
             return Err(Vec::new());
         }
@@ -1171,6 +1172,24 @@ impl WebSearchTool {
             note = resp.note.clone();
             challenges = resp.challenges();
             browser_notice = resp.browser_notice();
+            // A news query the metasearch could not answer (e.g. its engines
+            // were all refused because DNS resolves to fake-IP addresses)
+            // still gets the direct news sources it uses when switched off.
+            if c.news && used.is_empty() {
+                for p in [
+                    octos_research::Provider::Gdelt,
+                    octos_research::Provider::GoogleNewsRss,
+                ] {
+                    if !providers.contains(&p) {
+                        providers.push(p);
+                    }
+                }
+                info!(
+                    provider = "metasearch",
+                    fallback_reason = "empty",
+                    "web_search news fallback to GDELT + Google News RSS"
+                );
+            }
         }
         let mut calls = Vec::new();
         for lang in &langs {

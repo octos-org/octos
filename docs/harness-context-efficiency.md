@@ -42,7 +42,7 @@ At Anthropic's 0.1× cache-read pricing, an uncached 10 K-token fixed prefix rep
 | read | 2,000 lines / 50 KB, head-truncate, footer teaches the continuation (`offset=N`); **no line-number gutter** | whole-file default, 100 KB internal / 50 K-char dispatch cap; `start_line`/`end_line` exist but no truncation footer teaches them |
 | bash/shell | 50 KB tail-truncate; full stream spooled to a temp file the model can grep later (`OutputAccumulator`) | 30–50 K chars, 70/30 head/tail (`truncate_head_tail`, `octos-core/src/utils.rs:88-104`) |
 | edit | result = one sentence; diff rides a `details` lane **stripped at the provider boundary** | comparable (previews ride UI envelopes, not model context) |
-| search-class | n/a (no default web tools) | `search` / `deep_search` / `news_fetch` dispatch cap **200,000 chars ≈ 50 K tok per call** |
+| search-class | n/a (no default web tools) | `search` / `deep_search` dispatch cap **200,000 chars ≈ 50 K tok per call** |
 | grep | 100 matches / 500 chars-per-line caps + footer | 50 matches, **uncapped line length** |
 | history | verbatim until compaction (cache-stable) | 800-char collapse of pre-turn results ✓; CLI chat drops all tool traffic across turns ✓ (`chat.rs:1223-1244`) |
 

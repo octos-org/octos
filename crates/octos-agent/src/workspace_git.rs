@@ -506,21 +506,6 @@ pub(crate) fn resolve_workspace_contract_artifact_paths(
         .collect())
 }
 
-pub(crate) fn resolve_preferred_workspace_contract_artifact_path(
-    project_root: &Path,
-    artifact_name: &str,
-) -> Result<Option<PathBuf>> {
-    Ok(
-        resolve_workspace_contract_artifact_paths(project_root, artifact_name)?
-            .into_iter()
-            .max_by_key(|path| {
-                std::fs::metadata(path)
-                    .and_then(|meta| meta.modified())
-                    .ok()
-            }),
-    )
-}
-
 pub fn inspect_workspace_contract(repo: &WorkspaceRepo) -> WorkspaceContractStatus {
     let repo_label = format!("{}/{}", repo.kind.directory_name(), repo.slug);
     let revision = git_head_revision(&repo.root);

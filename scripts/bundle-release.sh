@@ -16,12 +16,9 @@ set -euo pipefail
 BINARIES=(
   octos
   octos-sandbox
-  news_fetch
   deep-search
   deep_crawl
-  send_email
   voice
-  clock
   weather
   office
   smart_home

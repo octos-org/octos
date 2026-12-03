@@ -280,6 +280,16 @@ pub(crate) async fn search_round(
     if !first.is_empty() {
         run_parallel(opts, &first, query, lang, count, &mut out).await;
     }
+    // A news query the metasearch could not answer (e.g. its engines were
+    // all refused because DNS resolves to fake-IP addresses) still gets the
+    // direct news sources it uses when switched off.
+    if news && out.hits.is_empty() && first.contains(&Provider::Metasearch) {
+        let direct: Vec<Provider> = [Provider::Gdelt, Provider::GoogleNewsRss]
+            .into_iter()
+            .filter(|p| !first.contains(p))
+            .collect();
+        run_parallel(opts, &direct, query, lang, count, &mut out).await;
+    }
     if out.hits.len() >= count as usize {
         return out;
     }

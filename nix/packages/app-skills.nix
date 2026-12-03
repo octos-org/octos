@@ -16,20 +16,14 @@ let
   workspaceToml = builtins.fromTOML (builtins.readFile (src + "/Cargo.toml"));
 
   skillCrates = [
-    "news_fetch"
     "deep-search"
     "deep-crawl"
-    "send-email"
-    "clock"
     "weather"
     "smart-home"
   ];
   skillBins = [
-    "news_fetch"
     "deep-search"
     "deep_crawl"
-    "send_email"
-    "clock"
     "weather"
     "smart_home"
   ];

@@ -51,6 +51,7 @@ pub(super) async fn authorize_existing_session_scope(
     requested_profile_id: Option<&str>,
     authenticated_profile_id: Option<&str>,
     routing_profile_id: Option<&str>,
+    permission_list: bool,
 ) -> Result<AuthorizedExistingSession, RpcError> {
     if session_id.0.trim().is_empty() {
         return Err(RpcError::unknown_session(session_id.0.clone()));
@@ -117,6 +118,16 @@ pub(super) async fn authorize_existing_session_scope(
             .session_cache
             .sessions_root_for_hint(&profile_runtime, hint.as_deref());
         preflight_session_record(&root, session_id)?;
+        if permission_list {
+            session_permission_profiles()
+                .reread_failed_write(
+                    &profile_runtime.data_dir,
+                    active_profile_id.as_deref(),
+                    session_id,
+                )
+                .await
+                .map_err(session_permission_error_to_rpc)?;
+        }
         let permissions_epoch = state.session_cache.session_generation(session_id);
         let permissions =
             effective_permissions_for_session(state, session_id, active_profile_id.as_deref())

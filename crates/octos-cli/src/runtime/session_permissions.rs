@@ -74,9 +74,18 @@ type PermissionResult = Result<StoredSessionPermissionProfile, SessionPermission
 
 type PermissionKey = (Option<String>, SessionKey);
 
+enum CachedPermission {
+    Read(PermissionResult),
+    FailedWrite {
+        error: SessionPermissionError,
+        #[cfg(feature = "api")]
+        path: PathBuf,
+    },
+}
+
 #[derive(Default)]
 pub struct SessionPermissionProfileStore {
-    entries: Mutex<HashMap<PermissionKey, PermissionResult>>,
+    entries: Mutex<HashMap<PermissionKey, CachedPermission>>,
     generations: Mutex<HashMap<PermissionKey, u64>>,
 }
 
@@ -101,7 +110,10 @@ impl SessionPermissionProfileStore {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&Self::key(session_id, authorized_profile_id))
-            .cloned()
+            .map(|entry| match entry {
+                CachedPermission::Read(value) => value.clone(),
+                CachedPermission::FailedWrite { error, .. } => Err(error.clone()),
+            })
     }
 
     fn begin_read(
@@ -144,7 +156,18 @@ impl SessionPermissionProfileStore {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(value) = value {
-            entries.insert(key.clone(), value);
+            if matches!(
+                entries.get(&key),
+                Some(CachedPermission::FailedWrite { .. })
+            ) {
+                if value.is_err() {
+                    // A normal cold read returns the cached failure. Keep its origin.
+                    return true;
+                }
+                // Fence older reads that observed the error before LIST recovered.
+                generations.insert(key.clone(), expected_generation.saturating_add(1));
+            }
+            entries.insert(key.clone(), CachedPermission::Read(value));
         } else {
             entries.remove(&key);
         }
@@ -152,7 +175,7 @@ impl SessionPermissionProfileStore {
         true
     }
 
-    fn commit(&self, key: PermissionKey, value: Option<PermissionResult>) {
+    fn commit(&self, key: PermissionKey, value: Option<CachedPermission>) {
         let mut generations = self
             .generations
             .lock()
@@ -173,6 +196,39 @@ impl SessionPermissionProfileStore {
         };
     }
 
+    #[cfg(feature = "api")]
+    pub(crate) async fn reread_failed_write(
+        &self,
+        data_dir: &Path,
+        profile_id: Option<&str>,
+        session_id: &SessionKey,
+    ) -> Result<(), SessionPermissionError> {
+        let (key, generation) = self.begin_read(session_id, profile_id);
+        let error = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(CachedPermission::FailedWrite { error, path }) = entries.get(&key) else {
+                return Ok(());
+            };
+            if path != &permission_record_path(data_dir, profile_id, session_id) {
+                return Err(error.clone());
+            }
+            error.clone()
+        };
+        let dir = data_dir.to_owned();
+        let (profile, session) = key.clone();
+        let saved =
+            tokio::task::spawn_blocking(move || read_record(&dir, profile.as_deref(), &session))
+                .await
+                .map_err(|_| SessionPermissionError::io("permission re-read task failed"))??
+                .ok_or(error)?;
+        if !self.publish_read(key, generation, Some(Ok(saved))) {
+            return Err(SessionPermissionError::io(
+                "permission changed during re-read; retry",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn set(
         &self,
         session_id: SessionKey,
@@ -182,10 +238,10 @@ impl SessionPermissionProfileStore {
     ) {
         self.commit(
             Self::key(&session_id, authorized_profile_id),
-            Some(Ok(StoredSessionPermissionProfile {
+            Some(CachedPermission::Read(Ok(StoredSessionPermissionProfile {
                 selection,
                 approval_policy,
-            })),
+            }))),
         );
     }
 
@@ -197,7 +253,7 @@ impl SessionPermissionProfileStore {
     ) {
         self.commit(
             Self::key(session_id, authorized_profile_id),
-            Some(Err(error)),
+            Some(CachedPermission::Read(Err(error))),
         );
     }
 
@@ -735,6 +791,7 @@ pub fn persist_session_permission(
     state: StoredSessionPermissionProfile,
 ) -> Result<(), SessionPermissionError> {
     let path = permission_record_path(data_dir, profile_id, session_id);
+    let mut replaced = false;
     let result: Result<(), SessionPermissionError> = (|| {
         let parent = path
             .parent()
@@ -765,6 +822,7 @@ pub fn persist_session_permission(
         file.persist(permission_io_path(&path)).map_err(|error| {
             SessionPermissionError::io(format!("replace {}: {error}", path.display()))
         })?;
+        replaced = true;
         #[cfg(unix)]
         {
             let directory = std::fs::File::open(&io_parent).map_err(|error| {
@@ -787,7 +845,19 @@ pub fn persist_session_permission(
             Ok(())
         }
         Err(error) => {
-            session_permission_profiles().poison(session_id, profile_id, error.clone());
+            let failure = if !replaced && error.kind == "session_permission_io" {
+                CachedPermission::FailedWrite {
+                    error: error.clone(),
+                    #[cfg(feature = "api")]
+                    path,
+                }
+            } else {
+                CachedPermission::Read(Err(error.clone()))
+            };
+            session_permission_profiles().commit(
+                SessionPermissionProfileStore::key(session_id, profile_id),
+                Some(failure),
+            );
             Err(error)
         }
     }

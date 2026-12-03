@@ -156,6 +156,19 @@ impl WorkspaceDelivery {
         session: &SessionKey,
         reference: &str,
     ) -> io::Result<DeliverySnapshot> {
+        let bytes = self.snapshot_bytes(workspace, reference, MAX_EDIT_BYTES as u64)?;
+        validate_text(&bytes)?;
+        let revision = self.revision(session, reference, &bytes);
+        Ok(DeliverySnapshot { bytes, revision })
+    }
+
+    /// Read a bounded copy from the file identity recorded at delivery.
+    pub fn snapshot_bytes(
+        &self,
+        workspace: &DeliveryWorkspace,
+        reference: &str,
+        limit: u64,
+    ) -> io::Result<Vec<u8>> {
         use std::io::Read;
         let conflict = || io::Error::other("delivered file or workspace changed");
         if self.workspace != workspace.root
@@ -169,7 +182,6 @@ impl WorkspaceDelivery {
         if self.original_identity != (&before).into() {
             return Err(conflict());
         }
-        let limit = MAX_EDIT_BYTES as u64;
         let oversized = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -194,9 +206,7 @@ impl WorkspaceDelivery {
         {
             return Err(conflict());
         }
-        validate_text(&bytes)?;
-        let revision = self.revision(session, reference, &bytes);
-        Ok(DeliverySnapshot { bytes, revision })
+        Ok(bytes)
     }
 
     fn revision(&self, session: &SessionKey, reference: &str, bytes: &[u8]) -> String {
@@ -222,7 +232,7 @@ impl WorkspaceDelivery {
 
 pub const MAX_EDIT_BYTES: usize = 256 * 1024;
 
-pub fn validate_text(bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn validate_text(bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > MAX_EDIT_BYTES || bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -341,9 +351,21 @@ impl SessionManager {
         reference: &str,
     ) -> Result<Option<WorkspaceDelivery>> {
         Ok(self
+            .committed_delivery_row(key, workspace, reference)
+            .await?
+            .map(|(_, origin)| origin))
+    }
+
+    pub async fn committed_delivery_row(
+        &self,
+        key: &SessionKey,
+        workspace: &DeliveryWorkspace,
+        reference: &str,
+    ) -> Result<Option<(chrono::DateTime<chrono::Utc>, WorkspaceDelivery)>> {
+        Ok(self
             .locked_delivery(key, workspace, reference)
             .await?
-            .map(|(_, receipt)| receipt.origin))
+            .map(|(_, receipt)| (receipt.timestamp, receipt.origin)))
     }
 
     // Keep the lifecycle guard through selection and the save's journal write.

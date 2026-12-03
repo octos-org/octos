@@ -179,29 +179,6 @@ Workspace skills in `.octos/skills/` override built-in skills with the same name
 
 Eight app skills ship as compiled binaries alongside Octos. They are automatically bootstrapped into `.octos/skills/` on gateway startup -- no installation required.
 
-### News Fetch
-
-**Tool:** `news_fetch` | **Always active:** Yes
-
-Fetches headlines and full article content from Google News RSS, Hacker News API, Yahoo News, Substack, and Medium. The agent synthesizes raw data into a formatted digest.
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `categories` | array | all | News categories to fetch |
-| `language` | `"zh"` / `"en"` | `"zh"` | Output language |
-
-Categories: `politics`, `world`, `business`, `technology`, `science`, `entertainment`, `health`, `sports`
-
-**Configuration:**
-
-```
-/config set news_digest.language en
-/config set news_digest.hn_top_stories 50
-/config set news_digest.max_deep_fetch_total 30
-```
-
 ### Deep Search
 
 **Tool:** `deep_search` | **Timeout:** 600 seconds
@@ -243,30 +220,6 @@ Output is saved to `crawl-<hostname>/` with numbered markdown files.
 /config set deep_crawl.max_output_chars 100000
 ```
 
-### Send Email
-
-**Tool:** `send_email`
-
-Sends emails via SMTP or Feishu/Lark Mail API (auto-detected from available environment variables).
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `to` | string | *(required)* | Recipient email address |
-| `subject` | string | *(required)* | Email subject |
-| `body` | string | *(required)* | Email body (plain text or HTML) |
-| `html` | boolean | false | Treat body as HTML |
-| `attachments` | array | none | File attachments (SMTP only) |
-
-**SMTP environment variables:**
-
-```bash
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="465"
-export SMTP_USERNAME="your-email@gmail.com"
-export SMTP_PASSWORD="your-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
-
 ### Weather
 
 **Tools:** `get_weather`, `get_forecast` | **API:** Open-Meteo (free, no key required)
@@ -275,16 +228,6 @@ export SMTP_FROM="your-email@gmail.com"
 |-----------|------|---------|-------------|
 | `city` | string | *(required)* | City name in English |
 | `days` | 1--16 | 7 | Forecast days (forecast only) |
-
-### Clock
-
-**Tool:** `get_time`
-
-Returns current date, time, day of week, and UTC offset for any IANA timezone.
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `timezone` | string | server local | IANA timezone name (e.g., `Asia/Shanghai`, `US/Eastern`) |
 
 ## Platform Skills (ASR/TTS)
 

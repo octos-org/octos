@@ -251,7 +251,6 @@ gateway 的同时写入协调。
 
 ```bash
 octos channels status    # 显示渠道的编译/配置状态
-octos channels login     # WhatsApp 二维码登录
 ```
 
 status 命令会显示一张表格，包含渠道名称、编译状态（特性标志）和配置摘要（环境变量的设置/缺失情况）。

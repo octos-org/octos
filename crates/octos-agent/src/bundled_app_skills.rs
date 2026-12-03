@@ -7,12 +7,6 @@
 /// (dir_name, binary_name, skill_md, manifest_json)
 pub const BUNDLED_APP_SKILLS: &[(&str, &str, &str, &str)] = &[
     (
-        "news",
-        "news_fetch",
-        include_str!("../../app-skills/news/SKILL.md"),
-        include_str!("../../app-skills/news/manifest.json"),
-    ),
-    (
         "deep-search",
         "deep-search",
         include_str!("../../app-skills/deep-search/SKILL.md"),
@@ -23,18 +17,6 @@ pub const BUNDLED_APP_SKILLS: &[(&str, &str, &str, &str)] = &[
         "deep_crawl",
         include_str!("../../app-skills/deep-crawl/SKILL.md"),
         include_str!("../../app-skills/deep-crawl/manifest.json"),
-    ),
-    (
-        "send-email",
-        "send_email",
-        include_str!("../../app-skills/send-email/SKILL.md"),
-        include_str!("../../app-skills/send-email/manifest.json"),
-    ),
-    (
-        "clock",
-        "clock",
-        include_str!("../../app-skills/time/SKILL.md"),
-        include_str!("../../app-skills/time/manifest.json"),
     ),
     (
         "weather",

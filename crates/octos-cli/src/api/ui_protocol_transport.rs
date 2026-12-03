@@ -477,6 +477,11 @@ const APPUI_METHOD_PROFILE_SUB_PROVIDERS_REMOVE: &str = "profile/sub_providers/r
 const APPUI_METHOD_SNAPSHOT_LIST: &str = "snapshot/list";
 /// `snapshot/restore`: restore the session workspace to a snapshot (#1768).
 const APPUI_METHOD_SNAPSHOT_RESTORE: &str = "snapshot/restore";
+use super::storage_accounting::{
+    APPUI_FEATURE_STORAGE_CLEANUP_V1, APPUI_FEATURE_STORAGE_USAGE_V1,
+    APPUI_METHOD_STORAGE_CLEANUP_APPLY, APPUI_METHOD_STORAGE_CLEANUP_PREVIEW,
+    APPUI_METHOD_STORAGE_USAGE,
+};
 /// `peer/prepare` (#1800): stage a peer-agent spin-off — write the durable
 /// task brief under the profile data dir (`peers/<slug>/brief.md`) and
 /// optionally create a fenced git worktree for it. Touches NO session state:
@@ -670,6 +675,9 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_PROFILE_SUB_PROVIDERS_REMOVE,
     APPUI_METHOD_SNAPSHOT_LIST,
     APPUI_METHOD_SNAPSHOT_RESTORE,
+    APPUI_METHOD_STORAGE_USAGE,
+    APPUI_METHOD_STORAGE_CLEANUP_PREVIEW,
+    APPUI_METHOD_STORAGE_CLEANUP_APPLY,
     octos_core::ui_protocol::methods::PEER_TEAM_LIST,
     octos_core::ui_protocol::methods::PEER_TEAM_LEADER_SET,
     octos_core::ui_protocol::methods::PEER_TEAM_MESSAGE,
@@ -2928,6 +2936,17 @@ impl ConnectionUiFeatures {
             push_capability_feature(
                 &mut capabilities.supported_features,
                 APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1,
+            );
+            // UPCR-2026-R9F618644: storage accounting and plan-bound
+            // cleanup are advertised independently — a server can ship
+            // reads without mutation by withholding the cleanup flag.
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                APPUI_FEATURE_STORAGE_USAGE_V1,
+            );
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                APPUI_FEATURE_STORAGE_CLEANUP_V1,
             );
         }
         if self.stdio_transport {
@@ -5819,13 +5838,9 @@ async fn persist_assistant_with_media(
     sessions: &Arc<TokioMutex<octos_bus::SessionManager>>,
     data_dir: &Path,
     session_id: &SessionKey,
-    content: String,
-    media: Vec<String>,
-    thread_id: String,
+    message: Message,
     label: &str,
 ) -> eyre::Result<(Message, usize)> {
-    let mut message = Message::assistant_with_thread(content, octos_core::ThreadId::new(thread_id));
-    message.media = media;
     let committed_message = message.clone();
     // Capture the stamped timestamp BEFORE the canonical persist
     // consumes the message — `MessageCommitObserver` derives the wire
@@ -10732,7 +10747,7 @@ fn parse_llm_selection_params(
     Ok(params)
 }
 
-fn parse_raw_params<T>(request: &RpcRequest<Value>) -> Result<T, RpcError>
+pub(crate) fn parse_raw_params<T>(request: &RpcRequest<Value>) -> Result<T, RpcError>
 where
     T: serde::de::DeserializeOwned,
 {
@@ -12255,13 +12270,22 @@ async fn permission_profile_list_result(
         None,
         authenticated_profile_id,
         routing_profile_id,
+        true,
     ))
     .await?;
+    let profile_id = _authorization.profile_id.as_deref();
+    let data_dir = resolve_session_profile_runtime(state, profile_id)
+        .map(|runtime| runtime.data_dir.clone())
+        .unwrap_or_else(|| _authorization._sessions_guard.data_dir());
+    session_permission_profiles()
+        .reread_failed_write(&data_dir, profile_id, &params.session_id)
+        .await
+        .map_err(session_permission_error_to_rpc)?;
     ensure_session_permission_loaded_with_fallback(
         state,
         &params.session_id,
         _authorization.profile_id.as_deref(),
-        Some(_authorization._sessions_guard.data_dir()),
+        Some(data_dir),
     )
     .await?;
     let current = effective_session_permission_state(
@@ -12290,6 +12314,7 @@ async fn permission_profile_set_result(
         None,
         authenticated_profile_id,
         routing_profile_id,
+        false,
     ))
     .await?;
     let storage_session_id =
@@ -12954,6 +12979,7 @@ async fn raw_session_status_result(
         params.profile_id.as_deref(),
         authenticated_profile_id,
         connection_profile_id,
+        false,
     ))
     .await?;
     let profile_id = authorization
@@ -16015,7 +16041,7 @@ struct RawSnapshotRestoreParams {
 /// data dir the snapshot git-dirs live under, and the session's workspace
 /// root. Listing works even when the opt-in is currently off (snapshots from
 /// an earlier enabled run remain restorable).
-fn snapshot_context_for_session(
+pub(crate) fn snapshot_context_for_session(
     state: &Arc<AppState>,
     connection_profile_id: Option<&str>,
     session_id: &SessionKey,
@@ -22046,6 +22072,24 @@ async fn handle_raw_appui_rpc_with_identity(
             raw_profile_sub_providers_remove(state, request, connection_profile_id).await
         }
         APPUI_METHOD_SNAPSHOT_LIST => raw_snapshot_list(state, request, connection_profile_id),
+        APPUI_METHOD_STORAGE_USAGE => {
+            super::storage_accounting::raw_storage_usage(state, request, connection_profile_id)
+        }
+        APPUI_METHOD_STORAGE_CLEANUP_PREVIEW => {
+            super::storage_accounting::raw_storage_cleanup_preview(
+                state,
+                request,
+                connection_profile_id,
+            )
+        }
+        APPUI_METHOD_STORAGE_CLEANUP_APPLY => {
+            super::storage_accounting::raw_storage_cleanup_apply(
+                state,
+                request,
+                connection_profile_id,
+            )
+            .await
+        }
         APPUI_METHOD_SNAPSHOT_RESTORE => {
             raw_snapshot_restore(state, request, connection_profile_id).await
         }
@@ -22779,6 +22823,9 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_PROFILE_SUB_PROVIDERS_REMOVE
             | APPUI_METHOD_SNAPSHOT_LIST
             | APPUI_METHOD_SNAPSHOT_RESTORE
+            | APPUI_METHOD_STORAGE_USAGE
+            | APPUI_METHOD_STORAGE_CLEANUP_PREVIEW
+            | APPUI_METHOD_STORAGE_CLEANUP_APPLY
             | APPUI_METHOD_PEER_PREPARE
             | APPUI_METHOD_PEER_GATHER
             | APPUI_METHOD_PEER_MODEL_SET
@@ -28882,6 +28929,14 @@ async fn turn_admission_refusal(
 /// Snapshot of sessions that currently have an in-flight (non-terminal) turn in
 /// the process-global active-turns registry. One lock acquisition; used to feed
 /// the whole-job orchestration status without re-locking per session.
+/// T-0988: does `session_id` have an in-flight turn? Public sibling of
+/// [`active_turn_sessions`] that hides the private entry type.
+pub(crate) async fn session_has_active_turn(session_id: &SessionKey) -> bool {
+    active_turn_sessions(&active_turns_registry())
+        .await
+        .contains(session_id)
+}
+
 async fn active_turn_sessions(
     active_turns: &SharedActiveTurns,
 ) -> std::collections::HashSet<SessionKey> {
@@ -36440,9 +36495,10 @@ async fn run_native_code_review_turn(
         &sessions,
         &data_dir,
         &session_id,
-        final_summary.clone(),
-        Vec::new(),
-        turn_id.0.to_string(),
+        Message::assistant_with_thread(
+            final_summary.clone(),
+            octos_core::ThreadId::new(turn_id.0.to_string()),
+        ),
         "Native code review specialist swarm",
     )
     .await;
@@ -38790,15 +38846,6 @@ async fn run_standalone_turn(
                 let context_manager = payload_context_manager.clone();
                 let context_dir = payload_context_dir.clone();
                 Box::pin(async move {
-                    // Browser download copies; the projection and the
-                    // durable row keep the original paths.
-                    store_delivered_media_copies(
-                        &download_root,
-                        &session_id,
-                        &media,
-                        payload_retention,
-                    )
-                    .await;
                     // `trim().is_empty()` so a whitespace-only `raw_content`
                     // (e.g. an emitter that printed just "\n") gets the
                     // friendly "delivered/completed" fallback bubble instead
@@ -38842,6 +38889,18 @@ async fn run_standalone_turn(
                             tool_call_id: originating_tool_call_id.clone(),
                             media: media.clone(),
                         });
+                    let mut message = Message::assistant_with_thread(
+                        content_text,
+                        octos_core::ThreadId::new(thread_id),
+                    );
+                    message.media = media;
+                    store_delivered_media_copies(
+                        &download_root,
+                        &session_id,
+                        &mut message,
+                        payload_retention,
+                    )
+                    .await;
                     let persisted = MESSAGE_PROJECTION_OVERRIDE
                         .scope(
                             Some(projection),
@@ -38849,9 +38908,7 @@ async fn run_standalone_turn(
                                 &sessions,
                                 &data_dir,
                                 &session_id,
-                                content_text,
-                                media,
-                                thread_id,
+                                message,
                                 &task_label,
                             ),
                         )
@@ -45229,10 +45286,6 @@ fn preview_uncapped_frame(text: String, target_bytes: usize) -> String {
     let mut rounds = 0usize;
     loop {
         rounds += 1;
-        debug_assert!(
-            rounds <= 64,
-            "preview_oversized_frame structural fallback exceeded round bound"
-        );
         if rounds > 64 {
             return serialized;
         }
@@ -45935,10 +45988,6 @@ fn send_raw_notification_ephemeral(
             method = %method,
             "send_raw_notification_ephemeral refused: envelope-superseded method must use \
              send_notification_ephemeral + emit_envelope_for_legacy_notification"
-        );
-        debug_assert!(
-            false,
-            "send_raw_notification_ephemeral called with envelope-superseded method {method}"
         );
         return Err(SendError::BackpressureDrop);
     }

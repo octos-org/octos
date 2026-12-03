@@ -70,6 +70,24 @@ pub(crate) async fn resolve_session_transcript_manager(
     state.sessions.clone()
 }
 
+/// Resolve the transcript location for an already-authorized file request.
+/// Cwd sessions keep their fork metadata in the project, while retained
+/// downloads stay in the profile's data dir.
+pub(super) fn bound_session_transcript_root(
+    state: &AppState,
+    profile_id: &str,
+    session_id: &SessionKey,
+) -> Option<PathBuf> {
+    let profile = resolve_session_profile_runtime(state, Some(profile_id))?;
+    let workspace_profile_id = workspace_profile_scope(Some(profile_id), session_id);
+    let hint = session_workspaces().runtime_hint(&workspace_profile_id, session_id);
+    Some(
+        state
+            .session_cache
+            .sessions_root_for_hint(&profile, hint.as_deref()),
+    )
+}
+
 /// Exact canonical mutations must not acknowledge a fallback-store write when
 /// the authoritative profile's SessionRuntime failed to initialize.
 pub(crate) async fn resolve_sessions_for_mutation(

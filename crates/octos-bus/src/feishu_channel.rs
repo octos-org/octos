@@ -30,6 +30,11 @@ use crate::media::{download_media, is_image};
 
 use futures::SinkExt;
 
+mod group_message;
+
+pub use group_message::feishu_group_mention;
+use group_message::provider_id;
+
 /// Token refresh interval (slightly under 2 hours).
 const TOKEN_TTL_SECS: u64 = 7000;
 /// Maximum message IDs to track for dedup.
@@ -766,6 +771,23 @@ impl FeishuChannel {
         );
         channel.base_url = api.to_owned();
         channel
+    }
+
+    pub async fn bot_open_id(&self) -> Result<String> {
+        let response: serde_json::Value = self
+            .http
+            .get(format!("{}/bot/v3/info", self.base_url))
+            .bearer_auth(self.get_token().await?)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        response["bot"]["open_id"]
+            .as_str()
+            .filter(|id| response["code"] == 0 && provider_id(id, "ou_"))
+            .map(str::to_owned)
+            .ok_or_else(|| eyre::eyre!("Feishu bot identity unavailable"))
     }
 
     /// A confirmed message has an id. An explicit refusal returns false and

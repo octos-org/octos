@@ -162,14 +162,6 @@ impl CostAttributionEvent {
         }
     }
 
-    /// Attach optional workflow metadata without forcing callers into
-    /// the full constructor.
-    pub(crate) fn with_workflow(mut self, workflow: Option<String>, phase: Option<String>) -> Self {
-        self.workflow = workflow;
-        self.phase = phase;
-        self
-    }
-
     /// Attach backend / outcome labels so operators can filter the
     /// ledger by dispatch type without re-keying off the
     /// `SubAgentDispatch` event stream.

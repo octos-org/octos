@@ -18,15 +18,10 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
 10. [In-Chat Provider Management](#10-in-chat-provider-management)
 11. [In-Chat Features & Commands](#11-in-chat-features--commands)
 12. [Bundled App Skills](#12-bundled-app-skills)
-    - [News Fetch](#121-news-fetch)
     - [Deep Search](#122-deep-search)
     - [Deep Crawl](#123-deep-crawl)
-    - [Send Email](#124-send-email)
-    - [Clock](#126-clock)
     - [Weather](#127-weather)
-    - [WeChat Bridge](#128-wechat-bridge)
     - [Smart Home](#129-smart-home)
-    - [Harness Starters](#1211-harness-starters)
 13. [Platform Skills (ASR/TTS)](#13-platform-skills-asrtts)
 14. [Custom Skill Installation](#14-custom-skill-installation)
 15. [Configuration Reference](#15-configuration-reference)
@@ -39,7 +34,7 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
 Octos is a Rust-native AI agent platform that runs in three modes:
 
 - **`octos serve`** — Control plane with admin dashboard + ~140 REST endpoints. Manages multiple **profiles** (bot instances), each running as an isolated gateway child process with its own config, memory, sessions, and messaging channels. On first launch with no admin profile, the embedded dashboard runs the **setup wizard**.
-- **`octos gateway`** — A single gateway instance serving messaging channels (Telegram, Discord, DingTalk, Slack, WhatsApp, Matrix, Feishu, Email, WeChat, WeCom, WeCom Bot, QQ Bot, Twilio).
+- **`octos gateway`** — A single gateway instance serving messaging channels (Telegram, Discord, Matrix, Feishu, Email, WeCom, WeCom Bot).
 - **`octos chat`** — Interactive CLI chat for development and testing.
 
 Chat and `octos acp` use the same OUP session runtime as OctosCode, via an
@@ -53,8 +48,8 @@ permissions; structured OUP user questions remain a terminal/OctosCode feature.
 ```
 octos serve (control plane + dashboard, ~140 REST endpoints)
   ├── First-run wizard /api/admin/setup/{state,step,complete,skip}
-  ├── Profile A → gateway process (Telegram, WhatsApp)
-  ├── Profile B → gateway process (Feishu, Slack, Matrix)
+  ├── Profile A → gateway process (Telegram, Discord)
+  ├── Profile B → gateway process (Feishu, Matrix)
   └── Profile C → gateway process (CLI)
        │
        ├── LLM Provider (15 providers via AdaptiveRouter → ProviderChain → RetryProvider)
@@ -228,7 +223,6 @@ Once logged in, the dashboard provides:
 - **Profile Management** — Create, edit, start, stop, restart, and delete profiles
 - **Log Viewer** — Real-time SSE log streaming for each gateway process
 - **Provider Testing** — Test LLM provider/model/API key combinations before deploying
-- **WhatsApp QR** — Scan QR code to link a WhatsApp number
 - **Platform Skills** — Monitor and manage ASR/TTS services; mofa-fm voice-clone registration via the voice_profiles deploy script
 - **Swarm Dispatch** — Inspect running fan-out dispatches, artifacts, and per-dispatch ledger
 - **Pipeline Runs** — Node tree, per-node cost, cancel/restart for in-flight runs
@@ -674,12 +668,6 @@ Tools can be configured at runtime using the `/config` slash command. Settings p
 
 | Tool | Setting | Type | Default | Description |
 |------|---------|------|---------|-------------|
-| `news_digest` | `language` | `"zh"` / `"en"` | `"zh"` | Output language for news digests |
-| `news_digest` | `hn_top_stories` | 5-100 | 30 | Hacker News stories to fetch |
-| `news_digest` | `max_rss_items` | 5-100 | 30 | Items per RSS feed |
-| `news_digest` | `max_deep_fetch_total` | 1-50 | 20 | Total articles to deep-fetch |
-| `news_digest` | `max_source_chars` | 1000-50000 | 12000 | Per-source HTML char limit |
-| `news_digest` | `max_article_chars` | 1000-50000 | 8000 | Per-article content limit |
 | `deep_crawl` | `page_settle_ms` | 500-10000 | 3000 | JS render wait time (ms) |
 | `deep_crawl` | `max_output_chars` | 10000-200000 | 50000 | Output truncation limit |
 | `web_search` | `count` | 1-10 | 5 | Default number of search results |
@@ -694,7 +682,6 @@ Tools can be configured at runtime using the `/config` slash command. Settings p
 /config                              # Show all tool settings
 /config web_search                   # Show web_search settings
 /config set web_search.count 10      # Set default result count to 10
-/config set news_digest.language en  # Switch news digests to English
 /config reset web_search.count       # Reset to default (5)
 ```
 
@@ -801,7 +788,7 @@ Profiles are bot instances managed through the admin dashboard or API. Each prof
 
 1. Click "New Profile" on the dashboard
 2. Fill in: ID (slug), display name, provider, model, API key env var
-3. Add channels (Telegram token, WhatsApp bridge URL, etc.)
+3. Add channels (Telegram token, Feishu app credentials, etc.)
 4. Set system prompt
 5. Click "Create"
 
@@ -1244,72 +1231,8 @@ Check for new issues in the GitHub repo and summarize any urgent ones.
 
 Bundled app skills ship as compiled binaries alongside the `octos` binary. On gateway startup they are written into `<octos_home>/bundled-app-skills/<name>/`, while operator or user customizations are installed into the active profile's `~/.octos/profiles/<profile>/data/skills/` directory so a re-deploy never overwrites them. The full list lives in `BUNDLED_APP_SKILLS` (`crates/octos-agent/src/bundled_app_skills.rs`):
 
-> **Bundled (auto-installed):** news, deep-search, deep-crawl, send-email, time (binary `clock`), weather, smart-home. Plus the platform-skill `voice`.
+> **Bundled (auto-installed):** deep-search, deep-crawl, weather, smart-home. Plus the platform-skill `voice`.
 
-Sections 12.8 (WeChat Bridge) and 12.11 (Harness Starters) below describe **workspace example crates** under `crates/app-skills/` that are *not* in `BUNDLED_APP_SKILLS` — they ship in the source tree as templates / transport helpers, not as auto-installed runtime skills.
-
-### 12.1 News Fetch
-
-**Tool name:** `news_fetch`
-**Always active:** Yes (automatically included in every conversation)
-
-Fetches raw news headlines and full article content from Google News RSS, Hacker News API, Yahoo News, Substack, and Medium. The tool returns raw data — the agent synthesizes it into a formatted digest.
-
-#### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `categories` | array of strings | all | News categories to fetch |
-| `language` | `"zh"` / `"en"` | `"zh"` | Language for the output digest |
-
-**Available categories:** `politics`, `world` / `international`, `business` / `commerce`, `technology` / `tech`, `science`, `entertainment` / `social`, `health`, `sports`
-
-#### Sample Chat Usage
-
-```
-User: Give me today's tech and world news in English
-
-Bot: [uses news_fetch with categories=["tech", "world"], language="en"]
-     📰 Tech News:
-     1. AI startup raises $500M in Series C funding...
-     2. New quantum computing breakthrough at MIT...
-
-     🌍 World News:
-     1. EU passes new digital regulations...
-     ...
-```
-
-```
-User: 请生成今日新闻速递
-
-Bot: [uses news_fetch with language="zh"]
-     📰 今日新闻速递
-
-     🔬 科技:
-     1. OpenAI发布新模型...
-
-     💼 商业:
-     ...
-```
-
-#### Cron Scheduling
-
-```
-User: Schedule a daily news digest at 8am Shanghai time
-
-Bot: [creates cron job]
-     Done! I'll send a news digest every morning at 8:00 AM (Asia/Shanghai).
-```
-
-#### Configuration
-
-```
-/config set news_digest.language en          # English output
-/config set news_digest.hn_top_stories 50    # Fetch 50 HN stories
-/config set news_digest.max_deep_fetch_total 30  # Deep-fetch 30 articles
-```
-
----
 
 ### 12.2 Deep Search
 
@@ -1435,103 +1358,6 @@ Bot: [uses deep_crawl with url="https://docs.example.com", max_depth=4, max_page
 
 ---
 
-### 12.4 Send Email
-
-**Tool name:** `send_email`
-
-Sends emails via SMTP or Feishu/Lark Mail API.
-
-#### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `to` | string | *(required)* | Recipient email address |
-| `subject` | string | *(required)* | Email subject |
-| `body` | string | *(required)* | Email body (plain text or HTML) |
-| `provider` | `"smtp"` / `"feishu"` | auto | Auto-detected from available env vars |
-| `html` | boolean | false | Treat body as HTML |
-| `attachments` | array | none | File attachments (SMTP only) |
-
-#### SMTP Environment Variables
-
-```bash
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="465"
-export SMTP_USERNAME="your-email@gmail.com"
-export SMTP_PASSWORD="your-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
-
-#### Feishu Mail Environment Variables
-
-```bash
-export LARK_APP_ID="cli_..."
-export LARK_APP_SECRET="..."
-export LARK_FROM_ADDRESS="your-feishu-email@company.com"
-# Optional: LARK_REGION="global" for larksuite.com (default: feishu.cn)
-```
-
-#### Sample Chat Usage
-
-```
-User: Send an email to john@example.com with the subject "Meeting Notes"
-      and include today's meeting summary
-
-Bot: [uses send_email tool]
-     Email sent to john@example.com with subject "Meeting Notes".
-```
-
-```
-User: Send an HTML newsletter to newsletter@example.com
-
-Bot: [uses send_email with html=true]
-     Sent HTML email to newsletter@example.com.
-```
-
-```
-User: Email the report.pdf to the team lead
-
-Bot: [uses send_email with attachments=[{path: "/path/to/report.pdf"}]]
-     Sent email with attachment report.pdf to team-lead@example.com.
-```
-
----
-
-### 12.6 Clock
-
-**Tool name:** `get_time`
-**Timeout:** 5 seconds
-**Requires network:** No
-**Context-triggered:** Activated when conversation mentions "time", "clock", "what time", "几点", "现在时间"
-
-Returns current date, time, day of week, and UTC offset for any timezone.
-
-#### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `timezone` | string | server local | IANA timezone name |
-
-**Common timezones:** `UTC`, `US/Eastern`, `US/Central`, `US/Pacific`, `Europe/London`, `Europe/Paris`, `Europe/Stockholm`, `Europe/Berlin`, `Asia/Shanghai`, `Asia/Tokyo`, `Asia/Seoul`, `Asia/Singapore`, `Australia/Sydney`
-
-#### Sample Chat Usage
-
-```
-User: What time is it in Tokyo?
-
-Bot: [uses get_time with timezone="Asia/Tokyo"]
-     It's currently 2:30 PM on Thursday, March 6, 2026 in Tokyo (JST, UTC+9).
-```
-
-```
-User: 现在纽约几点？
-
-Bot: [uses get_time with timezone="US/Eastern"]
-     纽约现在是凌晨12:30，2026年3月6日，星期五 (EST, UTC-5)。
-```
-
----
-
 ### 12.7 Weather
 
 **Tools:** `get_weather`, `get_forecast`
@@ -1588,12 +1414,6 @@ Bot: [uses get_forecast with city="New York, US", days=5]
      Looks like Saturday might have some light rain, but Sunday should be clear!
 ```
 
-### 12.8 WeChat Bridge
-
-**Binary:** `wechat-bridge`
-
-WebSocket bridge for WeChat personal accounts. Connects to the WeChat client via WebSocket and forwards messages to the gateway.
-
 ### 12.9 Smart Home
 
 **Tools:** `smart_home_list_devices`, `smart_home_control_device`
@@ -1632,19 +1452,6 @@ User: 把客厅的灯调暗一点
 Bot: [uses smart_home_control_device with device_id="lamp_1", params={"brightness": 30}]
      Sent to lamp_1: brightness=30
 ```
-
-### 12.11 Harness Starters
-
-Four starter-template skills under `crates/app-skills/harness-starter-{audio, coding, generic, report}/`. Each is a working example of a harnessed skill (with the contract tests, manifest, and SKILL.md) that you can copy and adapt for a custom domain skill:
-
-- `harness-starter-generic` — minimal echo-style harness for any text task
-- `harness-starter-coding` — code-task harness with worktree integration
-- `harness-starter-report` — report-generation harness with artifact production
-- `harness-starter-audio` — audio-task harness with attachment validation
-
-These are intended as templates — the `SKILL.md` for each says "Replace with a real ... when adapting the starter." See [docs/app-skill-dev-guide.md](./app-skill-dev-guide.md) for the full skill development guide.
-
----
 
 ## 13. Platform Skills (ASR/TTS)
 
@@ -1976,7 +1783,7 @@ The tool binary receives JSON input on stdin and outputs JSON on stdout:
 Profile gateways load skills from these directories, in priority order:
 
 1. `~/.octos/profiles/<profile>/data/skills/` (profile-scoped custom skills)
-2. `<octos_home>/bundled-app-skills/` (bundled: news, deep-search, etc.)
+2. `<octos_home>/bundled-app-skills/` (bundled: deep-search, etc.)
 3. `<octos_home>/platform-skills/` (admin-loaded platform skills, such as ASR/TTS)
 
 Standalone project runs can also load `<project>/.octos/plugins/` and
@@ -2266,25 +2073,12 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | **Channels** | |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token |
 | `DISCORD_BOT_TOKEN` | Discord bot token |
-| `DINGTALK_BOT_WEBHOOK` | DingTalk custom robot webhook URL |
-| `DINGTALK_BOT_SECRET` | DingTalk robot signing secret |
-| `SLACK_BOT_TOKEN` | Slack bot token |
-| `SLACK_APP_TOKEN` | Slack app-level token |
 | `FEISHU_APP_ID` | Feishu/Lark app ID |
 | `FEISHU_APP_SECRET` | Feishu/Lark app secret |
 | `WECOM_CORP_ID` | WeCom corp ID |
 | `WECOM_AGENT_SECRET` | WeCom agent secret |
 | `EMAIL_USERNAME` | Email account username |
 | `EMAIL_PASSWORD` | Email account password |
-| **Email (send-email skill)** | |
-| `SMTP_HOST` | SMTP server hostname |
-| `SMTP_PORT` | SMTP server port |
-| `SMTP_USERNAME` | SMTP username |
-| `SMTP_PASSWORD` | SMTP password |
-| `SMTP_FROM` | SMTP from address |
-| `LARK_APP_ID` | Feishu mail app ID |
-| `LARK_APP_SECRET` | Feishu mail app secret |
-| `LARK_FROM_ADDRESS` | Feishu mail from address |
 | **Voice** | |
 | `ASR_API_URL` | Dedicated batch-ASR service base URL; overrides OMiniX for transcription |
 | `OMINIX_API_URL` | OminiX ASR/TTS API URL |
@@ -2332,11 +2126,8 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 │   │                           #  crates/octos-agent/src/bundled_app_skills.rs).
 │   │                           # Re-deploy refreshes this; user edits here are
 │   │                           # overwritten — put customizations under skills/.
-│   ├── news/                   # news_fetch
 │   ├── deep-search/            # multi-step research (plugin protocol v2)
 │   ├── deep-crawl/             # site crawl + synthesis (plugin protocol v2)
-│   ├── send-email/             # SMTP send
-│   ├── time/                   # time / timezone (binary "clock")
 │   ├── weather/                # Open-Meteo weather
 │   ├── smart-home/             # List/control devices via profile bridge
 ├── skills/                     # User-installed custom skills (precedence:
@@ -2352,7 +2143,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
     └── chat_history            # Readline history (CLI)
 ```
 
-> **Not present in the runtime tree:** `harness-starter-{audio,coding,generic,report}` and `wechat-bridge` are workspace-only example/utility crates under `crates/app-skills/`. They build with `cargo build --workspace` but are not part of `BUNDLED_APP_SKILLS`, so the gateway never copies them into `~/.octos/bundled-app-skills/`. Don't expect to find them at runtime — open the source tree if you want the templates.
 
 ---
 

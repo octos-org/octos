@@ -258,7 +258,7 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
             &json!({"cycle":draft,"output":out.join("inspection.json")}),
         )?;
         let inspection = ctx.json(ctx.verify(&result["inspection"]["report"])?)?;
-        let qa = crate::qa::assess(ctx, &result, &spec, &inspection, &Value::Null)?;
+        let qa = crate::qa::assess(ctx, &result, &spec, &inspection)?;
         let qa_path = ctx.write_json(out.join("native-qa.json"), &qa)?;
         result["native_qa"] = json!({"report":ctx.binding(qa_path)?,"status":qa["status"],
             "failed":qa["failed"],"unknown":qa["unknown"],"diagnosis":qa["diagnosis"],"quality_approved":false});
