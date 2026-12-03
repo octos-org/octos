@@ -202,6 +202,51 @@ pub struct FleetKernelStore {
     io_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// Load the rows for a live worker under the caller's write transaction.
+fn current_attempt(
+    children: &impl ReadableTable<&'static str, &'static str>,
+    attempts: &impl ReadableTable<&'static str, &'static str>,
+    fleets: &impl ReadableTable<&'static str, &'static str>,
+    fleet_id: &str,
+    child_id: &str,
+    attempt_id: &str,
+    owner_epoch: u64,
+) -> Result<Option<(FleetChildRecord, Attempt, FleetRecord)>> {
+    fn read<T: serde::de::DeserializeOwned>(
+        table: &impl ReadableTable<&'static str, &'static str>,
+        key: &str,
+    ) -> Result<Option<T>> {
+        match table.get(key)? {
+            Some(row) => decode_row(row.value()),
+            None => Ok(None),
+        }
+    }
+    let Some(child) = read::<FleetChildRecord>(children, &child_key(fleet_id, child_id))? else {
+        return Ok(None);
+    };
+    let Some(attempt) = read::<Attempt>(attempts, &attempt_key(child_id, attempt_id))? else {
+        return Ok(None);
+    };
+    let Some(fleet) = read::<FleetRecord>(fleets, fleet_id)? else {
+        return Ok(None);
+    };
+    if child.fleet_id != fleet_id
+        || child.child_id != child_id
+        || attempt.fleet_id != fleet_id
+        || attempt.child_id != child_id
+        || attempt.attempt_id != attempt_id
+        || fleet.fleet_id != fleet_id
+        || !fleet_is_live(&fleet)
+        || child.current_attempt_id.as_deref() != Some(attempt_id)
+        || attempt.status != AttemptStatus::Running
+        || attempt.generation != fleet.generation
+        || attempt.lease.owner_epoch != owner_epoch
+    {
+        return Ok(None);
+    }
+    Ok(Some((child, attempt, fleet)))
+}
+
 impl FleetKernelStore {
     /// Open (or create) the store under `dir`, creating every table.
     pub async fn open(dir: impl AsRef<Path>) -> Result<Self> {
@@ -1009,64 +1054,20 @@ impl FleetKernelStore {
                 let mut attempts = wtx.open_table(ATTEMPTS)?;
                 let mut outbox = wtx.open_table(OUTBOX)?;
 
-                let ckey = child_key(&fleet_id, &child_id);
-                let akey = attempt_key(&child_id, &attempt_id);
-
-                let Some(cj) = children.get(ckey.as_str())?.map(|g| g.value().to_string()) else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(mut child) = decode_row::<FleetChildRecord>(&cj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(aj) = attempts.get(akey.as_str())?.map(|g| g.value().to_string()) else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(mut attempt) = decode_row::<Attempt>(&aj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(fj) = fleets
-                    .get(fleet_id.as_str())?
-                    .map(|g| g.value().to_string())
+                let Some((mut child, mut attempt, mut fleet)) = current_attempt(
+                    &children,
+                    &attempts,
+                    &fleets,
+                    &fleet_id,
+                    &child_id,
+                    &attempt_id,
+                    owner_epoch,
+                )?
                 else {
                     return Ok(CompleteOutcome::Superseded);
                 };
-                let Some(mut fleet) = decode_row::<FleetRecord>(&fj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-
-                // Identity: every decoded row must own the addressed ids
-                // (P1-4). A mismatch is treated as a superseded/foreign
-                // event, never a cross-fleet mutation.
-                if child.fleet_id != fleet_id
-                    || child.child_id != child_id
-                    || attempt.fleet_id != fleet_id
-                    || attempt.child_id != child_id
-                    || attempt.attempt_id != attempt_id
-                    || fleet.fleet_id != fleet_id
-                {
-                    return Ok(CompleteOutcome::Superseded);
-                }
-
-                // #1973 fix-round — terminal-fleet fence: a worker completing
-                // AFTER `goal_clear` cancelled the fleet must not mutate
-                // terminal history, settle budget, or append a `ChildDone`
-                // wake (the goal that owned the keeper is gone). The still-
-                // live attempt + its reservation are settled by `reconcile`'s
-                // terminal-fleet release at the next boot.
-                if !fleet_is_live(&fleet) {
-                    return Ok(CompleteOutcome::Superseded);
-                }
-
-                // Four-part predicate — attempt-id fences effects,
-                // generation fences acceptance, the lease token proves
-                // the completer holds the current grant.
-                let is_current = child.current_attempt_id.as_deref() == Some(attempt_id.as_str());
-                let is_running = attempt.status == AttemptStatus::Running;
-                let gen_ok = attempt.generation == fleet.generation;
-                let lease_ok = attempt.lease.owner_epoch == owner_epoch;
-                if !(is_current && is_running && gen_ok && lease_ok) {
-                    return Ok(CompleteOutcome::Superseded);
-                }
+                let ckey = child_key(&fleet_id, &child_id);
+                let akey = attempt_key(&child_id, &attempt_id);
 
                 // ---- passes: settle terminal state + budget + outbox ----
                 let reserved = attempt.reserved_tokens;
@@ -1187,59 +1188,20 @@ impl FleetKernelStore {
                 let mut attempts = wtx.open_table(ATTEMPTS)?;
                 let mut outbox = wtx.open_table(OUTBOX)?;
 
-                let ckey = child_key(&fleet_id, &child_id);
-                let akey = attempt_key(&child_id, &attempt_id);
-
-                let Some(cj) = children.get(ckey.as_str())?.map(|g| g.value().to_string()) else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(mut child) = decode_row::<FleetChildRecord>(&cj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(aj) = attempts.get(akey.as_str())?.map(|g| g.value().to_string()) else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(mut attempt) = decode_row::<Attempt>(&aj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(fj) = fleets
-                    .get(fleet_id.as_str())?
-                    .map(|g| g.value().to_string())
+                let Some((mut child, mut attempt, mut fleet)) = current_attempt(
+                    &children,
+                    &attempts,
+                    &fleets,
+                    &fleet_id,
+                    &child_id,
+                    &attempt_id,
+                    owner_epoch,
+                )?
                 else {
                     return Ok(CompleteOutcome::Superseded);
                 };
-                let Some(mut fleet) = decode_row::<FleetRecord>(&fj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-
-                // Identity: every decoded row must own the addressed ids (P1-4).
-                if child.fleet_id != fleet_id
-                    || child.child_id != child_id
-                    || attempt.fleet_id != fleet_id
-                    || attempt.child_id != child_id
-                    || attempt.attempt_id != attempt_id
-                    || fleet.fleet_id != fleet_id
-                {
-                    return Ok(CompleteOutcome::Superseded);
-                }
-
-                // #1973 fix-round — terminal-fleet fence, same as
-                // `complete_child`: an escalation yielded after `goal_clear`
-                // cancelled the fleet must not mutate its rows or append a
-                // `ChildDone` wake (no keeper exists to decide it).
-                if !fleet_is_live(&fleet) {
-                    return Ok(CompleteOutcome::Superseded);
-                }
-
-                // Same four-part predicate as `complete_child` — a stale / late
-                // / superseded attempt cannot escalate.
-                let is_current = child.current_attempt_id.as_deref() == Some(attempt_id.as_str());
-                let is_running = attempt.status == AttemptStatus::Running;
-                let gen_ok = attempt.generation == fleet.generation;
-                let lease_ok = attempt.lease.owner_epoch == owner_epoch;
-                if !(is_current && is_running && gen_ok && lease_ok) {
-                    return Ok(CompleteOutcome::Superseded);
-                }
+                let ckey = child_key(&fleet_id, &child_id);
+                let akey = attempt_key(&child_id, &attempt_id);
 
                 // ---- passes: settle REAL tokens + Blocked (non-terminal) ----
                 let reserved = attempt.reserved_tokens;
