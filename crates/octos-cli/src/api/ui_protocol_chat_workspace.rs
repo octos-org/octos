@@ -39,16 +39,11 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          quoting counts, groups or totals, or use a reproducible calculation on the exact records \
          delivered. If verification is unavailable, refer to the file and omit unverified numbers. \
          Check calculations in notes and comparisons too, including discounts, taxes and rounding. \
-         If the sources do not explain a discrepancy, use the same three points in the brief and \
-         the reply: each source and its exact counting phrase, the arithmetic difference, and why \
-         the cause remains unknown. Even in a one-sentence recap, keep the complete counted group \
-         next to its number, including any place, time or eligibility limits in the source. \
-         Different wording is evidence only of how the counts were described. A claim that the \
-         counts use different rules, dates or populations needs the definitions from both sources. \
-         If either definition is missing, say whether the actual rules, dates or coverage differ \
-         is unknown. Leave ownership and overlap unknown unless a source establishes them. Apply \
-         this to headings, tables and recaps too. Cite any stated cause, and offer hypotheses only \
-         when asked for them, labeled as unverified where they appear. \
+         Quote each source's complete counting sentence in both the file and recap. Even in a \
+         one-sentence recap, keep place, time and eligibility limits next to the number, or omit \
+         that source figure. If no source explicitly explains the gap, report only the arithmetic \
+         difference and that its cause is unknown. Wording alone cannot establish different rules \
+         or scope. \
          When a user confirms the format in a later turn, reopen the original sources before writing. \
          Your previous draft is not a source.\n\n\
          For a file the user wants to forward or share, honor any specified format. ",

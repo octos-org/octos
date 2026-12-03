@@ -55,14 +55,6 @@ impl Tool for ChatOffice {
             "Chat workspace binding changed"
         );
         let input: office::OfficeInput = serde_json::from_value(args.clone())?;
-        let before_attaching = if matches!(&input, office::OfficeInput::Docx(_)) {
-            "For a brief comparing sources, check the draft before attaching it. Reuse each source's \
-             exact counting phrase. If the material only shows different wording, revise any claim \
-             that the counting rules, dates or populations differ. If no source gives a cause, say \
-             it is unknown. Attach the corrected version. "
-        } else {
-            ""
-        };
         let output = match &input {
             office::OfficeInput::Docx(doc) => {
                 ensure!(
@@ -107,7 +99,7 @@ impl Tool for ChatOffice {
         .await??;
         Ok(ToolResult {
             output: format!(
-                "Created {}. {before_attaching}Use send_file to attach it to this chat.",
+                "Created {}. Use send_file to attach it to this chat.",
                 path.file_name().unwrap().to_string_lossy()
             ),
             file_modified: Some(path),
