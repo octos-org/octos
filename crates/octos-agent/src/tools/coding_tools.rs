@@ -305,6 +305,11 @@ struct ExecCommandInput {
     tty: Option<bool>,
 }
 
+enum ForegroundOutput {
+    Exec { max_output_tokens: Option<usize> },
+    Bash,
+}
+
 pub struct ExecCommandTool {
     /// #28d — bash file-writes knob (shared judge/escape-hatch; see
     /// `super::shell`), loaded ONCE at construction.
@@ -427,7 +432,16 @@ impl Tool for ExecCommandTool {
             super::turn_write::unsupported(ctx);
             self.spawn_session(command, cwd, input).await
         } else {
-            self.run_to_completion(ctx, command, cwd, input).await
+            self.run_to_completion(
+                ctx,
+                command,
+                cwd,
+                exec_timeout_secs(input.timeout_secs),
+                ForegroundOutput::Exec {
+                    max_output_tokens: input.max_output_tokens,
+                },
+            )
+            .await
         }
     }
 }
@@ -438,13 +452,17 @@ impl ExecCommandTool {
         ctx: &ToolContext,
         command: String,
         cwd: PathBuf,
-        input: ExecCommandInput,
+        timeout_secs: u64,
+        output_mode: ForegroundOutput,
     ) -> Result<ToolResult> {
-        let timeout_secs = exec_timeout_secs(input.timeout_secs);
+        let max_output_tokens = match output_mode {
+            ForegroundOutput::Exec { max_output_tokens } => max_output_tokens,
+            ForegroundOutput::Bash => None,
+        };
         // #28d — deny knob on the CODING bash path: same heuristic judge
         // and escape hatch as ShellTool (single shared implementation in
         // `super::shell`), loaded at construction. A refusal happens BEFORE
-        // any spawn/approval/snapshot.
+        // any spawn or snapshot.
         if self.bash_file_writes == BashFileWrites::Deny
             && !super::shell::command_allows_write_explicitly(&command)
             && super::shell::command_looks_like_file_write(&command)
@@ -492,7 +510,7 @@ impl ExecCommandTool {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         // Put the child in its own process group so the timeout path can
         // signal the WHOLE tree (wrapper shell + grandchildren) with a
-        // negative-PID kill — mirrors the `bash` tool path. Without this the
+        // negative-PID kill. Without this the
         // negative-PID kill targets a group the child was never placed in, so
         // a backgrounded `sleep` survives the timeout and can mutate the
         // workspace after the tool has reported failure.
@@ -530,7 +548,8 @@ impl ExecCommandTool {
                 if text.is_empty() {
                     text.push_str("(no output)");
                 }
-                text.push_str(&format!("\n\nExit code: {}", output.code().unwrap_or(-1)));
+                let exit_code = output.code().unwrap_or(-1);
+                text.push_str(&format!("\n\nExit code: {exit_code}"));
                 // #28c — file-change receipt on the coding-session exec
                 // path too (same shared 28a module; same five acceptance
                 // semantics as ShellTool / BashTool).
@@ -560,15 +579,20 @@ impl ExecCommandTool {
                 // Scan the retained tail before the final budget cut; earlier
                 // diagnostics remain available through the full log.
                 let hint = sandbox_denial_hint(!self.sandbox.is_noop(), output.success(), &text);
-                let max = MAX_CAPTURE_BYTES;
-                let mut out = truncate_output(text, max);
+                let mut out = truncate_output(text, MAX_CAPTURE_BYTES);
                 if let Some(hint) = hint {
                     out.push_str(hint);
                 }
+                let text = view.apply_token_budget(out, max_output_tokens);
+                let mut metadata = view.metadata();
+                if matches!(output_mode, ForegroundOutput::Bash) {
+                    metadata["codex_tool"] = json!("bash");
+                    metadata["exit_code"] = json!(exit_code);
+                }
                 Ok(ToolResult {
-                    output: view.apply_token_budget(out, input.max_output_tokens),
+                    output: text,
                     success: output.success(),
-                    structured_metadata: Some(view.metadata()),
+                    structured_metadata: Some(metadata),
                     ..Default::default()
                 })
             }
@@ -580,7 +604,7 @@ impl ExecCommandTool {
                     view.render(MAX_CAPTURE_BYTES - 2048)
                 );
                 Ok(ToolResult {
-                    output: view.apply_token_budget(text, input.max_output_tokens),
+                    output: view.apply_token_budget(text, max_output_tokens),
                     success: false,
                     structured_metadata: Some(view.metadata()),
                     ..Default::default()
@@ -590,8 +614,7 @@ impl ExecCommandTool {
                 // Dropping the wait future does NOT kill a tokio child, so
                 // the wrapper shell and any grandchildren keep running. Kill
                 // the whole process group/tree (SIGTERM → 500ms grace →
-                // SIGKILL on Unix, `taskkill /F /T` on Windows) — the same
-                // helper the `bash` tool uses.
+                // SIGKILL on Unix, `taskkill /F /T` on Windows).
                 kill_timed_out_child(child_pid).await;
                 let mut view = capture.view(false);
                 let text = format!(
@@ -600,7 +623,7 @@ impl ExecCommandTool {
                     view.path.display()
                 );
                 Ok(ToolResult {
-                    output: view.apply_token_budget(text, input.max_output_tokens),
+                    output: view.apply_token_budget(text, max_output_tokens),
                     structured_metadata: Some(view.metadata()),
                     success: false,
                     ..Default::default()
@@ -1154,7 +1177,7 @@ fn normalize_spawn_agent_args_with_role(
     // `group:*` identifiers. Those raw group entries would then fail
     // `ensure_subagent_tools_available` (it does exact-name lookup).
     // Pre-populating the inline `allowed_tools` with
-    // `to_spawn_compatible_allow()` short-circuits the fallback so the
+    // `spawn_compatible_allow()` short-circuits the fallback so the
     // wire payload only carries names the child's `with_builtins`
     // registry actually has.
     //
@@ -1200,14 +1223,14 @@ fn normalize_spawn_agent_args_with_role(
             // `save_memory` / `spawn` — none of which `with_builtins`
             // registers — so every default role-based spawn failed
             // `SpawnTool::ensure_subagent_tools_available` before the
-            // child could run. `to_spawn_compatible_allow` returns
+            // child could run. `spawn_compatible_allow` returns
             // the intersection of the role's expansion with the
             // builtin set.
             out.insert(
                 "allowed_tools".to_string(),
                 Value::Array(
                     template
-                        .to_spawn_compatible_allow()
+                        .spawn_compatible_allow()
                         .into_iter()
                         .map(Value::String)
                         .collect(),
@@ -2007,9 +2030,6 @@ simple_codex_tool!(
 // first-call round trip without changing the underlying capability set.
 // ---------------------------------------------------------------------------
 
-const DEFAULT_BASH_TIMEOUT_SECS: u64 = 120;
-const MAX_BASH_TIMEOUT_SECS: u64 = 600;
-
 #[derive(Debug, Deserialize)]
 struct BashInput {
     #[serde(default)]
@@ -2031,50 +2051,7 @@ struct BashInput {
 /// `shell` so a deny in one path denies in all three; the bash schema
 /// is intentionally minimal (`cmd` + optional `timeout_ms`) to keep the
 /// surface area visible to the model small.
-pub(crate) struct BashTool {
-    base_dir: PathBuf,
-    filesystem_scope: FilesystemScope,
-    policy: Arc<dyn CommandPolicy>,
-    approval_policy: ApprovalPolicy,
-    sandbox: Arc<dyn Sandbox>,
-    /// #28d — the bash-file-writes knob, loaded ONCE at construction from
-    /// the session's ToolPolicy (never re-read per call). Shared
-    /// judge/escape-hatch with ShellTool — see `super::shell`.
-    bash_file_writes: BashFileWrites,
-}
-
-impl BashTool {
-    pub fn new(base_dir: impl Into<PathBuf>, sandbox: Arc<dyn Sandbox>) -> Self {
-        Self {
-            base_dir: base_dir.into(),
-            filesystem_scope: FilesystemScope::Workspace,
-            policy: Arc::new(crate::policy::SafePolicy::default()),
-            approval_policy: ApprovalPolicy::Ask,
-            sandbox,
-            bash_file_writes: BashFileWrites::default(),
-        }
-    }
-
-    /// #28d — set the bash file-writes knob (defaults to `allow`).
-    pub(crate) fn with_bash_file_writes(mut self, mode: BashFileWrites) -> Self {
-        self.bash_file_writes = mode;
-        self
-    }
-    pub fn with_filesystem_scope(mut self, filesystem_scope: FilesystemScope) -> Self {
-        self.filesystem_scope = filesystem_scope;
-        self
-    }
-
-    pub fn with_policy(mut self, policy: Arc<dyn CommandPolicy>) -> Self {
-        self.policy = policy;
-        self
-    }
-
-    pub fn with_approval_policy(mut self, approval_policy: ApprovalPolicy) -> Self {
-        self.approval_policy = approval_policy;
-        self
-    }
-}
+pub(super) struct BashTool(pub(super) Arc<ExecCommandTool>);
 
 #[async_trait]
 impl Tool for BashTool {
@@ -2111,7 +2088,7 @@ impl Tool for BashTool {
                 "timeout_ms": {
                     "type": "integer",
                     "minimum": 1000,
-                    "maximum": MAX_BASH_TIMEOUT_SECS * 1000,
+                    "maximum": MAX_EXEC_TIMEOUT_SECS * 1000,
                     "description": "Optional timeout in milliseconds (default 120000)"
                 },
                 "workdir": {
@@ -2130,7 +2107,7 @@ impl Tool for BashTool {
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
         let input: BashInput =
             serde_json::from_value(args.clone()).wrap_err("invalid bash tool input")?;
-        let Some(command) = input.cmd.clone().or_else(|| input.command.clone()) else {
+        let Some(command) = input.cmd.or(input.command) else {
             return Ok(ToolResult {
                 output: "bash requires `cmd`".to_string(),
                 success: false,
@@ -2138,9 +2115,9 @@ impl Tool for BashTool {
             });
         };
         let cwd = match resolve_optional_workdir(
-            &self.base_dir,
+            &self.0.base_dir,
             input.workdir.as_deref(),
-            self.filesystem_scope,
+            self.0.filesystem_scope,
         ) {
             Ok(cwd) => cwd,
             Err(output) => {
@@ -2156,192 +2133,23 @@ impl Tool for BashTool {
             self.name(),
             &command,
             &cwd,
-            &self.policy,
-            self.approval_policy,
+            &self.0.policy,
+            self.0.approval_policy,
         )
         .await
         {
             return Ok(result);
         }
 
-        let timeout_secs = input
-            .timeout_ms
-            .map(|ms| ms.div_ceil(1000))
-            .unwrap_or(DEFAULT_BASH_TIMEOUT_SECS)
-            .clamp(1, MAX_BASH_TIMEOUT_SECS);
-
-        // #28d — deny knob on the CODING bash path: same heuristic judge
-        // and escape hatch as ShellTool (single shared implementation in
-        // `super::shell`), loaded at construction. A refusal happens BEFORE
-        // any spawn/snapshot.
-        if self.bash_file_writes == BashFileWrites::Deny
-            && !super::shell::command_allows_write_explicitly(&command)
-            && super::shell::command_looks_like_file_write(&command)
-        {
-            return Ok(ToolResult {
-                output: "Command refused by tool_policy.bash_file_writes=deny (it looks like a \
-                         file-writing shell command). Use the edit_file / diff_edit tools for \
-                         code changes instead. If this refusal is a false positive, append the \
-                         comment `# octos:allow-write` to the command line to run it \
-                         explicitly. Command: "
-                    .to_owned()
-                    + &command,
-                success: false,
-                ..Default::default()
-            });
-        }
-
-        // #28c-r1 — receipt snapshot root: a leading literal `cd X &&`
-        // prefix (the coding-session idiom) makes X the root; otherwise the
-        // session workdir. Prevents the false `files_changed: 0` on writes
-        // outside the workspace root (outer-loop live verdict).
-        let (snapshot_root, receipt_scope) = receipt_scope_root(&cwd, &command);
-        // #28c — BEFORE snapshot for the file-change receipt, reusing the
-        // SAME shared 28a module as ShellTool. `None` on non-git/fail-open
-        // omits the receipt.
-        // Fail closed on an unhonorable sandbox config BEFORE spawning
-        // anything: the typed refusal (model-facing Display — operator
-        // remediation stays in the logs) IS the tool result. The wrap-level
-        // refusal command would also fail, but a background command discards
-        // its stderr, and the model deserves the full refusal text, not a
-        // truncated stderr line.
-        if let Some(refusal) = self.sandbox.refusal() {
-            return Ok(ToolResult {
-                output: refusal.to_string(),
-                success: false,
-                ..Default::default()
-            });
-        }
-
-        let dirty_before =
-            super::turn_write::snapshot_command_paths(ctx, self.sandbox.as_ref(), &snapshot_root)
-                .await;
-        let mut cmd =
-            super::turn_write::shell_inspection(ctx, self.sandbox.as_ref(), &command, &cwd)
-                .unwrap_or_else(|| self.sandbox.wrap_command(&command, &cwd));
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        // codex review (#1172) P2 (follow-up): put the child in its own
-        // process group BEFORE spawn so the negative-PID kill below
-        // reaches every grandchild it forked. Without this, a command
-        // like `bash(cmd="(sleep 60; touch late) & wait", timeout_ms=1000)`
-        // would leave the backgrounded `sleep` alive in the original
-        // process group and the timeout cleanup would only kill the
-        // wrapper shell. `process_group(0)` is the Unix-only knob; on
-        // Windows job objects would be the analogue but `taskkill /F /T`
-        // already walks the process tree.
-        #[cfg(unix)]
-        cmd.process_group(0);
-        sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
-        let capture = CommandOutput::new(&self.base_dir)?;
-        let child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                return Ok(ToolResult {
-                    output: format!("Failed to execute command: {error}"),
-                    success: false,
-                    ..Default::default()
-                });
-            }
-        };
-        // codex review (#1172) P2: `tokio::process::Child` does NOT
-        // kill the underlying process on drop, so a `timeout()` that
-        // expires would leave the shell running and able to mutate
-        // the workspace later. Save the PID before `wait_with_capture`
-        // takes ownership of the child, then on timeout send
-        // SIGTERM -> brief grace -> SIGKILL (Unix) or `taskkill /F /T`
-        // (Windows). Mirrors `ShellTool`'s kill-on-timeout path.
-        let child_pid = child.id();
-        // Armed for the whole wait: a dropped future (user interrupt ->
-        // `agent_task.abort()`) reaches neither arm below. See `ChildGroupGuard`.
-        let mut group_guard = ChildGroupGuard::new(child_pid);
-        let waited = timeout(
-            Duration::from_secs(timeout_secs),
-            wait_with_capture(child, capture.clone()),
-        )
-        .await;
-        group_guard.disarm();
-        match waited {
-            Ok(Ok(output)) => {
-                let mut view = capture.view(false);
-                let mut text = view.render(MAX_CAPTURE_BYTES - 2048);
-                if text.is_empty() {
-                    text.push_str("(no output)");
-                }
-                let exit_code = output.code().unwrap_or(-1);
-                text.push_str(&format!("\n\nExit code: {exit_code}"));
-                // #28c — file-change receipt appended ONCE to THIS result's
-                // tail (28a semantics: prompt-cache stable, never a system
-                // prompt / history rewrite). Non-git fail-open ⇒ None ⇒
-                // omitted (acceptance ④ of the 28a set).
-                if let Some(receipt) = super::shell::diff_to_receipt(
-                    ctx,
-                    dirty_before,
-                    super::turn_write::snapshot_command_paths(
-                        ctx,
-                        self.sandbox.as_ref(),
-                        &snapshot_root,
-                    )
-                    .await,
-                ) {
-                    text.push_str(&receipt);
-                    text.push_str(&format!("\nscope: {receipt_scope}"));
-                    // #28d — warn knob: nudge ONLY when files actually
-                    // changed (same after-snapshot as the receipt; no
-                    // second scan). Zero behavior under `allow`.
-                    if self.bash_file_writes == BashFileWrites::Warn
-                        && !receipt.trim_end().ends_with("files_changed: 0")
-                    {
-                        text.push_str(
-                            "\nnote: prefer the edit_file / diff_edit tools for code changes (tool_policy.bash_file_writes=warn)",
-                        );
-                    }
-                }
-                // Scan BEFORE truncation, append AFTER — see run_to_completion.
-                let hint = sandbox_denial_hint(!self.sandbox.is_noop(), output.success(), &text);
-                let mut out = truncate_output(text, MAX_CAPTURE_BYTES);
-                if let Some(hint) = hint {
-                    out.push_str(hint);
-                }
-                Ok(ToolResult {
-                    output: out,
-                    success: output.success(),
-                    structured_metadata: Some({
-                        let mut metadata = view.metadata();
-                        metadata["codex_tool"] = json!("bash");
-                        metadata["exit_code"] = json!(exit_code);
-                        metadata
-                    }),
-                    ..Default::default()
-                })
-            }
-            Ok(Err(error)) => {
-                capture.record_error(&error);
-                let mut view = capture.view(false);
-                Ok(ToolResult {
-                    output: format!(
-                        "Failed to execute command: {error}\n{}",
-                        view.render(MAX_CAPTURE_BYTES - 2048)
-                    ),
-                    success: false,
-                    structured_metadata: Some(view.metadata()),
-                    ..Default::default()
-                })
-            }
-            Err(_) => {
-                kill_timed_out_child(child_pid).await;
-                let mut view = capture.view(false);
-                Ok(ToolResult {
-                    output: format!(
-                        "Command timed out after {timeout_secs} seconds\n{}\nFull output: {}",
-                        view.render(MAX_CAPTURE_BYTES - 2048),
-                        view.path.display()
-                    ),
-                    structured_metadata: Some(view.metadata()),
-                    success: false,
-                    ..Default::default()
-                })
-            }
-        }
+        self.0
+            .run_to_completion(
+                ctx,
+                command,
+                cwd,
+                exec_timeout_secs(input.timeout_ms.map(|ms| ms.div_ceil(1000))),
+                ForegroundOutput::Bash,
+            )
+            .await
     }
 }
 
@@ -2741,7 +2549,7 @@ impl Tool for DelegateAliasTool {
         // (a slice containing `group:*` identifiers) inside `spawn_args`.
         // The downstream `spawn_agent` boundary treats any non-empty
         // `allowed_tools` array as an inline override and SKIPS the
-        // `to_spawn_compatible_allow()` expansion, so the raw group
+        // `spawn_compatible_allow()` expansion, so the raw group
         // entries reached the native `SpawnTool::ensure_subagent_tools_available`
         // check and every `delegate({"role": <runtime/read-only role>})`
         // call failed with "required tool not available: group:search".
@@ -2753,7 +2561,7 @@ impl Tool for DelegateAliasTool {
             "label": format!("delegate-{}", template.name),
             "mode": "background",
             "role": template.name,
-            "allowed_tools": template.to_spawn_compatible_allow(),
+            "allowed_tools": template.spawn_compatible_allow(),
             "owned_paths": input.owned_paths,
         });
 

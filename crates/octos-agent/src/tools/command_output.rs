@@ -20,7 +20,6 @@ struct State {
     total: u64,
     cursor: u64,
     error: Option<String>,
-    finished: bool,
 }
 
 pub(crate) struct OutputView {
@@ -65,23 +64,16 @@ impl CommandOutput {
             total: 0,
             cursor: 0,
             error: None,
-            finished: false,
         }))))
     }
 
     pub fn append(&self, bytes: &[u8]) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.finished {
-            return;
-        }
-        if state.error.is_none() {
-            if let Err(e) = state
-                .file
-                .as_mut()
-                .expect("unfinished capture owns file")
-                .write_all(bytes)
-            {
-                state.error = Some(e.to_string());
+        let State { file, error, .. } = &mut *state;
+        let Some(file) = file else { return };
+        if error.is_none() {
+            if let Err(e) = file.write_all(bytes) {
+                *error = Some(e.to_string());
             }
         }
         state.total = state.total.saturating_add(bytes.len() as u64);
@@ -108,7 +100,6 @@ impl CommandOutput {
     pub fn finish(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.file.take();
-        state.finished = true;
     }
 
     /// Atomically consumes the available byte range for incremental polling.
@@ -128,7 +119,7 @@ impl CommandOutput {
         let mut to = s.total;
         // A pipe read may end in the middle of a character. Leave those bytes
         // for the next poll rather than emitting a replacement twice.
-        if incremental && !s.finished {
+        if incremental && s.file.is_some() {
             if let Err(e) = std::str::from_utf8(bytes) {
                 if e.error_len().is_none() {
                     to -= (bytes.len() - e.valid_up_to()) as u64;
@@ -174,7 +165,7 @@ impl OutputView {
     pub fn render(&mut self, max_bytes: usize) -> String {
         let cap = max_bytes.max(1);
         self.truncated |= self.text.len() > cap;
-        if !self.truncated && self.text.len() <= cap && self.error.is_none() {
+        if !self.truncated && self.error.is_none() {
             return self.text.clone();
         }
         let footer = format!(
