@@ -57,6 +57,7 @@ pub mod cache;
 mod chat_office;
 pub(crate) mod chat_workspace;
 pub mod execution_environment;
+pub mod gateway_spend;
 pub(crate) mod host_scope;
 pub mod launch;
 #[cfg(feature = "api")]

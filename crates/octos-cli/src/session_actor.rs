@@ -3267,6 +3267,7 @@ pub struct ActorFactory {
     pub data_dir: std::path::PathBuf,
     /// Durable per-profile usage ledger for completed LLM runs.
     pub usage_ledger: Option<Arc<PersistentUsageLedger>>,
+    pub spend: Option<Arc<crate::runtime::gateway_spend::GatewaySpend>>,
     pub out_tx: mpsc::Sender<OutboundMessage>,
     pub spawn_inbound_tx: mpsc::Sender<InboundMessage>,
     pub cron_service: Option<Arc<octos_bus::CronService>>,
@@ -4531,6 +4532,7 @@ impl ActorFactory {
             user_status_config,
             data_dir: self.data_dir.clone(),
             usage_ledger: self.usage_ledger.clone(),
+            spend: self.spend.clone(),
             session_usage,
             max_history: self.max_history.clone(),
             idle_timeout: self.idle_timeout,
@@ -4946,6 +4948,7 @@ struct SessionActor {
     /// Durable per-profile usage ledger. `None` only in tests or if startup
     /// deliberately omitted usage accounting.
     usage_ledger: Option<Arc<PersistentUsageLedger>>,
+    spend: Option<Arc<crate::runtime::gateway_spend::GatewaySpend>>,
     /// Session-cumulative usage base shared with the agent (see the
     /// `octos_agent::session_usage` module docs). Seeded from
     /// `usage_ledger` at run() start so it survives the runtime-cache
@@ -5163,6 +5166,20 @@ async fn record_run_usage(
 }
 
 impl SessionActor {
+    fn spend_for_turn(
+        &self,
+        message: Option<&str>,
+    ) -> Option<(Arc<crate::runtime::model_spend::TurnSpend>, u64)> {
+        self.spend.as_ref().map(|spend| {
+            spend.turn(
+                &self.usage_profile_id,
+                &self.data_dir,
+                &self.session_key,
+                message,
+            )
+        })
+    }
+
     async fn record_usage_event(&self, response: &ConversationResponse, run_id: Option<&str>) {
         record_run_usage(
             &self.session_usage,
@@ -8049,6 +8066,7 @@ impl SessionActor {
         // this stamp the gateway's failover surfacing would never fire.
         let router_session_id = self.session_key.to_string();
         let router_turn_id = client_message_id.clone();
+        let billing = self.spend_for_turn(client_message_id.as_deref());
         // RFC-3 (#1292): resolve the session's topic to a capability
         // lane (slides/code/research/etc. → InstructionStrong /
         // CodeCapable / etc.) and pass it to the AdaptiveRouter via
@@ -8081,7 +8099,8 @@ impl SessionActor {
                 },
                 octos_llm::with_lane_context(
                     lane_ctx,
-                    tokio::time::timeout(
+                    crate::runtime::model_spend::run_with_timeout(
+                        billing,
                         session_timeout,
                         agent.process_message_tracked_with_attachments(
                             &content,
@@ -8585,6 +8604,7 @@ impl SessionActor {
         let user_workspace = self.user_workspace.clone();
         let data_dir = self.data_dir.clone();
         let overflow_client_message_id = inbound_client_message_id(msg);
+        let billing = self.spend_for_turn(overflow_client_message_id.as_deref());
         // codex #1632 P2: overflow runs consume real tokens but never
         // reached `record_usage_event` (they run detached from the actor),
         // so both the live session-usage base and the durable ledger
@@ -8724,7 +8744,8 @@ impl SessionActor {
                             session_id: Some(router_ctx_session),
                             turn_id: router_ctx_turn,
                         },
-                        tokio::time::timeout(
+                        crate::runtime::model_spend::run_with_timeout(
+                            billing,
                             session_timeout,
                             agent.process_message_tracked(&content, &history, vec![], &tracker),
                         ),
@@ -9181,7 +9202,8 @@ impl SessionActor {
                 session_id: Some(self.session_key.to_string()),
                 turn_id: client_message_id.clone(),
             },
-            tokio::time::timeout(
+            crate::runtime::model_spend::run_with_timeout(
+                self.spend_for_turn(client_message_id.as_deref()),
                 self.session_timeout,
                 self.agent.process_message_tracked_with_attachments(
                     &inbound.content,
