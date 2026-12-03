@@ -298,6 +298,8 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
         );
         crate::review_reuse::merge(&mut observations, &reuse)?;
     }
+    let plan = crate::review_routes::load_plan(ctx)?;
+    let permitted = crate::review_routes::permitted(ctx)?;
     if pack["relations"].is_object() {
         let report = ctx.json(ctx.verify(&pack["relations"])?)?;
         let signals: Vec<_> = report["pages"]
@@ -307,24 +309,11 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
             .flat_map(|p| p["signals"].as_array().into_iter().flatten())
             .cloned()
             .collect();
-        crate::relations::validate_responses_with_route(
-            &signals,
-            &observations,
-            crate::review_routes::permitted(ctx)?,
-        )?;
+        crate::relations::validate_responses_with_route(&signals, &observations, permitted)?;
     }
     let mut bound = bind_observations(&fresh, &observations)?;
-    let mut fidelity = crate::fidelity::assess(
-        &cycle,
-        &spec,
-        &bound,
-        &crate::review_routes::load_plan(ctx)?,
-    )?;
-    crate::fidelity::require_independent(
-        &mut fidelity,
-        crate::review_routes::permitted(ctx)?,
-        &crate::review_routes::load_plan(ctx)?,
-    );
+    let mut fidelity = crate::fidelity::assess(&cycle, &spec, &bound, &plan)?;
+    crate::fidelity::require_independent(&mut fidelity, permitted, &plan);
     crate::fidelity::register_defects(ctx, &cycle_path, &fidelity.summary, &mut bound)?;
     if let Some(list) = bound["findings"].as_array().cloned() {
         let mut registered = Vec::new();
@@ -354,13 +343,7 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
             .context("object_review::submit: missing required value")?,
         &Value::Null,
     )?;
-    crate::review_routes::adjudicated(
-        &native,
-        &bound,
-        crate::review_routes::permitted(ctx)?,
-        &spec,
-        &crate::review_routes::load_plan(ctx)?,
-    )?;
+    crate::review_routes::adjudicated(&native, &bound, permitted, &spec, &plan)?;
     let assessment = assess(&cycle, &spec, &bound, &json!({}))?;
     let comparison_path = pack["comparisons"]["path"].as_str();
     let comparisons =

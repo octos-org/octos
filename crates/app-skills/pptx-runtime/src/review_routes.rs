@@ -90,19 +90,27 @@ pub fn attest(ctx: &Context, cycle: &Value, review: &mut Value) -> Result<()> {
 }
 pub fn authorized(ctx: &Context, policy: &Value, review: &Value, cycle: &Value) -> Result<bool> {
     let plan = load_plan(ctx)?;
-    if plan["mode"] != "independent_visual" || !review["attestation"].is_object() {
-        return Ok(false);
+    Ok(visual_reviewer(ctx, &plan, policy, review, cycle)?.is_some())
+}
+
+pub(crate) fn visual_reviewer(
+    ctx: &Context,
+    plan: &Value,
+    policy: &Value,
+    review: &Value,
+    cycle: &Value,
+) -> Result<Option<String>> {
+    if plan["mode"] != "independent_visual" {
+        return Ok(None);
     }
-    let Some(reviewer) = attested_reviewer(ctx, review, cycle)? else {
-        return Ok(false);
-    };
-    Ok(["reviewer_agent", "arbiter_agent"].iter().any(|k| {
-        plan[k]
-            .as_str()
-            .is_some_and(|r| same_identity(r, &reviewer))
-    }) && !policy["owner_agent"]
-        .as_str()
-        .is_some_and(|o| same_identity(o, &reviewer)))
+    Ok(attested_reviewer(ctx, review, cycle)?.filter(|peer| {
+        ["reviewer_agent", "arbiter_agent"]
+            .iter()
+            .any(|k| plan[k].as_str().is_some_and(|r| same_identity(r, peer)))
+            && !policy["owner_agent"]
+                .as_str()
+                .is_some_and(|o| same_identity(o, peer))
+    }))
 }
 
 /// A strict job may use a distinct runtime peer without a preassigned visual arbiter.
@@ -147,16 +155,15 @@ pub fn arbiter_authorized(
     review: &Value,
     cycle: &Value,
 ) -> Result<bool> {
-    if !authorized(ctx, policy, review, cycle)? {
-        return Ok(false);
-    }
-    let receipt = ctx.json(ctx.verify(&review["attestation"])?)?;
     let plan = load_plan(ctx)?;
-    Ok(plan["arbiter_agent"].as_str().is_some_and(|id| {
-        receipt["reviewer"]
-            .as_str()
-            .is_some_and(|r| same_identity(id, r))
-    }))
+    let reviewer = visual_reviewer(ctx, &plan, policy, review, cycle)?;
+    Ok(is_arbiter(&plan, reviewer.as_deref()))
+}
+
+pub(crate) fn is_arbiter(plan: &Value, reviewer: Option<&str>) -> bool {
+    reviewer
+        .zip(plan["arbiter_agent"].as_str())
+        .is_some_and(|(peer, arbiter)| same_identity(peer, arbiter))
 }
 
 pub fn eligible(f: &Value) -> bool {

@@ -329,8 +329,9 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
             scope_reason = json!(reason);
         }
     }
+    let cycle_binding = ctx.binding(&cp)?;
     let mut artifacts = vec![
-        ctx.binding(&cp)?,
+        cycle_binding.clone(),
         cycle["spec"].clone(),
         cycle["editable"].clone(),
         cycle["blank"].clone(),
@@ -367,12 +368,15 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
     for f in findings.values_mut() {
         *f = crate::finding_guard::refresh(ctx, f, &cycle, &spec)?;
     }
-    let review = if let Some(path) = r["review"].as_str() {
+    let plan = crate::review_routes::load_plan(ctx)?;
+    let (review, visual_reviewer) = if let Some(path) = r["review"].as_str() {
         let review = ctx.json(path)?;
         ensure!(
-            review["cycle_sha256"] == crate::fs::sha_file(&cp)?,
+            review["cycle_sha256"] == cycle_binding["sha256"],
             "review refers to another cycle"
         );
+        let reviewer =
+            crate::review_routes::visual_reviewer(ctx, &plan, &policy, &review, &cycle_binding)?;
         // Recheck attached measurements even when callers skip review_submit.
         // Legacy reviews without relation evidence retain the existing gates.
         if review["relations"].is_object() {
@@ -390,9 +394,7 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
                 .flat_map(|p| p["signals"].as_array().into_iter().flatten())
                 .cloned()
                 .collect();
-            let independent =
-                crate::review_routes::authorized(ctx, &policy, &review, &ctx.binding(&cp)?)?;
-            crate::relations::validate_responses_with_route(&signals, &review, independent)?;
+            crate::relations::validate_responses_with_route(&signals, &review, reviewer.is_some())?;
             artifacts.push(ctx.binding(relation_path)?);
         } else {
             ensure!(
@@ -401,13 +403,13 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
             );
         }
         artifacts.push(ctx.binding(path)?);
-        review
+        (review, reviewer)
     } else {
-        json!({})
+        (json!({}), None)
     };
+    let independent = visual_reviewer.is_some();
     // Fresh native measurements are authoritative. A model-authored pass,
     // dismissed finding or edited inspection report cannot replace them.
-    let independent = crate::review_routes::authorized(ctx, &policy, &review, &ctx.binding(&cp)?)?;
     let lines = cycle["source_lines"]
         .as_array()
         .map(Vec::as_slice)
@@ -419,33 +421,17 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
             ctx,
             &policy,
             &review,
-            &ctx.binding(&cp)?,
+            &cycle_binding,
             independent,
         )?;
     let line_coverage = crate::source_lines::coverage(lines, &review, line_reviewer)?;
-    let (repair_contract, local_repairs) = crate::fidelity::repair_contract(
-        ctx,
-        &cycle,
-        &spec,
-        &review,
-        &old,
-        independent,
-        &crate::review_routes::load_plan(ctx)?,
-    )?;
+    let (repair_contract, local_repairs) =
+        crate::fidelity::repair_contract(ctx, &cycle, &spec, &review, &old, independent, &plan)?;
     let native_qa = crate::qa::evaluate(ctx, string(r, "cycle")?, &repair_contract)?;
-    let accepted_measurements = crate::review_routes::adjudicated(
-        &native_qa,
-        &review,
-        independent,
-        &spec,
-        &crate::review_routes::load_plan(ctx)?,
-    )?;
-    let verification_feedback = crate::review_routes::feedback(
-        &native_qa,
-        &review,
-        &accepted_measurements,
-        &crate::review_routes::load_plan(ctx)?,
-    );
+    let accepted_measurements =
+        crate::review_routes::adjudicated(&native_qa, &review, independent, &spec, &plan)?;
+    let verification_feedback =
+        crate::review_routes::feedback(&native_qa, &review, &accepted_measurements, &plan);
     if review["attestation"].is_object() {
         artifacts.push(review["attestation"].clone());
     }
@@ -477,19 +463,9 @@ pub fn record(ctx: &Context, r: &Value) -> Result<Value> {
     )?;
     artifacts.extend(comparison_coverage.artifacts.iter().cloned());
     let object_coverage = crate::object_review::assess(&cycle, &spec, &review, &old)?;
-    let mut fidelity = crate::fidelity::assess(
-        &cycle,
-        &spec,
-        &review,
-        &crate::review_routes::load_plan(ctx)?,
-    )?;
-    crate::fidelity::require_independent(
-        &mut fidelity,
-        independent,
-        &crate::review_routes::load_plan(ctx)?,
-    );
-    let arbiter =
-        crate::review_routes::arbiter_authorized(ctx, &policy, &review, &ctx.binding(&cp)?)?;
+    let mut fidelity = crate::fidelity::assess(&cycle, &spec, &review, &plan)?;
+    crate::fidelity::require_independent(&mut fidelity, independent, &plan);
+    let arbiter = crate::review_routes::is_arbiter(&plan, visual_reviewer.as_deref());
     let mut transitions = review.clone();
     // Retain before receipts when direct record callers omit a prior defect.
     // Only carry omitted fidelity rows into transitions; other historical rows
