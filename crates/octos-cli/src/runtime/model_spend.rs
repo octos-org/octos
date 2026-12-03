@@ -30,7 +30,7 @@ pub fn for_turn(
     turn: TurnId,
     users: Option<Arc<UserStore>>,
     announce: impl Fn(SpendApproval) -> Result<()> + Send + Sync + 'static,
-) -> Arc<dyn OpenAiBilling> {
+) -> Arc<TurnSpend> {
     Arc::new(TurnSpend {
         profile: profile.to_string(),
         dir: data_dir.to_owned(),
@@ -40,10 +40,11 @@ pub fn for_turn(
         users,
         announce: Box::new(announce),
         denied: AtomicBool::new(false),
+        waiting: tokio::sync::watch::channel(0).0,
     })
 }
 
-struct TurnSpend {
+pub struct TurnSpend {
     profile: String,
     dir: PathBuf,
     prices: std::collections::HashMap<String, ConfiguredModelPrice>,
@@ -52,6 +53,37 @@ struct TurnSpend {
     users: Option<Arc<UserStore>>,
     announce: Box<dyn Fn(SpendApproval) -> Result<()> + Send + Sync>,
     denied: AtomicBool,
+    waiting: tokio::sync::watch::Sender<usize>,
+}
+
+impl TurnSpend {
+    /// Waiting for the account owner consumes no time from the gateway's model deadline.
+    pub async fn with_timeout<T>(
+        self: Arc<Self>,
+        connect_timeout: u64,
+        timeout: std::time::Duration,
+        future: impl std::future::Future<Output = T>,
+    ) -> std::result::Result<T, tokio::time::error::Elapsed> {
+        let mut waiting = self.waiting.subscribe();
+        let run = octos_llm::openai::with_turn_billing(Some(self), connect_timeout, future);
+        tokio::pin!(run);
+        let mut remaining = timeout;
+        loop {
+            let paused = *waiting.borrow_and_update() != 0;
+            if paused {
+                tokio::select! {
+                    value = &mut run => return Ok(value),
+                    _ = waiting.changed() => {}
+                }
+            } else {
+                let start = tokio::time::Instant::now();
+                tokio::select! {
+                    value = tokio::time::timeout(remaining, &mut run) => return value,
+                    _ = waiting.changed() => remaining = remaining.saturating_sub(start.elapsed()),
+                }
+            }
+        }
+    }
 }
 
 // Freeze both prices with the attempt. Settlement cannot pick up a later tariff.
@@ -90,6 +122,7 @@ impl PricedAttempt {
 }
 
 struct PendingAttempt {
+    waiting: tokio::sync::watch::Sender<usize>,
     dir: PathBuf,
     profile: String,
     session: String,
@@ -97,6 +130,7 @@ struct PendingAttempt {
 }
 impl Drop for PendingAttempt {
     fn drop(&mut self) {
+        self.waiting.send_modify(|count| *count -= 1);
         let (dir, profile, session, id) = (
             self.dir.clone(),
             self.profile.clone(),
@@ -177,6 +211,7 @@ impl OpenAiBilling for TurnSpend {
                 self.users.clone(),
             );
             let prior = cancellation.take();
+            let waiting = self.waiting.clone();
             let (admission, pending) = tokio::task::spawn_blocking(move || {
                 let db = PersistentUsageLedger::open_sync(&dir)?;
                 let id = quote.checkpoint.clone();
@@ -205,14 +240,16 @@ impl OpenAiBilling for TurnSpend {
                     },
                 )?;
                 let pending = match admission {
-                    SpendAdmission::Pending(_) => prior.or_else(|| {
-                        Some(PendingAttempt {
+                    SpendAdmission::Pending(_) => Some(prior.unwrap_or_else(|| {
+                        waiting.send_modify(|count| *count += 1);
+                        PendingAttempt {
+                            waiting,
                             dir,
                             profile,
                             session,
                             id,
-                        })
-                    }),
+                        }
+                    })),
                     _ => None,
                 };
                 Ok::<_, eyre::Report>((admission, pending))
@@ -262,5 +299,16 @@ impl OpenAiBilling for TurnSpend {
             )
         })
         .await?
+    }
+}
+
+pub async fn run_with_timeout<T>(
+    billing: Option<(Arc<TurnSpend>, u64)>,
+    deadline: std::time::Duration,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    match billing {
+        Some((turn, connect_timeout)) => turn.with_timeout(connect_timeout, deadline, future).await,
+        None => tokio::time::timeout(deadline, future).await,
     }
 }
