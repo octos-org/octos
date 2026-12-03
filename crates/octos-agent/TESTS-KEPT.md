@@ -155,10 +155,6 @@
 
 | 测试名 | 类别 | 守护性质 |
 |---|---|---|
-| agent::append_only_audit::tests::should_report_a_rewrite_when_an_earlier_message_changes_in_place | 5 | 审计：早期消息原地变更必须报告为 rewrite |
-| agent::append_only_audit::tests::should_report_a_shrink_when_history_is_dropped | 5 | 审计：历史丢弃必须报告为 shrink |
-| agent::append_only_audit::tests::should_report_nothing_when_the_turn_only_appends | 5 | 审计：纯追加不报告（正常路径） |
-| agent::append_only_audit::tests::should_report_the_real_in_place_truncation_octos_performs_today | 5 | 审计：报告 octos 实际执行的原地截断 |
 | agent::loop_runner::tests::terminal_integrity_mixed_stream_recovery_charges_exactly_once | 5 | 混合终态流恢复时 usage 恰好计费一次 |
 | agent::loop_runner::tests::terminal_integrity_mixed_rejected_then_error_retains_usage | 5 | 混合终态拒绝后错误保留 usage |
 | agent::memory::tests::episode_injection_preserves_top_match | 5 | 记忆注入保留 top match |

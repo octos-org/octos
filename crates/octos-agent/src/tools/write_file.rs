@@ -229,23 +229,6 @@ impl WriteFileTool {
             });
         }
 
-        // Observe-only (#read-paging probe): a whole-file overwrite of a path
-        // that was previously read. If `read_file` were ever changed to return
-        // a WINDOW by default, this is the call that would reconstruct the file
-        // from an incomplete view and destroy the tail the model never saw —
-        // the slides workflow does exactly read-then-rebuild-then-write. The
-        // probe records it; nothing here changes.
-        if super::read_paging_probe::enabled() && path.exists() {
-            let tripped = super::read_paging_probe::record_overwrite(&path.to_string_lossy());
-            if tripped {
-                tracing::warn!(
-                    path = %path.display(),
-                    "read-paging probe: overwriting a file whose earlier read would have been \
-                     PARTIAL under a forced window"
-                );
-            }
-        }
-
         // #1638 (c): armed FAIL-CLOSED overwrite guard. write_file
         // reconstructs a file from whatever the model saw, so overwriting an
         // existing over-window file requires a COMPLETE, current-epoch,
@@ -257,9 +240,7 @@ impl WriteFileTool {
         // is honoured. The advice names only read_file — the calling context
         // may forbid every other tool (the slides prompt allows nothing but
         // read_file/write_file for authoring). Sits BEFORE the write fence
-        // and any disk mutation; the #2126 probe block above stays
-        // observe-only and untouched (an armed refusal still increments its
-        // attempt counter — the probe measures intent, not damage).
+        // and any disk mutation.
         //
         // A COMPLETE authorization also yields the epoch it was granted
         // against, which the write below binds to via `write_no_follow_checked`
