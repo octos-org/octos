@@ -60,7 +60,7 @@ pub(crate) const APPROVAL_NEVER: &str = "never";
 /// registry reliably registers AND that actually function inside a
 /// detached subagent context (independent of memory store / research
 /// index / session actor / native-spawn delegate wiring). Issue #971
-/// (M14-C) codex P1 fix: `RoleTemplate::to_spawn_compatible_allow`
+/// (M14-C) codex P1 fix: `RoleTemplate::spawn_compatible_allow`
 /// intersects the role's expanded budget with this list so the spawn
 /// tool's availability check does not reject tools that aren't
 /// registered in the stand-alone child runtime.
@@ -269,7 +269,7 @@ impl RoleTemplate {
     /// (read-only roles never advertise a mutating group) carries
     /// through into the runtime allow list unchanged.
     ///
-    /// Use [`Self::to_expanded_tool_names`] instead when feeding the
+    /// Use [`Self::expanded_tool_names`] instead when feeding the
     /// spawn tool's `allowed_tools` field — that consumer does exact-
     /// name lookup against the tool registry and does NOT understand
     /// `group:*` entries, so groups have to be expanded first.
@@ -300,10 +300,10 @@ impl RoleTemplate {
     /// runtime (e.g. `recall_memory` requires a memory store provider;
     /// `spawn` is only registered by the session actor, not by
     /// `ToolRegistry::with_builtins`). Callers feeding the spawn
-    /// tool's child registry should use [`Self::to_spawn_compatible_allow`]
+    /// tool's child registry should use [`Self::spawn_compatible_allow`]
     /// instead, which intersects this expansion with the set of tools
     /// the default `ToolRegistry::with_builtins` reliably registers.
-    pub(crate) fn to_expanded_tool_names(&self) -> Vec<String> {
+    pub(crate) fn expanded_tool_names(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::with_capacity(self.allowed_tools.len());
         for entry in self.allowed_tools {
             if entry.starts_with("group:") {
@@ -327,7 +327,7 @@ impl RoleTemplate {
         out
     }
 
-    /// Filtered variant of [`Self::to_expanded_tool_names`] that emits
+    /// Filtered variant of [`Self::expanded_tool_names`] that emits
     /// only tools the default `ToolRegistry::with_builtins`-built child
     /// registry actually registers. Issue #971 (M14-C) codex P1 fix
     /// (iteration 2): the prior wiring forwarded `recall_memory` /
@@ -343,8 +343,8 @@ impl RoleTemplate {
     /// filtered out at the spawn boundary; if a session actor extends
     /// the child registry with those, the parent's `ToolPolicy` still
     /// gates them through the standard policy plumbing.
-    pub(crate) fn to_spawn_compatible_allow(&self) -> Vec<String> {
-        self.to_expanded_tool_names()
+    pub(crate) fn spawn_compatible_allow(&self) -> Vec<String> {
+        self.expanded_tool_names()
             .into_iter()
             .filter(|tool| SPAWN_BUILTIN_TOOLS.contains(&tool.as_str()))
             .collect()

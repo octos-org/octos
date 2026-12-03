@@ -1636,6 +1636,22 @@ fn panic_to_failed_result(name: &str, panic: Box<dyn std::any::Any + Send>) -> T
 }
 
 impl ToolRegistry {
+    fn register_exec_tools(
+        &mut self,
+        cwd: &Path,
+        sandbox: Arc<dyn Sandbox>,
+        permissions: EffectivePermissions,
+    ) {
+        let exec = ExecCommandTool::new(cwd, sandbox)
+            .with_filesystem_scope(permissions.filesystem_scope)
+            .with_policy(permissions.shell_command_policy())
+            .with_approval_policy(permissions.approval_policy)
+            .with_bash_file_writes(permissions.bash_file_writes);
+        let exec = Arc::new(exec);
+        self.register_arc(exec.clone());
+        self.register(super::coding_tools::BashTool(exec));
+    }
+
     /// Create a registry with built-in tools for the given working directory.
     pub fn with_builtins(cwd: impl AsRef<Path>) -> Self {
         Self::with_builtins_and_sandbox(cwd, Box::new(NoSandbox))
@@ -1669,23 +1685,7 @@ impl ToolRegistry {
                 .with_policy(permissions.shell_command_policy())
                 .with_approval_policy(permissions.approval_policy),
         );
-        registry.register(
-            ExecCommandTool::new(cwd, sandbox.clone())
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_policy(permissions.shell_command_policy())
-                .with_approval_policy(permissions.approval_policy)
-                .with_bash_file_writes(permissions.bash_file_writes),
-        );
-        // #1172: Codex-compatible `bash` alias. Shares command policy /
-        // approval policy / sandbox with `shell` and `exec_command`, so a
-        // deny in one path denies in all three.
-        registry.register(
-            super::coding_tools::BashTool::new(cwd, sandbox)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_policy(permissions.shell_command_policy())
-                .with_approval_policy(permissions.approval_policy)
-                .with_bash_file_writes(permissions.bash_file_writes),
-        );
+        registry.register_exec_tools(cwd, sandbox, permissions);
         registry.register(WriteStdinTool);
         registry.register(
             WatchExternalJobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope),
@@ -1940,21 +1940,7 @@ impl ToolRegistry {
                 .with_policy(permissions.shell_command_policy())
                 .with_approval_policy(permissions.approval_policy),
         );
-        registry.register(
-            ExecCommandTool::new(cwd, sandbox.clone())
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_policy(permissions.shell_command_policy())
-                .with_approval_policy(permissions.approval_policy)
-                .with_bash_file_writes(permissions.bash_file_writes),
-        );
-        // #1172: re-register the `bash` alias against the new cwd.
-        registry.register(
-            super::coding_tools::BashTool::new(cwd, sandbox)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_policy(permissions.shell_command_policy())
-                .with_approval_policy(permissions.approval_policy)
-                .with_bash_file_writes(permissions.bash_file_writes),
-        );
+        registry.register_exec_tools(cwd, sandbox, permissions);
         registry
             .register(ReadFileTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
         registry.register(
