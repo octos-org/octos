@@ -16,11 +16,11 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use octos_core::SessionKey;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+use uuid::Uuid;
 
 pub(crate) const DEFAULT_DELIVERED_MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
@@ -90,7 +90,7 @@ struct DeliveredEntry {
     size_bytes: u64,
     last_used_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    message_at: Option<DateTime<Utc>>,
+    message_id: Option<Uuid>,
     /// Detect a replacement committed before its manifest update was saved.
     #[serde(default)]
     modified_unix_ms: u128,
@@ -548,7 +548,7 @@ fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std:
                     entry.size_bytes = size_bytes;
                     entry.modified_unix_ms = modified_unix_ms;
                     entry.last_used_seq = last_used_seq;
-                    entry.message_at = None;
+                    entry.message_id = None;
                     entry.write_in_progress = false;
                     changed = true;
                 }
@@ -584,7 +584,7 @@ fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std:
                     state: DeliveredState::Present,
                     size_bytes,
                     last_used_seq,
-                    message_at: None,
+                    message_id: None,
                     modified_unix_ms,
                     write_in_progress: false,
                 },
@@ -663,16 +663,16 @@ pub fn open_delivered_download(
     open_delivered(data_dir, key, reference, policy, None)
 }
 
-/// Open the retained bytes attached to one committed transcript message.
+/// Open the retained bytes attached to one committed transcript message ID.
 /// A previous copy without a recorded message can still be downloaded normally.
 pub fn open_delivered_for_message(
     data_dir: &Path,
     key: &SessionKey,
     reference: &str,
     policy: ArtifactRetentionPolicy,
-    message_at: DateTime<Utc>,
+    message_id: Uuid,
 ) -> std::io::Result<DeliveredDownloadOpen> {
-    open_delivered(data_dir, key, reference, policy, Some(message_at))
+    open_delivered(data_dir, key, reference, policy, Some(message_id))
 }
 
 fn open_delivered(
@@ -680,7 +680,7 @@ fn open_delivered(
     key: &SessionKey,
     reference: &str,
     policy: ArtifactRetentionPolicy,
-    message_at: Option<DateTime<Utc>>,
+    message_id: Option<Uuid>,
 ) -> std::io::Result<DeliveredDownloadOpen> {
     let path = delivered_copy_path(data_dir, key, reference);
     let key_string = manifest_key(data_dir, &path)?;
@@ -691,7 +691,7 @@ fn open_delivered(
         if entry.state == DeliveredState::Evicted {
             return Ok(DeliveredDownloadOpen::Evicted);
         }
-        if message_at.is_some() && entry.message_at != message_at {
+        if message_id.is_some() && entry.message_id != message_id {
             return Ok(DeliveredDownloadOpen::Missing);
         }
         let file = match open_delivered_file(root, &key_string) {
@@ -728,7 +728,7 @@ pub fn store_delivered_copies_for_message(
     key: &SessionKey,
     media: &[String],
     policy: ArtifactRetentionPolicy,
-    message_at: Option<DateTime<Utc>>,
+    message_id: Option<Uuid>,
 ) {
     let tenant_root = std::fs::canonicalize(data_dir).ok();
     for reference in media {
@@ -764,7 +764,7 @@ pub fn store_delivered_copies_for_message(
                             state: DeliveredState::Present,
                             size_bytes: 0,
                             last_used_seq,
-                            message_at: None,
+                            message_id: None,
                             modified_unix_ms: 0,
                             write_in_progress: true,
                         },
@@ -784,7 +784,7 @@ pub fn store_delivered_copies_for_message(
                     state: DeliveredState::Present,
                     size_bytes,
                     last_used_seq,
-                    message_at,
+                    message_id,
                     modified_unix_ms,
                     write_in_progress: false,
                 },

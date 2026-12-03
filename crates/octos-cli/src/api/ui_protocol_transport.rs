@@ -40777,7 +40777,7 @@ async fn run_standalone_turn(
                     store_delivered_media_copies(
                         &download_root,
                         &session_id,
-                        &message,
+                        &mut message,
                         payload_retention,
                     )
                     .await;

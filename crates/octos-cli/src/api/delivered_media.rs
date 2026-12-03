@@ -16,7 +16,7 @@ use octos_core::{Message, SessionKey};
 pub(super) async fn store_delivered_media_copies(
     download_root: &Path,
     session_id: &SessionKey,
-    message: &Message,
+    message: &mut Message,
     retention: octos_bus::session_artifacts::ArtifactRetentionPolicy,
 ) {
     if message.media.is_empty() {
@@ -25,14 +25,17 @@ pub(super) async fn store_delivered_media_copies(
     let root = download_root.to_path_buf();
     let key = session_id.clone();
     let media = message.media.clone();
-    let timestamp = message.timestamp;
+    // The persisted assistant row and the copy share an ID even when two
+    // deliveries have the same timestamp or a sequence slot is reused.
+    let message_id = uuid::Uuid::new_v4();
+    message.client_message_id = Some(message_id.to_string());
     if let Err(error) = tokio::task::spawn_blocking(move || {
         octos_bus::session_artifacts::store_delivered_copies_for_message(
             &root,
             &key,
             &media,
             retention,
-            Some(timestamp),
+            Some(message_id),
         );
     })
     .await

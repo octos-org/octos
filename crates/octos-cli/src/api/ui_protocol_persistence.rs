@@ -113,7 +113,7 @@ pub(super) async fn persist_send_file_delivery(
             Message::assistant_with_thread(msg.content, octos_core::ThreadId::new(thread_id));
         message.media = msg.media;
         if matches!(chat, Ok(None)) {
-            store_delivered_media_copies(download_root, session_id, &message, retention).await;
+            store_delivered_media_copies(download_root, session_id, &mut message, retention).await;
         }
         let committed_message = message.clone();
         let mut sessions = sessions.lock().await;
