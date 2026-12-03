@@ -20,6 +20,7 @@ pub mod loop_state;
 pub mod memory;
 mod message_repair;
 mod progress_budget;
+mod progress_check;
 pub(crate) mod prompt_cache;
 pub mod prompt_segments;
 pub mod realtime;
