@@ -54,9 +54,6 @@ mod serve_sigterm {
             // would at best sample a short-lived process instead of the stable
             // long-running child the #2086 orphan bug is about.
             .env("DEEPSEEK_API_KEY", "sigterm-e2e-dummy")
-            // Bearer token for the SSE endpoint the third test subscribes to.
-            // Harmless to the other scenarios (they never authenticate).
-            .env("OCTOS_AUTH_TOKEN", "sigterm-e2e-token")
             .env("OCTOS_HOME", data_dir)
             .env("RUST_LOG", "info")
             .env("OCTOS_NO_MODEL_DOWNLOAD", "1");

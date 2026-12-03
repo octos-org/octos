@@ -319,7 +319,6 @@ fn split_tool_calls(
     tool_calls: &[octos_core::ToolCall],
     batch_size: usize,
 ) -> Vec<&[octos_core::ToolCall]> {
-    debug_assert!(batch_size > 0);
     tool_calls.chunks(batch_size).collect()
 }
 
@@ -1013,10 +1012,6 @@ impl Agent {
         history: &[Message],
         media: Vec<String>,
     ) -> Result<ConversationResponse> {
-        // Observe-only (#read-paging probe): report the running totals when
-        // this turn ends, on every path including errors. `None` when the
-        // probe is disarmed, which is the default.
-        let _probe_summary = crate::tools::read_paging_probe::TurnSummaryGuard::new();
         self.process_message_inner(
             user_content,
             history,
