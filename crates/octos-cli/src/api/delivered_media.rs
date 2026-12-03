@@ -5,7 +5,7 @@ use octos_bus::session_artifacts::{
     ArtifactRetentionPolicy, DeliveredDownloadOpen, open_delivered_download,
 };
 
-use octos_core::SessionKey;
+use octos_core::{Message, SessionKey};
 
 /// Store a browser-downloadable copy of each file the agent delivers, under
 /// `download_root` (the profile data dir `/api/files` resolves). The
@@ -16,24 +16,46 @@ use octos_core::SessionKey;
 pub(super) async fn store_delivered_media_copies(
     download_root: &Path,
     session_id: &SessionKey,
-    media: &[String],
+    message: &Message,
     retention: octos_bus::session_artifacts::ArtifactRetentionPolicy,
 ) {
-    if media.is_empty() {
+    if message.media.is_empty() {
         return;
     }
     let root = download_root.to_path_buf();
     let key = session_id.clone();
-    let media = media.to_vec();
+    let media = message.media.clone();
+    let timestamp = message.timestamp;
     if let Err(error) = tokio::task::spawn_blocking(move || {
-        octos_bus::session_artifacts::store_delivered_copies_with_policy(
-            &root, &key, &media, retention,
+        octos_bus::session_artifacts::store_delivered_copies_for_message(
+            &root,
+            &key,
+            &media,
+            retention,
+            Some(timestamp),
         );
     })
     .await
     {
         tracing::warn!(%error, "api/serve: delivered-media copy task failed");
     }
+}
+
+pub(super) fn retention_policy(state: &super::AppState, profile: &str) -> ArtifactRetentionPolicy {
+    state
+        .profiles
+        .get(profile)
+        .map(|runtime| runtime.artifact_retention)
+        .or_else(|| {
+            state.profile_store.as_ref().and_then(|store| {
+                store
+                    .get(profile)
+                    .ok()
+                    .flatten()
+                    .and_then(|profile| profile.config.artifact_retention)
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// The retained copy for an authorized session and exact transcript reference.

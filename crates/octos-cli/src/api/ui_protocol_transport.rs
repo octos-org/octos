@@ -5951,13 +5951,9 @@ async fn persist_assistant_with_media(
     sessions: &Arc<TokioMutex<octos_bus::SessionManager>>,
     data_dir: &Path,
     session_id: &SessionKey,
-    content: String,
-    media: Vec<String>,
-    thread_id: String,
+    message: Message,
     label: &str,
 ) -> eyre::Result<(Message, usize)> {
-    let mut message = Message::assistant_with_thread(content, octos_core::ThreadId::new(thread_id));
-    message.media = media;
     let committed_message = message.clone();
     // Capture the stamped timestamp BEFORE the canonical persist
     // consumes the message — `MessageCommitObserver` derives the wire
@@ -37714,9 +37710,10 @@ async fn run_native_code_review_turn(
         &sessions,
         &data_dir,
         &session_id,
-        final_summary.clone(),
-        Vec::new(),
-        turn_id.0.to_string(),
+        Message::assistant_with_thread(
+            final_summary.clone(),
+            octos_core::ThreadId::new(turn_id.0.to_string()),
+        ),
         "Native code review specialist swarm",
     )
     .await;
@@ -40729,15 +40726,6 @@ async fn run_standalone_turn(
                 let context_manager = payload_context_manager.clone();
                 let context_dir = payload_context_dir.clone();
                 Box::pin(async move {
-                    // Browser download copies; the projection and the
-                    // durable row keep the original paths.
-                    store_delivered_media_copies(
-                        &download_root,
-                        &session_id,
-                        &media,
-                        payload_retention,
-                    )
-                    .await;
                     // `trim().is_empty()` so a whitespace-only `raw_content`
                     // (e.g. an emitter that printed just "\n") gets the
                     // friendly "delivered/completed" fallback bubble instead
@@ -40781,6 +40769,18 @@ async fn run_standalone_turn(
                             tool_call_id: originating_tool_call_id.clone(),
                             media: media.clone(),
                         });
+                    let mut message = Message::assistant_with_thread(
+                        content_text,
+                        octos_core::ThreadId::new(thread_id),
+                    );
+                    message.media = media;
+                    store_delivered_media_copies(
+                        &download_root,
+                        &session_id,
+                        &message,
+                        payload_retention,
+                    )
+                    .await;
                     let persisted = MESSAGE_PROJECTION_OVERRIDE
                         .scope(
                             Some(projection),
@@ -40788,9 +40788,7 @@ async fn run_standalone_turn(
                                 &sessions,
                                 &data_dir,
                                 &session_id,
-                                content_text,
-                                media,
-                                thread_id,
+                                message,
                                 &task_label,
                             ),
                         )
