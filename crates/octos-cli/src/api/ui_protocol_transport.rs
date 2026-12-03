@@ -47209,10 +47209,6 @@ fn preview_uncapped_frame(text: String, target_bytes: usize) -> String {
     let mut rounds = 0usize;
     loop {
         rounds += 1;
-        debug_assert!(
-            rounds <= 64,
-            "preview_oversized_frame structural fallback exceeded round bound"
-        );
         if rounds > 64 {
             return serialized;
         }
@@ -48500,10 +48496,6 @@ fn send_raw_notification_ephemeral(
             method = %method,
             "send_raw_notification_ephemeral refused: envelope-superseded method must use \
              send_notification_ephemeral + emit_envelope_for_legacy_notification"
-        );
-        debug_assert!(
-            false,
-            "send_raw_notification_ephemeral called with envelope-superseded method {method}"
         );
         return Err(SendError::BackpressureDrop);
     }

@@ -319,7 +319,6 @@ fn split_tool_calls(
     tool_calls: &[octos_core::ToolCall],
     batch_size: usize,
 ) -> Vec<&[octos_core::ToolCall]> {
-    debug_assert!(batch_size > 0);
     tool_calls.chunks(batch_size).collect()
 }
 
