@@ -62,7 +62,6 @@
 |---|---|---|
 | agent::loop_runner::tests::configured_compaction_cache_tracks_actual_visibility_across_all_compaction_paths | 2 | 压缩缓存跨所有压缩路径跟踪真实可见性 |
 | agent::loop_runner::tests::configured_compaction_task_runs_after_large_tool_result_without_provider_overflow | 2 | 大工具结果后压缩任务不导致 provider 溢出 |
-| agent::loop_runner::tests::continuation_evidence_chat_uses_stable_session_across_recreated_agents | 2 | 重建 agent 间 continuation evidence 会话稳定 |
 | agent::budget::budget_checkpoint_tests::peer_owned_result_survives_budget_checkpoint | 2 | peer 拥有的结果在预算 checkpoint 后存活 |
 | agent::budget::budget_checkpoint_tests::no_owner_path_still_writes_result_md | 2 | 无 owner 路径仍写 result.md |
 | tools::mcp_agent::tests::read_response_skips_notification_frames | 2 | MCP agent 读取跳过通知帧 |
@@ -142,11 +141,6 @@
 | cost_ledger::corruption_tests::should_fail_closed_on_malformed_contract_index | 4 | 畸形契约索引 fail-closed |
 | cost_ledger::corruption_tests::should_fail_closed_on_malformed_event_rows | 4 | 畸形事件行 fail-closed |
 | cost_ledger::corruption_tests::should_fail_closed_on_malformed_session_index | 4 | 畸形会话索引 fail-closed |
-| agent::iteration_evidence::tests::large_evidence_within_byte_limit_is_verified_without_a_second_count_limit | 4 | 大 evidence 内全部 artifact binding 仍验证，不能在旧计数截断后漏检 |
-| agent::iteration_evidence::tests::large_evidence_does_not_disable_the_existing_record_byte_limit | 4 | 超过既有 record byte limit 仍 fail-closed |
-| agent::iteration_evidence::tests::completed_scope_can_expand_and_new_repairs_have_a_comparable_baseline | 4 | 合法扩 scope 保留可比 baseline，不能重置 failed streak 或丢未完成任务 |
-| agent::iteration_evidence::tests::delivery_retarget_preserves_the_stagnation_history_and_rejects_other_policy_edits | 4 | delivery retarget 保留停滞历史且拒绝伪造阈值/目标编辑 |
-| agent::iteration_evidence::tests::initial_pending_snapshot_is_waiting_not_corrupt_or_a_completed_attempt | 4 | 初始 pending 只表示等待，不能误报完成或损坏 |
 | tools::peer_gather::wait_tests::wait_probes_changes_but_only_acknowledges_delivered_results | 4 | wait 探测变化但只 ack 已交付结果，超时仍失败 |
 | tools::peer_gather::wait_tests::cancelled_wait_does_not_acknowledge_unseen_results | 4 | 取消等待不 ack 未见结果，后续执行才可交付 |
 | tools::peer_publish::tests::only_publishes_bounded_checkpoint_without_caller_chosen_identity | 4 | 只发布有界 checkpoint，拒绝空/超限输入和调用方伪造身份 |

@@ -11,7 +11,6 @@ mod convergence;
 mod detection;
 mod dispatch;
 mod execution;
-mod iteration_evidence;
 mod llm_call;
 mod loop_compaction;
 mod loop_runner;
