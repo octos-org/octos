@@ -20,7 +20,7 @@ const BALANCES: TableDefinition<&str, (u64, u64)> = TableDefinition::new("spend_
 const ATTEMPTS: TableDefinition<(&str, &str), &str> = TableDefinition::new("spend_attempts_v1");
 const MAX_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SpendLimits {
     Profile {
         daily: Option<u64>,
@@ -226,6 +226,32 @@ impl PersistentUsageLedger {
         expected_revision: u64,
         limits: SpendLimits,
     ) -> Result<u64> {
+        self.write_spend_limits(profile, job, Some(expected_revision), limits)
+    }
+
+    /// Load the deployment's limits when the profile starts. Identical settings
+    /// preserve the revision and outstanding approvals across a restart.
+    pub fn configure_profile_spend(
+        &self,
+        profile: &str,
+        daily: Option<u64>,
+        per_session: Option<u64>,
+    ) -> Result<u64> {
+        self.write_spend_limits(
+            profile,
+            None,
+            None,
+            SpendLimits::Profile { daily, per_session },
+        )
+    }
+
+    fn write_spend_limits(
+        &self,
+        profile: &str,
+        job: Option<&str>,
+        expected: Option<u64>,
+        limits: SpendLimits,
+    ) -> Result<u64> {
         let amounts = match (job, limits) {
             (None, SpendLimits::Profile { daily, per_session }) => [daily, per_session],
             (Some(_), SpendLimits::Job { lifetime }) => [lifetime, None],
@@ -238,8 +264,13 @@ impl PersistentUsageLedger {
         let db = Self::open_database(&self.path)?;
         let tx = db.begin_write()?;
         let key = limits_key(profile, job)?;
-        let revision = policy(&tx, &key)?.map_or(0, |p| p.revision);
-        ensure!(revision == expected_revision, "stale spend policy revision");
+        let previous = policy(&tx, &key)?;
+        let revision = previous.as_ref().map_or(0, |p| p.revision);
+        if let Some(expected) = expected {
+            ensure!(revision == expected, "stale spend policy revision");
+        } else if previous.is_some_and(|p| p.limits == limits) {
+            return Ok(revision);
+        }
         if amounts.into_iter().any(|amount| amount.is_some()) {
             let mut activations = tx.open_table(ACTIVATIONS)?;
             if activations.get(profile)?.is_none() {

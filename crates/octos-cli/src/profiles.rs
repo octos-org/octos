@@ -179,6 +179,8 @@ pub struct UserProfile {
 /// LLM and gateway configuration for a profile.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProfileConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limits: Option<crate::config::ModelSpendConfig>,
     /// First-class structured LLM selection contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmProfileConfig>,
@@ -2710,6 +2712,7 @@ pub(crate) fn config_from_profile(
         .collect();
 
     Config {
+        spend_limits: profile.config.spend_limits.clone(),
         provider: primary.and_then(|selection| selection.family_id.clone()),
         model: primary.and_then(|selection| selection.model_id.clone()),
         // #2142: operator override of the primary's effective context window.

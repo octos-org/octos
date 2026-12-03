@@ -21,6 +21,27 @@ pub trait OpenAiBilling: Send + Sync {
     async fn settle(&self, attempt: &str, usage: &Value) -> Result<()>;
 }
 
+tokio::task_local! { static TURN_BILLING: Billing; }
+
+pub async fn with_turn_billing<T>(
+    accounting: Option<Arc<dyn OpenAiBilling>>,
+    connect_timeout_secs: u64,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    match accounting {
+        Some(a) => {
+            TURN_BILLING
+                .scope(Billing::new(a, connect_timeout_secs), future)
+                .await
+        }
+        None => future.await,
+    }
+}
+
+pub fn has_turn_billing() -> bool {
+    TURN_BILLING.try_with(|_| ()).is_ok()
+}
+
 impl OpenAIProvider {
     /// Make a provider for a single attributed billing scope. Sharing the base provider's
     /// credentials and configuration does not change accounting for its other callers.
@@ -35,7 +56,8 @@ impl OpenAIProvider {
         builder: reqwest::RequestBuilder,
         streaming: bool,
     ) -> Result<(reqwest::Response, Option<Attempt>)> {
-        if let Some(billing) = &self.billing {
+        let scoped = TURN_BILLING.try_with(Clone::clone).ok();
+        if let Some(billing) = scoped.as_ref().or(self.billing.as_ref()) {
             let (response, attempt) = billing.send(builder).await?;
             return Ok((response, Some(attempt)));
         }
@@ -167,7 +189,7 @@ impl Attempt {
                 return Some((futures::stream::iter(vec![terminal]), None));
             }
             let mut parsed =
-                parse_openai_sse_with_usage(&event, finish.is_some().then_some(&mut usage));
+                parse_openai_sse_with_usage(&event, Some((&mut usage, finish.is_some())));
             if parsed.iter().any(|e| matches!(e, StreamEvent::Error(_))) {
                 return Some((futures::stream::iter(parsed), None));
             }

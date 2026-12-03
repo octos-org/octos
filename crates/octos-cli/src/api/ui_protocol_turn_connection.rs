@@ -16,6 +16,10 @@ pub(crate) type PendingSend<'a> =
 /// Whoever a turn's events are delivered to: who it is, what it may do, and
 /// how a frame reaches it.
 pub(crate) trait TurnConnection: Send + Sync {
+    fn spend_identity(&self) -> Option<&AuthIdentity> {
+        None
+    }
+
     /// Stamped on the ledger rows sent to this connection directly, so its
     /// own live forwarder does not deliver them twice.
     fn connection_id(&self) -> ConnectionId;
@@ -63,6 +67,10 @@ pub(crate) trait TurnConnection: Send + Sync {
 }
 
 impl TurnConnection for WsConnection {
+    fn spend_identity(&self) -> Option<&AuthIdentity> {
+        self.notification_identity.as_ref()
+    }
+
     fn connection_id(&self) -> ConnectionId {
         self.connection_id
     }
@@ -124,6 +132,10 @@ impl TurnConnection for WsConnection {
 /// A shared connection delivers like the one it shares, so a turn can hold
 /// its connection as an `Arc<dyn TurnConnection>` and pass `&connection`.
 impl<T: TurnConnection + ?Sized> TurnConnection for Arc<T> {
+    fn spend_identity(&self) -> Option<&AuthIdentity> {
+        (**self).spend_identity()
+    }
+
     fn connection_id(&self) -> ConnectionId {
         (**self).connection_id()
     }

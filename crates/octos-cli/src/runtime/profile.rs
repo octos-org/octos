@@ -1320,6 +1320,16 @@ impl ProfileRuntime {
             )
         })?;
 
+        if let Some(limits) = &config.spend_limits {
+            let (daily, per_session) = (limits.daily_microusd, limits.per_session_microusd);
+            let db = octos_store::usage_ledger::PersistentUsageLedger::open(data_dir).await?;
+            let id = profile.id.clone();
+            tokio::task::spawn_blocking(move || {
+                db.configure_profile_spend(&id, daily, per_session)
+            })
+            .await??;
+        }
+
         // Step 2: resolve the provider name. `config_from_profile`
         // populates `provider`/`model` from `llm.primary` when set,
         // else falls back to `detect_provider(model)`.

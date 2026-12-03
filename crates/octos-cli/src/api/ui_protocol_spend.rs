@@ -7,6 +7,52 @@ use octos_store::usage_ledger::{
     spend::{SpendApproval, SpendDecision, SpendScope},
 };
 
+pub(super) fn accounting(
+    profile: &crate::runtime::ProfileRuntime,
+    state: &Arc<AppState>,
+    ws: &Arc<dyn TurnConnection>,
+    ledger: &Arc<UiProtocolLedger>,
+    session: &SessionKey,
+    turn: &TurnId,
+) -> Option<Arc<dyn octos_llm::openai::OpenAiBilling>> {
+    let limits = profile
+        .config
+        .spend_limits
+        .as_ref()
+        .filter(|p| p.capped())?;
+    let (state, ws, ledger, wire, id) = (
+        state.clone(),
+        ws.clone(),
+        ledger.clone(),
+        session.clone(),
+        profile.profile_id.clone(),
+    );
+    Some(crate::runtime::model_spend::for_turn(
+        limits,
+        &profile.profile_id,
+        &profile.data_dir,
+        ledger.storage_session_id(session),
+        turn.clone(),
+        state.user_store.clone(),
+        move |approval| {
+            if let Some(identity) = ws.spend_identity()
+                && ws.server_owns_turns()
+                && principal(&state, identity, &id)
+                    .map_err(|e| eyre::eyre!(e.message))?
+                    .is_some()
+                && let Some(event) = event(&wire, approval).map_err(|e| eyre::eyre!(e.message))?
+            {
+                let _ = send_ledger_event_durable(
+                    ws.as_ref(),
+                    &ledger,
+                    UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(event)),
+                );
+            }
+            Ok(())
+        },
+    ))
+}
+
 fn storage(error: impl std::fmt::Display) -> RpcError {
     tracing::error!(%error, "spend approval storage unavailable");
     RpcError::internal_error("Spend approval storage is unavailable")
@@ -156,7 +202,7 @@ fn event(
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or(quote.route);
     let body = format!(
-        "Allow one request to {} on {} costing up to USD {}.{:06}?",
+        "Allow one request to {} on {} for up to USD {}.{:06} at deployment prices? Your provider bill may differ.",
         quote.model,
         route,
         maximum / 1_000_000,
@@ -310,6 +356,7 @@ pub(super) async fn respond(
             })
         })
         .map_err(storage)??;
+        crate::runtime::model_spend::DECISIONS.send_replace(());
         Ok(Some(ApprovalRespondResult::accepted(id)))
     })
     .await

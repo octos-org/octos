@@ -42905,6 +42905,22 @@ async fn run_standalone_turn(
     };
     let run_provider_task = run_provider.clone();
     let run_model_task = run_model.clone();
+    let billing = spend_rpc::accounting(
+        &session_runtime.profile,
+        &state,
+        &ws,
+        &ledger,
+        &session_id,
+        &turn_id,
+    );
+    let connect_timeout = session_runtime
+        .profile
+        .config
+        .gateway
+        .as_ref()
+        .and_then(|g| g.llm_connect_timeout_secs)
+        .unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS);
+
     // Publish the prompt and child-task handles atomically with dispatch.
     // Connection cleanup holds this registry lock while aborting the turn.
     let registry = active_turns_registry();
@@ -42997,8 +43013,8 @@ async fn run_standalone_turn(
                 router_ctx,
                 octos_llm::with_lane_context(
                     lane_ctx,
-                    octos_agent::tools::TOOL_APPROVAL_CTX
-                        .scope(approval_requester, scoped_message_future),
+                    octos_agent::tools::TOOL_APPROVAL_CTX.scope(approval_requester,
+                        octos_llm::openai::with_turn_billing(billing, connect_timeout, scoped_message_future)),
                 ),
             ),
         )
