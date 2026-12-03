@@ -120,13 +120,12 @@ pub struct ApprovalsAuditLog {
     config: ApprovalsAuditConfig,
     base_dir: PathBuf,
     clock: Box<dyn AuditClock>,
-    inner: Mutex<Inner>,
+    active: Mutex<Option<LogFile>>,
 }
 
-#[derive(Default)]
-struct Inner {
-    path: Option<PathBuf>,
-    writer: Option<BufWriter<File>>,
+struct LogFile {
+    path: PathBuf,
+    writer: BufWriter<File>,
     bytes_written: u64,
 }
 
@@ -150,7 +149,7 @@ impl ApprovalsAuditLog {
             config,
             base_dir,
             clock,
-            inner: Mutex::new(Inner::default()),
+            active: Mutex::new(None),
         }
     }
 
@@ -165,44 +164,37 @@ impl ApprovalsAuditLog {
             return Ok(None);
         }
         let line = serialize_record(event, tool_name)?;
-        let mut inner = self
-            .inner
+        let mut active = self
+            .active
             .lock()
             .map_err(|err| std::io::Error::other(format!("audit log poisoned: {err}")))?;
-        let path = self.ensure_active(&mut inner, line.len() as u64)?;
-        if let Some(writer) = inner.writer.as_mut() {
-            writer.write_all(&line)?;
-            writer.flush()?;
-            inner.bytes_written += line.len() as u64;
-        }
-        Ok(Some(path))
-    }
-
-    fn ensure_active(&self, inner: &mut Inner, incoming: u64) -> std::io::Result<PathBuf> {
-        let needs_rotate = inner
-            .writer
+        let incoming = line.len() as u64;
+        if active
             .as_ref()
-            .is_some_and(|_| inner.bytes_written + incoming > self.config.rotate_bytes);
-        if needs_rotate {
-            inner.writer = None;
-            inner.path = None;
-            inner.bytes_written = 0;
+            .is_some_and(|log| log.bytes_written + incoming > self.config.rotate_bytes)
+        {
+            *active = None;
             self.sweep_retained();
         }
-        if inner.writer.is_none() {
-            fs::create_dir_all(&self.base_dir)?;
-            let path = self.next_file_path();
-            let file = OpenOptions::new().create(true).append(true).open(&path)?;
-            let bytes_written = file.metadata().map(|m| m.len()).unwrap_or(0);
-            inner.writer = Some(BufWriter::new(file));
-            inner.path = Some(path.clone());
-            inner.bytes_written = bytes_written;
-            return Ok(path);
-        }
-        Ok(inner
-            .path
-            .clone()
-            .expect("path is Some when writer is Some"))
+        let log = match active.as_mut() {
+            Some(log) => log,
+            None => active.insert(self.open_file()?),
+        };
+        log.writer.write_all(&line)?;
+        log.writer.flush()?;
+        log.bytes_written += incoming;
+        Ok(Some(log.path.clone()))
+    }
+
+    fn open_file(&self) -> std::io::Result<LogFile> {
+        fs::create_dir_all(&self.base_dir)?;
+        let path = self.next_file_path();
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        Ok(LogFile {
+            path,
+            bytes_written: file.metadata().map(|m| m.len()).unwrap_or(0),
+            writer: BufWriter::new(file),
+        })
     }
 
     fn next_file_path(&self) -> PathBuf {
