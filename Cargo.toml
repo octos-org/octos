@@ -182,7 +182,6 @@ mailparse = "0.16"
 # Web API (optional)
 axum = { version = "0.8", features = ["multipart", "ws"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
-rust-embed = "8"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 # Tracing

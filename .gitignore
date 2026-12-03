@@ -32,18 +32,8 @@ node_modules/
 # Playwright/tmux test artifacts
 e2e/test-results*/
 
-# Dashboard build output.
-#
-# Policy: ephemeral bundle — the compiled dashboard lives in a release binary
-# via `rust-embed` (baked in at compile time) and is produced on demand by
-# `scripts/build-dashboard.sh`. It is NOT committed to the repo, to avoid
-# per-PR noise from minified hash-named files and merge conflicts on
-# rebuilt assets. CI + `scripts/install.sh` (via release tarball) + any
-# source-clone build are responsible for regenerating it.
+# Ignore local assets left by builds with the embedded dashboard.
 crates/octos-cli/static/admin/
-
-# Swarm-app build output
-
 
 # Environment
 .env

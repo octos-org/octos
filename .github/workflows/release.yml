@@ -82,16 +82,6 @@ jobs:
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
-      - name: Build dashboard
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
-
       - name: Build
         run: |
           cargo build --release -p octos-cli --features ${{ env.FEATURES }}
@@ -138,16 +128,6 @@ jobs:
             home_dir=$(cygpath -w "$home_dir"); cargo_dir=$(cygpath -w "$cargo_dir"); ws_dir=$(cygpath -w "$ws_dir")
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
-
-      - name: Build dashboard
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
 
       - name: Build
         run: |
@@ -196,16 +176,6 @@ jobs:
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
-      - name: Build dashboard
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
-
       - name: Build
         run: |
           cargo build --release -p octos-cli --features ${{ env.FEATURES }}
@@ -253,17 +223,6 @@ jobs:
             home_dir=$(cygpath -w "$home_dir"); cargo_dir=$(cygpath -w "$cargo_dir"); ws_dir=$(cygpath -w "$ws_dir")
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
-
-      - name: Build dashboard
-        shell: bash
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
 
       - name: Build
         run: |

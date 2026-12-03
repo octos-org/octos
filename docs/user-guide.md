@@ -33,7 +33,7 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
 
 Octos is a Rust-native AI agent platform that runs in three modes:
 
-- **`octos serve`** — Control plane with admin dashboard + ~140 REST endpoints. Manages multiple **profiles** (bot instances), each running as an isolated gateway child process with its own config, memory, sessions, and messaging channels. On first launch with no admin profile, the embedded dashboard runs the **setup wizard**.
+- **`octos serve`** — Control plane with administration APIs used by octoscode-web. Manages multiple **profiles** (bot instances), each running as an isolated gateway child process with its own config, memory, sessions, and messaging channels.
 - **`octos gateway`** — A single gateway instance serving messaging channels (Telegram, Discord, Matrix, Feishu, Email, WeCom, WeCom Bot).
 - **`octos chat`** — Interactive CLI chat for development and testing.
 
@@ -71,7 +71,7 @@ Each profile has its own data directory, memory, sessions, skills, and API keys 
 
 ## 2. Dashboard & OTP Onboarding
 
-The admin dashboard is a React web application embedded in the `octos serve` binary. It provides a visual interface for managing profiles, monitoring gateway status, and configuring the system.
+Administration is available in [octoscode-web](https://github.com/octos-org/octoscode-web).
 
 ### 2.1 Accessing the Dashboard
 
@@ -79,8 +79,8 @@ The admin dashboard is a React web application embedded in the `octos serve` bin
 # Start the control plane
 octos serve --host 0.0.0.0
 
-# Dashboard is available at:
-# http://localhost:50080
+# Administration bookmark:
+# http://localhost:50080/admin/
 ```
 
 If you're running behind a reverse proxy (e.g., Caddy or Nginx), configure it to forward to the serve port.
@@ -88,8 +88,8 @@ If you're running behind a reverse proxy (e.g., Caddy or Nginx), configure it to
 Deployment behavior depends on `config.mode`:
 
 - `local` — Standalone machine. `/` redirects to `/app/` (the octos-web app); when the web bundle isn't embedded it falls back to `/admin/`.
-- `tenant` — Default end-user machine setup. Direct installs land on `/app/` the same way; managed registration setup can also configure the machine's public tunnel. `/admin/` remains the admin dashboard.
-- `cloud` — Advanced relay-host setup. `/` serves the landing page, `/app/` serves the octos-web app, and `/admin/` remains the admin dashboard.
+- `tenant` — Default end-user machine setup. Direct installs land on `/app/` the same way; managed registration setup can also configure the machine's public tunnel. `/admin/` redirects to web administration.
+- `cloud` — Advanced relay-host setup. `/` serves the landing page, `/app/` serves the octos-web app, and `/admin/` redirects to web administration.
 
 > **Deprecation (RFC #3262):** the `/app` web client (octos-web) is deprecated and will be removed in a future release — use [octoscode-web](https://github.com/octos-org/octoscode-web) as the web client instead. Until removal, `/app` loads with a visible deprecation banner announcing the replacement.
 
@@ -215,27 +215,16 @@ export SMTP_PASSWORD="your-app-password"
 
 **Dev mode:** If no SMTP is configured, the OTP code is printed to the server console log instead of emailed. This is useful for local development.
 
-### 2.3 Dashboard Features
+### 2.3 Web administration
 
-Once logged in, the dashboard provides:
+Open `/admin/` on the Core listener to reach administration in octoscode-web.
+For a self-hosted web client, start Core with `octos serve --web-url https://web.example.com`.
+The default destination is the local web client at `http://127.0.0.1:4173`.
+Bookmarks such as `/admin/users` and `/admin/audit` open their corresponding settings.
 
-- **Overview** — Total profiles, running/stopped counts, quick status of all bots
-- **Profile Management** — Create, edit, start, stop, restart, and delete profiles
-- **Log Viewer** — Real-time SSE log streaming for each gateway process
-- **Provider Testing** — Test LLM provider/model/API key combinations before deploying
-- **Platform Skills** — Monitor and manage ASR/TTS services; mofa-fm voice-clone registration via the voice_profiles deploy script
-- **Swarm Dispatch** — Inspect running fan-out dispatches, artifacts, and per-dispatch ledger
-- **Pipeline Runs** — Node tree, per-node cost, cancel/restart for in-flight runs
-- **Metrics** — Per-profile LLM provider QoS metrics (latency, error rates)
+### 2.4 First-run setup
 
-### 2.4 First-Run Setup Wizard
-
-When `octos serve` boots for the first time without an admin profile, the embedded dashboard launches a **setup wizard** that walks the operator through:
-
-1. **Deployment mode** — choose between local-only, self-hosted cloud + tenant, or Octos Cloud signup. Guidance text differs per mode.
-2. **SMTP configuration** — needed for OTP email login (skippable for local-only deployments).
-3. **LLM provider** — pick a provider, enter the API key, and run a live test before saving.
-4. **Admin profile** — name, channels, and optional Family Plan setup.
+Open Server setup in the web client to configure the server.
 
 Progress is tracked server-side via:
 
@@ -244,7 +233,7 @@ Progress is tracked server-side via:
 - `POST /api/admin/setup/complete` — finalize and create the admin profile
 - `POST /api/admin/setup/skip` — operator escape hatch (skips remaining optional steps)
 
-Source: `crates/octos-cli/src/api/admin_setup.rs`, `dashboard/src/pages/wizard/`.
+Source: `crates/octos-cli/src/api/admin_setup.rs`.
 
 ### 2.5 Stopping the Server
 
