@@ -69,7 +69,9 @@ pub fn verify_remote_binary(bytes: &[u8], proof: RemoteBinaryProof<'_>) -> Resul
         (Some(commit), Some(reviewed)) => {
             validate_registry_binary_provenance(Some(commit), Some(reviewed))?;
         }
-        _ => bail!("remote binary registry provenance is incomplete"),
+        _ => {
+            bail!("remote binary registry provenance is incomplete");
+        }
     }
     let signature = proof.signature.ok_or_else(|| {
         eyre::eyre!("remote binary has no Ed25519 signature; refusing unsigned download")
