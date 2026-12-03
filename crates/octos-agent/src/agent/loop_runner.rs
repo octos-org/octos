@@ -151,57 +151,6 @@ fn attach_evidence_progress(
     error
 }
 
-/// A cheap, opt-in artifact-evidence gate shared by both execution loops.
-/// `false` means one bounded correction notice was appended, not completion.
-fn conversation_evidence_owner(agent_id: &str, session_key: Option<&str>) -> String {
-    // OUP constructs a fresh Agent for each turn. The conversation session is
-    // stable across resumes; native run_task workers deliberately keep their
-    // own AgentId instead of inheriting their parent's session policy.
-    session_key.map_or_else(|| agent_id.to_owned(), |key| format!("session:{key}"))
-}
-
-fn observe_iteration_evidence(
-    root: Option<&std::path::Path>,
-    owner_agent: &str,
-    proposed: Option<&ChatResponse>,
-    messages: &mut Vec<Message>,
-    mut log: Option<&mut TurnOutputLog>,
-) -> Result<bool> {
-    use super::iteration_evidence::{Decision, Observer};
-    let Some(root) = root else {
-        return Ok(true);
-    };
-    let decision = Observer::new(root, owner_agent)
-        .poll(proposed.is_some())
-        .map_err(|e| {
-            eyre::eyre!("[needs_replan] continuation evidence could not be evaluated: {e}")
-        })?;
-    let (note, handoff) = match decision {
-        Decision::Continue => return Ok(true),
-        Decision::Notice(note) => (note, false),
-        Decision::Yield(note) => (note, true),
-    };
-    if let Some(response) = proposed {
-        if let Some(content) = response.content.as_ref().filter(|v| !v.is_empty()) {
-            let mut row = Message::assistant(content.clone());
-            row.reasoning_content = response.reasoning_content.clone();
-            messages.push(row.clone());
-            if let Some(log) = log.as_deref_mut() {
-                log.push(row);
-            }
-        }
-    }
-    let row = Message::user(note.clone());
-    messages.push(row.clone());
-    if let Some(log) = log {
-        log.push(row);
-    }
-    if handoff {
-        return Err(eyre::eyre!(note));
-    }
-    Ok(false)
-}
-
 /// Prepended to the user content on a live video-call turn so the model treats
 /// the attached image as the user's real-time camera view rather than a file
 /// they uploaded.
@@ -1512,15 +1461,6 @@ impl Agent {
                     if let Err(e) = self.beat_heartbeat(iteration) {
                         return Err(attach_conversation_progress(e, &turn, &turn_output_log));
                     }
-                    if !grace_iteration {
-                        if let Err(e) = observe_iteration_evidence(
-                            self.tools.workspace_root(), &conversation_evidence_owner(&self.id.to_string(), self.parent_session_key.as_deref()), None, &mut messages,
-                            Some(&mut turn_output_log),
-                        ) {
-                            return Err(attach_evidence_progress(e, &turn, &turn_output_log,
-                                &files_modified, &files_to_send, &tool_structured_metadata));
-                        }
-                    }
                     self.reporter()
                         .report(ProgressEvent::Thinking { iteration });
 
@@ -2000,17 +1940,6 @@ impl Agent {
                                      instead of terminating the turn"
                                 );
                                 continue 'agent_loop;
-                            }
-                            if !grace_iteration {
-                                match observe_iteration_evidence(
-                                    self.tools.workspace_root(), &conversation_evidence_owner(&self.id.to_string(), self.parent_session_key.as_deref()), Some(&response), &mut messages,
-                                    Some(&mut turn_output_log),
-                                ) {
-                                    Ok(true) => {},
-                                    Ok(false) => continue 'agent_loop,
-                                    Err(e) => return Err(attach_evidence_progress(e, &turn, &turn_output_log,
-                                        &files_modified, &files_to_send, &tool_structured_metadata)),
-                                }
                             }
                             // #2359: the grace call is exempt — a veto here
                             // would only convert the synthesis into the canned
@@ -2832,15 +2761,7 @@ impl Agent {
                 }
                 }),
             );
-        crate::tools::CONTINUATION_OWNER
-            .scope(
-                conversation_evidence_owner(
-                    &self.id.to_string(),
-                    self.parent_session_key.as_deref(),
-                ),
-                run,
-            )
-            .await
+        run.await
     }
     /// Run a task to completion (used by spawn tool).
     pub async fn run_task(&self, task: &Task) -> Result<TaskResult> {
@@ -2984,20 +2905,6 @@ impl Agent {
                 // #1969: carry accumulated usage out on an interrupt/stall exit.
                 if let Err(e) = self.beat_heartbeat(iteration) {
                     return Err(attach_partial_usage(e, turn.total_usage().clone()));
-                }
-                if !grace_iteration {
-                    if let Err(e) = observe_iteration_evidence(
-                        Some(&task.context.working_dir), &self.id.to_string(), None, &mut messages, None,
-                    ) {
-                        self.reporter().report(ProgressEvent::TaskCompleted {
-                            success: false, iterations: iteration, duration: task_start.elapsed(),
-                        });
-                        return Ok(TaskResult {
-                            schema_version: octos_core::TASK_RESULT_SCHEMA_VERSION,
-                            success: false, output: e.to_string(), files_modified, files_to_send,
-                            subtasks: Vec::new(), token_usage: turn.total_usage().clone(),
-                        });
-                    }
                 }
                 self.reporter()
                     .report(ProgressEvent::Thinking { iteration });
@@ -3163,24 +3070,6 @@ impl Agent {
                                 messages.push(answer);
                             }
                             continue;
-                        }
-                        if !grace_iteration {
-                            match observe_iteration_evidence(
-                                Some(&task.context.working_dir), &self.id.to_string(), Some(&final_response), &mut messages, None,
-                            ) {
-                                Ok(true) => {},
-                                Ok(false) => continue,
-                                Err(e) => {
-                                    self.reporter().report(ProgressEvent::TaskCompleted {
-                                        success: false, iterations: iteration, duration: task_start.elapsed(),
-                                    });
-                                    return Ok(TaskResult {
-                                        schema_version: octos_core::TASK_RESULT_SCHEMA_VERSION,
-                                        success: false, output: e.to_string(), files_modified, files_to_send,
-                                        subtasks: Vec::new(), token_usage: turn.total_usage().clone(),
-                                    });
-                                },
-                            }
                         }
                         // #2359: the grace call is exempt — a veto here would
                         // only convert the synthesis into the canned
@@ -3472,9 +3361,7 @@ impl Agent {
             }
             })
             .instrument(span);
-        crate::tools::CONTINUATION_OWNER
-            .scope(self.id.to_string(), run)
-            .await
+        run.await
     }
 
     fn build_result(
