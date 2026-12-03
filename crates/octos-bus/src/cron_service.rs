@@ -101,6 +101,7 @@ impl CronService {
             let mut invalid = false;
             for job in &mut store.jobs {
                 let was_enabled = job.enabled;
+                invalid |= job.expire(now_ms);
                 if job.enabled && job.state.next_run_at_ms.is_none() {
                     job.compute_next_run(now_ms);
                 }
@@ -206,6 +207,25 @@ impl CronService {
         timezone: Option<String>,
         origin: CronOrigin,
     ) -> Result<CronJob> {
+        self.add_job_with_window(
+            name,
+            schedule,
+            payload,
+            timezone,
+            origin,
+            Default::default(),
+        )
+    }
+
+    pub fn add_job_with_window(
+        self: &std::sync::Arc<Self>,
+        name: String,
+        schedule: CronSchedule,
+        payload: CronPayload,
+        timezone: Option<String>,
+        origin: CronOrigin,
+        window: crate::cron_types::CronWindow,
+    ) -> Result<CronJob> {
         let now_ms = Utc::now().timestamp_millis();
         if let CronSchedule::At { at_ms } = schedule {
             eyre::ensure!(
@@ -221,6 +241,8 @@ impl CronService {
             id: id.clone(),
             name,
             enabled: true,
+            revision: 0,
+            window,
             schedule,
             payload,
             state: Default::default(),
@@ -347,6 +369,35 @@ impl CronService {
         jobs
     }
 
+    pub fn edit_job<E>(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        edit: impl FnOnce(&mut CronJob) -> std::result::Result<(), E>,
+    ) -> Result<Option<std::result::Result<CronJob, E>>> {
+        let updated = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(fresh) = load_store(&self.store_path) {
+                *store = fresh;
+            }
+            let Some(index) = store.jobs.iter().position(|job| job.id == id) else {
+                return Ok(None);
+            };
+            let mut candidate = store.jobs[index].clone();
+            if let Err(error) = edit(&mut candidate) {
+                return Ok(Some(Err(error)));
+            }
+            candidate.revision = candidate.revision.saturating_add(1);
+            let prior = std::mem::replace(&mut store.jobs[index], candidate.clone());
+            if let Err(error) = persist_store_locked(&self.store_path, &store) {
+                store.jobs[index] = prior;
+                return Err(error);
+            }
+            candidate
+        };
+        self.arm_timer();
+        Ok(Some(Ok(updated)))
+    }
+
     /// Enable or disable a cron job. Returns true if found.
     pub fn enable_job(self: &std::sync::Arc<Self>, id: &str, enabled: bool) -> bool {
         let found = {
@@ -354,12 +405,7 @@ impl CronService {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = store.jobs.iter_mut().find(|j| j.id == id) {
                 let prior = job.clone();
-                job.enabled = enabled;
-                if enabled {
-                    job.compute_next_run(now_ms);
-                } else {
-                    job.state.next_run_at_ms = None;
-                }
+                job.set_enabled(enabled, now_ms);
                 if let Err(e) = persist_store_locked(&self.store_path, &store) {
                     // Failed write: revert so memory matches the file.
                     if let Some(job) = store.jobs.iter_mut().find(|j| j.id == id) {
@@ -416,12 +462,7 @@ impl CronService {
             }
             let prior = store.jobs.clone();
             let found = if let Some(job) = store.jobs.iter_mut().find(|j| j.id == id) {
-                job.enabled = enabled;
-                if enabled {
-                    job.compute_next_run(now_ms);
-                } else {
-                    job.state.next_run_at_ms = None;
-                }
+                job.set_enabled(enabled, now_ms);
                 Some(job.clone())
             } else {
                 None
@@ -462,7 +503,11 @@ impl CronService {
                 .jobs
                 .iter()
                 .filter(|j| j.enabled)
-                .filter_map(|j| j.state.next_run_at_ms)
+                .flat_map(|j| {
+                    [j.state.next_run_at_ms, j.window.ends_at_ms]
+                        .into_iter()
+                        .flatten()
+                })
                 .min()
         };
 
@@ -633,7 +678,7 @@ impl CronService {
                 let mut to_delete = Vec::new();
 
                 for stored_job in &mut store.jobs {
-                    if !stored_job.is_due(now_ms) {
+                    if stored_job.expire(now_ms) || !stored_job.is_due(now_ms) {
                         continue;
                     }
                     if reserve.delivery.is_some() {
@@ -810,11 +855,13 @@ impl CronService {
         let _ = tokio::task::spawn_blocking(move || {
             let mut store = this.store.lock().unwrap_or_else(|e| e.into_inner());
             if job.delete_after_run {
-                store.jobs.retain(|candidate| candidate.id != job.id);
+                store.jobs.retain(|candidate| {
+                    candidate.id != job.id || candidate.revision != job.revision
+                });
             } else if let Some(stored) = store
                 .jobs
                 .iter_mut()
-                .find(|candidate| candidate.id == job.id)
+                .find(|candidate| candidate.id == job.id && candidate.revision == job.revision)
             {
                 stored.state.last_run_at_ms = Some(now_ms);
                 stored.state.last_status = Some("ok".into());
@@ -847,11 +894,9 @@ impl CronService {
                 (attempts < MAX_DELIVERY_ATTEMPTS).then_some(now_ms + DELIVERY_RETRY_DELAY_MS);
             failed.enabled = attempts < MAX_DELIVERY_ATTEMPTS;
             let mut store = this.store.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(stored) = store
-                .jobs
-                .iter_mut()
-                .find(|candidate| candidate.id == failed.id)
-            {
+            if let Some(stored) = store.jobs.iter_mut().find(|candidate| {
+                candidate.id == failed.id && candidate.revision == failed.revision
+            }) {
                 *stored = failed;
             }
             if let Err(error) = persist_store_locked(&this.store_path, &store) {

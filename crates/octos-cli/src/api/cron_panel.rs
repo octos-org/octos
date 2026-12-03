@@ -45,8 +45,11 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
-use octos_bus::CronService;
-use octos_core::ui_protocol::{CronCreateMode, CronCreateSchedule, CronDeleteParams};
+use octos_bus::{CronJob, CronSchedule, CronService, cron_types::CronWindow};
+use octos_core::ui_protocol::{
+    CronCreateMode, CronCreateSchedule, CronDeleteParams, CronUpdateParams,
+};
+use serde::{Deserialize, Deserializer};
 
 use super::AppState;
 use super::router::AuthIdentity;
@@ -82,6 +85,9 @@ fn job_json(j: &octos_bus::CronJob, now_ms: i64) -> serde_json::Value {
         "id": j.id,
         "name": j.name,
         "enabled": j.enabled,
+        "revision": j.revision.to_string(),
+        "starts_at_ms": j.window.starts_at_ms,
+        "ends_at_ms": j.window.ends_at_ms,
         "schedule": j.schedule.for_display(),
         "message": crate::api::admin::truncate_str(&j.payload.message, 100),
         "channel": j.payload.channel,
@@ -171,6 +177,9 @@ pub(crate) enum CronApplicationError {
     CronExprRequired,
     InvalidTimezone,
     InvalidCronExpr,
+    InvalidPatch,
+    InvalidWindow,
+    RevisionConflict,
     GatewayRunning,
     CronStoreIo,
     JobNotFound,
@@ -194,8 +203,10 @@ impl CronApplicationError {
             | Self::InvalidEveryMs
             | Self::CronExprRequired
             | Self::InvalidTimezone
-            | Self::InvalidCronExpr => StatusCode::BAD_REQUEST,
-            Self::GatewayRunning => StatusCode::CONFLICT,
+            | Self::InvalidCronExpr
+            | Self::InvalidPatch
+            | Self::InvalidWindow => StatusCode::BAD_REQUEST,
+            Self::GatewayRunning | Self::RevisionConflict => StatusCode::CONFLICT,
         }
     }
 
@@ -231,6 +242,11 @@ impl CronApplicationError {
             Self::InvalidCronExpr => {
                 "invalid_cron_expr: expected six fields including seconds, no explicit year, and an upcoming run on or before 2099-12-31; for example 0 0 9 * * *"
             }
+            Self::InvalidPatch => "invalid_cron_patch",
+            Self::InvalidWindow => {
+                "invalid_cron_window: use UTC bounds with an eligible occurrence"
+            }
+            Self::RevisionConflict => "cron_revision_conflict",
             Self::GatewayRunning => "gateway_running",
             Self::CronStoreIo => "cron_store_io",
             Self::JobNotFound => "job_not_found",
@@ -313,12 +329,7 @@ pub(crate) async fn apply_cron_toggle(
         .iter_mut()
         .find(|j| j.id == job_id)
         .ok_or(ToggleError::NotFound)?;
-    job.enabled = enabled;
-    if enabled {
-        job.compute_next_run(Utc::now().timestamp_millis());
-    } else {
-        job.state.next_run_at_ms = None;
-    }
+    job.set_enabled(enabled, Utc::now().timestamp_millis());
     let updated = job.clone();
     let json = serde_json::to_string_pretty(&store).map_err(|_| ToggleError::Io)?;
     // Route through the SAME atomic writer CronService uses — one
@@ -488,14 +499,10 @@ impl CronApplicationService {
         if message.is_empty() {
             return Err(CronApplicationError::MessageRequired);
         }
-        if matches!(params.schedule, CronCreateSchedule::Every { every_ms: 0 }) {
-            return Err(CronApplicationError::EveryMsMustBePositive);
-        }
-        if let Some(timezone) = params.timezone.as_deref()
-            && !octos_bus::cron_types::is_valid_cron_timezone(timezone)
-        {
-            return Err(CronApplicationError::InvalidTimezone);
-        }
+        let window = CronWindow {
+            starts_at_ms: params.starts_at_ms,
+            ends_at_ms: params.ends_at_ms,
+        };
         let now_ms = Utc::now().timestamp_millis();
         let schedule = match params.schedule {
             CronCreateSchedule::Folder { path } => {
@@ -504,6 +511,8 @@ impl CronApplicationService {
                     || params.deliver
                     || params.channel.is_some()
                     || params.chat_id.is_some()
+                    || window.starts_at_ms.is_some()
+                    || window.ends_at_ms.is_some()
                 {
                     return Err(CronApplicationError::InvalidFolder);
                 }
@@ -520,39 +529,7 @@ impl CronApplicationService {
                 .await?;
                 return Ok(CronJobApplicationResult { job });
             }
-            CronCreateSchedule::At { at_ms } => {
-                if !octos_bus::cron_types::is_supported_cron_run_at_ms(at_ms) {
-                    return Err(CronApplicationError::InvalidAtMs);
-                }
-                octos_bus::CronSchedule::At { at_ms }
-            }
-            CronCreateSchedule::Every { every_ms } => {
-                if every_ms <= 0 {
-                    return Err(CronApplicationError::EveryMsMustBePositive);
-                }
-                if octos_bus::cron_types::next_every_run_at_ms(now_ms, every_ms).is_none() {
-                    return Err(CronApplicationError::InvalidEveryMs);
-                }
-                octos_bus::CronSchedule::Every { every_ms }
-            }
-            CronCreateSchedule::Cron { expr } => {
-                if expr.trim().is_empty() {
-                    return Err(CronApplicationError::CronExprRequired);
-                }
-                // CLI/tool compatibility allows field-internal spaces; OUP does not.
-                if expr.split_whitespace().count() != 6 {
-                    return Err(CronApplicationError::InvalidCronExpr);
-                }
-                let expr = octos_bus::cron_expression::standard_cron_expression(&expr)
-                    .map_err(|_| CronApplicationError::InvalidCronExpr)?;
-                if !octos_bus::cron_types::is_valid_cron_expression(
-                    &expr,
-                    params.timezone.as_deref(),
-                ) {
-                    return Err(CronApplicationError::InvalidCronExpr);
-                }
-                octos_bus::CronSchedule::Cron { expr }
-            }
+            schedule => timer_schedule(schedule, params.timezone.as_deref(), now_ms)?,
         };
         let mode = match params.mode {
             CronCreateMode::Agent => octos_bus::CronMode::Agent,
@@ -577,9 +554,50 @@ impl CronApplicationService {
             mode,
         };
         let job = service
-            .add_job_with_origin(name, schedule, payload, params.timezone, origin)
-            .map_err(|_| CronApplicationError::CronStoreIo)?;
+            .add_job_with_window(name, schedule, payload, params.timezone, origin, window)
+            .map_err(cron_write_error)?;
         let now_ms = Utc::now().timestamp_millis();
+        Ok(CronJobApplicationResult {
+            job: cap_cron_row(job_json(&job, now_ms)),
+        })
+    }
+
+    pub(crate) async fn update(
+        &self,
+        identity: &AuthIdentity,
+        headers: &HeaderMap,
+        params: CronUpdateParams,
+    ) -> Result<CronJobApplicationResult, CronApplicationError> {
+        use CronApplicationError as Error;
+        let profile_id = self.resolve_profile_id(identity, headers, Some(&params.session_id))?;
+        if params
+            .session_id
+            .profile_id()
+            .is_some_and(|scope| scope != profile_id)
+        {
+            return Err(Error::AuthScopeViolation);
+        }
+        let path = cron_path_for(&self.profile_data_dir(&profile_id)?);
+        let patch: CronPatch =
+            serde_json::from_value(params.patch).map_err(|_| Error::InvalidPatch)?;
+        let _mutation = CRON_MUTATION_LOCK.lock().await;
+        if gateway_running(&self.state, &profile_id).await {
+            return Err(Error::GatewayRunning);
+        }
+        let service = mutation_service(&self.state, &profile_id, path);
+        let now_ms = Utc::now().timestamp_millis();
+        let job = tokio::task::spawn_blocking(move || {
+            service.edit_job(&params.job_id, |job| {
+                if job.revision.to_string() != params.expected_revision {
+                    return Err(Error::RevisionConflict);
+                }
+                patch.apply(job, now_ms)
+            })
+        })
+        .await
+        .map_err(|error| cron_write_error(error.into()))?
+        .map_err(cron_write_error)?
+        .ok_or(Error::JobNotFound)??;
         Ok(CronJobApplicationResult {
             job: cap_cron_row(job_json(&job, now_ms)),
         })
@@ -668,5 +686,119 @@ impl CronApplicationService {
             Err(ToggleError::NotFound) => Err(CronApplicationError::JobNotFound),
             Err(ToggleError::Io) => Err(CronApplicationError::CronStoreIo),
         }
+    }
+}
+
+fn cron_write_error(error: eyre::Report) -> CronApplicationError {
+    if error.is::<octos_bus::cron_types::CronWindowError>() {
+        return CronApplicationError::InvalidWindow;
+    }
+    tracing::warn!(%error, "cron store update failed");
+    CronApplicationError::CronStoreIo
+}
+
+fn timer_schedule(
+    schedule: CronCreateSchedule,
+    timezone: Option<&str>,
+    now_ms: i64,
+) -> Result<CronSchedule, CronApplicationError> {
+    use CronApplicationError as Error;
+    if timezone.is_some_and(|tz| !octos_bus::cron_types::is_valid_cron_timezone(tz)) {
+        return Err(Error::InvalidTimezone);
+    }
+    match schedule {
+        CronCreateSchedule::Folder { .. } => Err(Error::InvalidPatch),
+        CronCreateSchedule::At { at_ms }
+            if octos_bus::cron_types::is_supported_cron_run_at_ms(at_ms) =>
+        {
+            Ok(CronSchedule::At { at_ms })
+        }
+        CronCreateSchedule::At { .. } => Err(Error::InvalidAtMs),
+        CronCreateSchedule::Every { every_ms } if every_ms <= 0 => {
+            Err(Error::EveryMsMustBePositive)
+        }
+        CronCreateSchedule::Every { every_ms }
+            if octos_bus::cron_types::next_every_run_at_ms(now_ms, every_ms).is_some() =>
+        {
+            Ok(CronSchedule::Every { every_ms })
+        }
+        CronCreateSchedule::Every { .. } => Err(Error::InvalidEveryMs),
+        CronCreateSchedule::Cron { expr } => {
+            if expr.trim().is_empty() {
+                return Err(Error::CronExprRequired);
+            }
+            if expr.split_whitespace().count() != 6 {
+                return Err(Error::InvalidCronExpr);
+            }
+            let expr = octos_bus::cron_expression::standard_cron_expression(&expr)
+                .map_err(|_| Error::InvalidCronExpr)?;
+            if !octos_bus::cron_types::is_valid_cron_expression(&expr, timezone) {
+                return Err(Error::InvalidCronExpr);
+            }
+            Ok(CronSchedule::Cron { expr })
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CronPatch {
+    #[serde(default, deserialize_with = "present")]
+    schedule: Option<CronCreateSchedule>,
+    #[serde(default, deserialize_with = "present")]
+    message: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    timezone: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    starts_at_ms: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "present")]
+    ends_at_ms: Option<Option<i64>>,
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl CronPatch {
+    fn apply(self, job: &mut CronJob, now_ms: i64) -> Result<(), CronApplicationError> {
+        use CronApplicationError as Error;
+        if let Some(tz) = self.timezone {
+            if tz
+                .as_deref()
+                .is_some_and(|tz| !octos_bus::cron_types::is_valid_cron_timezone(tz))
+            {
+                return Err(Error::InvalidTimezone);
+            }
+            job.timezone = tz;
+        }
+        if let Some(schedule) = self.schedule {
+            job.schedule = timer_schedule(schedule, job.timezone.as_deref(), now_ms)?;
+            job.delete_after_run = matches!(job.schedule, CronSchedule::At { .. });
+        }
+        if let Some(message) = self.message {
+            if message.trim().is_empty() {
+                return Err(Error::MessageRequired);
+            }
+            job.payload.message = message;
+        }
+        if let Some(start) = self.starts_at_ms {
+            job.window.starts_at_ms = start;
+        }
+        if let Some(end) = self.ends_at_ms {
+            job.window.ends_at_ms = end;
+        }
+        job.window.validate().map_err(|_| Error::InvalidWindow)?;
+        job.state.delivery_attempts = 0;
+        job.state.delivery_fire_at_ms = None;
+        if job.enabled {
+            if matches!(job.schedule, CronSchedule::At { at_ms } if at_ms <= now_ms) {
+                return Err(Error::InvalidAtMs);
+            }
+            job.compute_first_run(now_ms)
+                .map_err(|_| Error::InvalidWindow)?;
+        } else {
+            job.state.next_run_at_ms = None;
+        }
+        Ok(())
     }
 }

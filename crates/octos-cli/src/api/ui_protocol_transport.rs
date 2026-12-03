@@ -98,7 +98,7 @@ use octos_core::ui_protocol::{
     AgentOutputDeltaEvent, AgentUpdatedEvent, ApprovalAutoResolvedEvent, ApprovalCancelledEvent,
     ApprovalCommandDetails, ApprovalDecidedEvent, ApprovalDecision, ApprovalId,
     ApprovalRenderHints, ApprovalRequestedEvent, ApprovalTypedDetails, AttachmentOwnerV2,
-    ContentBulkDeleteParams, ContentDeleteParams, ContentListParams,
+    CRON_MANAGEMENT_FEATURE, ContentBulkDeleteParams, ContentDeleteParams, ContentListParams,
     ContextCompactionCompletedEvent, ContextCompactionStartedEvent,
     ContextNormalizationReportedEvent, CronListParams, CronToggleParams, EnvelopeTokenUsage,
     EnvelopeV2, EnvelopeV2Notification, FileRef, HydratedMessage, HydratedTurn, InputItem,
@@ -2153,6 +2153,7 @@ pub(crate) struct ConnectionUiFeatures {
     /// Phase D-1 truly additive — pre-existing clients cannot trip into
     /// the new methods without explicit negotiation.
     auxiliary_rest_to_ws_v1: bool,
+    cron_management: bool,
     memory_session_scope_v1: bool,
     /// UPCR-2026-021 M15 autonomy capability root. Optional agent, goal,
     /// and loop groups are honoured only when this base capability is
@@ -2288,6 +2289,7 @@ impl ConnectionUiFeatures {
                 query,
                 UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
             ),
+            cron_management: has_ui_feature(headers, query, CRON_MANAGEMENT_FEATURE),
             auxiliary_rest_to_ws_v1: has_ui_feature(
                 headers,
                 query,
@@ -2444,6 +2446,7 @@ impl ConnectionUiFeatures {
             background_activity: true,
             projection_envelope_v2: false,
             auxiliary_rest_to_ws_v1: true,
+            cron_management: false,
             memory_session_scope_v1: true,
             coding_autonomy_v1: true,
             coding_agent_control_v1: true,
@@ -2520,6 +2523,7 @@ impl ConnectionUiFeatures {
             background_activity: has(UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1),
             projection_envelope_v2: has(UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2),
             auxiliary_rest_to_ws_v1: has(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1),
+            cron_management: false,
             memory_session_scope_v1: has(UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1),
             coding_autonomy_v1: has(UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1),
             coding_agent_control_v1: has(UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1),
@@ -2646,6 +2650,9 @@ impl ConnectionUiFeatures {
         }
         if self.projection_envelope_v2 {
             requested.push(UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2);
+        }
+        if self.cron_management {
+            requested.push(CRON_MANAGEMENT_FEATURE);
         }
         if self.auxiliary_rest_to_ws_v1 {
             requested.push(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1);
@@ -8984,15 +8991,16 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
-            UiCommand::CronCreate(params) => {
-                handle_cron_create(
+            command @ (UiCommand::CronCreate(_) | UiCommand::CronUpdate(_)) => {
+                handle_cron_configuration(
                     &ws,
                     &state,
                     &connection_headers,
                     connection_identity.as_ref(),
                     true,
                     id,
-                    params,
+                    command,
+                    features.cron_management,
                 )
                 .await;
             }
@@ -10135,9 +10143,8 @@ where
                     handle_memory_ingest(&ws, &state, &connection_headers, None, false, id, params)
                         .await;
                 }
-                UiCommand::CronCreate(params) => {
-                    handle_cron_create(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
+                command @ (UiCommand::CronCreate(_) | UiCommand::CronUpdate(_)) => {
+                    let _ = send_rpc_error(&ws, Some(id), auth_unavailable_error(command.method()));
                 }
                 UiCommand::CronDelete(params) => {
                     handle_cron_delete(&ws, &state, &connection_headers, None, false, id, params)
@@ -22844,6 +22851,7 @@ fn route_rpc_command(
         | octos_core::ui_protocol::methods::CRON_DELETE
         | octos_core::ui_protocol::methods::CRON_LIST
         | octos_core::ui_protocol::methods::CRON_TOGGLE => Some(features.auxiliary_rest_to_ws_v1),
+        octos_core::ui_protocol::methods::CRON_UPDATE => Some(features.cron_management),
         APPUI_METHOD_MCP_CONNECTOR_CREATE
         | APPUI_METHOD_MCP_CONNECTOR_UPDATE
         | APPUI_METHOD_MCP_CONNECTOR_DELETE
@@ -23058,6 +23066,7 @@ fn session_ingress_callable_method(method: &str) -> bool {
             | octos_core::ui_protocol::methods::MEMORY_RECORDS
             | octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES
             | octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE
+            | octos_core::ui_protocol::methods::CRON_UPDATE
             | octos_core::ui_protocol::methods::CRON_LIST
             | octos_core::ui_protocol::methods::CRON_TOGGLE
             | octos_core::ui_protocol::methods::SESSION_FORK
@@ -23161,6 +23170,7 @@ fn validate_session_ingress_command_scope(
         | UiCommand::MemoryRecordSources(_)
         | UiCommand::MemoryRecordDelete(_)
         | UiCommand::CronCreate(_)
+        | UiCommand::CronUpdate(_)
         | UiCommand::CronDelete(_)
         | UiCommand::CronList(_)
         | UiCommand::CronToggle(_)
@@ -34859,16 +34869,17 @@ async fn handle_cron_list(
     }
 }
 
-async fn handle_cron_create(
+async fn handle_cron_configuration(
     ws: &WsConnection,
     state: &Arc<AppState>,
     headers: &HeaderMap,
     identity: Option<&AuthIdentity>,
     close_on_auth_unavailable: bool,
     id: String,
-    params: octos_core::ui_protocol::CronCreateParams,
+    command: UiCommand,
+    cron_management: bool,
 ) {
-    let method = octos_core::ui_protocol::methods::CRON_CREATE;
+    let method = command.method();
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -34876,9 +34887,18 @@ async fn handle_cron_create(
         let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
         return;
     };
-    let result = super::cron_panel::CronApplicationService::new(state.clone())
-        .create(&identity, headers, params)
-        .await;
+    let service = super::cron_panel::CronApplicationService::new(state.clone());
+    let result = match command {
+        UiCommand::CronCreate(params) => {
+            if !cron_management && (params.starts_at_ms.is_some() || params.ends_at_ms.is_some()) {
+                Err(super::cron_panel::CronApplicationError::InvalidWindow)
+            } else {
+                service.create(&identity, headers, params).await
+            }
+        }
+        UiCommand::CronUpdate(params) => service.update(&identity, headers, params).await,
+        _ => unreachable!("cron configuration only handles create and update"),
+    };
     match result {
         Ok(result) => {
             send_aux_rpc_result(ws, id, method, json!({ "job": result.job }));

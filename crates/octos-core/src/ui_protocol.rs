@@ -193,6 +193,7 @@ pub const UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2: &str = "projection.envelop
 /// REST endpoints stay live for clients that do not negotiate this
 /// feature; D-1 is additive only. Phase D-5 retires the REST routes
 /// once `octos-web` has migrated (tracked separately).
+pub const CRON_MANAGEMENT_FEATURE: &str = "cron.management.v1";
 pub const UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1: &str = "auxiliary.rest_to_ws.v1";
 
 /// Optional session-bound profile selection for all seven memory RPCs.
@@ -403,6 +404,7 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
     UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1,
     UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
+    CRON_MANAGEMENT_FEATURE,
     UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
     UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
     UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
@@ -503,6 +505,7 @@ fn method_capability_gate(method: &str) -> Option<&'static str> {
         | methods::CRON_DELETE
         | methods::CRON_LIST
         | methods::CRON_TOGGLE => Some(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1),
+        methods::CRON_UPDATE => Some(CRON_MANAGEMENT_FEATURE),
         methods::AGENT_LIST
         | methods::AGENT_STATUS_READ
         | methods::AGENT_OUTPUT_READ
@@ -1488,6 +1491,7 @@ pub mod methods {
     pub const MEMORY_RECORD_DELETE: &str = "memory/record_delete";
     /// Replaces `GET /api/my/cron` — cron panel job listing.
     pub const CRON_CREATE: &str = "cron/create";
+    pub const CRON_UPDATE: &str = "cron/update";
     pub const CRON_DELETE: &str = "cron/delete";
     pub const CRON_LIST: &str = "cron/list";
     /// Replaces `PUT /api/my/cron/{job_id}/enabled` — cron job toggle.
@@ -1701,6 +1705,7 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::MEMORY_RECORD_SOURCES,
     methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
+    methods::CRON_UPDATE,
     methods::CRON_DELETE,
     methods::CRON_LIST,
     methods::CRON_TOGGLE,
@@ -1861,6 +1866,7 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::MEMORY_RECORD_SOURCES,
     methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
+    methods::CRON_UPDATE,
     methods::CRON_DELETE,
     methods::CRON_LIST,
     methods::CRON_TOGGLE,
@@ -4932,6 +4938,18 @@ pub struct CronCreateParams {
     pub mode: CronCreateMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CronUpdateParams {
+    pub session_id: SessionKey,
+    pub job_id: String,
+    pub expected_revision: String,
+    pub patch: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5421,6 +5439,7 @@ pub enum UiCommand {
     MemoryRecordSources(MemoryRecordSourcesParams),
     MemoryRecordDelete(MemoryRecordDeleteParams),
     CronCreate(CronCreateParams),
+    CronUpdate(CronUpdateParams),
     CronDelete(CronDeleteParams),
     CronList(CronListParams),
     CronToggle(CronToggleParams),
@@ -5502,6 +5521,7 @@ impl UiCommand {
             Self::MemoryRecordSources(_) => methods::MEMORY_RECORD_SOURCES,
             Self::MemoryRecordDelete(_) => methods::MEMORY_RECORD_DELETE,
             Self::CronCreate(_) => methods::CRON_CREATE,
+            Self::CronUpdate(_) => methods::CRON_UPDATE,
             Self::CronDelete(_) => methods::CRON_DELETE,
             Self::CronList(_) => methods::CRON_LIST,
             Self::CronToggle(_) => methods::CRON_TOGGLE,
@@ -5584,6 +5604,7 @@ impl UiCommand {
             Self::MemoryRecordSources(params) => serde_json::to_value(params),
             Self::MemoryRecordDelete(params) => serde_json::to_value(params),
             Self::CronCreate(params) => serde_json::to_value(params),
+            Self::CronUpdate(params) => serde_json::to_value(params),
             Self::CronDelete(params) => serde_json::to_value(params),
             Self::CronList(params) => serde_json::to_value(params),
             Self::CronToggle(params) => serde_json::to_value(params),
@@ -5739,6 +5760,7 @@ impl UiCommand {
                 Ok(Self::MemoryRecordDelete(decode_params(method, params)?))
             }
             methods::CRON_CREATE => Ok(Self::CronCreate(decode_params(method, params)?)),
+            methods::CRON_UPDATE => Ok(Self::CronUpdate(decode_params(method, params)?)),
             methods::CRON_DELETE => Ok(Self::CronDelete(decode_params(method, params)?)),
             methods::CRON_LIST => Ok(Self::CronList(decode_optional_params(method, params)?)),
             methods::CRON_TOGGLE => Ok(Self::CronToggle(decode_params(method, params)?)),
