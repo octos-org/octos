@@ -337,32 +337,33 @@ impl BackgroundRuns {
         &self,
         run: &BackgroundRun,
         delivery_id: Uuid,
+        failure_code: Option<String>,
     ) -> Result<Option<BackgroundRun>> {
         self.change_attempt(run, |current| {
-            if current.snapshot.state != RunState::Running {
-                return Ok(false);
-            }
-            let Some(index) = current
-                .pending_publications
-                .iter()
-                .position(|pending| pending.delivery.delivery_id == delivery_id)
-            else {
+            let Some(index) = current.pending_publications.iter().position(|pending| {
+                current.snapshot.state == RunState::Running
+                    && pending.delivery.delivery_id == delivery_id
+            }) else {
                 return Ok(false);
             };
             let published = current.pending_publications.remove(index);
-            current.snapshot.deliveries.push(published.delivery);
-            let state = if current.pending_publications.is_empty() {
-                RunState::Succeeded
+            let state = if failure_code.is_some() {
+                current.pending_publications.clear();
+                RunState::Failed
             } else {
-                RunState::Running
+                current.snapshot.deliveries.push(published.delivery);
+                if current.pending_publications.is_empty() {
+                    RunState::Succeeded
+                } else {
+                    RunState::Running
+                }
             };
-            current.transition(state, None)?;
+            current.transition(state, failure_code)?;
             Ok(true)
         })
     }
 
-    /// A worker lost while running might have performed a side effect. Only
-    /// a producer with a known checkpoint can reconcile it via explicit resume.
+    /// Only a checkpointed producer can reconcile a lost worker.
     pub fn recover_lost_attempt(
         &self,
         run: &BackgroundRun,
