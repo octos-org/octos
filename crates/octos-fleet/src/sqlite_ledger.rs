@@ -714,140 +714,6 @@ impl GoalLedger {
             &goal.time_used_seconds,
         ]
     }
-
-    /// Create a new goal.
-    /// #2066 round 2 (codex R3) — creation writers carry the same #2063
-    /// activation guard as the update writers: an `active` snapshot whose own
-    /// arithmetic is exhausted lands `budget_limited`. No code path may
-    /// produce an active-and-exhausted row, including the very first insert.
-    ///
-    /// #2068 — the schema step and the insert run inside ONE `BEGIN IMMEDIATE`
-    /// transaction, for the same reason [`Self::create_task`] does it: as two
-    /// autocommit statements a concurrent migration could commit in between.
-    /// `BEGIN IMMEDIATE` serializes against the eager migration's own
-    /// `BEGIN IMMEDIATE`, so the pair runs wholly before or wholly after it.
-    pub fn create_goal(&self, goal: &Goal) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::ensure_goals_time_column(&tx)?;
-        tx.execute(
-            Self::GOALS_INSERT_HEAD,
-            Self::goals_insert_params(goal).as_slice(),
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// #1957 — upsert the goal row with its REAL fields. `create_goal` was the
-    /// only writer and callers used a placeholder (objective empty, status
-    /// stale, tokens 0) purely to satisfy the findings/escalations FK, so an
-    /// audit of the ledger saw no real goal state. This writes the authoritative
-    /// objective/status/tokens/budget on first use AND keeps them fresh on every
-    /// later call. `created_at_ms` and `revision` are preserved on conflict.
-    ///
-    /// #1957 codex #2 — the UPDATE is GUARDED so a stale snapshot cannot undo a
-    /// newer one. Three clauses:
-    ///  1. `updated_at_ms >=`: only overwrite when the incoming snapshot is at
-    ///     least as new as the stored row. Both producers (the transition sync
-    ///     and the finding/escalation path) capture `status` and `updated_at_ms`
-    ///     together under the orchestrator state lock, so a stale status always
-    ///     carries a stale timestamp and this clause rejects it. `>=` (not `>`)
-    ///     keeps same-instant re-writes of the SAME state idempotent.
-    ///  2. `tokens_used >=` (#1965 codex round): the counter is MONOTONIC per
-    ///     `goal_id` — every in-memory writer only ever `saturating_add`s, a
-    ///     replacement goal mints a FRESH goal_id (different ledger file), and
-    ///     re-activation never resets counters. Two peers finishing in the
-    ///     SAME millisecond tie on clause 1, so without this clause the
-    ///     smaller charge upserting second would roll the durable counter
-    ///     backwards while memory holds the higher total.
-    ///  3. never downgrade a `complete` row to a non-`complete` status. This is
-    ///     defence-in-depth against the millisecond-resolution tie the `>=`
-    ///     clause alone cannot break: `complete` is terminal for a given
-    ///     `goal_id` (re-activation mints a FRESH goal_id), so no legitimate
-    ///     writer ever moves an existing `complete` row back to active/blocked.
-    ///     `blocked` is deliberately NOT protected — a blocked goal is
-    ///     user-resumable to `active` under the same id.
-    ///     #2066 round 2 (codex R3) — `cleared` joins `complete` as an
-    ///     immutable STATUS: an under-budget snapshot must not resurrect a
-    ///     cleared row to `active`. Counters on a cleared row may still
-    ///     accrue via [`Self::settle_cleared_goal_cost_delta`] (the
-    ///     post-clear settle path), which never touches status.
-    ///
-    /// #1973 fix-round — returns whether the write was ADMITTED (`true`: the
-    /// row was inserted, or the guarded update fired), via SQLite's
-    /// rows-changed count. A guarded rejection returns `false`, so an
-    /// administrative STATUS sync (park/clear) whose snapshot carries stale
-    /// lower counters can detect the loss and retry once with max'd monotonic
-    /// fields — instead of silently leaving the row on its old status while a
-    /// decision row claims the transition happened.
-    /// #2063 — the VALUES status expression enforces the activation guard on
-    /// the snapshot's OWN arithmetic (`active` while `tokens_used >=
-    /// token_budget` lands `budget_limited`); `excluded.status` picks up the
-    /// transformed value, so the guard covers the insert arm AND the update
-    /// arm with one expression. Defense-in-depth here — the reachable hole is
-    /// the status-only [`Self::cas_goal_status`] — but the invariant lives in
-    /// every write of this family, not in its callers.
-    /// #2068 — `time_used_seconds` joins the SET list as a per-column
-    /// MAX-merge, and the three admission clauses above are deliberately left
-    /// alone. Adding a fourth (`excluded.time_used_seconds >=
-    /// goals.time_used_seconds`) would make the guard STRICTER and newly
-    /// REJECT whole writes that land today: the counters are advanced
-    /// independently by each process's own in-memory record, so a peer
-    /// snapshot can legitimately carry higher tokens and lower seconds, and a
-    /// row-level rejection would throw away its token update too. The
-    /// MAX-merge gives the new dimension the same monotonic protection clause
-    /// 2 gives tokens, without touching WHICH writes are admitted.
-    ///
-    /// ## KNOWN LOSS — a stale writer base drops an increment (#2083)
-    ///
-    /// The MAX-merge keeps the stored value from going BACKWARDS; it does not
-    /// guarantee the increment lands. This upsert takes an ABSOLUTE snapshot,
-    /// so when the writer's own base lags the durable row the increment is
-    /// unrecoverable from the two values SQL can see. Reachable today:
-    /// `persist_goal_state_with_store` discards store-write errors
-    /// (`let _ = store.append_event(…)`) and goal restoration trusts the
-    /// supervisor metadata it finds (`supervisor_metadata_u64(…,
-    /// "time_used_seconds").unwrap_or(0)`), so memory can restart behind the
-    /// ledger. Row `time = 20`, memory restored at `10`, a turn adds `5`
-    /// (`charge_goal_tokens_gated`) → snapshot `15`, admitted because the
-    /// TOKEN clause passes, and `MAX(20, 15)` stores `20` when the true
-    /// cumulative value is `25`.
-    ///
-    /// This is a property of the absolute-snapshot sync, not of time: a
-    /// lagging TOKEN base makes clause 2 reject the whole write instead, which
-    /// also fails to record the increment. Fixing it properly means
-    /// delta-aware settlement, or reconciling the writer's base against the
-    /// durable row inside one transaction — a change to how the orchestrator
-    /// syncs, tracked in #2083 and deliberately out of scope here. Until then,
-    /// ordinary NON-cleared time accounting can under-count by one turn's
-    /// increment whenever the supervisor base lags the ledger. The cleared-goal
-    /// settle path does NOT have this hole: it writes true deltas
-    /// ([`Self::settle_cleared_goal_cost_delta`]).
-    pub fn upsert_goal(&self, goal: &Goal) -> Result<bool> {
-        const TAIL: &str = "
-             ON CONFLICT(goal_id) DO UPDATE SET
-                 objective = excluded.objective,
-                 status = excluded.status,
-                 tokens_used = excluded.tokens_used,
-                 token_budget = excluded.token_budget,
-                 continuations_used = excluded.continuations_used,
-                 time_used_seconds = MAX(goals.time_used_seconds, excluded.time_used_seconds),
-                 updated_at_ms = excluded.updated_at_ms
-             WHERE excluded.updated_at_ms >= goals.updated_at_ms
-               AND excluded.tokens_used >= goals.tokens_used
-               AND NOT (goals.status = 'complete' AND excluded.status <> 'complete')
-               AND NOT (goals.status = 'cleared' AND excluded.status <> 'cleared')";
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::ensure_goals_time_column(&tx)?;
-        let admitted = tx.execute(
-            &format!("{}{TAIL}", Self::GOALS_INSERT_HEAD),
-            Self::goals_insert_params(goal).as_slice(),
-        )?;
-        tx.commit()?;
-        Ok(admitted > 0)
-    }
-
     /// Upsert a goal snapshot whose token/time values are a STABLE counter
     /// base, excluding every delta owned by [`Self::charge_goal_counters`].
     /// Unlike [`Self::upsert_goal`], this writer MAX-merges both cost columns
@@ -1121,67 +987,6 @@ impl GoalLedger {
             _ => -1,
         }
     }
-
-    /// Create a new task.
-    ///
-    /// Round 5: the initial `authority` is derived from `task.status` (see
-    /// [`Self::creation_authority_for_status`]) when the column exists; on a
-    /// not-yet-migrated legacy database (reachable through the plain
-    /// [`Self::open`], which deliberately runs no migration) the statement
-    /// falls back to the legacy shape and never references the column.
-    ///
-    /// Round 6 (V3): the schema inspection and the insert run inside ONE
-    /// `BEGIN IMMEDIATE` transaction. As two autocommit statements they were
-    /// a TOCTOU: a concurrent connection could commit the migration between
-    /// the check and the insert, and the busy handler makes that the COMMON
-    /// interleaving, not a rare one — the legacy-shape insert blocks on the
-    /// migration's write lock and then executes on the migrated table,
-    /// landing a terminal row at authority `-1` AFTER the backfill already
-    /// ran (permanently wrong-ranked). `BEGIN IMMEDIATE` serializes against
-    /// the migration's own `BEGIN IMMEDIATE` transaction, so the pair
-    /// either runs fully before the migration (and the backfill stamps the
-    /// row) or fully after it (and the derived-authority shape is chosen) —
-    /// the interleaving is impossible, not merely unlikely. Structural
-    /// argument only; the concurrency test is a tripwire.
-    pub fn create_task(&self, task: &Task) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if Self::tasks_has_column(&tx, "authority")? {
-            tx.execute(
-                "INSERT INTO tasks (task_id, goal_id, title, detail, status, assigned_peer, created_at_ms, updated_at_ms, authority)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    task.task_id,
-                    task.goal_id,
-                    task.title,
-                    task.detail,
-                    task.status,
-                    task.assigned_peer,
-                    task.created_at_ms,
-                    task.updated_at_ms,
-                    Self::creation_authority_for_status(&task.status),
-                ],
-            )?;
-        } else {
-            tx.execute(
-                "INSERT INTO tasks (task_id, goal_id, title, detail, status, assigned_peer, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    task.task_id,
-                    task.goal_id,
-                    task.title,
-                    task.detail,
-                    task.status,
-                    task.assigned_peer,
-                    task.created_at_ms,
-                    task.updated_at_ms,
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     /// #2055 — create a task row only when none exists yet
     /// (`INSERT … ON CONFLICT(task_id) DO NOTHING`).
     ///
@@ -1600,7 +1405,6 @@ impl GoalLedger {
     /// #1967 — this bulk-by-peer form stays the right call for the ANSWER and
     /// CLOSE paths ("everything open for this peer" IS the one escalation the
     /// depth-1 peer parked on / abandoned). The timeout sweep instead addresses
-    /// individual rows via [`Self::resolve_escalation_by_id`].
     pub fn resolve_escalation(
         &self,
         peer_id: &str,
@@ -1656,55 +1460,6 @@ impl GoalLedger {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
-
-    /// #1967 — TARGETED resolve: flip ONE escalation by primary key, provided
-    /// it is still `open`. Returns whether a row flipped (`false` = unknown id
-    /// or already resolved — a recorded resolution is never clobbered). Used
-    /// by the timeout sweep, which addresses each expired row individually;
-    /// the answer/close paths use the peer_id-bulk
-    /// [`Self::resolve_escalation`] instead (see its doc).
-    pub fn resolve_escalation_by_id(
-        &self,
-        escalation_id: &str,
-        resolution: &str,
-        resolved_by: &str,
-    ) -> Result<bool> {
-        let resolved_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let conn = self.conn.lock().unwrap();
-        let updated = conn.execute(
-            "UPDATE escalations
-             SET status = 'resolved', resolution = ?1, resolved_by = ?2, resolved_at_ms = ?3
-             WHERE escalation_id = ?4 AND status = 'open'",
-            params![resolution, resolved_by, resolved_at_ms, escalation_id],
-        )?;
-        Ok(updated > 0)
-    }
-
-    /// #1967 — timeout candidates for the escalation sweep: OPEN rows whose
-    /// `default_after_secs` timer has ELAPSED (`created_at_ms +
-    /// default_after_secs*1000 < now_ms`, strict). Deliberately NO goal
-    /// filter: the sweep addresses one per-goal ledger FILE, and the filename
-    /// is a lossy `sanitize_filename_for_ledger` mapping so the goal_id cannot
-    /// be recovered from the path — the rows carry it. Rows without a default
-    /// never qualify (the master must answer them via peer_respond, or
-    /// peer_close resolves them).
-    pub fn list_expired_open_escalations(&self, now_ms: i64) -> Result<Vec<Escalation>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {ESCALATION_SELECT_COLUMNS} FROM escalations
-             WHERE status = 'open' AND default_after_secs IS NOT NULL
-               AND created_at_ms + default_after_secs * 1000 < ?1
-             ORDER BY created_at_ms ASC"
-        ))?;
-        let rows = stmt
-            .query_map(params![now_ms], Self::escalation_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
-    }
-
     /// Append a decision to the ledger.
     pub fn append_decision(&self, decision: &Decision) -> Result<i64> {
         let mut conn = self.conn.lock().unwrap();
@@ -1858,84 +1613,6 @@ impl GoalLedger {
         )?;
         Ok(stored)
     }
-
-    /// #2066 round 2 (codex R6) / round 3 (codex fix 1 + 5) — GENUINELY
-    /// counters-only settle for a post-clear turn charge: `tokens_used`
-    /// MAX-merges the frozen clear-time base and adds the charge's DELTA,
-    /// `updated_at_ms` only ever moves forward, and STATUS is never touched
-    /// (round 3 removed the round-2 `cleared` CASE — the stamp owns the
-    /// status dimension, and a settle must never stamp a row it races). The
-    /// MAX-fold of the base is what makes settle-first converge: a stamp
-    /// arriving later MAX-merges to the same total (see
-    /// [`Self::stamp_goal_cleared`] for the arithmetic).
-    ///
-    /// Idempotency assumption: per-charge SINGLE DELIVERY — each in-process
-    /// accountant charge settles exactly once (one offload per charge); this
-    /// write has no dedupe key, so a replayed delta would double-count.
-    ///
-    /// #2068 — `time_used_seconds` settles the SAME way, and the MAX-fold is
-    /// REQUIRED for it, not merely copied from tokens. Two properties carry
-    /// the argument, both independently true of seconds: the counter is
-    /// per-goal MONOTONIC (every accountant `saturating_add`s it, and a
-    /// replacement goal mints a fresh goal_id), and each late charge is a
-    /// positive increment. The SQL then commutes for ANY row value `L` —
-    /// stamp→settle = `MAX(L,B)+D`; settle→stamp = `MAX(MAX(L,B)+D, B) =
-    /// MAX(L,B)+D`, since `MAX(L,B)+D ≥ B` for `D ≥ 0`. `L ≤ B` (the row
-    /// lags the frozen base, because nonterminal turns never sync it) is the
-    /// operational reality but is NOT needed for the identity — round 2
-    /// (codex H1) corrected an earlier version of this comment that leaned
-    /// on it.
-    ///
-    /// PLAIN accumulation (`time_used_seconds = time_used_seconds + D`) would
-    /// be order-DEPENDENT in exactly the common case: settle-first stores
-    /// `L+D`, and the later stamp's MAX-merge then collapses it to `B`
-    /// whenever `L+D ≤ B` — silently eating the delta — while stamp-first
-    /// stores `B+D`. The lag is a whole goal's history and the delta is one
-    /// turn, so `L+D ≤ B` is the NORMAL case, not a corner.
-    ///
-    /// SCOPE OF THE GUARANTEE (#2084): this commutes over DELIVERED deltas
-    /// only. A tombstone evicted at the cap (or purged past its horizon)
-    /// makes a later charge resolve to nothing, and this write's own
-    /// failures are logged and dropped — so with a drop in the mix the
-    /// settled row IS order-dependent (`L=0, B=100, D=10`:
-    /// settle→evict→stamp = 110; stamp→evict→settle = 100). Durable charge
-    /// identities with retry/dedupe are tracked in #2084.
-    ///
-    /// Returns whether a row changed (false ⇒ no such goal row — the caller
-    /// creates it first via [`Self::create_goal_if_absent`] and retries).
-    pub fn settle_cleared_goal_cost_delta(
-        &self,
-        goal_id: &str,
-        frozen_base_tokens: u64,
-        tokens_delta: u64,
-        frozen_base_time_seconds: u64,
-        time_delta: u64,
-        updated_at_ms: u64,
-    ) -> Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // #2068 round 2 (codex H6) — the other terminal write; same reason as
-        // the clear stamp. This is the LAST chance to record the in-flight
-        // turn's seconds on a goal that is already gone from memory.
-        Self::ensure_goals_time_column(&tx)?;
-        let changed = tx.execute(
-            "UPDATE goals SET tokens_used = MAX(tokens_used, ?1) + ?2,
-                 time_used_seconds = MAX(time_used_seconds, ?5) + ?6,
-                 updated_at_ms = MAX(updated_at_ms, ?3)
-             WHERE goal_id = ?4",
-            params![
-                frozen_base_tokens,
-                tokens_delta,
-                updated_at_ms,
-                goal_id,
-                frozen_base_time_seconds,
-                time_delta
-            ],
-        )?;
-        tx.commit()?;
-        Ok(changed > 0)
-    }
-
     /// List findings for a goal (level-triggered: only changes since `since_rowid`).
     ///
     /// Uses SQLite's rowid (monotonic per insert) as the cursor, NOT created_at_ms.
@@ -2049,23 +1726,6 @@ impl GoalLedger {
         Ok(u64::try_from(total).unwrap_or(0))
     }
 }
-
-/// Convenience helper: read findings from the ledger and compute a digest.
-///
-/// This wires the digest to the SQLite ledger end-to-end:
-/// 1. Read findings from ledger (sqlite_ledger::Finding)
-/// 2. Convert to records::Finding (the type digest consumes)
-/// 3. Compute digest
-pub fn digest_from_ledger(
-    ledger: &GoalLedger,
-    goal_id: &str,
-    opts: &crate::digest::DigestOptions,
-) -> Result<crate::digest::Digest> {
-    let findings = ledger.list_findings_since(goal_id, 0)?;
-    let records_findings: Vec<crate::records::Finding> = findings.iter().map(Into::into).collect();
-    Ok(crate::digest::digest(&records_findings, opts))
-}
-
 // Conversion from sqlite_ledger::Finding to records::Finding (the canonical type digest uses).
 // This allows digest() to consume findings from the SQLite ledger.
 impl From<&Finding> for crate::records::Finding {

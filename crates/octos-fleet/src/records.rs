@@ -99,15 +99,6 @@ pub enum AttemptStatus {
     Interrupted,
 }
 
-/// The worker kind backing a child. v1 ships only the stateless,
-/// bounded, non-interactive one-shot; the interactive session-worker is
-/// Phase 2b.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum WorkerKind {
-    #[default]
-    StatelessTask,
-}
-
 // ---------------------------------------------------------------------------
 // Fleet + budget
 // ---------------------------------------------------------------------------
@@ -196,7 +187,6 @@ pub struct FleetChildRecord {
     pub fleet_id: String,
     /// `child_id == plan task_id` in v1.
     pub child_id: String,
-    pub worker_kind: WorkerKind,
     pub status: ChildStatus,
     pub current_attempt_id: Option<String>,
     pub attempts_used: u32,
@@ -264,7 +254,6 @@ pub struct WorktreeBinding {
     pub base_commit: String,
     /// The git tree id of `base_commit`.
     pub base_tree: String,
-    pub bound_at_ms: u64,
     /// Whether a worker finished populating `checkout` from the branch. The
     /// controller creates checkouts EMPTY (`--no-checkout`); only a populated
     /// checkout holds work worth recovering, and snapshotting an unpopulated
@@ -706,7 +695,6 @@ pub struct OutboxEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FleetEventKind {
     ChildLaunching,
-    ChildRunning,
     ChildDone,
     FleetDrained,
 }
