@@ -1,6 +1,7 @@
 //! UPCR-2026-R94F8B0DC. The manifest producer owns its continuation data.
 use super::*;
-use octos_core::ui_protocol::background_runs as wire;
+use crate::{api::workspace_registry, runtime::SessionRuntime};
+use octos_core::ui_protocol::background_runs::{self as wire, RunState};
 use octos_store::background_runs::{
     AttemptOutcome, BackgroundRun, BackgroundRuns, ProducedFile, ResumeRun, RunProducer,
 };
@@ -62,19 +63,14 @@ impl Scope {
             AuthIdentity::User { .. } => return Err(not_found()),
             AuthIdentity::Admin => connection_profile,
         };
-        let row =
-            crate::api::workspace_registry::resolve_session_ref(state, profile_filter, session_ref)
-                .map_err(|_| not_found())?;
-        let profile = row.profile_id;
+        let profile = workspace_registry::resolve_session_ref(state, profile_filter, session_ref)
+            .map_err(|_| not_found())?
+            .profile_id;
         let data_dir = crate::api::handlers::resolve_profile_data_dir_by_id(state, &profile)
             .map_err(|_| not_found())?;
-        let (session, workspace) = crate::api::workspace_registry::notification_session(
-            state,
-            &data_dir,
-            &profile,
-            session_ref,
-        )
-        .ok_or_else(not_found)?;
+        let (session, workspace) =
+            workspace_registry::notification_session(state, &data_dir, &profile, session_ref)
+                .ok_or_else(not_found)?;
         let principal = match identity {
             AuthIdentity::Admin => "admin".to_owned(),
             AuthIdentity::User { .. } => format!(
@@ -92,10 +88,7 @@ impl Scope {
         })
     }
 
-    async fn executor(
-        &self,
-        state: &Arc<AppState>,
-    ) -> Result<Arc<crate::runtime::SessionRuntime>, RpcError> {
+    async fn executor(&self, state: &Arc<AppState>) -> Result<Arc<SessionRuntime>, RpcError> {
         let profile = ensure_session_profile_runtime(state, Some(&self.profile))
             .await?
             .ok_or_else(|| runtime_unavailable_error("Profile runtime is unavailable"))?;
@@ -121,21 +114,19 @@ impl Scope {
     }
 }
 
-fn producer_record(
-    runtime: &crate::runtime::SessionRuntime,
-    producer: &RunProducer,
-) -> Option<SkillActionRecord> {
-    trusted_skill_action_records(&runtime.profile.skill_actions, &runtime.tools, None, &[])
-        .into_iter()
-        .find(|record| {
-            record.action.checkpoint_version.as_deref() == Some(&producer.checkpoint_version)
-                && format!("{}/{}", record.skill_id, record.action.id) == producer.id
-        })
+fn producer_record(runtime: &SessionRuntime, producer: &RunProducer) -> Option<SkillActionRecord> {
+    producer.id.split_once('/')?;
+    let records =
+        trusted_skill_action_records(&runtime.profile.skill_actions, &runtime.tools, None, &[]);
+    let version = Some(&producer.checkpoint_version);
+    resolve_skill_action_record(&records, &producer.id)
+        .filter(|record| record.action.checkpoint_version.as_ref() == version)
+        .cloned()
 }
 
 pub(super) async fn invoke(
     state: &Arc<AppState>,
-    runtime: &Arc<crate::runtime::SessionRuntime>,
+    runtime: &Arc<SessionRuntime>,
     record: &SkillActionRecord,
     arguments: Value,
 ) -> Result<Value, RpcError> {
@@ -144,7 +135,7 @@ pub(super) async fn invoke(
             "Background execution is unavailable in this session",
         ));
     }
-    let session_ref = crate::api::workspace_registry::admitted_session_ref(
+    let session_ref = workspace_registry::admitted_session_ref(
         &runtime.profile.data_dir,
         &runtime.profile.profile_id,
         &runtime.session_key,
@@ -152,18 +143,8 @@ pub(super) async fn invoke(
     )
     .map_err(storage_error)?
     .ok_or_else(not_found)?;
-    let prepared = prepare_skill_action_tool_invocation(
-        &record.action,
-        &runtime.tools,
-        &runtime.workspace_root,
-        Some(&runtime.profile.profile_id),
-        arguments,
-    )?;
-    let [call] = prepared.calls.as_slice() else {
-        return Err(RpcError::invalid_params(
-            "A resumable action must submit one invocation",
-        ));
-    };
+    let arguments = Value::Object(action_arguments_object(arguments)?);
+    validate_action_arguments(&record.action.input_schema, &arguments)?;
     let producer = RunProducer {
         id: format!("{}/{}", record.skill_id, record.action.id),
         checkpoint_version: record
@@ -171,7 +152,7 @@ pub(super) async fn invoke(
             .checkpoint_version
             .clone()
             .ok_or_else(not_found)?,
-        arguments: call.args.clone(),
+        arguments,
     };
     let store = state
         .ui_protocol
@@ -220,24 +201,21 @@ pub(super) async fn dispatch(
             ));
         }
         let mut rows = match store.as_deref() {
-            Some(store) => store
-                .list(reference, params.cursor, limit + 1)
-                .map_err(storage_error)?
-                .ok_or_else(not_found)?,
+            Some(store) => {
+                let mut rows = store
+                    .list(reference, params.cursor, limit + 1)
+                    .map_err(storage_error)?
+                    .ok_or_else(not_found)?;
+                for run in rows.iter_mut().take(limit) {
+                    refresh(state, &scope, store, run).await?;
+                }
+                rows
+            }
             None if params.cursor.is_some() => return Err(not_found()),
             None => Vec::new(),
         };
-        let next_cursor = if rows.len() > limit {
-            rows.pop();
-            rows.last().map(|row| row.snapshot.run_id)
-        } else {
-            None
-        };
-        if let Some(store) = store.as_deref() {
-            for run in &mut rows {
-                refresh(state, &scope, store, run).await?;
-            }
-        }
+        let next_cursor = (rows.len() > limit).then(|| rows[limit - 1].snapshot.run_id);
+        rows.truncate(limit);
         let executor = resume_executor(state, &scope, &rows).await;
         let runs = rows
             .into_iter()
@@ -266,7 +244,7 @@ pub(super) async fn dispatch(
     }
     let executor = scope.executor(state).await?;
     let record = producer_record(&executor, &run.producer);
-    let permit = (run.snapshot.state == wire::RunState::Recoverable
+    let permit = (run.snapshot.state == RunState::Recoverable
         && run.snapshot.revision == params.expected_revision
         && record.is_some())
     .then(|| reserve_skill_action_batch().ok())
@@ -295,10 +273,10 @@ async fn resume_executor(
     state: &Arc<AppState>,
     scope: &Scope,
     runs: &[BackgroundRun],
-) -> Option<Arc<crate::runtime::SessionRuntime>> {
+) -> Option<Arc<SessionRuntime>> {
     if runs
         .iter()
-        .any(|run| run.snapshot.state == wire::RunState::Recoverable)
+        .any(|run| run.snapshot.state == RunState::Recoverable)
     {
         return scope.executor(state).await.ok();
     }
@@ -336,11 +314,8 @@ async fn refresh(
     Ok(())
 }
 
-fn view(
-    mut run: BackgroundRun,
-    executor: Option<&crate::runtime::SessionRuntime>,
-) -> wire::RunSnapshot {
-    run.snapshot.can_resume = run.snapshot.state == wire::RunState::Recoverable
+fn view(mut run: BackgroundRun, executor: Option<&SessionRuntime>) -> wire::RunSnapshot {
+    run.snapshot.can_resume = run.snapshot.state == RunState::Recoverable
         && executor.is_some_and(|runtime| producer_record(runtime, &run.producer).is_some());
     run.snapshot
 }
@@ -359,7 +334,7 @@ enum ProducerResult {
 
 fn queue_attempt(
     state: &Arc<AppState>,
-    runtime: &Arc<crate::runtime::SessionRuntime>,
+    runtime: &Arc<SessionRuntime>,
     store: Arc<BackgroundRuns>,
     run: BackgroundRun,
     record: SkillActionRecord,
@@ -384,7 +359,7 @@ fn queue_attempt(
 
 async fn execute_attempt(
     state: &Arc<AppState>,
-    runtime: &crate::runtime::SessionRuntime,
+    runtime: &Arc<SessionRuntime>,
     store: &BackgroundRuns,
     run: &BackgroundRun,
     record: &SkillActionRecord,
@@ -463,17 +438,13 @@ async fn execute_attempt(
                 }
                 Ok(ProducerResult::Succeeded { outputs }) => {
                     match publish_outputs(runtime, store, &active, outputs).await {
-                        Ok(None) => supervisor.mark_completed(&task_id, vec![]),
-                        Ok(Some(code)) => supervisor.mark_failed(&task_id, code),
+                        Ok(None) => AttemptOutcome::Succeeded,
+                        Ok(Some(code)) => AttemptOutcome::Failed(code),
                         Err(error) => {
-                            store.finish_attempt(
-                                &active,
-                                AttemptOutcome::Failed("publication_failed".into()),
-                            )?;
-                            return Err(error);
+                            tracing::warn!(%error, run_id = %run.snapshot.run_id, "background publication failed");
+                            AttemptOutcome::Failed("publication_failed".into())
                         }
                     }
-                    return Ok(());
                 }
                 Err(_) => AttemptOutcome::Failed("producer_invalid_result".into()),
             }
@@ -492,7 +463,7 @@ async fn execute_attempt(
 }
 
 async fn publish_outputs(
-    runtime: &crate::runtime::SessionRuntime,
+    runtime: &Arc<SessionRuntime>,
     store: &BackgroundRuns,
     run: &BackgroundRun,
     mut outputs: Vec<ProducedFile>,
@@ -505,10 +476,9 @@ async fn publish_outputs(
     );
     for output in &mut outputs {
         let path = workspace.join(&output.source).canonicalize()?;
+        let relative = path.strip_prefix(&workspace)?;
         eyre::ensure!(
-            path.is_file()
-                && path.starts_with(&workspace)
-                && !hidden.iter().any(|root| path.starts_with(root)),
+            path.is_file() && !hidden.iter().any(|root| path.starts_with(root)),
             "Background output is outside the session workspace",
         );
         let name = path
@@ -519,10 +489,7 @@ async fn publish_outputs(
             !name.chars().any(|c| c.is_control() || c == '\\'),
             "Invalid background output name"
         );
-        output.source = path
-            .strip_prefix(&workspace)?
-            .to_string_lossy()
-            .into_owned();
+        output.source = relative.to_string_lossy().into_owned();
         output.display_name = name.to_owned();
     }
     if let Some(reserved) = store.reserve_publications(run, outputs)? {
@@ -532,48 +499,43 @@ async fn publish_outputs(
 }
 
 async fn complete_publications(
-    runtime: &crate::runtime::SessionRuntime,
+    runtime: &Arc<SessionRuntime>,
     store: &BackgroundRuns,
     run: &BackgroundRun,
 ) -> eyre::Result<Option<String>> {
     // Serialize recovery and the worker through the same session manager.
     let mut sessions = runtime.sessions.lock().await;
-    let Some(run) = store
-        .read(&run.snapshot.session_ref, run.snapshot.run_id)?
-        .filter(|current| current.reservation == run.reservation)
-    else {
+    let current = store.read(&run.snapshot.session_ref, run.snapshot.run_id)?;
+    let Some(run) = current.filter(|current| current.reservation == run.reservation) else {
         return Ok(None);
     };
     for output in &run.pending_publications {
-        let data_dir = runtime.profile.data_dir.clone();
-        let retention = runtime.profile.artifact_retention;
-        let session = runtime.session_key.clone();
-        let source = PathBuf::from(&output.source);
-        let workspace = runtime.workspace_root.clone();
+        let worker = runtime.clone();
+        let source = output.source.clone();
         let reference = output.delivery.download_ref.clone();
         let retained = tokio::task::spawn_blocking(move || {
-            let mut source_missing = false;
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            let mut missing = false;
             let result = octos_bus::session_artifacts::retain_background_output(
-                &data_dir,
-                &session,
+                &worker.profile.data_dir,
+                &worker.session_key,
                 &reference,
                 || {
-                    crate::api::handlers::open_workspace_file(&workspace, &source).inspect_err(
-                        |error| {
-                            source_missing = matches!(
-                                error.kind(),
-                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                            )
-                        },
-                    )
+                    let file = crate::api::handlers::open_workspace_file(
+                        &worker.workspace_root,
+                        Path::new(&source),
+                    );
+                    missing = file
+                        .as_ref()
+                        .is_err_and(|error| matches!(error.kind(), NotFound | NotADirectory));
+                    file
                 },
-                retention,
+                worker.profile.artifact_retention,
             );
-            if source_missing {
-                Ok(false)
-            } else {
-                result.map(|()| true)
+            if !missing {
+                result?;
             }
+            Ok::<_, std::io::Error>(!missing)
         })
         .await??;
         let delivery_id = output.delivery.delivery_id;
