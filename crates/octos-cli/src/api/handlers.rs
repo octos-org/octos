@@ -29,6 +29,7 @@ use tokio::io::AsyncReadExt;
 
 use super::AppState;
 use super::auth_handlers::{ADMIN_PROFILE_ID, is_authorized_for_profile};
+use super::delivered_media::DeliveredDownloadRequest;
 use super::router::AuthIdentity;
 use crate::project_templates::{
     BuildOutputDirError, SiteProjectMetadata, read_site_project_metadata,
@@ -3765,16 +3766,6 @@ pub async fn serve_file_by_query(
     .await
 }
 
-/// The stored copy of a file the agent delivered in the request's `session`,
-/// looked up under the session-owning profile data dir. That profile is the
-/// authorization boundary; the session id selects a copy within it.
-struct DeliveredDownloadRequest {
-    profile_root: std::path::PathBuf,
-    session: SessionKey,
-    reference: String,
-    retention: octos_bus::session_artifacts::ArtifactRetentionPolicy,
-}
-
 fn delivered_copy_for_request(
     state: &AppState,
     auth_profile: Option<&str>,
@@ -3803,9 +3794,14 @@ fn delivered_copy_for_request(
             })
         })
         .unwrap_or_default();
+    let session = SessionKey(session_id.clone());
+    let transcript_root =
+        super::ui_protocol_transport::bound_session_transcript_root(state, profile, &session)
+            .unwrap_or_else(|| profile_root.clone());
     Some(DeliveredDownloadRequest {
         profile_root,
-        session: SessionKey(session_id.clone()),
+        transcript_root,
+        session,
         reference: filename.to_string(),
         retention,
     })
@@ -4054,19 +4050,7 @@ async fn serve_file_impl(
         };
         (path, data)
     } else if let Some(delivered) = delivered_copy {
-        let profile_root = delivered.profile_root;
-        let session = delivered.session;
-        let reference = delivered.reference;
-        let retention = delivered.retention;
-        let opened = tokio::task::spawn_blocking(move || {
-            octos_bus::session_artifacts::open_delivered_download(
-                &profile_root,
-                &session,
-                &reference,
-                retention,
-            )
-        })
-        .await;
+        let opened = tokio::task::spawn_blocking(move || delivered.open()).await;
         let (path, file) = match opened {
             Ok(Ok(octos_bus::session_artifacts::DeliveredDownloadOpen::Present { path, file })) => {
                 (path, file)

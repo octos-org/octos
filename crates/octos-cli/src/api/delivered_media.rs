@@ -1,4 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use octos_bus::SessionManager;
+use octos_bus::session_artifacts::{
+    ArtifactRetentionPolicy, DeliveredDownloadOpen, open_delivered_download,
+};
 
 use octos_core::SessionKey;
 
@@ -28,5 +33,42 @@ pub(super) async fn store_delivered_media_copies(
     .await
     {
         tracing::warn!(%error, "api/serve: delivered-media copy task failed");
+    }
+}
+
+/// The retained copy for an authorized session and exact transcript reference.
+pub(super) struct DeliveredDownloadRequest {
+    pub(super) profile_root: PathBuf,
+    pub(super) transcript_root: PathBuf,
+    pub(super) session: SessionKey,
+    pub(super) reference: String,
+    pub(super) retention: ArtifactRetentionPolicy,
+}
+
+impl DeliveredDownloadRequest {
+    pub(super) fn open(&self) -> std::io::Result<DeliveredDownloadOpen> {
+        let open = |session| {
+            open_delivered_download(&self.profile_root, session, &self.reference, self.retention)
+        };
+        let own = open(&self.session)?;
+        if !matches!(own, DeliveredDownloadOpen::Missing) {
+            return Ok(own);
+        }
+
+        // Only fork-time grants can authorize this lookup. The reference
+        // remains opaque and is never reopened as an ancestor's host path.
+        let grants = SessionManager::session_media_references(&self.transcript_root, &self.session);
+        let mut sources = grants
+            .into_iter()
+            .filter(|grant| grant.path == self.reference)
+            .map(|grant| SessionKey(grant.source_session));
+        let Some(source) = sources.next() else {
+            return Ok(own);
+        };
+        if source == self.session || sources.any(|other| other != source) {
+            return Ok(own);
+        }
+
+        open(&source)
     }
 }
