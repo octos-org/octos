@@ -49,10 +49,8 @@
 | tools::spawn::tests::background_deliverable_uses_configured_root_under_real_sandbox | 1 | 真实 bwrap/macOS 只读后端中 configured-root child 写交付、读只读输入并登记 output，workspace/其它目录越界写拒绝且无 workspace state |
 | native_subagent::tests::should_not_lose_feedback_admitted_across_native_completion | 1 | 原生完成边界不丢失已准入反馈 |
 | native_subagent::failed_handoff_tests::should_report_failed_native_handoff_instead_of_completed_predecessor | 1 | 原生移交失败不误报为前任完成 |
-| agent::loop_runner::tests::continuation_tool_identity_matches_conversation_and_native_observers | 1 | conversation/native 两入口的 continuation owner 与会话身份一致 |
 | plugins::tool::tests::plugin_model_media_survives_real_process_envelope | 1 | 真实插件进程 envelope 保留 model media 且不伪装 chat delivery |
 | plugins::source_runtime::tests::dev_skill_launcher_passes_paths_env_and_arguments_through_the_shell_unchanged | 1 | 真实执行生成的 dev 技能启动脚本：含引号/空格的路径、环境变量与工具参数经 shell 原样到达；清单副本去掉 sha256/signature 且再次同步取到源码清单的修改 |
-| tools::coding_tools::tests::exec_cli_receives_the_host_continuation_identity_on_every_command_path | 1 | exec 普通/yield/TTY 每路径都继承宿主 continuation identity |
 
 ## 2. 跨功能（多模块协作）
 
@@ -100,7 +98,6 @@
 | plugins::tool::tests::plugin_refuses_output_path_using_symlink_escape_inside_workspace | 3 | 插件拒绝工作区内符号链接逃逸输出 |
 | mcp::tests::protected_names_cover_core_builtins | 3 | MCP 保护名覆盖核心内置工具 |
 | mcp_auth::tests::encrypted_fallback_round_trips_without_plaintext_or_cross_profile_reads | 3 | 加密回退往返无明文/跨 profile 读取 |
-| plugins::tool::tests::continuation_owner_comes_only_from_host_tool_context | 3 | 插件 continuation owner 只能来自宿主 ToolContext，伪造 extra env 不生效 |
 | plugins::tool::tests::plugin_model_media_snapshots_deduplicates_and_rejects_unsafe_paths | 3 | 媒体快照去重且拒绝穿越/绝对/符号链接与后改文件 |
 | plugins::install::execution_gate_tests::init_and_shutdown_do_not_execute_without_explicit_allowance | 3 | 远程 lifecycle init/shutdown 未经显式信任门绝不执行，非可执行技能仍可注册工具 |
 | plugins::install::execution_gate_tests::no_sandbox_backend_is_rejected_instead_of_silently_running_unconfined | 3 | 无真实沙箱后端时 lifecycle 执行 fail-closed，绝不静默降级为无隔离运行 |

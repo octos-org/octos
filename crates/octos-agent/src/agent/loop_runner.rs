@@ -151,13 +151,6 @@ fn attach_evidence_progress(
     error
 }
 
-fn conversation_evidence_owner(agent_id: &str, session_key: Option<&str>) -> String {
-    // OUP constructs a fresh Agent for each turn. The conversation session is
-    // stable across resumes; native run_task workers deliberately keep their
-    // own AgentId instead of inheriting their parent's session policy.
-    session_key.map_or_else(|| agent_id.to_owned(), |key| format!("session:{key}"))
-}
-
 /// Prepended to the user content on a live video-call turn so the model treats
 /// the attached image as the user's real-time camera view rather than a file
 /// they uploaded.
@@ -2773,15 +2766,7 @@ impl Agent {
                 }
                 }),
             );
-        crate::tools::CONTINUATION_OWNER
-            .scope(
-                conversation_evidence_owner(
-                    &self.id.to_string(),
-                    self.parent_session_key.as_deref(),
-                ),
-                run,
-            )
-            .await
+        run.await
     }
     /// Run a task to completion (used by spawn tool).
     pub async fn run_task(&self, task: &Task) -> Result<TaskResult> {
@@ -3381,9 +3366,7 @@ impl Agent {
             }
             })
             .instrument(span);
-        crate::tools::CONTINUATION_OWNER
-            .scope(self.id.to_string(), run)
-            .await
+        run.await
     }
 
     fn build_result(
