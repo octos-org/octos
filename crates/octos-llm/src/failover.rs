@@ -78,20 +78,6 @@ impl ProviderChain {
             max_request_duration: Some(DEFAULT_MAX_REQUEST_DURATION),
         }
     }
-
-    /// Set the failure threshold for circuit breaking.
-    pub fn with_failure_threshold(mut self, threshold: u32) -> Self {
-        self.failure_threshold = threshold;
-        self
-    }
-
-    /// Set the per-lane timeout for a single provider attempt. `None`
-    /// disables the cap.
-    pub fn with_max_request_duration(mut self, duration: Option<Duration>) -> Self {
-        self.max_request_duration = duration;
-        self
-    }
-
     /// Find the first non-degraded provider index, or fall back to the one
     /// with the fewest failures if all are degraded.
     fn pick_start(&self) -> usize {

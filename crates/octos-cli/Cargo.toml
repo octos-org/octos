@@ -26,12 +26,10 @@ octos-diagnostics = { workspace = true, features = ["github"] }
 octos-agent = { workspace = true }
 octos-memory = { workspace = true }
 octos-llm = { workspace = true }
-octos-sandbox = { path = "../octos-sandbox" }
 octos-bus = { workspace = true }
 octos-workflows = { workspace = true }
 octos-store = { workspace = true }
 octos-services = { workspace = true }
-octos-swarm = { workspace = true }
 rmcp = { version = "2.1", default-features = false, features = ["client", "auth", "transport-streamable-http-client-reqwest"] }
 oauth2 = "5"
 # RFC-2 (issue #1291): `octos skills install` runs the manifest schema
@@ -196,7 +194,7 @@ audio_mp3 = ["octos-agent/audio_mp3"]
 workspace = true
 
 [dev-dependencies]
-octos-core = { workspace = true, features = ["test-tracing"] }
+octos-core = { workspace = true }
 tower = { workspace = true }
 axum = { workspace = true }
 # Exposes `octos-store`'s test-only helpers (e.g. `read_audit_lines`, reached via
