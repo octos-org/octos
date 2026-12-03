@@ -32,8 +32,6 @@ use octos_agent::harness_events::{HarnessEvent, HarnessSwarmDispatchEvent};
 use octos_agent::tools::mcp_agent::{
     DispatchContextContract, DispatchOutcome, DispatchRequest, McpAgentBackend, record_dispatch,
 };
-use octos_agent::validators::{ValidatorInvocation, ValidatorRunner};
-use octos_agent::workspace_policy::Validator;
 use octos_agent::{HarnessEventPayload, SWARM_DISPATCH_SCHEMA_VERSION};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
@@ -43,9 +41,7 @@ use octos_agent::cost_ledger::{CostAccountant, CostAttributionEvent, project_cos
 use crate::gate::enforce_or_outcome;
 use crate::ledger::{CostLedger, SwarmCostAttribution};
 use crate::persistence::{DispatchRecord, DispatchStore};
-use crate::result::{
-    AggregateArtifact, SubtaskOutcome, SubtaskStatus, SwarmOutcomeKind, SwarmResult,
-};
+use crate::result::{SubtaskOutcome, SubtaskStatus, SwarmOutcomeKind, SwarmResult};
 use crate::topology::{ContractSpec, MAX_CONTRACTS_PER_DISPATCH, SwarmTopology};
 use octos_agent::DispatchPolicy;
 
@@ -77,23 +73,6 @@ impl SwarmBudget {
         self.max_retry_rounds
             .unwrap_or(MAX_RETRY_ROUNDS)
             .min(MAX_RETRY_ROUNDS)
-    }
-}
-
-/// Aggregate validator settings retained for callers using the public type.
-#[derive(Clone)]
-pub struct AggregateValidator {
-    pub runner: ValidatorRunner,
-    pub invocation: ValidatorInvocation,
-    pub validators: Vec<Validator>,
-}
-
-impl std::fmt::Debug for AggregateValidator {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AggregateValidator")
-            .field("invocation", &self.invocation)
-            .field("validator_count", &self.validators.len())
-            .finish()
     }
 }
 
@@ -594,7 +573,6 @@ impl Swarm {
             record.dispatch_id.clone(),
             &record.topology,
             record.subtasks.clone(),
-            Vec::new(),
             cost,
             record.retry_rounds_used,
         )
@@ -1007,11 +985,4 @@ fn record_dispatch_gate_metric(backend: &str, outcome: &str) {
         "outcome" => outcome.to_string()
     )
     .increment(1);
-}
-
-/// Emit a rolled-up aggregate artifact view for supervisors that want
-/// to stream the combined output without walking the full result.
-#[must_use]
-pub fn flatten_aggregate(result: &SwarmResult) -> AggregateArtifact {
-    result.aggregate_artifact.clone()
 }
