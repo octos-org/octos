@@ -110,7 +110,6 @@ impl FleetKernelStore {
                     checkout: request.checkout,
                     base_commit: request.base_commit,
                     base_tree: request.base_tree,
-                    bound_at_ms: now_ms,
                     populated: false,
                 };
                 child.worktree = Some(binding.clone());
