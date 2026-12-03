@@ -762,6 +762,11 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 impl CronPatch {
     fn apply(self, job: &mut CronJob, now_ms: i64) -> Result<(), CronApplicationError> {
         use CronApplicationError as Error;
+        let previous = (
+            job.schedule.clone(),
+            job.timezone.clone(),
+            job.window.clone(),
+        );
         if let Some(tz) = self.timezone {
             if tz
                 .as_deref()
@@ -773,7 +778,9 @@ impl CronPatch {
         }
         if let Some(schedule) = self.schedule {
             job.schedule = timer_schedule(schedule, job.timezone.as_deref(), now_ms)?;
-            job.delete_after_run = matches!(job.schedule, CronSchedule::At { .. });
+            if job.schedule != previous.0 {
+                job.delete_after_run = matches!(job.schedule, CronSchedule::At { .. });
+            }
         }
         if let Some(message) = self.message {
             if message.trim().is_empty() {
@@ -786,6 +793,9 @@ impl CronPatch {
         }
         if let Some(end) = self.ends_at_ms {
             job.window.ends_at_ms = end;
+        }
+        if job.schedule == previous.0 && job.timezone == previous.1 && job.window == previous.2 {
+            return Ok(());
         }
         job.window.validate().map_err(|_| Error::InvalidWindow)?;
         job.state.delivery_attempts = 0;

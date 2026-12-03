@@ -855,13 +855,13 @@ impl CronService {
         let _ = tokio::task::spawn_blocking(move || {
             let mut store = this.store.lock().unwrap_or_else(|e| e.into_inner());
             if job.delete_after_run {
-                store.jobs.retain(|candidate| {
-                    candidate.id != job.id || candidate.revision != job.revision
-                });
+                store
+                    .jobs
+                    .retain(|candidate| !same_delivery(candidate, &job));
             } else if let Some(stored) = store
                 .jobs
                 .iter_mut()
-                .find(|candidate| candidate.id == job.id && candidate.revision == job.revision)
+                .find(|candidate| same_delivery(candidate, &job))
             {
                 stored.state.last_run_at_ms = Some(now_ms);
                 stored.state.last_status = Some("ok".into());
@@ -879,32 +879,44 @@ impl CronService {
 
     async fn record_delivery_failure(self: &std::sync::Arc<Self>, job: &CronJob, reason: String) {
         let this = std::sync::Arc::clone(self);
-        let mut failed = job.clone();
+        let job = job.clone();
         let now_ms = Utc::now().timestamp_millis();
         let _ = tokio::task::spawn_blocking(move || {
-            failed.state.delivery_attempts = failed.state.delivery_attempts.saturating_add(1);
-            let attempts = failed.state.delivery_attempts;
-            failed.state.last_error = Some(reason);
-            failed.state.last_status = Some(if attempts >= MAX_DELIVERY_ATTEMPTS {
+            let mut store = this.store.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(stored) = store
+                .jobs
+                .iter_mut()
+                .find(|candidate| same_delivery(candidate, &job))
+            else {
+                return;
+            };
+            stored.state.delivery_attempts = stored.state.delivery_attempts.saturating_add(1);
+            let attempts = stored.state.delivery_attempts;
+            stored.state.last_error = Some(reason);
+            stored.state.last_status = Some(if attempts >= MAX_DELIVERY_ATTEMPTS {
                 "disabled".into()
             } else {
                 "error".into()
             });
-            failed.state.next_run_at_ms =
+            stored.state.next_run_at_ms =
                 (attempts < MAX_DELIVERY_ATTEMPTS).then_some(now_ms + DELIVERY_RETRY_DELAY_MS);
-            failed.enabled = attempts < MAX_DELIVERY_ATTEMPTS;
-            let mut store = this.store.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(stored) = store.jobs.iter_mut().find(|candidate| {
-                candidate.id == failed.id && candidate.revision == failed.revision
-            }) {
-                *stored = failed;
-            }
+            stored.enabled = attempts < MAX_DELIVERY_ATTEMPTS;
             if let Err(error) = persist_store_locked(&this.store_path, &store) {
                 warn!(%error, "failed to persist cron delivery failure");
             }
         })
         .await;
     }
+}
+
+// A prompt edit changes the configuration revision but leaves this occurrence
+// in flight. Rescheduling clears the fire timestamp or changes the deadline.
+fn same_delivery(current: &CronJob, fired: &CronJob) -> bool {
+    current.id == fired.id
+        && current.enabled
+        && current.state.next_run_at_ms == fired.state.next_run_at_ms
+        && fired.state.delivery_fire_at_ms.is_some()
+        && current.state.delivery_fire_at_ms == fired.state.delivery_fire_at_ms
 }
 
 /// Serialize + atomically replace `cron.json`. The caller MUST hold the

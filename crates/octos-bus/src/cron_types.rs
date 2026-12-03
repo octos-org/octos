@@ -4,7 +4,7 @@ use eyre::{WrapErr, ensure};
 use serde::{Deserialize, Serialize};
 
 /// How a cron job is scheduled.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum CronSchedule {
     /// Fire once at a specific timestamp.
@@ -124,7 +124,7 @@ pub struct CronJobState {
     pub delivery_fire_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CronWindow {
     pub starts_at_ms: Option<i64>,
     pub ends_at_ms: Option<i64>,
