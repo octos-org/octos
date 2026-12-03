@@ -351,32 +351,6 @@ impl Message {
             timestamp: Utc::now(),
         }
     }
-
-    /// Create a tool-result message bound to an explicit [`ThreadId`].
-    ///
-    /// Tool replies inherit the originating user turn's thread so a
-    /// late-arriving tool result lands under the right user bubble even when
-    /// later turns have rotated the per-chat sticky `thread_id`.
-    pub fn tool_with_thread(
-        content: impl Into<String>,
-        tool_call_id: impl Into<String>,
-        thread_id: ThreadId,
-    ) -> Self {
-        Self {
-            role: MessageRole::Tool,
-            content: content.into(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call_id.into()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: Some(thread_id.0),
-            source: None,
-            participant: None,
-            timestamp: Utc::now(),
-        }
-    }
-
     /// Create a user message.
     ///
     /// Legacy constructor retained for backwards compatibility with tests,
@@ -446,24 +420,6 @@ impl Message {
             timestamp: Utc::now(),
         }
     }
-
-    /// Attach a client-supplied UUID used by the web/runtime client to
-    /// correlate optimistic message bubbles back to the persisted seq.
-    #[must_use]
-    pub fn with_client_message_id(mut self, client_message_id: impl Into<String>) -> Self {
-        self.client_message_id = Some(client_message_id.into());
-        self
-    }
-
-    /// Attach a typed [`ClientMessageId`]. Convenience for paths that already
-    /// hold the typed identity (e.g. PR A migrations) so they don't need to
-    /// stringify before calling [`Message::with_client_message_id`].
-    #[must_use]
-    pub fn with_typed_client_message_id(mut self, cmid: ClientMessageId) -> Self {
-        self.client_message_id = Some(cmid.0);
-        self
-    }
-
     /// Attach a typed [`ThreadId`].
     #[must_use]
     pub fn with_thread_id(mut self, thread_id: ThreadId) -> Self {

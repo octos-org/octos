@@ -29,7 +29,6 @@ pub(crate) type AppUiRestartTaskFromNode = TaskRestartFromNodeParams;
 pub(crate) type AppUiReadTaskOutput = TaskOutputReadParams;
 pub(crate) type AppUiBackendEvent = UiNotification;
 pub(crate) type AppUiProgress = UiProgressEvent;
-pub(crate) type AppUiCommandResultKind = ui_protocol::UiResultKind;
 
 /// Launch-time client preferences for an app UI backend.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -114,25 +113,6 @@ pub enum AppUiCommand {
 }
 
 impl AppUiCommand {
-    pub fn method(&self) -> &'static str {
-        match self {
-            Self::OpenSession(_) => methods::SESSION_OPEN,
-            Self::SubmitPrompt(_) => methods::TURN_START,
-            Self::InterruptTurn(_) => methods::TURN_INTERRUPT,
-            Self::RespondApproval(_) => methods::APPROVAL_RESPOND,
-            Self::ListApprovalScopes(_) => methods::APPROVAL_SCOPES_LIST,
-            Self::GetDiffPreview(_) => methods::DIFF_PREVIEW_GET,
-            Self::ListTasks(_) => methods::TASK_LIST,
-            Self::CancelTask(_) => methods::TASK_CANCEL,
-            Self::RestartTaskFromNode(_) => methods::TASK_RESTART_FROM_NODE,
-            Self::ReadTaskOutput(_) => methods::TASK_OUTPUT_READ,
-        }
-    }
-
-    pub fn first_server_result_kind(&self) -> Option<AppUiCommandResultKind> {
-        ui_protocol::first_server_result_kind_for_method(self.method())
-    }
-
     pub fn into_protocol(self) -> UiCommand {
         match self {
             Self::OpenSession(params) => UiCommand::SessionOpen(params),
@@ -147,8 +127,21 @@ impl AppUiCommand {
             Self::ReadTaskOutput(params) => UiCommand::TaskOutputRead(params),
         }
     }
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::OpenSession(_) => methods::SESSION_OPEN,
+            Self::SubmitPrompt(_) => methods::TURN_START,
+            Self::InterruptTurn(_) => methods::TURN_INTERRUPT,
+            Self::RespondApproval(_) => methods::APPROVAL_RESPOND,
+            Self::ListApprovalScopes(_) => methods::APPROVAL_SCOPES_LIST,
+            Self::GetDiffPreview(_) => methods::DIFF_PREVIEW_GET,
+            Self::ListTasks(_) => methods::TASK_LIST,
+            Self::CancelTask(_) => methods::TASK_CANCEL,
+            Self::RestartTaskFromNode(_) => methods::TASK_RESTART_FROM_NODE,
+            Self::ReadTaskOutput(_) => methods::TASK_OUTPUT_READ,
+        }
+    }
 }
-
 impl From<AppUiCommand> for UiCommand {
     fn from(command: AppUiCommand) -> Self {
         command.into_protocol()
@@ -171,14 +164,6 @@ impl AppUiEvent {
     pub fn from_protocol(notification: AppUiBackendEvent) -> Self {
         Self::Protocol(notification)
     }
-
-    pub fn as_protocol(&self) -> Option<&AppUiBackendEvent> {
-        match self {
-            Self::Protocol(notification) => Some(notification),
-            _ => None,
-        }
-    }
-
     pub fn into_protocol(self) -> Option<AppUiBackendEvent> {
         match self {
             Self::Protocol(notification) => Some(notification),
@@ -189,29 +174,6 @@ impl AppUiEvent {
     pub fn from_progress(progress: AppUiProgress) -> Self {
         Self::Progress(progress)
     }
-
-    pub fn as_progress(&self) -> Option<&AppUiProgress> {
-        match self {
-            Self::Progress(progress) => Some(progress),
-            _ => None,
-        }
-    }
-
-    pub fn into_progress(self) -> Option<AppUiProgress> {
-        match self {
-            Self::Progress(progress) => Some(progress),
-            _ => None,
-        }
-    }
-
-    pub fn protocol_method(&self) -> Option<&'static str> {
-        match self {
-            Self::Protocol(notification) => Some(notification.method()),
-            Self::Progress(progress) => Some(progress.method()),
-            Self::Snapshot(_) | Self::Status(_) | Self::Error(_) => None,
-        }
-    }
-
     pub fn status(message: impl Into<String>) -> Self {
         Self::Status(AppUiStatus {
             message: message.into(),

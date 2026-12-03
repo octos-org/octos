@@ -80,7 +80,7 @@ pub use credential_pool::{
     CredentialState, DEFAULT_COOLDOWN_US, DEFAULT_CREDENTIAL_POOL_DB_FILENAME, ErrorId,
     InMemoryRotationEventSink, NullOAuthRefresher, NullRotationEventSink, OAuthRefresher,
     PersistentCredentialPool, PersistentCredentialPoolOptions, RotationEventSink, RotationStrategy,
-    default_credential_pool_path, rotation_reason,
+    rotation_reason,
 };
 pub use embedding::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider, OpenAIEmbedder};
 pub use error::{LlmError, LlmErrorKind, StreamError};

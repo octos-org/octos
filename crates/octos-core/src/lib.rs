@@ -26,8 +26,6 @@ pub mod session_scope;
 pub mod snapshot_shares;
 mod task;
 pub mod task_inputs;
-#[cfg(feature = "test-tracing")]
-pub mod test_tracing;
 mod types;
 pub mod ui_protocol;
 mod utils;
