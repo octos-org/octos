@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Canary window under evaluation: the size a forced page WOULD be.
 ///
@@ -66,45 +66,6 @@ static UNPAGEABLE_LONG_LINE: AtomicUsize = AtomicUsize::new(0);
 /// Per-path record of the most recent read, for the overwrite alarm.
 static LAST_READ: Mutex<Option<HashMap<String, ReadShape>>> = Mutex::new(None);
 
-/// Per-path counts, so a test can assert on the file IT created.
-///
-/// The aggregate counters above are process-global, and the suite runs ~2,600
-/// tests in parallel — several of which call `read_file` while an armed probe
-/// is counting. Asserting an exact global total is therefore a race that
-/// passes on one platform and fails on another (it did: macOS 1, Windows 2).
-/// Tests assert here instead; operators still read the aggregates.
-#[cfg(test)]
-static PER_PATH: Mutex<Option<HashMap<String, PathCounts>>> = Mutex::new(None);
-
-/// What one specific path saw.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PathCounts {
-    pub(crate) unbounded_reads: usize,
-    pub(crate) unbounded_reads_that_would_page: usize,
-    pub(crate) continuation_reads: usize,
-    pub(crate) partial_read_then_overwrite: usize,
-    pub(crate) unpageable_long_line: usize,
-}
-
-/// Mutate one path's counts.
-#[cfg(test)]
-fn bump_path(path: &str, apply: impl FnOnce(&mut PathCounts)) {
-    let mut guard = PER_PATH.lock().unwrap_or_else(|p| p.into_inner());
-    let entry = guard
-        .get_or_insert_with(HashMap::new)
-        .entry(path.to_string())
-        .or_default();
-    apply(entry);
-}
-
-/// Test-only arming, so no test has to mutate the environment (`set_var` is
-/// `unsafe` under edition 2024 and this workspace denies unsafe).
-#[cfg(test)]
-static FORCED_ON: AtomicBool = AtomicBool::new(false);
-#[cfg(not(test))]
-static FORCED_ON: AtomicBool = AtomicBool::new(false);
-
 /// Shape of one observed read.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReadShape {
@@ -114,9 +75,6 @@ pub(crate) struct ReadShape {
 
 /// Whether the probe is armed.
 pub(crate) fn enabled() -> bool {
-    if FORCED_ON.load(Ordering::Relaxed) {
-        return true;
-    }
     std::env::var("OCTOS_READ_PAGING_PROBE").is_ok_and(|value| value == "1")
 }
 
@@ -136,23 +94,6 @@ pub(crate) fn record_read(
         return;
     }
     let would_page = total_lines > CANARY_MAX_LINES || total_bytes > CANARY_MAX_BYTES;
-
-    #[cfg(test)]
-    bump_path(path, |counts| {
-        if max_line_bytes > CANARY_MAX_BYTES {
-            counts.unpageable_long_line += 1;
-        }
-        if bounded {
-            if explicit_start.is_some_and(|start| start > 1) {
-                counts.continuation_reads += 1;
-            }
-        } else {
-            counts.unbounded_reads += 1;
-            if would_page {
-                counts.unbounded_reads_that_would_page += 1;
-            }
-        }
-    });
 
     if max_line_bytes > CANARY_MAX_BYTES {
         // A single line larger than the whole window: line offsets cannot make
@@ -196,8 +137,6 @@ pub(crate) fn record_overwrite(path: &str) -> bool {
         .is_some_and(|shape| shape.would_page);
     if tripped {
         PARTIAL_READ_THEN_OVERWRITE.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        bump_path(path, |counts| counts.partial_read_then_overwrite += 1);
     }
     tripped
 }
