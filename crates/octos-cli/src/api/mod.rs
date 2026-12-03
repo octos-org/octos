@@ -291,6 +291,7 @@ pub struct UiProtocolRuntimeResources {
     commit_observer: std::sync::OnceLock<octos_bus::MessageCommitObserver>,
     pub(crate) permission_profile_set_tasks: PermissionProfileSetTasks,
     pub(crate) snapshot_sharing: std::sync::OnceLock<Arc<snapshot_sharing::Sharing>>,
+    background_runs: octos_store::background_runs::RunStores,
 }
 
 /// Shared application state for API handlers.

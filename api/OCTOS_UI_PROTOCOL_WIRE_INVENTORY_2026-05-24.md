@@ -303,3 +303,14 @@ See the workspace-team contract in the OUP specification and
 The seven `memory/*` methods also accept optional `session_id`, gated by
 `memory.session_scope.v1` (UPCR-2026-068). Omission keeps auth-profile routing;
 explicit scope uses the authorized session binding.
+
+
+### Durable background runs
+
+| Method | Capability | Transport |
+| --- | --- | --- |
+| `task/run/list` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
+| `task/run/read` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
+| `task/run/resume` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
+
+See [UPCR-2026-R94F8B0DC](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R94F8B0DC_DURABLE_BACKGROUND_RUNS.md) for revisions, replay, and retained deliveries.

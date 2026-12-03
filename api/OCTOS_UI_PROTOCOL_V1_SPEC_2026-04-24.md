@@ -1163,6 +1163,12 @@ Background activity — the human sink (#2019, gate `event.background_activity.v
   Purely additive — the model is woken exactly as before, and this stream is
   never routed back into model context.
 
+### Durable background runs
+
+[UPCR-2026-R94F8B0DC](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R94F8B0DC_DURABLE_BACKGROUND_RUNS.md) defines `task/run/list`, `task/run/read`, and `task/run/resume`. Authenticated WebSocket clients explicitly negotiate both `workspace.session_refs.v1` and `task.background_runs.v1`. A run is addressed by its original `session_ref` and independent `run_id`; each supervised attempt has a separate task ID. A resume request commits its expected revision and caller-scoped request ID with the attempt reservation. A replay returns the original acceptance snapshot.
+
+A trusted single-invocation background skill action opts in with `checkpoint_version` in its manifest. Its existing `skill/action/invoke` response includes the initial snapshot in `run`. Core passes the validated action `arguments`, `run_id`, and the private `checkpoint` (initially null) to the bound tool. A tool can return `{"state":"recoverable","checkpoint":…}` or `{"state":"succeeded","outputs":[…]}`. Each output supplies a stable `logical_output_key`, workspace `source`, and `display_name`. Stored copies use the session-authorized download route.
+
 ## 7. Command Semantics
 
 ### `session/open`
