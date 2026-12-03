@@ -464,13 +464,13 @@ impl Delivery {
                 origin.snapshot_bytes(&workspace, reference, limit)?
             }
             Self::Retained(root, policy) => {
-                let DeliveredDownloadOpen::Present { file, .. } = open_delivered_for_message(
-                    &root,
-                    &session.key,
-                    reference,
-                    policy,
-                    row.timestamp,
-                )?
+                let message_id = row
+                    .client_message_id
+                    .as_deref()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .ok_or_else(|| eyre::eyre!("retained delivery unavailable"))?;
+                let DeliveredDownloadOpen::Present { file, .. } =
+                    open_delivered_for_message(&root, &session.key, reference, policy, message_id)?
                 else {
                     eyre::bail!("retained delivery unavailable");
                 };
