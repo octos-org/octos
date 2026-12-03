@@ -1283,6 +1283,7 @@ impl GatewayRuntime {
                 profile_id.as_deref().unwrap_or(octos_core::MAIN_PROFILE_ID),
                 &usage_ledger,
                 &effective_octos_home,
+                out_tx.clone(),
             )
             .await?,
             usage_ledger: Some(usage_ledger.clone()),

@@ -4,6 +4,7 @@
 //! `set_context()` race condition where shared tools could route messages
 //! to the wrong chat.
 
+use eyre::WrapErr;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -5168,16 +5169,46 @@ async fn record_run_usage(
 impl SessionActor {
     fn spend_for_turn(
         &self,
-        message: Option<&str>,
+        inbound: &InboundMessage,
     ) -> Option<(Arc<crate::runtime::model_spend::TurnSpend>, u64)> {
-        self.spend.as_ref().map(|spend| {
-            spend.turn(
-                &self.usage_profile_id,
-                &self.data_dir,
-                &self.session_key,
-                message,
-            )
-        })
+        let spend = self.spend.as_ref()?;
+        let thread = inbound_client_message_id(inbound);
+        // Shared channels get a pointer to the owner's private approval, even
+        // when the actor would normally buffer replies for an inactive topic.
+        let notice = text_outbound(
+            &self.channel,
+            &self.chat_id,
+            "This turn is paused. Sign in to Octos as the profile owner and open this gateway conversation to review the pending approval. Approving continues the same turn.",
+            inbound.message_id.clone(),
+            serde_json::json!({
+                "thread_id": thread,
+                "topic": self.session_key.topic(),
+                METADATA_SENDER_USER_ID: self.sender_user_id,
+            }),
+        );
+        let outbound = spend.outbound.clone();
+        let turn = thread
+            .and_then(|id| uuid::Uuid::parse_str(&id).ok())
+            .map(octos_core::ui_protocol::TurnId)
+            .unwrap_or_default();
+        let billing = crate::runtime::model_spend::for_turn(
+            &spend.limits,
+            &self.usage_profile_id,
+            &self.data_dir,
+            self.session_key.clone(),
+            turn,
+            Some(spend.users.clone()),
+            move |_| {
+                let (outbound, notice) = (outbound.clone(), notice.clone());
+                async move {
+                    outbound
+                        .send(notice)
+                        .await
+                        .wrap_err("Sending the gateway approval notice")
+                }
+            },
+        );
+        Some((billing, spend.connect_timeout))
     }
 
     async fn record_usage_event(&self, response: &ConversationResponse, run_id: Option<&str>) {
@@ -8066,7 +8097,7 @@ impl SessionActor {
         // this stamp the gateway's failover surfacing would never fire.
         let router_session_id = self.session_key.to_string();
         let router_turn_id = client_message_id.clone();
-        let billing = self.spend_for_turn(client_message_id.as_deref());
+        let billing = self.spend_for_turn(&inbound);
         // RFC-3 (#1292): resolve the session's topic to a capability
         // lane (slides/code/research/etc. → InstructionStrong /
         // CodeCapable / etc.) and pass it to the AdaptiveRouter via
@@ -8604,7 +8635,7 @@ impl SessionActor {
         let user_workspace = self.user_workspace.clone();
         let data_dir = self.data_dir.clone();
         let overflow_client_message_id = inbound_client_message_id(msg);
-        let billing = self.spend_for_turn(overflow_client_message_id.as_deref());
+        let billing = self.spend_for_turn(msg);
         // codex #1632 P2: overflow runs consume real tokens but never
         // reached `record_usage_event` (they run detached from the actor),
         // so both the live session-usage base and the durable ledger
@@ -9203,7 +9234,7 @@ impl SessionActor {
                 turn_id: client_message_id.clone(),
             },
             crate::runtime::model_spend::run_with_timeout(
-                self.spend_for_turn(client_message_id.as_deref()),
+                self.spend_for_turn(&inbound),
                 self.session_timeout,
                 self.agent.process_message_tracked_with_attachments(
                     &inbound.content,

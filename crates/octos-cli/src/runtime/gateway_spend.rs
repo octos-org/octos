@@ -1,17 +1,18 @@
 //! Attribute gateway model calls to their profile and channel session.
-use super::model_spend;
 use crate::{
     config::{Config, ModelSpendConfig},
     usage_ledger::PersistentUsageLedger,
     user_store::UserStore,
 };
-use octos_core::{SessionKey, ui_protocol::TurnId};
+use octos_core::OutboundMessage;
 use std::{path::Path, sync::Arc};
+use tokio::sync::mpsc;
 
 pub struct GatewaySpend {
-    limits: ModelSpendConfig,
-    users: Arc<UserStore>,
-    connect_timeout: u64,
+    pub(crate) limits: ModelSpendConfig,
+    pub(crate) outbound: mpsc::Sender<OutboundMessage>,
+    pub(crate) users: Arc<UserStore>,
+    pub(crate) connect_timeout: u64,
 }
 
 impl GatewaySpend {
@@ -20,6 +21,7 @@ impl GatewaySpend {
         profile: &str,
         db: &PersistentUsageLedger,
         home: &Path,
+        outbound: mpsc::Sender<OutboundMessage>,
     ) -> eyre::Result<Option<Arc<Self>>> {
         let Some(limits) = &config.spend_limits else {
             return Ok(None);
@@ -33,6 +35,7 @@ impl GatewaySpend {
         }
         Ok(Some(Arc::new(Self {
             limits: limits.clone(),
+            outbound,
             users: Arc::new(UserStore::open(home)?),
             connect_timeout: config
                 .gateway
@@ -40,30 +43,5 @@ impl GatewaySpend {
                 .and_then(|g| g.llm_connect_timeout_secs)
                 .unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
         })))
-    }
-
-    pub fn turn(
-        &self,
-        profile: &str,
-        dir: &Path,
-        session: &SessionKey,
-        message: Option<&str>,
-    ) -> (Arc<model_spend::TurnSpend>, u64) {
-        let turn = message
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .map(TurnId)
-            .unwrap_or_default();
-        (
-            model_spend::for_turn(
-                &self.limits,
-                profile,
-                dir,
-                session.clone(),
-                turn,
-                Some(self.users.clone()),
-                |_| Ok(()),
-            ),
-            self.connect_timeout,
-        )
     }
 }

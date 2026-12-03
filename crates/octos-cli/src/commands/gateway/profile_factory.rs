@@ -1101,6 +1101,7 @@ impl ProfileActorFactoryBuilder {
                 profile_id,
                 &usage_ledger,
                 self.profile_store.octos_home_dir(),
+                self.out_tx.clone(),
             )
             .await?,
             usage_ledger: Some(usage_ledger),

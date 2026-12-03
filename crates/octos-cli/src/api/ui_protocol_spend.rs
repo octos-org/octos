@@ -27,29 +27,32 @@ pub(super) fn accounting(
         session.clone(),
         profile.profile_id.clone(),
     );
+    let storage_session = ledger.storage_session_id(session);
+    let users = state.user_store.clone();
+    let announce = move |approval| -> eyre::Result<()> {
+        if let Some(identity) = ws.spend_identity()
+            && ws.server_owns_turns()
+            && principal(&state, identity, &id)
+                .map_err(|e| eyre::eyre!(e.message))?
+                .is_some()
+            && let Some(event) = event(&wire, approval).map_err(|e| eyre::eyre!(e.message))?
+        {
+            let _ = send_ledger_event_durable(
+                ws.as_ref(),
+                &ledger,
+                UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(event)),
+            );
+        }
+        Ok(())
+    };
     Some(crate::runtime::model_spend::for_turn(
         limits,
         &profile.profile_id,
         &profile.data_dir,
-        ledger.storage_session_id(session),
+        storage_session,
         turn.clone(),
-        state.user_store.clone(),
-        move |approval| {
-            if let Some(identity) = ws.spend_identity()
-                && ws.server_owns_turns()
-                && principal(&state, identity, &id)
-                    .map_err(|e| eyre::eyre!(e.message))?
-                    .is_some()
-                && let Some(event) = event(&wire, approval).map_err(|e| eyre::eyre!(e.message))?
-            {
-                let _ = send_ledger_event_durable(
-                    ws.as_ref(),
-                    &ledger,
-                    UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(event)),
-                );
-            }
-            Ok(())
-        },
+        users,
+        move |approval| std::future::ready(announce(approval)),
     ))
 }
 
