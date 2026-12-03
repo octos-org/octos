@@ -618,7 +618,7 @@ impl Metasearch {
                 .manifest
                 .query_match
                 .then(|| topic::QueryMatcher::new(req.query_for(call.single_lang())));
-            for rh in hits {
+            for (position, rh) in hits.into_iter().enumerate() {
                 if let Some(m) = &matcher {
                     if !m.matches(&format!("{} {}", rh.hit.title, rh.hit.snippet)) {
                         report.hits = report.hits.saturating_sub(1);
@@ -634,7 +634,7 @@ impl Metasearch {
                     rh.hit.lang.as_deref(),
                     rh.hit.published.as_deref(),
                 ) {
-                    Ok(()) => ranked.push(rh),
+                    Ok(()) => ranked.push(RankedHit { position, ..rh }),
                     Err(reason) => skipped.push(SkippedUrl::new(rh.hit.url, reason.to_string())),
                 }
             }
@@ -1054,10 +1054,9 @@ impl Metasearch {
         let hits = items
             .filter_map(|v| normalize_item(v, &m.id, m.kind, default_lang))
             .take(req.count.max(1))
-            .enumerate()
-            .map(|(position, hit)| RankedHit {
+            .map(|hit| RankedHit {
                 engine: m.id.clone(),
-                position,
+                position: 0,
                 weight: m.weight,
                 hit,
             })
