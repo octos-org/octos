@@ -319,7 +319,7 @@ async fn refresh(
     if !run.pending_publications.is_empty()
         && let Ok(runtime) = scope.executor(state).await
     {
-        complete_publications(&runtime, store, run)
+        let _ = complete_publications(&runtime, store, run)
             .await
             .map_err(storage_error)?;
         *run = store
@@ -462,8 +462,17 @@ async fn execute_attempt(
                     AttemptOutcome::Succeeded
                 }
                 Ok(ProducerResult::Succeeded { outputs }) => {
-                    publish_outputs(runtime, store, &active, outputs).await?;
-                    supervisor.mark_completed(&task_id, vec![]);
+                    match publish_outputs(runtime, store, &active, outputs).await {
+                        Ok(None) => supervisor.mark_completed(&task_id, vec![]),
+                        Ok(Some(code)) => supervisor.mark_failed(&task_id, code),
+                        Err(error) => {
+                            store.finish_attempt(
+                                &active,
+                                AttemptOutcome::Failed("publication_failed".into()),
+                            )?;
+                            return Err(error);
+                        }
+                    }
                     return Ok(());
                 }
                 Err(_) => AttemptOutcome::Failed("producer_invalid_result".into()),
@@ -487,7 +496,7 @@ async fn publish_outputs(
     store: &BackgroundRuns,
     run: &BackgroundRun,
     mut outputs: Vec<ProducedFile>,
-) -> eyre::Result<()> {
+) -> eyre::Result<Option<String>> {
     eyre::ensure!(outputs.len() <= 32, "Too many background outputs");
     let workspace = runtime.workspace_root.canonicalize()?;
     let hidden = crate::runtime::chat_workspace::hidden_from(
@@ -517,16 +526,24 @@ async fn publish_outputs(
         output.display_name = name.to_owned();
     }
     if let Some(reserved) = store.reserve_publications(run, outputs)? {
-        complete_publications(runtime, store, &reserved).await?;
+        return complete_publications(runtime, store, &reserved).await;
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn complete_publications(
     runtime: &crate::runtime::SessionRuntime,
     store: &BackgroundRuns,
     run: &BackgroundRun,
-) -> eyre::Result<()> {
+) -> eyre::Result<Option<String>> {
+    // Serialize recovery and the worker through the same session manager.
+    let mut sessions = runtime.sessions.lock().await;
+    let Some(run) = store
+        .read(&run.snapshot.session_ref, run.snapshot.run_id)?
+        .filter(|current| current.reservation == run.reservation)
+    else {
+        return Ok(None);
+    };
     for output in &run.pending_publications {
         let data_dir = runtime.profile.data_dir.clone();
         let retention = runtime.profile.artifact_retention;
@@ -534,27 +551,45 @@ async fn complete_publications(
         let source = PathBuf::from(&output.source);
         let workspace = runtime.workspace_root.clone();
         let reference = output.delivery.download_ref.clone();
-        tokio::task::spawn_blocking(move || {
-            octos_bus::session_artifacts::retain_background_output(
+        let retained = tokio::task::spawn_blocking(move || {
+            let mut source_missing = false;
+            let result = octos_bus::session_artifacts::retain_background_output(
                 &data_dir,
                 &session,
                 &reference,
-                || crate::api::handlers::open_workspace_file(&workspace, &source),
+                || {
+                    crate::api::handlers::open_workspace_file(&workspace, &source).inspect_err(
+                        |error| {
+                            source_missing = matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                            )
+                        },
+                    )
+                },
                 retention,
-            )
+            );
+            if source_missing {
+                Ok(false)
+            } else {
+                result.map(|()| true)
+            }
         })
         .await??;
+        let delivery_id = output.delivery.delivery_id;
+        if !retained {
+            let code = "publication_source_missing".to_owned();
+            store.finish_publication(&run, delivery_id, Some(code.clone()))?;
+            return Ok(Some(code));
+        }
         let mut message = octos_core::Message::system("Background run output");
-        message.client_message_id = Some(output.delivery.delivery_id.to_string());
+        message.client_message_id = Some(delivery_id.to_string());
         message.source = Some("background_run".to_owned());
         message.media.push(output.delivery.download_ref.clone());
-        runtime
-            .sessions
-            .lock()
-            .await
+        sessions
             .add_message_once_with_seq(&runtime.session_key, message)
             .await?;
-        store.finish_publication(run, output.delivery.delivery_id)?;
+        store.finish_publication(&run, delivery_id, None)?;
     }
-    Ok(())
+    Ok(run.snapshot.failure_code)
 }
