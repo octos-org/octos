@@ -12,7 +12,9 @@ use octos_store::usage_ledger::{
 };
 use serde_json::Value;
 use std::{
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -22,15 +24,20 @@ use std::{
 pub static DECISIONS: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
 
-pub fn for_turn(
+type Announcement = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+pub fn for_turn<F>(
     limits: &ModelSpendConfig,
     profile: &str,
     data_dir: &Path,
     session: SessionKey,
     turn: TurnId,
     users: Option<Arc<UserStore>>,
-    announce: impl Fn(SpendApproval) -> Result<()> + Send + Sync + 'static,
-) -> Arc<TurnSpend> {
+    announce: impl Fn(SpendApproval) -> F + Send + Sync + 'static,
+) -> Arc<TurnSpend>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
     Arc::new(TurnSpend {
         profile: profile.to_string(),
         dir: data_dir.to_owned(),
@@ -38,7 +45,7 @@ pub fn for_turn(
         session,
         turn,
         users,
-        announce: Box::new(announce),
+        announce: Box::new(move |approval| Box::pin(announce(approval))),
         denied: AtomicBool::new(false),
         waiting: tokio::sync::watch::channel(0).0,
     })
@@ -51,7 +58,7 @@ pub struct TurnSpend {
     session: SessionKey,
     turn: TurnId,
     users: Option<Arc<UserStore>>,
-    announce: Box<dyn Fn(SpendApproval) -> Result<()> + Send + Sync>,
+    announce: Box<dyn Fn(SpendApproval) -> Announcement + Send + Sync>,
     denied: AtomicBool,
     waiting: tokio::sync::watch::Sender<usize>,
 }
@@ -299,7 +306,7 @@ impl OpenAiBilling for TurnSpend {
                 SpendAdmission::Pending(approval) => {
                     if shown.as_ref() != Some(&approval.id) {
                         shown = Some(approval.id.clone());
-                        (self.announce)(*approval)?;
+                        (self.announce)(*approval).await?;
                     }
                     // Serve can record the decision from a different process.
                     let _ = tokio::time::timeout(
