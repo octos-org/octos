@@ -4,7 +4,7 @@
 
 ## 底图已有符号
 
-先读原图和底图，判断箭头/运算符是否已经存在、是否只出现一次、方向及意思是否正确。混合句子先 `split_text`。再在第一次 `evidence_record` 冻结契约之前调用：
+先读原图和底图，判断箭头/运算符是否已经存在、是否只出现一次、方向及意思是否正确。混合句子先 `split_text`。再在第一次复核之前调用：
 
 ```json
 {"action":"represent_symbol","spec":"source/split.json","output":"source/mapped.json",
