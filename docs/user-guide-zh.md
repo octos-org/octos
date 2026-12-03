@@ -18,13 +18,10 @@
 10. [聊天中切换模型](#10-聊天中切换模型)
 11. [聊天功能与命令](#11-聊天功能与命令)
 12. [内置应用技能](#12-内置应用技能)
-    - [新闻获取](#121-新闻获取)
     - [深度搜索](#122-深度搜索)
     - [深度爬取](#123-深度爬取)
-    - [发送邮件](#124-发送邮件)
     - [天气](#127-天气)
     - [智能家居](#129-智能家居)
-    - [Harness Starter](#1211-harness-starter启动模板)
 13. [平台技能 (ASR/TTS)](#13-平台技能-asrtts)
 14. [自定义技能安装](#14-自定义技能安装)
 15. [配置参考](#15-配置参考)
@@ -558,12 +555,6 @@ export PERPLEXITY_API_KEY="pplx-your-key"
 
 | 工具 | 设置项 | 类型 | 默认值 | 说明 |
 |------|--------|------|--------|------|
-| `news_digest` | `language` | `"zh"` / `"en"` | `"zh"` | 新闻摘要输出语言 |
-| `news_digest` | `hn_top_stories` | 5-100 | 30 | 获取的 Hacker News 故事数量 |
-| `news_digest` | `max_rss_items` | 5-100 | 30 | 每个 RSS 源的条目数量 |
-| `news_digest` | `max_deep_fetch_total` | 1-50 | 20 | 深度获取的文章总数 |
-| `news_digest` | `max_source_chars` | 1000-50000 | 12000 | 每个来源的 HTML 字符限制 |
-| `news_digest` | `max_article_chars` | 1000-50000 | 8000 | 每篇文章的内容字符限制 |
 | `deep_crawl` | `page_settle_ms` | 500-10000 | 3000 | JS 渲染等待时间（毫秒） |
 | `deep_crawl` | `max_output_chars` | 10000-200000 | 50000 | 输出截断限制 |
 | `web_search` | `count` | 1-10 | 5 | 默认搜索结果数量 |
@@ -578,7 +569,6 @@ export PERPLEXITY_API_KEY="pplx-your-key"
 /config                              # 显示所有工具设置
 /config web_search                   # 显示 web_search 设置
 /config set web_search.count 10      # 设置默认结果数为 10
-/config set news_digest.language en  # 切换新闻摘要为英文
 /config reset web_search.count       # 重置为默认值（5）
 ```
 
@@ -1087,72 +1077,8 @@ octos cron enable <job-id> --disable
 
 内置应用技能作为编译好的二进制文件随 `octos` 一起发布。Gateway 启动时会写入 `<octos_home>/bundled-app-skills/<name>/`，运维或用户自定义技能安装到当前 profile 的 `~/.octos/profiles/<profile>/data/skills/`，因此重新部署不会覆盖自定义内容。完整列表见 `BUNDLED_APP_SKILLS`（`crates/octos-agent/src/bundled_app_skills.rs`）：
 
-> **自动安装的内置技能：** news、deep-search、deep-crawl、send-email、weather、smart-home。加上平台技能 `voice`。
+> **自动安装的内置技能：** deep-search、deep-crawl、weather、smart-home。加上平台技能 `voice`。
 
-下文的 12.11（启动模板）描述的是 `crates/app-skills/` 下**仅在 workspace 中作为示例的 crate**，并未列入 `BUNDLED_APP_SKILLS`。它们以源码形式随仓库分发，作为模板，不会被 gateway 自动安装为运行时技能。
-
-### 12.1 新闻获取
-
-**工具名称：** `news_fetch`
-**始终激活：** 是（自动包含在每次对话中）
-
-从 Google News RSS、Hacker News API、Yahoo News、Substack 和 Medium 获取原始新闻标题和全文。工具返回原始数据 — 智能体将其合成为格式化的摘要。
-
-#### 参数
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `categories` | 字符串数组 | 全部 | 要获取的新闻分类 |
-| `language` | `"zh"` / `"en"` | `"zh"` | 输出摘要的语言 |
-
-**可用分类：** `politics`（政治）、`world` / `international`（国际）、`business` / `commerce`（商业）、`technology` / `tech`（科技）、`science`（科学）、`entertainment` / `social`（娱乐）、`health`（健康）、`sports`（体育）
-
-#### 聊天使用示例
-
-```
-用户：给我今天的科技和国际新闻
-
-机器人：[使用 news_fetch，categories=["tech", "world"]，language="zh"]
-       📰 科技新闻：
-       1. AI 初创公司完成 5 亿美元 C 轮融资...
-       2. MIT 量子计算新突破...
-
-       🌍 国际新闻：
-       1. 欧盟通过新数字法规...
-       ...
-```
-
-```
-用户：请生成今日新闻速递
-
-机器人：[使用 news_fetch，language="zh"]
-       📰 今日新闻速递
-
-       🔬 科技：
-       1. OpenAI 发布新模型...
-
-       💼 商业：
-       ...
-```
-
-#### 定时调度
-
-```
-用户：每天上海时间早上 8 点安排新闻摘要
-
-机器人：[创建定时任务]
-       完成！我会每天早上 8:00（Asia/Shanghai）发送新闻摘要。
-```
-
-#### 配置
-
-```
-/config set news_digest.language en          # 英文输出
-/config set news_digest.hn_top_stories 50    # 获取 50 条 HN 故事
-/config set news_digest.max_deep_fetch_total 30  # 深度获取 30 篇文章
-```
-
----
 
 ### 12.2 深度搜索
 
@@ -1271,67 +1197,6 @@ octos cron enable <job-id> --disable
 
 ---
 
-### 12.4 发送邮件
-
-**工具名称：** `send_email`
-
-通过 SMTP 或飞书邮件 API 发送邮件。
-
-#### 参数
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `to` | 字符串 | *（必填）* | 收件人邮箱地址 |
-| `subject` | 字符串 | *（必填）* | 邮件主题 |
-| `body` | 字符串 | *（必填）* | 邮件正文（纯文本或 HTML） |
-| `provider` | `"smtp"` / `"feishu"` | 自动 | 根据可用环境变量自动检测 |
-| `html` | 布尔值 | false | 将正文视为 HTML |
-| `attachments` | 数组 | 无 | 文件附件（仅 SMTP） |
-
-#### SMTP 环境变量
-
-```bash
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="465"
-export SMTP_USERNAME="your-email@gmail.com"
-export SMTP_PASSWORD="your-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
-
-#### 飞书邮件环境变量
-
-```bash
-export LARK_APP_ID="cli_..."
-export LARK_APP_SECRET="..."
-export LARK_FROM_ADDRESS="your-feishu-email@company.com"
-# 可选：LARK_REGION="global" 使用 larksuite.com（默认：feishu.cn）
-```
-
-#### 聊天使用示例
-
-```
-用户：发一封邮件给 john@example.com，主题是"会议纪要"，包含今天的会议总结
-
-机器人：[使用 send_email 工具]
-       邮件已发送至 john@example.com，主题为"会议纪要"。
-```
-
-```
-用户：发送 HTML 格式的新闻简报给 newsletter@example.com
-
-机器人：[使用 send_email，html=true]
-       HTML 邮件已发送至 newsletter@example.com。
-```
-
-```
-用户：把 report.pdf 邮件发给团队负责人
-
-机器人：[使用 send_email，attachments=[{path: "/path/to/report.pdf"}]]
-       已将附带 report.pdf 附件的邮件发送至 team-lead@example.com。
-```
-
----
-
 ### 12.7 天气
 
 **工具名称：** `get_weather`、`get_forecast`
@@ -1426,19 +1291,6 @@ export LARK_FROM_ADDRESS="your-feishu-email@company.com"
 机器人：[使用 smart_home_control_device，device_id="lamp_1"，params={"brightness": 30}]
        Sent to lamp_1: brightness=30
 ```
-
-### 12.11 Harness Starter（启动模板）
-
-`crates/app-skills/harness-starter-{audio, coding, generic, report}/` 下的四个启动模板，每个都是一个可工作的 harnessed 技能示例（含合同测试、清单和 SKILL.md），可作为自定义领域技能的起点：
-
-- `harness-starter-generic` —— 适合任意文本任务的最小回声式 harness
-- `harness-starter-coding` —— 与 worktree 集成的代码任务 harness
-- `harness-starter-report` —— 带产物输出的报告生成 harness
-- `harness-starter-audio` —— 带附件校验的音频任务 harness
-
-它们仅为模板 —— 每个 `SKILL.md` 都注明「适配该模板时请替换为真实的 ……」。完整的技能开发指南见 [docs/app-skill-dev-guide-zh.md](./app-skill-dev-guide-zh.md)。
-
----
 
 ## 13. 平台技能 (ASR/TTS)
 
@@ -1754,7 +1606,7 @@ requires_env: MY_API_KEY
 配置文件 gateway 按以下优先级加载技能：
 
 1. `~/.octos/profiles/<profile>/data/skills/`（配置文件作用域的自定义技能）
-2. `<octos_home>/bundled-app-skills/`（内置：news、deep-search 等）
+2. `<octos_home>/bundled-app-skills/`（内置：deep-search 等）
 3. `<octos_home>/platform-skills/`（管理员加载的平台技能，如 ASR/TTS）
 
 独立项目运行还可以加载 `<project>/.octos/plugins/` 和
@@ -2041,15 +1893,6 @@ chmod +x .octos/skills/translator/main
 | `WECOM_AGENT_SECRET` | 企业微信应用密钥 |
 | `EMAIL_USERNAME` | 邮件账户用户名 |
 | `EMAIL_PASSWORD` | 邮件账户密码 |
-| **邮件（send-email 技能）** | |
-| `SMTP_HOST` | SMTP 服务器主机名 |
-| `SMTP_PORT` | SMTP 服务器端口 |
-| `SMTP_USERNAME` | SMTP 用户名 |
-| `SMTP_PASSWORD` | SMTP 密码 |
-| `SMTP_FROM` | SMTP 发件人地址 |
-| `LARK_APP_ID` | 飞书邮件应用 ID |
-| `LARK_APP_SECRET` | 飞书邮件应用密钥 |
-| `LARK_FROM_ADDRESS` | 飞书邮件发件人地址 |
 | **语音** | |
 | `ASR_API_URL` | 独立批量 ASR 服务基址；设置后转录不再走 OMiniX |
 | `OMINIX_API_URL` | OminiX ASR/TTS API 地址 |
@@ -2094,10 +1937,8 @@ chmod +x .octos/skills/translator/main
 │   │                           # crates/octos-agent/src/bundled_app_skills.rs）。
 │   │                           # 重新部署会刷新此目录；用户改动会被覆盖 ——
 │   │                           # 自定义请放到 skills/。
-│   ├── news/                   # news_fetch
 │   ├── deep-search/            # 多步研究（插件协议 v2）
 │   ├── deep-crawl/             # 站点爬取 + 合成（插件协议 v2）
-│   ├── send-email/             # SMTP 发送
 │   ├── weather/                # Open-Meteo 天气
 │   ├── smart-home/             # 通过 profile 桥接列出/控制设备
 ├── skills/                     # 用户安装的自定义技能
@@ -2112,7 +1953,6 @@ chmod +x .octos/skills/translator/main
     └── chat_history            # Readline 历史（CLI）
 ```
 
-> **运行时目录里看不到**：`harness-starter-{audio,coding,generic,report}` 都是仅在 workspace 中的示例 crate，位于 `crates/app-skills/`。它们能被 `cargo build --workspace` 编译，但不在 `BUNDLED_APP_SKILLS` 中，因此 gateway 不会把它们写入 `~/.octos/bundled-app-skills/`。需要看模板请直接打开源码树。
 
 ---
 

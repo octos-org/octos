@@ -1482,6 +1482,13 @@ impl Agent {
 
                     let iteration = turn.advance_iteration();
                     turn_output_log.provenance.final_iteration = iteration;
+                    super::progress_check::append(
+                        &mut messages,
+                        Some(turn_output_log.messages.as_mut_slice()),
+                        iteration,
+                        turn_started_at.elapsed(),
+                        self.config.max_iterations,
+                    );
                     // #1691 (codex gap G6): as the run approaches its iteration
                     // cap, warn the model in-band ONCE (~80%) so a long task
                     // converges on a written deliverable instead of silently
@@ -2271,7 +2278,7 @@ impl Agent {
                                     //    iteration to synthesise an answer
                                     //    from prior context or switch
                                     //    tools/arguments. This rescues the
-                                    //    kimi-k2.5 news_fetch retry spiral
+                                    //    kimi-k2.5 tool retry spiral
                                     //    documented in PR
                                     //    `fix/news-fetch-loop-and-detect-recovery`
                                     //    (session `web-1779494658716-mxrxe8`,

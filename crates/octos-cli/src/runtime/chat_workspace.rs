@@ -483,26 +483,26 @@ fn heal_missing_folder(folder: &Path, command_roots: &[PathBuf]) -> Result<bool,
 /// drop closes the leak: another test's backend never meets a registered
 /// root whose folder is already gone ("cannot be accounted for" refusals
 /// under parallel suites on bwrap and AppContainer).
-#[cfg(test)]
+#[cfg(all(test, feature = "api"))]
 pub(crate) struct HiddenFixtureCleanup {
     root: PathBuf,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "api"))]
 pub(crate) fn hidden_fixture_cleanup(root: &Path) -> HiddenFixtureCleanup {
     HiddenFixtureCleanup {
         root: canonical_dir(root),
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "api"))]
 impl Drop for HiddenFixtureCleanup {
     fn drop(&mut self) {
         cleanup_registered_under(&self.root);
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "api"))]
 fn cleanup_registered_under(root: &Path) {
     let mut layout = layout_write();
     layout

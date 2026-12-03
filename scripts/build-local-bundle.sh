@@ -98,7 +98,7 @@ fi
 
 # ── Build ─────────────────────────────────────────────────────────────
 FEATURES="${FEATURES:-api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3}"
-SKILL_CRATES="${SKILL_CRATES:--p news_fetch -p deep-search -p deep-crawl -p send-email -p voice -p weather -p office -p smart-home}"
+SKILL_CRATES="${SKILL_CRATES:--p deep-search -p deep-crawl -p voice -p weather -p office -p smart-home}"
 cargo build --release -p octos-cli --features "$FEATURES"
 cargo build --release -p octos-sandbox
 # shellcheck disable=SC2086

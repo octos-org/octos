@@ -21,12 +21,6 @@ Octos 在**每一轮**都把**完整的已启用工具集**作为可调用的工
 
 | 工具 | 设置项 | 类型 | 默认值 | 说明 |
 |------|---------|------|---------|-------------|
-| `news_digest` | `language` | `"zh"` / `"en"` | `"zh"` | 新闻摘要的输出语言 |
-| `news_digest` | `hn_top_stories` | 5-100 | 30 | Hacker News 抓取的故事数 |
-| `news_digest` | `max_rss_items` | 5-100 | 30 | 每个 RSS 源的条目数 |
-| `news_digest` | `max_deep_fetch_total` | 1-50 | 20 | 深度抓取的文章总数 |
-| `news_digest` | `max_source_chars` | 1000-50000 | 12000 | 每个来源的 HTML 字符上限 |
-| `news_digest` | `max_article_chars` | 1000-50000 | 8000 | 每篇文章的内容字符上限 |
 | `deep_crawl` | `page_settle_ms` | 500-10000 | 3000 | JS 渲染等待时间（毫秒） |
 | `deep_crawl` | `max_output_chars` | 10000-200000 | 50000 | 输出截断上限 |
 | `web_search` | `count` | 1-10 | 5 | 默认搜索结果数量 |
@@ -41,7 +35,6 @@ Octos 在**每一轮**都把**完整的已启用工具集**作为可调用的工
 /config                              # 显示所有工具设置
 /config web_search                   # 显示 web_search 的设置
 /config set web_search.count 10      # 将默认结果数设为 10
-/config set news_digest.language en  # 将新闻摘要切换为英文
 /config reset web_search.count       # 重置为默认值
 ```
 

@@ -95,7 +95,6 @@ pub struct ProfilePluginReloadConfig {
     pub(crate) work_dir: PathBuf,
     pub(crate) synthesis_config: Option<octos_agent::plugins::SynthesisConfig>,
     pub(crate) require_signed: bool,
-    pub(crate) verified_cache_dir: PathBuf,
     pub(crate) tool_policy: Option<ToolPolicy>,
     pub(crate) context_filter: Vec<String>,
     pub(crate) host_hooks: Vec<octos_agent::HookConfig>,
@@ -804,7 +803,6 @@ async fn build_profile_plugin_layer(
                 work_dir: Some(&reload.work_dir),
                 synthesis_config: reload.synthesis_config.clone(),
                 require_signed: reload.require_signed,
-                verified_cache_dir: Some(reload.verified_cache_dir.clone()),
             },
             reload.skill_filter.as_ref(),
         );
@@ -1636,7 +1634,6 @@ impl ProfileRuntime {
             synthesis_config:
                 crate::commands::gateway::profile_factory::build_research_synthesis_config(&config),
             require_signed: config.plugins.require_signed,
-            verified_cache_dir: effective_octos_home.join("cache").join("verified"),
             tool_policy: config.tool_policy.clone(),
             context_filter: config.context_filter.clone(),
             host_hooks: config.hooks.clone(),

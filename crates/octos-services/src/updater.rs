@@ -25,10 +25,8 @@ const ASSET_NAME: &str = "octos-bundle-aarch64-apple-darwin.tar.gz";
 const BUNDLE_ENTRIES: &[&str] = &[
     "octos",
     "octos-sandbox",
-    "news_fetch",
     "deep-search",
     "deep_crawl",
-    "send_email",
     "voice",
     "weather",
     "office",
@@ -459,10 +457,8 @@ impl Updater {
         if let Some(skills_dir) = octos_dir {
             if skills_dir.exists() {
                 let skills = [
-                    "news",
                     "deep-search",
                     "deep-crawl",
-                    "send-email",
                     "voice",
                     "weather",
                     "smart-home",

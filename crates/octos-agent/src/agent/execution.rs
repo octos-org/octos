@@ -391,6 +391,7 @@ what's missing.";
 pub(super) fn compose_system_prompt(agent: &Agent) -> String {
     let mut content = agent.system_prompt_snapshot();
     content.push_str(TOOL_USE_DISCIPLINE);
+    content.push_str(super::progress_check::APPROACH);
     if let Some(summary) = agent.realtime_sensor_summary() {
         if !content.ends_with('\n') {
             content.push('\n');

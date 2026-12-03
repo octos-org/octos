@@ -928,18 +928,6 @@ crates/app-skills/weather/
 └── src/main.rs         # Geocode city → Open-Meteo API
 ```
 
-### Example 3: Email (Environment Credentials)
-
-```
-crates/app-skills/send-email/
-├── Cargo.toml          # lettre, serde, serde_json
-├── manifest.json       # 1 tool: send_email
-├── SKILL.md            # requires_env: SMTP_HOST,SMTP_USERNAME,SMTP_PASSWORD
-└── src/main.rs         # SMTP with credential validation
-```
-
----
-
 ## Checklists
 
 ### Tool Skill (binary + tools)

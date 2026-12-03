@@ -440,30 +440,6 @@ crates/app-skills/weather/
 - 对用户输入进行 URL 编码
 - 一个二进制文件中包含多个工具（根据 `argv[1]` 匹配）
 
-### 示例 3：需要环境变量的技能（发送邮件）
-
-需要从环境变量获取凭据。
-
-```
-crates/app-skills/send-email/
-├── Cargo.toml          # deps: lettre, serde, serde_json, reqwest
-├── manifest.json       # 1 tool: send_email
-├── SKILL.md            # requires_env: SMTP_HOST,SMTP_USERNAME,SMTP_PASSWORD
-└── src/main.rs         # Reads SMTP_* env vars, sends via SMTP
-```
-
-**关键模式：** 尽早检查环境变量，用清晰的错误消息报错。
-
-```rust
-fn get_smtp_config() -> SmtpConfig {
-    let host = std::env::var("SMTP_HOST")
-        .unwrap_or_else(|_| fail("SMTP_HOST env var not set"));
-    // ...
-}
-```
-
----
-
 ## 清单扩展：MCP 服务器、钩子和提示片段
 
 技能可以在 `manifest.json` 中声明的不仅仅是工具。三个额外的扩展点允许技能提供 MCP 服务器、生命周期钩子和系统提示内容。这些统称为 **extras**。
