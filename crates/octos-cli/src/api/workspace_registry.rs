@@ -627,6 +627,24 @@ pub(super) fn admitted_session_ref(
         .map(|r| r.session_ref))
 }
 
+/// Find a unique owned source without choosing between colliding workspace IDs.
+pub(super) fn share_session_ref(
+    data_dir: &Path,
+    profile: &str,
+    session: &str,
+) -> eyre::Result<Option<String>> {
+    let catalog: SessionFile =
+        read_json(&session_path(data_dir)).map_err(|error| eyre::eyre!(error.message))?;
+    let mut candidates = catalog
+        .sessions
+        .into_iter()
+        .filter(|row| row.profile_id == profile && row.session_id == session);
+    let first = candidates.next();
+    Ok(first
+        .filter(|_| candidates.next().is_none())
+        .map(|row| row.session_ref))
+}
+
 /// Resolve an existing notification reference without importing workspace history or
 /// selecting the workspace currently open in another connection.
 pub(super) fn notification_session(

@@ -3780,20 +3780,7 @@ fn delivered_copy_for_request(
         profile
     };
     let profile_root = resolve_profile_data_dir_by_id(state, profile).ok()?;
-    let retention = state
-        .profiles
-        .get(profile)
-        .map(|runtime| runtime.artifact_retention)
-        .or_else(|| {
-            state.profile_store.as_ref().and_then(|store| {
-                store
-                    .get(profile)
-                    .ok()
-                    .flatten()
-                    .and_then(|profile| profile.config.artifact_retention)
-            })
-        })
-        .unwrap_or_default();
+    let retention = super::delivered_media::retention_policy(state, profile);
     let session = SessionKey(session_id.clone());
     let transcript_root =
         super::ui_protocol_transport::bound_session_transcript_root(state, profile, &session)

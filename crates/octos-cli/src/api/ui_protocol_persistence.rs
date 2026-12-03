@@ -104,9 +104,6 @@ pub(super) async fn persist_send_file_delivery(
     // admitted folder, and a folder replaced in between would hand over
     // another file's bytes, so a chat, even an unusable one, gets no copies.
     let chat = crate::runtime::chat_workspace::lookup(download_root, session_id);
-    if matches!(chat, Ok(None)) {
-        store_delivered_media_copies(download_root, session_id, &msg.media, retention).await;
-    }
     // Main's send_file path persists through the ACTIVE transcript manager
     // (not the canonical data_dir helper) so reload preserves
     // prompt/delivery/response order; a failure is soft — no wire artifact
@@ -115,6 +112,9 @@ pub(super) async fn persist_send_file_delivery(
         let mut message =
             Message::assistant_with_thread(msg.content, octos_core::ThreadId::new(thread_id));
         message.media = msg.media;
+        if matches!(chat, Ok(None)) {
+            store_delivered_media_copies(download_root, session_id, &mut message, retention).await;
+        }
         let committed_message = message.clone();
         let mut sessions = sessions.lock().await;
         #[cfg(unix)]
