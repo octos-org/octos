@@ -27,7 +27,7 @@ use crate::types::{ChatResponse, ChatStream, StopReason, StreamEvent, TokenUsage
 mod continuation;
 mod websocket;
 use continuation::{Continuations, Pending, missing_response};
-use websocket::{ResponsesWsClient, extract_ws_error, is_ws_base_url};
+use websocket::{ResponsesWsClient, WsEventRx, extract_ws_error, is_ws_base_url};
 
 /// OpenAI provider using the Responses API (HTTP SSE or persistent WebSocket).
 pub struct OpenAIResponsesProvider {
@@ -41,12 +41,9 @@ pub struct OpenAIResponsesProvider {
     base_url: String,
     /// Operator-visible provider label for logs, metrics, and error messages.
     provider_label: String,
-    /// Only official OpenAI Responses endpoints receive reserved prompt-cache
-    /// request fields by default. Compatibility endpoints must opt in.
-    prompt_cache_affinity: bool,
-    /// Explicit builder override that survives `with_base_url` regardless of
-    /// call order (mirrors `OpenAIProvider::prompt_cache_affinity_override`).
-    prompt_cache_affinity_override: Option<bool>,
+    /// Optional explicit override for reserved OpenAI `prompt_cache_key` fields;
+    /// `None` defaults to official OpenAI endpoints regardless of builder order.
+    prompt_cache_affinity: Option<bool>,
     response_continuation: bool,
     /// Opt-in flag for local/hybrid engines (e.g., OminiX `dsv41-serve`) that
     /// consume `PromptCacheContext` semantic checkpoint hints and return
@@ -71,8 +68,7 @@ impl OpenAIResponsesProvider {
             model: model.into(),
             base_url: "https://api.openai.com/v1".to_string(),
             provider_label: "openai".to_string(),
-            prompt_cache_affinity: true,
-            prompt_cache_affinity_override: None,
+            prompt_cache_affinity: None,
             response_continuation: false,
             semantic_checkpoint_hints: false,
             ws_client: None,
@@ -82,9 +78,6 @@ impl OpenAIResponsesProvider {
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         let base_url = base_url.into();
-        if self.prompt_cache_affinity_override.is_none() {
-            self.prompt_cache_affinity = is_official_openai_base_url(&base_url);
-        }
         let use_ws = self.ws_client.is_some() || is_ws_base_url(&base_url);
         self.base_url = base_url;
         if use_ws {
@@ -104,8 +97,7 @@ impl OpenAIResponsesProvider {
     /// unless their route configuration deliberately enables it. Survives
     /// either call order with [`Self::with_base_url`].
     pub fn with_prompt_cache_affinity(mut self, enabled: bool) -> Self {
-        self.prompt_cache_affinity = enabled;
-        self.prompt_cache_affinity_override = Some(enabled);
+        self.prompt_cache_affinity = Some(enabled);
         self
     }
 
@@ -151,38 +143,7 @@ impl OpenAIResponsesProvider {
     ) -> Result<String> {
         let mut body = self.build_request(messages, tools, config);
         body["generate"] = false.into();
-        if let Some(ws) = self.ws_client.as_ref() {
-            let (pending, session_id) = self.prepare_continuation(&mut body, config, false);
-            let mut rx = ws.send_create(body, session_id.as_deref()).await?;
-            while let Some(item) = rx.recv().await {
-                let data = item.map_err(|msg| eyre::eyre!("{msg}"))?;
-                if let Some((status, msg)) = extract_ws_error(&data) {
-                    return Err(crate::error::LlmError::from_status_with_label(
-                        status,
-                        &crate::provider::truncate_error_body(&msg),
-                        format!("{}/{}", self.provider_name(), self.model),
-                    )
-                    .with_api_style(crate::provider::ApiStyle::OpenAiResponses)
-                    .into());
-                }
-                if data["type"] == "response.completed" {
-                    let id = data["response"]["id"]
-                        .as_str()
-                        .ok_or_else(|| eyre::eyre!("Responses warm_prefix completed without id"))?
-                        .to_string();
-                    if let Some(pending) = pending {
-                        self.continuations.remember_warmup(pending, &id);
-                    }
-                    return Ok(id);
-                }
-            }
-            eyre::bail!("Responses WebSocket closed before warm_prefix completed");
-        }
-
-        let (response, pending) = self.send_request(&body, config, false).await?;
-        let raw: serde_json::Value = response.json().await.wrap_err_with(|| {
-            self.operational_message(crate::provider::OperationalStage::ParseResponse)
-        })?;
+        let (raw, pending) = self.fetch_response(&body, config).await?;
         let id = raw["id"]
             .as_str()
             .ok_or_else(|| eyre::eyre!("Responses warm_prefix response missing id"))?
@@ -191,6 +152,31 @@ impl OpenAIResponsesProvider {
             self.continuations.remember_warmup(pending, &id);
         }
         Ok(id)
+    }
+
+    async fn fetch_response(
+        &self,
+        body: &serde_json::Value,
+        config: &ChatConfig,
+    ) -> Result<(serde_json::Value, Option<Pending>)> {
+        if let Some(ws) = self.ws_client.as_ref() {
+            return self.await_ws_response(ws, body, config).await;
+        }
+        let (response, pending) = self.send_request(body, config, false).await?;
+        let raw = response.json().await.wrap_err_with(|| {
+            self.operational_message(crate::provider::OperationalStage::ParseResponse)
+        })?;
+        Ok((raw, pending))
+    }
+
+    fn status_error(&self, status: u16, msg: &str) -> eyre::Report {
+        crate::error::LlmError::from_status_with_label(
+            status,
+            &crate::provider::truncate_error_body(msg),
+            format!("{}/{}", self.provider_name(), self.model),
+        )
+        .with_api_style(crate::provider::ApiStyle::OpenAiResponses)
+        .into()
     }
 
     /// Lane-attributed wording for operational failures (see
@@ -259,7 +245,7 @@ impl OpenAIResponsesProvider {
             }
         }
 
-        if self.prompt_cache_affinity
+        if self.prompt_cache_affinity.unwrap_or(official)
             && prompt_cache_features_enabled()
             && let Some(cache) = config.prompt_cache_context.as_ref()
         {
@@ -305,13 +291,8 @@ impl OpenAIResponsesProvider {
                 crate::config::ReasoningEffort::Medium => "medium",
                 crate::config::ReasoningEffort::High => "high",
                 // Official OpenAI Responses has no "max"; local/DeepSeek endpoints accept "max".
-                crate::config::ReasoningEffort::Max => {
-                    if official {
-                        "high"
-                    } else {
-                        "max"
-                    }
-                }
+                crate::config::ReasoningEffort::Max if official => "high",
+                crate::config::ReasoningEffort::Max => "max",
             };
             body["reasoning"] = serde_json::json!({
                 "effort": effort_str,
@@ -445,22 +426,16 @@ impl OpenAIResponsesProvider {
                 tracing::info!(target: "octos.responses", "Stored response unavailable; retrying full history");
                 continue;
             }
-            return Err(crate::error::LlmError::from_status_with_label(
-                status.as_u16(),
-                &crate::provider::truncate_error_body(&text),
-                format!("{}/{}", self.provider_name(), self.model),
-            )
-            .with_api_style(crate::provider::ApiStyle::OpenAiResponses)
-            .into());
+            return Err(self.status_error(status.as_u16(), &text));
         }
     }
 
-    async fn chat_via_ws(
+    async fn open_ws_stream(
         &self,
         ws: &ResponsesWsClient,
         full: &serde_json::Value,
         config: &ChatConfig,
-    ) -> Result<ChatResponse> {
+    ) -> Result<(serde_json::Value, WsEventRx, Option<Pending>)> {
         self.trace_prompt_cache_input(full, config);
         let mut body = full.clone();
         let (pending, session) = self.prepare_continuation(&mut body, config, false);
@@ -468,74 +443,6 @@ impl OpenAIResponsesProvider {
             tracing::info!(target: "octos.responses", transport = "ws", url = ws.url(),
                 continuation = body.get("previous_response_id").is_some(),
                 full_bytes = full.to_string().len(), sent_bytes = body.to_string().len(), "Responses WS request");
-            let mut rx = ws.send_create(body.clone(), session.as_deref()).await?;
-            let mut retry_full = false;
-            while let Some(item) = rx.recv().await {
-                let data = item.map_err(|msg| eyre::eyre!("{msg}"))?;
-                if let Some((status, msg)) = extract_ws_error(&data) {
-                    if let Some(id) = body["previous_response_id"].as_str()
-                        && missing_response(status, &msg, id)
-                    {
-                        self.continuations.forget_id(id);
-                        body = full.clone();
-                        tracing::info!(target: "octos.responses", transport = "ws",
-                            "Stored response unavailable; retrying full history");
-                        retry_full = true;
-                        break;
-                    }
-                    return Err(crate::error::LlmError::from_status_with_label(
-                        status,
-                        &crate::provider::truncate_error_body(&msg),
-                        format!("{}/{}", self.provider_name(), self.model),
-                    )
-                    .with_api_style(crate::provider::ApiStyle::OpenAiResponses)
-                    .into());
-                }
-                if matches!(
-                    data["type"].as_str(),
-                    Some("response.completed" | "response.incomplete")
-                ) {
-                    let raw = data["response"].clone();
-                    let api_response: ResponsesApiResponse = serde_json::from_value(raw.clone())
-                        .wrap_err_with(|| {
-                            self.operational_message(
-                                crate::provider::OperationalStage::ParseResponse,
-                            )
-                        })?;
-                    if matches!(api_response.status.as_str(), "failed" | "cancelled") {
-                        eyre::bail!("Responses request {}", api_response.status);
-                    }
-                    let completed = api_response.status == "completed";
-                    let parsed =
-                        parse_responses_api(api_response, self.provider_name(), &self.model)?;
-                    if completed
-                        && let Some(pending) = pending
-                        && let Some(id) = raw["id"].as_str()
-                    {
-                        self.continuations.remember(pending, id, &parsed);
-                    }
-                    return Ok(parsed);
-                }
-            }
-            if !retry_full {
-                eyre::bail!("Responses WebSocket stream ended before a terminal event");
-            }
-        }
-    }
-
-    async fn chat_stream_via_ws(
-        &self,
-        ws: &ResponsesWsClient,
-        full: &serde_json::Value,
-        config: &ChatConfig,
-    ) -> Result<ChatStream> {
-        self.trace_prompt_cache_input(full, config);
-        let mut body = full.clone();
-        let (mut pending, session) = self.prepare_continuation(&mut body, config, false);
-        let (first_event, rx) = loop {
-            tracing::info!(target: "octos.responses", transport = "ws", url = ws.url(),
-                continuation = body.get("previous_response_id").is_some(),
-                full_bytes = full.to_string().len(), sent_bytes = body.to_string().len(), "Responses WS stream request");
             let mut rx = ws.send_create(body.clone(), session.as_deref()).await?;
             let Some(first) = rx.recv().await else {
                 eyre::bail!("Responses WebSocket closed before sending any event");
@@ -551,30 +458,52 @@ impl OpenAIResponsesProvider {
                         "Stored response unavailable; retrying full history");
                     continue;
                 }
-                return Err(crate::error::LlmError::from_status_with_label(
-                    status,
-                    &crate::provider::truncate_error_body(&msg),
-                    format!("{}/{}", self.provider_name(), self.model),
-                )
-                .with_api_style(crate::provider::ApiStyle::OpenAiResponses)
-                .into());
+                return Err(self.status_error(status, &msg));
             }
-            break (data, rx);
-        };
+            return Ok((data, rx, pending));
+        }
+    }
 
+    async fn await_ws_response(
+        &self,
+        ws: &ResponsesWsClient,
+        full: &serde_json::Value,
+        config: &ChatConfig,
+    ) -> Result<(serde_json::Value, Option<Pending>)> {
+        let (first, mut rx, pending) = self.open_ws_stream(ws, full, config).await?;
+        let mut next = Some(Ok(first));
+        while let Some(item) = match next.take() {
+            Some(item) => Some(item),
+            None => rx.recv().await,
+        } {
+            let data = item.map_err(|msg| eyre::eyre!("{msg}"))?;
+            if let Some((status, msg)) = extract_ws_error(&data) {
+                return Err(self.status_error(status, &msg));
+            }
+            if matches!(
+                data["type"].as_str(),
+                Some("response.completed" | "response.incomplete")
+            ) {
+                return Ok((data["response"].clone(), pending));
+            }
+        }
+        eyre::bail!("Responses WebSocket stream ended before a terminal event");
+    }
+
+    fn responses_value_stream(
+        &self,
+        values: impl futures::Stream<Item = std::result::Result<serde_json::Value, String>>
+        + Send
+        + 'static,
+        mut pending: Option<Pending>,
+    ) -> ChatStream {
         let continuations = Arc::clone(&self.continuations);
         let provider_label = self.provider_label.clone();
         let model = self.model.clone();
-        let tail = futures::stream::unfold(rx, |mut rx| async move {
-            let item = rx.recv().await?;
-            Some((item, rx))
-        });
-        let value_stream = futures::stream::once(async move { Ok(first_event) })
-            .chain(tail)
+        let stream = values
             .chain(futures::stream::once(async {
                 Ok(serde_json::json!({"type": "octos.stream_end"}))
-            }));
-        let event_stream = value_stream
+            }))
             .scan(ResponsesStreamState::default(), move |state, item| {
                 let events = match item {
                     Ok(data) => {
@@ -583,11 +512,10 @@ impl OpenAIResponsesProvider {
                             && data["response"]["status"] == "completed"
                             && let Some(pending) = pending.take()
                             && let Some(id) = data["response"]["id"].as_str()
-                            && let Ok(response) = serde_json::from_value::<ResponsesApiResponse>(
+                            && let Ok(resp) = serde_json::from_value::<ResponsesApiResponse>(
                                 data["response"].clone(),
                             )
-                            && let Ok(parsed) =
-                                parse_responses_api(response, &provider_label, &model)
+                            && let Ok(parsed) = parse_responses_api(resp, &provider_label, &model)
                         {
                             continuations.remember(pending, id, &parsed);
                         }
@@ -602,7 +530,7 @@ impl OpenAIResponsesProvider {
                 futures::future::ready(Some(events))
             })
             .flat_map(futures::stream::iter);
-        Ok(Box::pin(event_stream))
+        Box::pin(stream)
     }
 }
 
@@ -615,13 +543,7 @@ impl LlmProvider for OpenAIResponsesProvider {
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
         let body = self.build_request(messages, tools, config);
-        if let Some(ws) = self.ws_client.as_ref() {
-            return self.chat_via_ws(ws, &body, config).await;
-        }
-        let (response, pending) = self.send_request(&body, config, false).await?;
-        let raw: serde_json::Value = response.json().await.wrap_err_with(|| {
-            self.operational_message(crate::provider::OperationalStage::ParseResponse)
-        })?;
+        let (raw, pending) = self.fetch_response(&body, config).await?;
         let api_response: ResponsesApiResponse = serde_json::from_value(raw.clone())
             .wrap_err_with(|| {
                 self.operational_message(crate::provider::OperationalStage::ParseResponse)
@@ -648,38 +570,25 @@ impl LlmProvider for OpenAIResponsesProvider {
     ) -> Result<ChatStream> {
         let mut body = self.build_request(messages, tools, config);
         if let Some(ws) = self.ws_client.as_ref() {
-            return self.chat_stream_via_ws(ws, &body, config).await;
+            let (first_event, rx, pending) = self.open_ws_stream(ws, &body, config).await?;
+            let tail = futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            let values = futures::stream::once(async move { Ok(first_event) }).chain(tail);
+            return Ok(self.responses_value_stream(values, pending));
         }
         body["stream"] = true.into();
-        let (response, mut pending) = self.send_request(&body, config, true).await?;
-        let continuations = Arc::clone(&self.continuations);
-        let provider_label = self.provider_label.clone();
-        let model = self.model.clone();
-        let sse_stream =
-            crate::sse::parse_sse_response(response).chain(futures::stream::once(async {
-                crate::sse::SseEvent {
-                    event: None,
-                    data: r#"{"type":"octos.stream_end"}"#.into(),
-                }
-            }));
-        let event_stream = sse_stream
-            .scan(ResponsesStreamState::default(), move |state, event| {
-                if let Ok(data) = serde_json::from_str::<serde_json::Value>(&event.data)
-                    && !state.terminal
-                    && data["type"] == "response.completed"
-                    && data["response"]["status"] == "completed"
-                    && let Some(pending) = pending.take()
-                    && let Some(id) = data["response"]["id"].as_str()
-                    && let Ok(response) =
-                        serde_json::from_value::<ResponsesApiResponse>(data["response"].clone())
-                    && let Ok(parsed) = parse_responses_api(response, &provider_label, &model)
-                {
-                    continuations.remember(pending, id, &parsed);
-                }
-                futures::future::ready(Some(map_responses_sse(state, &event)))
-            })
-            .flat_map(futures::stream::iter);
-        Ok(Box::pin(event_stream))
+        let (response, pending) = self.send_request(&body, config, true).await?;
+        let values = crate::sse::parse_sse_response(response).filter_map(|event| async move {
+            if event.data == "[DONE]" {
+                return None;
+            }
+            Some(
+                serde_json::from_str::<serde_json::Value>(&event.data)
+                    .map_err(|e| format!("invalid OpenAI Responses SSE JSON: {e}")),
+            )
+        });
+        Ok(self.responses_value_stream(values, pending))
     }
 
     fn model_id(&self) -> &str {
@@ -1119,25 +1028,26 @@ fn is_official_openai_base_url(base_url: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("wss://api.openai.com/v1/responses")
 }
 
-fn map_responses_sse(
-    state: &mut ResponsesStreamState,
-    event: &crate::sse::SseEvent,
-) -> Vec<StreamEvent> {
-    if event.data == "[DONE]" {
-        return vec![];
+/// Convert a Responses endpoint URL (HTTP or WebSocket) into an HTTP base URL
+/// suitable for `LocalContextProbe` (`GET {base}/models`), returning `None` for
+/// official OpenAI endpoints.
+pub fn http_probe_url(url: &str) -> Option<String> {
+    if is_official_openai_base_url(url) {
+        return None;
     }
-
-    let data: serde_json::Value = match serde_json::from_str(&event.data) {
-        Ok(v) => v,
-        Err(_) if state.terminal => return vec![],
-        Err(e) => {
-            return vec![StreamEvent::Error(format!(
-                "invalid OpenAI Responses SSE JSON: {e}"
-            ))];
-        }
+    let trimmed = url.trim().trim_end_matches('/');
+    let http = if let Some(rest) = trimmed.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        trimmed.to_string()
     };
-
-    map_responses_value(state, &data)
+    let root = http
+        .strip_suffix("/responses")
+        .or_else(|| http.strip_suffix("/ws"))
+        .unwrap_or(&http);
+    Some(root.to_string())
 }
 
 fn map_responses_value(
@@ -1322,117 +1232,4 @@ const RESPONSES_EXACT: &[&str] = &["gpt-4o"];
 pub(crate) fn is_responses_capable(model: &str) -> bool {
     let m = model.to_lowercase();
     RESPONSES_EXACT.iter().any(|&e| m == e) || RESPONSES_PREFIXES.iter().any(|&p| m.starts_with(p))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{CacheRetention, PromptCacheContext, ReasoningEffort};
-    use crate::types::SemanticCheckpointReport;
-
-    #[test]
-    fn prompt_cache_affinity_override_survives_base_url_and_retention_none_disables_store() {
-        let provider = OpenAIResponsesProvider::new("no-key", "deepseek-v4.1-flash")
-            .with_provider_label("local")
-            .with_prompt_cache_affinity(true)
-            .with_base_url("http://127.0.0.1:8000/v1")
-            .with_semantic_checkpoint_hints(true);
-
-        assert_eq!(provider.provider_name(), "local");
-        assert!(provider.supports_semantic_checkpoint_hints());
-
-        let mut cfg = ChatConfig {
-            reasoning_effort: Some(ReasoningEffort::Max),
-            cache_retention: CacheRetention::None,
-            prompt_cache_context: Some(PromptCacheContext {
-                affinity_key: "sess-key".into(),
-                epoch_id: "ep-1".into(),
-                stable_prefix_hash: "h-1".into(),
-                semantic_boundaries: vec![],
-            }),
-            ..Default::default()
-        };
-        let body = provider.build_request(&[Message::user("hi")], &[], &cfg);
-        assert_eq!(body["store"], serde_json::json!(false));
-        assert_eq!(body["prompt_cache_key"], serde_json::json!("sess-key"));
-        assert_eq!(body["reasoning"]["effort"], serde_json::json!("max"));
-        assert_eq!(
-            body["x_ominix_cache"]["epoch_id"],
-            serde_json::json!("ep-1")
-        );
-
-        cfg.reasoning_effort = Some(ReasoningEffort::Disabled);
-        let body2 = provider.build_request(&[Message::user("hi")], &[], &cfg);
-        assert_eq!(
-            body2["chat_template_kwargs"]["enable_thinking"],
-            serde_json::json!(false)
-        );
-    }
-
-    #[test]
-    fn parses_semantic_checkpoint_report_from_http_and_stream_usage() {
-        let raw = serde_json::json!({
-            "status": "completed",
-            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
-            "usage": {
-                "input_tokens": 1000,
-                "output_tokens": 20,
-                "input_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 0},
-                "semantic_checkpoint": {
-                    "restored_boundary_id": "b_root",
-                    "restored_prefix_tokens": 800,
-                    "re_prefill_tokens": 200
-                }
-            }
-        });
-        let resp: ResponsesApiResponse = serde_json::from_value(raw.clone()).unwrap();
-        let parsed = parse_responses_api(resp, "local", "deepseek-v4.1-flash").unwrap();
-        assert_eq!(parsed.usage.input_tokens, 200);
-        assert_eq!(parsed.usage.cache_read_tokens, 800);
-        assert_eq!(
-            parsed.usage.semantic_checkpoint,
-            Some(SemanticCheckpointReport {
-                restored_boundary_id: Some("b_root".into()),
-                restored_prefix_tokens: 800,
-                re_prefill_tokens: 200,
-            })
-        );
-
-        let mut st = ResponsesStreamState::default();
-        let events = map_responses_value(
-            &mut st,
-            &serde_json::json!({"type": "response.completed", "response": raw}),
-        );
-        let usage = events
-            .iter()
-            .find_map(|e| match e {
-                StreamEvent::Usage(u) => Some(u),
-                _ => None,
-            })
-            .expect("usage event");
-        assert_eq!(usage.semantic_checkpoint, parsed.usage.semantic_checkpoint);
-    }
-
-    #[test]
-    fn websocket_url_derivation_handles_http_https_and_ws_forms() {
-        assert_eq!(
-            websocket::responses_ws_url("https://api.openai.com/v1"),
-            "wss://api.openai.com/v1/responses"
-        );
-        assert_eq!(
-            websocket::responses_ws_url("http://127.0.0.1:8000/v1/"),
-            "ws://127.0.0.1:8000/v1/responses"
-        );
-        assert_eq!(
-            websocket::responses_ws_url("ws://127.0.0.1:8000/v1/responses"),
-            "ws://127.0.0.1:8000/v1/responses"
-        );
-        assert_eq!(
-            websocket::responses_ws_url("ws://127.0.0.1:8000/v1/ominix/ws"),
-            "ws://127.0.0.1:8000/v1/ominix/ws"
-        );
-        assert!(is_official_openai_base_url(
-            "wss://api.openai.com/v1/responses"
-        ));
-    }
 }

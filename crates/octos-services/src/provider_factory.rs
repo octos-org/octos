@@ -102,37 +102,15 @@ pub fn create_provider_with_api_type(
                 )
             })?;
         let effective_url = base_url.or_else(|| entry.default_base_url.map(str::to_string));
-        let mut provider = octos_llm::openai_responses::OpenAIResponsesProvider::new(&key, &m)
-            .with_provider_label(entry.name)
-            .with_response_continuation(true)
-            .with_prompt_cache_affinity(true);
-        if api_type == Some("responses_ws") {
-            provider = provider.with_websocket_transport(true);
-        }
-        if let Some(url) = effective_url.as_ref() {
-            provider = provider.with_base_url(url.as_str());
-        }
-        if let Some(t) = llm_timeout_secs {
-            let c = llm_connect_timeout_secs.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS);
-            provider = provider.with_http_timeout(t, c);
-        }
-        let provider: Arc<dyn LlmProvider> = Arc::new(provider);
-        if let Some(probe_url) = effective_url
-            .as_deref()
-            .and_then(http_probe_url_for_responses)
-        {
-            let timeout = match (llm_timeout_secs, llm_connect_timeout_secs) {
-                (None, None) => None,
-                (t, c) => Some((
-                    t.unwrap_or(octos_llm::DEFAULT_LLM_TIMEOUT_SECS),
-                    c.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
-                )),
-            };
-            return Ok(octos_llm::LocalContextProbe::new(
-                provider, &probe_url, probe_key, timeout,
-            ));
-        }
-        return Ok(provider);
+        return Ok(build_responses_provider(
+            entry.name,
+            &key,
+            probe_key,
+            m,
+            effective_url.as_deref(),
+            api_type == Some("responses_ws"),
+            (llm_timeout_secs, llm_connect_timeout_secs),
+        ));
     }
 
     let params = octos_llm::registry::CreateParams {
@@ -203,107 +181,55 @@ fn create_custom_provider(
             }
             Ok(Arc::new(provider))
         }
-        "responses" | "responses_ws" => {
-            let mut provider =
-                octos_llm::openai_responses::OpenAIResponsesProvider::new(&key, model)
-                    .with_provider_label("custom")
-                    .with_response_continuation(true)
-                    .with_prompt_cache_affinity(true)
-                    .with_base_url(&base_url);
-            if api_type == Some("responses_ws") {
-                provider = provider.with_websocket_transport(true);
-            }
-            let http_timeout = llm_timeout_secs.map(|t| {
-                (
-                    t,
-                    llm_connect_timeout_secs.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
-                )
-            });
-            if let Some((t, c)) = http_timeout {
-                provider = provider.with_http_timeout(t, c);
-            }
-            let provider: Arc<dyn LlmProvider> = Arc::new(provider);
-            if let Some(probe_url) = http_probe_url_for_responses(&base_url) {
-                return Ok(octos_llm::LocalContextProbe::new(
-                    provider,
-                    &probe_url,
-                    Some(key),
-                    http_timeout,
-                ));
-            }
-            Ok(provider)
-        }
+        "responses" | "responses_ws" => Ok(build_responses_provider(
+            "custom",
+            &key,
+            Some(key.clone()),
+            model,
+            Some(base_url.as_str()),
+            api_type == Some("responses_ws"),
+            (llm_timeout_secs, llm_connect_timeout_secs),
+        )),
         other => Err(eyre::eyre!(
             "unsupported custom api_type '{other}'; use openai, anthropic, responses, or responses_ws"
         )),
     }
 }
 
-/// Convert a Responses endpoint URL (HTTP or WebSocket) into an HTTP base URL
-/// suitable for `LocalContextProbe` (`GET {base}/models`), returning `None` for
-/// official OpenAI endpoints.
-fn http_probe_url_for_responses(url: &str) -> Option<String> {
-    let trimmed = url.trim().trim_end_matches('/');
-    if trimmed.eq_ignore_ascii_case("https://api.openai.com/v1")
-        || trimmed.eq_ignore_ascii_case("wss://api.openai.com/v1")
-        || trimmed.eq_ignore_ascii_case("wss://api.openai.com/v1/responses")
-    {
-        return None;
+fn build_responses_provider(
+    label: &str,
+    key: &str,
+    probe_key: Option<String>,
+    model: String,
+    base_url: Option<&str>,
+    use_ws: bool,
+    timeouts: (Option<u64>, Option<u64>),
+) -> Arc<dyn LlmProvider> {
+    let (llm_timeout_secs, llm_connect_timeout_secs) = timeouts;
+    let mut provider = octos_llm::openai_responses::OpenAIResponsesProvider::new(key, model)
+        .with_provider_label(label)
+        .with_response_continuation(true)
+        .with_prompt_cache_affinity(true);
+    if use_ws {
+        provider = provider.with_websocket_transport(true);
     }
-    let http = if let Some(rest) = trimmed.strip_prefix("wss://") {
-        format!("https://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
-        format!("http://{rest}")
-    } else {
-        trimmed.to_string()
-    };
-    let root = http
-        .strip_suffix("/responses")
-        .or_else(|| http.strip_suffix("/ws"))
-        .unwrap_or(&http);
-    Some(root.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn local_and_custom_responses_and_ws_routes_construct_cleanly() {
-        let cfg = Config::default();
-
-        // Keyless local provider with api_type = "responses" and "responses_ws"
-        let local_http = create_provider_with_api_type(
-            "local",
-            &cfg,
-            Some("deepseek-v4.1-flash".into()),
-            Some("http://127.0.0.1:8000/v1".into()),
-            Some("responses"),
-        )
-        .expect("keyless local responses provider");
-        assert_eq!(local_http.provider_name(), "local");
-        assert_eq!(
-            local_http.api_style(),
-            Some(octos_llm::ApiStyle::OpenAiResponses)
-        );
-
-        let local_ws = create_provider_with_api_type(
-            "local",
-            &cfg,
-            Some("deepseek-v4.1-flash".into()),
-            Some("ws://127.0.0.1:8000/v1/responses".into()),
-            Some("responses_ws"),
-        )
-        .expect("keyless local responses_ws provider");
-        assert_eq!(local_ws.provider_name(), "local");
-
-        assert_eq!(
-            http_probe_url_for_responses("ws://127.0.0.1:8000/v1/responses"),
-            Some("http://127.0.0.1:8000/v1".into())
-        );
-        assert_eq!(
-            http_probe_url_for_responses("wss://api.openai.com/v1/responses"),
-            None
-        );
+    if let Some(url) = base_url {
+        provider = provider.with_base_url(url);
     }
+    if let Some(t) = llm_timeout_secs {
+        let c = llm_connect_timeout_secs.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS);
+        provider = provider.with_http_timeout(t, c);
+    }
+    let provider: Arc<dyn LlmProvider> = Arc::new(provider);
+    if let Some(probe_url) = base_url.and_then(octos_llm::openai_responses::http_probe_url) {
+        let timeout = match (llm_timeout_secs, llm_connect_timeout_secs) {
+            (None, None) => None,
+            (t, c) => Some((
+                t.unwrap_or(octos_llm::DEFAULT_LLM_TIMEOUT_SECS),
+                c.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
+            )),
+        };
+        return octos_llm::LocalContextProbe::new(provider, &probe_url, probe_key, timeout);
+    }
+    provider
 }

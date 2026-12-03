@@ -3,9 +3,8 @@
 //! Keeps one multiplexed connection per provider instance, sends `response.create`
 //! frames (without HTTP-only `stream` / `background` fields), and routes incoming
 //! server events back to per-request channels using `stream_id` (falling back to
-//! the sole active waiter when a single-stream endpoint omits `stream_id`).
+//! the oldest open waiter when a single-stream endpoint omits `stream_id`).
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,30 +18,22 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 
 pub(super) type WsEventRx = mpsc::UnboundedReceiver<Result<Value, String>>;
+type WsEventTx = mpsc::UnboundedSender<Result<Value, String>>;
 
 struct WsCommand {
     stream_id: String,
     frame: String,
-    event_tx: mpsc::UnboundedSender<Result<Value, String>>,
-}
-
-struct WsHandle {
-    cmd_tx: mpsc::UnboundedSender<WsCommand>,
+    event_tx: WsEventTx,
 }
 
 pub(super) struct ResponsesWsClient {
     url: String,
     api_key: SecretString,
-    conn: TokioMutex<Option<WsHandle>>,
+    conn: TokioMutex<Option<mpsc::UnboundedSender<WsCommand>>>,
     next_stream_seq: AtomicU64,
 }
 
 /// Derive the WebSocket endpoint URL for the Responses API from a base URL.
-///
-/// - `https://api.openai.com/v1` -> `wss://api.openai.com/v1/responses`
-/// - `http://127.0.0.1:8000/v1` -> `ws://127.0.0.1:8000/v1/responses`
-/// - `ws://127.0.0.1:8000/v1/responses` -> unchanged
-/// - `ws://127.0.0.1:8000/v1/ominix/ws` -> unchanged
 pub(super) fn responses_ws_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -64,14 +55,11 @@ pub(super) fn is_ws_base_url(base_url: &str) -> bool {
     lower.starts_with("ws://") || lower.starts_with("wss://")
 }
 
-fn is_terminal_ws_event(event: &Value) -> bool {
-    matches!(
-        event.get("type").and_then(Value::as_str),
-        Some("response.completed" | "response.incomplete" | "response.failed" | "error")
-    ) || event.get("error").is_some()
-}
-
-fn format_ws_error(event: &Value) -> (u16, String) {
+pub(super) fn extract_ws_error(event: &Value) -> Option<(u16, String)> {
+    let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(kind, "response.failed" | "error") && event.get("error").is_none() {
+        return None;
+    }
     let status = event
         .get("status")
         .and_then(Value::as_u64)
@@ -83,16 +71,7 @@ fn format_ws_error(event: &Value) -> (u16, String) {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| event.to_string());
-    (status, message)
-}
-
-pub(super) fn extract_ws_error(event: &Value) -> Option<(u16, String)> {
-    let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-    if matches!(kind, "response.failed" | "error") || event.get("error").is_some() {
-        Some(format_ws_error(event))
-    } else {
-        None
-    }
+    Some((status, message))
 }
 
 impl ResponsesWsClient {
@@ -111,35 +90,26 @@ impl ResponsesWsClient {
 
     async fn ensure_connected(&self) -> Result<mpsc::UnboundedSender<WsCommand>> {
         let mut guard = self.conn.lock().await;
-        if let Some(handle) = guard.as_ref()
-            && !handle.cmd_tx.is_closed()
-        {
-            return Ok(handle.cmd_tx.clone());
+        if let Some(cmd_tx) = guard.as_ref().filter(|tx| !tx.is_closed()) {
+            return Ok(cmd_tx.clone());
         }
-
         let mut request = self
             .url
             .as_str()
             .into_client_request()
             .wrap_err_with(|| format!("invalid Responses WebSocket URL: {}", self.url))?;
-
         let secret = self.api_key.expose_secret();
         if !secret.is_empty() && secret != "no-key" {
             let header = HeaderValue::from_str(&format!("Bearer {secret}"))
                 .wrap_err("invalid Authorization header for Responses WebSocket")?;
             request.headers_mut().insert(AUTHORIZATION, header);
         }
-
         let (ws_stream, _) = tokio_tungstenite::connect_async(request)
             .await
             .wrap_err_with(|| format!("failed to connect Responses WebSocket at {}", self.url))?;
-
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         tokio::spawn(run_ws_actor(ws_stream, cmd_rx));
-
-        *guard = Some(WsHandle {
-            cmd_tx: cmd_tx.clone(),
-        });
+        *guard = Some(cmd_tx.clone());
         Ok(cmd_tx)
     }
 
@@ -155,7 +125,6 @@ impl ResponsesWsClient {
             Some(session) => format!("{session}:{seq}"),
             None => format!("stream_{seq}"),
         };
-
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("type".into(), Value::String("response.create".into()));
             // HTTP-only transport fields are disallowed in WebSocket mode.
@@ -165,7 +134,6 @@ impl ResponsesWsClient {
                 obj.insert("stream_id".into(), Value::String(stream_id.clone()));
             }
         }
-
         let frame = serde_json::to_string(&payload)
             .wrap_err("failed to serialize Responses WebSocket frame")?;
 
@@ -173,19 +141,16 @@ impl ResponsesWsClient {
         for attempt in 0..2 {
             let cmd_tx = self.ensure_connected().await?;
             let (event_tx, event_rx) = mpsc::unbounded_channel();
-            if cmd_tx
-                .send(WsCommand {
-                    stream_id: stream_id.clone(),
-                    frame: frame.clone(),
-                    event_tx,
-                })
-                .is_ok()
-            {
+            let cmd = WsCommand {
+                stream_id: stream_id.clone(),
+                frame: frame.clone(),
+                event_tx,
+            };
+            if cmd_tx.send(cmd).is_ok() {
                 return Ok(event_rx);
             }
             if attempt == 0 {
-                let mut guard = self.conn.lock().await;
-                *guard = None;
+                *self.conn.lock().await = None;
             }
         }
         Err(eyre::eyre!(
@@ -202,15 +167,8 @@ where
         + Unpin,
 {
     let (mut sink, mut stream) = ws_stream.split();
-    let mut waiters: HashMap<String, mpsc::UnboundedSender<Result<Value, String>>> = HashMap::new();
-    let mut order: VecDeque<String> = VecDeque::new();
-
-    let fail_all = |waiters: &mut HashMap<String, mpsc::UnboundedSender<Result<Value, String>>>,
-                    reason: &str| {
-        for (_, tx) in waiters.drain() {
-            let _ = tx.send(Err(reason.to_string()));
-        }
-    };
+    let mut waiters: Vec<(String, WsEventTx)> = Vec::new();
+    let mut fail_reason: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -222,68 +180,55 @@ where
                 if let Err(err) = sink.send(WsMessage::Text(cmd.frame.into())).await {
                     let reason = format!("Responses WebSocket write failed: {err}");
                     let _ = cmd.event_tx.send(Err(reason.clone()));
-                    fail_all(&mut waiters, &reason);
+                    fail_reason = Some(reason);
                     break;
                 }
-                order.push_back(cmd.stream_id.clone());
-                waiters.insert(cmd.stream_id, cmd.event_tx);
+                waiters.push((cmd.stream_id, cmd.event_tx));
             }
             incoming = stream.next() => {
                 match incoming {
-                    Some(Ok(WsMessage::Text(text))) => {
-                        let event: Value = match serde_json::from_str(&text) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                let reason = format!("invalid Responses WebSocket JSON: {err}");
-                                fail_all(&mut waiters, &reason);
-                                break;
-                            }
-                        };
-                        let target_id = event
-                            .get("stream_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                            .or_else(|| {
+                    Some(Ok(WsMessage::Text(text))) => match serde_json::from_str::<Value>(&text) {
+                        Ok(event) => {
+                            let idx = match event.get("stream_id").and_then(Value::as_str) {
+                                Some(sid) => waiters.iter().position(|(id, _)| id == sid),
                                 // Single-stream servers omit `stream_id`: route to the oldest open waiter.
-                                while let Some(front) = order.front() {
-                                    if waiters.contains_key(front) {
-                                        return Some(front.clone());
-                                    }
-                                    order.pop_front();
-                                }
-                                None
-                            });
-                        let terminal = is_terminal_ws_event(&event);
-                        if let Some(id) = target_id {
-                            if terminal {
-                                if let Some(tx) = waiters.remove(&id) {
+                                None => (!waiters.is_empty()).then_some(0),
+                            };
+                            if let Some(i) = idx {
+                                let terminal = matches!(
+                                    event.get("type").and_then(Value::as_str),
+                                    Some("response.completed" | "response.incomplete" | "response.failed" | "error")
+                                ) || event.get("error").is_some();
+                                if terminal {
+                                    let (_, tx) = waiters.remove(i);
                                     let _ = tx.send(Ok(event));
+                                } else if waiters[i].1.send(Ok(event)).is_err() {
+                                    waiters.remove(i);
                                 }
-                            } else if let Some(tx) = waiters.get(&id)
-                                && tx.send(Ok(event)).is_err()
-                            {
-                                waiters.remove(&id);
                             }
                         }
-                    }
+                        Err(err) => fail_reason = Some(format!("invalid Responses WebSocket JSON: {err}")),
+                    },
                     Some(Ok(WsMessage::Ping(payload))) => {
                         if let Err(err) = sink.send(WsMessage::Pong(payload)).await {
-                            fail_all(&mut waiters, &format!("Responses WebSocket pong failed: {err}"));
-                            break;
+                            fail_reason = Some(format!("Responses WebSocket pong failed: {err}"));
                         }
                     }
-                    Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Frame(_))) => {}
-                    Some(Ok(WsMessage::Binary(_))) => {}
+                    Some(Ok(WsMessage::Pong(_) | WsMessage::Frame(_) | WsMessage::Binary(_))) => {}
                     Some(Ok(WsMessage::Close(_))) | None => {
-                        fail_all(&mut waiters, "Responses WebSocket closed by remote peer");
-                        break;
+                        fail_reason = Some("Responses WebSocket closed by remote peer".into());
                     }
-                    Some(Err(err)) => {
-                        fail_all(&mut waiters, &format!("Responses WebSocket read failed: {err}"));
-                        break;
-                    }
+                    Some(Err(err)) => fail_reason = Some(format!("Responses WebSocket read failed: {err}")),
+                }
+                if fail_reason.is_some() {
+                    break;
                 }
             }
+        }
+    }
+    if let Some(reason) = fail_reason {
+        for (_, tx) in waiters.drain(..) {
+            let _ = tx.send(Err(reason.clone()));
         }
     }
 }
