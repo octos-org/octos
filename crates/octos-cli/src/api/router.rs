@@ -35,7 +35,7 @@ use super::webhook_proxy;
 use crate::user_store::UserRole;
 
 /// Authentication identity extracted by the auth middleware.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthIdentity {
     /// Admin token — full access to all endpoints.
     Admin,
@@ -1133,9 +1133,12 @@ pub(crate) use octos_core::constant_time_eq;
 /// accept the same token format. `application/x-www-form-urlencoded`
 /// (`+` → space) would break tokens containing `+`.
 fn extract_token(req: &axum::http::Request<axum::body::Body>) -> String {
+    extract_token_parts(req.headers(), req.uri().query())
+}
+
+pub(super) fn extract_token_parts(headers: &axum::http::HeaderMap, query: Option<&str>) -> String {
     // Try Authorization header first
-    let header_token = req
-        .headers()
+    let header_token = headers
         .get("authorization")
         .and_then(|v: &HeaderValue| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
@@ -1146,14 +1149,12 @@ fn extract_token(req: &axum::http::Request<axum::body::Body>) -> String {
 
     // Then a browser WebSocket's bearer subprotocol, which keeps the token
     // out of the URL (see [`bearer_subprotocol_token`]).
-    if let Some(token) = bearer_subprotocol_token(req.headers()) {
+    if let Some(token) = bearer_subprotocol_token(headers) {
         return token.to_string();
     }
 
     // Fall back to ?token= or ?_token= query param (for SSE / EventSource / img tags)
-    let query_token = req
-        .uri()
-        .query()
+    let query_token = query
         .and_then(|q| {
             q.split('&').find_map(|pair| {
                 pair.strip_prefix("token=")

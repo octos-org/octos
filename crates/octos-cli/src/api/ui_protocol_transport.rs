@@ -42,6 +42,9 @@ mod group_bindings;
 mod memory_requests;
 #[path = "ui_protocol_notifications.rs"]
 mod notification_rpc;
+#[cfg(unix)]
+#[path = "ui_protocol_session_instructions.rs"]
+mod session_instructions;
 #[path = "ui_protocol_session_turn_service.rs"]
 mod session_turn_service;
 #[path = "ui_protocol_spend.rs"]
@@ -642,9 +645,17 @@ use octos_core::ui_protocol::delivered_text::{FEATURE as EDIT_FEATURE, HTML_FEAT
 const EDIT_OPEN: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
 const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
 
+use octos_core::ui_protocol::methods::{
+    SESSION_INSTRUCTIONS_READ as INSTRUCTIONS_READ,
+    SESSION_INSTRUCTIONS_UPDATE as INSTRUCTIONS_UPDATE,
+};
+
+const UNIX_WS_METHODS: &[&str] = &[EDIT_OPEN, EDIT_SAVE, INSTRUCTIONS_READ, INSTRUCTIONS_UPDATE];
 const APPUI_EXTRA_METHODS: &[&str] = &[
     EDIT_OPEN,
     EDIT_SAVE,
+    INSTRUCTIONS_READ,
+    INSTRUCTIONS_UPDATE,
     APPUI_METHOD_CLIENT_HELLO,
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,
@@ -2769,8 +2780,10 @@ impl ConnectionUiFeatures {
         }
         background_run_rpc::advertise(self, &mut capabilities);
         for method in APPUI_EXTRA_METHODS {
-            if matches!(*method, EDIT_OPEN | EDIT_SAVE)
-                && !(cfg!(unix) && self.delivered_text_edit && !self.stdio_transport)
+            if UNIX_WS_METHODS.contains(method)
+                && (!cfg!(unix)
+                    || self.stdio_transport
+                    || (matches!(*method, EDIT_OPEN | EDIT_SAVE) && !self.delivered_text_edit))
             {
                 continue;
             }
@@ -7632,6 +7645,8 @@ pub async fn ws_handler(
     // round-trip back through the router. None of the existing dispatch
     // arms read these; only the new aux-REST-to-WS arms do.
     let auth_identity = identity.map(|Extension(identity)| identity);
+    #[cfg(unix)]
+    let headers = session_instructions::retain_query_auth(headers, uri.query());
     ws.on_upgrade(move |socket| {
         ui_protocol_connection(
             socket,
@@ -22050,6 +22065,18 @@ async fn handle_raw_appui_rpc_with_identity(
         spend_rpc::GET | spend_rpc::SET => {
             spend_rpc::settings(ws, state, connection_headers, opened_profile, request).await
         }
+        #[cfg(unix)]
+        INSTRUCTIONS_READ | INSTRUCTIONS_UPDATE => {
+            session_instructions::rpc(
+                ws,
+                state,
+                request,
+                connection_headers,
+                connection_identity,
+                connection_profile_id,
+            )
+            .await
+        }
         workspace_team::LIST | workspace_team::LEADER | workspace_team::MESSAGE => {
             workspace_team_rpc::rpc(ws, state, request, connection_profile_id).await
         }
@@ -22857,10 +22884,8 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
         || super::snapshot_sharing::METHODS.contains(&method)
         || octos_core::im_group_bindings::METHODS.contains(&method)
         || background_run_rpc::METHODS.contains(&method)
+        || (cfg!(unix) && UNIX_WS_METHODS.contains(&method))
     {
-        return !stdio_transport;
-    }
-    if cfg!(unix) && matches!(method, EDIT_OPEN | EDIT_SAVE) {
         return !stdio_transport;
     }
     if method == APPUI_METHOD_REVIEW_START
@@ -40070,6 +40095,10 @@ async fn run_standalone_turn(
             |name| tool_registry.is_tool_model_reachable(name),
         );
         append_chat_delivery_guidance(&mut stable_system_prompt, can_deliver_docx);
+    }
+    #[cfg(unix)]
+    if app_context_allowed {
+        session_instructions::append_to_prompt(&mut stable_system_prompt, &state, &session_runtime);
     }
     stable_system_prompt.push_str("\n\n");
     stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);

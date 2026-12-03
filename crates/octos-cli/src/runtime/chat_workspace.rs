@@ -190,6 +190,16 @@ pub(crate) fn pinned_server_root() -> std::io::Result<PathBuf> {
     Ok(root)
 }
 
+/// Keep shared instructions in reserved server state, outside every Chat.
+#[cfg(all(unix, feature = "api"))]
+pub(crate) fn shared_instruction_location(profile_id: &str) -> std::io::Result<(PathBuf, String)> {
+    let root = pinned_server_root()?;
+    Ok((
+        root,
+        format!("instructions-{}.md", profile_folder_name(profile_id)),
+    ))
+}
+
 fn server_profile_root(profile_id: &str) -> Option<PathBuf> {
     server_root().map(|root| root.join(profile_folder_name(profile_id)))
 }

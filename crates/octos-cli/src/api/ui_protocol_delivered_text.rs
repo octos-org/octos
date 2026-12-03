@@ -149,19 +149,7 @@ pub(super) async fn rpc(
         return Ok(receipt(&key, &done));
     }
     let workspace = editing_workspace(&chat.root)?;
-    let outstanding = profile.tool_specs.supervisor().get_active_tasks();
-    if !chat_workspace::has_coordinated_writers(&chat.root)
-        .map_err(|_| rpc_error(EditError::Busy))?
-        || outstanding.iter().any(|task| {
-            task.session_key.as_deref() == Some(key.0.as_str())
-                || task.parent_session_key.as_deref() == Some(key.0.as_str())
-                || task.child_session_key.as_deref() == Some(key.0.as_str())
-                || task
-                    .workspace_root
-                    .as_deref()
-                    .is_some_and(|path| Path::new(path).starts_with(&chat.root))
-        })
-    {
+    if !chat_writers_coordinated(&profile, &key, &chat.root) {
         return Err(rpc_error(EditError::Busy));
     }
     let writable = effective_permissions_for_session(state, &key, Some(&profile.profile_id))
@@ -207,6 +195,28 @@ pub(super) async fn rpc(
         json!({"session_id":key,"reference":reference,"format":format,
         "revision":snap.revision,"content_base64":STANDARD.encode(&snap.bytes)}),
     )
+}
+
+pub(super) fn chat_writers_coordinated(
+    profile: &crate::runtime::ProfileRuntime,
+    key: &SessionKey,
+    root: &Path,
+) -> bool {
+    chat_workspace::has_coordinated_writers(root).unwrap_or(false)
+        && !profile
+            .tool_specs
+            .supervisor()
+            .get_active_tasks()
+            .iter()
+            .any(|task| {
+                task.session_key.as_deref() == Some(key.0.as_str())
+                    || task.parent_session_key.as_deref() == Some(key.0.as_str())
+                    || task.child_session_key.as_deref() == Some(key.0.as_str())
+                    || task
+                        .workspace_root
+                        .as_deref()
+                        .is_some_and(|path| Path::new(path).starts_with(root))
+            })
 }
 
 /// Keep the shared directory lease until this turn returns. Only an
