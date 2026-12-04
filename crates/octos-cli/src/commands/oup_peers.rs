@@ -159,6 +159,7 @@ impl OupPeerHost {
     }
 
     pub(crate) async fn close(&self) {
+        self.state.server_runtime().shutdown_autonomous_peers();
         let peers = std::mem::take(&mut *self.peers.lock().unwrap());
         for (stop, _) in peers.values() {
             stop.cancel();
@@ -171,6 +172,7 @@ impl OupPeerHost {
 
 impl Drop for OupPeerHost {
     fn drop(&mut self) {
+        self.state.server_runtime().shutdown_autonomous_peers();
         // Cancellation lets the owner close the OUP transport and settle its
         // server-side work; aborting the task would skip that cleanup.
         for (stop, _) in self.peers.get_mut().unwrap().values() {

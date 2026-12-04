@@ -1422,3 +1422,310 @@ async fn polish_peer_purge_close_leaves_active_turn_for_purge_to_stop_and_report
     );
     dummy.abort();
 }
+
+#[tokio::test]
+async fn peer_send_input_wakes_autonomous_peer_and_close_or_shutdown_retires_waker() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let peers_root = tmp.path().join("data").join("peers");
+    let profile_id = "peer-wake-unit-profile";
+    let slug = "wake-worker";
+    let origin = "peer-wake-unit-profile:cli:chat";
+    let peer_dir = peers_root.join(slug);
+    std::fs::create_dir_all(&peer_dir).expect("mkdir peer");
+    std::fs::write(peer_dir.join("brief.md"), "initial brief").expect("write brief");
+    std::fs::write(peer_dir.join("originator"), origin).expect("write originator");
+
+    let peer_session =
+        SessionKey::with_profile_topic(profile_id, "cli", "chat", &format!("peer-{slug}"));
+    peer_wire_registry().register(peer_wire_key(profile_id, slug), peer_session.clone());
+
+    let runtime = ServerRuntime::new();
+    let waker = runtime.register_autonomous_peer_waker(&peer_session);
+    let wake_fut = waker.notified();
+    tokio::pin!(wake_fut);
+    // Poll once so the Notify waiter is registered before send_input fires.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(5), &mut wake_fut)
+            .await
+            .is_err()
+    );
+
+    let delivery = deliver_peer_send_input(
+        &runtime,
+        profile_id,
+        &peers_root,
+        origin,
+        &TurnId::new(),
+        octos_agent::PeerSendInputRequest {
+            slug: slug.to_string(),
+            message: "Repair round 1".to_string(),
+            occurrence_id: "call-wake-1".to_string(),
+            inputs: Vec::new(),
+        },
+        None,
+    )
+    .expect("deliver_peer_send_input succeeds");
+    assert_eq!(delivery, octos_agent::PeerSendInputDelivery::Queued);
+    tokio::time::timeout(std::time::Duration::from_millis(200), wake_fut)
+        .await
+        .expect("deliver_peer_send_input must wake registered autonomous peer immediately");
+    assert!(
+        default_agent_orchestrator().has_pending_peer_send_input_for_peer(profile_id, slug),
+        "continuation must be queued for the peer"
+    );
+
+    let close_fut = waker.notified();
+    tokio::pin!(close_fut);
+    close_authorized_peer_with_abort_timeout(
+        &runtime,
+        &peers_root,
+        &peer_dir,
+        slug,
+        origin,
+        profile_id,
+        &runtime.contracts,
+        &|_| {},
+        &|_| {},
+        std::time::Duration::from_millis(200),
+    )
+    .await
+    .expect("close_peer_on_server succeeds");
+    tokio::time::timeout(std::time::Duration::from_millis(200), close_fut)
+        .await
+        .expect("peer_close must wake parked autonomous peer loop to exit");
+    assert!(
+        !runtime.notify_autonomous_peer(&peer_session),
+        "peer_close must remove the autonomous peer waker"
+    );
+
+    // shutdown_autonomous_peers wakes remaining peers and flips shutdown flag.
+    let other_session = SessionKey::with_profile_topic(profile_id, "cli", "chat", "peer-other");
+    let other_waker = runtime.register_autonomous_peer_waker(&other_session);
+    let shutdown_fut = other_waker.notified();
+    tokio::pin!(shutdown_fut);
+    assert!(!runtime.autonomous_peers_shutting_down());
+    runtime.shutdown_autonomous_peers();
+    assert!(runtime.autonomous_peers_shutting_down());
+    tokio::time::timeout(std::time::Duration::from_millis(200), shutdown_fut)
+        .await
+        .expect("shutdown_autonomous_peers must wake all registered wakers");
+    assert!(!runtime.notify_autonomous_peer(&other_session));
+}
+
+#[tokio::test]
+async fn autonomous_peer_executes_peer_send_input_followup_turn_without_global_drain() {
+    use async_trait::async_trait;
+    use octos_core::{Message, MessageRole};
+    use octos_llm::{ChatConfig, ChatResponse, LlmProvider, StopReason, TokenUsage, ToolSpec};
+
+    struct ScriptedPeerProvider {
+        prompts: Arc<StdMutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ScriptedPeerProvider {
+        async fn chat(
+            &self,
+            messages: &[Message],
+            _tools: &[ToolSpec],
+            _config: &ChatConfig,
+        ) -> eyre::Result<ChatResponse> {
+            let last_user = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User)
+                .map(|m| m.content.clone())
+                .unwrap_or_default();
+            let turn_idx = {
+                let mut seen = self.prompts.lock().unwrap();
+                seen.push(last_user);
+                seen.len()
+            };
+            Ok(ChatResponse {
+                content: Some(format!("peer-reply-{turn_idx}")),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+                provider_index: None,
+            })
+        }
+
+        fn model_id(&self) -> &str {
+            "scripted-peer-model"
+        }
+
+        fn provider_name(&self) -> &str {
+            "scripted"
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("workspace");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let profile_id = "peer-followup-e2e-profile";
+    let slug = "maker-p17";
+    let origin = SessionKey::with_profile(profile_id, "cli", "chat");
+    let peers_root = data_dir.join("peers");
+    let peer_dir = peers_root.join(slug);
+    std::fs::create_dir_all(&peer_dir).expect("mkdir peer");
+    let brief = "Build initial P17 candidate";
+    let brief_path = peer_dir.join("brief.md");
+    std::fs::write(&brief_path, brief).expect("write brief");
+    std::fs::write(peer_dir.join("originator"), &origin.0).expect("write originator");
+
+    let prompts = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedPeerProvider {
+        prompts: Arc::clone(&prompts),
+    });
+    let cfg = crate::config::Config {
+        provider: Some("scripted".to_string()),
+        model: Some("scripted-peer-model".to_string()),
+        ..crate::config::Config::default()
+    };
+    let profile = crate::runtime::turn_engine::local_profile(profile_id, &cfg);
+    let profile_runtime = crate::runtime::turn_engine::bootstrap_local_profile_runtime(
+        crate::runtime::turn_engine::LocalProfileBootstrapOptions {
+            config: cfg,
+            profile,
+            data_dir: data_dir.clone(),
+            config_home: data_dir.clone(),
+            no_retry: true,
+            provider: Some(provider),
+            tool_profile: None,
+            save_episodes: false,
+        },
+        &data_dir,
+        false,
+    )
+    .await
+    .expect("bootstrap profile runtime");
+
+    let mut state = AppState::without_services(&data_dir);
+    state
+        .profiles
+        .insert(profile_id.to_string(), profile_runtime);
+    let state = Arc::new(state);
+    let ledger = Arc::new(UiProtocolLedger::with_config(
+        crate::api::ui_protocol_ledger::LedgerConfig::ephemeral(64),
+    ));
+    let contracts = Arc::clone(&state.server_runtime().contracts);
+    let (tx, mut rx) = mpsc::channel(32);
+    let notify_ws: Arc<dyn TurnConnection> = Arc::new(WsConnection::new_with_runtime(
+        tx,
+        state.server_runtime().clone(),
+    ));
+
+    // Notice: spawn_global_master_continuation_drain is NOT running (exact
+    // `octos chat --peers` condition).
+    let peer_session = spawn_autonomous_peer_session(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&state),
+        Arc::clone(&ledger),
+        Arc::clone(&contracts),
+        notify_ws,
+        origin.clone(),
+        profile_id.to_string(),
+        slug.to_string(),
+        format!("peer-{slug}"),
+        brief.to_string(),
+        brief_path.to_string_lossy().into_owned(),
+        workspace.clone(),
+        None,
+    );
+
+    // Wait for Turn 1 ("completed") to finish.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut completed_turns = 0usize;
+    while completed_turns < 1 {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Some(WsMessage::Text(frame)) = tokio::time::timeout(rem, rx.recv())
+            .await
+            .expect("timed out waiting for peer turn 1")
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&frame).expect("json frame");
+        if v.get("method").and_then(Value::as_str)
+            == Some(octos_ui_protocol::ui_protocol::methods::PEER_UPDATED)
+            && v.pointer("/params/status").and_then(Value::as_str) == Some("completed")
+        {
+            completed_turns += 1;
+        }
+    }
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+
+    // Now inject a follow-up repair turn via deliver_peer_send_input while peer is IDLE.
+    let delivery = deliver_peer_send_input(
+        state.server_runtime(),
+        profile_id,
+        &peers_root,
+        &origin.0,
+        &TurnId::new(),
+        octos_agent::PeerSendInputRequest {
+            slug: slug.to_string(),
+            message: "Repair round 1: align P17 rotated labels".to_string(),
+            occurrence_id: "call-followup-1".to_string(),
+            inputs: Vec::new(),
+        },
+        None,
+    )
+    .expect("deliver_peer_send_input succeeds");
+    assert_eq!(delivery, octos_agent::PeerSendInputDelivery::Queued);
+
+    // Turn 2 must wake immediately and complete WITHOUT global drain.
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while completed_turns < 2 {
+        let rem = deadline2.saturating_duration_since(tokio::time::Instant::now());
+        let Some(WsMessage::Text(frame)) = tokio::time::timeout(rem, rx.recv())
+            .await
+            .expect("timed out waiting for autonomous peer follow-up turn 2")
+        else {
+            continue;
+        };
+        let v: Value = serde_json::from_str(&frame).expect("json frame");
+        if v.get("method").and_then(Value::as_str)
+            == Some(octos_ui_protocol::ui_protocol::methods::PEER_UPDATED)
+            && v.pointer("/params/status").and_then(Value::as_str) == Some("completed")
+        {
+            completed_turns += 1;
+        }
+    }
+
+    let seen = prompts.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "autonomous peer must execute both turn 1 and follow-up turn 2"
+    );
+    assert!(
+        seen[0].contains(brief),
+        "turn 1 should receive initial brief, got: {}",
+        seen[0]
+    );
+    assert!(
+        seen[1].contains("Repair round 1: align P17 rotated labels"),
+        "turn 2 should receive peer_send_input message, got: {}",
+        seen[1]
+    );
+
+    // Cleanly close the peer and verify its waker is retired.
+    close_authorized_peer_with_abort_timeout(
+        state.server_runtime(),
+        &peers_root,
+        &peer_dir,
+        slug,
+        &origin.0,
+        profile_id,
+        &contracts,
+        &|_| {},
+        &|_| {},
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect("close_peer_on_server succeeds");
+    assert!(!state.server_runtime().notify_autonomous_peer(&peer_session));
+}

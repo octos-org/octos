@@ -308,7 +308,7 @@ pub(super) fn spawn_autonomous_peer_session(
 
         let active_turns = state.server_runtime().active_turns.clone();
         let turn_id = TurnId::new();
-        let _admission =
+        let admission =
             TurnAdmission::enter(state.server_runtime(), &peer_session_for_task, &turn_id);
         let (turn_state, interrupt_rx, steer_buffer, turn_cancel, start_tx, start_rx) = {
             let active = active_turns.lock().await;
@@ -492,8 +492,80 @@ pub(super) fn spawn_autonomous_peer_session(
                 return;
             }
         }
+        let peer_wake = state
+            .server_runtime()
+            .register_autonomous_peer_waker(&peer_session_for_task);
+        struct AutonomousPeerWakeCleanup {
+            runtime: Arc<ServerRuntime>,
+            session_id: SessionKey,
+            waker: Arc<tokio::sync::Notify>,
+        }
+        impl Drop for AutonomousPeerWakeCleanup {
+            fn drop(&mut self) {
+                self.runtime
+                    .unregister_autonomous_peer_waker(&self.session_id, &self.waker);
+            }
+        }
+        let _wake_cleanup = AutonomousPeerWakeCleanup {
+            runtime: state.server_runtime().clone(),
+            session_id: peer_session_for_task.clone(),
+            waker: peer_wake.clone(),
+        };
+
         emit_update("started", Some(turn_id), None);
         let _ = start_tx.send(());
+        drop(admission);
+        let _ = handle.await;
+
+        let connection_turns: SharedConnectionTurns = Arc::new(TokioMutex::new(HashMap::new()));
+        let (drain_writer_tx, mut drain_writer_rx) =
+            mpsc::channel::<WsMessage>(WS_WRITER_CHANNEL_CAPACITY);
+        let drain_sink =
+            tokio::spawn(async move { while drain_writer_rx.recv().await.is_some() {} });
+        let drain_ws =
+            WsConnection::new_with_runtime(drain_writer_tx, state.server_runtime().clone());
+        let drain_features = ConnectionUiFeatures::stdio_defaults();
+        loop {
+            if state.server_runtime().autonomous_peers_shutting_down()
+                || peer_is_closed(&peers_root, &slug)
+                || !peer_target_is_current_wire(&peer_session_for_task)
+            {
+                break;
+            }
+            let spawned = maybe_spawn_appui_master_continuation_runner(
+                &drain_ws,
+                &state,
+                &ledger,
+                &contracts,
+                &active_turns,
+                &connection_turns,
+                peer_session_for_task.clone(),
+                peer_session_for_task.clone(),
+                profile_id.clone(),
+                drain_features,
+            )
+            .await;
+            if spawned {
+                if let Some(turn) = connection_turns.lock().await.remove(&peer_session_for_task) {
+                    emit_update("started", Some(turn.turn_id.clone()), None);
+                    turn.finished.await;
+                    if !peer_is_closed(&peers_root, &slug) {
+                        let final_status = match &*turn.state.lock().await {
+                            TurnState::Terminal(TerminalReason::Completed) => "completed",
+                            _ => "failed",
+                        };
+                        emit_update(final_status, Some(turn.turn_id), None);
+                    }
+                }
+                continue;
+            }
+            tokio::select! {
+                _ = peer_wake.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+        drop(drain_ws);
+        drain_sink.abort();
     });
 
     peer_session_id
@@ -1441,6 +1513,7 @@ pub(super) fn peer_send_input_scope(
 /// (UPCR-2026-035) and never runs as a kernel-internal turn; every other
 /// peer's input takes the gateway inbox or the serve continuation queue.
 pub(super) fn deliver_peer_send_input(
+    server_runtime: &ServerRuntime,
     profile_id: &str,
     peers_root: &Path,
     origin_session: &str,
@@ -1600,12 +1673,15 @@ pub(super) fn deliver_peer_send_input(
             message_inputs.map(|inputs| inputs.encoded),
         )
         .into_callback_result(&slug)
-        .map(|delivery| match delivery {
-            // Say so when nothing looked at the files the message declares.
-            octos_agent::PeerSendInputDelivery::Queued if unchecked => {
-                octos_agent::PeerSendInputDelivery::QueuedUnchecked
+        .map(|delivery| {
+            server_runtime.notify_autonomous_peer(&target);
+            match delivery {
+                // Say so when nothing looked at the files the message declares.
+                octos_agent::PeerSendInputDelivery::Queued if unchecked => {
+                    octos_agent::PeerSendInputDelivery::QueuedUnchecked
+                }
+                delivery => delivery,
             }
-            delivery => delivery,
         })
 }
 
@@ -4466,6 +4542,7 @@ async fn close_authorized_peer_inner(
     let key = peer_wire_key(profile_id, slug);
     if let Some(wire) = peer_wire_registry().resolve(&key) {
         evict_peer_wire_session(&wire);
+        server_runtime.close_autonomous_peer_waker(&wire);
     }
     // Outer-loop #4 (§4.2): safety-net slot release (Retired). The
     // PRIMARY release is the per-turn terminal; a peer whose last turn

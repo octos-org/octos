@@ -44,6 +44,8 @@ pub struct ServerRuntime {
     pub(crate) ingress_grant_locks: Arc<IngressGrantLocks>,
     pub(crate) sub_providers_mutation_lock: Arc<TokioMutex<()>>,
     pub(crate) local_profile_create_lock: Arc<StdMutex<()>>,
+    pub(crate) autonomous_peer_wakers: Arc<StdMutex<HashMap<SessionKey, Arc<tokio::sync::Notify>>>>,
+    pub(crate) autonomous_peers_shutdown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for ServerRuntime {
@@ -82,7 +84,90 @@ impl ServerRuntime {
             ingress_grant_locks: Arc::new(StdMutex::new(HashMap::new())),
             sub_providers_mutation_lock: Arc::new(TokioMutex::new(())),
             local_profile_create_lock: Arc::new(StdMutex::new(())),
+            autonomous_peer_wakers: Arc::new(StdMutex::new(HashMap::new())),
+            autonomous_peers_shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn register_autonomous_peer_waker(
+        &self,
+        session_id: &SessionKey,
+    ) -> Arc<tokio::sync::Notify> {
+        let waker = Arc::new(tokio::sync::Notify::new());
+        let mut wakers = self
+            .autonomous_peer_wakers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(previous) = wakers.insert(session_id.clone(), waker.clone()) {
+            previous.notify_one();
+        }
+        waker
+    }
+
+    pub(crate) fn notify_autonomous_peer(&self, session_id: &SessionKey) -> bool {
+        let waker = {
+            let wakers = self
+                .autonomous_peer_wakers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            wakers.get(session_id).cloned()
+        };
+        if let Some(waker) = waker {
+            waker.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn unregister_autonomous_peer_waker(
+        &self,
+        session_id: &SessionKey,
+        waker: &Arc<tokio::sync::Notify>,
+    ) {
+        let mut wakers = self
+            .autonomous_peer_wakers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if wakers
+            .get(session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, waker))
+        {
+            wakers.remove(session_id);
+        }
+    }
+
+    pub(crate) fn close_autonomous_peer_waker(&self, session_id: &SessionKey) {
+        let waker = {
+            let mut wakers = self
+                .autonomous_peer_wakers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            wakers.remove(session_id)
+        };
+        if let Some(waker) = waker {
+            waker.notify_one();
+        }
+    }
+
+    pub fn shutdown_autonomous_peers(&self) {
+        self.autonomous_peers_shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        let wakers: Vec<Arc<tokio::sync::Notify>> = {
+            let mut map = self
+                .autonomous_peer_wakers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            map.drain().map(|(_, waker)| waker).collect()
+        };
+        for waker in wakers {
+            waker.notify_one();
+        }
+    }
+
+    pub(crate) fn autonomous_peers_shutting_down(&self) -> bool {
+        self.autonomous_peers_shutdown
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn host_peer_staging_lock(&self, peers_root: &Path) -> Arc<TokioMutex<()>> {

@@ -691,4 +691,79 @@ mod tests {
         let engine = TurnEngine::from_session(Arc::clone(&session));
         assert_eq!(engine.session().permissions, requested_perms);
     }
+
+    #[tokio::test]
+    async fn t20_build_turn_agent_preserves_shared_tool_registry_and_supervisor() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().join("ws-shared");
+        std::fs::create_dir_all(&workspace).expect("create ws");
+        let data_dir = tmp.path().join("data");
+        let cfg = Config {
+            provider: Some("inert".to_string()),
+            model: Some("inert-test-model".to_string()),
+            ..Config::default()
+        };
+        let profile = local_profile("_main", &cfg);
+        let profile_runtime = bootstrap_local_profile_runtime(
+            LocalProfileBootstrapOptions {
+                config: cfg,
+                profile,
+                data_dir: data_dir.clone(),
+                config_home: data_dir.clone(),
+                no_retry: true,
+                provider: Some(Arc::new(InertTestProvider)),
+                tool_profile: None,
+                save_episodes: false,
+            },
+            &data_dir,
+            false,
+        )
+        .await
+        .expect("bootstrap profile runtime");
+
+        let session_key = SessionKey::new("cli", "t20-shared-supervisor");
+        let session = SessionRuntime::bootstrap_with_permissions(
+            &profile_runtime,
+            session_key.clone(),
+            Some(workspace.clone()),
+            octos_agent::EffectivePermissions::workspace_write(),
+        )
+        .await
+        .expect("bootstrap session runtime");
+
+        // Mirror turn_service.rs: snapshot per-turn registry, bind session_key
+        // and supervisor-backed tools, keep a second Arc handle on the turn side.
+        let mut turn_registry = session.tools.snapshot_excluding(&[]);
+        turn_registry.set_session_key(session_key.0.clone());
+        let supervisor = turn_registry.supervisor();
+        let task_id = supervisor.register("audit", "spawn-subagent-1", Some(&session_key.0));
+        let shared_registry = Arc::new(turn_registry);
+
+        let agent = session.build_turn_agent(
+            AgentId::new("t20-turn-agent"),
+            Arc::new(InertTestProvider),
+            Arc::clone(&shared_registry),
+            "system prompt".to_string(),
+            None,
+            None,
+        );
+
+        assert!(
+            Arc::ptr_eq(agent.tool_registry(), &shared_registry),
+            "build_turn_agent must not snapshot away the shared per-turn ToolRegistry"
+        );
+        assert!(
+            Arc::ptr_eq(&agent.tool_registry().supervisor(), &supervisor),
+            "ctx.task_supervisor in Agent must be the exact supervisor SpawnTool registered into"
+        );
+        assert!(
+            agent
+                .tool_registry()
+                .supervisor()
+                .get_task(&task_id)
+                .is_some(),
+            "spawn_agent must resolve the supervised task_id registered on the shared supervisor"
+        );
+        assert_eq!(agent.workspace_root(), Some(workspace.as_path()));
+    }
 }
