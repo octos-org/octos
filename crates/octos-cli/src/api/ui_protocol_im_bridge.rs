@@ -712,13 +712,7 @@ impl<I: PlatformId> ServeImBridge<I> {
             return;
         }
         let text = format!("Approval requested: {}\n{}", event.title, event.body);
-        let nonce = format!(
-            "{:x}",
-            sha2::Sha256::digest(
-                format!("{}:{}", event.approval_id.0, uuid::Uuid::new_v4()).as_bytes()
-            )
-        );
-        let nonce = nonce[..16].to_owned();
+        let nonce = uuid::Uuid::new_v4().simple().to_string()[..16].to_owned();
         let entry = PendingButton {
             approval_id: event.approval_id.clone(),
             chat: binding.chat.clone(),
