@@ -2778,6 +2778,11 @@ pub(crate) fn remove_peer_worktree(workspace_root: &Path, dir: &Path) {
             .arg(&checkout)
             .output();
     }
+    // Staged peers are standalone `git clone --no-hardlinks` checkouts, so
+    // `git worktree remove` refuses them and leaves `wt/` intact on disk.
+    // Remove the clone directory directly so closed/aborted peers never leak
+    // gigabyte checkouts.
+    remove_peer_clone_checkout(dir);
     // Fallback: a checkout that never finished (or a `remove` git refused)
     // leaves an admin entry behind, and a lingering entry keeps `branch -D`
     // from succeeding — which would burn the slug for any retry. Sweep it by
@@ -2863,6 +2868,69 @@ pub(crate) fn collect_peer_branch(peer_dir: &Path, slug: &str) {
         ),
         Err(error) => tracing::warn!(slug, %error, "failed to run git to collect the peer branch"),
     }
+}
+
+/// Remove a peer's `wt/` clone checkout directory if it is a real directory
+/// (never following symlinks), leaving blackboard files (`brief.md`,
+/// `result.md`, `closed`, etc.) untouched. Returns `true` if `wt/` existed and
+/// was removed.
+pub(crate) fn remove_peer_clone_checkout(peer_dir: &Path) -> bool {
+    let checkout = peer_dir.join("wt");
+    let Ok(meta) = std::fs::symlink_metadata(&checkout) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    match std::fs::remove_dir_all(&checkout) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                path = %checkout.display(),
+                %error,
+                "failed to remove closed peer clone checkout"
+            );
+            false
+        }
+    }
+}
+
+/// Boot-time orphan GC: sweep any `peers/<slug>/wt` clone directories whose
+/// peer already carries a durable `closed` marker (e.g. left behind by a crash
+/// or an older binary that did not delete `wt/` on close). Best-effort fetches
+/// `peer/<slug>` back into the parent repo first before deleting `wt/`.
+pub(crate) fn sweep_closed_peer_clones(peers_root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(peers_root) else {
+        return 0;
+    };
+    let mut swept = 0usize;
+    for entry in entries.flatten() {
+        let peer_dir = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&peer_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if !peer_dir.join("closed").is_file() || !peer_dir.join("wt").exists() {
+            continue;
+        }
+        #[cfg(feature = "api")]
+        if let Some(slug) = peer_dir.file_name().and_then(|n| n.to_str()) {
+            collect_peer_branch(&peer_dir, slug);
+        }
+        if remove_peer_clone_checkout(&peer_dir) {
+            swept += 1;
+        }
+    }
+    if swept > 0 {
+        tracing::info!(
+            peers_root = %peers_root.display(),
+            swept,
+            "reclaimed orphaned clone checkouts for closed peers"
+        );
+    }
+    swept
 }
 
 /// Outer-loop #4 (§4.2 fleet rollback): release the first-turn slot a staged
@@ -4557,4 +4625,96 @@ pub(crate) fn fork_staged_peer(
              history are NOT carried over"
         ),
     ))
+}
+
+#[cfg(all(test, feature = "api"))]
+mod t11_peer_clone_gc_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn t11_peer_close_reclaims_wt_clone_while_preserving_branch_and_sweep_cleans_orphans() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("workspace");
+        let peers_root = tmp.path().join("peers");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        std::fs::create_dir_all(&peers_root).expect("mkdir peers");
+
+        git(&repo, &["init", "-b", "main"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("README.md"), "base\n").expect("write readme");
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-m", "init"]);
+
+        // Simulate a staged peer clone `peers/alpha/wt` on branch `peer/alpha`.
+        let peer_dir = peers_root.join("alpha");
+        let wt = peer_dir.join("wt");
+        std::fs::create_dir_all(&peer_dir).expect("mkdir peer");
+        git(
+            &repo,
+            &[
+                "clone",
+                "--no-hardlinks",
+                "--quiet",
+                repo.to_str().unwrap(),
+                wt.to_str().unwrap(),
+            ],
+        );
+        git(&wt, &["config", "user.email", "test@example.com"]);
+        git(&wt, &["config", "user.name", "Test"]);
+        git(&wt, &["checkout", "-b", "peer/alpha"]);
+        std::fs::write(wt.join("deliverable.txt"), "peer output\n").expect("write deliverable");
+        git(&wt, &["add", "deliverable.txt"]);
+        git(&wt, &["commit", "-m", "peer deliverable"]);
+        std::fs::write(peer_dir.join("brief.md"), "brief").expect("write brief");
+
+        // Collect branch + remove clone checkout (as peer_close does).
+        collect_peer_branch(&peer_dir, "alpha");
+        assert!(remove_peer_clone_checkout(&peer_dir));
+        assert!(!wt.exists(), "peers/alpha/wt clone must be reclaimed");
+        assert!(
+            peer_dir.join("brief.md").is_file(),
+            "blackboard metadata must remain after reclaiming wt"
+        );
+
+        // Verify parent repo still holds the fetched `peer/alpha` branch + file.
+        let show = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["show", "peer/alpha:deliverable.txt"])
+            .output()
+            .expect("git show");
+        assert!(
+            show.status.success(),
+            "peer/alpha branch must survive wt deletion"
+        );
+        assert_eq!(String::from_utf8_lossy(&show.stdout), "peer output\n");
+
+        // Orphan sweep: closed peer `beta` with leftover `wt` is reclaimed; open peer `gamma` stays.
+        let beta = peers_root.join("beta");
+        std::fs::create_dir_all(beta.join("wt")).expect("mkdir beta wt");
+        std::fs::write(beta.join("closed"), "master\n1\n").expect("write beta closed");
+        let gamma = peers_root.join("gamma");
+        std::fs::create_dir_all(gamma.join("wt")).expect("mkdir gamma wt");
+
+        let swept = sweep_closed_peer_clones(&peers_root);
+        assert_eq!(swept, 1);
+        assert!(!beta.join("wt").exists(), "closed orphan wt must be swept");
+        assert!(gamma.join("wt").is_dir(), "open peer wt must not be swept");
+    }
 }

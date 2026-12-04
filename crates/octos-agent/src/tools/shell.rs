@@ -212,6 +212,41 @@ impl ShellTool {
             .clone()
             .or_else(|| ctx.parent_session_key.clone());
 
+        let label = background_label(&command);
+        // Reserve the supervisor slot BEFORE spawning the OS process so a
+        // fan-out cap rejection fails closed without leaking an untracked
+        // background process.
+        let task_id = if let Some(sup) = supervisor.as_ref() {
+            let tool_call_id = if ctx.tool_id.is_empty() {
+                let seq = SHELL_BG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("shell-bg-{seq}")
+            } else {
+                ctx.tool_id.clone()
+            };
+            let ledger = self
+                .task_ledger_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned());
+            let id = sup.register_with_lineage(
+                &label,
+                &tool_call_id,
+                session_key.as_deref(),
+                ledger.as_deref(),
+            );
+            if id.is_empty() {
+                return ToolResult {
+                    output: format!(
+                        "Refused background command: active background task fan-out limit reached ({label})"
+                    ),
+                    success: false,
+                    ..Default::default()
+                };
+            }
+            Some(id)
+        } else {
+            None
+        };
+
         let stream = || {
             if supervisor.is_some() {
                 Stdio::piped()
@@ -226,10 +261,17 @@ impl ShellTool {
         sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
         apply_build_cache_env(&mut cmd, slot.as_deref());
         apply_harness_event_sink_env(&mut cmd, ctx);
+        // Place background child in its own process group so cancelling or
+        // killing it can terminate its entire descendant tree cleanly.
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                if let (Some(sup), Some(id)) = (supervisor.as_ref(), task_id.as_deref()) {
+                    sup.mark_failed(id, format!("Failed to start background command: {e}"));
+                }
                 return ToolResult {
                     output: format!("Failed to start background command: {e}"),
                     success: false,
@@ -238,27 +280,6 @@ impl ShellTool {
             }
         };
         let child_pid = child.id();
-        let label = background_label(&command);
-
-        // Register a tracked task (mirrors spawn's `register_with_lineage`).
-        let task_id = supervisor.as_ref().map(|sup| {
-            let tool_call_id = if ctx.tool_id.is_empty() {
-                let seq = SHELL_BG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                format!("shell-bg-{seq}")
-            } else {
-                ctx.tool_id.clone()
-            };
-            let ledger = self
-                .task_ledger_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned());
-            sup.register_with_lineage(
-                &label,
-                &tool_call_id,
-                session_key.as_deref(),
-                ledger.as_deref(),
-            )
-        });
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -1455,7 +1476,7 @@ impl Tool for ShellTool {
 async fn terminate_process_tree(child_pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = child_pid {
-        use std::process::Command as StdCommand;
+        use tokio::process::Command as AsyncCommand;
 
         // 1. Send SIGTERM to process group for graceful shutdown.
         // `--` is required before the negative PID: GNU/procps
@@ -1463,10 +1484,15 @@ async fn terminate_process_tree(child_pid: Option<u32>) {
         // group signal is silently never delivered (macOS
         // accepted the bare form, Linux did not).
         let group = format!("-{pid}");
-        let _ = StdCommand::new("kill").args(["-15", "--", &group]).status();
-        let _ = StdCommand::new("kill")
-            .args(["-15", &pid.to_string()])
-            .status();
+        let pid_str = pid.to_string();
+        let _ = AsyncCommand::new("kill")
+            .args(["-15", "--", &group])
+            .status()
+            .await;
+        let _ = AsyncCommand::new("kill")
+            .args(["-15", &pid_str])
+            .status()
+            .await;
 
         // 2. Brief grace period, then SIGKILL gated on a probe of
         // the GROUP — a leader-only probe skipped the escalation
@@ -1476,32 +1502,39 @@ async fn terminate_process_tree(child_pid: Option<u32>) {
         // recycled group while a member remains.
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        let group_alive = StdCommand::new("kill")
+        let group_alive = AsyncCommand::new("kill")
             .args(["-0", "--", &group])
             .status()
+            .await
             .is_ok_and(|s| s.success());
         if group_alive {
-            let _ = StdCommand::new("kill").args(["-9", "--", &group]).status();
+            let _ = AsyncCommand::new("kill")
+                .args(["-9", "--", &group])
+                .status()
+                .await;
         }
-        let leader_alive = StdCommand::new("kill")
-            .args(["-0", &pid.to_string()])
+        let leader_alive = AsyncCommand::new("kill")
+            .args(["-0", &pid_str])
             .status()
+            .await
             .is_ok_and(|s| s.success());
         if leader_alive {
-            let _ = StdCommand::new("kill")
-                .args(["-9", &pid.to_string()])
-                .status();
+            let _ = AsyncCommand::new("kill")
+                .args(["-9", &pid_str])
+                .status()
+                .await;
         }
     }
     #[cfg(windows)]
     if let Some(pid) = child_pid {
-        use std::process::Command as StdCommand;
+        use tokio::process::Command as AsyncCommand;
         // `/T` kills the whole process tree — the Windows equivalent of the
         // Unix process-group signal. There is no graceful-then-forced two
         // step without extra Win32 plumbing; `/F` is documented behavior.
-        let _ = StdCommand::new("taskkill")
+        let _ = AsyncCommand::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
-            .status();
+            .status()
+            .await;
     }
 }
 
@@ -1700,4 +1733,48 @@ pub(crate) fn diff_to_receipt(
         }
         .render(),
     )
+}
+
+#[cfg(test)]
+mod t11_shell_bg_tests {
+    use super::*;
+    use crate::task_supervisor::{MAX_CHILDREN_PER_PARENT, TaskSupervisor};
+    use crate::tools::ToolContext;
+
+    #[tokio::test]
+    async fn t11_background_shell_refuses_before_spawn_when_fanout_cap_exceeded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("must-not-exist.txt");
+        let sup = Arc::new(TaskSupervisor::new());
+        let parent_session = "t11-capped-session";
+        for i in 0..MAX_CHILDREN_PER_PARENT {
+            let id = sup.register_with_lineage(
+                "fill",
+                &format!("tc-fill-{i}"),
+                Some(parent_session),
+                None,
+            );
+            assert!(!id.is_empty(), "slot {i} should register");
+        }
+
+        let tool = ShellTool::new(dir.path().to_path_buf()).with_task_supervisor(
+            Arc::clone(&sup),
+            parent_session,
+            dir.path().join("tasks.jsonl"),
+        );
+        let ctx = ToolContext::zero();
+        let cmd = format!("touch {}", marker.display());
+        let result = tool.execute_background(&ctx, &cmd, dir.path()).await;
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !result.success,
+            "background shell must refuse when fanout cap is reached; got: {}",
+            result.output
+        );
+        assert!(
+            !marker.exists(),
+            "background shell spawned process BEFORE checking fanout cap (marker file created)"
+        );
+    }
 }

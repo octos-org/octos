@@ -20104,8 +20104,10 @@ fn close_authorized_peer(
     // workspace repo now that the peer is done — otherwise its work is
     // invisible from the workspace and looks like it never happened.
     // AFTER the marker: collection is best-effort and must never leave a
-    // peer un-closed.
+    // peer un-closed. Reclaim the peer's standalone `wt/` clone immediately
+    // once its `peer/<slug>` branch has been fetched back into the workspace.
     collect_peer_branch(peer_dir, slug);
+    crate::peers::remove_peer_clone_checkout(peer_dir);
     // #436 leak fix — the marker now refuses NEW sends; actively CANCEL +
     // tombstone any injection queued for this peer BEFORE the close so
     // nothing stays stranded in the durable queue (the drain gates skip a

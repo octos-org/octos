@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use eyre::Result;
@@ -349,17 +350,49 @@ impl ChannelManager {
         let (publisher_in_tx, mut out_rx) = publisher.into_parts();
         drop(publisher_in_tx); // Drop publisher's own in_tx to prevent leak
 
-        // Spawn each channel's listener
+        // Spawn each channel's listener inside a supervised restart loop so a
+        // transient disconnect/error recovers automatically with bounded
+        // exponential backoff while a clean stop (`Ok(())`) or closed bus exits.
         for channel in self.channels.values() {
             let ch = Arc::clone(channel);
             let tx = inbound_tx.clone();
             tokio::spawn(async move {
                 let name = ch.name().to_string();
-                match ch.start(tx).await {
-                    Ok(()) => {
-                        warn!(channel = %name, "Channel listener exited cleanly (may need restart)")
+                let mut backoff = Duration::from_secs(1);
+                const MAX_BACKOFF: Duration = Duration::from_secs(30);
+                const HEALTHY_RUN_THRESHOLD: Duration = Duration::from_secs(60);
+                loop {
+                    if tx.is_closed() {
+                        break;
                     }
-                    Err(e) => error!(channel = %name, "Channel stopped with error: {e}"),
+                    let started_at = Instant::now();
+                    match ch.start(tx.clone()).await {
+                        Ok(()) => {
+                            info!(channel = %name, "Channel listener exited cleanly");
+                            break;
+                        }
+                        Err(e) => {
+                            metrics::counter!(
+                                "octos_bus_channel_listener_restarts_total",
+                                "channel" => name.clone(),
+                            )
+                            .increment(1);
+                            if tx.is_closed() {
+                                error!(channel = %name, "Channel stopped with error on closed bus: {e}");
+                                break;
+                            }
+                            if started_at.elapsed() >= HEALTHY_RUN_THRESHOLD {
+                                backoff = Duration::from_secs(1);
+                            }
+                            warn!(
+                                channel = %name,
+                                retry_in_secs = backoff.as_secs(),
+                                "Channel listener stopped with error ({e}); restarting after backoff"
+                            );
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
+                        }
+                    }
                 }
             });
         }
@@ -367,10 +400,28 @@ impl ChannelManager {
         // Drop extra inbound sender so bus closes when all channels stop
         drop(inbound_tx);
 
-        // Outbound dispatcher — routes messages to the correct channel.
-        // Reports startup readiness (or a dead outbound bus) via oneshot so
-        // start_all fails instead of silently running without routing.
-        let channels = self.channels.clone();
+        // Spawn one bounded outbound queue + worker per registered channel so a
+        // stalled/slow channel can never head-of-line block delivery on sibling
+        // channels.
+        const PER_CHANNEL_OUTBOUND_QUEUE_CAP: usize = 256;
+        let mut channel_queues: HashMap<String, mpsc::Sender<OutboundMessage>> =
+            HashMap::with_capacity(self.channels.len());
+        for (name, channel) in &self.channels {
+            let (ch_tx, mut ch_rx) =
+                mpsc::channel::<OutboundMessage>(PER_CHANNEL_OUTBOUND_QUEUE_CAP);
+            let ch = Arc::clone(channel);
+            let ch_name = name.clone();
+            tokio::spawn(async move {
+                while let Some(msg) = ch_rx.recv().await {
+                    deliver_outbound_to_channel(&*ch, &msg).await;
+                }
+                info!(channel = %ch_name, "Per-channel outbound worker stopped");
+            });
+            channel_queues.insert(name.clone(), ch_tx);
+        }
+
+        // Central router — dispatches messages into each channel's bounded
+        // queue without awaiting slow network I/O on the shared bus loop.
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let dispatcher_handle = tokio::spawn(async move {
             if out_rx.is_closed() {
@@ -379,47 +430,27 @@ impl ChannelManager {
             }
             let _ = ready_tx.send(Ok(()));
             while let Some(msg) = out_rx.recv().await {
-                if let Some(channel) = channels.get(&msg.channel) {
-                    if !msg.media.is_empty() {
-                        // File attachments: send directly without chunking
-                        if let Err(e) = send_with_deadline(&**channel, &msg).await {
-                            error!(
-                                channel = msg.channel,
-                                "Failed to send outbound file message: {e}",
-                            );
-                        }
-                    } else if msg.content.is_empty() {
-                        // Metadata-only message (e.g., completion signal) — deliver
-                        // directly if metadata is present; skip empty messages otherwise.
-                        if !msg.metadata.is_null() && msg.metadata != serde_json::json!({}) {
-                            if let Err(e) = send_with_deadline(&**channel, &msg).await {
-                                error!(
-                                    channel = msg.channel,
-                                    "Failed to send metadata message: {e}",
-                                );
+                if let Some(queue) = channel_queues.get(&msg.channel) {
+                    if let Err(err) = queue.try_send(msg) {
+                        let (channel_name, reason) = match err {
+                            mpsc::error::TrySendError::Full(dropped) => {
+                                (dropped.channel, "queue_full")
                             }
-                        }
-                    } else {
-                        // Text message: format for platform, then chunk and send
-                        let formatted = channel.format_outbound(&msg.content);
-                        let config = ChunkConfig {
-                            max_chars: channel.max_message_length(),
+                            mpsc::error::TrySendError::Closed(dropped) => {
+                                (dropped.channel, "worker_closed")
+                            }
                         };
-                        let chunks = split_message(&formatted, &config);
-                        let total = chunks.len();
-                        for (i, chunk) in chunks.into_iter().enumerate() {
-                            let mut chunk_msg = msg.clone();
-                            chunk_msg.content = chunk;
-                            if let Err(e) = send_with_deadline(&**channel, &chunk_msg).await {
-                                error!(
-                                    channel = msg.channel,
-                                    chunk = i + 1,
-                                    total = total,
-                                    "Failed to send outbound chunk: {e}",
-                                );
-                                break;
-                            }
-                        }
+                        metrics::counter!(
+                            "octos_bus_outbound_dropped_total",
+                            "channel" => channel_name.clone(),
+                            "reason" => reason,
+                        )
+                        .increment(1);
+                        error!(
+                            channel = %channel_name,
+                            reason,
+                            "Dropped outbound message to avoid cross-channel head-of-line stall"
+                        );
                     }
                 } else {
                     error!(
@@ -467,5 +498,196 @@ impl ChannelManager {
                 errors.join(", ")
             ))
         }
+    }
+}
+
+/// Send one outbound message (or its platform-formatted chunks) on a single
+/// channel's dedicated worker, with one bounded transient retry and error
+/// metrics.
+async fn deliver_outbound_to_channel(channel: &dyn Channel, msg: &OutboundMessage) {
+    if !msg.media.is_empty() {
+        if let Err(e) = send_with_retry(channel, msg).await {
+            metrics::counter!(
+                "octos_bus_outbound_send_errors_total",
+                "channel" => msg.channel.clone(),
+                "kind" => "file",
+            )
+            .increment(1);
+            error!(
+                channel = msg.channel,
+                "Failed to send outbound file message: {e}",
+            );
+        }
+    } else if msg.content.is_empty() {
+        if !msg.metadata.is_null() && msg.metadata != serde_json::json!({}) {
+            if let Err(e) = send_with_retry(channel, msg).await {
+                metrics::counter!(
+                    "octos_bus_outbound_send_errors_total",
+                    "channel" => msg.channel.clone(),
+                    "kind" => "metadata",
+                )
+                .increment(1);
+                error!(
+                    channel = msg.channel,
+                    "Failed to send metadata message: {e}",
+                );
+            }
+        }
+    } else {
+        let formatted = channel.format_outbound(&msg.content);
+        let config = ChunkConfig {
+            max_chars: channel.max_message_length(),
+        };
+        let chunks = split_message(&formatted, &config);
+        let total = chunks.len();
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let mut chunk_msg = msg.clone();
+            chunk_msg.content = chunk;
+            if let Err(e) = send_with_retry(channel, &chunk_msg).await {
+                metrics::counter!(
+                    "octos_bus_outbound_send_errors_total",
+                    "channel" => msg.channel.clone(),
+                    "kind" => "text",
+                )
+                .increment(1);
+                error!(
+                    channel = msg.channel,
+                    chunk = i + 1,
+                    total = total,
+                    "Failed to send outbound chunk: {e}",
+                );
+                break;
+            }
+        }
+    }
+}
+
+async fn send_with_retry(channel: &dyn Channel, msg: &OutboundMessage) -> Result<()> {
+    const TRANSIENT_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+    match send_with_deadline(channel, msg).await {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            warn!(
+                channel = %msg.channel,
+                error = %first_err,
+                "Outbound channel send failed; retrying once after brief backoff"
+            );
+            tokio::time::sleep(TRANSIENT_RETRY_BACKOFF).await;
+            send_with_deadline(channel, msg).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod t11_channel_tests {
+    use super::*;
+    use crate::bus::create_bus;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    struct SlowChannel {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl Channel for SlowChannel {
+        fn name(&self) -> &str {
+            "slow"
+        }
+
+        async fn start(&self, _tx: mpsc::Sender<InboundMessage>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn send(&self, _msg: &OutboundMessage) -> Result<()> {
+            tokio::time::sleep(self.delay).await;
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FastChannel {
+        delivered: std::sync::Mutex<Option<oneshot::Sender<String>>>,
+    }
+
+    #[async_trait]
+    impl Channel for FastChannel {
+        fn name(&self) -> &str {
+            "fast"
+        }
+
+        async fn start(&self, _tx: mpsc::Sender<InboundMessage>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn send(&self, msg: &OutboundMessage) -> Result<()> {
+            if let Some(tx) = self
+                .delivered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                let _ = tx.send(msg.content.clone());
+            }
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn t11_slow_channel_does_not_head_of_line_block_fast_channel() {
+        let (delivered_tx, delivered_rx) = oneshot::channel();
+        let mut mgr = ChannelManager::new();
+        mgr.register(Arc::new(SlowChannel {
+            delay: Duration::from_secs(2),
+        }));
+        mgr.register(Arc::new(FastChannel {
+            delivered: std::sync::Mutex::new(Some(delivered_tx)),
+        }));
+
+        let (agent_handle, publisher) = create_bus();
+        mgr.start_all(publisher).await.expect("start_all");
+        let out_tx = agent_handle.outbound_sender();
+
+        let started = std::time::Instant::now();
+        out_tx
+            .send(OutboundMessage {
+                channel: "slow".into(),
+                chat_id: "c1".into(),
+                content: "slow-msg".into(),
+                reply_to: None,
+                media: vec![],
+                metadata: serde_json::json!({}),
+            })
+            .await
+            .expect("send slow");
+        out_tx
+            .send(OutboundMessage {
+                channel: "fast".into(),
+                chat_id: "c2".into(),
+                content: "fast-msg".into(),
+                reply_to: None,
+                media: vec![],
+                metadata: serde_json::json!({}),
+            })
+            .await
+            .expect("send fast");
+
+        let received = tokio::time::timeout(Duration::from_millis(250), delivered_rx)
+            .await
+            .expect("fast channel must not be head-of-line blocked by slow channel")
+            .expect("oneshot");
+        assert_eq!(received, "fast-msg");
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "fast channel took {:?}",
+            started.elapsed()
+        );
     }
 }

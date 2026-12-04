@@ -1756,6 +1756,12 @@ impl ProfileRuntime {
                 ));
                 if !super::host_scope::active() {
                     cron_service.start();
+                    let peers_root = data_dir.join("peers");
+                    if peers_root.is_dir() {
+                        tokio::task::spawn_blocking(move || {
+                            crate::peers::sweep_closed_peer_clones(&peers_root);
+                        });
+                    }
                 }
                 let lifecycle = Arc::new(ProfileRuntimeLifecycle {
                     #[cfg(feature = "api")]

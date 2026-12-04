@@ -32,7 +32,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use eyre::{Result, eyre};
@@ -104,9 +104,9 @@ pub struct Dispatched {
 }
 
 /// Per-(fleet, task) preflight locks — a task's lock serializes concurrent
-/// dispatches of it. Aliased to keep the pool field under clippy's
-/// `type_complexity` threshold.
-type PreflightLocks = Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>;
+/// dispatches of it. Weak-referenced so completed tasks are pruned instead of
+/// accumulating unboundedly over daemon lifetime.
+type PreflightLocks = Arc<Mutex<HashMap<(String, String), Weak<Mutex<()>>>>>;
 
 /// A bounded pool of closed task-workers over one [`FleetKernelStore`].
 pub struct FleetWorkerPool {
@@ -116,15 +116,14 @@ pub struct FleetWorkerPool {
     global_sem: Arc<Semaphore>,
     /// Per-fleet permit semaphores, shared into each spawned run so the
     /// (awaiting) lookup happens INSIDE the guarded future, not before it
-    /// (P1-4a). `Arc` so the spawned `'static` future can hold it.
-    per_fleet: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    /// (P1-4a). Weak-referenced so completed fleets are reclaimed once their
+    /// last running attempt drops its `OwnedSemaphorePermit`.
+    per_fleet: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
     /// Per-(fleet, task) preflight locks. Held across [live-check → worktree
     /// prep → launch → spawn] so two concurrent dispatches of the SAME Ready
     /// task cannot both pass the non-atomic live check and race on the task's
     /// directories (one sweeping what the other just created); the loser sees
     /// the winner's live attempt and `launch_child` double-launch rejects it.
-    /// Like `per_fleet`,
-    /// entries are never pruned (bounded by the number of distinct tasks).
     preflight_locks: PreflightLocks,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -171,14 +170,17 @@ impl FleetWorkerPool {
         }
     }
 
-    /// Get-or-create the per-(fleet, task) preflight lock.
+    /// Get-or-create the per-(fleet, task) preflight lock, pruning dead entries.
     async fn preflight_lock(&self, fleet_id: &str, task_id: &str) -> Arc<Mutex<()>> {
-        self.preflight_locks
-            .lock()
-            .await
-            .entry((fleet_id.to_string(), task_id.to_string()))
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        let mut guard = self.preflight_locks.lock().await;
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let key = (fleet_id.to_string(), task_id.to_string());
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        guard.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     /// Roll back a checkout prepared by THIS dispatch when the launch did NOT
@@ -209,19 +211,21 @@ impl FleetWorkerPool {
         self.cfg.projected_tokens
     }
 
-    /// Get-or-create a fleet's permit semaphore in `map` (clamped ≥1, P2-1).
-    /// A free fn over the shared `map` + concurrency so the spawned run can do
-    /// the lookup INSIDE its guarded future (P1-4a) without borrowing `self`.
+    /// Get-or-create a fleet's permit semaphore in `map` (clamped ≥1, P2-1),
+    /// pruning completed fleets whose last active attempt dropped its permit.
     async fn per_fleet_sem(
-        map: &Mutex<HashMap<String, Arc<Semaphore>>>,
+        map: &Mutex<HashMap<String, Weak<Semaphore>>>,
         fleet_id: &str,
         per_fleet_concurrency: usize,
     ) -> Arc<Semaphore> {
-        map.lock()
-            .await
-            .entry(fleet_id.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(per_fleet_concurrency.max(1))))
-            .clone()
+        let mut guard = map.lock().await;
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(fleet_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let sem = Arc::new(Semaphore::new(per_fleet_concurrency.max(1)));
+        guard.insert(fleet_id.to_string(), Arc::downgrade(&sem));
+        sem
     }
 
     /// Launch a ready task and, on success, spawn its permit-bounded run.
@@ -889,5 +893,30 @@ impl Drop for LaunchGuard {
             // `WorktreeCleanup`). The next attempt commits what it holds and
             // retires it; a dispatch with nothing to recover from it removes it.
         });
+    }
+}
+
+#[cfg(test)]
+mod t11_pool_pruning_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn t11_pool_prunes_idle_per_fleet_and_preflight_entries() {
+        let per_fleet = Arc::new(Mutex::new(HashMap::new()));
+        for i in 0..64 {
+            let sem = FleetWorkerPool::per_fleet_sem(&per_fleet, &format!("fleet-{i}"), 2).await;
+            drop(sem);
+        }
+        let active_a = FleetWorkerPool::per_fleet_sem(&per_fleet, "fleet-live", 2).await;
+        let active_b = FleetWorkerPool::per_fleet_sem(&per_fleet, "fleet-live", 2).await;
+        assert!(
+            Arc::ptr_eq(&active_a, &active_b),
+            "concurrent tasks for the same live fleet must share the same semaphore"
+        );
+        let len = per_fleet.lock().await.len();
+        assert!(
+            len <= 1,
+            "per_fleet map leaked {len} completed fleet semaphores (expected <= 1)"
+        );
     }
 }
