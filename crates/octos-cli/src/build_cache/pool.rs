@@ -1187,8 +1187,8 @@ fn reclaim_one(
 }
 
 /// Byte size of a directory tree (best-effort; symlink targets not
-/// followed). Used for reporting (GC report and `octos cache status`).
-pub(crate) fn dir_size(path: &Path) -> u64 {
+/// followed). Used only for reporting in the GC report.
+fn dir_size(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(p) = stack.pop() {
