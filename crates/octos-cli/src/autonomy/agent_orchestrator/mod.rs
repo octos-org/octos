@@ -3734,26 +3734,32 @@ impl InProcessAgentOrchestrator {
         &self,
         target_session: &SessionKey,
         profile_id: &str,
-        job_id: &str,
-        scheduled_fire_at_ms: Option<i64>,
+        job: &octos_bus::CronJob,
         run_id: &str,
-        message: &str,
         late: bool,
     ) -> std::io::Result<()> {
-        let mut request = cron_fire_request(
+        let scheduled = job.state.delivery_fire_at_ms;
+        let job_id = &job.id;
+        let request = cron_fire_request(
             target_session,
             profile_id,
             job_id,
-            scheduled_fire_at_ms.unwrap_or_default(),
-            message,
+            scheduled.unwrap_or_default(),
+            &job.payload.message,
             late,
         )
         .with_metadata("cron_run_id", run_id.to_owned());
-        if scheduled_fire_at_ms.is_none() {
-            request = request.with_dedupe_key(format!(
+        let request = match scheduled {
+            Some(ms) => request
+                .with_metadata(CRON_FIRE_META_SCHEDULED_MS, ms.to_string())
+                .with_metadata(
+                    CRON_FIRE_META_TIMEZONE,
+                    job.timezone.as_deref().unwrap_or("UTC"),
+                ),
+            None => request.with_dedupe_key(format!(
                 "external/{CRON_FIRE_EXTERNAL_KIND}/{target_session}/{job_id}/manual/{run_id}"
-            ));
-        }
+            )),
+        };
         self.persist_cron_continuation(request)
     }
 
