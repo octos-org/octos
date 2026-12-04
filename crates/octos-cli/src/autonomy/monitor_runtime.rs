@@ -441,25 +441,29 @@ pub(crate) fn append_monitor_note(
     result
 }
 
-/// Read and CLEAR the pending monitor notes for `session_id`, rendered as a
-/// `### Monitor events` markdown section for system-prompt injection at the
-/// master's turn start. Mirrors `read_and_clear_goal_progress_notes`'s
-/// atomicity contract: exclusive flock on the stable lockfile, rename the
-/// live file to a unique archive, bounded read, best-effort delete. A batch
-/// over the cap is renamed aside (`.oversize`) so the channel never wedges.
-pub(crate) fn read_and_clear_monitor_notes(
-    data_dir: &std::path::Path,
-    session_id: &str,
+/// Read and clear a notes file shared by the monitor and reviewer channels:
+/// refuse a symlinked leaf (O_NOFOLLOW probe), take the exclusive flock on the
+/// stable lockfile, rename the live file to a unique archive, read at most
+/// `cap` bytes (a larger batch is renamed aside as `.oversize` so the channel
+/// never wedges), then delete the archive. `warn_as` names the channel in a
+/// warning when the lock or the archive rename fails; `None` stays silent.
+/// `consumed_marker`, when given, is deleted after a successful read while the
+/// exclusive lock is still held, in the same order as before this helper
+/// existed (the appender writes its marker after releasing the lock).
+fn take_notes_archive(
+    note_path: &std::path::Path,
+    lock_path: &std::path::Path,
+    cap: u64,
+    warn_as: Option<&str>,
+    consumed_marker: Option<&std::path::Path>,
 ) -> Option<String> {
-    let (note_path, lock_path) = monitor_notes_paths(data_dir, session_id);
-    // O_NOFOLLOW probe: refuse a symlinked leaf (goal-notes twin).
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&note_path)
+            .open(note_path)
             .ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;
@@ -467,18 +471,42 @@ pub(crate) fn read_and_clear_monitor_notes(
     }
     #[cfg(not(unix))]
     {
-        let meta = std::fs::symlink_metadata(&note_path).ok()?;
+        let meta = std::fs::symlink_metadata(note_path).ok()?;
         if meta.file_type().is_symlink() || !meta.is_file() {
             return None;
         }
     }
-    let lock_file = std::fs::OpenOptions::new()
+    let lock_file = match std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(&lock_path)
-        .ok()?;
-    fs2::FileExt::lock_exclusive(&lock_file).ok()?;
+        .open(lock_path)
+    {
+        Ok(f) => f,
+        Err(error) => {
+            // 8c-r1: a lock-file open failure is NOT the same as "no notes"
+            // (a legit idempotent no-op) — leave a trace so a consume-side
+            // lock failure is diagnosable instead of silently folded into None.
+            if let Some(channel) = warn_as {
+                tracing::warn!(
+                    ?error,
+                    path = %lock_path.display(),
+                    "{channel}: failed to open lock file for read-and-clear"
+                );
+            }
+            return None;
+        }
+    };
+    if let Err(error) = fs2::FileExt::lock_exclusive(&lock_file) {
+        if let Some(channel) = warn_as {
+            tracing::warn!(
+                ?error,
+                path = %lock_path.display(),
+                "{channel}: failed to take exclusive lock for read-and-clear"
+            );
+        }
+        return None;
+    }
     struct LockGuard<'a>(&'a std::fs::File);
     impl Drop for LockGuard<'_> {
         fn drop(&mut self) {
@@ -487,9 +515,19 @@ pub(crate) fn read_and_clear_monitor_notes(
     }
     let _guard = LockGuard(&lock_file);
     let archive_path = note_path.with_extension(format!("{}.archive", uuid::Uuid::now_v7()));
-    std::fs::rename(&note_path, &archive_path).ok()?;
+    if let Err(error) = std::fs::rename(note_path, &archive_path) {
+        if let Some(channel) = warn_as {
+            tracing::warn!(
+                ?error,
+                from = %note_path.display(),
+                to = %archive_path.display(),
+                "{channel}: failed to archive notes for read-and-clear"
+            );
+        }
+        return None;
+    }
     let archive_meta = std::fs::symlink_metadata(&archive_path).ok()?;
-    if archive_meta.len() > MONITOR_NOTES_READ_CAP {
+    if archive_meta.len() > cap {
         let _ = std::fs::rename(&archive_path, archive_path.with_extension("oversize"));
         return None;
     }
@@ -505,15 +543,33 @@ pub(crate) fn read_and_clear_monitor_notes(
     };
     #[cfg(not(unix))]
     let file = std::fs::File::open(&archive_path).ok()?;
-    let mut bounded = (&file).take(MONITOR_NOTES_READ_CAP + 1);
+    let mut bounded = (&file).take(cap + 1);
     let mut buf = Vec::new();
     bounded.read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MONITOR_NOTES_READ_CAP {
+    if buf.len() as u64 > cap {
         let _ = std::fs::rename(&archive_path, archive_path.with_extension("oversize"));
         return None;
     }
     let body = String::from_utf8_lossy(&buf).into_owned();
     let _ = std::fs::remove_file(&archive_path);
+    if let Some(marker) = consumed_marker {
+        let _ = std::fs::remove_file(marker);
+    }
+    Some(body)
+}
+
+/// Read and CLEAR the pending monitor notes for `session_id`, rendered as a
+/// `### Monitor events` markdown section for system-prompt injection at the
+/// master's turn start. Mirrors `read_and_clear_goal_progress_notes`'s
+/// atomicity contract: exclusive flock on the stable lockfile, rename the
+/// live file to a unique archive, bounded read, best-effort delete. A batch
+/// over the cap is renamed aside (`.oversize`) so the channel never wedges.
+pub(crate) fn read_and_clear_monitor_notes(
+    data_dir: &std::path::Path,
+    session_id: &str,
+) -> Option<String> {
+    let (note_path, lock_path) = monitor_notes_paths(data_dir, session_id);
+    let body = take_notes_archive(&note_path, &lock_path, MONITOR_NOTES_READ_CAP, None, None)?;
     if body.trim().is_empty() {
         return None;
     }
@@ -575,99 +631,17 @@ pub(crate) fn read_and_clear_reviewer_notes(
     session_id: &str,
 ) -> Option<ConsumedSteer> {
     let (note_path, lock_path) = reviewer_notes_paths(data_dir, session_id);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&note_path)
-            .ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let meta = std::fs::symlink_metadata(&note_path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
-        }
-    }
-    let lock_file = match std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&lock_path)
-    {
-        Ok(f) => f,
-        Err(error) => {
-            // 8c-r1: a lock-file open failure is NOT the same as "no notes"
-            // (a legit idempotent no-op) — leave a trace so a consume-side
-            // lock failure (which would leave the line consumed-but-resident)
-            // is diagnosable instead of silently folded into None.
-            tracing::warn!(
-                ?error,
-                path = %lock_path.display(),
-                "reviewer-notes: failed to open lock file for read-and-clear"
-            );
-            return None;
-        }
-    };
-    if let Err(error) = fs2::FileExt::lock_exclusive(&lock_file) {
-        tracing::warn!(
-            ?error,
-            path = %lock_path.display(),
-            "reviewer-notes: failed to take exclusive lock for read-and-clear"
-        );
-        return None;
-    }
-    struct LockGuard<'a>(&'a std::fs::File);
-    impl Drop for LockGuard<'_> {
-        fn drop(&mut self) {
-            let _ = fs2::FileExt::unlock(self.0);
-        }
-    }
-    let _guard = LockGuard(&lock_file);
-    let archive_path = note_path.with_extension(format!("{}.archive", uuid::Uuid::now_v7()));
-    if let Err(error) = std::fs::rename(&note_path, &archive_path) {
-        tracing::warn!(
-            ?error,
-            from = %note_path.display(),
-            to = %archive_path.display(),
-            "reviewer-notes: failed to archive notes for read-and-clear"
-        );
-        return None;
-    }
-    let archive_meta = std::fs::symlink_metadata(&archive_path).ok()?;
-    if archive_meta.len() > REVIEWER_NOTES_READ_CAP {
-        let _ = std::fs::rename(&archive_path, archive_path.with_extension("oversize"));
-        return None;
-    }
-    use std::io::Read as _;
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&archive_path)
-            .ok()?
-    };
-    #[cfg(not(unix))]
-    let file = std::fs::File::open(&archive_path).ok()?;
-    let mut bounded = (&file).take(REVIEWER_NOTES_READ_CAP + 1);
-    let mut buf = Vec::new();
-    bounded.read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > REVIEWER_NOTES_READ_CAP {
-        let _ = std::fs::rename(&archive_path, archive_path.with_extension("oversize"));
-        return None;
-    }
-    let body = String::from_utf8_lossy(&buf).into_owned();
-    let _ = std::fs::remove_file(&archive_path);
-    // Consumed: remove the cross-process wake marker too, so the drain
-    // sweep stops re-arming this batch (外环 首航第二回合 整改).
-    let _ = std::fs::remove_file(note_path.with_extension("reviewer-session"));
+    // Consumed: the cross-process wake marker is removed too (under the
+    // same lock), so the drain sweep stops re-arming this batch
+    // (外环 首航第二回合 整改).
+    let marker = note_path.with_extension("reviewer-session");
+    let body = take_notes_archive(
+        &note_path,
+        &lock_path,
+        REVIEWER_NOTES_READ_CAP,
+        Some("reviewer-notes"),
+        Some(&marker),
+    )?;
     if body.trim().is_empty() {
         return None;
     }
