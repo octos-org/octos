@@ -355,6 +355,7 @@ async fn chat_session_list(
     .await
     .map_err(|error| runtime_unavailable_error(format!("chat listing task failed: {error}")))?;
     Ok(json!(SessionListResult {
+        fork_origins_complete: false,
         sessions: json!(sessions),
         profile_id: Some(profile_id),
         work_mode: Some(WorkMode::Chat),
