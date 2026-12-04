@@ -10,7 +10,6 @@
 use octos_core::SessionKey;
 use octos_core::task_inputs::DeclaredInput;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 use crate::grant::WorkerGrant;
 

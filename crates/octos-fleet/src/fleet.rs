@@ -33,11 +33,11 @@ use octos_core::task_inputs::DeclaredInput;
 
 use crate::grant::WorkerGrant;
 use crate::records::{
-    AcceptanceCriterion, AcceptanceVerdict, ChildResultSnapshot, ChildStatus, DurablePlan,
+    AcceptanceCriterion, AcceptanceVerdict, ChildStatus, DurablePlan,
     EscalationRequest, EvidenceRef, FailingTest, FleetBudget, FleetChildRecord, FleetStatus,
     PlanTask, SCHEMA_VERSION, Verifier,
 };
-use crate::store::{CompleteOutcome, FleetKernelStore, PlanMutateOutcome};
+use crate::store::{FleetKernelStore, PlanMutateOutcome};
 
 // ---------------------------------------------------------------------------
 // Inputs
