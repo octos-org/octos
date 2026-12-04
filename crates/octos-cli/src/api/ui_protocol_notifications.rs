@@ -25,7 +25,12 @@ pub(super) fn start_cron_run(
     else {
         return None;
     };
-    match service.start_run(id, &params.turn_id.0.to_string()) {
+    let workspace = session_workspace_root_for_profile(
+        Some(continuation.profile_id.as_str()),
+        &params.session_id,
+    )
+    .and_then(|root| root.canonicalize().ok());
+    match service.start_run(id, &params.turn_id.0.to_string(), workspace.as_deref()) {
         Ok(started) => Some(started),
         Err(error) => {
             tracing::warn!(%error, %id, "cannot persist cron run before dispatch");

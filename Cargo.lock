@@ -5789,6 +5789,7 @@ name = "octos-cli"
 version = "2.1.0"
 dependencies = [
  "argon2",
+ "async-imap",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -5807,6 +5808,7 @@ dependencies = [
  "fs2",
  "futures",
  "getrandom 0.2.17",
+ "hmac 0.12.1",
  "hyper-util",
  "iana-time-zone",
  "image",
@@ -5852,6 +5854,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "toml",
@@ -6131,22 +6134,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "octos-swarm"
-version = "2.1.0"
-dependencies = [
- "async-trait",
- "eyre",
- "metrics",
- "octos-agent",
- "redb",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tracing",
 ]
 
 [[package]]

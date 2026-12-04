@@ -192,6 +192,11 @@ Rules:
 - clients should treat unknown fields as ignorable
 - clients must not assume unknown enum variants are impossible forever
 
+Opt-in `mcp.elicitation.form_text.v1` enables `mcp/elicitation/respond` and
+connection-local `mcp/elicitation/requested` / `mcp/elicitation/closed` events for
+one reviewed public text field. See
+[UPCR-2026-R8E794D1E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R8E794D1E_MCP_TEXT_ELICITATION.md).
+
 ### 4.1 Change Control
 
 `UI Protocol v1` is a client/runtime contract. No sprint worker, runtime
@@ -961,6 +966,28 @@ Runtime, auth, profile, and onboarding inspection (server-handled
 - `mcp/chat/set_access`, `mcp/chat/forget_tool` (negotiated `mcp.chat_consent.v1` and `approval.typed.v1`)
 - `mcp/oauth/start`, `mcp/oauth/complete`, `mcp/oauth/cancel`, `mcp/oauth/revoke`
   (gate `mcp.oauth.v1`, UPCR-2026-062)
+- `onboarding/local_models` (accepted UPCR-2026-R86FDE405) takes `{}`.
+  An unscoped, authenticated administrator WebSocket on a local solo server with
+  profile and user stores can call it before or after creating a profile.
+  Profile-routed, ingress and host-managed connections and stdio omit the method.
+  The same authorization applies at dispatch, before opening a socket.
+  The result is `{services: [{service, status, models: [{id, vision, tools}]}]}`.
+  Each of `ollama` and `lm_studio` independently returns `available` (possibly
+  empty), `unreachable`, `authentication_required` or `invalid_response`.
+  Failed rows have no models. An undeclared capability is null.
+  Core uses numeric loopback only, bypasses proxies, refuses redirects and does
+  not load a model or read or write profile configuration. Ollama uses
+  `11434/api/tags` and, when needed, `11434/api/show` for local completion models.
+  LM Studio uses `1234/api/v1/models` for chat model metadata. Its REST list
+  also includes linked devices, so Core verifies local model keys using the SDK
+  `listDownloadedModels` call on `1234/system`. Only an explicit null
+  `deviceIdentifier` identifies a local download. Keys shared with a linked
+  device are omitted. A failed verification returns a service failure.
+  Limits are 2 seconds per HTTP request or SDK exchange, 8 seconds per service,
+  1 MiB per HTTP body or SDK message and 64 entries per inventory. An oversized
+  inventory is invalid. Neither service returns private paths or raw metadata.
+  [LM Studio REST list](https://lmstudio.ai/docs/developer/rest/list) ·
+  [SDK model provenance](https://github.com/lmstudio-ai/lmstudio-js/blob/main/packages/lms-shared-types/src/ModelInfoBase.ts)
 - `onboarding/workspace_probe` (gate `onboarding.workspace_probe.v1`,
   local-solo only; #1057)
 - `onboarding/workspace_list`, `onboarding/workspace_create` (gate
@@ -3332,6 +3359,12 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 - `cron/runs {session_id,job_id,limit?,cursor?}` returns `{job_id,runs,next_cursor}` with newest reservations first. The cursor belongs to that job and profile. History keeps the latest 100 finished rows plus unsettled rows, including after a one-shot completes.
 - A run advances from `queued` to `running` only as a specific turn is admitted. The terminal status, error and artifacts come from that turn. Cost is absent when Core cannot identify it exactly. A direct reminder has zero model cost, and its outcome is unknown without a delivery confirmation.
 - Scheduled delivery failures retry with the same occurrence identity; failure after admission does not replay the turn. Three consecutive failed scheduled turns pause recurrence. Interruption, manual outcomes and notification delivery are independent.
+
+#### Event triggers ([UPCR-2026-R42D607C9](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R42D607C9_EVENT_AUTOMATION.md))
+
+- `cron/list` reports `webhook_trigger_supported` for an eligible Serve session. `cron/create` accepts `Webhook` with a server key alias. POST admission uses the exact path returned in the job schedule.
+- `email_trigger_supported` advertises an `Email` trigger with a dedicated server-side account alias and one selected IMAP folder. Sending from its run requires one explicit approval per call.
+- Rows with `event_history: true` expose `cron/runs` under the same session scope. An event occurrence carries `trigger: "event"` and has the same outcome fields as a timer occurrence.
 
 #### `cron/toggle`
 
