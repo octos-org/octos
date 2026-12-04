@@ -18,20 +18,20 @@ use std::time::{Duration, Instant};
 
 /// How long to wait for a bot's last owner to let go: a gateway restart
 /// starts the new process half a second after it stops the old one.
-pub(crate) const HANDOFF: Duration = Duration::from_secs(3);
+pub const HANDOFF: Duration = Duration::from_secs(3);
 
 /// What a gateway refused its bot says, for whoever must tell it from
 /// other errors.
-pub(crate) const REFUSED: &str = "telegram channel refused";
+pub const REFUSED: &str = "telegram channel refused";
 
 /// Where this user's octos processes take bot locks.
-pub(crate) fn default_dir() -> Option<PathBuf> {
+pub fn default_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".octos").join("bot-owners"))
 }
 
 /// A Telegram bot's id: the number its token starts with (`<id>:<secret>`),
 /// which is the id `getMe` reports.
-pub(crate) fn telegram_bot_id(token: &str) -> Option<i64> {
+pub fn telegram_bot_id(token: &str) -> Option<i64> {
     let (id, secret) = token.trim().split_once(':')?;
     (!secret.is_empty())
         .then(|| id.parse::<i64>().ok())
@@ -41,7 +41,7 @@ pub(crate) fn telegram_bot_id(token: &str) -> Option<i64> {
 
 /// A bot this process consumes, until dropped.
 #[derive(Debug)]
-pub(crate) struct BotOwner {
+pub struct BotOwner {
     file: File,
 }
 
@@ -51,7 +51,7 @@ impl BotOwner {
     /// else read a locked file. Fully-qualified `fs2::FileExt` calls, as in
     /// serve's data-dir lock: std grew inherent methods of the same names
     /// after the workspace MSRV.
-    pub(crate) fn claim(
+    pub fn claim(
         dir: &Path,
         platform: &str,
         bot: impl std::fmt::Display,
@@ -94,7 +94,7 @@ impl BotOwner {
     }
 
     #[cfg(any(feature = "api", feature = "wecom-bot"))]
-    pub(crate) fn claim_wecom(dir: &Path, id: &str, holder: &str) -> Result<Self, String> {
+    pub fn claim_wecom(dir: &Path, id: &str, holder: &str) -> Result<Self, String> {
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err("invalid WeCom bot id (expected letters or digits)".into());
         }
@@ -102,7 +102,7 @@ impl BotOwner {
     }
 
     /// Feishu's app id is public and identifies the bot across token rotations.
-    pub(crate) fn claim_feishu(dir: &Path, app_id: &str, holder: &str) -> Result<Self, String> {
+    pub fn claim_feishu(dir: &Path, app_id: &str, holder: &str) -> Result<Self, String> {
         if !app_id
             .strip_prefix("cli_")
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -119,7 +119,7 @@ impl BotOwner {
     /// taken, stops it. A token with no bot id fails at Telegram as it
     /// always did.
     #[cfg_attr(not(feature = "telegram"), allow(dead_code))]
-    pub(crate) fn claim_for_gateway(
+    pub fn claim_for_gateway(
         token: &str,
         dir: Option<&Path>,
         holder: &str,

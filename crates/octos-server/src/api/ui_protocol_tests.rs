@@ -481,8 +481,10 @@ async fn m3_codex_solo_admin_mutations_and_main_peer_session_key_and_tenant_isol
         Some((MAIN_PROFILE_ID, "alpha"))
     );
 
-    // 2. Non-`_main` profiles with empty env_vars must still isolate from
-    //    host `auth.json` and host process env (`bypass_auth_store` + `bypass_host_env`).
+    // 2. Non-`_main` profiles always isolate from host `auth.json`
+    //    (`bypass_auth_store`). Profiles with explicit `env_vars` also isolate
+    //    from host process env (`bypass_host_env`), while empty-`env_vars`
+    //    operator profiles continue honoring process-injected env vars.
     let now = chrono::Utc::now();
     let empty_tenant = crate::profiles::UserProfile {
         id: "tenant-empty".to_string(),
@@ -497,7 +499,17 @@ async fn m3_codex_solo_admin_mutations_and_main_peer_session_key_and_tenant_isol
     };
     let tenant_cfg = crate::profiles::config_from_profile(&empty_tenant, None);
     assert!(tenant_cfg.bypass_auth_store);
-    assert!(tenant_cfg.bypass_host_env);
+    assert!(!tenant_cfg.bypass_host_env);
+
+    let mut keyed_tenant = empty_tenant.clone();
+    keyed_tenant.id = "tenant-keyed".to_string();
+    keyed_tenant
+        .config
+        .env_vars
+        .insert("OPENAI_API_KEY".to_string(), "sk-tenant".to_string());
+    let keyed_cfg = crate::profiles::config_from_profile(&keyed_tenant, None);
+    assert!(keyed_cfg.bypass_auth_store);
+    assert!(keyed_cfg.bypass_host_env);
 
     let main_profile = crate::profiles::UserProfile {
         id: MAIN_PROFILE_ID.to_string(),
