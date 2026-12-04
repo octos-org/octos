@@ -405,20 +405,16 @@ impl PersonaService {
 
     /// Read existing status words from `status_words.json`, falling back to defaults.
     pub fn read_status_words(data_dir: &Path) -> Vec<String> {
-        let path = data_dir.join("status_words.json");
-        match std::fs::read_to_string(&path) {
-            Ok(content) => match serde_json::from_str::<Vec<String>>(&content) {
-                Ok(words) if !words.is_empty() => words,
-                _ => DEFAULT_STATUS_WORDS
+        std::fs::read_to_string(data_dir.join("status_words.json"))
+            .ok()
+            .and_then(|content| serde_json::from_str::<Vec<String>>(&content).ok())
+            .filter(|words| !words.is_empty())
+            .unwrap_or_else(|| {
+                DEFAULT_STATUS_WORDS
                     .iter()
                     .map(|s| (*s).to_string())
-                    .collect(),
-            },
-            _ => DEFAULT_STATUS_WORDS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-        }
+                    .collect()
+            })
     }
 }
 
