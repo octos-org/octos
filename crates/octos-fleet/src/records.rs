@@ -592,4 +592,3 @@ pub(crate) fn decode_row<T: serde::de::DeserializeOwned>(json: &str) -> eyre::Re
     }
     Ok(Some(serde_json::from_str(json)?))
 }
-

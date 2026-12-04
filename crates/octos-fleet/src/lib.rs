@@ -51,10 +51,10 @@ pub use fleet::{Fleet, FleetSummary, FleetView, PlanEdit, TaskSpec, TaskView};
 pub use grant::{BASE_TOOLS, FsGrant, GrantError, NetworkGrant, WorkerGrant};
 pub use records::{
     AcceptanceCriterion, AcceptanceVerdict, Attempt, AttemptStatus, ChildResultSnapshot,
-    ChildStatus, DurablePlan, EscalationRequest, EvidenceRef,
-    FailingTest, FleetBudget, FleetChildRecord, FleetEventKind, FleetRecord, FleetStatus, Lease,
-    OutboxEvent, PlanTask, SCHEMA_VERSION, VerificationPhase, VerificationRecord,
-    VerificationRequest, VerificationResult, Verifier, WorktreeBindRequest, WorktreeBinding,
+    ChildStatus, DurablePlan, EscalationRequest, EvidenceRef, FailingTest, FleetBudget,
+    FleetChildRecord, FleetEventKind, FleetRecord, FleetStatus, Lease, OutboxEvent, PlanTask,
+    SCHEMA_VERSION, VerificationPhase, VerificationRecord, VerificationRequest, VerificationResult,
+    Verifier, WorktreeBindRequest, WorktreeBinding,
 };
 pub use sqlite_ledger::{
     Decision, Escalation, Finding, Goal, GoalLedger, Task, TaskSettleAuthority,
