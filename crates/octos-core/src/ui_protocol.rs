@@ -3417,6 +3417,15 @@ pub struct SessionForkResult {
     pub copied_messages: u32,
 }
 
+/// Provenance of an explicit fork, disclosed only inside an authorized workspace list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionForkOrigin {
+    pub parent_session_id: String,
+    pub copied_messages: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_turn: Option<u32>,
+}
+
 // ----- UPCR-2026-042 `session/append_message` -----
 
 /// Params for `session/append_message` (UPCR-2026-042) — record-only history
@@ -3750,6 +3759,9 @@ pub struct SessionListParams {
 /// `crates/octos-cli/src/api/handlers.rs:508`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionListResult {
+    /// The scoped store checked fork provenance, including rows without a visible parent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_origins_complete: bool,
     pub sessions: Value,
     /// Present only when the server actually scoped the listing to a
     /// project store: the canonical workspace root whose
