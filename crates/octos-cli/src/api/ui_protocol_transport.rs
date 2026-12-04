@@ -28775,6 +28775,7 @@ async fn maybe_spawn_appui_master_continuation_runner(
                 .metadata
                 .get(crate::autonomy::agent_orchestrator::PEER_SEND_INPUT_META_INPUTS)
                 .cloned(),
+            continuation.metadata.contains_key("cron_mailbox"),
         )
         .await;
         // #436 P1 #2 — keep an undelivered peer injection durable; every other
@@ -34833,6 +34834,7 @@ async fn handle_cron_list(
                     "gateway_running": gateway_running,
                     "folder_trigger_supported": result.folder_trigger_supported,
                     "webhook_trigger_supported": result.webhook_trigger_supported,
+                    "email_trigger_supported": result.email_trigger_supported,
                     "truncated": truncated,
                 }),
             );
@@ -37813,6 +37815,7 @@ async fn run_standalone_turn(
     // message this turn delivers (`peers::first_inputs::check_for_message`).
     // `None` for every other turn.
     message_inputs: Option<String>,
+    mailbox_turn: bool,
 ) {
     let session_id = params.session_id.clone();
     let turn_id = params.turn_id.clone();
@@ -40013,6 +40016,9 @@ async fn run_standalone_turn(
         }
     }
     let approval_requester: Arc<dyn octos_agent::ToolApprovalRequester> = approval_requester;
+    if mailbox_turn {
+        super::automation_mailbox::restrict_tools(&mut tool_registry);
+    }
     let tool_registry = Arc::new(tool_registry);
 
     // C1 fix: `progress_tx` / `progress_dropped` are now created earlier

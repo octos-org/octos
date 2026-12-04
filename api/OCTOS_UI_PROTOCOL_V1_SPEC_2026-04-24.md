@@ -3358,6 +3358,7 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 #### Event triggers ([UPCR-2026-R42D607C9](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R42D607C9_EVENT_AUTOMATION.md))
 
 - `cron/list` reports `webhook_trigger_supported` for an eligible Serve session. `cron/create` accepts `Webhook` with a server key alias. POST admission uses the exact path returned in the job schedule.
+- `email_trigger_supported` advertises an `Email` trigger with a dedicated server-side account alias and one selected IMAP folder. Sending from its run requires one explicit approval per call.
 - Rows with `event_history: true` expose `cron/runs` under the same session scope. An event occurrence carries `trigger: "event"` and has the same outcome fields as a timer occurrence.
 
 #### `cron/toggle`

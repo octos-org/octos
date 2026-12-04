@@ -126,6 +126,8 @@ pub struct CronJobState {
     pub delivery_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_workspace: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_from_mailbox: bool,
     #[serde(default)]
     pub failed_runs: u8,
 }
@@ -298,6 +300,7 @@ pub struct CronEvent {
     pub profile_id: String,
     pub session_id: String,
     pub workspace: std::path::PathBuf,
+    pub mailbox: bool,
     pub message: String,
 }
 

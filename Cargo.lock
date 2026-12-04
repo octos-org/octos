@@ -5789,6 +5789,7 @@ name = "octos-cli"
 version = "2.1.0"
 dependencies = [
  "argon2",
+ "async-imap",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -5853,6 +5854,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "toml",

@@ -4766,6 +4766,7 @@ pub struct CronListResult {
 pub enum CronCreateSchedule {
     Folder { path: String },
     Webhook { key_env: String },
+    Email { account_env: String, folder: String },
     At { at_ms: i64 },
     Every { every_ms: i64 },
     Cron { expr: String },
