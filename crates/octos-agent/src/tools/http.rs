@@ -52,6 +52,8 @@ impl HttpTool {
         validate_loopback_url(&base_url)?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|e| eyre!("reqwest client build failed: {e}"))?;
         Ok(Self {
@@ -64,7 +66,7 @@ impl HttpTool {
     }
 }
 
-fn validate_loopback_url(raw: &str) -> Result<()> {
+pub(crate) fn validate_loopback_url(raw: &str) -> Result<()> {
     let url = Url::parse(raw).map_err(|e| eyre!("invalid base_url {raw:?}: {e}"))?;
     if url.scheme() != "http" {
         return Err(eyre!(
