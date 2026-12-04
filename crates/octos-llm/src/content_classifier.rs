@@ -108,8 +108,6 @@ pub struct ClassificationDecision {
     pub input_chars: usize,
 }
 
-impl ClassificationDecision {}
-
 /// Stable serialization shape for the harness `routing.decision` event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HarnessRoutingDecisionPayload {
