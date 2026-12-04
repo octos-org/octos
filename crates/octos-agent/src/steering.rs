@@ -2,9 +2,6 @@
 //!
 //! Allows external callers (UI, API, hooks) to inject follow-up messages
 //! into a running agent loop without waiting for the current turn to finish.
-//!
-//! TODO: Wire `SteeringReceiver` into the agent loop (`agent.rs`) to drain
-//! pending messages between iterations and handle Cancel/RequestPause.
 
 /// Per-turn pending-input buffer for mid-turn prompt injection ("steer").
 ///
