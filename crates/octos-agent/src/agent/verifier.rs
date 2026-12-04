@@ -504,8 +504,9 @@ impl Agent {
     ) -> Result<VerifierVerdict> {
         let prompt = verifier_prompt(ledger, proposed_answer);
         let messages = vec![
-            Message::system("You are the Octos verifier. Return only the requested JSON verdict."
-                    .to_string()),
+            Message::system(
+                "You are the Octos verifier. Return only the requested JSON verdict.".to_string(),
+            ),
             Message::user(prompt),
         ];
         let verifier_config = verifier_chat_config();

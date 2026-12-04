@@ -92,10 +92,7 @@ impl Agent {
         let original_count = messages.len();
         let dropped = split - 1;
         messages.drain(1..split);
-        messages.insert(
-            1,
-            Message::system(summary_text),
-        );
+        messages.insert(1, Message::system(summary_text));
         self.invalidate_compacted_file_reads();
 
         info!(

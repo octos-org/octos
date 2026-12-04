@@ -818,7 +818,13 @@ impl Agent {
                                 "[HOOK DENIED] Tool '{tc_name}' was blocked: {reason}. Do not retry."
                             )
                         };
-                        return refused_result(reporter.as_ref(), &tc_name, tc_id, deny_msg, tool_start);
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            deny_msg,
+                            tool_start,
+                        );
                     }
                     HookResult::Modified(new_args) => {
                         tracing::info!(
@@ -856,7 +862,13 @@ impl Agent {
                         let deny_msg = format!(
                             "[POLICY DENIED] Tool '{tc_name}' is blocked by provider policy ({reason}). Do not retry."
                         );
-                        return refused_result(reporter.as_ref(), &tc_name, tc_id, deny_msg, tool_start);
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            deny_msg,
+                            tool_start,
+                        );
                     }
                 }
 
@@ -880,7 +892,13 @@ impl Agent {
                             "[VALIDATION FAILED] Tool '{tc_name}' rejected input: {msg}\n\n\
                              Fix the input and retry."
                         );
-                        return refused_result(reporter.as_ref(), &tc_name, tc_id, err_msg, tool_start);
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            err_msg,
+                            tool_start,
+                        );
                     }
                 }
 
@@ -3345,10 +3363,14 @@ fn steering_deferred_result(tool_call: &octos_core::ToolCall) -> ToolCallResult 
 /// Build a synthetic tool-result message for a peer that was cancelled after
 /// a sibling tool errored in a serial (M8.8) batch.
 fn cancelled_result(tool_call: &octos_core::ToolCall) -> ToolCallResult {
-    failed_result(tool_call.id.clone(), format!(
-                "Tool '{}' cancelled due to earlier sibling error in the same batch. Re-issue this call on the next turn if still needed.",
-                tool_call.name
-            ), false)
+    failed_result(
+        tool_call.id.clone(),
+        format!(
+            "Tool '{}' cancelled due to earlier sibling error in the same batch. Re-issue this call on the next turn if still needed.",
+            tool_call.name
+        ),
+        false,
+    )
 }
 
 /// Report a call the dispatcher stopped at its timeout as a failed completion.
@@ -3383,13 +3405,21 @@ fn report_timed_out(
 /// work started" bubble without content-prefix matching. The spawned task
 /// itself is NOT aborted — it keeps running detached for cleanup.
 fn timed_out_result(tool_call: &octos_core::ToolCall, elapsed_secs: u64) -> ToolCallResult {
-    failed_result(tool_call.id.clone(), format!(
-                "Tool '{}' timed out after {} seconds",
-                tool_call.name, elapsed_secs
-            ), true)
+    failed_result(
+        tool_call.id.clone(),
+        format!(
+            "Tool '{}' timed out after {} seconds",
+            tool_call.name, elapsed_secs
+        ),
+        true,
+    )
 }
 
 /// Build a tool-result message describing a panic inside a spawned tool task.
 fn panic_result(tool_call: &octos_core::ToolCall, reason: &str) -> ToolCallResult {
-    failed_result(tool_call.id.clone(), format!("Tool '{}' panicked: {}", tool_call.name, reason), true)
+    failed_result(
+        tool_call.id.clone(),
+        format!("Tool '{}' panicked: {}", tool_call.name, reason),
+        true,
+    )
 }
