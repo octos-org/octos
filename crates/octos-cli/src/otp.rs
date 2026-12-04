@@ -182,25 +182,49 @@ impl AuthManager {
         }
     }
 
-    async fn store_pending_otp(&self, otp_key: &str) -> Result<bool> {
+    /// Store a fresh code for `otp_key` and return it, or `None` while the
+    /// previous code is younger than the 60 s resend window.
+    async fn store_pending_otp(&self, otp_key: &str) -> Option<String> {
         let now = Utc::now();
         let code = generate_otp_code();
         let mut otps = self.pending_otps.write().await;
         if let Some(existing) = otps.get(otp_key) {
             let elapsed = now.signed_duration_since(existing.created_at);
             if elapsed < Duration::seconds(60) {
-                return Ok(false);
+                return None;
             }
         }
         otps.insert(
             otp_key.to_string(),
             PendingOtp {
-                code,
+                code: code.clone(),
                 created_at: now,
                 attempts: 0,
             },
         );
-        Ok(true)
+        Some(code)
+    }
+
+    /// Email the freshly stored `code` for `otp_key` (dropping it again if
+    /// the send fails), or log it when no SMTP server is configured.
+    async fn deliver_otp(
+        &self,
+        otp_key: &str,
+        email: &str,
+        user_id: Option<&str>,
+        code: &str,
+    ) -> Result<()> {
+        let smtp = self.smtp_config.read().await.clone();
+        if let Some(smtp) = smtp {
+            if let Err(e) = self.send_otp_email(&smtp, email, code).await {
+                self.pending_otps.write().await.remove(otp_key);
+                return Err(e);
+            }
+        } else {
+            tracing::debug!(email = %email, user_id, code = %code, "OTP code (no SMTP configured) — configure dashboard_auth.smtp to send emails");
+            tracing::warn!(email = %email, user_id, "OTP generated (code redacted, enable debug logging to see) — configure dashboard_auth.smtp to send emails");
+        }
+        Ok(())
     }
 
     async fn verify_pending_otp(&self, otp_key: &str, code: &str) -> Result<bool> {
@@ -302,39 +326,11 @@ impl AuthManager {
         }
 
         let otp_key = Self::otp_key(&email_lower, None);
-        let should_send = self.store_pending_otp(&otp_key).await?;
-        if !should_send {
+        let Some(code) = self.store_pending_otp(&otp_key).await else {
             return Ok(false);
-        }
-
-        let smtp = self.smtp_config.read().await.clone();
-        if let Some(smtp) = smtp {
-            let code = {
-                let otps = self.pending_otps.read().await;
-                otps.get(&otp_key).map(|otp| otp.code.clone())
-            };
-            if let Some(code) = code {
-                if let Err(e) = self.send_otp_email(&smtp, &email_lower, &code).await {
-                    let mut otps = self.pending_otps.write().await;
-                    otps.remove(&otp_key);
-                    return Err(e);
-                }
-            } else {
-                let mut otps = self.pending_otps.write().await;
-                otps.remove(&otp_key);
-                bail!("pending OTP missing before email send");
-            }
-        } else {
-            let code = {
-                let otps = self.pending_otps.read().await;
-                otps.get(&otp_key)
-                    .map(|otp| otp.code.clone())
-                    .unwrap_or_default()
-            };
-            tracing::debug!(email = %email_lower, code = %code, "OTP code (no SMTP configured) — configure dashboard_auth.smtp to send emails");
-            tracing::warn!(email = %email_lower, "OTP generated (code redacted, enable debug logging to see) — configure dashboard_auth.smtp to send emails");
-        }
-
+        };
+        self.deliver_otp(&otp_key, &email_lower, None, &code)
+            .await?;
         Ok(true)
     }
 
@@ -349,39 +345,11 @@ impl AuthManager {
         }
 
         let otp_key = Self::otp_key(&email_lower, Some(user_id));
-        let should_send = self.store_pending_otp(&otp_key).await?;
-        if !should_send {
+        let Some(code) = self.store_pending_otp(&otp_key).await else {
             return Ok(false);
-        }
-
-        let smtp = self.smtp_config.read().await.clone();
-        if let Some(smtp) = smtp {
-            let code = {
-                let otps = self.pending_otps.read().await;
-                otps.get(&otp_key).map(|otp| otp.code.clone())
-            };
-            if let Some(code) = code {
-                if let Err(e) = self.send_otp_email(&smtp, &email_lower, &code).await {
-                    let mut otps = self.pending_otps.write().await;
-                    otps.remove(&otp_key);
-                    return Err(e);
-                }
-            } else {
-                let mut otps = self.pending_otps.write().await;
-                otps.remove(&otp_key);
-                bail!("pending OTP missing before email send");
-            }
-        } else {
-            let code = {
-                let otps = self.pending_otps.read().await;
-                otps.get(&otp_key)
-                    .map(|otp| otp.code.clone())
-                    .unwrap_or_default()
-            };
-            tracing::debug!(email = %email_lower, user_id = %user_id, code = %code, "OTP code (no SMTP configured) — configure dashboard_auth.smtp to send emails");
-            tracing::warn!(email = %email_lower, user_id = %user_id, "OTP generated (code redacted, enable debug logging to see) — configure dashboard_auth.smtp to send emails");
-        }
-
+        };
+        self.deliver_otp(&otp_key, &email_lower, Some(user_id), &code)
+            .await?;
         Ok(true)
     }
 
