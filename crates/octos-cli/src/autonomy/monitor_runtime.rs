@@ -448,8 +448,8 @@ pub(crate) fn append_monitor_note(
 /// never wedges), then delete the archive. `warn_as` names the channel in a
 /// warning when the lock or the archive rename fails; `None` stays silent.
 /// `consumed_marker`, when given, is deleted after a successful read while the
-/// exclusive lock is still held, so a concurrent appender's fresh marker
-/// (written under the same lock) is never removed by this consumer.
+/// exclusive lock is still held, in the same order as before this helper
+/// existed (the appender writes its marker after releasing the lock).
 fn take_notes_archive(
     note_path: &std::path::Path,
     lock_path: &std::path::Path,
