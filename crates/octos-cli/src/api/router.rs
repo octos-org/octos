@@ -843,10 +843,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     };
 
     // Webhook proxy routes (unauthenticated — Feishu servers can't authenticate)
-    let webhook_routes = Router::new().route(
-        "/webhook/feishu/{profile_id}",
-        post(webhook_proxy::feishu_webhook_proxy),
-    );
+    let webhook_routes = Router::new()
+        .route(
+            "/webhook/feishu/{profile_id}",
+            post(webhook_proxy::feishu_webhook_proxy),
+        )
+        .route(
+            "/webhook/automation/{profile_id}/{job_id}",
+            post(super::automation_webhook_auth::receive).layer(
+                axum::extract::DefaultBodyLimit::max(super::automation_webhook_auth::MAX_BYTES),
+            ),
+        );
 
     // Metrics route — protected when auth is configured, public otherwise
     let metrics_route = Router::new().route("/metrics", get(metrics::metrics_handler));
