@@ -2500,109 +2500,6 @@ fn active_turns_registry() -> SharedActiveTurns {
         .clone()
 }
 
-/// NEW-16 defense-in-depth: per-turn message-index cursor for the
-/// `response.messages` persist loop.
-///
-/// The main fix is the append-only `turn_output_log` upstream in
-/// `loop_runner.rs`, but this cursor exists as a second wall. It
-/// tracks the highest message-index successfully persisted for each
-/// `(session_id, turn_id)` pair. If the same `(turn, index)` is seen
-/// twice (e.g. an edge path drove the persist loop into the SAME
-/// turn twice), subsequent indexes are skipped.
-///
-/// Keyed by `(SessionId.0, TurnId.0)` strings so distinct sessions
-/// using the same TurnId string cannot collide. Today TurnIds are
-/// UUIDs minted server-side (see `TurnId::new` -> `Uuid::new_v4`)
-/// so cross-session collisions are vanishingly unlikely, but the
-/// composite key keeps the contract explicit.
-///
-/// Entries carry a `last_touched_at: Instant` and are evicted
-/// opportunistically on every read/write that finds them stale
-/// (older than `TURN_PERSIST_CURSOR_TTL`). Codex round 3 caught
-/// that an immediate end-of-turn GC has two flaws:
-///   1. A queued same-`(session, turn)` re-entry serialised on the
-///      session lock can be scheduled AFTER the first outer task
-///      already evicted the cursor — the guard would miss.
-///   2. Cursor entries leak if the outer `run_standalone_turn`
-///      future is aborted (connection close, parent task drop)
-///      after the persist block inserted the cursor but before
-///      the bottom-of-fn GC runs.
-///
-/// A TTL covers both: the cursor lives long enough for any
-/// realistic queued re-entry to observe it (the TTL is far longer
-/// than the inter-invocation window), and stale entries get
-/// pruned by subsequent persist activity in the SAME session
-/// rather than relying on cancellation-safe cleanup paths.
-type TurnPersistCursors = Arc<TokioMutex<HashMap<(String, String), TurnPersistCursorEntry>>>;
-
-#[derive(Clone, Copy, Debug)]
-struct TurnPersistCursorEntry {
-    /// Highest-index-already-persisted + 1 (i.e. the NEXT index to
-    /// write). For the synthetic final-assistant row, this is
-    /// `response.messages.len() + 1`.
-    next_index: usize,
-    last_touched_at: std::time::Instant,
-}
-
-/// TTL for per-`(session, turn)` cursor entries. 5 minutes is
-/// far longer than any realistic per-turn execution time (the
-/// agent loop's `DEFAULT_SESSION_TIMEOUT_SECS` is 1800s, and a
-/// queued same-turn re-entry would be serialised on the session
-/// lock — typically tens of milliseconds at most). Long enough
-/// to make the queued-re-entry guard reliable; short enough that
-/// abort/panic leaks bound at ~5 minutes per stale entry.
-const TURN_PERSIST_CURSOR_TTL: Duration = Duration::from_secs(300);
-
-fn turn_persist_cursors() -> TurnPersistCursors {
-    static CURSORS: OnceLock<TurnPersistCursors> = OnceLock::new();
-    CURSORS
-        .get_or_init(|| Arc::new(TokioMutex::new(HashMap::new())))
-        .clone()
-}
-
-/// Codex round-4 P2: throttle the full `HashMap::retain` scan
-/// to at most once per `TURN_PERSIST_CURSOR_PRUNE_INTERVAL`.
-/// `retain` is O(capacity), and `HashMap` capacity can stay
-/// high after a burst. Without the throttle, thousands of
-/// concurrent turns/sec would all serialise behind a full-map
-/// scan under the global cursor mutex. When the throttle says
-/// "too soon," the read returns immediately and stale entries
-/// get evicted on the next eligible scan. Memory growth is
-/// bounded by `persist rate * (TTL + PRUNE_INTERVAL)` in the
-/// worst case — still O(active turns × constant).
-const TURN_PERSIST_CURSOR_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
-
-/// Per-process throttle marker for `prune_stale_turn_persist_cursors`.
-/// `StdMutex` is fine — we only hold it across an `Instant` read.
-fn turn_persist_cursor_prune_throttle() -> Arc<StdMutex<Option<std::time::Instant>>> {
-    static THROTTLE: OnceLock<Arc<StdMutex<Option<std::time::Instant>>>> = OnceLock::new();
-    THROTTLE
-        .get_or_init(|| Arc::new(StdMutex::new(None)))
-        .clone()
-}
-
-/// Opportunistic prune: remove every entry older than
-/// `TURN_PERSIST_CURSOR_TTL`. Called from the persist block
-/// itself on every entry/exit, so the map is bounded by
-/// "entries created within the last TTL window."
-fn prune_stale_turn_persist_cursors(map: &mut HashMap<(String, String), TurnPersistCursorEntry>) {
-    let throttle = turn_persist_cursor_prune_throttle();
-    let now = std::time::Instant::now();
-    {
-        let mut last_pruned = throttle.lock().unwrap_or_else(|e| e.into_inner());
-        match *last_pruned {
-            Some(prev) if now.duration_since(prev) < TURN_PERSIST_CURSOR_PRUNE_INTERVAL => {
-                // Within the throttle window — skip the full scan.
-                return;
-            }
-            _ => {
-                *last_pruned = Some(now);
-            }
-        }
-    }
-    map.retain(|_, entry| now.duration_since(entry.last_touched_at) < TURN_PERSIST_CURSOR_TTL);
-}
-
 fn session_workspaces() -> Arc<SessionWorkspaceStore> {
     static SESSION_WORKSPACES: OnceLock<Arc<SessionWorkspaceStore>> = OnceLock::new();
     SESSION_WORKSPACES
@@ -5727,72 +5624,20 @@ fn forward_task_progress_json_to_channel(
     });
 }
 
-/// #1842(b) — the closed-peer PARK gate: the `(profile, slug)` identity of the
-/// peer whose interactive parks must be refused once it has been closed.
-///
-/// Resolution inputs, both deliberate:
-/// - **profile**: `peers_root` is the peers dir of the profile runtime the turn
-///   is ACTUALLY running under — `session_runtime.profile.data_dir.join("peers")`,
-///   captured onto the requester at construction, byte-identical to the root
-///   [`build_peer_close_callback`] closes into and [`stage_peer`] stages into.
-///   NOT a profile parsed out of the `SessionKey`: a raw client session (the
-///   SPA's per-tab `web-9c1f#peer-edison` handle) carries no profile in its key,
-///   so a key-parsing gate silently skipped exactly those sessions (one of the
-///   three reverted #1842 attempts). It is not re-resolved through
-///   `state.profiles` either — [`resolve_session_profile_runtime`] can hand a
-///   turn a DYNAMIC profile runtime that is absent from that map, and a lookup
-///   miss would fail the gate open for precisely those profiles.
-/// - **slug**: the session's `peer-<slug>` topic, VALIDATED with
-///   [`peer_slug_is_safe`], so a hostile topic is treated as a non-peer session
-///   instead of a path that escapes `peers/`.
-///
-/// The verdict itself is the DURABLE `peers/<slug>/closed` marker — the same
-/// authority `peer_list`, `peer_respond`, `peer_target_is_closed` and
-/// `register_peer_wire_session` already read. Reusing it (instead of a second,
-/// parallel in-memory closed-set) means there is no divergent state to keep in
-/// sync, the gate survives a serve restart, and it is CLEARED by the single
-/// [`stage_peer`] restage transaction for free: staging RESERVES a fresh
-/// `peers/<slug>` (`create_dir` is the atomic claim — an existing dir is either
-/// auto-suffixed or rejected), so a restaged peer never inherits a marker and
-/// parks normally again.
-///
-/// `None` (no gating) only for a session that is not a peer — a non-peer session
-/// must never be gated on peer state.
-struct PeerParkGate {
-    peers_root: PathBuf,
-    slug: String,
+/// Whether `session_id` is a peer session (`peer-<slug>` topic, slug validated with
+/// [`peer_slug_is_safe`]) whose durable `peers/<slug>/closed` marker is set. Approvals and
+/// questions of a closed peer must not park: `peer_list` hides it and `peer_respond` refuses it.
+fn peer_session_is_closed(peers_root: &Path, session_id: &SessionKey) -> bool {
+    session_id
+        .topic()
+        .and_then(|topic| topic.strip_prefix("peer-"))
+        .filter(|slug| !slug.is_empty() && peer_slug_is_safe(slug))
+        .is_some_and(|slug| peer_is_closed(peers_root, slug))
 }
 
-impl PeerParkGate {
-    /// Resolve the gate for a park attempt, or `None` when there is nothing to
-    /// gate (not a peer session / unsafe peer topic).
-    fn for_session(peers_root: &Path, session_id: &SessionKey) -> Option<Self> {
-        let slug = session_id
-            .topic()
-            .and_then(|topic| topic.strip_prefix("peer-"))?;
-        if slug.is_empty() || !peer_slug_is_safe(slug) {
-            return None;
-        }
-        Some(Self {
-            peers_root: peers_root.to_path_buf(),
-            slug: slug.to_owned(),
-        })
-    }
-
-    /// Re-READ the durable authority. Deliberately not cached: the bracket's
-    /// post-check leg is only meaningful because a close that lands after the
-    /// precheck is observed here.
-    fn peer_is_closed(&self) -> bool {
-        peer_is_closed(&self.peers_root, &self.slug)
-    }
-}
-
-/// #1842(b) precheck/post-check predicate. `None` (not a peer session) never
-/// refuses.
-fn peer_park_is_refused(gate: Option<&PeerParkGate>) -> bool {
-    gate.is_some_and(PeerParkGate::peer_is_closed)
-}
-
+/// A close whose marker landed AFTER this park registered — the check-then-park window — must not
+/// leave a live pending entry (`peer_list` hides a closed peer and `peer_respond` refuses it, so it
+/// would stay parked until the connection tears down).
 /// #1842(b) POST-check leg for an APPROVAL park: a close whose marker landed
 /// AFTER this park registered — the check-then-park window — must not leave a
 /// live pending entry (`peer_list` hides a closed peer and `peer_respond`
@@ -5807,13 +5652,13 @@ fn peer_park_is_refused(gate: Option<&PeerParkGate>) -> bool {
 /// the registration happened before the marker write and the close's own sweep
 /// observes the entry. Never neither.
 fn refuse_registered_approval_park_for_closed_peer(
-    gate: Option<&PeerParkGate>,
+    peers_root: &Path,
     contracts: &UiProtocolContractStores,
     session_id: &SessionKey,
     approval_id: &ApprovalId,
     turn_id: &TurnId,
 ) -> bool {
-    if !peer_park_is_refused(gate) {
+    if !peer_session_is_closed(peers_root, session_id) {
         return false;
     }
     contracts.approvals.cancel_pending_approval(
@@ -5828,13 +5673,13 @@ fn refuse_registered_approval_park_for_closed_peer(
 /// #1842(b) POST-check leg for a QUESTION park. Mirrors
 /// [`refuse_registered_approval_park_for_closed_peer`].
 fn refuse_registered_question_park_for_closed_peer(
-    gate: Option<&PeerParkGate>,
+    peers_root: &Path,
     contracts: &UiProtocolContractStores,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
     question_id: &octos_core::ui_protocol::QuestionId,
 ) -> bool {
-    if !peer_park_is_refused(gate) {
+    if !peer_session_is_closed(peers_root, session_id) {
         return false;
     }
     if let Some(event) = cancel_question_notification(
@@ -6021,13 +5866,10 @@ impl UiProtocolApprovalRequester {
             };
         }
 
-        // #1842(b) PRE-check — a CLOSED peer must never park. `peer_list` hides
-        // a closed peer and `peer_respond` refuses it, so a park registered
-        // here would be invisible AND unanswerable until the connection tears
-        // down. Fail closed with the same verdict the close sweep produces
-        // (dropped oneshot → Deny), and register nothing at all.
-        let park_gate = PeerParkGate::for_session(&self.peers_root, &self.session_id);
-        if peer_park_is_refused(park_gate.as_ref()) {
+        // PRE-check — a CLOSED peer must never park. `peer_list` hides a closed peer and
+        // `peer_respond` refuses it, so a park registered here would be invisible AND unanswerable
+        // until the connection tears down.
+        if peer_session_is_closed(&self.peers_root, &self.session_id) {
             tracing::debug!(
                 target: "octos::ui_protocol::ws",
                 session = %self.session_id,
@@ -6081,7 +5923,7 @@ impl UiProtocolApprovalRequester {
         // pending sweep. Runs before the wake + the `approval/requested` send,
         // so a refused park leaves nothing on the wire either.
         if refuse_registered_approval_park_for_closed_peer(
-            park_gate.as_ref(),
+            &self.peers_root,
             self.contracts.as_ref(),
             &self.session_id,
             &approval_id,
@@ -6465,8 +6307,7 @@ impl octos_agent::UserQuestionRequester for SessionUserQuestionRequester {
         // #1842(b) PRE-check — a CLOSED peer must never park (see the approval
         // requester for the full rationale). Fail closed exactly as the close
         // sweep does: `Cancelled`, with nothing registered.
-        let park_gate = PeerParkGate::for_session(&self.peers_root, &self.session_id);
-        if peer_park_is_refused(park_gate.as_ref()) {
+        if peer_session_is_closed(&self.peers_root, &self.session_id) {
             tracing::debug!(
                 target: "octos::ui_protocol::ws",
                 session = %self.session_id,
@@ -6510,7 +6351,7 @@ impl octos_agent::UserQuestionRequester for SessionUserQuestionRequester {
         // #1842(b) POST-check — closes the check-then-park window (mirrors the
         // approval requester), before the wake and the wire send.
         if refuse_registered_question_park_for_closed_peer(
-            park_gate.as_ref(),
+            &self.peers_root,
             self.contracts.as_ref(),
             &self.ledger,
             &self.session_id,
@@ -20846,15 +20687,10 @@ async fn handle_raw_appui_rpc_with_identity(
         Ok(result) => {
             let continuation_target =
                 appui_continuation_target_from_raw_result(request.method.as_str(), &result);
-            // M15-F5 (#44): the PRODUCTION goal/loop runtime never emitted the
-            // `session/goal/updated` / `loop/updated` / `loop/fired`
-            // server→client notifications the autonomy soak verifier requires,
-            // nor the goal/loop evidence ledgers. Derive them from the real
-            // orchestrator RPC result here and dispatch them durably so they
-            // reach the client AND get recorded in `appui-transcript.jsonl`.
-            // NO-OP in normal production (env-gated evidence write + the
-            // notifications are still correct production wire frames).
-            for notification in record_autonomy_rpc_evidence(request.method.as_str(), &result) {
+            // The PRODUCTION goal/loop runtime never emitted the `session/goal/updated` /
+            // `loop/updated` / `loop/fired` server→client notifications the autonomy soak verifier
+            // requires, nor the goal/loop evidence ledgers.
+            for notification in autonomy_rpc_notifications(request.method.as_str(), &result) {
                 let _ = send_notification_durable(ws, ledger, notification);
             }
             let _ = send_rpc_result(ws, id, result);
@@ -26710,17 +26546,13 @@ async fn maybe_spawn_appui_master_continuation_runner(
     // additionally requires a durable supervisor store; in pure in-memory serve
     // the same race can only drop, never dup.)
 
-    // M15-F5 (#44), Codex P2: a scheduled loop fire (self-paced / fixed /
-    // maintenance) or goal continuation reaches the runtime here, NOT through
-    // the manual `loop/fire_now` RPC. Emit the `loop/fired` /
-    // goal-continuation evidence + server→client notification so the soak
-    // verifier sees the scheduled fire on the wire and in the ledger.
-    for notification in scheduled_continuation_notifications(
+    // A scheduled loop fire (self-paced / fixed / maintenance) or goal continuation reaches the
+    // runtime here, NOT through the manual `loop/fire_now` RPC.
+    if let Some(notification) = scheduled_loop_fired_notification(
         &session_id,
         &profile_id,
         &continuation.reason,
         continuation.loop_id.as_ref().map(|id| id.as_str()),
-        continuation.goal_id.as_ref().map(|id| id.as_str()),
     ) {
         let _ = send_notification_durable(ws, ledger, notification);
     }
@@ -38490,6 +38322,9 @@ async fn run_standalone_turn(
                 "pre-turn workspace snapshot failed; turn runs without a round-level undo point");
         }
     }
+    // Phase 3-A plumbing follow-up (Phase 1 gap): propagate the `SessionScope` the cached
+    // `SessionRuntime` constructed at `runtime/session.rs::bootstrap` onto this per-turn rebuilt
+    // agent.
     // Phase 3-A plumbing follow-up (Phase 1 gap): propagate the
     // `SessionScope` the cached `SessionRuntime` constructed at
     // `runtime/session.rs::bootstrap` onto this per-turn rebuilt agent.
@@ -38500,69 +38335,10 @@ async fn run_standalone_turn(
     // spawn child CWD) would silently fall through to legacy paths —
     // re-introducing the mini5 NEW-06 contamination class on the WS
     // chat transport.
-    //
-    // Phase 3-A codex round-2 P1: when the cached scope's workspace
-    // does NOT match `session_runtime.workspace_root` (i.e. a
-    // coding-agent UI session opened with an explicit `cwd` hint via
-    // `SessionOpenParams.cwd` or `appui.default_session_cwd` —
-    // `resolve_workspace_root` honoured the hint while
-    // `SessionRuntime::bootstrap` still built the cached
-    // `SessionScope` from the canonical
-    // `<data>/users/<id>/workspace` layout), build a fresh
-    // **solo** scope rooted at the effective `workspace_root` and
-    // propagate THAT.
-    //
-    // Round-1 of this PR tried to fix the mismatch by SKIPPING
-    // propagation in this case, but codex correctly pointed out that
-    // leaves hint sessions on the legacy unread-scope path — which
-    // means `plugins::tool::PluginTool` falls back to its legacy
-    // absolute-path rewrite branch (no workspace-boundary validation),
-    // re-opening the path-escape class for hinted AppUI turns that
-    // invoke a plugin with `audio_path=/etc/passwd` and friends.
-    // A workspace-rooted solo scope keeps the Phase-2 consumers happy
-    // (they see a valid scope, file tools / shell / pipeline workers
-    // bind to the user-selected repo, and the plugin tool's
-    // scope-aware path validation kicks in) without depending on the
-    // pending bootstrap-side reconciliation.
-    if let Some(scope) = session_runtime.agent.session_scope() {
-        if scope.workspace() == session_runtime.workspace_root.as_path() {
-            request_agent = request_agent.with_session_scope(scope.clone());
-        } else {
-            // #1377 Phase-3-B: this branch is now a DEFENSIVE FALLBACK
-            // that should be unreachable. `SessionRuntime::bootstrap`
-            // now roots the scope at the session's REAL `workspace_root`
-            // for every shape — channel-prefixed (`:`) ids via the
-            // encoded-path workspace, and coding-agent `workspace_hint`
-            // sessions via a repo-rooted scope (root == workspace) — so
-            // `scope.workspace() == session_runtime.workspace_root`
-            // holds by construction and the `if` branch above fires.
-            //
-            // The earlier rounds deliberately skipped propagation for
-            // the workspace-mismatch (hint) case because the scoped
-            // resolver misclassified `up/...` handles and absolute
-            // upload-tmpdir paths as OutOfScope. That blocker is gone:
-            // uploads are now materialized into `<workspace>/uploads/`
-            // at turn start and read by their workspace-relative path,
-            // so there are no raw `up/` handles left for the scoped
-            // resolver to misclassify (a pasted foreign `up/` handle is
-            // instead REFUSED by the tenant-ownership gate — the goal).
-            //
-            // If we ever DO land here (a scope whose workspace does not
-            // match the turn's workspace_root), propagating it would
-            // misresolve relative paths against the wrong directory, so
-            // the safe action is still to skip and fall back to the
-            // legacy resolver. Log at warn so the unexpected mismatch is
-            // visible rather than silent.
-            tracing::warn!(
-                session = %session_id.0,
-                turn = %turn_id.0,
-                scope_workspace = %scope.workspace().display(),
-                runtime_workspace = %session_runtime.workspace_root.display(),
-                "SessionScope workspace does not match SessionRuntime.workspace_root; \
-                 NOT propagating (bootstrap should root every scope at workspace_root — \
-                 this branch is expected to be unreachable post-#1377 Phase-3-B)"
-            );
-        }
+    if let Some(scope) = session_runtime.agent.session_scope()
+        && scope.workspace() == session_runtime.workspace_root.as_path()
+    {
+        request_agent = request_agent.with_session_scope(scope.clone());
     }
     // M11-F regression fix REG-1 follow-up (codex review): wire the
     // `activate_tools` back-reference on the per-turn rebuilt agent.
@@ -39185,11 +38961,6 @@ async fn run_standalone_turn(
         let prompt_commit = if skip_internal_user_persist {
             Ok(None)
         } else {
-            // A client can reuse a terminal turn's id. Persistence cursors
-            // guard re-entry of one dispatch, never a later accepted request.
-            turn_persist_cursors().lock().await.remove(&(
-                agent_session_id.0.clone(), turn_thread_id_for_persist.clone(),
-            ));
             let mut user = postturn_context_batch::prompt_row(
                 voice_user_content_for_persist.as_deref().unwrap_or(&prompt),
                 prompt_attribution_for_agent.as_ref(),
@@ -39401,10 +39172,13 @@ async fn run_standalone_turn(
                     // — which the foreground cannot actually verify
                     // is dropped.
                     let skip_synthesized_spawn_only_ack =
-                        should_skip_synthesized_spawn_only_ack_persist(
+should_skip_synthesized_spawn_only_ack_persist(
                             response.synthesized_from_spawn_only,
                             final_assistant.is_some(),
                         );
+                    // Codex round-2/3 P2 on this PR: track the LAST non-empty preamble assistant
+                    // content that lands. When we skip the synthesised ack and a preamble row
+                    // carried content (e.g. self-paced loop says "Starting...
                     // Codex round-2/3 P2 on this PR: track the LAST
                     // non-empty preamble assistant content that lands.
                     // When we skip the synthesised ack and a preamble
@@ -39422,54 +39196,12 @@ async fn run_standalone_turn(
                     // drop the preamble's hint).
                     let mut last_persisted_preamble_assistant: Option<String> = None;
                     let mut skipped_internal_user = false;
-                    // NEW-16 defense-in-depth: per-turn message-index
-                    // cursor. The main fix is the append-only
-                    // `turn_output_log` upstream — but if some edge
-                    // path re-entered this persist loop for the SAME
-                    // `(session, turn)` pair, we MUST NOT double-write
-                    // the same indexed row.
-                    //
-                    // Codex round-3 P1+P2: switched from immediate
-                    // end-of-turn GC to TTL-based opportunistic
-                    // pruning. The entry stays alive long enough for
-                    // any realistic queued re-entry to observe it,
-                    // and stale entries (from abort/panic paths
-                    // where the outer task was cancelled) get
-                    // pruned by subsequent persist activity rather
-                    // than relying on cancellation-safe cleanup.
-                    let persist_cursors = turn_persist_cursors();
-                    let cursor_key = (
-                        agent_session_id.0.clone(),
-                        turn_thread_id_for_persist.clone(),
-                    );
-                    let cursor_already_advanced = {
-                        let mut cursors = persist_cursors.lock().await;
-                        prune_stale_turn_persist_cursors(&mut cursors);
-                        cursors.get(&cursor_key).map(|e| e.next_index).unwrap_or(0)
-                    };
                     for (message_index, message) in response.messages.iter().cloned().enumerate() {
                         if (skip_internal_user_persist || initial_user_persisted)
                             && !skipped_internal_user
                             && message.role == MessageRole::User
                         {
                             skipped_internal_user = true;
-                            continue;
-                        }
-                        // NEW-16 defense-in-depth: skip indexes already
-                        // persisted for this `(session, turn)` pair.
-                        // `cursor_already_advanced` reflects the
-                        // highest-index-already-written + 1 (i.e. the
-                        // NEXT index that needs writing). If the
-                        // current index is below that watermark, an
-                        // earlier invocation already wrote it.
-                        if message_index < cursor_already_advanced {
-                            tracing::debug!(
-                                session = %agent_session_id.0,
-                                turn = %turn_thread_id_for_persist,
-                                message_index,
-                                cursor_already_advanced,
-                                "NEW-16 cursor guard skipped already-persisted message in this turn"
-                            );
                             continue;
                         }
                         // Preserve the first failure and its retry cursor. Later
@@ -39522,30 +39254,6 @@ async fn run_standalone_turn(
                             .await
                         {
                             Ok(seq) => {
-                            // NEW-16: advance the per-turn cursor
-                            // ONLY after the JSONL write succeeded
-                            // (and inside the session lock — note
-                            // that `sessions` is the lock guard, so
-                            // anyone re-entering the persist loop on
-                            // this `(session, turn)` will see the
-                            // updated cursor on their next read).
-                            //
-                            // Codex round-3: timestamp the entry so
-                            // the TTL pruner can evict it.
-                            {
-                                let mut cursors = persist_cursors.lock().await;
-                                let now = std::time::Instant::now();
-                                let entry = cursors.entry(cursor_key.clone()).or_insert(
-                                    TurnPersistCursorEntry {
-                                        next_index: 0,
-                                        last_touched_at: now,
-                                    },
-                                );
-                                if message_index + 1 > entry.next_index {
-                                    entry.next_index = message_index + 1;
-                                }
-                                entry.last_touched_at = now;
-                            }
                             context_batch.record(&saved_for_context, seq);
                             cursor = Some(UiCursor {
                                 stream: agent_session_id.0.clone(),
@@ -39659,44 +39367,11 @@ async fn run_standalone_turn(
                             );
                             final_assistant_persisted = true;
                         } else {
-                            // The `final_assistant` row is the synthesised
-                            // carrier of `response.content`. By
-                            // construction this is an Assistant row (so
-                            // the skip_internal_user_persist branch does
-                            // not apply) and its content equals
-                            // `response.content` (so it is the
-                            // final-assistant carrier).
-                            //
-                            // NEW-16 codex review P1: extend the per-turn
-                            // cursor guard to cover the synthesised final
-                            // assistant row too. Treat it as VIRTUAL
-                            // index `response.messages.len()` — the slot
-                            // immediately past the last log row. If a
-                            // re-entry into this persist block sees the
-                            // cursor advanced to `messages.len() + 1`,
-                            // the final row has already been written and
-                            // the second invocation must skip.
-                            let final_virtual_index = response.messages.len();
-                            let cursor_already_at_final = {
-                                let c = persist_cursors.lock().await;
-                                c.get(&cursor_key).map(|e| e.next_index).unwrap_or(0)
-                                    > final_virtual_index
-                            };
-                            if cursor_already_at_final {
-                                tracing::debug!(
-                                    session = %agent_session_id.0,
-                                    turn = %turn_thread_id_for_persist,
-                                    final_virtual_index,
-                                    "NEW-16 cursor guard skipped already-persisted synthetic \
-                                     final assistant row in this turn"
-                                );
-                                // The final row was committed by an earlier
-                                // invocation. Flip `final_assistant_persisted`
-                                // so downstream signalling (oneshot send)
-                                // sees the same state as the original
-                                // successful path.
-                                final_assistant_persisted = true;
-                            } else if first_persistence_error.is_none() {
+                            // The `final_assistant` row is the synthesised carrier of
+                            // `response.content`. By construction this is an Assistant row (so the
+                            // skip_internal_user_persist branch does not apply) and its content
+                            // equals `response.content` (so it is the final-assistant carrier).
+                            if first_persistence_error.is_none() {
                                 let to_save =
                                     pre_stamp_turn_thread_id(message, &turn_thread_id_for_persist);
                                 let saved_for_context = to_save.clone();
@@ -39708,22 +39383,6 @@ async fn run_standalone_turn(
                                     .await;
                                 match commit {
                                     Ok(seq) => {
-                                    // Advance the cursor past the virtual
-                                    // final-row index so a re-entry skips it.
-                                    {
-                                        let mut c = persist_cursors.lock().await;
-                                        let now = std::time::Instant::now();
-                                        let entry = c.entry(cursor_key.clone()).or_insert(
-                                            TurnPersistCursorEntry {
-                                                next_index: 0,
-                                                last_touched_at: now,
-                                            },
-                                        );
-                                        if final_virtual_index + 1 > entry.next_index {
-                                            entry.next_index = final_virtual_index + 1;
-                                        }
-                                        entry.last_touched_at = now;
-                                    }
                                     context_batch.record(&saved_for_context, seq);
                                     cursor = Some(UiCursor {
                                         stream: agent_session_id.0.clone(),
@@ -39768,20 +39427,6 @@ async fn run_standalone_turn(
                     if let Err(error) = context_batch.finish() {
                         warn!(session = %agent_session_id.0, %error, "failed to persist post-turn context batch snapshot");
                     }
-                    // NEW-16 codex round-3 P1+P2: do NOT GC the
-                    // cursor here AND do NOT GC at the bottom of
-                    // `run_standalone_turn`. The TTL pruner
-                    // (`prune_stale_turn_persist_cursors`) handles
-                    // eviction opportunistically on subsequent
-                    // persist activity. That covers:
-                    //   - queued same-`(session, turn)` re-entry
-                    //     (entry stays alive until TTL expires)
-                    //   - abort/panic paths (outer GC would be
-                    //     skipped on cancellation; TTL evicts
-                    //     anyway)
-                    //   - long-running server map bound (TTL
-                    //     caps memory at "entries created within
-                    //     the last 5 minutes")
                 }
                 // #1158 codex P2 rev3 follow-up: distinguish two
                 // shapes of "empty captured reply":
@@ -41216,7 +40861,7 @@ async fn run_standalone_turn(
     // so this is a safety net that should find an empty buffer. If it ever
     // does not, returning late is still better than dropping the text.
     if let Some(buffer) = steer_buffer.as_ref() {
-        let late = settle_leftover_steers(
+        settle_leftover_steers(
             buffer,
             SteerReturnSink::Live {
                 ws: &ws,
@@ -41227,30 +40872,7 @@ async fn run_standalone_turn(
             interrupt_observed,
         )
         .await;
-        if late > 0 {
-            warn!(
-                session = %session_id.0,
-                turn = %turn_id.0,
-                late,
-                "turn/steer leftovers found AFTER the terminal gate — ordering invariant violated"
-            );
-        }
     }
-
-    // NEW-16 codex round-3 P1+P2: GC moved from here to the
-    // TTL-based opportunistic pruner inside the persist block.
-    // Earlier rounds 1-2 evicted here, but that left two gaps:
-    //   1. A queued same-`(session, turn)` re-entry scheduled
-    //      AFTER this outer task completed would see a cleaned
-    //      cursor and could re-persist (the guard's whole point
-    //      was to prevent that).
-    //   2. Connection-close abort of the OUTER
-    //      `run_standalone_turn` future would skip this GC line
-    //      entirely, leaking entries until process restart.
-    // The TTL pruner solves both: cursor lives long enough for
-    // realistic re-entries, and stale entries get evicted by
-    // subsequent persist activity rather than relying on a
-    // cancellation-safe cleanup path.
 
     // Wave4-A: emit a final `router/status` snapshot adjacent to
     // `turn/completed` so clients see the actual provider that ran
@@ -43930,26 +43552,9 @@ fn autonomy_rpc_notifications(method: &str, result: &Value) -> Vec<UiNotificatio
     notifications
 }
 
-/// Normal production builds keep the genuine wire notifications and compile
-/// no AppUI soak-evidence side effects.
-fn record_autonomy_rpc_evidence(method: &str, result: &Value) -> Vec<UiNotification> {
-    autonomy_rpc_notifications(method, result)
-}
-
-/// M15-F5 (#44), Codex P2: emit the server→client `loop/fired` (or
-/// `session/goal/updated`) notification for a SCHEDULED autonomy fire — a
-/// self-paced / fixed-interval / maintenance loop that fires through the
-/// due-loop scheduler, OR a goal continuation. The manual `loop/fire_now` RPC
-/// is handled by `record_autonomy_rpc_evidence`; scheduled fires never pass
-/// through that RPC path, so without this they produced no `loop/fired`
-/// transcript row or loop-ledger entry. Returns the notification(s) to
-/// dispatch and (when an evidence dir is set) appends the matching
-/// loop/goal-ledger line.
-/// #1977 blocker 8 — build the `monitor/fired` notification for a draining
-/// monitor wake continuation (reason `External("monitor_fired")`), reading the
-/// monitor id / name / event count from the continuation metadata the enqueue
-/// stuffed there. `None` for any other continuation. The capability filter
-/// gates the result to connections that negotiated `coding.monitor_runtime.v1`.
+/// Emit the server→client `loop/fired` (or `session/goal/updated`) notification for a SCHEDULED
+/// autonomy fire — a self-paced / fixed-interval / maintenance loop that fires through the due-loop
+/// scheduler, OR a goal continuation.
 fn monitor_fired_notification(
     session_id: &SessionKey,
     profile_id: &str,
@@ -43987,73 +43592,34 @@ fn monitor_fired_notification(
     }))
 }
 
-fn scheduled_continuation_notifications(
+fn scheduled_loop_fired_notification(
     session_id: &SessionKey,
     profile_id: &str,
     reason: &MasterContinuationReason,
     loop_id: Option<&str>,
-    goal_id: Option<&str>,
-) -> Vec<UiNotification> {
-    let evidence_dir = None::<PathBuf>;
-    scheduled_continuation_to_dir(
-        evidence_dir.as_deref(),
-        session_id,
-        profile_id,
-        reason,
-        loop_id,
-        goal_id,
-    )
-}
-
-/// M15-F5 (#44), Codex P2: directory-parameterised core of
-/// `scheduled_continuation_notifications`. `dir` is `Some` only when an
-/// evidence dir is active (soak); the ledger write is skipped otherwise. Pure
-/// and env-free so it is unit-testable.
-fn scheduled_continuation_to_dir(
-    dir: Option<&Path>,
-    session_id: &SessionKey,
-    profile_id: &str,
-    reason: &MasterContinuationReason,
-    loop_id: Option<&str>,
-    goal_id: Option<&str>,
-) -> Vec<UiNotification> {
+) -> Option<UiNotification> {
     use octos_core::ui_protocol::{LoopFiredEvent, UiLoopFire};
-    let _ = (dir, goal_id);
-    let mut notifications = Vec::new();
-    match reason {
-        MasterContinuationReason::LoopFire => {
-            let Some(loop_id) = loop_id else {
-                return notifications;
-            };
-            notifications.push(UiNotification::LoopFired(LoopFiredEvent {
-                session_id: session_id.clone(),
-                profile_id: Some(profile_id.to_owned()),
-                loop_id: loop_id.to_owned(),
-                loop_state: None,
-                fire: Some(UiLoopFire {
-                    queued: true,
-                    duplicate: Some(false),
-                    continuation_id: None,
-                    dedupe_key: None,
-                    reason: Some("LoopFire".to_owned()),
-                    priority: None,
-                    message: None,
-                    extra: std::collections::BTreeMap::new(),
-                }),
-                ok: Some(true),
-                status: Some("queued".to_owned()),
-            }));
-        }
-        MasterContinuationReason::GoalContinue => {
-            // The goal record snapshot is not in scope at the scheduler drain
-            // site; the goal-ledger `goal_continuation` row + the existing
-            // `session/goal/updated` emitted at goal-set time already satisfy
-            // the verifier's goal-event requirement, so we do not synthesize a
-            // partial `SessionGoalUpdated` here.
-        }
-        _ => {}
+    if !matches!(reason, MasterContinuationReason::LoopFire) {
+        return None;
     }
-    notifications
+    Some(UiNotification::LoopFired(LoopFiredEvent {
+        session_id: session_id.clone(),
+        profile_id: Some(profile_id.to_owned()),
+        loop_id: loop_id?.to_owned(),
+        loop_state: None,
+        fire: Some(UiLoopFire {
+            queued: true,
+            duplicate: Some(false),
+            continuation_id: None,
+            dedupe_key: None,
+            reason: Some("LoopFire".to_owned()),
+            priority: None,
+            message: None,
+            extra: std::collections::BTreeMap::new(),
+        }),
+        ok: Some(true),
+        status: Some("queued".to_owned()),
+    }))
 }
 
 /// CONTRACT: this helper bypasses the typed `UiNotification` ledger
@@ -44062,46 +43628,11 @@ fn scheduled_continuation_to_dir(
 /// set (e.g. `agent/updated`, `agent/output_delta`,
 /// `agent/artifact_updated`, and the other `WsSupervisorEventSink`
 /// surfaces).
-///
-/// Codex #1336 round-3 BLOCKER 1 (defense in depth): the helper now
-/// REFUSES to dispatch a `method` that is envelope-superseded under the
-/// M9-γ cutover gate — even on legacy connections — to make the
-/// envelope-only contract enforceable by construction. Future callers
-/// who reach for a legacy `message/delta` / `tool/started` / `…` send
-/// via the raw helper fail closed with a debug log instead of leaking
-/// a frame past `direct_send_passes_capability_filter`. Use
-/// [`send_notification_ephemeral`] (typed `UiNotification`) +
-/// [`emit_envelope_for_legacy_notification`] for those methods.
 fn send_raw_notification_ephemeral(
     ws: &dyn TurnConnection,
     method: &'static str,
     params: Value,
 ) -> Result<(), SendError> {
-    use octos_core::ui_protocol::methods as ui_methods;
-    // Envelope-superseded legacy methods are off-limits to the raw
-    // helper — they MUST flow through the typed `UiNotification` path
-    // so `send_notification_ephemeral` / `send_notification_durable` /
-    // `send_notification_lifecycle` can apply the per-connection
-    // capability filter AND `emit_envelope_for_legacy_notification`
-    // can publish the canonical envelope dual-emit.
-    if matches!(
-        method,
-        ui_methods::MESSAGE_DELTA
-            | ui_methods::MESSAGE_REASONING_DELTA
-            | ui_methods::TOOL_STARTED
-            | ui_methods::TOOL_PROGRESS
-            | ui_methods::TOOL_COMPLETED
-            | ui_methods::FILE_ATTACHED
-            | ui_methods::TURN_COMPLETED
-    ) {
-        tracing::error!(
-            target: "octos::ui_protocol::ws",
-            method = %method,
-            "send_raw_notification_ephemeral refused: envelope-superseded method must use \
-             send_notification_ephemeral + emit_envelope_for_legacy_notification"
-        );
-        return Err(SendError::BackpressureDrop);
-    }
     let notification = octos_core::ui_protocol::RpcNotification::new(method, params);
     let frame = frame_for(&notification).ok_or(SendError::BackpressureDrop)?;
     ws.send_ephemeral(frame, method)
