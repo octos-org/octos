@@ -447,11 +447,15 @@ pub(crate) fn append_monitor_note(
 /// `cap` bytes (a larger batch is renamed aside as `.oversize` so the channel
 /// never wedges), then delete the archive. `warn_as` names the channel in a
 /// warning when the lock or the archive rename fails; `None` stays silent.
+/// `consumed_marker`, when given, is deleted after a successful read while the
+/// exclusive lock is still held, so a concurrent appender's fresh marker
+/// (written under the same lock) is never removed by this consumer.
 fn take_notes_archive(
     note_path: &std::path::Path,
     lock_path: &std::path::Path,
     cap: u64,
     warn_as: Option<&str>,
+    consumed_marker: Option<&std::path::Path>,
 ) -> Option<String> {
     #[cfg(unix)]
     {
@@ -548,6 +552,9 @@ fn take_notes_archive(
     }
     let body = String::from_utf8_lossy(&buf).into_owned();
     let _ = std::fs::remove_file(&archive_path);
+    if let Some(marker) = consumed_marker {
+        let _ = std::fs::remove_file(marker);
+    }
     Some(body)
 }
 
@@ -562,7 +569,7 @@ pub(crate) fn read_and_clear_monitor_notes(
     session_id: &str,
 ) -> Option<String> {
     let (note_path, lock_path) = monitor_notes_paths(data_dir, session_id);
-    let body = take_notes_archive(&note_path, &lock_path, MONITOR_NOTES_READ_CAP, None)?;
+    let body = take_notes_archive(&note_path, &lock_path, MONITOR_NOTES_READ_CAP, None, None)?;
     if body.trim().is_empty() {
         return None;
     }
@@ -624,15 +631,17 @@ pub(crate) fn read_and_clear_reviewer_notes(
     session_id: &str,
 ) -> Option<ConsumedSteer> {
     let (note_path, lock_path) = reviewer_notes_paths(data_dir, session_id);
+    // Consumed: the cross-process wake marker is removed too (under the
+    // same lock), so the drain sweep stops re-arming this batch
+    // (外环 首航第二回合 整改).
+    let marker = note_path.with_extension("reviewer-session");
     let body = take_notes_archive(
         &note_path,
         &lock_path,
         REVIEWER_NOTES_READ_CAP,
         Some("reviewer-notes"),
+        Some(&marker),
     )?;
-    // Consumed: remove the cross-process wake marker too, so the drain
-    // sweep stops re-arming this batch (外环 首航第二回合 整改).
-    let _ = std::fs::remove_file(note_path.with_extension("reviewer-session"));
     if body.trim().is_empty() {
         return None;
     }
