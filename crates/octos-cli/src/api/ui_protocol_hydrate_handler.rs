@@ -77,7 +77,8 @@ async fn handle_session_hydrate(
         }
         // Body-only pages retain the original resume point and need no event replay.
         ledger
-            .replay_after_with_head(&params.session_id, None)
+            .replay_after_with_head_async(params.session_id.clone(), None)
+            .await
             .and_then(|(events, head)| {
                 if cursor.snapshot.seq > head {
                     return Err(RpcError::cursor_invalid(
@@ -87,7 +88,9 @@ async fn handle_session_hydrate(
                 Ok((events, cursor.snapshot.clone()))
             })
     } else {
-        ledger.snapshot_with_cursor(&params.session_id, params.after.as_ref())
+        ledger
+            .snapshot_with_cursor_async(params.session_id.clone(), params.after.clone())
+            .await
     };
     let (mut replayed, head_cursor) = match snapshot {
         Ok(snapshot) => snapshot,

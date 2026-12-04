@@ -182,11 +182,11 @@ impl UiProtocolLedger {
         }
     }
     fn repair_session_tail(&self, key: &SessionKey, dir: &Path) -> std::io::Result<()> {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         self.check_recovery_latch(key)
             .map_err(std::io::Error::other)?;
-        if let Some(session) = inner.sessions.get(key) {
-            check_session_available(key, session).map_err(std::io::Error::other)?;
+        if let Some(shard) = self.get_shard(key) {
+            let guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+            check_session_available(key, &guard.ledger).map_err(std::io::Error::other)?;
             return Ok(());
         }
         repair_latest_log(key, dir).map(|_| ())

@@ -572,12 +572,44 @@ impl SessionLedger {
     }
 }
 
+/// Per-session shard owned behind its own mutex so disk appends, log
+/// rotations, snapshots, and thread watermarks on session A never stall
+/// session B.
+struct SessionShard {
+    ledger: SessionLedger,
+    /// UPCR-2026-014 M9-γ ThreadSeqAllocator + hard-barrier state per
+    /// `thread_id` within this session.
+    thread_seq: HashMap<String, ThreadSeqState>,
+    /// A failed write-ahead allocation must not become a successful retry
+    /// in the same process. Restart reconciles the persisted intent and log.
+    failed_projections: HashMap<String, String>,
+}
+
+impl SessionShard {
+    fn new() -> Self {
+        Self {
+            ledger: SessionLedger::new(),
+            thread_seq: HashMap::new(),
+            failed_projections: HashMap::new(),
+        }
+    }
+}
+
 // ---------- Ledger ----------
 
 pub(crate) struct UiProtocolLedger {
     pub(super) notifications: Arc<super::notification_events::NotificationEvents>,
     config: LedgerConfig,
+    /// Lightweight session directory, LRU order, and aggregate counters.
+    /// NEVER held across disk I/O or while locking any [`SessionShard`].
     inner: Mutex<LedgerInner>,
+    /// Per-session live broadcast senders. Leaf lock (never acquires any
+    /// other lock while held; never held across disk I/O).
+    subscribers: Mutex<HashMap<SessionKey, broadcast::Sender<LedgeredUiProtocolEvent>>>,
+    /// Weak-referenced per-session locks serializing concurrent first-touch
+    /// cold recovery / tail repair of the same session without blocking other
+    /// sessions.
+    cold_io_locks: Mutex<HashMap<SessionKey, std::sync::Weak<Mutex<()>>>>,
     /// Per-project (`appui.sessions_in_cwd`) storage scopes, keyed by the
     /// WIRE session id (`SessionKey.0`). When a session's transcript store is
     /// relocated to `<cwd>/.octos/<profile>` the API layer registers a scope
@@ -636,26 +668,9 @@ struct SessionIndexEntry {
 }
 
 struct LedgerInner {
-    sessions: HashMap<SessionKey, SessionLedger>,
+    sessions: HashMap<SessionKey, Arc<Mutex<SessionShard>>>,
     /// LRU order: front is most-recently-touched, back is least.
     lru: VecDeque<SessionKey>,
-    /// Per-session live broadcast senders. Lazily created the first time a
-    /// connection calls [`UiProtocolLedger::subscribe`]. Each subsequent
-    /// `append_*` fans the persisted event out to all live receivers. The
-    /// channel is bounded — slow consumers see `Lagged(_)` and should fall
-    /// back to cursor replay rather than block the producer.
-    subscribers: HashMap<SessionKey, broadcast::Sender<LedgeredUiProtocolEvent>>,
-    /// UPCR-2026-014 M9-γ ThreadSeqAllocator + hard-barrier state per
-    /// `(SessionKey, thread_id)` for the canonical projection envelope.
-    /// `next_seq` is the next `seq: u64` to issue (1-based, strictly
-    /// monotonic within the thread). `completed` flips to `true` the
-    /// first time a `Payload::TurnCompleted` envelope is emitted; any
-    /// further envelope on the same thread is DROPPED at the live emit
-    /// site and counted in `octos_projection_post_completion_drop_total`.
-    thread_seq: HashMap<(SessionKey, String), ThreadSeqState>,
-    /// A failed write-ahead allocation must not become a successful retry
-    /// in the same process. Restart reconciles the persisted intent and log.
-    failed_projections: HashMap<(SessionKey, String), String>,
     /// Process-lifetime aggregate counters.
     evicted_count: u64,
     dropped_count: u64,
@@ -718,14 +733,10 @@ fn update_native_assistant_owner(
 /// Compatibility only for older, uncorrelated v1 producers. A completely
 /// silent/new producer has no assistant owner yet; do not invent a dangling
 /// `assistant:1` identity merely because a tool attached a file.
-fn legacy_attachment_owner(
-    inner: &LedgerInner,
-    session: &SessionKey,
-    thread: &str,
-) -> Option<String> {
+fn legacy_attachment_owner(shard: &SessionShard, thread: &str) -> Option<String> {
     let mut index = 0_u64;
     let mut open = false;
-    for entry in inner.sessions.get(session)?.entries.iter() {
+    for entry in shard.ledger.entries.iter() {
         let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(event)) = &entry.event
         else {
             continue;
@@ -784,6 +795,7 @@ struct AppendLockedOutcome {
     cursor: UiCursor,
     stamped: UiProtocolLedgerEvent,
     on_disk_delta: i64,
+    dropped_now: u64,
     external_prompt: bool,
 }
 
@@ -887,9 +899,6 @@ impl LedgerInner {
         Self {
             sessions: HashMap::new(),
             lru: VecDeque::new(),
-            subscribers: HashMap::new(),
-            thread_seq: HashMap::new(),
-            failed_projections: HashMap::new(),
             evicted_count: 0,
             dropped_count: 0,
             on_disk_bytes: 0,
@@ -902,9 +911,32 @@ impl LedgerInner {
         }
         self.lru.push_front(session_id.clone());
     }
+}
 
-    fn in_memory_bytes(&self) -> usize {
-        self.sessions.values().map(|s| s.in_memory_bytes).sum()
+static LEDGER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Terminal and approval boundary events require `sync_data()` durability on
+/// disk so a power loss never drops turn completion or approval decisions,
+/// while high-frequency streaming deltas remain page-cache buffered.
+fn is_durable_barrier_event(event: &UiProtocolLedgerEvent) -> bool {
+    match event {
+        UiProtocolLedgerEvent::Notification(notification) => match notification {
+            UiNotification::TurnCompleted(_)
+            | UiNotification::TurnError(_)
+            | UiNotification::TurnSpawnComplete(_)
+            | UiNotification::ApprovalRequested(_)
+            | UiNotification::ApprovalAutoResolved(_)
+            | UiNotification::ApprovalDecided(_)
+            | UiNotification::ApprovalCancelled(_)
+            | UiNotification::UserQuestionRequested(_)
+            | UiNotification::UserQuestionCancelled(_) => true,
+            UiNotification::EnvelopeV2(ev) => matches!(
+                ev.envelope.payload,
+                PayloadV2::TurnTerminal { .. } | PayloadV2::BackgroundChildCompleted { .. }
+            ),
+            _ => false,
+        },
+        UiProtocolLedgerEvent::Progress(_) => false,
     }
 }
 
@@ -930,6 +962,8 @@ impl UiProtocolLedger {
             config,
             notifications: Default::default(),
             inner: Mutex::new(LedgerInner::new()),
+            subscribers: Mutex::new(HashMap::new()),
+            cold_io_locks: Mutex::new(HashMap::new()),
             scopes: Mutex::new(HashMap::new()),
             index: Mutex::new(HashMap::new()),
             index_scan_failed: std::sync::atomic::AtomicBool::new(false),
@@ -937,6 +971,86 @@ impl UiProtocolLedger {
             lazy_replays: std::sync::atomic::AtomicUsize::new(0),
             recovered_session_ids: Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    fn get_shard(&self, session_id: &SessionKey) -> Option<Arc<Mutex<SessionShard>>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(session_id)
+            .cloned()
+    }
+
+    /// Look up or insert a session shard without ever nesting `self.inner`
+    /// with any `SessionShard` lock. If inserting crosses `active_session_cap`,
+    /// the LRU victim is detached under `self.inner`, then finalized after
+    /// releasing `self.inner`.
+    fn get_or_create_shard(&self, session_id: &SessionKey) -> Arc<Mutex<SessionShard>> {
+        let (shard, evicted) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = inner.sessions.get(session_id) {
+                return Arc::clone(existing);
+            }
+            let evicted = if inner.sessions.len() >= self.config.active_session_cap {
+                inner.lru.pop_back().and_then(|victim| {
+                    inner.sessions.remove(&victim).map(|shard| {
+                        inner.evicted_count = inner.evicted_count.saturating_add(1);
+                        (victim, shard)
+                    })
+                })
+            } else {
+                None
+            };
+            let created = Arc::new(Mutex::new(SessionShard::new()));
+            inner
+                .sessions
+                .insert(session_id.clone(), Arc::clone(&created));
+            (created, evicted)
+        };
+        if let Some((victim, victim_shard)) = evicted {
+            let guard = victim_shard.lock().unwrap_or_else(|p| p.into_inner());
+            self.preserve_write_failure(&victim, &guard.ledger);
+            info!(
+                target = "octos::ledger",
+                session_id = %victim.0,
+                cause = "lru_cap",
+                evicted_in_memory_bytes = guard.ledger.in_memory_bytes,
+                "ledger evicted session from in-memory cache"
+            );
+        }
+        shard
+    }
+
+    fn cold_io_lock_for(&self, session_id: &SessionKey) -> Arc<Mutex<()>> {
+        let mut map = self.cold_io_locks.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() > 64 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        if let Some(existing) = map.get(session_id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(Mutex::new(()));
+        map.insert(session_id.clone(), Arc::downgrade(&created));
+        created
+    }
+
+    fn touch_lru(&self, session_id: &SessionKey) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .touch_lru(session_id);
+    }
+
+    fn record_write_metrics(&self, session_id: &SessionKey, on_disk_delta: i64, dropped_now: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if on_disk_delta >= 0 {
+            inner.on_disk_bytes = inner.on_disk_bytes.saturating_add(on_disk_delta as u64);
+        } else {
+            inner.on_disk_bytes = inner.on_disk_bytes.saturating_sub((-on_disk_delta) as u64);
+        }
+        inner.dropped_count = inner.dropped_count.saturating_add(dropped_now);
+        inner.touch_lru(session_id);
     }
 
     /// Register (or clear, with `None`) the per-project storage scope for a
@@ -1086,16 +1200,21 @@ impl UiProtocolLedger {
     /// not collapse the last case into Absent.
     fn ensure_session_loaded(&self, storage_id: &SessionKey) -> Result<bool, LedgerError> {
         self.check_recovery_latch(storage_id)?;
-        {
-            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(session) = inner.sessions.get(storage_id) {
-                check_session_available(storage_id, session)?;
-                return Ok(true);
-            }
+        if let Some(shard) = self.get_shard(storage_id) {
+            let guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+            check_session_available(storage_id, &guard.ledger)?;
+            return Ok(true);
         }
         let Some(data_dir) = self.config.data_dir.as_ref() else {
             return Ok(false);
         };
+        let cold_lock = self.cold_io_lock_for(storage_id);
+        let cold_guard = cold_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(shard) = self.get_shard(storage_id) {
+            let guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+            check_session_available(storage_id, &guard.ledger)?;
+            return Ok(true);
+        }
         if self
             .index_scan_failed
             .load(std::sync::atomic::Ordering::Acquire)
@@ -1193,33 +1312,26 @@ impl UiProtocolLedger {
         self.clear_read_failure(storage_id);
         let total_disk_bytes = snapshot.total_disk_bytes;
         let replayed_events = snapshot.retained_entries.len();
+        let shard = self.get_or_create_shard(storage_id);
         let mut hydrated_now = false;
+        let mut added_disk_bytes = 0u64;
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if !inner.sessions.contains_key(storage_id)
-                && inner.sessions.len() >= self.config.active_session_cap
-            {
-                self.evict_lru_locked(&mut inner);
-            }
-            let session = inner
-                .sessions
-                .entry(storage_id.clone())
-                .or_insert_with(SessionLedger::new);
-            check_session_available(storage_id, session)?;
+            let mut guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+            check_session_available(storage_id, &guard.ledger)?;
             self.check_recovery_latch(storage_id)?;
             // Stale-live guard (same rule as `snapshot_with_cursor` /
             // `replay_after_from_disk_with_head`): an append that landed
             // while we were reading disk made the ring newer than our
             // snapshot — never roll it back.
-            if session.next_seq <= snapshot.head_seq {
-                if session.next_seq == 0 && session.entries.is_empty() {
+            if guard.ledger.next_seq <= snapshot.head_seq {
+                if guard.ledger.next_seq == 0 && guard.ledger.entries.is_empty() {
                     hydrated_now = true;
                 }
-                hydrate_session_from_snapshot(session, snapshot);
-                inner.on_disk_bytes = inner.on_disk_bytes.saturating_add(total_disk_bytes);
+                hydrate_session_from_snapshot(&mut guard.ledger, snapshot);
+                added_disk_bytes = total_disk_bytes;
             }
-            inner.touch_lru(storage_id);
         }
+        self.record_write_metrics(storage_id, added_disk_bytes as i64, 0);
         if hydrated_now {
             #[cfg(test)]
             self.lazy_replays
@@ -1230,25 +1342,24 @@ impl UiProtocolLedger {
             // Best-effort, same discipline as the append-cadence path: a
             // failed write never breaks recovery.
             if needs_bootstrap_snapshot {
-                let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(session) = inner.sessions.get(storage_id) {
-                    if let Err(error) = self.write_session_snapshot_locked(storage_id, session) {
-                        warn!(
-                            target = "octos::ledger",
-                            ?error,
-                            session_id = %storage_id.0,
-                            "failed to write bootstrap snapshot after full replay"
-                        );
-                    } else {
-                        debug!(
-                            target = "octos::ledger",
-                            session_id = %storage_id.0,
-                            "bootstrap snapshot written after full replay"
-                        );
-                    }
+                let guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(error) = self.write_session_snapshot_locked(storage_id, &guard.ledger) {
+                    warn!(
+                        target = "octos::ledger",
+                        ?error,
+                        session_id = %storage_id.0,
+                        "failed to write bootstrap snapshot after full replay"
+                    );
+                } else {
+                    debug!(
+                        target = "octos::ledger",
+                        session_id = %storage_id.0,
+                        "bootstrap snapshot written after full replay"
+                    );
                 }
             }
         }
+        drop(cold_guard);
         if hydrated_now && !reconciled {
             // The process that wrote these events is gone; rows it left
             // non-terminal will never terminate on their own.
@@ -1293,11 +1404,12 @@ impl UiProtocolLedger {
     /// replay as terminal on the next boot.
     fn reconcile_orphaned_rows(&self, session_id: &SessionKey) -> Result<usize, LedgerError> {
         let events: Vec<LedgeredUiProtocolEvent> = {
-            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(session) = inner.sessions.get(session_id) else {
+            let Some(shard) = self.get_shard(session_id) else {
                 return Ok(0);
             };
-            session
+            let guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .ledger
                 .entries
                 .iter()
                 .map(|entry| LedgeredUiProtocolEvent {
@@ -1439,6 +1551,8 @@ impl UiProtocolLedger {
         // never by the bare seq value.
         from_beginning_hydrate: bool,
     ) -> std::io::Result<Option<DiskSessionSnapshot>> {
+        #[cfg(test)]
+        notify_disk_read_hook(session_id);
         match validate_session_directory(session_dir, session_id) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1725,7 +1839,7 @@ impl UiProtocolLedger {
                     });
                 }
 
-                let bytes = approx_event_bytes(&record.event);
+                let bytes = line_bytes.len();
                 retained_entries.push_back(LedgerEntry {
                     seq: record.seq,
                     event: record.event,
@@ -1788,9 +1902,12 @@ impl UiProtocolLedger {
         question_id: &octos_core::ui_protocol::QuestionId,
     ) {
         let storage_id = self.storage_session_id(session_id);
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(session) = inner.sessions.get_mut(&storage_id) {
-            session.external_prompts.remove(&question_id.0.to_string());
+        if let Some(shard) = self.get_shard(&storage_id) {
+            let mut guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .ledger
+                .external_prompts
+                .remove(&question_id.0.to_string());
         }
     }
 
@@ -1869,14 +1986,15 @@ impl UiProtocolLedger {
         let session_id_clone = session_id.clone();
         let storage_id = self.storage_session_id(session_id);
         let preload_snapshot = self.snapshot_if_session_absent(&storage_id)?;
-        let cursor;
-        let stamped;
+        let shard = self.get_or_create_shard(&storage_id);
+        let preloaded_thread =
+            self.preload_thread_seq_state_if_absent(&storage_id, &shard, &thread_id)?;
         let on_disk_delta;
+        let dropped_now;
         let ledgered;
-        let broadcast_sender;
         let recorded_at = chrono::Utc::now();
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = shard.lock().unwrap_or_else(|p| p.into_inner());
             let is_terminal = matches!(
                 &payload,
                 PayloadV2::TurnTerminal { .. } | PayloadV2::BackgroundChildCompleted { .. }
@@ -1885,11 +2003,12 @@ impl UiProtocolLedger {
                 &storage_id,
                 &thread_id,
                 is_terminal,
-                &mut inner,
+                preloaded_thread,
+                &mut guard,
             ) {
                 Ok(seq) => seq,
                 Err(ProjectionSeqAllocationError::PostCompletion(kind)) => {
-                    drop(inner);
+                    drop(guard);
                     metrics::counter!(
                         "octos_projection_post_completion_drop_total",
                         "kind" => kind,
@@ -1931,17 +2050,15 @@ impl UiProtocolLedger {
             let append_outcome = self.append_locked(
                 &storage_id,
                 event,
-                None,
                 recorded_at,
                 preload_snapshot,
-                &mut inner,
+                None,
+                &mut guard,
             )?;
-            cursor = append_outcome.cursor;
-            stamped = append_outcome.stamped;
+            let cursor = append_outcome.cursor;
+            let stamped = append_outcome.stamped;
             if let Some(identity) = assistant_identity
-                && let Some(state) = inner
-                    .thread_seq
-                    .get_mut(&(storage_id.clone(), thread_id.clone()))
+                && let Some(state) = guard.thread_seq.get_mut(&thread_id)
                 && update_native_assistant_owner(state, &thread_id, identity)
             {
                 state.assistant_owner_seq = Some(seq);
@@ -1956,26 +2073,29 @@ impl UiProtocolLedger {
                 }
             }
             on_disk_delta = append_outcome.on_disk_delta;
+            dropped_now = append_outcome.dropped_now;
             ledgered = LedgeredUiProtocolEvent {
-                cursor: cursor.clone(),
-                event: stamped.clone(),
+                cursor,
+                event: stamped,
                 recorded_at: Some(recorded_at),
                 from_connection: None,
                 external_prompt: append_outcome.external_prompt,
             };
 
-            if on_disk_delta >= 0 {
-                inner.on_disk_bytes = inner.on_disk_bytes.saturating_add(on_disk_delta as u64);
-            } else {
-                inner.on_disk_bytes = inner.on_disk_bytes.saturating_sub((-on_disk_delta) as u64);
-            }
-            inner.touch_lru(&storage_id);
-            broadcast_sender = inner.subscribers.get(&session_id_clone).cloned();
+            // Fan out while holding ONLY this session's shard lock so concurrent
+            // emitters on the same session preserve broadcast order while sibling
+            // sessions never block.
+            let broadcast_sender = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&session_id_clone)
+                .cloned();
             if let Some(sender) = broadcast_sender.as_ref() {
                 let _ = sender.send(ledgered.clone());
             }
         }
-        let _ = broadcast_sender;
+        self.record_write_metrics(&storage_id, on_disk_delta, dropped_now);
         Ok(Some(ledgered))
     }
 
@@ -2013,17 +2133,18 @@ impl UiProtocolLedger {
                 "session unavailable while deriving projection ordinal; using resident entries only"
             );
         }
-        let inner = self
-            .inner
+        let Some(shard) = self.get_shard(&storage_id) else {
+            return 1;
+        };
+        let guard = shard
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut segment_index = 0_u64;
         let mut assistant_phase_open = false;
-        for entry in inner
-            .sessions
-            .get(&storage_id)
-            .into_iter()
-            .flat_map(|state| state.entries.iter())
+        for entry in guard
+            .ledger
+            .entries
+            .iter()
             .filter(|entry| entry.seq < before_cursor_seq)
         {
             let phase = match &entry.event {
@@ -2095,15 +2216,16 @@ impl UiProtocolLedger {
         before_cursor_seq: u64,
     ) -> u64 {
         let storage_id = self.storage_session_id(session_id);
-        let inner = self
-            .inner
+        let Some(shard) = self.get_shard(&storage_id) else {
+            return 1;
+        };
+        let guard = shard
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entries = inner
-            .sessions
-            .get(&storage_id)
-            .into_iter()
-            .flat_map(|state| state.entries.iter())
+        let entries = guard
+            .ledger
+            .entries
+            .iter()
             .filter(|entry| entry.seq < before_cursor_seq)
             .collect::<Vec<_>>();
 
@@ -2181,68 +2303,83 @@ impl UiProtocolLedger {
         before_cursor_seq: u64,
     ) -> bool {
         let storage_id = self.storage_session_id(session_id);
-        let inner = self
-            .inner
+        let Some(shard) = self.get_shard(&storage_id) else {
+            return false;
+        };
+        let guard = shard
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner
-            .sessions
-            .get(&storage_id)
-            .into_iter()
-            .flat_map(|state| state.entries.iter())
-            .any(|entry| match &entry.event {
-                UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) => {
-                    entry.seq < before_cursor_seq
-                        && matches!(
-                            &envelope.envelope.payload,
-                            PayloadV2::BackgroundChildCompleted {
-                                parent_turn_id: child_parent_turn_id,
-                                ..
-                            } if child_parent_turn_id == parent_turn_id
-                        )
-                }
-                UiProtocolLedgerEvent::Notification(UiNotification::TurnSpawnComplete(spawn)) => {
-                    entry.seq < before_cursor_seq
-                        && spawn.turn_id.as_ref().map(|turn_id| turn_id.0.to_string())
-                            == Some(parent_turn_id.to_owned())
-                }
-                _ => false,
-            })
+        guard.ledger.entries.iter().any(|entry| match &entry.event {
+            UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) => {
+                entry.seq < before_cursor_seq
+                    && matches!(
+                        &envelope.envelope.payload,
+                        PayloadV2::BackgroundChildCompleted {
+                            parent_turn_id: child_parent_turn_id,
+                            ..
+                        } if child_parent_turn_id == parent_turn_id
+                    )
+            }
+            UiProtocolLedgerEvent::Notification(UiNotification::TurnSpawnComplete(spawn)) => {
+                entry.seq < before_cursor_seq
+                    && spawn.turn_id.as_ref().map(|turn_id| turn_id.0.to_string())
+                        == Some(parent_turn_id.to_owned())
+            }
+            _ => false,
+        })
+    }
+
+    /// Pre-load durable per-thread watermark + assistant-owner reconciliation
+    /// OUTSIDE both `self.inner` and `SessionShard` locks when the thread is
+    /// not yet cached on `shard`.
+    fn preload_thread_seq_state_if_absent(
+        &self,
+        session_id: &SessionKey,
+        shard: &Arc<Mutex<SessionShard>>,
+        thread_id: &str,
+    ) -> Result<Option<ThreadSeqState>, LedgerError> {
+        if self.config.data_dir.is_none() {
+            return Ok(None);
+        }
+        {
+            let guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.thread_seq.contains_key(thread_id) {
+                return Ok(None);
+            }
+        }
+        let mut state = self
+            .read_thread_watermark(session_id, thread_id)?
+            .unwrap_or_default();
+        self.reconcile_durable_assistant_owner(session_id, thread_id, &mut state)?;
+        Ok(Some(state))
     }
 
     /// Per-thread envelope seq allocator with hard-barrier check.
     ///
-    /// Codex #1336 round-2 BLOCKER 2: now takes `&mut LedgerInner` so
-    /// the caller holds the mutex across both seq allocation AND the
-    /// subsequent ledger append. Returns `Ok(seq)` on success;
-    /// `Err(metric_kind)` when the hard barrier dropped the emit.
-    ///
-    /// The first emit for a `(session, thread)` pair after process
-    /// restart scans the durable ledger for existing envelopes matching
-    /// this thread and resumes from `max(seq) + 1` — daemon restart
-    /// MUST NOT reissue `seq=1` for a thread the client already saw.
+    /// Codex #1336 round-2 BLOCKER 2: takes `&mut SessionShard` so the caller
+    /// holds this session's shard mutex across both seq allocation AND the
+    /// subsequent ledger append without blocking sibling sessions. Returns
+    /// `Ok(seq)` on success; `Err(metric_kind)` when the hard barrier dropped
+    /// the emit.
     fn allocate_projection_seq_locked(
         &self,
         session_id: &SessionKey,
         thread_id: &str,
         is_terminal: bool,
-        inner: &mut LedgerInner,
+        preloaded: Option<ThreadSeqState>,
+        shard: &mut SessionShard,
     ) -> Result<u64, ProjectionSeqAllocationError> {
-        let key = (session_id.clone(), thread_id.to_owned());
-        let needs_recovery = !inner.thread_seq.contains_key(&key);
-        if needs_recovery {
-            // Codex #1336 round-2 BLOCKER 3: recovery now consults the
-            // persistent per-thread high-watermark before falling back
-            // to scanning the in-memory ring. The in-memory ring may
-            // be empty if the session was LRU-evicted or the retained
-            // window aged out the relevant envelopes; the watermark
-            // file preserves max-seq + completion state independently.
-            let recovered = self
-                .recover_thread_seq_state(session_id, thread_id, inner)
-                .map_err(ProjectionSeqAllocationError::Unavailable)?;
-            inner.thread_seq.insert(key.clone(), recovered);
+        let key = thread_id.to_owned();
+        if !shard.thread_seq.contains_key(&key) {
+            let recovered = match preloaded {
+                Some(state) => state,
+                None => self
+                    .recover_thread_seq_state(session_id, thread_id, &shard.ledger)
+                    .map_err(ProjectionSeqAllocationError::Unavailable)?,
+            };
+            shard.thread_seq.insert(key.clone(), recovered);
         }
-        if let Some(reason) = inner.failed_projections.get(&key) {
+        if let Some(reason) = shard.failed_projections.get(&key) {
             return Err(ProjectionSeqAllocationError::Unavailable(LedgerError::new(
                 "persist_thread_watermark",
                 session_id,
@@ -2250,7 +2387,7 @@ impl UiProtocolLedger {
                 std::io::Error::other(reason.clone()),
             )));
         }
-        let state = inner
+        let state = shard
             .thread_seq
             .get_mut(&key)
             .expect("thread_seq entry inserted above");
@@ -2275,7 +2412,7 @@ impl UiProtocolLedger {
         // Persist the allocation intent before the log. A failure rejects
         // the emit instead of leaving a durable row without its high-watermark.
         if let Err(error) = self.persist_thread_watermark_locked(session_id, thread_id, state) {
-            inner.failed_projections.insert(key, error.to_string());
+            shard.failed_projections.insert(key, error.to_string());
             return Err(ProjectionSeqAllocationError::Unavailable(error));
         }
         Ok(seq)
@@ -2290,7 +2427,7 @@ impl UiProtocolLedger {
         &self,
         session_id: &SessionKey,
         thread_id: &str,
-        inner: &LedgerInner,
+        session_state: &SessionLedger,
     ) -> Result<ThreadSeqState, LedgerError> {
         let mut state = self
             .read_thread_watermark(session_id, thread_id)?
@@ -2299,9 +2436,6 @@ impl UiProtocolLedger {
             self.reconcile_durable_assistant_owner(session_id, thread_id, &mut state)?;
             return Ok(state);
         }
-        let Some(session_state) = inner.sessions.get(session_id) else {
-            return Ok(state);
-        };
         for entry in &session_state.entries {
             if let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(ev)) =
                 &entry.event
@@ -2486,17 +2620,29 @@ impl UiProtocolLedger {
                 std::io::Error::other(error),
             )
         })?;
-        let tmp = dir.join(format!("{safe_name}.json.tmp"));
-        fs::write(&tmp, &json)
-            .and_then(|_| fs::rename(&tmp, &path))
-            .map_err(|error| {
-                LedgerError::new(
-                    "persist_thread_watermark",
-                    session_id,
-                    Some(state.next_seq),
-                    error,
-                )
-            })?;
+        let tmp = dir.join(format!(
+            "{safe_name}.json.tmp.{}.{}",
+            std::process::id(),
+            LEDGER_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            file.write_all(&json)?;
+            if state.completed {
+                file.sync_data()?;
+            }
+            drop(file);
+            fs::rename(&tmp, &path)
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(LedgerError::new(
+                "persist_thread_watermark",
+                session_id,
+                Some(state.next_seq),
+                error,
+            ));
+        }
         Ok(())
     }
 
@@ -2594,32 +2740,40 @@ impl UiProtocolLedger {
         event.stamp_topic_from_session();
         let session_id = event.session_id().clone();
         let preload_snapshot = self.snapshot_if_session_absent(&storage_id)?;
+        let shard = self.get_or_create_shard(&storage_id);
+        let preloaded_thread =
+            if let UiProtocolLedgerEvent::Notification(UiNotification::FileAttached(file)) = &event
+                && file.attachment_owner.is_none()
+            {
+                let thread = file.turn_id.0.to_string();
+                self.preload_thread_seq_state_if_absent(&storage_id, &shard, &thread)?
+                    .map(|state| (thread, state))
+            } else {
+                None
+            };
         let cursor;
         let stamped;
         let on_disk_delta;
+        let dropped_now;
         let external_prompt;
         let recorded_at = chrono::Utc::now();
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = shard.lock().unwrap_or_else(|p| p.into_inner());
             let outcome = self.append_locked(
                 &storage_id,
                 event,
-                None,
                 recorded_at,
                 preload_snapshot,
-                &mut inner,
+                preloaded_thread,
+                &mut guard,
             )?;
             cursor = outcome.cursor;
             stamped = outcome.stamped;
             on_disk_delta = outcome.on_disk_delta;
+            dropped_now = outcome.dropped_now;
             external_prompt = outcome.external_prompt;
-            if on_disk_delta >= 0 {
-                inner.on_disk_bytes = inner.on_disk_bytes.saturating_add(on_disk_delta as u64);
-            } else {
-                inner.on_disk_bytes = inner.on_disk_bytes.saturating_sub((-on_disk_delta) as u64);
-            }
-            inner.touch_lru(&storage_id);
         }
+        self.record_write_metrics(&storage_id, on_disk_delta, dropped_now);
 
         let ledgered = LedgeredUiProtocolEvent {
             cursor,
@@ -2632,34 +2786,16 @@ impl UiProtocolLedger {
         Ok(ledgered)
     }
 
-    /// Locked half of [`append`] — does the LRU + cursor + disk-write +
-    /// in-memory ring-push under an existing `&mut LedgerInner` lock.
-    /// Codex #1336 round-2 BLOCKER 2: extracted so [`emit_envelope_inner`]
-    /// can run seq-allocation AND ledger append in a SINGLE critical
-    /// section, eliminating the interleaving window where two concurrent
-    /// emits could publish out-of-order on the broadcast channel.
-    ///
-    /// Caller is responsible for updating `inner.on_disk_bytes` from the
-    /// returned signed delta and for invoking `touch_lru(session_id)`
-    /// — both pieces sit OUTSIDE this helper because the borrow checker
-    /// won't let us hold `&mut session` and call `inner.touch_lru`
-    /// simultaneously, and matching `append`'s old order keeps the
-    /// behaviour identical.
-    ///
-    /// `_from_connection` is intentionally unused here — the
-    /// `from_connection` tag is set on the wrapper [`LedgeredUiProtocolEvent`]
-    /// AFTER the lock is released. We accept it on the signature so the
-    /// call site can document intent (the new envelope path always
-    /// passes `None`; legacy `try_append_notification_from` paths still wrap
-    /// the wire-tagged ledgered event manually).
+    /// Locked half of [`append`] — does cursor assignment, disk-write, and
+    /// in-memory ring-push under THIS session's `&mut SessionShard` lock.
     fn append_locked(
         &self,
         session_id: &SessionKey,
         mut event: UiProtocolLedgerEvent,
-        _from_connection: Option<ConnectionId>,
         recorded_at: chrono::DateTime<chrono::Utc>,
         preload_snapshot: Option<DiskSessionSnapshot>,
-        inner: &mut LedgerInner,
+        preloaded_thread: Option<(String, ThreadSeqState)>,
+        shard: &mut SessionShard,
     ) -> Result<AppendLockedOutcome, LedgerError> {
         self.check_recovery_latch(session_id)?;
         // `event.stamp_topic_from_session` is idempotent — `append`
@@ -2678,37 +2814,28 @@ impl UiProtocolLedger {
             && file.attachment_owner.is_none()
         {
             let thread = file.turn_id.0.to_string();
-            let state = match inner
-                .thread_seq
-                .get(&(session_id.clone(), thread.clone()))
-                .cloned()
-            {
+            let state = match shard.thread_seq.get(&thread).cloned() {
                 Some(state) => state,
-                None => self.recover_thread_seq_state(session_id, &thread, inner)?,
+                None => match preloaded_thread {
+                    Some((pre_thread, state)) if pre_thread == thread => state,
+                    _ => self.recover_thread_seq_state(session_id, &thread, &shard.ledger)?,
+                },
             };
             file.attachment_owner = Some(octos_core::ui_protocol::AttachmentOwnerV2 {
                 assistant_segment_id: state
                     .assistant_segment_id
-                    .or_else(|| legacy_attachment_owner(inner, session_id, &thread)),
+                    .or_else(|| legacy_attachment_owner(shard, &thread)),
                 tool_call_id: file.tool_call_id.clone(),
             });
         }
 
-        // LRU eviction: if we'd exceed the active session cap and this
-        // session is new, evict the oldest first.
-        let is_new = !inner.sessions.contains_key(session_id);
-        if is_new && inner.sessions.len() >= self.config.active_session_cap {
-            self.evict_lru_locked(inner);
-        }
-
-        let session = inner
-            .sessions
-            .entry(session_id.clone())
-            .or_insert_with(SessionLedger::new);
-        if is_new {
-            if let Some(snapshot) = preload_snapshot {
-                hydrate_session_from_snapshot(session, snapshot);
-            }
+        let session = &mut shard.ledger;
+        if let Some(snapshot) = preload_snapshot
+            && session.next_seq <= snapshot.head_seq
+            && session.next_seq == 0
+            && session.entries.is_empty()
+        {
+            hydrate_session_from_snapshot(session, snapshot);
         }
         if let Some(reason) = &session.unavailable {
             return Err(LedgerError::new(
@@ -2735,7 +2862,9 @@ impl UiProtocolLedger {
 
         // Write-ahead to disk before signaling the wire or consuming the
         // cursor in memory. A durable error aborts before ring/publish/ACK.
-        let on_disk_delta: i64 = if self.config.data_dir.is_some() {
+        // Reuse the serialized record byte count directly to avoid serializing
+        // every durable event twice.
+        let (on_disk_delta, bytes): (i64, usize) = if self.config.data_dir.is_some() {
             let (written, reclaimed) = match self.write_record_locked(
                 session_id,
                 session,
@@ -2762,15 +2891,14 @@ impl UiProtocolLedger {
                     ));
                 }
             };
-            (written as i64) - (reclaimed as i64)
+            ((written as i64) - (reclaimed as i64), written as usize)
         } else {
-            0
+            (0, approx_event_bytes(&stamped))
         };
 
         session.next_seq = next_seq;
         session.last_touched_at = Instant::now();
         track_external_prompt(&mut session.external_prompts, &stamped, external_prompt);
-        let bytes = approx_event_bytes(&stamped);
         session.in_memory_bytes = session.in_memory_bytes.saturating_add(bytes);
         session.entries.push_back(LedgerEntry {
             seq: cursor.seq,
@@ -2780,9 +2908,7 @@ impl UiProtocolLedger {
             bytes,
         });
         // Cap the in-memory ring; older entries remain on disk for
-        // cursor replay (within log range). Each over-cap drop bumps
-        // the dropped counter (applied after we release the &mut on
-        // `session` to satisfy the borrow checker).
+        // cursor replay (within log range).
         let mut dropped_now = 0u64;
         while session.entries.len() > self.config.retained_per_session {
             if let Some(dropped) = session.entries.pop_front() {
@@ -2790,8 +2916,6 @@ impl UiProtocolLedger {
                 dropped_now += 1;
             }
         }
-
-        inner.dropped_count = inner.dropped_count.saturating_add(dropped_now);
 
         // Step 1b: snapshot cadence. Every `snapshot_every_events` seqs,
         // persist the session's retained ring so the next recovery loads
@@ -2815,6 +2939,7 @@ impl UiProtocolLedger {
             cursor,
             stamped,
             on_disk_delta,
+            dropped_now,
             external_prompt,
         })
     }
@@ -2833,8 +2958,8 @@ impl UiProtocolLedger {
         // broadcast subscriber (which is bounded but still does work in
         // `send`) can never block the next `append`.
         let sender = {
-            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            inner.subscribers.get(session_id).cloned()
+            let subscribers = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+            subscribers.get(session_id).cloned()
         };
         if let Some(sender) = sender {
             // `send` returns `Err` only if there are zero live receivers;
@@ -2855,12 +2980,12 @@ impl UiProtocolLedger {
         &self,
         session_id: &SessionKey,
     ) -> broadcast::Receiver<LedgeredUiProtocolEvent> {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(sender) = inner.subscribers.get(session_id) {
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sender) = subscribers.get(session_id) {
             return sender.subscribe();
         }
         let (tx, rx) = broadcast::channel(LIVE_BROADCAST_CAPACITY);
-        inner.subscribers.insert(session_id.clone(), tx);
+        subscribers.insert(session_id.clone(), tx);
         rx
     }
 
@@ -2870,16 +2995,15 @@ impl UiProtocolLedger {
     /// ledgers, and on the `session/open` failure path so a `subscribe()`
     /// that never paired with a forwarder doesn't leak a sender.
     pub(crate) fn prune_idle_subscribers(&self) -> usize {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let to_remove: Vec<SessionKey> = inner
-            .subscribers
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+        let to_remove: Vec<SessionKey> = subscribers
             .iter()
             .filter(|(_, sender)| sender.receiver_count() == 0)
             .map(|(key, _)| key.clone())
             .collect();
         let pruned = to_remove.len();
         for key in to_remove {
-            inner.subscribers.remove(&key);
+            subscribers.remove(&key);
         }
         pruned
     }
@@ -2889,14 +3013,13 @@ impl UiProtocolLedger {
     /// their `Receiver` and want to immediately reclaim the sender slot
     /// rather than waiting for the next sweep.
     pub(crate) fn prune_subscriber_if_idle(&self, session_id: &SessionKey) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let drop_it = inner
-            .subscribers
+        let mut subscribers = self.subscribers.lock().unwrap_or_else(|p| p.into_inner());
+        let drop_it = subscribers
             .get(session_id)
             .map(|sender| sender.receiver_count() == 0)
             .unwrap_or(false);
         if drop_it {
-            inner.subscribers.remove(session_id);
+            subscribers.remove(session_id);
         }
         drop_it
     }
@@ -3004,15 +3127,21 @@ impl UiProtocolLedger {
         };
         let mut line = serde_json::to_vec(&to_write).map_err(std::io::Error::other)?;
         line.push(b'\n');
+        #[cfg(test)]
+        notify_write_record_hook(session_id);
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         let bytes = append_complete_record(&path, &mut file, &mut session.pending_rollback, &line)?;
         #[cfg(test)]
         if let Some(error) = injected_ledger_write_error(&session_dir, true) {
             return Err(error);
         }
-        // We rely on the OS page cache for durability; an fsync per
-        // append is too expensive for the latency budget. The ADR
-        // documents this as a deliberate tradeoff.
+        // Durable boundary events (turn terminals, approval decisions, user
+        // questions) flush via `sync_data()` so crashes never lose state
+        // transitions; high-frequency streaming deltas remain page-cache
+        // buffered to stay within the latency budget.
+        if is_durable_barrier_event(event) {
+            file.sync_data()?;
+        }
         session.active_log_bytes = session.active_log_bytes.saturating_add(bytes);
         Ok((bytes, reclaimed))
     }
@@ -3048,10 +3177,18 @@ impl UiProtocolLedger {
                 .collect(),
         };
         let payload = serde_json::to_vec(&snapshot).map_err(std::io::Error::other)?;
-        let tmp_path = session_dir.join(format!("{SESSION_SNAPSHOT_FILE_NAME}.tmp"));
+        let tmp_path = session_dir.join(format!(
+            "{SESSION_SNAPSHOT_FILE_NAME}.tmp.{}.{}",
+            std::process::id(),
+            LEDGER_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let final_path = session_dir.join(SESSION_SNAPSHOT_FILE_NAME);
-        fs::write(&tmp_path, payload)?;
-        fs::rename(&tmp_path, &final_path)?;
+        if let Err(error) =
+            fs::write(&tmp_path, payload).and_then(|_| fs::rename(&tmp_path, &final_path))
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -3150,62 +3287,65 @@ impl UiProtocolLedger {
         Ok(reclaimed)
     }
 
-    fn evict_lru_locked(&self, inner: &mut LedgerInner) {
-        let Some(victim) = inner.lru.pop_back() else {
-            return;
-        };
-        inner
-            .thread_seq
-            .retain(|(session, _), _| session != &victim);
-        if let Some(state) = inner.sessions.remove(&victim) {
-            self.preserve_write_failure(&victim, &state);
-            inner.evicted_count = inner.evicted_count.saturating_add(1);
-            info!(
-                target = "octos::ledger",
-                session_id = %victim.0,
-                cause = "lru_cap",
-                evicted_in_memory_bytes = state.in_memory_bytes,
-                "ledger evicted session from in-memory cache"
-            );
-        }
-    }
-
     /// Sweep for idle sessions; called by [`spawn_eviction_task`] on the
     /// `sweep_interval`. Public so tests can drive eviction deterministically.
     pub(crate) fn sweep_idle(&self) -> usize {
         let cutoff = Instant::now() - self.config.idle_ttl;
-        let mut evicted = 0usize;
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let victims: Vec<SessionKey> = inner
-            .sessions
-            .iter()
-            .filter(|(_, state)| state.last_touched_at < cutoff)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in victims {
-            inner.thread_seq.retain(|(session, _), _| session != &key);
-            if let Some(state) = inner.sessions.remove(&key) {
-                self.preserve_write_failure(&key, &state);
-                inner.evicted_count = inner.evicted_count.saturating_add(1);
-                if let Some(idx) = inner.lru.iter().position(|k| k == &key) {
-                    inner.lru.remove(idx);
-                }
-                info!(
-                    target = "octos::ledger",
-                    session_id = %key.0,
-                    cause = "idle_ttl",
-                    evicted_in_memory_bytes = state.in_memory_bytes,
-                    "ledger evicted idle session from in-memory cache"
-                );
-                evicted += 1;
+        // Clone shard handles under `self.inner`, then inspect shards OUTSIDE
+        // `self.inner` so the directory lock and shard locks are never nested.
+        let snapshot: Vec<(SessionKey, Arc<Mutex<SessionShard>>)> = {
+            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner
+                .sessions
+                .iter()
+                .map(|(key, shard)| (key.clone(), Arc::clone(shard)))
+                .collect()
+        };
+        let mut candidate_victims: Vec<(SessionKey, Arc<Mutex<SessionShard>>)> = Vec::new();
+        let mut in_memory_bytes = 0usize;
+        for (key, shard) in snapshot {
+            let guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.ledger.last_touched_at < cutoff {
+                candidate_victims.push((key, Arc::clone(&shard)));
+            } else {
+                in_memory_bytes = in_memory_bytes.saturating_add(guard.ledger.in_memory_bytes);
             }
         }
-        let active = inner.sessions.len();
-        let in_memory_bytes = inner.in_memory_bytes();
-        let on_disk_bytes = inner.on_disk_bytes;
-        let evicted_total = inner.evicted_count;
-        let dropped_total = inner.dropped_count;
-        drop(inner);
+        let mut removed_shards: Vec<(SessionKey, Arc<Mutex<SessionShard>>)> = Vec::new();
+        let (active, on_disk_bytes, evicted_total, dropped_total) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            for (key, candidate) in candidate_victims {
+                let same_shard = inner
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &candidate));
+                if same_shard && let Some(removed) = inner.sessions.remove(&key) {
+                    inner.evicted_count = inner.evicted_count.saturating_add(1);
+                    if let Some(idx) = inner.lru.iter().position(|k| k == &key) {
+                        inner.lru.remove(idx);
+                    }
+                    removed_shards.push((key, removed));
+                }
+            }
+            (
+                inner.sessions.len(),
+                inner.on_disk_bytes,
+                inner.evicted_count,
+                inner.dropped_count,
+            )
+        };
+        let evicted = removed_shards.len();
+        for (key, removed) in removed_shards {
+            let guard = removed.lock().unwrap_or_else(|p| p.into_inner());
+            self.preserve_write_failure(&key, &guard.ledger);
+            info!(
+                target = "octos::ledger",
+                session_id = %key.0,
+                cause = "idle_ttl",
+                evicted_in_memory_bytes = guard.ledger.in_memory_bytes,
+                "ledger evicted idle session from in-memory cache"
+            );
+        }
         // Same-tick subscriber GC: any broadcast sender whose every
         // receiver has dropped is dead weight. Calling the dedicated
         // helper (rather than inlining) is what wires
@@ -3222,6 +3362,37 @@ impl UiProtocolLedger {
             "ledger sweep tick"
         );
         evicted
+    }
+
+    /// Async wrapper for [`Self::snapshot_with_cursor`] that runs potentially
+    /// large cold disk reads on Tokio's blocking pool so worker threads stay
+    /// responsive.
+    pub(crate) async fn snapshot_with_cursor_async(
+        self: &Arc<Self>,
+        session_id: SessionKey,
+        after: Option<UiCursor>,
+    ) -> Result<(Vec<LedgeredUiProtocolEvent>, UiCursor), RpcError> {
+        let ledger = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            ledger.snapshot_with_cursor(&session_id, after.as_ref())
+        })
+        .await
+        .map_err(|err| RpcError::internal_error(format!("ledger snapshot task failed: {err}")))?
+    }
+
+    /// Async wrapper for [`Self::replay_after_with_head`] that offloads disk
+    /// replay to Tokio's blocking pool.
+    pub(crate) async fn replay_after_with_head_async(
+        self: &Arc<Self>,
+        session_id: SessionKey,
+        after: Option<UiCursor>,
+    ) -> Result<(Vec<LedgeredUiProtocolEvent>, u64), RpcError> {
+        let ledger = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            ledger.replay_after_with_head(&session_id, after.as_ref())
+        })
+        .await
+        .map_err(|err| RpcError::internal_error(format!("ledger replay task failed: {err}")))?
     }
 
     /// Atomically snapshot the session's events ≥ `after` AND the head cursor
@@ -3312,66 +3483,32 @@ impl UiProtocolLedger {
             .map_err(hydrate_ledger_error)?;
 
         // Pre-load disk snapshot for sessions whose ring has dropped
-        // below `after`. We do this before the lock to avoid blocking
+        // below `after`. We do this before the shard lock to avoid blocking
         // append paths on slow disk I/O.
-        let preload_snapshot = if self
-            .inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .sessions
-            .get(session_id)
-            .map(|session| {
-                let oldest = session.entries.front().map(|entry| entry.seq);
+        let needs_disk_preload = match self.get_shard(session_id) {
+            Some(shard) => {
+                let guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+                let oldest = guard.ledger.entries.front().map(|entry| entry.seq);
                 match oldest {
                     Some(oldest_seq) => after.seq < oldest_seq.saturating_sub(1),
-                    None => after.seq != session.next_seq,
+                    None => after.seq != guard.ledger.next_seq,
                 }
-            })
-            .unwrap_or(true)
-        {
+            }
+            None => true,
+        };
+        let preload_snapshot = if needs_disk_preload {
             self.read_disk_snapshot_for_replay(session_id, after)?
         } else {
             None
         };
 
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         self.check_recovery_latch(session_id)
             .map_err(hydrate_ledger_error)?;
-        if let Some(session) = inner.sessions.get(session_id) {
-            check_session_available(session_id, session).map_err(hydrate_ledger_error)?;
-        }
-        if let Some(snapshot) = preload_snapshot {
-            // Hydrate the in-memory ring from disk, mirroring what
-            // `replay_after_from_disk` does, but inside the same lock
-            // we read `next_seq` from. This closes the atomicity gap
-            // codex flagged: events and head_seq come out of the same
-            // critical section.
-            if !inner.sessions.contains_key(session_id)
-                && inner.sessions.len() >= self.config.active_session_cap
-            {
-                self.evict_lru_locked(&mut inner);
-            }
-            let session = inner
-                .sessions
-                .entry(session_id.clone())
-                .or_insert_with(SessionLedger::new);
-            // codex P1: never hydrate a STALE disk snapshot over a newer live
-            // session. `hydrate_session_from_snapshot` overwrites `next_seq` and
-            // clears the in-memory ring, so if the live session is already newer
-            // than the snapshot's head — a concurrent append that landed between
-            // the pre-lock disk read and acquiring this lock — hydrating would
-            // roll `next_seq` back and drop/duplicate live events. A
-            // freshly-inserted session has `next_seq == 0`, so new/trimmed rings
-            // still hydrate normally. (Mirrors the stale-live guard on the
-            // append/disk-replay paths.)
-            if session.next_seq <= snapshot.head_seq {
-                hydrate_session_from_snapshot(session, snapshot);
-            }
-        }
 
-        let session = match inner.sessions.get(session_id) {
-            Some(session) => session,
-            None => {
+        let shard = match (self.get_shard(session_id), &preload_snapshot) {
+            (Some(shard), _) => shard,
+            (None, Some(_)) => self.get_or_create_shard(session_id),
+            (None, None) => {
                 // Empty session — return empty events and a seq-0 cursor.
                 let cursor = UiCursor {
                     stream: session_id.0.clone(),
@@ -3381,55 +3518,59 @@ impl UiProtocolLedger {
             }
         };
 
-        let head_seq = session.next_seq;
-        // `replay_from_entries` filters in-memory ring to events with
-        // seq > after.seq; we re-derive locally so we do not call out
-        // to a sibling method that would re-acquire the lock.
-        let events: Vec<LedgeredUiProtocolEvent> = session
-            .entries
-            .iter()
-            .filter(|entry| entry.seq > after.seq && event_filter.is_none_or(|f| f(&entry.event)))
-            .map(|entry| LedgeredUiProtocolEvent {
-                cursor: UiCursor {
-                    stream: session_id.0.clone(),
-                    seq: entry.seq,
-                },
-                event: entry.event.clone(),
-                recorded_at: entry.recorded_at,
-                from_connection: None,
-                external_prompt: entry.external_prompt,
-            })
-            .collect();
+        let (events, head_seq) = {
+            let mut guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+            check_session_available(session_id, &guard.ledger).map_err(hydrate_ledger_error)?;
+            if let Some(snapshot) = preload_snapshot {
+                // codex P1: never hydrate a STALE disk snapshot over a newer live
+                // session.
+                if guard.ledger.next_seq <= snapshot.head_seq {
+                    hydrate_session_from_snapshot(&mut guard.ledger, snapshot);
+                }
+            }
 
-        // Range validation echoes the existing replay_after error.
-        if let Some(oldest_seq) = session.entries.front().map(|entry| entry.seq) {
-            let min_after_seq = oldest_seq.saturating_sub(1);
-            // A from-beginning request (`after: None` -> seq 0) means "everything
-            // you still retain" and is always valid — even for a long/trimmed
-            // ledger whose oldest retained seq is > 1. Without this exemption a
-            // `session/hydrate { after: None }` against a large session
-            // (oldest_seq > 1, e.g. ledger head ~5.5k) was rejected with
-            // `cursor_out_of_range`, breaking reconnect-rehydration; the client
-            // can't supply a valid cursor for "from the beginning" of a trimmed
-            // ring. We still reject a genuine stale non-zero cursor and any
-            // future cursor.
-            let from_beginning = after.seq == 0;
-            if (!from_beginning && after.seq < min_after_seq) || after.seq > head_seq {
+            let session = &guard.ledger;
+            let head_seq = session.next_seq;
+            let events: Vec<LedgeredUiProtocolEvent> = session
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.seq > after.seq && event_filter.is_none_or(|f| f(&entry.event))
+                })
+                .map(|entry| LedgeredUiProtocolEvent {
+                    cursor: UiCursor {
+                        stream: session_id.0.clone(),
+                        seq: entry.seq,
+                    },
+                    event: entry.event.clone(),
+                    recorded_at: entry.recorded_at,
+                    from_connection: None,
+                    external_prompt: entry.external_prompt,
+                })
+                .collect();
+
+            // Range validation echoes the existing replay_after error.
+            if let Some(oldest_seq) = session.entries.front().map(|entry| entry.seq) {
+                let min_after_seq = oldest_seq.saturating_sub(1);
+                let from_beginning = after.seq == 0;
+                if (!from_beginning && after.seq < min_after_seq) || after.seq > head_seq {
+                    let head_cursor = UiCursor {
+                        stream: session_id.0.clone(),
+                        seq: head_seq,
+                    };
+                    return Err(RpcError::cursor_out_of_range(after, &head_cursor));
+                }
+            } else if after.seq != head_seq && after.seq != 0 {
                 let head_cursor = UiCursor {
                     stream: session_id.0.clone(),
                     seq: head_seq,
                 };
                 return Err(RpcError::cursor_out_of_range(after, &head_cursor));
             }
-        } else if after.seq != head_seq && after.seq != 0 {
-            let head_cursor = UiCursor {
-                stream: session_id.0.clone(),
-                seq: head_seq,
-            };
-            return Err(RpcError::cursor_out_of_range(after, &head_cursor));
-        }
+            (events, head_seq)
+        };
 
-        inner.touch_lru(session_id);
+        self.touch_lru(session_id);
         let cursor = UiCursor {
             stream: session_id.0.clone(),
             seq: head_seq,
@@ -3505,50 +3646,66 @@ impl UiProtocolLedger {
             // No `after` — caller asked for "live only", no replay history.
             // Pair the empty replay with the current head_seq so the
             // forwarder baseline matches a no-op snapshot.
-            let head_seq = {
-                let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                inner
-                    .sessions
-                    .get(session_id)
-                    .map(|s| s.next_seq)
-                    .unwrap_or(0)
+            let head_seq = match self.get_shard(session_id) {
+                Some(shard) => {
+                    shard
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .ledger
+                        .next_seq
+                }
+                None => 0,
             };
             return Ok((Vec::new(), head_seq));
         };
         validate_cursor_stream(session_id, after)?;
 
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(ledger) = inner.sessions.get(session_id) {
+        if let Some(shard) = self.get_shard(session_id) {
+            let ram_outcome = {
+                let guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+                let ledger = &guard.ledger;
                 if let Some(oldest_seq) = ledger.entries.front().map(|entry| entry.seq) {
                     let min_after_seq = oldest_seq.saturating_sub(1);
                     if after.seq >= min_after_seq && after.seq <= ledger.next_seq {
-                        let result = replay_from_entries(session_id, &ledger.entries, after.seq);
-                        let head_seq = ledger.next_seq;
-                        inner.touch_lru(session_id);
-                        return Ok((result, head_seq));
+                        Some(Ok((
+                            replay_from_entries(session_id, &ledger.entries, after.seq),
+                            ledger.next_seq,
+                        )))
+                    } else if self.config.data_dir.is_none() {
+                        Some(Err(cursor_out_of_range_error(
+                            session_id,
+                            after,
+                            ledger.next_seq,
+                            Some(oldest_seq),
+                        )))
+                    } else {
+                        None
                     }
                 } else if after.seq == ledger.next_seq {
-                    let head_seq = ledger.next_seq;
-                    inner.touch_lru(session_id);
-                    return Ok((Vec::new(), head_seq));
-                }
-
-                if self.config.data_dir.is_none() {
-                    return Err(cursor_out_of_range_error(
+                    Some(Ok((Vec::new(), ledger.next_seq)))
+                } else if self.config.data_dir.is_none() {
+                    Some(Err(cursor_out_of_range_error(
                         session_id,
                         after,
                         ledger.next_seq,
-                        ledger.entries.front().map(|entry| entry.seq),
-                    ));
-                }
-            } else if self.config.data_dir.is_none() {
-                return if after.seq == 0 {
-                    Ok((Vec::new(), 0))
+                        None,
+                    )))
                 } else {
-                    Err(cursor_out_of_range_error(session_id, after, 0, None))
-                };
+                    None
+                }
+            };
+            if let Some(outcome) = ram_outcome {
+                if outcome.is_ok() {
+                    self.touch_lru(session_id);
+                }
+                return outcome;
             }
+        } else if self.config.data_dir.is_none() {
+            return if after.seq == 0 {
+                Ok((Vec::new(), 0))
+            } else {
+                Err(cursor_out_of_range_error(session_id, after, 0, None))
+            };
         }
 
         self.replay_after_from_disk_with_head(session_id, after)
@@ -3565,23 +3722,9 @@ impl UiProtocolLedger {
         let session_dir = data_dir
             .join("ui-protocol")
             .join(encode_session_dir_name(session_id));
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(ledger) = inner.sessions.get(session_id) {
-            if let Some(oldest_seq) = ledger.entries.front().map(|entry| entry.seq) {
-                let min_after_seq = oldest_seq.saturating_sub(1);
-                if after.seq >= min_after_seq && after.seq <= ledger.next_seq {
-                    let result = replay_from_entries(session_id, &ledger.entries, after.seq);
-                    let head_seq = ledger.next_seq;
-                    inner.touch_lru(session_id);
-                    return Ok((result, head_seq));
-                }
-            } else if after.seq == ledger.next_seq {
-                let head_seq = ledger.next_seq;
-                inner.touch_lru(session_id);
-                return Ok((Vec::new(), head_seq));
-            }
-        }
 
+        // Perform the cold disk snapshot scan completely OUTSIDE any mutex so
+        // large JSONL reads never stall sibling sessions or live appends.
         let snapshot = self
             .read_session_disk_snapshot(session_id, &session_dir, Some(after.seq), false)
             .map_err(|error| {
@@ -3606,17 +3749,6 @@ impl UiProtocolLedger {
             };
         };
 
-        if let Some(existing) = inner.sessions.get(session_id) {
-            if existing.next_seq > snapshot.head_seq {
-                return Err(cursor_out_of_range_error(
-                    session_id,
-                    after,
-                    existing.next_seq,
-                    existing.entries.front().map(|entry| entry.seq),
-                ));
-            }
-        }
-
         let Some(oldest_seq) = snapshot.oldest_seq else {
             return if after.seq == 0 {
                 Ok((Vec::new(), 0))
@@ -3624,15 +3756,6 @@ impl UiProtocolLedger {
                 Err(cursor_out_of_range_error(session_id, after, 0, None))
             };
         };
-
-        if after.seq > snapshot.head_seq {
-            return Err(cursor_out_of_range_error(
-                session_id,
-                after,
-                snapshot.head_seq,
-                Some(oldest_seq),
-            ));
-        }
 
         if after.seq < oldest_seq.saturating_sub(1) {
             return Err(cursor_out_of_range_error(
@@ -3643,19 +3766,57 @@ impl UiProtocolLedger {
             ));
         }
 
-        let result = std::mem::take(&mut snapshot.replay_entries);
-        let head_seq = snapshot.head_seq;
-        let is_new = !inner.sessions.contains_key(session_id);
-        if is_new && inner.sessions.len() >= self.config.active_session_cap {
-            self.evict_lru_locked(&mut inner);
-        }
-        let session = inner
-            .sessions
-            .entry(session_id.clone())
-            .or_insert_with(SessionLedger::new);
-        hydrate_session_from_snapshot(session, snapshot);
-        inner.touch_lru(session_id);
-        Ok((result, head_seq))
+        let shard = self.get_or_create_shard(session_id);
+        let outcome = {
+            let mut guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+            let existing = &mut guard.ledger;
+            if existing.next_seq > snapshot.head_seq {
+                // Concurrent appends landed while we scanned disk. If the live
+                // ring still bridges `snapshot.head_seq + 1`, append the live
+                // tail seamlessly; otherwise fall back to cursor_out_of_range.
+                if after.seq > existing.next_seq {
+                    return Err(cursor_out_of_range_error(
+                        session_id,
+                        after,
+                        existing.next_seq,
+                        Some(oldest_seq),
+                    ));
+                }
+                let live_oldest = existing.entries.front().map(|entry| entry.seq);
+                if live_oldest.is_some_and(|front| front <= snapshot.head_seq.saturating_add(1)) {
+                    let mut result = std::mem::take(&mut snapshot.replay_entries);
+                    let tail_after = after.seq.max(snapshot.head_seq);
+                    result.extend(replay_from_entries(
+                        session_id,
+                        &existing.entries,
+                        tail_after,
+                    ));
+                    (result, existing.next_seq)
+                } else {
+                    return Err(cursor_out_of_range_error(
+                        session_id,
+                        after,
+                        existing.next_seq,
+                        live_oldest,
+                    ));
+                }
+            } else {
+                if after.seq > snapshot.head_seq {
+                    return Err(cursor_out_of_range_error(
+                        session_id,
+                        after,
+                        snapshot.head_seq,
+                        Some(oldest_seq),
+                    ));
+                }
+                let result = std::mem::take(&mut snapshot.replay_entries);
+                let head_seq = snapshot.head_seq;
+                hydrate_session_from_snapshot(existing, snapshot);
+                (result, head_seq)
+            }
+        };
+        self.touch_lru(session_id);
+        Ok(outcome)
     }
 }
 
@@ -3691,9 +3852,51 @@ pub(crate) fn spawn_eviction_task(ledger: Arc<UiProtocolLedger>) -> tokio::task:
 
 // ---------- Helpers ----------
 
+#[cfg(test)]
+thread_local! {
+    static APPROX_EVENT_BYTES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+type SessionHook = Arc<dyn Fn(&SessionKey) + Send + Sync>;
+
+#[cfg(test)]
+static TEST_DISK_READ_HOOK: std::sync::OnceLock<Mutex<Option<SessionHook>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+static TEST_WRITE_RECORD_HOOK: std::sync::OnceLock<Mutex<Option<SessionHook>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn notify_disk_read_hook(session_id: &SessionKey) {
+    let hook = TEST_DISK_READ_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook(session_id);
+    }
+}
+
+#[cfg(test)]
+fn notify_write_record_hook(session_id: &SessionKey) {
+    let hook = TEST_WRITE_RECORD_HOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(hook) = hook {
+        hook(session_id);
+    }
+}
+
 fn approx_event_bytes(event: &UiProtocolLedgerEvent) -> usize {
-    // Approximate; we use the JSON serialization length as a stable
-    // proxy. Avoids serializing twice when we also write to disk.
+    #[cfg(test)]
+    APPROX_EVENT_BYTES_CALLS.with(|calls| calls.set(calls.get() + 1));
+    // Approximate; used only when no serialized disk record is available
+    // (ephemeral RAM-only ledgers or legacy snapshots).
     serde_json::to_string(event).map(|s| s.len()).unwrap_or(0)
 }
 
@@ -4238,3 +4441,273 @@ fn list_log_files(session_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 include!("ui_protocol_ledger_recovery.rs");
 
 // ---------- Tests ----------
+
+#[cfg(test)]
+mod t09_ledger_concurrency_tests {
+    use super::*;
+
+    fn sample_turn_error(session_id: &SessionKey, msg: &str) -> UiNotification {
+        UiNotification::TurnError(TurnErrorEvent {
+            session_id: session_id.clone(),
+            topic: None,
+            turn_id: TurnId::new(),
+            code: "test_event".to_owned(),
+            message: msg.to_owned(),
+            token_usage: None,
+            partial_result: None,
+        })
+    }
+
+    #[test]
+    fn t09_cold_disk_replay_on_session_a_does_not_block_appends_on_session_b() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = LedgerConfig::durable(tmp.path().to_path_buf());
+        cfg.retained_per_session = 2;
+        cfg.snapshot_every_events = 0;
+        let ledger = Arc::new(UiProtocolLedger::with_config(cfg));
+
+        let session_a = SessionKey("session-a".into());
+        let session_b = SessionKey("session-b".into());
+        for i in 0..5 {
+            ledger
+                .try_append_notification(sample_turn_error(&session_a, &format!("a-{i}")))
+                .expect("append a");
+        }
+
+        // Synchronize: when session A enters `read_session_disk_snapshot`,
+        // notify thread B and wait until thread B finishes appending (or times out).
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let target_a = session_a.clone();
+        {
+            let slot = TEST_DISK_READ_HOOK.get_or_init(|| Mutex::new(None));
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |sid| {
+                if sid == &target_a {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .recv_timeout(Duration::from_secs(2));
+                }
+            }));
+        }
+
+        let ledger_a = Arc::clone(&ledger);
+        let sid_a = session_a.clone();
+        let handle_a = std::thread::spawn(move || {
+            let after = UiCursor {
+                stream: sid_a.0.clone(),
+                seq: 0,
+            };
+            ledger_a.replay_after_with_head(&sid_a, Some(&after))
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("session A should enter disk replay");
+
+        // Now append to session B on another thread while session A is stalled in disk replay.
+        let ledger_b = Arc::clone(&ledger);
+        let sid_b = session_b.clone();
+        let (done_b_tx, done_b_rx) = std::sync::mpsc::channel();
+        let handle_b = std::thread::spawn(move || {
+            let res = ledger_b.try_append_notification(sample_turn_error(&sid_b, "b-during-a"));
+            let _ = done_b_tx.send(res);
+        });
+
+        let b_outcome = done_b_rx.recv_timeout(Duration::from_millis(500));
+        // Always release thread A and clear the global hook before asserting.
+        let _ = release_tx.send(());
+        {
+            let slot = TEST_DISK_READ_HOOK.get_or_init(|| Mutex::new(None));
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+        let a_outcome = handle_a.join().expect("join a");
+        let _ = handle_b.join();
+
+        let b_res = b_outcome.expect(
+            "append to session B must NOT stall while session A is performing a cold disk replay",
+        );
+        assert!(b_res.is_ok(), "session B append failed: {b_res:?}");
+        let (replayed, head) = a_outcome.expect("session A replay failed");
+        assert_eq!(replayed.len(), 5);
+        assert_eq!(head, 5);
+    }
+
+    #[test]
+    fn t09_durable_append_and_disk_replay_avoid_double_serialization() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut cfg = LedgerConfig::durable(tmp.path().to_path_buf());
+        cfg.retained_per_session = 2;
+        cfg.snapshot_every_events = 0;
+        let ledger = UiProtocolLedger::with_config(cfg);
+        let session = SessionKey("single-ser".into());
+
+        let before = APPROX_EVENT_BYTES_CALLS.with(|c| c.get());
+        for i in 0..5 {
+            ledger
+                .try_append_notification(sample_turn_error(&session, &format!("ev-{i}")))
+                .expect("append");
+        }
+        let after_cursor = UiCursor {
+            stream: session.0.clone(),
+            seq: 0,
+        };
+        let (events, head) = ledger
+            .replay_after_with_head(&session, Some(&after_cursor))
+            .expect("disk replay");
+        let after = APPROX_EVENT_BYTES_CALLS.with(|c| c.get());
+
+        assert_eq!(events.len(), 5);
+        assert_eq!(head, 5);
+        assert_eq!(
+            after - before,
+            0,
+            "durable append and JSONL disk replay must reuse serialized byte lengths without calling approx_event_bytes"
+        );
+    }
+
+    #[test]
+    fn t09_slow_append_on_session_a_does_not_block_append_on_session_b() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = Arc::new(UiProtocolLedger::with_config(LedgerConfig::durable(
+            tmp.path().to_path_buf(),
+        )));
+        let session_a = SessionKey("shard-write-a".into());
+        let session_b = SessionKey("shard-write-b".into());
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let target_a = session_a.clone();
+        {
+            let slot = TEST_WRITE_RECORD_HOOK.get_or_init(|| Mutex::new(None));
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |sid| {
+                if sid == &target_a {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .recv_timeout(Duration::from_secs(2));
+                }
+            }));
+        }
+
+        let ledger_a = Arc::clone(&ledger);
+        let sid_a = session_a.clone();
+        let handle_a = std::thread::spawn(move || {
+            ledger_a.try_append_notification(sample_turn_error(&sid_a, "slow-write-a"))
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("session A should enter disk write");
+
+        let ledger_b = Arc::clone(&ledger);
+        let sid_b = session_b.clone();
+        let (done_b_tx, done_b_rx) = std::sync::mpsc::channel();
+        let handle_b = std::thread::spawn(move || {
+            let res = ledger_b.try_append_notification(sample_turn_error(&sid_b, "fast-write-b"));
+            let _ = done_b_tx.send(res);
+        });
+
+        let b_outcome = done_b_rx.recv_timeout(Duration::from_millis(500));
+        let _ = release_tx.send(());
+        {
+            let slot = TEST_WRITE_RECORD_HOOK.get_or_init(|| Mutex::new(None));
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+        let a_res = handle_a.join().expect("join a");
+        let _ = handle_b.join();
+
+        let b_res =
+            b_outcome.expect("session B append must not stall while session A is writing to disk");
+        assert!(b_res.is_ok(), "session B append failed: {b_res:?}");
+        assert!(a_res.is_ok(), "session A append failed: {a_res:?}");
+    }
+
+    #[test]
+    fn t09_durable_barrier_classification_syncs_terminals_and_approvals_only() {
+        let session = SessionKey("barrier-test".into());
+        assert!(is_durable_barrier_event(
+            &UiProtocolLedgerEvent::Notification(sample_turn_error(&session, "terminal"))
+        ));
+        assert!(is_durable_barrier_event(
+            &UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(
+                EnvelopeV2Notification {
+                    session_id: session.clone(),
+                    topic: None,
+                    envelope: EnvelopeV2 {
+                        thread_id: "t1".into(),
+                        seq: 1,
+                        cursor: None,
+                        turn_id: "t1".into(),
+                        client_message_id: None,
+                        payload: PayloadV2::TurnTerminal {
+                            outcome: octos_core::ui_protocol::TurnTerminalOutcome::Completed,
+                            error: None,
+                            token_usage: None,
+                        },
+                    },
+                }
+            ))
+        ));
+        assert!(!is_durable_barrier_event(
+            &UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(
+                EnvelopeV2Notification {
+                    session_id: session,
+                    topic: None,
+                    envelope: EnvelopeV2 {
+                        thread_id: "t1".into(),
+                        seq: 2,
+                        cursor: None,
+                        turn_id: "t1".into(),
+                        client_message_id: None,
+                        payload: PayloadV2::AssistantDelta {
+                            text: "chunk".into(),
+                            assistant_segment_id: "seg-1".into(),
+                        },
+                    },
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn t09_write_error_surfaces_failure_and_preserves_sibling_session() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(tmp.path().to_path_buf()));
+        let session_a = SessionKey("err-a".into());
+        let session_b = SessionKey("ok-b".into());
+        let dir_a = tmp
+            .path()
+            .join("ui-protocol")
+            .join(encode_session_dir_name(&session_a));
+
+        INJECTED_LEDGER_WRITE_FAILURE.with(|slot| {
+            *slot.borrow_mut() = Some(InjectedLedgerWriteSpec {
+                session_dir: dir_a,
+                detail: "disk full".into(),
+                after_write: false,
+            });
+        });
+        let err = ledger.try_append_notification(sample_turn_error(&session_a, "fail"));
+        INJECTED_LEDGER_WRITE_FAILURE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+
+        assert!(err.is_err(), "write failure must surface LedgerError");
+        // Subsequent append on latched session A remains unavailable.
+        assert!(
+            ledger
+                .try_append_notification(sample_turn_error(&session_a, "retry"))
+                .is_err()
+        );
+        // Sibling session B continues working unaffected.
+        let ok = ledger
+            .try_append_notification(sample_turn_error(&session_b, "sibling ok"))
+            .expect("sibling session should remain healthy");
+        assert_eq!(ok.cursor.seq, 1);
+    }
+}

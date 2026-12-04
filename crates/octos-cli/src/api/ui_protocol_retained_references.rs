@@ -102,12 +102,12 @@ impl UiProtocolLedger {
         let storage_id = self.storage_session_id(session_id);
         validate_cursor_stream(&storage_id, through)?;
         let mut references = References::new(&storage_id, through.seq, include);
+        self.check_recovery_latch(&storage_id)
+            .map_err(hydrate_ledger_error)?;
         let needs_disk = {
-            let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            self.check_recovery_latch(&storage_id)
-                .map_err(hydrate_ledger_error)?;
-            let session = inner.sessions.get(&storage_id);
-            if let Some(session) = session {
+            if let Some(shard) = self.get_shard(&storage_id) {
+                let guard = shard.lock().unwrap_or_else(|p| p.into_inner());
+                let session = &guard.ledger;
                 check_session_available(&storage_id, session).map_err(hydrate_ledger_error)?;
                 for entry in &session.entries {
                     references.push(
@@ -117,11 +117,10 @@ impl UiProtocolLedger {
                         entry.external_prompt,
                     )?;
                 }
+                session.entries.front().is_none_or(|first| first.seq > 1) && through.seq > 0
+            } else {
+                through.seq > 0
             }
-            session
-                .and_then(|session| session.entries.front())
-                .is_none_or(|first| first.seq > 1)
-                && through.seq > 0
         };
         if needs_disk && let Some(data_dir) = &self.config.data_dir {
             let dir = data_dir
