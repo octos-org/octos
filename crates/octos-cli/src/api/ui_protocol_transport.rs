@@ -16313,6 +16313,39 @@ fn host_peer_error(kind: &str, message: String) -> RpcError {
     RpcError::invalid_params(message).with_data(json!({ "kind": kind }))
 }
 
+/// Resolve a raw peer call's profile (scoped to the connection) and its `peers/` root.
+fn raw_peers_root(
+    state: &Arc<AppState>,
+    profile_id: Option<String>,
+    session_id: &SessionKey,
+    connection_profile_id: Option<&str>,
+) -> Result<(String, PathBuf), RpcError> {
+    let profile_id =
+        raw_scoped_llm_profile_id(profile_id, Some(session_id), connection_profile_id)?;
+    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
+    Ok((profile_id, data_dir.join("peers")))
+}
+
+fn require_host_bound_peer(peers_root: &Path, slug: &str) -> Result<(), RpcError> {
+    if crate::peers::app_binding::read_peer_host_binding(peers_root, slug).is_none() {
+        return Err(host_peer_error(
+            "peer_not_host_bound",
+            format!("peer '{slug}' is not a host-owned app peer"),
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_closed_peer(peers_root: &Path, slug: &str) -> Result<(), RpcError> {
+    if peer_is_closed(peers_root, slug) {
+        return Err(host_peer_error(
+            "peer_closed",
+            format!("peer '{slug}' is closed"),
+        ));
+    }
+    Ok(())
+}
+
 /// UPCR-2026-034 — authorize a host call against a peer: the caller must be
 /// the peer's recorded originator. Resolves a name or slug.
 fn authorize_host_peer_call(
@@ -16879,25 +16912,19 @@ fn raw_peer_model_set(
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let params: RawPeerModelSetParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let slug = authorize_host_peer_call(
         &peers_root,
         &params.peer,
         &params.session_id,
         params.host_token.as_deref(),
     )?;
-    if peer_is_closed(&peers_root, &slug) {
-        return Err(host_peer_error(
-            "peer_closed",
-            format!("peer '{slug}' is closed"),
-        ));
-    }
+    refuse_closed_peer(&peers_root, &slug)?;
     let (lanes, primary) = profile_peer_model_view(state, &profile_id);
     let requested = params
         .model
@@ -16982,13 +17009,12 @@ fn host_peer_context_prelude(
     ),
     RpcError,
 > {
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let context_id = crate::peers::app_binding::validate_context_id(&params.context_id)
         .map_err(RpcError::invalid_params)?;
     let slug = authorize_host_peer_call(
@@ -17022,12 +17048,7 @@ fn raw_peer_context_open_from(
     let params: RawPeerContextParams = parse_raw_params(request)?;
     let (profile_id, peers_root, slug, context_id, peer) =
         host_peer_context_prelude(state, &params, connection_profile_id)?;
-    if peer_is_closed(&peers_root, &slug) {
-        return Err(host_peer_error(
-            "peer_closed",
-            format!("peer '{slug}' is closed"),
-        ));
-    }
+    refuse_closed_peer(&peers_root, &slug)?;
     let share_history = params
         .share_history
         .as_ref()
@@ -17541,25 +17562,19 @@ fn raw_peer_input_reject(
 ) -> Result<Value, RpcError> {
     use crate::peers::host_tools::{PeerInputRejection, reject_peer_input};
     let params: RawPeerInputRejectParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (_, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let slug = authorize_host_peer_call(
         &peers_root,
         &params.peer,
         &params.session_id,
         params.host_token.as_deref(),
     )?;
-    if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-        return Err(host_peer_error(
-            "peer_not_host_bound",
-            format!("peer '{slug}' is not a host-owned app peer"),
-        ));
-    }
+    require_host_bound_peer(&peers_root, &slug)?;
     let rejection = PeerInputRejection::parse(&params.reason, params.message)
         .map_err(|message| host_peer_error("peer_input_reject_invalid", message))?;
     let delivery = reject_peer_input(&peers_root, &slug, &params.input_id, connection, rejection)
@@ -17599,25 +17614,19 @@ fn raw_peer_tools_unregister(
         return Err(external_host_tools_denied(&request.method));
     }
     let params: RawPeerToolsUnregisterParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let slug = authorize_host_peer_call(
         &peers_root,
         &params.peer,
         &params.session_id,
         params.host_token.as_deref(),
     )?;
-    if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-        return Err(host_peer_error(
-            "peer_not_host_bound",
-            format!("peer '{slug}' is not a host-owned app peer"),
-        ));
-    }
+    require_host_bound_peer(&peers_root, &slug)?;
     // Route-ownership gate (#2660): only the owning connection may release
     // the route — a shared host token cannot unregister another
     // connection's route out from under it.
@@ -18029,13 +18038,12 @@ fn raw_peer_tools_register(
         return Err(external_host_tools_denied(&request.method));
     }
     let params: RawPeerToolsRegisterParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let Some(peer) = params.peer.clone() else {
         // The host's own connection: the private `serve --stdio` pipe, or a
         // host-token connection of `serve --host-managed` (an external one
@@ -18063,18 +18071,8 @@ fn raw_peer_tools_register(
             ));
         }
     }
-    if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-        return Err(host_peer_error(
-            "peer_not_host_bound",
-            format!("peer '{slug}' is not a host-owned app peer"),
-        ));
-    }
-    if peer_is_closed(&peers_root, &slug) {
-        return Err(host_peer_error(
-            "peer_closed",
-            format!("peer '{slug}' is closed"),
-        ));
-    }
+    require_host_bound_peer(&peers_root, &slug)?;
+    refuse_closed_peer(&peers_root, &slug)?;
     let mut set = build_tool_set(params.tools, params.generic_tools, params.options)
         .map_err(|err| host_peer_error("peer_tools_invalid", err))?;
     let lock = registration_lock(&peers_root, &slug);
@@ -18156,13 +18154,12 @@ fn raw_peer_tool_result(
 ) -> Result<Value, RpcError> {
     use crate::peers::host_tools::{CompleteCall, HostReply, complete_host_call};
     let params: RawPeerToolResultParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (_, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let host = match params.peer.as_deref() {
         Some(peer) => {
             let slug = authorize_host_peer_call(
@@ -18171,12 +18168,7 @@ fn raw_peer_tool_result(
                 &params.session_id,
                 params.host_token.as_deref(),
             )?;
-            if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-                return Err(host_peer_error(
-                    "peer_not_host_bound",
-                    format!("peer '{slug}' is not a host-owned app peer"),
-                ));
-            }
+            require_host_bound_peer(&peers_root, &slug)?;
             crate::peers::host_tools::ToolHost::Peer(slug)
         }
         None => {
@@ -23316,42 +23308,6 @@ fn is_auth_scope_violation(error: &RpcError) -> bool {
         .unwrap_or(false)
 }
 
-// The session/open pipeline needs the approval and question stores, live
-// forwarders, negotiated features, and the caller's profile scope as separate
-// pieces — a flat dependency list, not a missing struct.
-#[allow(clippy::too_many_arguments, dead_code)]
-async fn handle_session_open(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    live_forwarders: &SharedLiveForwarders,
-    connection_profile_id: Option<&str>,
-    pinned_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: SessionOpenParams,
-    session_ingress: bool,
-) -> bool {
-    handle_session_open_with_mode(
-        ws,
-        state,
-        ledger,
-        approvals,
-        questions,
-        live_forwarders,
-        connection_profile_id,
-        pinned_profile_id,
-        features,
-        id,
-        params,
-        session_ingress,
-        false,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_session_open_with_mode(
     ws: &WsConnection,
@@ -24704,36 +24660,6 @@ struct SessionOpenOutcome {
     /// or `None` when its scope is not a tenant boundary and filtering it
     /// would starve it. See `connection_filterable_profile_scope`.
     profile_scope: Option<String>,
-}
-
-// Threading both the approval store and the (UPCR-2026-023) question store
-// through the session/open contract pushes this past clippy's 7-arg lint;
-// the parameters are a flat dependency list, not a missing struct.
-#[allow(clippy::too_many_arguments, dead_code)]
-async fn open_session_result(
-    state: &Arc<AppState>,
-    ledger: &UiProtocolLedger,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    connection_id: ConnectionId,
-    connection_profile_id: Option<&str>,
-    pinned_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    params: SessionOpenParams,
-) -> Result<SessionOpenOutcome, RpcError> {
-    open_session_result_with_mode(
-        state,
-        ledger,
-        approvals,
-        questions,
-        connection_id,
-        connection_profile_id,
-        pinned_profile_id,
-        features,
-        params,
-        false,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
