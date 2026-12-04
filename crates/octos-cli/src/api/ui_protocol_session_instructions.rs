@@ -1,6 +1,6 @@
 //! The instruction panel and model turns resolve the same files.
 use super::*;
-use crate::runtime::SessionRuntime;
+use crate::{commands::BOOTSTRAP_FILES, runtime::SessionRuntime};
 use octos_bus::session::delivery::DeliveryWorkspace;
 use octos_core::gateway::DeliveryFileStamp;
 use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
@@ -80,24 +80,27 @@ fn locations(runtime: &SessionRuntime) -> io::Result<Vec<Location>> {
 }
 
 fn bootstrap_paths(state: &AppState, runtime: &SessionRuntime) -> io::Result<Vec<PathBuf>> {
-    let mut paths = vec![runtime.profile.data_dir.join(WORKSPACE_FILE)];
-    paths.extend(
+    let mut roots = vec![runtime.profile.data_dir.clone()];
+    roots.extend(
         state
             .profiles
             .values()
-            .map(|p| p.data_dir.join(WORKSPACE_FILE)),
+            .map(|profile| profile.data_dir.clone()),
     );
     if let Some(store) = &state.profile_store {
         let profiles = store.list().map_err(io::Error::other)?;
-        paths.extend(
+        roots.extend(
             profiles
                 .iter()
-                .map(|p| store.resolve_data_dir(p).join(WORKSPACE_FILE)),
+                .map(|profile| store.resolve_data_dir(profile)),
         );
     }
-    paths.sort_unstable();
-    paths.dedup();
-    Ok(paths)
+    roots.sort_unstable();
+    roots.dedup();
+    Ok(roots
+        .into_iter()
+        .flat_map(|root| BOOTSTRAP_FILES.map(|filename| root.join(filename)))
+        .collect())
 }
 
 fn is_same_path(path: &Path, root: &Path, name: &str) -> bool {
@@ -107,6 +110,21 @@ fn is_same_path(path: &Path, root: &Path, name: &str) -> bool {
             .and_then(|dir| dir.canonicalize().ok())
             .as_deref()
             == Some(root)
+}
+
+// canonicalize cannot resolve a bootstrap link whose final target does not exist yet.
+fn reserves_file(path: &Path, root: &Path, name: &str) -> bool {
+    let mut path = path.to_path_buf();
+    for _ in 0..40 {
+        if is_same_path(&path, root, name) {
+            return true;
+        }
+        let Ok(link) = std::fs::read_link(&path) else {
+            return false;
+        };
+        path = path.with_file_name(link);
+    }
+    false
 }
 
 impl Location {
@@ -126,11 +144,10 @@ impl Location {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // An operator's bootstrap symlink can reserve an absent file.
-                if bootstrap.iter().any(|path| {
-                    std::fs::read_link(path).is_ok_and(|link| {
-                        is_same_path(&path.with_file_name(link), &self.root, &self.name)
-                    })
-                }) {
+                if bootstrap
+                    .iter()
+                    .any(|path| reserves_file(path, &self.root, &self.name))
+                {
                     return Ok(None);
                 }
                 return Ok(Some(Snapshot {
