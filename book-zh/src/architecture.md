@@ -868,7 +868,7 @@ pub struct PluginToolDef {
 pub struct PluginLoader;  // stateless, all methods are associated functions
 ```
 
-**`load_into(registry, dirs)`**：
+**`load_into_with_options(registry, dirs, extra_env, options)`**：
 1. 扫描每个目录的子目录
 2. 对每个子目录查找 `manifest.json`
 3. 解析清单，查找可执行文件（先尝试目录名，再尝试 `main`）
