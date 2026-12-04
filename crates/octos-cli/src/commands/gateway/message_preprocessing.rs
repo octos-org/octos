@@ -455,17 +455,7 @@ pub fn resolve_reply_target(
     }
 }
 
-/// Build a simple text reply to send back on the same channel/chat.
-pub fn make_reply(channel: &str, chat_id: &str, content: impl Into<String>) -> OutboundMessage {
-    OutboundMessage {
-        channel: channel.to_string(),
-        chat_id: chat_id.to_string(),
-        content: content.into(),
-        reply_to: None,
-        media: vec![],
-        metadata: serde_json::json!({}),
-    }
-}
+pub(crate) use crate::gateway_dispatcher::make_reply;
 
 /// Transcribe audio by spawning the voice platform skill binary.
 async fn transcribe_via_skill(voice_binary: &Path, input_json: &str) -> eyre::Result<String> {

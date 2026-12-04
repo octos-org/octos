@@ -250,9 +250,7 @@ fn cmd_extract(file: &Path) -> Result<()> {
 }
 
 fn extract_pptx(file: &Path) -> Result<()> {
-    let reader =
-        fs::File::open(file).wrap_err_with(|| format!("failed to open {}", file.display()))?;
-    let mut archive = zip::ZipArchive::new(reader).wrap_err("not a valid ZIP/Office file")?;
+    let mut archive = open_office_zip(file)?;
 
     // Parse presentation.xml.rels to map rId -> slide paths
     let rid_to_target = parse_rels_from_zip(&mut archive, "ppt/_rels/presentation.xml.rels")?;
@@ -308,9 +306,7 @@ fn extract_pptx(file: &Path) -> Result<()> {
 }
 
 fn extract_docx(file: &Path) -> Result<()> {
-    let reader =
-        fs::File::open(file).wrap_err_with(|| format!("failed to open {}", file.display()))?;
-    let mut archive = zip::ZipArchive::new(reader).wrap_err("not a valid ZIP/Office file")?;
+    let mut archive = open_office_zip(file)?;
 
     let xml = read_zip_entry(&mut archive, "word/document.xml")?;
 
@@ -330,9 +326,7 @@ fn extract_docx(file: &Path) -> Result<()> {
 }
 
 fn extract_xlsx(file: &Path) -> Result<()> {
-    let reader =
-        fs::File::open(file).wrap_err_with(|| format!("failed to open {}", file.display()))?;
-    let mut archive = zip::ZipArchive::new(reader).wrap_err("not a valid ZIP/Office file")?;
+    let mut archive = open_office_zip(file)?;
 
     // Read shared strings
     let shared_strings = match read_zip_entry(&mut archive, "xl/sharedStrings.xml") {
@@ -394,9 +388,7 @@ fn cmd_unpack(file: &Path, output: &Path) -> Result<()> {
         bail!("Expected .pptx, .docx, or .xlsx file");
     }
 
-    let reader =
-        fs::File::open(file).wrap_err_with(|| format!("failed to open {}", file.display()))?;
-    let mut archive = zip::ZipArchive::new(reader).wrap_err("not a valid ZIP/Office file")?;
+    let mut archive = open_office_zip(file)?;
 
     fs::create_dir_all(output)?;
 
@@ -519,8 +511,7 @@ fn cmd_pack(input: &Path, output: &Path) -> Result<()> {
         .compression_method(zip::CompressionMethod::Deflated);
 
     // Collect all files, sorted for deterministic output
-    let mut files: Vec<PathBuf> = Vec::new();
-    collect_files(input, &mut files)?;
+    let mut files = walkdir(input)?;
     files.sort();
 
     for file_path in &files {
@@ -557,19 +548,6 @@ fn cmd_pack(input: &Path, output: &Path) -> Result<()> {
         output.display().to_string().green()
     );
 
-    Ok(())
-}
-
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, out)?;
-        } else {
-            out.push(path);
-        }
-    }
     Ok(())
 }
 
@@ -1676,6 +1654,12 @@ fn extract_xlsx_rows(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
 }
 
 // ─── Filesystem helpers ───
+
+fn open_office_zip(file: &Path) -> Result<zip::ZipArchive<fs::File>> {
+    let reader =
+        fs::File::open(file).wrap_err_with(|| format!("failed to open {}", file.display()))?;
+    zip::ZipArchive::new(reader).wrap_err("not a valid ZIP/Office file")
+}
 
 fn walkdir(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();

@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use eyre::WrapErr;
 use octos_bus::ChannelManager;
 
-use super::{BotOwners, settings_str};
+use super::{BotOwners, settings_str, settings_u64};
 use crate::bot_owner::BotOwner;
 use crate::config::ChannelEntry;
 
@@ -30,11 +30,7 @@ pub fn register(
         .map_err(|why| eyre::eyre!("feishu channel refused: {why}"))?;
     owners.held.push(owner);
     let mode = settings_str(&entry.settings, "mode", "ws");
-    let webhook_port: u16 = entry
-        .settings
-        .get("webhook_port")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(9321) as u16;
+    let webhook_port: u16 = settings_u64(&entry.settings, "webhook_port", 9321) as u16;
     let encrypt_key = entry.settings.get("encrypt_key").and_then(|v| v.as_str());
     // An empty encrypt_key must not arm the channel: sha256("") is publicly
     // known, so signature verification and event decryption would both accept
