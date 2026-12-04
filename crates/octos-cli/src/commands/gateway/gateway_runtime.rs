@@ -19,7 +19,7 @@ use octos_agent::{AgentConfig, HookContext, HookExecutor, ToolRegistry};
 use octos_bus::{
     ActiveSessionStore, ChannelManager, CronService, HeartbeatService, SessionManager, create_bus,
 };
-use octos_llm::{AdaptiveRouter, LlmProvider, ProviderRouter, RetryProvider, SwappableProvider};
+use octos_llm::{AdaptiveRouter, LlmProvider, ProviderRouter, RetryProvider};
 use octos_memory::{EpisodeStore, MemoryStore};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tracing::{info, warn};
@@ -506,11 +506,10 @@ impl GatewayRuntime {
         // `profile_runtime.runtime_qos_catalog` — single source of
         // truth, no second chain built. Non-profile paths construct
         // the chain inline (the legacy behavior).
-        let (model_id, adaptive_router_ref, runtime_qos_catalog, swappable, llm) = if let Some(rt) =
+        let (model_id, adaptive_router_ref, runtime_qos_catalog, llm) = if let Some(rt) =
             profile_runtime.as_ref()
         {
-            let swappable = Arc::new(SwappableProvider::new(rt.llm.clone()));
-            let llm: Arc<dyn LlmProvider> = swappable.clone();
+            let llm: Arc<dyn LlmProvider> = rt.llm.clone();
             eprintln!(
                 "[gateway] LLM provider sourced from ProfileRuntime, model={}",
                 rt.primary_model_id,
@@ -519,7 +518,6 @@ impl GatewayRuntime {
                 rt.primary_model_id.clone(),
                 rt.adaptive_router.clone(),
                 rt.runtime_qos_catalog.clone(),
-                swappable,
                 llm,
             )
         } else {
@@ -555,16 +553,11 @@ impl GatewayRuntime {
             let adaptive_router_ref: Option<Arc<AdaptiveRouter>> = bundle.adaptive_router;
             let runtime_qos_catalog = bundle.runtime_qos_catalog;
 
-            // Wrap LLM in SwappableProvider for runtime model switching
-            let swappable = Arc::new(SwappableProvider::new(bundle.llm));
-            let llm: Arc<dyn LlmProvider> = swappable.clone();
-            (
-                model_id,
-                adaptive_router_ref,
-                runtime_qos_catalog,
-                swappable,
-                llm,
-            )
+            // Keep the gateway-level provider immutable; each session actor
+            // wraps its own `SwappableProvider` handle via `ActorFactory` so
+            // runtime model swaps stay strictly session-scoped.
+            let llm: Arc<dyn LlmProvider> = bundle.llm;
+            (model_id, adaptive_router_ref, runtime_qos_catalog, llm)
         };
 
         let memory: Arc<EpisodeStore> = if let Some(rt) = profile_runtime.as_ref() {
@@ -1073,12 +1066,9 @@ impl GatewayRuntime {
                 tools.register(octos_agent::MemoryNoteTool::new(memory_store.clone()));
             }
 
-            // Runtime model switching tool
-            tools.register(crate::tools::SwitchModelTool::new(
-                swappable.clone(),
-                config.clone(),
-                cmd.profile.clone(),
-            ));
+            // Runtime model switching tool (`model_check`) is registered per
+            // session in `ActorFactory::spawn` with a session-scoped
+            // `SwappableProvider` so one session's swap never affects others.
         }
 
         // admin_mode adds admin API tools on top of the full tool set
@@ -1347,6 +1337,7 @@ impl GatewayRuntime {
             ),
             task_query_store: task_query_store.clone(),
             subagent_output_router: subagent_output_router.clone(),
+            switch_model_config: Some(config.clone()),
         };
         let profile_factory_builder =
             profile_store

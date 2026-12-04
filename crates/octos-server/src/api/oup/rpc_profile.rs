@@ -845,6 +845,7 @@ pub(super) async fn raw_profile_delete(
     };
 
     let subs = store.list_sub_accounts(profile_id).unwrap_or_default();
+    crate::api::admin::stop_profile_and_sub_gateways(state, profile_id, &subs).await;
     for sub in &subs {
         let sub_data_dir = store.resolve_data_dir(sub);
         crate::runtime::chat_workspace::unregister_profile(&sub_data_dir);

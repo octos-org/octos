@@ -187,7 +187,11 @@ pub fn max_output_tokens(model_id: &str) -> u32 {
         65_535
     } else if m.contains("glm") || m.contains("minimax") {
         128_000
-    } else if m.contains("gpt-4") || m.contains("gpt-5") || m.contains("claude") {
+    } else if m.contains("gpt-4")
+        || m.contains("gpt-5")
+        || m.contains("gpt-6")
+        || m.contains("claude")
+    {
         32_768
     } else if m.contains("deepseek") {
         8_000
@@ -434,4 +438,14 @@ pub(crate) async fn route_fits_request(
     let estimated = provider.estimate_request_tokens(messages, tools);
     let margin = (window / 8).clamp(64, 1024);
     estimated <= window.saturating_sub(margin)
+}
+
+#[cfg(test)]
+mod gpt6_context_tests {
+    use super::*;
+
+    #[test]
+    fn gpt6_default_max_output_tokens_matches_modern_gpt_family() {
+        assert_eq!(max_output_tokens("gpt-6.2-astra"), 32_768);
+    }
 }

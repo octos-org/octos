@@ -836,6 +836,7 @@ impl ProfileActorFactoryBuilder {
             ),
             task_query_store: self.task_query_store.clone(),
             subagent_output_router: self.subagent_output_router.clone(),
+            switch_model_config: Some(profile_config.clone()),
         })
     }
 }

@@ -1311,7 +1311,7 @@ impl SupervisorStore {
                 .map_err(sqlite_io_err)?;
             if migrated.is_none() {
                 let legacy = if self.events_path.exists() || self.snapshot_path.exists() {
-                    self.load_jsonl_state_with_cutoff().ok().map(|(s, _)| s)
+                    Some(self.load_jsonl_state_with_cutoff()?.0)
                 } else {
                     None
                 };
@@ -2979,5 +2979,106 @@ mod t22_supervisor_sqlite_tests {
                 .applied_event_ids
                 .contains("continuation_queued:g-dedupe:c-dedupe:2")
         );
+    }
+
+    #[test]
+    fn polish_failed_legacy_read_does_not_mark_continuations_migrated() {
+        use rusqlite::OptionalExtension;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SupervisorStore::new(dir.path());
+
+        // Seed a valid legacy continuation in JSONL.
+        let legacy_rec = PendingContinuationRecord {
+            group_id: "g-legacy-retry".to_string(),
+            continuation_id: "c-legacy-retry".to_string(),
+            child_id: None,
+            prompt: Some("must be imported after transient failure clears".to_string()),
+            status: ContinuationStatus::Queued,
+            queued_at_ms: 1_000,
+            started_at_ms: None,
+            completed_at_ms: None,
+            result: None,
+            attempt: 1,
+            metadata: SupervisorMetadata::new(),
+        };
+        store
+            .append_event(
+                "legacy-retry-evt-1",
+                SupervisorEvent::ContinuationQueued {
+                    continuation: legacy_rec,
+                },
+            )
+            .unwrap();
+
+        // Inject an unreadable/corrupt legacy snapshot so `load_jsonl_state_with_cutoff` fails.
+        fs::write(&store.snapshot_path, "{corrupt-snapshot-json").unwrap();
+
+        let incoming = PendingContinuationRecord {
+            group_id: "g-new".to_string(),
+            continuation_id: "c-new".to_string(),
+            child_id: None,
+            prompt: Some("new wal entry".to_string()),
+            status: ContinuationStatus::Queued,
+            queued_at_ms: 2_000,
+            started_at_ms: None,
+            completed_at_ms: None,
+            result: None,
+            attempt: 1,
+            metadata: SupervisorMetadata::new(),
+        };
+        let err = store
+            .record_continuation_queued(incoming.clone())
+            .expect_err(
+                "legacy migration read error must propagate instead of silently succeeding",
+            );
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Migration marker must NOT have been committed.
+        let conn = rusqlite::Connection::open(&store.continuations_db_path).unwrap();
+        let migrated: Option<String> = conn
+            .query_row(
+                "SELECT v FROM continuation_meta WHERE k = ?1",
+                rusqlite::params![CONTINUATIONS_MIGRATED_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(
+            migrated.is_none(),
+            "CONTINUATIONS_MIGRATED_KEY must not be set after a failing legacy read"
+        );
+        drop(conn);
+
+        // Once the legacy read issue clears, a subsequent operation completes the
+        // one-shot migration and preserves both legacy continuations and dedup IDs.
+        fs::remove_file(&store.snapshot_path).unwrap();
+        store
+            .record_continuation_queued(incoming)
+            .expect("migration must succeed once legacy state is readable");
+
+        let conn = rusqlite::Connection::open(&store.continuations_db_path).unwrap();
+        let migrated: Option<String> = conn
+            .query_row(
+                "SELECT v FROM continuation_meta WHERE k = ?1",
+                rusqlite::params![CONTINUATIONS_MIGRATED_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(migrated.as_deref(), Some("1"));
+
+        let reloaded = SupervisorStore::new(dir.path()).load_state().unwrap();
+        assert!(
+            reloaded
+                .continuations
+                .contains_key("g-legacy-retry/c-legacy-retry"),
+            "legacy continuation must be imported on retry after failed migration"
+        );
+        assert!(
+            reloaded.applied_event_ids.contains("legacy-retry-evt-1"),
+            "legacy applied event ID must be imported on retry after failed migration"
+        );
+        assert!(reloaded.continuations.contains_key("g-new/c-new"));
     }
 }

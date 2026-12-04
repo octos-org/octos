@@ -419,6 +419,7 @@ async fn execute_peer_purge(
             },
             &emit_cancelled,
         )
+        .await
         .map_err(RpcError::internal_error)?;
     }
     let mut contexts_closed = 0;

@@ -194,6 +194,12 @@ impl Tool for SwitchModelTool {
 }
 
 impl SwitchModelTool {
+    fn route_config(&self, route: &ConfiguredModelRoute) -> Config {
+        let mut cfg = self.config.clone();
+        cfg.api_key_env = route.api_key_env.clone();
+        cfg
+    }
+
     fn handle_list(&self) -> Result<ToolResult> {
         let (current_provider, current_model) = self.swappable.provider_info();
         let routes = self.allowed_routes();
@@ -211,20 +217,19 @@ impl SwitchModelTool {
         } else {
             for route in &routes {
                 let entry = octos_llm::registry::lookup(&route.provider);
-                let effective_env = route
-                    .api_key_env
-                    .as_deref()
-                    .or_else(|| entry.and_then(|e| e.api_key_env));
+                let route_cfg = self.route_config(route);
                 let key_status = if entry.is_some_and(|e| !e.requires_api_key) {
                     "no key needed"
-                } else if let Some(env_var) = effective_env {
-                    if std::env::var(env_var).is_ok() {
+                } else if let Some(entry) = entry {
+                    if route_cfg.get_api_key(entry.name).is_ok() {
                         "ready"
                     } else {
                         "needs API key"
                     }
-                } else {
+                } else if route_cfg.get_api_key(&route.provider).is_ok() {
                     "ready"
+                } else {
+                    "needs API key"
                 };
                 lines.push(format!(
                     "  - {}/{} [{}]",
@@ -290,36 +295,23 @@ impl SwitchModelTool {
             }
         };
 
-        // Check API key availability using ONLY the operator-configured or canonical env var.
-        let effective_env = route.api_key_env.as_deref().or(entry.api_key_env);
-        if entry.requires_api_key {
-            if let Some(env_var) = effective_env {
-                if std::env::var(env_var).is_err() {
-                    return ToolResult {
-                        output: format!(
-                            "Error: API key not available. \
-                             Set the {env_var} environment variable."
-                        ),
-                        success: false,
-                        ..Default::default()
-                    };
-                }
-            } else {
-                return ToolResult {
-                    output: format!(
-                        "Error: Provider '{}' requires an API key \
-                         but no env var is configured.",
-                        route.provider
-                    ),
-                    success: false,
-                    ..Default::default()
-                };
-            }
+        // Build config strictly from the operator-configured route (never LLM-supplied)
+        // and check API key availability via the profile credential resolver
+        // (respecting `profile.env_vars`, `AuthStore`, `bypass_auth_store`, and
+        // `bypass_host_env`).
+        let new_config = self.route_config(&route);
+        if entry.requires_api_key
+            && let Err(err) = new_config.get_api_key(entry.name)
+        {
+            return ToolResult {
+                output: format!(
+                    "Error: API key not available for '{}': {err}",
+                    route.provider
+                ),
+                success: false,
+                ..Default::default()
+            };
         }
-
-        // Build config strictly from the operator-configured route (never LLM-supplied).
-        let mut new_config = self.config.clone();
-        new_config.api_key_env = route.api_key_env.clone();
 
         let new_provider = match octos_services::provider_factory::create_provider_with_api_type(
             &route.provider,
@@ -572,6 +564,113 @@ mod tests {
         assert!(
             !res.output.contains("Other Providers (can switch to)"),
             "list must not advertise arbitrary unconfigured providers as switchable"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_resolve_profile_env_vars_without_host_env_when_listing_and_switching() {
+        let mut config = Config {
+            bypass_auth_store: true,
+            bypass_host_env: true,
+            ..Default::default()
+        };
+        config.env_vars.insert(
+            "OCTOS_POLISH_PROFILE_SCOPED_OPENAI_KEY".to_string(),
+            "sk-profile-scoped-only".to_string(),
+        );
+        config.fallback_models.push(FallbackModel {
+            provider: "openai".into(),
+            model: Some("gpt-4o".into()),
+            base_url: None,
+            api_key_env: Some("OCTOS_POLISH_PROFILE_SCOPED_OPENAI_KEY".into()),
+            model_hints: None,
+            api_type: None,
+            cost_per_m: None,
+            strong: true,
+            context_window: None,
+        });
+
+        let (tool, swappable) = make_tool(config, None);
+        let list = tool
+            .execute(&serde_json::json!({ "action": "list" }))
+            .await
+            .expect("list result");
+        assert!(list.success);
+        assert!(
+            list.output.contains("openai/gpt-4o [ready]"),
+            "profile-scoped env_vars key must report ready even when absent from host env: {}",
+            list.output
+        );
+
+        let switch = tool
+            .execute(&serde_json::json!({
+                "action": "switch",
+                "provider": "openai",
+                "model": "gpt-4o"
+            }))
+            .await
+            .expect("switch result");
+        assert!(
+            switch.success,
+            "profile-scoped env_vars key must allow model switch: {}",
+            switch.output
+        );
+        assert_eq!(
+            swappable.provider_info(),
+            ("openai".to_string(), "gpt-4o".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn should_respect_bypass_host_env_when_profile_has_no_credential() {
+        // Use a host env var guaranteed to exist (`PATH`) as the route's api_key_env:
+        // with `bypass_host_env = true` and empty `env_vars`, SwitchModelTool must
+        // refuse to treat the host env var as a valid tenant credential.
+        let mut config = Config {
+            bypass_auth_store: true,
+            bypass_host_env: true,
+            ..Default::default()
+        };
+        config.fallback_models.push(FallbackModel {
+            provider: "openai".into(),
+            model: Some("gpt-4o".into()),
+            base_url: None,
+            api_key_env: Some("PATH".into()),
+            model_hints: None,
+            api_type: None,
+            cost_per_m: None,
+            strong: true,
+            context_window: None,
+        });
+
+        let (tool, swappable) = make_tool(config, None);
+        let list = tool
+            .execute(&serde_json::json!({ "action": "list" }))
+            .await
+            .expect("list result");
+        assert!(list.success);
+        assert!(
+            list.output.contains("openai/gpt-4o [needs API key]"),
+            "bypass_host_env profile must not treat host env var as ready: {}",
+            list.output
+        );
+
+        let switch = tool
+            .execute(&serde_json::json!({
+                "action": "switch",
+                "provider": "openai",
+                "model": "gpt-4o"
+            }))
+            .await
+            .expect("switch result");
+        assert!(
+            !switch.success,
+            "bypass_host_env profile must fail closed instead of inheriting host env: {}",
+            switch.output
+        );
+        assert_eq!(
+            swappable.provider_info(),
+            ("openai".to_string(), "gpt-4o-mini".to_string())
         );
     }
 }

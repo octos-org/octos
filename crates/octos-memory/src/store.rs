@@ -606,7 +606,9 @@ pub struct EpisodeStore {
     /// (`compact_index`, `reset_embedding_provenance`) so a rebuild can never
     /// swap an older snapshot over a newer write.
     index_write_gate: Arc<tokio::sync::Mutex<()>>,
-    dimension: usize,
+    dimension: std::sync::atomic::AtomicUsize,
+    /// Active embedding provenance this handle was opened or reset with, if any.
+    active_provenance: RwLock<Option<EmbeddingProvenance>>,
     /// Persisted embedding provenance loaded from `episodes.redb`.
     stored_provenance: RwLock<Option<EmbeddingProvenance>>,
     /// Set when the store was opened with an active embedding model/provider
@@ -631,33 +633,85 @@ fn sqlite_data_version(db: &EpisodeSqliteDb) -> Result<i64> {
     Ok(version)
 }
 
-fn rebuild_hybrid_index_from_db(
+fn read_stored_provenance(conn: &Connection) -> Result<Option<EmbeddingProvenance>> {
+    let stored = conn
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            params![EMBEDDING_PROVENANCE_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|v| serde_json::from_str::<EmbeddingProvenance>(&v).ok());
+    Ok(stored)
+}
+
+fn compute_provenance_mismatch(
+    active: Option<&EmbeddingProvenance>,
+    stored: Option<&EmbeddingProvenance>,
+) -> Option<EmbeddingProvenanceMismatch> {
+    match (active, stored) {
+        (Some(active), Some(stored)) if stored != active => Some(EmbeddingProvenanceMismatch {
+            stored: stored.clone(),
+            active: active.clone(),
+        }),
+        _ => None,
+    }
+}
+
+struct HybridIndexSnapshot {
+    index: HybridIndex,
+    stored_provenance: Option<EmbeddingProvenance>,
+    provenance_mismatch: Option<EmbeddingProvenanceMismatch>,
+    data_version: i64,
+}
+
+/// Rebuild the in-memory `HybridIndex` alongside embedding provenance and
+/// `PRAGMA data_version` from a single SQLite WAL read transaction so
+/// provenance checks and loaded vectors always observe the exact same snapshot.
+fn rebuild_hybrid_index_snapshot(
     db: &EpisodeSqliteDb,
     dimension: usize,
-    load_embeddings: bool,
-) -> Result<HybridIndex> {
+    active_provenance: Option<&EmbeddingProvenance>,
+) -> Result<HybridIndexSnapshot> {
+    let mut conn = db.lock();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    // First SELECT pins the SQLite WAL read snapshot for this transaction so
+    // provenance, data_version, episodes, and embeddings are mutually consistent.
+    let stored_provenance = read_stored_provenance(&tx)?;
+    let data_version: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
+    let provenance_mismatch =
+        compute_provenance_mismatch(active_provenance, stored_provenance.as_ref());
+    let load_embeddings = provenance_mismatch.is_none();
+
     let mut index = HybridIndex::new(dimension);
-    let conn = db.lock();
-    let mut stmt = conn.prepare(
-        "SELECT e.id, e.json, emb.data
-         FROM episodes e
-         LEFT JOIN embeddings emb ON emb.id = e.id",
-    )?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let ep_id: String = row.get(0)?;
-        let json: String = row.get(1)?;
-        let emb_bytes: Option<Vec<u8>> = row.get(2)?;
-        if let Ok(episode) = serde_json::from_str::<Episode>(&json) {
-            let embedding: Option<Vec<f32>> = if load_embeddings {
-                emb_bytes.and_then(|bytes| bincode::deserialize(&bytes).ok())
-            } else {
-                None
-            };
-            index.insert(&ep_id, &episode.summary, embedding.as_deref());
+    {
+        let mut stmt = tx.prepare(
+            "SELECT e.id, e.json, emb.data
+             FROM episodes e
+             LEFT JOIN embeddings emb ON emb.id = e.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let ep_id: String = row.get(0)?;
+            let json: String = row.get(1)?;
+            let emb_bytes: Option<Vec<u8>> = row.get(2)?;
+            if let Ok(episode) = serde_json::from_str::<Episode>(&json) {
+                let embedding: Option<Vec<f32>> = if load_embeddings {
+                    emb_bytes.and_then(|bytes| bincode::deserialize(&bytes).ok())
+                } else {
+                    None
+                };
+                index.insert(&ep_id, &episode.summary, embedding.as_deref());
+            }
         }
     }
-    Ok(index)
+    tx.commit()?;
+    Ok(HybridIndexSnapshot {
+        index,
+        stored_provenance,
+        provenance_mismatch,
+        data_version,
+    })
 }
 
 impl EpisodeStore {
@@ -673,7 +727,8 @@ impl EpisodeStore {
             db: Some(Arc::new(db)),
             index: RwLock::new(HybridIndex::new(DEFAULT_DIMENSION)),
             index_write_gate: Arc::new(tokio::sync::Mutex::new(())),
-            dimension: DEFAULT_DIMENSION,
+            dimension: std::sync::atomic::AtomicUsize::new(DEFAULT_DIMENSION),
+            active_provenance: RwLock::new(None),
             stored_provenance: RwLock::new(None),
             provenance_mismatch: RwLock::new(None),
             handoff_marker_root: None,
@@ -778,81 +833,60 @@ impl EpisodeStore {
         let db_path = data_dir.join(SQLITE_DB_FILENAME);
         let handoff_marker_root = data_dir.join("conversation-episode-handoff");
 
-        type OpenBundle = (
-            EpisodeSqliteDb,
-            HybridIndex,
-            Option<EmbeddingProvenance>,
-            Option<EmbeddingProvenanceMismatch>,
-            i64,
-        );
+        type OpenBundle = (EpisodeSqliteDb, HybridIndexSnapshot);
+
+        let active_for_open = active_provenance.clone();
 
         // SQLite WAL supports concurrent readers and writers across `octos serve`
         // and `octos gateway`, eliminating `open_or_degraded` silent memory drops.
         // We run the initial open, one-shot legacy `.redb` -> `.db` migration,
         // provenance check, and index rebuild on a blocking worker thread.
-        let (db, index, stored_provenance, provenance_mismatch, initial_data_version): OpenBundle =
+        let (db, snapshot): OpenBundle =
             tokio::task::spawn_blocking(move || -> Result<OpenBundle> {
                 let db = EpisodeSqliteDb::open_file(&db_path)?;
                 migrate_legacy_redb_if_needed(&db, &data_dir)?;
 
-                // Read persisted embedding provenance (if any) and detect mismatch
-                // against the active embedder, including same-dimension model changes.
-                let mut stored_provenance: Option<EmbeddingProvenance> = {
-                    let conn = db.lock();
-                    conn.query_row(
-                        "SELECT value FROM metadata WHERE key = ?1",
-                        params![EMBEDDING_PROVENANCE_KEY],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .and_then(|v| serde_json::from_str::<EmbeddingProvenance>(&v).ok())
-                };
-                let mut provenance_mismatch: Option<EmbeddingProvenanceMismatch> = None;
-                if let Some(active) = active_provenance {
-                    match &stored_provenance {
-                        Some(stored) if *stored != active => {
-                            warn!(
-                                path = %data_dir.display(),
-                                stored_provider = %stored.provider,
-                                stored_model = %stored.model,
-                                stored_dimension = stored.dimension,
-                                active_provider = %active.provider,
-                                active_model = %active.model,
-                                active_dimension = active.dimension,
-                                "episode store embedding provenance mismatch — \
-                                 skipping persisted vectors (BM25-only until re-embedded)"
-                            );
-                            provenance_mismatch = Some(EmbeddingProvenanceMismatch {
-                                stored: stored.clone(),
-                                active,
-                            });
-                        }
-                        Some(_) => {}
-                        None => {
-                            let conn = db.lock();
-                            let json = serde_json::to_string(&active)?;
-                            conn.execute(
-                                "INSERT INTO metadata (key, value) VALUES (?1, ?2)
-                                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                                params![EMBEDDING_PROVENANCE_KEY, json.as_str()],
-                            )?;
-                            stored_provenance = Some(active);
-                        }
+                // Seed initial provenance atomically if none is recorded yet;
+                // `INSERT OR IGNORE` preserves any sibling opener's provenance.
+                if let Some(active) = active_for_open.as_ref() {
+                    let mut conn = db.lock();
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    if read_stored_provenance(&tx)?.is_none() {
+                        let json = serde_json::to_string(active)?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, ?2)",
+                            params![EMBEDDING_PROVENANCE_KEY, json.as_str()],
+                        )?;
                     }
+                    tx.commit()?;
                 }
 
-                // Rebuild in-memory hybrid index from stored data; skip persisted
-                // vectors when provenance disagrees so incompatible vector spaces
-                // are never silently mixed.
-                let load_embeddings = provenance_mismatch.is_none();
-                let initial_data_version = sqlite_data_version(&db)?;
-                let index = rebuild_hybrid_index_from_db(&db, dimension, load_embeddings)?;
+                // Read persisted embedding provenance, data_version, and rebuild
+                // the in-memory hybrid index from ONE SQLite WAL snapshot; skip
+                // persisted vectors when provenance disagrees so incompatible
+                // vector spaces are never silently mixed.
+                let snapshot =
+                    rebuild_hybrid_index_snapshot(&db, dimension, active_for_open.as_ref())?;
+                if let Some(mismatch) = snapshot.provenance_mismatch.as_ref() {
+                    warn!(
+                        path = %data_dir.display(),
+                        stored_provider = %mismatch.stored.provider,
+                        stored_model = %mismatch.stored.model,
+                        stored_dimension = mismatch.stored.dimension,
+                        active_provider = %mismatch.active.provider,
+                        active_model = %mismatch.active.model,
+                        active_dimension = mismatch.active.dimension,
+                        "episode store embedding provenance mismatch — \
+                         skipping persisted vectors (BM25-only until re-embedded)"
+                    );
+                }
 
                 // One summary instead of one line per episode. `insert` warns on
                 // the first mismatch and counts the rest, so without this a
                 // model change was either a single warning buried in the boot
                 // log or (before) thousands of identical ones.
-                let coverage = index.vector_coverage();
+                let coverage = snapshot.index.vector_coverage();
                 if coverage.has_dimension_mismatch() {
                     warn!(
                         path = %data_dir.display(),
@@ -871,26 +905,37 @@ impl EpisodeStore {
                     total = coverage.total,
                     "opened SQLite WAL episode store"
                 );
-                Ok((
-                    db,
-                    index,
-                    stored_provenance,
-                    provenance_mismatch,
-                    initial_data_version,
-                ))
+                Ok((db, snapshot))
             })
             .await??;
 
         Ok(Self {
             db: Some(Arc::new(db)),
-            index: RwLock::new(index),
+            index: RwLock::new(snapshot.index),
             index_write_gate: Arc::new(tokio::sync::Mutex::new(())),
-            dimension,
-            stored_provenance: RwLock::new(stored_provenance),
-            provenance_mismatch: RwLock::new(provenance_mismatch),
+            dimension: std::sync::atomic::AtomicUsize::new(dimension),
+            active_provenance: RwLock::new(active_provenance),
+            stored_provenance: RwLock::new(snapshot.stored_provenance),
+            provenance_mismatch: RwLock::new(snapshot.provenance_mismatch),
             handoff_marker_root: Some(handoff_marker_root),
-            last_data_version: std::sync::atomic::AtomicI64::new(initial_data_version),
+            last_data_version: std::sync::atomic::AtomicI64::new(snapshot.data_version),
         })
+    }
+
+    fn apply_index_snapshot(&self, snapshot: HybridIndexSnapshot) {
+        use std::sync::atomic::Ordering;
+
+        *self.index.write().unwrap_or_else(|e| e.into_inner()) = snapshot.index;
+        *self
+            .stored_provenance
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = snapshot.stored_provenance;
+        *self
+            .provenance_mismatch
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = snapshot.provenance_mismatch;
+        self.last_data_version
+            .store(snapshot.data_version, Ordering::Release);
     }
 
     /// `true` when this store is operating in the degraded in-memory
@@ -923,12 +968,14 @@ impl EpisodeStore {
     /// Clear stale embeddings after a provenance change, persist `active`,
     /// rebuild the BM25-only in-memory index, and clear the mismatch flag.
     pub async fn reset_embedding_provenance(&self, active: EmbeddingProvenance) -> Result<()> {
+        use std::sync::atomic::Ordering;
+
         let Some(db) = self.db.clone() else {
             return Ok(());
         };
         let _gate = self.index_write_gate.lock().await;
         let active_for_db = active.clone();
-        let rebuilt = tokio::task::spawn_blocking(move || -> Result<HybridIndex> {
+        let snapshot = tokio::task::spawn_blocking(move || -> Result<HybridIndexSnapshot> {
             {
                 let mut conn = db.lock();
                 let tx =
@@ -942,19 +989,16 @@ impl EpisodeStore {
                 )?;
                 tx.commit()?;
             }
-            rebuild_hybrid_index_from_db(&db, active_for_db.dimension, false)
+            rebuild_hybrid_index_snapshot(&db, active_for_db.dimension, Some(&active_for_db))
         })
         .await??;
 
-        *self.index.write().unwrap_or_else(|e| e.into_inner()) = rebuilt;
+        self.dimension.store(active.dimension, Ordering::Release);
         *self
-            .stored_provenance
+            .active_provenance
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(active);
-        *self
-            .provenance_mismatch
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.apply_index_snapshot(snapshot);
         Ok(())
     }
 
@@ -966,16 +1010,22 @@ impl EpisodeStore {
     }
 
     async fn compact_index_locked(&self) -> Result<bool> {
+        use std::sync::atomic::Ordering;
+
         let Some(db) = self.db.clone() else {
             return Ok(false);
         };
-        let dim = self.dimension;
-        let load_embeddings = self.provenance_mismatch().is_none();
-        let rebuilt = tokio::task::spawn_blocking(move || {
-            rebuild_hybrid_index_from_db(&db, dim, load_embeddings)
+        let dim = self.dimension.load(Ordering::Acquire);
+        let active_provenance = self
+            .active_provenance
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            rebuild_hybrid_index_snapshot(&db, dim, active_provenance.as_ref())
         })
         .await??;
-        *self.index.write().unwrap_or_else(|e| e.into_inner()) = rebuilt;
+        self.apply_index_snapshot(snapshot);
         Ok(true)
     }
 
@@ -1502,6 +1552,8 @@ impl EpisodeStore {
     }
 
     pub async fn store_embedding(&self, episode_id: &str, embedding: Vec<f32>) -> Result<()> {
+        use std::sync::atomic::Ordering;
+
         let _gate = self.index_write_gate.lock().await;
         // Degraded fallback: skip the disk write, update the in-memory
         // embedding entry only, return success.
@@ -1515,28 +1567,111 @@ impl EpisodeStore {
             return Ok(());
         };
         let ep_id = episode_id.to_string();
+        let embedding_len = embedding.len();
         let emb_bytes = bincode::serialize(&embedding).wrap_err("failed to serialize embedding")?;
+        let active_provenance = self
+            .active_provenance
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dim = self.dimension.load(Ordering::Acquire);
 
-        tokio::task::spawn_blocking(move || {
-            let conn = db.lock();
-            conn.execute(
-                "INSERT INTO embeddings (id, data) VALUES (?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET data = excluded.data",
-                params![ep_id.as_str(), emb_bytes.as_slice()],
-            )?;
-            Ok::<_, eyre::Report>(())
+        enum WriteOutcome {
+            Written,
+            ProvenanceMismatch {
+                mismatch: EmbeddingProvenanceMismatch,
+                snapshot: Box<HybridIndexSnapshot>,
+            },
+            DimensionMismatch {
+                expected: usize,
+                actual: usize,
+            },
+        }
+
+        let outcome = tokio::task::spawn_blocking(move || -> Result<WriteOutcome> {
+            let mismatch_found = {
+                let mut conn = db.lock();
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let stored = read_stored_provenance(&tx)?;
+                if let Some(mismatch) =
+                    compute_provenance_mismatch(active_provenance.as_ref(), stored.as_ref())
+                {
+                    drop(tx);
+                    Some(mismatch)
+                } else {
+                    let expected_dim = active_provenance
+                        .as_ref()
+                        .map(|p| p.dimension)
+                        .or_else(|| stored.as_ref().map(|p| p.dimension));
+                    if let Some(expected) = expected_dim
+                        && embedding_len != expected
+                    {
+                        return Ok(WriteOutcome::DimensionMismatch {
+                            expected,
+                            actual: embedding_len,
+                        });
+                    }
+                    if stored.is_none()
+                        && let Some(active) = active_provenance.as_ref()
+                    {
+                        let json = serde_json::to_string(active)?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, ?2)",
+                            params![EMBEDDING_PROVENANCE_KEY, json.as_str()],
+                        )?;
+                    }
+                    tx.execute(
+                        "INSERT INTO embeddings (id, data) VALUES (?1, ?2)
+                         ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+                        params![ep_id.as_str(), emb_bytes.as_slice()],
+                    )?;
+                    tx.commit()?;
+                    None
+                }
+            };
+            if let Some(mismatch) = mismatch_found {
+                let snapshot = rebuild_hybrid_index_snapshot(&db, dim, active_provenance.as_ref())?;
+                return Ok(WriteOutcome::ProvenanceMismatch {
+                    mismatch,
+                    snapshot: Box::new(snapshot),
+                });
+            }
+            Ok(WriteOutcome::Written)
         })
         .await??;
 
-        // Attach embedding to the existing in-memory index entry.
-        match self.index.write() {
-            Ok(mut idx) => {
-                idx.add_embedding(episode_id, &embedding);
+        match outcome {
+            WriteOutcome::Written => {
+                // Attach embedding to the existing in-memory index entry.
+                match self.index.write() {
+                    Ok(mut idx) => {
+                        idx.add_embedding(episode_id, &embedding);
+                    }
+                    Err(e) => warn!("index write lock poisoned, skipping embedding update: {e}"),
+                }
+                Ok(())
             }
-            Err(e) => warn!("index write lock poisoned, skipping embedding update: {e}"),
+            WriteOutcome::ProvenanceMismatch { mismatch, snapshot } => {
+                self.apply_index_snapshot(*snapshot);
+                eyre::bail!(
+                    "refusing to store embedding for '{episode_id}': embedding provenance mismatch \
+                     (stored={}/{}:{}, active={}/{}:{})",
+                    mismatch.stored.provider,
+                    mismatch.stored.model,
+                    mismatch.stored.dimension,
+                    mismatch.active.provider,
+                    mismatch.active.model,
+                    mismatch.active.dimension,
+                );
+            }
+            WriteOutcome::DimensionMismatch { expected, actual } => {
+                eyre::bail!(
+                    "refusing to store embedding for '{episode_id}': dimension mismatch \
+                     (expected {expected}, got {actual})"
+                );
+            }
         }
-
-        Ok(())
     }
 
     /// Delete an episode by its ID. Removes from all DB tables and the in-memory index.
@@ -1754,23 +1889,31 @@ impl EpisodeStore {
         if current == self.last_data_version.load(Ordering::Acquire) {
             return Ok(());
         }
-        let dimension = self.dimension;
-        let load_embeddings = self
-            .provenance_mismatch
+        let dimension = self.dimension.load(Ordering::Acquire);
+        let active_provenance = self
+            .active_provenance
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .is_none();
-        let (rebuilt, synced_version) =
-            tokio::task::spawn_blocking(move || -> Result<(HybridIndex, i64)> {
-                let ver = sqlite_data_version(&db)?;
-                let idx = rebuild_hybrid_index_from_db(&db, dimension, load_embeddings)?;
-                Ok((idx, ver))
-            })
-            .await
-            .wrap_err("join hybrid index external sync")??;
-        *self.index.write().unwrap_or_else(|e| e.into_inner()) = rebuilt;
-        self.last_data_version
-            .store(synced_version, Ordering::Release);
+            .clone();
+        let had_mismatch = self.provenance_mismatch().is_some();
+        let snapshot = tokio::task::spawn_blocking(move || -> Result<HybridIndexSnapshot> {
+            rebuild_hybrid_index_snapshot(&db, dimension, active_provenance.as_ref())
+        })
+        .await
+        .wrap_err("join hybrid index external sync")??;
+        if !had_mismatch && let Some(mismatch) = snapshot.provenance_mismatch.as_ref() {
+            warn!(
+                stored_provider = %mismatch.stored.provider,
+                stored_model = %mismatch.stored.model,
+                stored_dimension = mismatch.stored.dimension,
+                active_provider = %mismatch.active.provider,
+                active_model = %mismatch.active.model,
+                active_dimension = mismatch.active.dimension,
+                "detected external embedding provenance change on WAL refresh — \
+                 switching in-memory index to BM25-only"
+            );
+        }
+        self.apply_index_snapshot(snapshot);
         Ok(())
     }
 
@@ -2117,5 +2260,135 @@ mod t14_store_tests {
             .unwrap()
             .expect("legacy episode must be migrated once lock clears");
         assert_eq!(migrated.summary, "must never be stranded during cutover");
+    }
+
+    #[tokio::test]
+    async fn polish_wal_multi_handle_same_dimension_reindex_preserves_provenance_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let prov_a = EmbeddingProvenance::new("openai", "text-embedding-model-a", 4);
+        let prov_b = EmbeddingProvenance::new("voyage", "voyage-model-b", 4);
+
+        // Two handles opened with model A (same 4-d space) before handle B reindexes.
+        let handle_a_reader = EpisodeStore::open_with_provenance(dir.path(), prov_a.clone())
+            .await
+            .unwrap();
+        let handle_a_writer = EpisodeStore::open_with_provenance(dir.path(), prov_a.clone())
+            .await
+            .unwrap();
+
+        handle_a_reader
+            .store(make_episode("ep-1", "wal provenance alpha topic"))
+            .await
+            .unwrap();
+        handle_a_reader
+            .store_embedding("ep-1", vec![1.0, 0.0, 0.0, 0.0])
+            .await
+            .unwrap();
+        assert!(handle_a_reader.provenance_mismatch().is_none());
+        assert_eq!(handle_a_reader.vector_coverage().vectorized, 1);
+
+        // Handle B opens with same-dimension model B, reindexes provenance, and stores B vectors.
+        let handle_b = EpisodeStore::open_with_provenance(dir.path(), prov_b.clone())
+            .await
+            .unwrap();
+        assert!(handle_b.provenance_mismatch().is_some());
+        handle_b
+            .reset_embedding_provenance(prov_b.clone())
+            .await
+            .unwrap();
+        handle_b
+            .store_embedding("ep-1", vec![0.0, 1.0, 0.0, 0.0])
+            .await
+            .unwrap();
+        handle_b
+            .store(make_episode("ep-2", "wal provenance beta topic"))
+            .await
+            .unwrap();
+        handle_b
+            .store_embedding("ep-2", vec![0.0, 0.0, 1.0, 0.0])
+            .await
+            .unwrap();
+
+        // 1. Read-refresh path: handle A sees PRAGMA data_version change, reloads
+        //    provenance + episodes from one SQLite snapshot, flags mismatch, and
+        //    keeps its HNSW index free of model B's incompatible vectors.
+        let scored = handle_a_reader
+            .find_relevant_hybrid_scored(
+                "wal provenance beta topic",
+                Some(vec![0.0, 0.0, 1.0, 0.0]),
+                5,
+            )
+            .await
+            .unwrap();
+        let mismatch_a = handle_a_reader
+            .provenance_mismatch()
+            .expect("handle A must detect external same-dimension reindex on WAL refresh");
+        assert_eq!(mismatch_a.stored, prov_b);
+        assert_eq!(mismatch_a.active, prov_a);
+        assert_eq!(
+            handle_a_reader.stored_embedding_provenance(),
+            Some(prov_b.clone())
+        );
+        assert_eq!(
+            handle_a_reader.vector_coverage().vectorized,
+            0,
+            "handle A must NOT load model B's vectors into its model-A index"
+        );
+        assert!(
+            scored.iter().any(|(ep, _)| ep.id == "ep-2"),
+            "BM25 search must still see externally written episodes"
+        );
+        assert!(
+            scored.iter().all(|(_, s)| s.vector == 0.0),
+            "handle A must score with BM25 only (zero vector mixing) after external reindex"
+        );
+
+        // 2. Write path: handle_a_writer has NOT refreshed yet, and attempts to
+        //    write a model-A vector. Validation inside the SQLite write transaction
+        //    must reject it without corrupting `embeddings`.
+        handle_a_writer
+            .store(make_episode("ep-3", "written by stale handle A"))
+            .await
+            .unwrap();
+        let write_err = handle_a_writer
+            .store_embedding("ep-3", vec![1.0, 0.0, 0.0, 0.0])
+            .await
+            .expect_err(
+                "stale handle A must be refused from writing model-A vectors into model-B DB",
+            );
+        assert!(
+            write_err.to_string().contains("provenance mismatch"),
+            "unexpected error message: {write_err:#}"
+        );
+        assert_eq!(
+            handle_a_writer.provenance_mismatch().map(|m| m.stored),
+            Some(prov_b.clone())
+        );
+        assert_eq!(handle_a_writer.vector_coverage().vectorized, 0);
+
+        // Verify SQLite `embeddings` table has NO row for `ep-3` and still holds
+        // handle B's vectors for `ep-1` and `ep-2`.
+        let conn = Connection::open(dir.path().join(SQLITE_DB_FILENAME)).unwrap();
+        let ep3_emb: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT data FROM embeddings WHERE id = ?1",
+                params!["ep-3"],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(
+            ep3_emb.is_none(),
+            "rejected stale-provenance vector must not be persisted in SQLite"
+        );
+        let ep1_emb: Vec<u8> = conn
+            .query_row(
+                "SELECT data FROM embeddings WHERE id = ?1",
+                params!["ep-1"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let ep1_vec: Vec<f32> = bincode::deserialize(&ep1_emb).unwrap();
+        assert_eq!(ep1_vec, vec![0.0, 1.0, 0.0, 0.0]);
     }
 }

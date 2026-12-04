@@ -96,8 +96,10 @@ impl ModelHints {
 
         let is_o_series = m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4");
 
-        let uses_completion_tokens =
-            is_o_series || m.starts_with("gpt-5") || m.starts_with("gpt-4.1");
+        let uses_completion_tokens = is_o_series
+            || m.starts_with("gpt-5")
+            || m.starts_with("gpt-6")
+            || m.starts_with("gpt-4.1");
 
         // kimi-k3 pins its sampling params server-side (temperature=1.0,
         // top_p=0.95, …) and rejects overrides, so never send temperature. The
@@ -107,6 +109,7 @@ impl ModelHints {
         // "invalid temperature: only 1 is allowed for this model".
         let fixed_temperature = is_o_series
             || m.starts_with("gpt-5")
+            || m.starts_with("gpt-6")
             || m.contains("kimi-k2")
             || m.contains("kimi-k3")
             || m == "k3"
@@ -184,7 +187,11 @@ impl ModelHints {
             // `build_anthropic_thinking`; this arm only governs a GLM added
             // through an OpenAI-compatible endpoint.
             ReasoningStyle::ThinkingToggle
-        } else if m.starts_with("grok-4") || is_o_series || m.starts_with("gpt-5") {
+        } else if m.starts_with("grok-4")
+            || is_o_series
+            || m.starts_with("gpt-5")
+            || m.starts_with("gpt-6")
+        {
             ReasoningStyle::Effort
         } else {
             ReasoningStyle::None
@@ -215,7 +222,7 @@ pub enum ReasoningStyle {
     #[default]
     None,
     /// Top-level `reasoning_effort: "low"|"medium"|"high"` — OpenAI chat-completions
-    /// reasoning models (o-series / gpt-5) and xAI Grok.
+    /// reasoning models (o-series / gpt-5 / gpt-6) and xAI Grok.
     Effort,
     /// `reasoning_effort` plus `thinking: {"type": "enabled"}` — DeepSeek V4.
     EffortAndThinkingToggle,
@@ -1845,4 +1852,22 @@ fn parse_openai_sse_with_usage(
     }
 
     events
+}
+
+#[cfg(test)]
+mod gpt6_model_hints_tests {
+    use super::*;
+
+    #[test]
+    fn gpt6_model_hints_enable_completion_tokens_fixed_temperature_and_effort_reasoning() {
+        let hints = ModelHints::detect("gpt-6.2-astra");
+        assert!(hints.uses_completion_tokens);
+        assert!(hints.fixed_temperature);
+        assert_eq!(hints.reasoning_style, ReasoningStyle::Effort);
+
+        let upper_hints = ModelHints::detect("GPT-6");
+        assert!(upper_hints.uses_completion_tokens);
+        assert!(upper_hints.fixed_temperature);
+        assert_eq!(upper_hints.reasoning_style, ReasoningStyle::Effort);
+    }
 }

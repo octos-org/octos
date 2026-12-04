@@ -536,6 +536,23 @@ pub async fn update_profile(
 // re-exported so the API call sites keep their `crate::api::admin::` path.
 pub(crate) use crate::profiles::release_deleted_profiles_keychain_items;
 
+/// Stop running gateway subprocesses for `profile_id` and its `subs` when a
+/// [`ProcessManager`] is configured on `state`. Shared by REST
+/// `DELETE /api/admin/profiles/:id` and OUP `profile/delete`.
+pub(crate) async fn stop_profile_and_sub_gateways(
+    state: &AppState,
+    profile_id: &str,
+    subs: &[UserProfile],
+) {
+    let Some(pm) = state.process_manager.as_ref() else {
+        return;
+    };
+    let _ = pm.stop(profile_id).await;
+    for sub in subs {
+        let _ = pm.stop(&sub.id).await;
+    }
+}
+
 /// DELETE /api/admin/profiles/:id
 pub async fn delete_profile(
     identity: Option<axum::Extension<AuthIdentity>>,
@@ -546,7 +563,7 @@ pub async fn delete_profile(
         StatusCode::SERVICE_UNAVAILABLE,
         "admin not configured".into(),
     ))?;
-    let pm = state.process_manager.as_ref().ok_or((
+    let _pm = state.process_manager.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "admin not configured".into(),
     ))?;
@@ -556,13 +573,12 @@ pub async fn delete_profile(
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Stop the gateway if running
-    let _ = pm.stop(&id).await;
-
-    // Cascade: stop and delete all sub-accounts
+    // Stop the gateway and any sub-account gateways if running
     let subs = store.list_sub_accounts(&id).unwrap_or_default();
+    stop_profile_and_sub_gateways(&state, &id, &subs).await;
+
+    // Cascade: delete all sub-accounts
     for sub in &subs {
-        let _ = pm.stop(&sub.id).await;
         // Clean up sub-account data directory
         let sub_data_dir = store.resolve_data_dir(sub);
         if sub_data_dir.exists() {

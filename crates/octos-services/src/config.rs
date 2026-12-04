@@ -2393,12 +2393,16 @@ impl Config {
         }
         // Treat an empty value as unset, matching `resolve_api_key`, so status
         // reporting and resolution agree and an empty Bearer key is never sent.
-        match std::env::var(env_var) {
-            Ok(value) if !value.is_empty() => Ok(value),
-            _ => Err(eyre::eyre!(
-                "{env_var} not set or empty (explicit api_key_env)"
-            )),
+        // Skip host process env when `bypass_host_env` isolates a tenant profile.
+        if !self.bypass_host_env
+            && let Ok(value) = std::env::var(env_var)
+            && !value.is_empty()
+        {
+            return Ok(value);
         }
+        Err(eyre::eyre!(
+            "{env_var} not set or empty (explicit api_key_env)"
+        ))
     }
 
     pub fn get_api_key(&self, provider: &str) -> Result<String> {

@@ -156,6 +156,48 @@ pub(super) fn autonomous_peer_session_key(
     }
 }
 
+/// Outcome of trying to admit an autonomous peer kickoff turn under
+/// `active_turns`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AutonomousPeerAdmission {
+    /// Turn was inserted into `active_turns` and may start.
+    Admitted,
+    /// Another non-terminal turn is already active for this peer session.
+    AlreadyRunning,
+    /// Durable `peers/<slug>/closed` marker landed before admission; refuse start.
+    Closed,
+}
+
+/// Atomically check both the durable close marker and active-turn occupancy
+/// under `active_turns` before admitting an autonomous peer turn. Holding the
+/// same `active_turns` lock as `peer_close`'s interrupt path eliminates the
+/// TOCTOU race where kickoff could start a turn after `peer_close` wrote the
+/// close marker and observed no active turn.
+pub(super) async fn try_admit_autonomous_peer_turn(
+    active_turns: &SharedActiveTurns,
+    peers_root: &Path,
+    slug: &str,
+    peer_session: &SessionKey,
+    turn: ActiveTurn,
+) -> AutonomousPeerAdmission {
+    let mut active = active_turns.lock().await;
+    if peer_is_closed(peers_root, slug) {
+        return AutonomousPeerAdmission::Closed;
+    }
+    let occupied = match active.get(peer_session) {
+        Some(existing) => {
+            let existing_state = existing.state.lock().await;
+            !matches!(*existing_state, TurnState::Terminal(_))
+        }
+        None => false,
+    };
+    if occupied {
+        return AutonomousPeerAdmission::AlreadyRunning;
+    }
+    active.insert(peer_session.clone(), turn);
+    AutonomousPeerAdmission::Admitted
+}
+
 /// Open and start a staged peer session directly on the server via
 /// `SessionRuntimeCache` + `run_standalone_turn`, emitting passive durable
 /// `peer/updated` notifications to attached clients without requiring any
@@ -237,6 +279,16 @@ pub(super) fn spawn_autonomous_peer_session(
             }
         };
 
+        let peers_root = profile_runtime.data_dir.join("peers");
+        if peer_is_closed(&peers_root, &slug) {
+            emit_update(
+                "closed",
+                None,
+                Some("peer was closed before autonomous turn start".to_owned()),
+            );
+            return;
+        }
+
         if let Err(err) = state
             .session_cache
             .get_or_init(
@@ -260,6 +312,14 @@ pub(super) fn spawn_autonomous_peer_session(
             TurnAdmission::enter(state.server_runtime(), &peer_session_for_task, &turn_id);
         let (turn_state, interrupt_rx, steer_buffer, turn_cancel, start_tx, start_rx) = {
             let active = active_turns.lock().await;
+            if peer_is_closed(&peers_root, &slug) {
+                emit_update(
+                    "closed",
+                    None,
+                    Some("peer was closed before autonomous turn start".to_owned()),
+                );
+                return;
+            }
             let occupied = match active.get(&peer_session_for_task) {
                 Some(existing) => {
                     let existing_state = existing.state.lock().await;
@@ -396,34 +456,41 @@ pub(super) fn spawn_autonomous_peer_session(
             );
         });
 
+        let active_turn = ActiveTurn {
+            dispatched_prompt: None,
+            turn_id: turn_id.clone(),
+            profile_id: profile_id.clone(),
+            state: turn_state,
+            interrupt_tx,
+            steer: Some(steer_buffer),
+            abort: handle.abort_handle(),
+            turn_cancel,
+            owner: None,
+        };
+        match try_admit_autonomous_peer_turn(
+            &active_turns,
+            &peers_root,
+            &slug,
+            &peer_session_for_task,
+            active_turn,
+        )
+        .await
         {
-            let mut active = active_turns.lock().await;
-            let occupied = match active.get(&peer_session_for_task) {
-                Some(existing) => {
-                    let existing_state = existing.state.lock().await;
-                    !matches!(*existing_state, TurnState::Terminal(_))
-                }
-                None => false,
-            };
-            if occupied {
+            AutonomousPeerAdmission::Admitted => {}
+            AutonomousPeerAdmission::AlreadyRunning => {
                 handle.abort();
                 emit_update("running", None, None);
                 return;
             }
-            active.insert(
-                peer_session_for_task.clone(),
-                ActiveTurn {
-                    dispatched_prompt: None,
-                    turn_id: turn_id.clone(),
-                    profile_id: profile_id.clone(),
-                    state: turn_state,
-                    interrupt_tx,
-                    steer: Some(steer_buffer),
-                    abort: handle.abort_handle(),
-                    turn_cancel,
-                    owner: None,
-                },
-            );
+            AutonomousPeerAdmission::Closed => {
+                handle.abort();
+                emit_update(
+                    "closed",
+                    None,
+                    Some("peer was closed before autonomous turn start".to_owned()),
+                );
+                return;
+            }
         }
         emit_update("started", Some(turn_id), None);
         let _ = start_tx.send(());
@@ -3909,7 +3976,36 @@ pub(super) fn peer_list_allowed_for_session(_session_id: &SessionKey) -> bool {
     true
 }
 
-/// #1842(a) — on peer close, ABORT the peer's IN-FLIGHT turn.
+/// Bounded wait for a closed peer's in-flight turn to reach its terminal state
+/// before `close_authorized_peer` collects and deletes `wt/`. Matches
+/// [`INTERRUPT_ACK_TIMEOUT`] so `peer_close` cannot hang forever on a wedged turn.
+pub(super) const PEER_CLOSE_ABORT_TIMEOUT: Duration = INTERRUPT_ACK_TIMEOUT;
+
+async fn await_peer_turn_terminal_until(
+    active_turns: &SharedActiveTurns,
+    peer_session: &SessionKey,
+    deadline: tokio::time::Instant,
+) -> bool {
+    loop {
+        let terminal = {
+            let registry = active_turns.lock().await;
+            match registry.get(peer_session) {
+                None => true,
+                Some(active) => matches!(*active.state.lock().await, TurnState::Terminal(_)),
+            }
+        };
+        if terminal {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// #1842(a) — on peer close, ABORT the peer's IN-FLIGHT turn and AWAIT its
+/// termination (bounded by `timeout`) BEFORE collecting and deleting `wt/`.
 ///
 /// Cancelling the prompt a peer is parked on ([`cancel_peer_pending_on_close`])
 /// releases that ONE oneshot but leaves the turn running, so a closed peer could
@@ -3929,42 +4025,56 @@ pub(super) fn peer_list_allowed_for_session(_session_id: &SessionKey) -> bool {
 /// inner agent task rather than aborting it, leaving the parked oneshot's waiter
 /// alive.
 ///
-/// Dispatched onto the current runtime rather than awaited: `PeerCloseCallback`
-/// is a sync `Fn` while the turn-state guard is an async mutex, and the close
-/// has no reason to block on the interrupting turn's ack (the turn emits its own
-/// terminal event). Must run BEFORE the wire eviction — that removes the
-/// slug→session mapping this resolves through. No-op when the peer has no live
-/// wire, has no active turn, or when there is no runtime (unit callers).
-pub(super) fn interrupt_closed_peer_turn(
-    active_turns: SharedActiveTurns,
+/// Runs `on_signaled` right after capturing the interrupt (so any parked
+/// approval/question oneshot is cancelled immediately) and before waiting on
+/// the turn's terminal acknowledgement. Must run BEFORE wire eviction — that
+/// removes the slug→session mapping this resolves through. Returns `true` when
+/// no turn was running or the interrupted turn reached its terminal state within
+/// `timeout`, and `false` if `timeout` elapsed while the turn was still running.
+pub(super) async fn interrupt_closed_peer_turn(
+    active_turns: &SharedActiveTurns,
     profile_id: &str,
     slug: &str,
-) {
+    timeout: Duration,
+    on_signaled: impl FnOnce(),
+) -> bool {
     let Some(peer_session) = peer_trusted_session(profile_id, slug) else {
-        return;
+        on_signaled();
+        return true;
     };
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        tracing::debug!(
-            slug,
-            "no tokio runtime to dispatch the peer-close turn abort on"
-        );
-        return;
+    let outcome =
+        interrupt_active_turn_for_session(active_turns, &peer_session, InterruptOrigin::PeerClose)
+            .await;
+    // Cancel pending prompts immediately after signaling interrupt so a parked
+    // peer unblocks before we wait for its terminal acknowledgement.
+    on_signaled();
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let stopped = match outcome {
+        InterruptOutcome::Unknown
+        | InterruptOutcome::AlreadyTerminal(_)
+        | InterruptOutcome::Mismatch
+        | InterruptOutcome::NotOwner => true,
+        InterruptOutcome::Captured { ack_rx } => {
+            match tokio::time::timeout(timeout, ack_rx).await {
+                Ok(Ok(())) => true,
+                Ok(Err(_)) => {
+                    await_peer_turn_terminal_until(active_turns, &peer_session, deadline).await
+                }
+                Err(_) => false,
+            }
+        }
+        InterruptOutcome::AlreadyInterrupting => {
+            await_peer_turn_terminal_until(active_turns, &peer_session, deadline).await
+        }
     };
-    let slug = slug.to_owned();
-    runtime.spawn(async move {
-        let outcome = interrupt_active_turn_for_session(
-            &active_turns,
-            &peer_session,
-            InterruptOrigin::PeerClose,
-        )
-        .await;
-        tracing::debug!(
-            slug = %slug,
-            session = %peer_session,
-            ?outcome,
-            "peer_close aborted the closed peer's in-flight turn"
-        );
-    });
+    tracing::debug!(
+        slug = %slug,
+        session = %peer_session,
+        stopped,
+        "peer_close awaited closed peer's in-flight turn abort"
+    );
+    stopped
 }
 
 /// #P1-2 — on peer close, CANCEL every pending approval/question the peer is
@@ -4040,66 +4150,77 @@ pub(super) fn build_peer_close_callback(
     emit_cancelled: Arc<dyn Fn(UiNotification) + Send + Sync>,
 ) -> octos_agent::PeerCloseCallback {
     Arc::new(move |ident: String| {
-        // Resolve the identifier (peer NAME or slug) to the actual slug BEFORE
-        // any auth / path / wire op — names are the primary address.
-        let slug = resolve_peer_name_to_slug(&peers_root, &ident).ok_or_else(|| {
-            format!("no peer named '{ident}' — check the name (or slug) with peer_list")
-        })?;
-        // The resolved slug is a real staged dir name; keep the guard as
-        // defense-in-depth (an unsafe slug could escape peers/ or mis-key the
-        // live wire, leaving it un-evicted).
-        if !peer_slug_is_safe(&slug) {
-            return Err(format!("invalid peer slug '{slug}'"));
-        }
-        // #436 P1 #6 — originator-only, fail-closed. Reuses the exact check
-        // that gates `peer_send_input`, so only the session that staged the
-        // peer may retire it.
-        peer_send_input_authorized(&peers_root, &slug, &origin_session)?;
-        // A host-owned app peer's lifetime belongs to its host app (ADR 0004,
-        // UPCR-2026-034): the app resumes it by its binding, and a close is
-        // permanent — the app could then neither resume it (`peer_closed`)
-        // nor stage a replacement on the same folder
-        // (`peer_binding_conflict`). The system agent is its recorded
-        // originator, so the originator check above does not stop its model;
-        // refuse here, before any marker, queue or wire change.
-        if crate::peers::app_binding::peer_is_host_owned(&peers_root, &slug) {
-            return Err(format!(
-                "peer '{slug}' belongs to its host app, which owns its lifetime; \
-                 peer_close cannot close it (the app closes or purges it itself)"
-            ));
-        }
-        // Resolve the REAL staged dir (safe slug, NOT a symlink, has brief.md)
-        // and write ONLY under it — a deleted or symlinked peer cannot be
-        // closed, so the marker can never land outside `peers/`.
-        let Some(peer_dir) = staged_peer_dir(&peers_root, &slug) else {
-            return Err(format!(
-                "peer '{slug}' no longer exists (its staged directory was removed)"
-            ));
-        };
-        close_authorized_peer(
-            &server_runtime,
-            &peers_root,
-            &peer_dir,
-            &slug,
-            &origin_session,
-            &profile_id,
-            &contracts,
-            &|event| emit_closed(event),
-            &|event| emit_cancelled(event),
-        )?;
-        Ok(format!(
-            "peer '{slug}' closed — it will receive no further input"
-        ))
+        let server_runtime = server_runtime.clone();
+        let peers_root = peers_root.clone();
+        let origin_session = origin_session.clone();
+        let profile_id = profile_id.clone();
+        let contracts = contracts.clone();
+        let emit_closed = emit_closed.clone();
+        let emit_cancelled = emit_cancelled.clone();
+        Box::pin(async move {
+            // Resolve the identifier (peer NAME or slug) to the actual slug BEFORE
+            // any auth / path / wire op — names are the primary address.
+            let slug = resolve_peer_name_to_slug(&peers_root, &ident).ok_or_else(|| {
+                format!("no peer named '{ident}' — check the name (or slug) with peer_list")
+            })?;
+            // The resolved slug is a real staged dir name; keep the guard as
+            // defense-in-depth (an unsafe slug could escape peers/ or mis-key the
+            // live wire, leaving it un-evicted).
+            if !peer_slug_is_safe(&slug) {
+                return Err(format!("invalid peer slug '{slug}'"));
+            }
+            // #436 P1 #6 — originator-only, fail-closed. Reuses the exact check
+            // that gates `peer_send_input`, so only the session that staged the
+            // peer may retire it.
+            peer_send_input_authorized(&peers_root, &slug, &origin_session)?;
+            // A host-owned app peer's lifetime belongs to its host app (ADR 0004,
+            // UPCR-2026-034): the app resumes it by its binding, and a close is
+            // permanent — the app could then neither resume it (`peer_closed`)
+            // nor stage a replacement on the same folder
+            // (`peer_binding_conflict`). The system agent is its recorded
+            // originator, so the originator check above does not stop its model;
+            // refuse here, before any marker, queue or wire change.
+            if crate::peers::app_binding::peer_is_host_owned(&peers_root, &slug) {
+                return Err(format!(
+                    "peer '{slug}' belongs to its host app, which owns its lifetime; \
+                     peer_close cannot close it (the app closes or purges it itself)"
+                ));
+            }
+            // Resolve the REAL staged dir (safe slug, NOT a symlink, has brief.md)
+            // and write ONLY under it — a deleted or symlinked peer cannot be
+            // closed, so the marker can never land outside `peers/`.
+            let Some(peer_dir) = staged_peer_dir(&peers_root, &slug) else {
+                return Err(format!(
+                    "peer '{slug}' no longer exists (its staged directory was removed)"
+                ));
+            };
+            close_authorized_peer(
+                &server_runtime,
+                &peers_root,
+                &peer_dir,
+                &slug,
+                &origin_session,
+                &profile_id,
+                &contracts,
+                &|event| emit_closed(event),
+                &|event| emit_cancelled(event),
+            )
+            .await?;
+            Ok(format!(
+                "peer '{slug}' closed — it will receive no further input"
+            ))
+        })
     })
 }
 
 /// Close peer `slug` for good, the caller already authorized as its
 /// originator: the durable `closed` marker first, then the queue, the
-/// in-flight turn, pending prompts, the escalation row, the fleet synthesis
+/// in-flight turn (awaited with a bounded timeout before collecting/reclaiming
+/// `wt/`), pending prompts, the escalation row, the fleet synthesis
 /// marker, the wire and the build-cache slot, and finally `peer/closed`.
 /// Shared by `peer_close` and `peer/purge` (#2604).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn close_authorized_peer(
+pub(super) async fn close_authorized_peer(
     server_runtime: &ServerRuntime,
     peers_root: &Path,
     peer_dir: &Path,
@@ -4107,8 +4228,36 @@ pub(super) fn close_authorized_peer(
     origin_session: &str,
     profile_id: &str,
     contracts: &UiProtocolContractStores,
-    emit_closed: &dyn Fn(PeerClosedEvent),
-    emit_cancelled: &dyn Fn(UiNotification),
+    emit_closed: &(dyn Fn(PeerClosedEvent) + Sync),
+    emit_cancelled: &(dyn Fn(UiNotification) + Sync),
+) -> Result<(), String> {
+    close_authorized_peer_with_abort_timeout(
+        server_runtime,
+        peers_root,
+        peer_dir,
+        slug,
+        origin_session,
+        profile_id,
+        contracts,
+        emit_closed,
+        emit_cancelled,
+        PEER_CLOSE_ABORT_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn close_authorized_peer_with_abort_timeout(
+    server_runtime: &ServerRuntime,
+    peers_root: &Path,
+    peer_dir: &Path,
+    slug: &str,
+    origin_session: &str,
+    profile_id: &str,
+    contracts: &UiProtocolContractStores,
+    emit_closed: &(dyn Fn(PeerClosedEvent) + Sync),
+    emit_cancelled: &(dyn Fn(UiNotification) + Sync),
+    abort_timeout: Duration,
 ) -> Result<(), String> {
     // Durable close marker FIRST, written atomically (same helper as the
     // brief / originator / result files). The body records the closing
@@ -4140,26 +4289,54 @@ pub(super) fn close_authorized_peer(
             "cancelled pending peer_send_input injections on peer close"
         );
     }
-    // #1842(a) — ABORT the peer's in-flight turn through the interrupt path
-    // `run_standalone_turn` honors BEFORE collecting and reclaiming `wt/`,
-    // so a running turn cannot race the fetch or mutate the checkout being
-    // removed. Ordered after the durable marker (which already refuses any new
-    // park, #1842(b)) and before the wire eviction (which removes the
-    // slug→session mapping this resolves through). Best-effort and non-blocking.
-    interrupt_closed_peer_turn(server_runtime.active_turns.clone(), profile_id, slug);
-    // #P1-2 — cancel any pending approval/question this peer is parked on
-    // (from the authoritative store) so its in-flight turn is released
-    // fail-closed. BEFORE the wire eviction below, which removes the
-    // slug→session mapping the cancel derives its trusted session key from.
-    cancel_peer_pending_on_close(contracts, profile_id, slug, emit_cancelled);
+    // #1842(a) + #P1-2 — ABORT the peer's in-flight turn through the interrupt
+    // path `run_standalone_turn` honors, cancel any pending approval/question
+    // it is parked on (from the authoritative store) so a parked turn releases
+    // immediately fail-closed, and AWAIT turn termination (bounded by
+    // `abort_timeout`) BEFORE collecting and reclaiming `wt/` so a running turn
+    // cannot race the fetch or mutate the checkout being removed. Ordered after
+    // the durable marker (which already refuses any new park, #1842(b), and any
+    // new autonomous kickoff admission) and before the wire eviction (which
+    // removes the slug→session mapping both resolve through).
+    let turn_stopped = interrupt_closed_peer_turn(
+        &server_runtime.active_turns,
+        profile_id,
+        slug,
+        abort_timeout,
+        || {
+            cancel_peer_pending_on_close(contracts, profile_id, slug, emit_cancelled);
+        },
+    )
+    .await;
     // The fence branch lives in the peer's own clone, so pull it into the
     // workspace repo now that the peer is stopped — otherwise its work is
     // invisible from the workspace and looks like it never happened.
-    // Reclaim the peer's standalone `wt/` clone ONLY when collection succeeded
-    // and the worktree is clean so uncommitted or unfetched commits are never
-    // permanently destroyed.
-    if collect_peer_branch(peer_dir, slug) {
-        crate::peers::remove_peer_clone_checkout(peer_dir);
+    // Reclaim the peer's standalone `wt/` clone ONLY when the peer turn has
+    // stopped, collection succeeded, and the worktree is clean so uncommitted
+    // or unfetched commits are never permanently destroyed and a wedged live
+    // turn never loses its working directory out from under it.
+    if turn_stopped {
+        let peer_dir_for_reclaim = peer_dir.to_path_buf();
+        let slug_for_reclaim = slug.to_owned();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            if collect_peer_branch(&peer_dir_for_reclaim, &slug_for_reclaim) {
+                crate::peers::remove_peer_clone_checkout(&peer_dir_for_reclaim);
+            }
+        })
+        .await
+        {
+            tracing::warn!(
+                slug = %slug,
+                error = %err,
+                "peer_close join error while collecting/reclaiming peer wt/ clone"
+            );
+        }
+    } else {
+        tracing::warn!(
+            slug = %slug,
+            timeout_ms = abort_timeout.as_millis() as u64,
+            "peer_close timed out waiting for peer turn abort; retaining wt/ clone"
+        );
     }
     // #1967 — the cancel above released the live oneshot, but the
     // escalation row written at park time
@@ -4170,24 +4347,44 @@ pub(super) fn close_authorized_peer(
     // at most one open escalation, and every open row of a closed peer is
     // by definition abandoned). Best-effort: a goal-less peer / missing
     // ledger is a benign Ok(0), and a ledger failure must never fail the
-    // close (the marker is already durable).
+    // close (the marker is already durable). Offloaded via `spawn_blocking` so
+    // SQLite `GoalLedger` I/O never blocks the async Tokio worker thread.
     let goal_id = peer_io::read_peer_file(peer_dir, "goal", peer_io::PEER_FILE_READ_CAP_SMALL)
         .and_then(|body| body.lines().next().map(|l| l.trim().to_owned()))
         .filter(|s| !s.is_empty());
     if let (Some(goal_id), Some(data_dir)) = (goal_id, peers_root.parent()) {
-        if let Err(err) = default_agent_orchestrator().model_goal_resolve_peer_escalation(
-            data_dir,
-            &goal_id,
-            slug,
-            "[closed] peer closed before answering",
-            origin_session,
-        ) {
-            tracing::warn!(
-                slug = %slug,
-                goal_id = %goal_id,
-                error = %err,
-                "peer-goal: failed to resolve open escalation on peer close (close proceeds)"
-            );
+        let data_dir = data_dir.to_path_buf();
+        let goal_id_for_blocking = goal_id.clone();
+        let slug_for_blocking = slug.to_owned();
+        let origin_for_blocking = origin_session.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            default_agent_orchestrator().model_goal_resolve_peer_escalation(
+                &data_dir,
+                &goal_id_for_blocking,
+                &slug_for_blocking,
+                "[closed] peer closed before answering",
+                &origin_for_blocking,
+            )
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    slug = %slug,
+                    goal_id = %goal_id,
+                    error = %err,
+                    "peer-goal: failed to resolve open escalation on peer close (close proceeds)"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    slug = %slug,
+                    goal_id = %goal_id,
+                    error = %err,
+                    "peer-goal: join error resolving open escalation on peer close (close proceeds)"
+                );
+            }
         }
     }
     // Peer-fleet auto-synthesis RESET — the close marker now excludes this

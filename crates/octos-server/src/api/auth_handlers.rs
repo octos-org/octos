@@ -1307,7 +1307,12 @@ pub async fn update_my_profile(
         .and_then(|value| value.get("config").cloned())
         .is_some();
     let req: super::admin::UpdateProfileRequest = serde_json::from_str(&body).map_err(|e| {
-        tracing::warn!(error = %e, body = %body, "failed to parse my profile update request");
+        tracing::warn!(
+            line = e.line(),
+            column = e.column(),
+            error = %e,
+            "failed to parse my profile update request"
+        );
         (
             StatusCode::BAD_REQUEST,
             format!("Invalid request body: {e}"),
@@ -4244,5 +4249,61 @@ fn build_portal_state(
                 accessible_profiles,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod t06_my_profile_security_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn should_not_log_raw_body_secrets_when_update_my_profile_json_fails_to_parse() {
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = CaptureWriter(captured.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let state = Arc::new(AppState::empty_for_tests());
+        let secret_marker = "sk-live-SUPER_SECRET_T06_MY_PROFILE_ENV_LEAK";
+        let malformed_body = format!(
+            r#"{{"config":{{"env_vars":{{"OPENAI_API_KEY":"{secret_marker}"}}}}, invalid_json"#
+        );
+        let result = update_my_profile(
+            State(state),
+            HeaderMap::new(),
+            axum::Extension(AuthIdentity::Admin),
+            malformed_body,
+        )
+        .await;
+        assert!(result.is_err());
+
+        let logged = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        assert!(
+            logged.contains("failed to parse my profile update request"),
+            "expected parse warning to be captured in logs, got: {logged}"
+        );
+        assert!(
+            !logged.contains(secret_marker),
+            "malformed my-profile update body secret leaked to logs: {logged}"
+        );
     }
 }

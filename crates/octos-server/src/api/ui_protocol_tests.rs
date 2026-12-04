@@ -1004,3 +1004,343 @@ impl octos_llm::LlmProvider for NoopTestLlm {
         "noop"
     }
 }
+
+#[tokio::test]
+async fn polish_oup_profile_delete_stops_running_profile_and_sub_account_gateways() {
+    use crate::process_manager::{ProcessManager, ProcessState};
+    use crate::profiles::{ProfileConfig, ProfileStore, UserProfile};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(ProfileStore::open_unified(tmp.path()).expect("open profile store"));
+    let pm = Arc::new(ProcessManager::new(store.clone()));
+
+    let now = chrono::Utc::now();
+    let alice = UserProfile {
+        id: "alice".to_string(),
+        name: "Alice".to_string(),
+        enabled: true,
+        data_dir: None,
+        parent_id: None,
+        public_subdomain: None,
+        config: ProfileConfig::default(),
+        created_at: now,
+        updated_at: now,
+    };
+    let alice_sub = UserProfile {
+        id: "alice-sub".to_string(),
+        name: "Alice Sub".to_string(),
+        parent_id: Some("alice".to_string()),
+        ..alice.clone()
+    };
+    let bob = UserProfile {
+        id: "bob".to_string(),
+        name: "Bob".to_string(),
+        ..alice.clone()
+    };
+    store.save(&alice).expect("save alice");
+    store.save(&alice_sub).expect("save alice-sub");
+    store.save(&bob).expect("save bob");
+
+    let alice_stop_rx = pm.register_running_for_test(&alice).await;
+    let sub_stop_rx = pm.register_running_for_test(&alice_sub).await;
+    let bob_stop_rx = pm.register_running_for_test(&bob).await;
+
+    assert_eq!(pm.status("alice").await.status, ProcessState::Running);
+    assert_eq!(pm.status("alice-sub").await.status, ProcessState::Running);
+    assert_eq!(pm.status("bob").await.status, ProcessState::Running);
+
+    let state = Arc::new(AppState {
+        profile_store: Some(store.clone()),
+        process_manager: Some(pm.clone()),
+        ..AppState::without_services(tmp.path())
+    });
+
+    let del = dispatch_raw_rpc_for_test(
+        &state,
+        APPUI_METHOD_PROFILE_DELETE,
+        json!({ "profile_id": "alice" }),
+        Some(&AuthIdentity::Admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        del["result"]["deleted"].as_bool(),
+        Some(true),
+        "OUP profile/delete must succeed: {del}"
+    );
+
+    // Both the deleted profile and its sub-account must have been stopped.
+    assert_eq!(pm.status("alice").await.status, ProcessState::Stopped);
+    assert_eq!(pm.status("alice-sub").await.status, ProcessState::Stopped);
+    assert!(
+        *alice_stop_rx.borrow(),
+        "OUP profile/delete must signal stop_tx for deleted profile gateway"
+    );
+    assert!(
+        *sub_stop_rx.borrow(),
+        "OUP profile/delete must signal stop_tx for deleted sub-account gateway"
+    );
+
+    // Unrelated profile gateway must remain running.
+    assert_eq!(pm.status("bob").await.status, ProcessState::Running);
+    assert!(
+        !*bob_stop_rx.borrow(),
+        "unrelated profile gateway must not be stopped"
+    );
+}
+
+#[tokio::test]
+async fn polish_peer_close_awaits_turn_abort_before_reclaiming_wt_and_retains_wt_on_timeout() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("workspace");
+    let peers_root = tmp.path().join("data").join("peers");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    std::fs::create_dir_all(&peers_root).expect("mkdir peers");
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "base\n").expect("write readme");
+    run_git(&repo, &["add", "README.md"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let setup_peer = |slug: &str| {
+        let peer_dir = peers_root.join(slug);
+        let wt = peer_dir.join("wt");
+        std::fs::create_dir_all(&peer_dir).expect("mkdir peer");
+        run_git(
+            &repo,
+            &[
+                "clone",
+                "--no-hardlinks",
+                "--quiet",
+                repo.to_str().unwrap(),
+                wt.to_str().unwrap(),
+            ],
+        );
+        run_git(&wt, &["config", "user.email", "test@example.com"]);
+        run_git(&wt, &["config", "user.name", "Test"]);
+        run_git(&wt, &["checkout", "-b", &format!("peer/{slug}")]);
+        std::fs::write(wt.join("work.txt"), format!("output-{slug}\n")).expect("write work");
+        run_git(&wt, &["add", "work.txt"]);
+        run_git(&wt, &["commit", "-m", "peer work"]);
+        std::fs::write(peer_dir.join("brief.md"), "brief").expect("write brief");
+        (peer_dir, wt)
+    };
+
+    // Case 1: peer turn takes ~60ms to finish aborting; `peer_close` MUST wait
+    // until the turn acks before reclaiming `wt/`.
+    let profile_id = "polish-peer-close-order-profile";
+    let slug_ok = "polish-abort-order";
+    let (peer_dir_ok, wt_ok) = setup_peer(slug_ok);
+    let peer_session_ok =
+        SessionKey::with_profile_topic(profile_id, "api", "origin-1", &format!("peer-{slug_ok}"));
+    peer_wire_registry().register(peer_wire_key(profile_id, slug_ok), peer_session_ok.clone());
+
+    let runtime = Arc::new(ServerRuntime::new());
+    let contracts = Arc::new(UiProtocolContractStores::default());
+    let turn_state_ok = Arc::new(TokioMutex::new(TurnState::Active));
+    let (interrupt_tx_ok, mut interrupt_rx_ok) = mpsc::channel::<()>(1);
+    let dummy_handle_ok = tokio::spawn(async {});
+    runtime.active_turns.lock().await.insert(
+        peer_session_ok.clone(),
+        ActiveTurn {
+            dispatched_prompt: None,
+            turn_id: TurnId::new(),
+            profile_id: profile_id.to_string(),
+            state: turn_state_ok.clone(),
+            interrupt_tx: Arc::new(TokioMutex::new(Some(interrupt_tx_ok))),
+            steer: None,
+            abort: dummy_handle_ok.abort_handle(),
+            turn_cancel: tokio_util::sync::CancellationToken::new(),
+            owner: None,
+        },
+    );
+
+    let wt_existed_before_ack = Arc::new(AtomicBool::new(false));
+    let wt_flag_for_task = wt_existed_before_ack.clone();
+    let wt_path_for_task = wt_ok.clone();
+    let state_for_task = turn_state_ok.clone();
+    let turn_task = tokio::spawn(async move {
+        interrupt_rx_ok
+            .recv()
+            .await
+            .expect("peer_close must send interrupt signal");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // `wt/` must STILL exist while the peer turn is finishing its abort.
+        wt_flag_for_task.store(wt_path_for_task.exists(), Ordering::Release);
+        let mut st = state_for_task.lock().await;
+        if let TurnState::Interrupting { ack, .. } =
+            std::mem::replace(&mut *st, TurnState::Terminal(TerminalReason::Interrupted))
+        {
+            let _ = ack.send(());
+        }
+    });
+
+    close_authorized_peer_with_abort_timeout(
+        &runtime,
+        &peers_root,
+        &peer_dir_ok,
+        slug_ok,
+        "origin-1",
+        profile_id,
+        &contracts,
+        &|_| {},
+        &|_| {},
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("close_authorized_peer must succeed");
+    turn_task.await.expect("turn task finished");
+
+    assert!(
+        wt_existed_before_ack.load(Ordering::Acquire),
+        "wt/ must NOT be deleted before the peer's in-flight turn acknowledges abort"
+    );
+    assert!(
+        !wt_ok.exists(),
+        "wt/ must be reclaimed after the peer turn stops and branch collection succeeds"
+    );
+
+    // Case 2: wedged turn never acknowledges interrupt — bounded timeout must
+    // unblock `peer_close` promptly and retain `wt/` so a live turn is not raced.
+    let slug_stuck = "polish-abort-timeout";
+    let (peer_dir_stuck, wt_stuck) = setup_peer(slug_stuck);
+    let peer_session_stuck = SessionKey::with_profile_topic(
+        profile_id,
+        "api",
+        "origin-2",
+        &format!("peer-{slug_stuck}"),
+    );
+    peer_wire_registry().register(
+        peer_wire_key(profile_id, slug_stuck),
+        peer_session_stuck.clone(),
+    );
+    let turn_state_stuck = Arc::new(TokioMutex::new(TurnState::Active));
+    let (interrupt_tx_stuck, _interrupt_rx_stuck) = mpsc::channel::<()>(1);
+    let dummy_handle_stuck = tokio::spawn(async {});
+    runtime.active_turns.lock().await.insert(
+        peer_session_stuck.clone(),
+        ActiveTurn {
+            dispatched_prompt: None,
+            turn_id: TurnId::new(),
+            profile_id: profile_id.to_string(),
+            state: turn_state_stuck,
+            interrupt_tx: Arc::new(TokioMutex::new(Some(interrupt_tx_stuck))),
+            steer: None,
+            abort: dummy_handle_stuck.abort_handle(),
+            turn_cancel: tokio_util::sync::CancellationToken::new(),
+            owner: None,
+        },
+    );
+
+    let start = std::time::Instant::now();
+    close_authorized_peer_with_abort_timeout(
+        &runtime,
+        &peers_root,
+        &peer_dir_stuck,
+        slug_stuck,
+        "origin-2",
+        profile_id,
+        &contracts,
+        &|_| {},
+        &|_| {},
+        Duration::from_millis(60),
+    )
+    .await
+    .expect("bounded abort timeout must still complete peer_close");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "peer_close must not hang past its bounded abort timeout"
+    );
+    assert!(
+        wt_stuck.exists(),
+        "wt/ must be retained when turn abort timed out to avoid racing a live turn"
+    );
+    assert!(
+        peer_is_closed(&peers_root, slug_stuck),
+        "close marker must remain durable even when turn abort timed out"
+    );
+}
+
+#[tokio::test]
+async fn polish_autonomous_peer_kickoff_refuses_admission_after_close_marker() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let peers_root = tmp.path().join("peers");
+    let slug = "kickoff-race-peer";
+    let peer_dir = peers_root.join(slug);
+    std::fs::create_dir_all(&peer_dir).expect("mkdir peer");
+    std::fs::write(peer_dir.join("brief.md"), "peer brief").expect("write brief");
+
+    let active_turns: SharedActiveTurns = Arc::new(TokioMutex::new(HashMap::new()));
+    let peer_session = SessionKey::with_profile_topic(
+        MAIN_PROFILE_ID,
+        "api",
+        "origin-kickoff",
+        &format!("peer-{slug}"),
+    );
+
+    let make_turn = || {
+        let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
+        let dummy = tokio::spawn(async {});
+        ActiveTurn {
+            dispatched_prompt: None,
+            turn_id: TurnId::new(),
+            profile_id: MAIN_PROFILE_ID.to_string(),
+            state: Arc::new(TokioMutex::new(TurnState::Active)),
+            interrupt_tx: Arc::new(TokioMutex::new(Some(interrupt_tx))),
+            steer: None,
+            abort: dummy.abort_handle(),
+            turn_cancel: tokio_util::sync::CancellationToken::new(),
+            owner: None,
+        }
+    };
+
+    // Once the durable `closed` marker lands, autonomous kickoff MUST refuse
+    // admission and leave `active_turns` empty.
+    peer_io::write_peer_file_atomic(&peer_dir, "closed", "origin-kickoff\n1\n")
+        .expect("write close marker");
+    let outcome = try_admit_autonomous_peer_turn(
+        &active_turns,
+        &peers_root,
+        slug,
+        &peer_session,
+        make_turn(),
+    )
+    .await;
+    assert_eq!(outcome, AutonomousPeerAdmission::Closed);
+    assert!(
+        active_turns.lock().await.is_empty(),
+        "closed peer must never be inserted into active_turns by autonomous kickoff"
+    );
+
+    // An open peer (without `closed` marker) admits normally.
+    std::fs::remove_file(peer_dir.join("closed")).expect("remove close marker");
+    let open_outcome = try_admit_autonomous_peer_turn(
+        &active_turns,
+        &peers_root,
+        slug,
+        &peer_session,
+        make_turn(),
+    )
+    .await;
+    assert_eq!(open_outcome, AutonomousPeerAdmission::Admitted);
+    assert!(active_turns.lock().await.contains_key(&peer_session));
+}

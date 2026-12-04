@@ -932,6 +932,7 @@ const RESPONSES_PREFIXES: &[&str] = &[
     "o4",
     "gpt-4.1",
     "gpt-5",
+    "gpt-6",
     "gpt-4o-mini",
     "gpt-4o-2", // dated snapshots
     "codex",
@@ -944,4 +945,35 @@ const RESPONSES_EXACT: &[&str] = &["gpt-4o"];
 pub(crate) fn is_responses_capable(model: &str) -> bool {
     let m = model.to_lowercase();
     RESPONSES_EXACT.iter().any(|&e| m == e) || RESPONSES_PREFIXES.iter().any(|&p| m.starts_with(p))
+}
+
+#[cfg(test)]
+mod gpt6_responses_routing_tests {
+    use super::*;
+    use crate::provider::ApiStyle;
+    use crate::registry::{CreateParams, lookup};
+
+    #[test]
+    fn gpt6_models_are_responses_capable_and_route_direct_openai_to_responses_provider() {
+        assert!(is_responses_capable("gpt-6.2-astra"));
+        assert!(is_responses_capable("GPT-6.2-ASTRA"));
+        assert!(is_responses_capable("gpt-6"));
+
+        let entry = lookup("openai").expect("openai registry entry");
+        let direct = (entry.create)(CreateParams {
+            api_key: Some("sk-test-key".to_string()),
+            model: Some("gpt-6.2-astra".to_string()),
+            base_url: None,
+            model_hints: None,
+            llm_timeout_secs: None,
+            llm_connect_timeout_secs: None,
+        })
+        .expect("create direct openai provider for gpt-6.2-astra");
+        assert_eq!(
+            direct.api_style(),
+            Some(ApiStyle::OpenAiResponses),
+            "official OpenAI gpt-6* must route to OpenAIResponsesProvider (/v1/responses)"
+        );
+        assert_eq!(direct.model_id(), "gpt-6.2-astra");
+    }
 }

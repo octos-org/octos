@@ -3230,6 +3230,34 @@ pub struct ActorFactory {
     /// disk layout across sessions. Built once at factory construction
     /// time and cloned (cheap Arc bump) per actor.
     pub subagent_output_router: Arc<octos_agent::SubAgentOutputRouter>,
+    /// Optional config enabling per-session [`crate::tools::SwitchModelTool`]
+    /// wiring. Each spawned session wraps its own [`octos_llm::SwappableProvider`]
+    /// cloned from the factory's base provider so model swaps stay isolated to
+    /// that session.
+    pub switch_model_config: Option<crate::config::Config>,
+}
+
+/// Build a per-session [`octos_llm::SwappableProvider`] and matching
+/// [`crate::tools::SwitchModelTool`] cloned from `base_llm` so model swaps in
+/// one gateway session never mutate sibling sessions or the gateway base
+/// provider.
+pub(crate) fn build_session_swappable_llm(
+    base_llm: Arc<dyn LlmProvider>,
+    switch_model_config: Option<&crate::config::Config>,
+) -> (
+    Arc<dyn LlmProvider>,
+    Option<Arc<crate::tools::SwitchModelTool>>,
+) {
+    let Some(config) = switch_model_config else {
+        return (base_llm, None);
+    };
+    let swappable = Arc::new(octos_llm::SwappableProvider::new(base_llm));
+    let tool = Arc::new(crate::tools::SwitchModelTool::new(
+        swappable.clone(),
+        config.clone(),
+        None,
+    ));
+    (swappable as Arc<dyn LlmProvider>, Some(tool))
 }
 
 /// Trait for creating per-session pipeline tool instances.
@@ -3871,9 +3899,29 @@ impl ActorFactory {
                 (*supervisor).clone(),
             ));
 
+        // Slides sessions use the strong-only provider chain — failover
+        // between kimi/deepseek/minimax only, excluding weak providers that
+        // hang on 30+ tools. Normal sessions use the full adaptive router.
+        // Give each session its own `SwappableProvider` handle cloned from the
+        // factory base provider so `model_check` swaps stay strictly session-scoped.
+        let is_slides = session_key.topic().is_some_and(|t| t.starts_with("slides"));
+        let is_site = session_key
+            .topic()
+            .is_some_and(|t| t == "site" || t.starts_with("site "));
+        let base_session_llm = if is_slides {
+            self.llm_strong.clone()
+        } else {
+            self.llm.clone()
+        };
+        let (session_llm, session_switch_model_tool) =
+            build_session_swappable_llm(base_session_llm, self.switch_model_config.as_ref());
+        if let Some(switch_tool) = session_switch_model_tool {
+            tools.register_arc(switch_tool);
+        }
+
         // Spawn tool (per-session context, fully configured)
         let mut spawn_tool = SpawnTool::with_context(
-            self.llm.clone(),
+            session_llm.clone(),
             self.memory.clone(),
             self.cwd.clone(),
             self.spawn_inbound_tx.clone(),
@@ -4007,18 +4055,21 @@ impl ActorFactory {
             self.data_dir.clone(),
             session_key.clone(),
         );
-        let mut delegate_tool =
-            octos_agent::DelegateTool::new(self.llm.clone(), self.memory.clone(), self.cwd.clone())
-                .with_provider_policy(self.provider_policy.clone())
-                .with_agent_config(self.agent_config.clone())
-                .with_optional_embedder(self.embedder.clone())
-                .with_task_supervisor(supervisor.clone(), session_key.to_string())
-                // #1607: thread the session sandbox onto delegated children so
-                // their completion-phase command validators run confined —
-                // mirrors the SpawnTool `.with_sandbox(sandbox...)`
-                // wiring above.
-                .with_sandbox(sandbox.clone())
-                .with_child_prompt_context_manager_factory(delegate_factory);
+        let mut delegate_tool = octos_agent::DelegateTool::new(
+            session_llm.clone(),
+            self.memory.clone(),
+            self.cwd.clone(),
+        )
+        .with_provider_policy(self.provider_policy.clone())
+        .with_agent_config(self.agent_config.clone())
+        .with_optional_embedder(self.embedder.clone())
+        .with_task_supervisor(supervisor.clone(), session_key.to_string())
+        // #1607: thread the session sandbox onto delegated children so
+        // their completion-phase command validators run confined —
+        // mirrors the SpawnTool `.with_sandbox(sandbox...)`
+        // wiring above.
+        .with_sandbox(sandbox.clone())
+        .with_child_prompt_context_manager_factory(delegate_factory);
         if let Some(ref prompt) = self.worker_prompt {
             delegate_tool = delegate_tool.with_worker_prompt(prompt.clone());
         }
@@ -4074,12 +4125,6 @@ impl ActorFactory {
         // RFC-0 (#1289): LRU tool deferral was removed — every enabled tool
         // is emitted every turn (full schema).
 
-        // For slides sessions use the primary model (bypasses adaptive
-        // router which may pick a weak model).
-        let is_slides = session_key.topic().is_some_and(|t| t.starts_with("slides"));
-        let is_site = session_key
-            .topic()
-            .is_some_and(|t| t == "site" || t.starts_with("site "));
         if is_slides {
             // Structural guardrail (fix/slides-session-tool-allowlist):
             // hide every `mofa_*` plugin tool except `mofa_slides` so a
@@ -4159,14 +4204,6 @@ impl ActorFactory {
             }
         }
 
-        // Slides sessions use the strong-only provider chain — failover
-        // between kimi/deepseek/minimax only, excluding weak providers that
-        // hang on 30+ tools. Normal sessions use the full adaptive router.
-        let session_llm = if is_slides {
-            self.llm_strong.clone()
-        } else {
-            self.llm.clone()
-        };
         let agent_id = AgentId::new(format!("session-{session_key}"));
         // Pre/post-memory split: the memory segment must keep its
         // pre-refactor slot (after bootstrap/soul, BEFORE skills/tool
@@ -9566,5 +9603,89 @@ fn format_thinking_prefix(reasoning: Option<&str>) -> String {
             format!("💭 *Thinking:*\n{display}\n\n---\n\n")
         }
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod polish_session_switch_model_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use octos_agent::tools::Tool;
+    use octos_llm::{ChatConfig, ChatResponse, ToolSpec};
+    use octos_services::config::{Config, FallbackModel};
+
+    struct StaticProvider {
+        provider: &'static str,
+        model: &'static str,
+    }
+
+    #[async_trait]
+    impl LlmProvider for StaticProvider {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            _config: &ChatConfig,
+        ) -> eyre::Result<ChatResponse> {
+            eyre::bail!("static provider")
+        }
+
+        fn model_id(&self) -> &str {
+            self.model
+        }
+
+        fn provider_name(&self) -> &str {
+            self.provider
+        }
+    }
+
+    #[tokio::test]
+    async fn polish_gateway_switch_model_is_scoped_per_session() {
+        let base_llm: Arc<dyn LlmProvider> = Arc::new(StaticProvider {
+            provider: "openai",
+            model: "gpt-4o-mini",
+        });
+        let mut config = Config::default();
+        config.fallback_models.push(FallbackModel {
+            provider: "local".into(),
+            model: Some("llama-3.2".into()),
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            api_key_env: None,
+            model_hints: None,
+            api_type: None,
+            cost_per_m: None,
+            strong: true,
+            context_window: None,
+        });
+
+        let (session_a_llm, tool_a) = build_session_swappable_llm(base_llm.clone(), Some(&config));
+        let (session_b_llm, _tool_b) = build_session_swappable_llm(base_llm.clone(), Some(&config));
+        let tool_a = tool_a.expect("session A must receive a per-session SwitchModelTool");
+
+        let res = tool_a
+            .execute(&serde_json::json!({
+                "action": "switch",
+                "provider": "local",
+                "model": "llama-3.2"
+            }))
+            .await
+            .expect("switch execution");
+        assert!(res.success, "session A switch must succeed: {}", res.output);
+
+        assert_eq!(
+            session_a_llm.model_id(),
+            "llama-3.2",
+            "session A provider must switch to llama-3.2"
+        );
+        assert_eq!(
+            session_b_llm.model_id(),
+            "gpt-4o-mini",
+            "sibling gateway session B must NOT be affected by session A model swap"
+        );
+        assert_eq!(
+            base_llm.model_id(),
+            "gpt-4o-mini",
+            "shared gateway base provider must remain untouched"
+        );
     }
 }
