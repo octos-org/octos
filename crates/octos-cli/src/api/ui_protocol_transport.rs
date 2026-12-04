@@ -34,6 +34,8 @@ mod memory_profile;
 #[path = "ui_protocol_memory_records.rs"]
 mod memory_records;
 use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
+#[path = "ui_protocol_background_runs.rs"]
+pub(super) mod background_run_rpc;
 #[path = "ui_protocol_group_bindings.rs"]
 mod group_bindings;
 #[path = "ui_protocol_memory_requests.rs"]
@@ -1979,6 +1981,7 @@ struct ActiveTurn {
 pub(crate) struct ConnectionUiFeatures {
     notification_access: bool,
     snapshot_sharing: bool,
+    background_runs: bool,
     typed_approvals: bool,
     pane_snapshots: bool,
     session_workspace_cwd: bool,
@@ -2315,6 +2318,7 @@ impl ConnectionUiFeatures {
             ),
             notification_access: false,
             snapshot_sharing: false,
+            background_runs: has_ui_feature(headers, query, background_run_rpc::FEATURE),
             header_present: has_any_ui_feature_token(headers, query),
             stdio_transport: false,
         }
@@ -2383,6 +2387,7 @@ impl ConnectionUiFeatures {
             mcp_oauth_v1: true,
             notification_access: false,
             snapshot_sharing: false,
+            background_runs: false,
             header_present: true,
             stdio_transport: true,
         }
@@ -2471,6 +2476,7 @@ impl ConnectionUiFeatures {
             mcp_oauth_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
             notification_access: false,
             snapshot_sharing: false,
+            background_runs: !stdio_transport && has(background_run_rpc::FEATURE),
             header_present: true,
             stdio_transport,
         }
@@ -2754,6 +2760,7 @@ impl ConnectionUiFeatures {
             methods.extend(notification_rpc::METHODS.map(str::to_owned));
             methods.extend(octos_core::im_group_bindings::METHODS.map(str::to_owned));
         }
+        background_run_rpc::advertise(self, &mut capabilities);
         for method in APPUI_EXTRA_METHODS {
             if matches!(*method, EDIT_OPEN | EDIT_SAVE)
                 && !(cfg!(unix) && self.delivered_text_edit && !self.stdio_transport)
@@ -3088,8 +3095,12 @@ fn skill_action_execution_available(
     action: &octos_agent::plugins::SkillActionDef,
     features: ConnectionUiFeatures,
 ) -> bool {
-    action.execution != octos_agent::plugins::SkillActionExecution::Background
-        || features.skill_action_jobs_available()
+    if action.checkpoint_version.is_some() {
+        background_run_rpc::enabled(features)
+    } else {
+        action.execution != octos_agent::plugins::SkillActionExecution::Background
+            || features.skill_action_jobs_available()
+    }
 }
 
 fn push_capability_feature(features: &mut Vec<String>, feature: &str) {
@@ -14415,6 +14426,9 @@ async fn raw_skill_action_invoke(
             "skill action skipped a mismatched SessionScope"
         );
     }
+    if record.action.checkpoint_version.is_some() {
+        return background_run_rpc::invoke(state, &session_runtime, record, params.arguments).await;
+    }
     let approval_requester = ui_context.map(|ui_context| {
         Arc::new(UiProtocolApprovalRequester {
             ws: Arc::new(ui_context.ws),
@@ -21976,6 +21990,16 @@ async fn handle_raw_appui_rpc_with_identity(
         method if octos_core::im_group_bindings::METHODS.contains(&method) => {
             group_bindings::dispatch(ws, state, ledger, connection_profile_id, request).await
         }
+        method if background_run_rpc::METHODS.contains(&method) => {
+            background_run_rpc::dispatch(
+                state,
+                features,
+                connection_identity,
+                connection_profile_id,
+                request,
+            )
+            .await
+        }
         method if notification_rpc::METHODS.contains(&method) => {
             notification_rpc::dispatch(
                 ws,
@@ -22830,6 +22854,7 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
     if notification_rpc::METHODS.contains(&method)
         || super::snapshot_sharing::METHODS.contains(&method)
         || octos_core::im_group_bindings::METHODS.contains(&method)
+        || background_run_rpc::METHODS.contains(&method)
     {
         return !stdio_transport;
     }
