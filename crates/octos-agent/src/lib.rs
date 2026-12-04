@@ -90,10 +90,7 @@ pub use agent::{
     },
     memory::MIN_EPISODE_SIMILARITY,
     normalize_tool_call_id,
-    realtime::{
-        Heartbeat, HeartbeatState, RealtimeConfig, RealtimeHookEnricher, SensorContextInjector,
-        SensorSnapshot, SensorSource,
-    },
+    realtime::RealtimeConfig,
     rich_output,
     turn_failure::TurnFailure,
     verifier::{AgentVerifierConfig, ErrorClass, VerifierVerdict},
