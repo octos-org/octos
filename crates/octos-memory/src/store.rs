@@ -758,28 +758,6 @@ impl EpisodeStore {
         }
         Ok(permit)
     }
-
-    /// Look up one episode by its durable id. The Conversation handoff uses
-    /// this for restart/idempotency assertions; degraded handles return
-    /// `Ok(None)` because they have no readable database.
-    pub async fn get_by_id(&self, episode_id: &str) -> Result<Option<Episode>> {
-        let Some(db) = self.db.clone() else {
-            return Ok(None);
-        };
-        let ep_id = episode_id.to_string();
-        tokio::task::spawn_blocking(move || {
-            let read_txn = db.begin_read()?;
-            let table = read_txn.open_table(EPISODES_TABLE)?;
-            let Some(json) = table.get(ep_id.as_str())? else {
-                return Ok(None);
-            };
-            let episode = serde_json::from_str::<Episode>(json.value())
-                .wrap_err("failed to deserialize stored episode")?;
-            Ok(Some(episode))
-        })
-        .await?
-    }
-
     /// Find episodes relevant to a query in the given directory.
     ///
     /// Delegates to `find_relevant_hybrid` (BM25-only, no embedding) and
@@ -808,7 +786,7 @@ impl EpisodeStore {
     ///
     /// `min_best_modality == None` matches [`Self::find_relevant`]
     /// semantics exactly.
-    pub async fn find_relevant_filtered(
+    pub(crate) async fn find_relevant_filtered(
         &self,
         cwd: &Path,
         query: &str,
@@ -1103,121 +1081,6 @@ impl EpisodeStore {
 
         Ok(())
     }
-
-    /// Delete an episode by its ID. Removes from all DB tables and the in-memory index.
-    ///
-    /// Returns `true` if the episode existed and was deleted.
-    ///
-    /// In degraded mode the disk delete is skipped; this attempts to
-    /// remove the entry from the in-memory index only and returns
-    /// `false` (there is nothing the degraded handle can authoritatively
-    /// claim was persisted).
-    pub async fn delete_by_id(&self, episode_id: &str) -> Result<bool> {
-        // Degraded fallback: no DB to delete from; clear the in-memory
-        // entry (if any) and report `false`.
-        let Some(db) = self.db.clone() else {
-            match self.index.write() {
-                Ok(mut idx) => {
-                    let _ = idx.remove(episode_id);
-                }
-                Err(e) => warn!("index write lock poisoned, skipping removal: {e}"),
-            }
-            return Ok(false);
-        };
-        let ep_id = episode_id.to_string();
-        let marker_root = self.handoff_marker_root.clone();
-
-        let found = tokio::task::spawn_blocking(move || {
-            // An episode a handoff wrote is deleted under that handoff's lock,
-            // its claim and completion first, so no later handoff restores
-            // the deleted body or reuses its vector (#3228 review). A delete
-            // cut short after that leaves the row, and the episode, in place.
-            let marker = |root: &Path, ext: &str| root.join(format!("{ep_id}.{ext}"));
-            let root = marker_root.filter(|root| marker(root, "lock").exists());
-            let _held = match root {
-                Some(root) => {
-                    let held = lock_handoff(&marker(&root, "lock"))?;
-                    for ext in ["claim.json", "done"] {
-                        match std::fs::remove_file(marker(&root, ext)) {
-                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                                return Err(eyre::Report::new(e)
-                                    .wrap_err("failed to remove conversation handoff marker"));
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(held)
-                }
-                None => None,
-            };
-            let write_txn = db.begin_write()?;
-            let existed = {
-                // Remove from episodes table
-                let mut episodes = write_txn.open_table(EPISODES_TABLE)?;
-                let old = episodes.remove(ep_id.as_str())?;
-
-                if let Some(old_json) = &old {
-                    // Parse to get the cwd so we can update the cwd index
-                    if let Ok(episode) = serde_json::from_str::<Episode>(old_json.value()) {
-                        let cwd = episode.working_dir.to_string_lossy().to_string();
-                        let mut cwd_index = write_txn.open_table(CWD_INDEX_TABLE)?;
-                        // Read and drop the immutable borrow before mutating.
-                        // Salvage on corrupt JSON (parity with `store`):
-                        // defaulting to an empty list here would remove the
-                        // whole cwd entry and orphan every other episode
-                        // indexed under it.
-                        let existing: Option<Vec<String>> = cwd_index
-                            .get(cwd.as_str())?
-                            .map(|ids_json| parse_episode_ids_with_salvage(ids_json.value()));
-                        if let Some(mut ids) = existing {
-                            ids.retain(|id| id != &ep_id);
-                            if ids.is_empty() {
-                                cwd_index.remove(cwd.as_str())?;
-                            } else {
-                                let new_json = serde_json::to_string(&ids)?;
-                                cwd_index.insert(cwd.as_str(), new_json.as_str())?;
-                            }
-                        }
-                    }
-                }
-
-                // Remove embedding
-                let mut embeddings = write_txn.open_table(EMBEDDINGS_TABLE)?;
-                embeddings.remove(ep_id.as_str())?;
-
-                old.is_some()
-            };
-            write_txn.commit()?;
-            Ok::<_, eyre::Report>(existed)
-        })
-        .await??;
-
-        // Remove from in-memory hybrid index
-        if found {
-            match self.index.write() {
-                Ok(mut idx) => {
-                    idx.remove(episode_id);
-                }
-                Err(e) => warn!("index write lock poisoned, skipping removal: {e}"),
-            }
-        }
-
-        Ok(found)
-    }
-
-    /// Delete multiple episodes by their IDs.
-    ///
-    /// Returns the number of episodes that were actually deleted.
-    pub async fn delete_many(&self, episode_ids: &[String]) -> Result<usize> {
-        let mut deleted = 0;
-        for id in episode_ids {
-            if self.delete_by_id(id).await? {
-                deleted += 1;
-            }
-        }
-        Ok(deleted)
-    }
-
     /// Hybrid search across all episodes (not cwd-scoped).
     ///
     /// Backward-compatible wrapper around [`Self::find_relevant_hybrid_scored`]
@@ -1250,7 +1113,7 @@ impl EpisodeStore {
     /// combined score below the gate. Without this, the agent loop's
     /// "Relevant Past Experiences" gate (NEW-06 fix) would strand
     /// legitimately relevant keyword-only matches.
-    pub async fn find_relevant_hybrid_scored(
+    pub(crate) async fn find_relevant_hybrid_scored(
         &self,
         query: &str,
         query_embedding: Option<Vec<f32>>,

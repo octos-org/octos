@@ -1,3 +1,14 @@
+/// UPCR-2026-RF506E103 — whether one history row belongs in this connection's
+/// `session/hydrate` / `session/rollback` transcript. The record of a
+/// delivered workspace peer message reaches only connections that negotiated
+/// `peer.team_message_record.v1`; every other connection keeps the transcript
+/// it had before the record existed. `seq` stays the history index, so an
+/// omitted record never renumbers another row.
+fn hydrate_shows_row(row: &Message, features: ConnectionUiFeatures) -> bool {
+    features.peer_team_message_record_v1
+        || row.source.as_deref() != Some(workspace_team::MESSAGE_SOURCE)
+}
+
 /// Per UPCR-2026-009: bundle the chat-state projection into one RPC.
 ///
 /// Atomicity invariant (codex's review ask): the ledger snapshot and the
@@ -289,7 +300,28 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
                 }
             };
         let data_dir = sessions_guard.data_dir();
-        let session = sessions_guard.get_or_create(&params.session_id).await;
+        let resident = sessions_guard.get_or_create(&params.session_id).await;
+        // An explicit export can read sealed segments without expanding the
+        // resident Session or changing the normal reconnect memory budget.
+        let archived;
+        let session = if include_set.complete_messages && resident.is_partial() {
+            let Some(full) = sessions_guard
+                .load_full(&params.session_id)
+                .await
+                .filter(|full| !full.is_partial())
+            else {
+                let _ = send_rpc_error(
+                    ws,
+                    Some(id),
+                    runtime_unavailable_error("Complete session history is unavailable"),
+                );
+                return;
+            };
+            archived = full;
+            &archived
+        } else {
+            &*resident
+        };
         work_mode = features
             .session_work_mode_v1
             .then(|| WorkMode::from_stored(session.work_mode.as_deref()));
@@ -444,6 +476,7 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
                             .map(|success| !success)
                     })
                     .flatten(),
+                peer_message: workspace_team::message_record(msg),
             }
         };
         if let Some(cursor) = &params.message_cursor {
@@ -493,6 +526,7 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
                         .as_ref()
                         .is_none_or(|after| *seq as u64 > after.seq)
                 })
+                .filter(|(_, (msg, _))| hydrate_shows_row(msg, features))
                 .map(|(seq, (msg, name))| project(seq, msg, name, msg.content.clone()))
                 .collect::<Vec<_>>()
         });
@@ -595,15 +629,21 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
     };
 
     let pending_approvals = if include_set.pending_approvals {
-        Some(
-            approvals
-                .pending_for_session(&params.session_id)
-                .into_iter()
-                .filter(|approval| {
-                    pending_approval_visible_to_connection(approvals, approval, ws.connection_id.0)
-                })
-                .collect(),
-        )
+        let mut events: Vec<_> = approvals
+            .pending_for_session(&params.session_id)
+            .into_iter()
+            .filter(|approval| {
+                pending_approval_visible_to_connection(approvals, approval, ws.connection_id.0)
+            })
+            .collect();
+        match spend_rpc::pending(ws, state, ledger, &params.session_id, routed_profile_id).await {
+            Ok(spend) => events.extend(spend),
+            Err(error) => {
+                let _ = send_rpc_error(ws, Some(id), error);
+                return;
+            }
+        }
+        Some(events)
     } else {
         None
     };
@@ -679,5 +719,5 @@ async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprova
         projection_thread_sequences,
         work_mode,
     };
-    send_hydrate_result(ws, id, result).await;
+    send_hydrate_result(ws, id, result, include_set.complete_messages).await;
 }

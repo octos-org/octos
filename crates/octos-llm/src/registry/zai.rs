@@ -34,7 +34,7 @@ pub const ENTRY: ProviderEntry = ProviderEntry {
 };
 
 /// Z.AI's OpenAI-compatible root (versioned: `.../v4`).
-pub const DEFAULT_BASE_URL: &str = "https://api.z.ai/api/paas/v4";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.z.ai/api/paas/v4";
 
 /// Z.AI's Anthropic-compatible root, which these lanes targeted before they
 /// moved to the OpenAI protocol. Saved routes still carry it as `base_url`.

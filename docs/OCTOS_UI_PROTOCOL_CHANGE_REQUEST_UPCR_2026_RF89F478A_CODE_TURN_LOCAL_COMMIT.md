@@ -1,6 +1,6 @@
 # UPCR-2026-RF89F478A — Confirm a local Git commit for one Code turn
 
-Status: proposed
+Status: accepted in [#3426](https://github.com/octos-org/octos/pull/3426)
 
 ## Decision record
 
@@ -27,6 +27,16 @@ IDs are opaque. HEAD and commit are full Git object IDs. Paths are exact reposit
 4. Only a distinct user action after seeing the branch, complete patch, final message and destination may apply. Review carries no future authority. Cap the UTF-8 message at 4 KiB, require nonblank text, and reject NUL. Validate a new branch as an available local heads ref, never overwrite or force-update it. Recheck the binding, branch tip, relevant index entries and after-images under the publication locks. Commit from reviewed object IDs. Do not run repository hooks, filters, signing helpers or user-controlled external programs.
 5. Publish refs with Git's compare-and-swap semantics. On the current branch refresh only the committed paths in the real index, preserving unrelated staged content, worktree bytes and index flags. On a new branch publish a new ref only; preserve HEAD, the index, and working files. Support linked worktrees only when object store, common refs, per-worktree index and checked-out branch ownership are resolved correctly; otherwise refuse.
 6. Persist the operation intent before publishing and the receipt before acknowledging. A retry with the same review, principal and arguments retrieves the same commit, including after disconnect or restart. Reuse with different arguments fails. Serialize concurrent applies, keep new refs and current-branch index/ref updates recoverable after a crash, and never overwrite intervening user changes in recovery. A successful apply consumes this turn's state. Subsequent prepare cannot offer the same change twice.
+
+## Native implementation limits
+
+The native recorder supports write_file, edit_file, diff_edit and apply_patch. Each before/after file image is limited to 256 KiB, with at most 4 MiB of captured file content per turn. A shell or extension call that could write without recording the bytes disqualifies the entire turn. Simple foreground inspection can retain eligibility when the execution backend enforces a read-only workspace.
+
+The initial implementation supports ordinary, attached local repositories with a configured Git user name and email. Git prepares objects and the proposed tree in private storage. The object snapshot is bounded to 512 MiB and 32,768 entries. Shared object stores, split indexes, linked worktrees, required signing and unsupported path conversions return `turn_commit_unavailable`.
+
+Confirmation uses `git commit-tree` and `git update-ref` with the reviewed old object ID, or an all-zero old ID for a new branch. Git uses Core's private configuration and hooks directory. Its ref transaction writes the normal branch reflog and, on the current branch, the HEAD reflog, following the checkout's reflog policy. On the current branch Git locks HEAD while checking the checkout and running a two-tree `git read-tree -i -m` on the live index. The merge applies the reviewed paths and preserves unrelated staging. A new branch leaves the index and checkout alone.
+
+The turn keeps one private review file with the confirmed message, destination and commit ID. If the reply is lost, retry the same request. If the branch already points at that commit after a restart, Core can finish the index merge and return the original commit. If the user has switched branches, Core returns the original commit without updating that checkout's index. A competing staged edit that prevents the merge is preserved. If Git reports a lock conflict, let the other Git operation finish before retrying.
 
 ## Errors and rollout
 

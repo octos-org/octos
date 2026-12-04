@@ -12,8 +12,7 @@ pub mod manifest;
 pub mod source_runtime;
 pub mod tool;
 
-pub use extras::{SkillExtras, resolve_extras};
-pub use http_discovery::fetch_http_tool_catalog;
+pub use extras::SkillExtras;
 pub use install::{
     SkillActivateResult, activate_skill, register_http_skills_on_startup, run_shutdown_phase,
 };

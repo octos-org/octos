@@ -202,6 +202,51 @@ pub struct FleetKernelStore {
     io_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// Load the rows for a live worker under the caller's write transaction.
+fn current_attempt(
+    children: &impl ReadableTable<&'static str, &'static str>,
+    attempts: &impl ReadableTable<&'static str, &'static str>,
+    fleets: &impl ReadableTable<&'static str, &'static str>,
+    fleet_id: &str,
+    child_id: &str,
+    attempt_id: &str,
+    owner_epoch: u64,
+) -> Result<Option<(FleetChildRecord, Attempt, FleetRecord)>> {
+    fn read<T: serde::de::DeserializeOwned>(
+        table: &impl ReadableTable<&'static str, &'static str>,
+        key: &str,
+    ) -> Result<Option<T>> {
+        match table.get(key)? {
+            Some(row) => decode_row(row.value()),
+            None => Ok(None),
+        }
+    }
+    let Some(child) = read::<FleetChildRecord>(children, &child_key(fleet_id, child_id))? else {
+        return Ok(None);
+    };
+    let Some(attempt) = read::<Attempt>(attempts, &attempt_key(child_id, attempt_id))? else {
+        return Ok(None);
+    };
+    let Some(fleet) = read::<FleetRecord>(fleets, fleet_id)? else {
+        return Ok(None);
+    };
+    if child.fleet_id != fleet_id
+        || child.child_id != child_id
+        || attempt.fleet_id != fleet_id
+        || attempt.child_id != child_id
+        || attempt.attempt_id != attempt_id
+        || fleet.fleet_id != fleet_id
+        || !fleet_is_live(&fleet)
+        || child.current_attempt_id.as_deref() != Some(attempt_id)
+        || attempt.status != AttemptStatus::Running
+        || attempt.generation != fleet.generation
+        || attempt.lease.owner_epoch != owner_epoch
+    {
+        return Ok(None);
+    }
+    Ok(Some((child, attempt, fleet)))
+}
+
 impl FleetKernelStore {
     /// Open (or create) the store under `dir`, creating every table.
     pub async fn open(dir: impl AsRef<Path>) -> Result<Self> {
@@ -295,110 +340,6 @@ impl FleetKernelStore {
         .wrap_err("join create_fleet")?
     }
 
-    /// Create the durable plan for a fleet. **Insert-only** (P1-2): it
-    /// refuses to overwrite an existing plan (use [`FleetKernelStore::replan`]
-    /// for edits) — a blind overwrite would silently drop tasks without
-    /// advancing the generation fence.
-    ///
-    /// #1973 fix-round 4 — terminal-fleet fenced, same typed rejection as
-    /// `replan`/`set_task_grant`: `create_fleet → cancel_fleet → create_plan`
-    /// used to seed a plan onto the cancelled fleet (this fn opened only the
-    /// PLANS table). Now the fleet row is read in the SAME write txn: a
-    /// terminal fleet returns [`PlanMutateOutcome::RejectedFleetTerminal`]
-    /// with zero mutation, a MISSING/newer-schema fleet is a `bail!` (this
-    /// fn's native misuse idiom, like the duplicate-plan reject — a plan must
-    /// never exist without its fleet), and success is
-    /// [`PlanMutateOutcome::Mutated`] carrying the plan's initial revision.
-    pub async fn create_plan(&self, mut plan: DurablePlan) -> Result<PlanMutateOutcome> {
-        ensure_key_safe(&[plan.fleet_id.as_str()])?;
-        for t in &plan.tasks {
-            ensure_key_safe(&[t.task_id.as_str()])?;
-            for d in &t.deps {
-                ensure_key_safe(&[d.as_str()])?;
-            }
-        }
-        plan.schema_version = SCHEMA_VERSION;
-        let db = self.db.clone();
-        let held = self.io_gate.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || -> Result<PlanMutateOutcome> {
-            let _held = held;
-            let wtx = db.begin_write()?;
-            let outcome = {
-                let fleets = wtx.open_table(FLEETS)?;
-                let mut plans = wtx.open_table(PLANS)?;
-
-                let Some(fj) = fleets
-                    .get(plan.fleet_id.as_str())?
-                    .map(|g| g.value().to_string())
-                else {
-                    bail!("cannot create plan for unknown fleet {}", plan.fleet_id);
-                };
-                let Some(fleet) = decode_row::<FleetRecord>(&fj)? else {
-                    bail!("fleet {} is a newer schema", plan.fleet_id);
-                };
-                if fleet.fleet_id != plan.fleet_id {
-                    bail!("create_plan: fleet identity mismatch for {}", plan.fleet_id);
-                }
-                if !fleet_is_live(&fleet) {
-                    return Ok(PlanMutateOutcome::RejectedFleetTerminal);
-                }
-
-                if plans.get(plan.fleet_id.as_str())?.is_some() {
-                    bail!(
-                        "plan for fleet {} already exists; use replan",
-                        plan.fleet_id
-                    );
-                }
-                let revision = plan.revision;
-                plans.insert(
-                    plan.fleet_id.as_str(),
-                    serde_json::to_string(&plan)?.as_str(),
-                )?;
-                PlanMutateOutcome::Mutated { revision }
-            };
-            if matches!(outcome, PlanMutateOutcome::Mutated { .. }) {
-                wtx.commit()?;
-            }
-            Ok(outcome)
-        })
-        .await
-        .wrap_err("join create_plan")?
-    }
-
-    /// Atomically create a fleet, its durable plan, and one child per plan
-    /// task, in a **single** write transaction (P2-a). Either every row is
-    /// written or none is — there is no half-created fleet-without-plan on a
-    /// mid-sequence failure (unlike composing separate `create_fleet`,
-    /// `add_child`, and `create_plan` calls). Rejects a duplicate fleet or
-    /// plan. A dep-free task starts `Ready`, a dep-gated one `Planned`
-    /// (nothing is `Succeeded` at genesis). Callers should validate the task
-    /// graph (unique ids, no dangling / self / cyclic deps) **before**
-    /// calling this; the store only enforces key-safety and duplicate
-    /// rejection.
-    #[allow(clippy::too_many_arguments)] // fleet identity + controller + budget + plan inputs are irreducible here
-    pub async fn create_fleet_with_plan(
-        &self,
-        controller_session_key: SessionKey,
-        controller_workspace_root: Option<String>,
-        profile_id: &str,
-        token_budget: u64,
-        hard: bool,
-        plan: DurablePlan,
-        now_ms: u64,
-    ) -> Result<()> {
-        self.create_fleet_with_plan_and_workspace_provenance(
-            controller_session_key,
-            controller_workspace_root,
-            None,
-            profile_id,
-            token_budget,
-            hard,
-            plan,
-            now_ms,
-        )
-        .await
-    }
-
     /// Like [`Self::create_fleet_with_plan`], while also persisting whether the
     /// controller root is a genuine runtime cwd hint. New callers should pass
     /// `Some(true|false)`; `None` is reserved for legacy/unknown provenance.
@@ -476,7 +417,6 @@ impl FleetKernelStore {
                         schema_version: SCHEMA_VERSION,
                         fleet_id: fleet_id.clone(),
                         child_id: t.task_id.clone(),
-                        worker_kind: WorkerKind::StatelessTask,
                         status,
                         current_attempt_id: None,
                         attempts_used: 0,
@@ -501,91 +441,16 @@ impl FleetKernelStore {
         .wrap_err("join create_fleet_with_plan")?
     }
 
-    /// Add a child (== plan task) to a fleet. `deps` are the task-ids
-    /// that must be `Succeeded` first; an empty `deps` makes the child
-    /// `Ready` immediately, otherwise it starts `Planned` and is
-    /// promoted by [`FleetKernelStore::mark_ready`]. Rejects a duplicate
-    /// child.
-    pub async fn add_child(
-        &self,
-        fleet_id: &str,
-        child_id: &str,
-        deps: Vec<String>,
-        now_ms: u64,
-    ) -> Result<()> {
-        ensure_key_safe(&[fleet_id, child_id])?;
-        for d in &deps {
-            ensure_key_safe(&[d.as_str()])?;
-        }
-        let db = self.db.clone();
-        let fleet_id = fleet_id.to_string();
-        let child_id = child_id.to_string();
-        let held = self.io_gate.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let _held = held;
-            let wtx = db.begin_write()?;
-            {
-                let fleets = wtx.open_table(FLEETS)?;
-                let mut children = wtx.open_table(FLEET_CHILDREN)?;
-
-                let Some(fj) = fleets
-                    .get(fleet_id.as_str())?
-                    .map(|g| g.value().to_string())
-                else {
-                    bail!("cannot add child to unknown fleet {fleet_id}");
-                };
-                let Some(fleet) = decode_row::<FleetRecord>(&fj)? else {
-                    bail!("fleet {fleet_id} is a newer schema");
-                };
-                // #1973 fix-round — terminal-fleet fence: no new children on a
-                // fleet `goal_clear` cancelled. `bail!` is this fn's native
-                // rejection idiom (it already errors on unknown fleet /
-                // duplicate child), so misuse stays an error, not a value.
-                if !fleet_is_live(&fleet) {
-                    bail!("cannot add child to terminal fleet {fleet_id}");
-                }
-
-                let ckey = child_key(&fleet_id, &child_id);
-                if children.get(ckey.as_str())?.is_some() {
-                    bail!("child {child_id} already exists in fleet {fleet_id}");
-                }
-
-                let status = if deps.is_empty() {
-                    ChildStatus::Ready
-                } else {
-                    ChildStatus::Planned
-                };
-                let record = FleetChildRecord {
-                    schema_version: SCHEMA_VERSION,
-                    fleet_id: fleet_id.clone(),
-                    child_id: child_id.clone(),
-                    worker_kind: WorkerKind::StatelessTask,
-                    status,
-                    current_attempt_id: None,
-                    attempts_used: 0,
-                    outcome: None,
-                    tokens_committed: 0,
-                    deps,
-                    pending_escalation: None,
-                    worktree: None,
-                    verifications: Vec::new(),
-                    generation: fleet.generation,
-                    updated_at_ms: now_ms,
-                };
-                children.insert(ckey.as_str(), serde_json::to_string(&record)?.as_str())?;
-            }
-            wtx.commit()?;
-            Ok(())
-        })
-        .await
-        .wrap_err("join add_child")?
-    }
-
     /// Re-evaluate a `Planned` child's readiness: if every dependency
     /// child is `Succeeded`, promote it to `Ready` and return `true`.
     /// A no-op (returns `false`) for a child that is not `Planned` or
     /// whose deps are not all met.
-    pub async fn mark_ready(&self, fleet_id: &str, child_id: &str, now_ms: u64) -> Result<bool> {
+    pub(crate) async fn mark_ready(
+        &self,
+        fleet_id: &str,
+        child_id: &str,
+        now_ms: u64,
+    ) -> Result<bool> {
         ensure_key_safe(&[fleet_id, child_id])?;
         let db = self.db.clone();
         let fleet_id = fleet_id.to_string();
@@ -1188,64 +1053,20 @@ impl FleetKernelStore {
                 let mut attempts = wtx.open_table(ATTEMPTS)?;
                 let mut outbox = wtx.open_table(OUTBOX)?;
 
-                let ckey = child_key(&fleet_id, &child_id);
-                let akey = attempt_key(&child_id, &attempt_id);
-
-                let Some(cj) = children.get(ckey.as_str())?.map(|g| g.value().to_string()) else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(mut child) = decode_row::<FleetChildRecord>(&cj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(aj) = attempts.get(akey.as_str())?.map(|g| g.value().to_string()) else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(mut attempt) = decode_row::<Attempt>(&aj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(fj) = fleets
-                    .get(fleet_id.as_str())?
-                    .map(|g| g.value().to_string())
+                let Some((mut child, mut attempt, mut fleet)) = current_attempt(
+                    &children,
+                    &attempts,
+                    &fleets,
+                    &fleet_id,
+                    &child_id,
+                    &attempt_id,
+                    owner_epoch,
+                )?
                 else {
                     return Ok(CompleteOutcome::Superseded);
                 };
-                let Some(mut fleet) = decode_row::<FleetRecord>(&fj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-
-                // Identity: every decoded row must own the addressed ids
-                // (P1-4). A mismatch is treated as a superseded/foreign
-                // event, never a cross-fleet mutation.
-                if child.fleet_id != fleet_id
-                    || child.child_id != child_id
-                    || attempt.fleet_id != fleet_id
-                    || attempt.child_id != child_id
-                    || attempt.attempt_id != attempt_id
-                    || fleet.fleet_id != fleet_id
-                {
-                    return Ok(CompleteOutcome::Superseded);
-                }
-
-                // #1973 fix-round — terminal-fleet fence: a worker completing
-                // AFTER `goal_clear` cancelled the fleet must not mutate
-                // terminal history, settle budget, or append a `ChildDone`
-                // wake (the goal that owned the keeper is gone). The still-
-                // live attempt + its reservation are settled by `reconcile`'s
-                // terminal-fleet release at the next boot.
-                if !fleet_is_live(&fleet) {
-                    return Ok(CompleteOutcome::Superseded);
-                }
-
-                // Four-part predicate — attempt-id fences effects,
-                // generation fences acceptance, the lease token proves
-                // the completer holds the current grant.
-                let is_current = child.current_attempt_id.as_deref() == Some(attempt_id.as_str());
-                let is_running = attempt.status == AttemptStatus::Running;
-                let gen_ok = attempt.generation == fleet.generation;
-                let lease_ok = attempt.lease.owner_epoch == owner_epoch;
-                if !(is_current && is_running && gen_ok && lease_ok) {
-                    return Ok(CompleteOutcome::Superseded);
-                }
+                let ckey = child_key(&fleet_id, &child_id);
+                let akey = attempt_key(&child_id, &attempt_id);
 
                 // ---- passes: settle terminal state + budget + outbox ----
                 let reserved = attempt.reserved_tokens;
@@ -1366,59 +1187,20 @@ impl FleetKernelStore {
                 let mut attempts = wtx.open_table(ATTEMPTS)?;
                 let mut outbox = wtx.open_table(OUTBOX)?;
 
-                let ckey = child_key(&fleet_id, &child_id);
-                let akey = attempt_key(&child_id, &attempt_id);
-
-                let Some(cj) = children.get(ckey.as_str())?.map(|g| g.value().to_string()) else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(mut child) = decode_row::<FleetChildRecord>(&cj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(aj) = attempts.get(akey.as_str())?.map(|g| g.value().to_string()) else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(mut attempt) = decode_row::<Attempt>(&aj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-                let Some(fj) = fleets
-                    .get(fleet_id.as_str())?
-                    .map(|g| g.value().to_string())
+                let Some((mut child, mut attempt, mut fleet)) = current_attempt(
+                    &children,
+                    &attempts,
+                    &fleets,
+                    &fleet_id,
+                    &child_id,
+                    &attempt_id,
+                    owner_epoch,
+                )?
                 else {
                     return Ok(CompleteOutcome::Superseded);
                 };
-                let Some(mut fleet) = decode_row::<FleetRecord>(&fj)? else {
-                    return Ok(CompleteOutcome::Superseded);
-                };
-
-                // Identity: every decoded row must own the addressed ids (P1-4).
-                if child.fleet_id != fleet_id
-                    || child.child_id != child_id
-                    || attempt.fleet_id != fleet_id
-                    || attempt.child_id != child_id
-                    || attempt.attempt_id != attempt_id
-                    || fleet.fleet_id != fleet_id
-                {
-                    return Ok(CompleteOutcome::Superseded);
-                }
-
-                // #1973 fix-round — terminal-fleet fence, same as
-                // `complete_child`: an escalation yielded after `goal_clear`
-                // cancelled the fleet must not mutate its rows or append a
-                // `ChildDone` wake (no keeper exists to decide it).
-                if !fleet_is_live(&fleet) {
-                    return Ok(CompleteOutcome::Superseded);
-                }
-
-                // Same four-part predicate as `complete_child` — a stale / late
-                // / superseded attempt cannot escalate.
-                let is_current = child.current_attempt_id.as_deref() == Some(attempt_id.as_str());
-                let is_running = attempt.status == AttemptStatus::Running;
-                let gen_ok = attempt.generation == fleet.generation;
-                let lease_ok = attempt.lease.owner_epoch == owner_epoch;
-                if !(is_current && is_running && gen_ok && lease_ok) {
-                    return Ok(CompleteOutcome::Superseded);
-                }
+                let ckey = child_key(&fleet_id, &child_id);
+                let akey = attempt_key(&child_id, &attempt_id);
 
                 // ---- passes: settle REAL tokens + Blocked (non-terminal) ----
                 let reserved = attempt.reserved_tokens;
@@ -1763,7 +1545,6 @@ impl FleetKernelStore {
                         schema_version: SCHEMA_VERSION,
                         fleet_id: fleet_id.clone(),
                         child_id: task.task_id.clone(),
-                        worker_kind: WorkerKind::StatelessTask,
                         status,
                         current_attempt_id: None,
                         attempts_used: 0,
@@ -1811,7 +1592,7 @@ impl FleetKernelStore {
     /// plan's `revision` only); a stale revision yields
     /// [`PlanMutateOutcome::RevisionMismatch`]. Errors if the task is not in
     /// the plan.
-    pub async fn retitle_task(
+    pub(crate) async fn retitle_task(
         &self,
         fleet_id: &str,
         expected_revision: u64,
@@ -2455,7 +2236,7 @@ impl FleetKernelStore {
     }
 
     /// List a fleet's children, sorted by `child_id`.
-    pub async fn list_children(&self, fleet_id: &str) -> Result<Vec<FleetChildRecord>> {
+    pub(crate) async fn list_children(&self, fleet_id: &str) -> Result<Vec<FleetChildRecord>> {
         ensure_key_safe(&[fleet_id])?;
         let db = self.db.clone();
         let fleet_id = fleet_id.to_string();
@@ -2478,47 +2259,6 @@ impl FleetKernelStore {
         })
         .await
         .wrap_err("join list_children")?
-    }
-
-    /// Fetch the durable plan.
-    pub async fn get_plan(&self, fleet_id: &str) -> Result<Option<DurablePlan>> {
-        ensure_key_safe(&[fleet_id])?;
-        let db = self.db.clone();
-        let key = fleet_id.to_string();
-        let held = self.io_gate.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || -> Result<Option<DurablePlan>> {
-            let _held = held;
-            let rtx = db.begin_read()?;
-            let table = rtx.open_table(PLANS)?;
-            let Some(v) = table.get(key.as_str())? else {
-                return Ok(None);
-            };
-            Ok(decode_row::<DurablePlan>(v.value())?.filter(|p| p.fleet_id == key))
-        })
-        .await
-        .wrap_err("join get_plan")?
-    }
-
-    /// Fetch a specific attempt.
-    pub async fn get_attempt(&self, child_id: &str, attempt_id: &str) -> Result<Option<Attempt>> {
-        ensure_key_safe(&[child_id, attempt_id])?;
-        let db = self.db.clone();
-        let child_id = child_id.to_string();
-        let attempt_id = attempt_id.to_string();
-        let key = attempt_key(&child_id, &attempt_id);
-        let held = self.io_gate.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || -> Result<Option<Attempt>> {
-            let _held = held;
-            let rtx = db.begin_read()?;
-            let table = rtx.open_table(ATTEMPTS)?;
-            let Some(v) = table.get(key.as_str())? else {
-                return Ok(None);
-            };
-            Ok(decode_row::<Attempt>(v.value())?
-                .filter(|a| a.child_id == child_id && a.attempt_id == attempt_id))
-        })
-        .await
-        .wrap_err("join get_attempt")?
     }
 
     // ---- outbox -----------------------------------------------------------

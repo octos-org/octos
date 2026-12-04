@@ -30,19 +30,10 @@ pub fn truncated_utf8(s: &str, max_len: usize, suffix: &str) -> String {
 }
 
 /// Which limit cut the output in a [`TruncationReport`].
-///
-/// Modeled on pi's `TruncationResult.truncatedBy` (`"lines" | "bytes" |
-/// null`, `packages/coding-agent/src/core/tools/truncate.ts`).
-/// [`truncate_head_tail_report`] cuts purely by bytes, so today it only ever
-/// emits [`TruncatedBy::Bytes`]; [`TruncatedBy::Lines`] is declared for
-/// future line-count-based truncation helpers rather than invented here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TruncatedBy {
     /// The byte limit (`max_len`) was hit.
     Bytes,
-    /// A line-count limit was hit. Not produced by any octos-core helper
-    /// yet — see the enum-level doc.
-    Lines,
 }
 
 /// Structured result of a head/tail truncation, modeled on pi's
@@ -106,44 +97,35 @@ pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> Tr
     let total_bytes = s.len();
     let head_ratio = head_ratio.clamp(0.1, 0.9);
 
-    let untruncated = |content: String| TruncationReport {
-        content,
-        truncated: false,
-        truncated_by: None,
-        total_bytes,
-        output_bytes: total_bytes,
-        omitted_bytes: 0,
-        max_len,
-        head_ratio,
-    };
-
-    if s.len() <= max_len {
-        return untruncated(s.to_string());
+    if total_bytes <= max_len {
+        return TruncationReport {
+            content: s.to_string(),
+            truncated: false,
+            truncated_by: None,
+            total_bytes,
+            output_bytes: total_bytes,
+            omitted_bytes: 0,
+            max_len,
+            head_ratio,
+        };
     }
 
     // Estimate separator overhead conservatively (handles large omitted counts)
     // "\n\n... [99999 bytes omitted] ...\n\n" is ~40 bytes max
     let sep_overhead = 50;
     let available = max_len.saturating_sub(sep_overhead);
-    let head_budget = (available as f32 * head_ratio) as usize;
-    let tail_budget = available.saturating_sub(head_budget);
+    let head_budget = ((available as f32 * head_ratio) as usize).min(available);
+    let tail_budget = available - head_budget;
 
-    // Find UTF-8 safe boundaries
-    let mut head_end = head_budget.min(s.len());
+    // Snap both sides inward. Their combined budget is below the input length.
+    let mut head_end = head_budget;
     while head_end > 0 && !s.is_char_boundary(head_end) {
         head_end -= 1;
     }
 
-    let mut tail_start = s.len().saturating_sub(tail_budget);
+    let mut tail_start = total_bytes - tail_budget;
     while tail_start < s.len() && !s.is_char_boundary(tail_start) {
         tail_start += 1;
-    }
-
-    // Defensive overlap guard: the budgets cannot overlap by construction
-    // (head + tail <= max_len - 50 < s.len() here), but if they ever did the
-    // input passes through whole — reported honestly as "not truncated".
-    if head_end >= tail_start {
-        return untruncated(s.to_string());
     }
 
     let omitted = tail_start - head_end;
@@ -163,9 +145,9 @@ pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> Tr
 
 /// Default per-tool output limits (max chars). Tools not listed use the global default.
 ///
-/// High-volume aggregation tools (`news_fetch`, `search` / `deep_search`)
-/// intentionally exceed the 50K default: their JSON payloads bundle dozens of
-/// headlines or hits in a single call. When their output is middle-elided the
+/// High-volume aggregation tools (`search` / `deep_search`) intentionally
+/// exceed the 50K default: their JSON payloads bundle dozens of hits in a
+/// single call. When their output is middle-elided the
 /// LLM mistakes the elision marker for "incomplete results" and retries with
 /// drifting arguments — see the `web-1779494658716-mxrxe8` diagnostic and PR
 /// `fix/news-fetch-loop-and-detect-recovery`.
@@ -189,9 +171,6 @@ pub fn tool_output_limit(tool_name: &str) -> usize {
         // contract slot kept as a defensive alias for future variants.
         "search" => 200_000,
         "deep_search" => 200_000,
-        "deep_research" => 50_000,
-        "news_fetch" => 200_000,
-        "spawn" => 50_000,
         _ => 50_000, // global default
     }
 }

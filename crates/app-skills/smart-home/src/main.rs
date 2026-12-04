@@ -6,8 +6,7 @@
 //! Bridge config comes from `SMART_HOME_BRIDGE_URL` / `SMART_HOME_BRIDGE_TOKEN`
 //! env vars when set (forwarded by the gateway/serve runtime from the resolved
 //! profile, or exported by hand in `octos chat`), falling back to reading the
-//! profile JSON directly from `$OCTOS_HOME/profiles/<id>.json` (same
-//! convention as the `account-manager` skill). Either way this talks to the
+//! profile JSON directly from `$OCTOS_HOME/profiles/<id>.json`. Either way this talks to the
 //! bridge itself rather than proxying through the running octos server,
 //! mirroring the wire contract in
 //! `crates/octos-cli/src/api/smart_home_bridge.rs` (`GET {base}/devices`,
@@ -120,8 +119,7 @@ fn home_dir() -> Option<PathBuf> {
 ///    gateway/serve runtime forwards these from the RESOLVED profile
 ///    (parent + defaults merged, keychain markers resolved) via
 ///    `profile_plugin_env`, and `octos chat` users can export them by hand.
-/// 2. `$OCTOS_HOME/profiles/$OCTOS_PROFILE_ID.json` read directly (same
-///    convention as the `account-manager` skill) — fallback for runtimes
+/// 2. `$OCTOS_HOME/profiles/$OCTOS_PROFILE_ID.json` read directly — fallback for runtimes
 ///    that predate the env forwarding. This path cannot see parent/defaults
 ///    inheritance or keychain-stored tokens.
 fn resolve_bridge() -> Result<BridgeConfig, String> {

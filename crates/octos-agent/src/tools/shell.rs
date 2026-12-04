@@ -118,13 +118,6 @@ impl ShellTool {
         self
     }
 
-    /// Set a custom command policy.
-    /// #28b — set the bash file-writes knob (defaults to `Allow`).
-    pub fn with_bash_file_writes(mut self, mode: crate::tools::policy::BashFileWrites) -> Self {
-        self.bash_file_writes = mode;
-        self
-    }
-
     pub fn with_policy(mut self, policy: Arc<dyn CommandPolicy>) -> Self {
         self.policy = policy;
         self
@@ -542,7 +535,7 @@ pub struct MainTreeSovereigntyContext {
 /// the `static` slot nor the setter signature trips `clippy::type_complexity`.
 /// Called once per shell execution with the calling session's goal id;
 /// returns `None` to disable the guard.
-pub type MainTreeSovereigntyProvider =
+pub(crate) type MainTreeSovereigntyProvider =
     Arc<dyn Fn(Option<&str>) -> Option<MainTreeSovereigntyContext> + Send + Sync>;
 
 /// Host-wired provider for the #20b guard. Called once per shell execution
@@ -559,18 +552,6 @@ pub fn set_main_tree_sovereignty_provider(provider: Option<MainTreeSovereigntyPr
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *slot = provider;
-}
-
-/// Snapshot the currently-installed #20b sovereignty provider, if any. The
-/// shell tool itself reads the slot on the execution path; this accessor
-/// exists for host-side wiring tests (octos-cli #20c) that must invoke the
-/// INSTALLED provider — not a re-implemented closure — to prove the
-/// scan/claim/deny wiring end to end.
-pub fn main_tree_sovereignty_provider() -> Option<MainTreeSovereigntyProvider> {
-    MAIN_TREE_SOVEREIGNTY_PROVIDER
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
 }
 
 /// The HEAD-moving target of a `git checkout` / `git switch` segment:
@@ -671,7 +652,7 @@ fn git_head_move_target(segment: &[String], cwd: &Path) -> Option<Option<String>
 /// `pub` so the octos-cli #20c dual-goal fixture can exercise the real
 /// decision against a real provider-shaped context (cross-goal checkout
 /// refused, owner goal passes through) instead of a re-implemented copy.
-pub fn tree_sovereignty_denial(
+pub(crate) fn tree_sovereignty_denial(
     command: &str,
     effective_cwd: &Path,
     ctx: &MainTreeSovereigntyContext,
@@ -856,7 +837,6 @@ fn apply_git_tool_env(cmd: &mut tokio::process::Command, command: &str) {
 }
 
 fn apply_harness_event_sink_env(cmd: &mut tokio::process::Command, ctx: &ToolContext) {
-    apply_continuation_owner_env(cmd, ctx);
     if let Some(sink) = ctx.harness_event_sink.as_deref() {
         cmd.env("OCTOS_EVENT_SINK", sink);
         return;
@@ -866,25 +846,6 @@ fn apply_harness_event_sink_env(cmd: &mut tokio::process::Command, ctx: &ToolCon
     // task-local `TOOL_CTX` that older executor paths populate.
     if let Ok(Some(sink)) = TOOL_CTX.try_with(|inner| inner.harness_event_sink.clone()) {
         cmd.env("OCTOS_EVENT_SINK", sink);
-    }
-}
-
-/// Native CLI helpers launched by an agent need the same evidence identity
-/// as plugin calls. Never inherit a process-wide identity from another session.
-pub(super) fn apply_continuation_owner_env(cmd: &mut tokio::process::Command, ctx: &ToolContext) {
-    cmd.env_remove("OCTOS_CONTINUATION_OWNER");
-    let owner = ctx
-        .continuation_owner
-        .clone()
-        .or_else(|| {
-            TOOL_CTX
-                .try_with(|ctx| ctx.continuation_owner.clone())
-                .ok()
-                .flatten()
-        })
-        .or_else(|| super::CONTINUATION_OWNER.try_with(Clone::clone).ok());
-    if let Some(owner) = owner {
-        cmd.env("OCTOS_CONTINUATION_OWNER", owner);
     }
 }
 
@@ -1114,7 +1075,9 @@ impl Tool for ShellTool {
         }
         // #28a — BEFORE snapshot for the file-change receipt (git-status
         // level; None on non-git/fail-open omits the receipt entirely).
-        let dirty_before = snapshot_dirty_paths(effective_cwd);
+        let dirty_before =
+            super::turn_write::snapshot_command_paths(ctx, self.sandbox.as_ref(), effective_cwd)
+                .await;
 
         // #20b — main-tree sovereignty: refuse a cross-branch `git checkout`
         // / `git switch` on the owned main tree BEFORE policy, approval, or
@@ -1256,6 +1219,7 @@ impl Tool for ShellTool {
         }
 
         if is_background_command(&input.command, input.background) {
+            super::turn_write::unsupported(ctx);
             return Ok(self
                 .execute_background(ctx, &input.command, effective_cwd)
                 .await);
@@ -1291,11 +1255,19 @@ impl Tool for ShellTool {
             }
         };
         let slot = resolve_build_cache_slot(ctx);
-        let mut cmd = self.sandbox.wrap_command_with_build_cache_slot(
+        let mut cmd = super::turn_write::shell_inspection(
+            ctx,
+            self.sandbox.as_ref(),
             &input.command,
             effective_cwd,
-            slot.as_deref(),
-        );
+        )
+        .unwrap_or_else(|| {
+            self.sandbox.wrap_command_with_build_cache_slot(
+                &input.command,
+                effective_cwd,
+                slot.as_deref(),
+            )
+        });
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         apply_frontend_tool_env(&mut cmd, effective_cwd);
         apply_quarto_tool_env(&mut cmd, &input.command, effective_cwd);
@@ -1405,7 +1377,16 @@ impl Tool for ShellTool {
                 // #28a — file-change receipt: AFTER snapshot + diff,
                 // appended ONCE to THIS result's tail (never the system
                 // prompt, never a history rewrite — prompt-cache stable).
-                let receipt = diff_to_receipt(dirty_before, snapshot_dirty_paths(effective_cwd));
+                let receipt = diff_to_receipt(
+                    ctx,
+                    dirty_before,
+                    super::turn_write::snapshot_command_paths(
+                        ctx,
+                        self.sandbox.as_ref(),
+                        effective_cwd,
+                    )
+                    .await,
+                );
                 if let Some(receipt) = receipt.as_deref() {
                     result_text.push_str(receipt);
                     // #28b — warn knob: nudge ONLY when files actually
@@ -1656,6 +1637,10 @@ pub(crate) fn snapshot_dirty_paths(cwd: &Path) -> Option<Vec<String>> {
         ])
         .output()
         .ok()?;
+    dirty_paths(out)
+}
+
+pub(super) fn dirty_paths(out: std::process::Output) -> Option<Vec<String>> {
     if !out.status.success() {
         return None; // not a git work tree (or git absent) — omit silently.
     }
@@ -1679,6 +1664,7 @@ pub(crate) fn snapshot_dirty_paths(cwd: &Path) -> Option<Vec<String>> {
 pub(crate) const CHANGE_RECEIPT_MAX_LISTED: usize = 20;
 
 pub(crate) fn diff_to_receipt(
+    ctx: &ToolContext,
     before: Option<Vec<String>>,
     after: Option<Vec<String>>,
 ) -> Option<String> {
@@ -1695,6 +1681,9 @@ pub(crate) fn diff_to_receipt(
     if changed.is_empty() {
         return Some("\nfiles_changed: 0".to_owned());
     }
+    // A receipt with actual reported paths is an unproved mutation even if
+    // another writer changed the checkout during a read-only command.
+    super::turn_write::unsupported(ctx);
     let total = changed.len();
     changed.sort();
     changed.dedup();

@@ -29,6 +29,7 @@ use tokio::io::AsyncReadExt;
 
 use super::AppState;
 use super::auth_handlers::{ADMIN_PROFILE_ID, is_authorized_for_profile};
+use super::delivered_media::DeliveredDownloadRequest;
 use super::router::AuthIdentity;
 use crate::project_templates::{
     BuildOutputDirError, SiteProjectMetadata, read_site_project_metadata,
@@ -2524,7 +2525,7 @@ async fn read_session_workspace_file(
     })
 }
 
-fn workspace_mime_type(path: &std::path::Path) -> &'static str {
+pub(super) fn workspace_mime_type(path: &std::path::Path) -> &'static str {
     match path
         .extension()
         .and_then(|value| value.to_str())
@@ -2954,268 +2955,10 @@ fn chat_workspace_not_deleted() -> Response {
         .into_response()
 }
 
-// Helper for `ui_protocol_transport::handle_session_delete` (M12 Phase D-5).
-// The REST route `DELETE /api/sessions/{id}` was retired; this
-// function survives as the implementation backing the WS
-// `session/delete` RPC method.
-/// Backing impl for the WS `session/delete` RPC method.
-pub async fn delete_session(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    identity: Option<Extension<AuthIdentity>>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-) -> Response {
-    let identity_ref = identity.as_ref().map(|ext| &ext.0);
-    // #995 follow-up — authorize routed profile against identity
-    // before using it as `SessionManager` routing context. Pre-fix a
-    // forged `X-Profile-Id: <victim>` would delete victim's sessions
-    // on a TRUSTED hop.
-    let routed_profile_id =
-        match authorized_routed_profile_id_from_headers(&state, &headers, identity_ref) {
-            Ok(pid) => pid,
-            Err(response) => return response,
-        };
-    let (candidates, canonical) =
-        match session_mutation_key_candidates(&state, &headers, identity_ref, &id).await {
-            Ok(target) => target,
-            Err(response) => return response,
-        };
-    let gateway =
-        match session_mutation_gateway(&state, &headers, identity_ref, &id, canonical).await {
-            Ok(gateway) => gateway,
-            Err(response) => return response,
-        };
-    let mut deleted = false;
-    let mut delegated = false;
+#[path = "workspace_delete.rs"]
+mod workspace_delete;
 
-    // #924 BLOCK 3: route each candidate through the profile-aware
-    // SessionManager resolver — turn persistence writes to the
-    // profile's `SessionRuntime.sessions`, so deletes MUST hit the
-    // same store. The legacy code locked only `state.sessions`, which
-    // did not contain profile-scoped runtime sessions.
-    for key in candidates {
-        // Preserve the lookup precedence and invalidate only this profile/key.
-        // Other profiles may have an independently cached copy of the same key.
-        let candidate_profile_id = key
-            .profile_id()
-            .map(ToOwned::to_owned)
-            .or_else(|| routed_profile_id.clone())
-            .or_else(|| super::ui_protocol_transport::session_bound_profile_id(&key))
-            .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
-        // #2890 follow-up: the session_ref catalog entry must die with the
-        // session — otherwise `session/open {session_ref}` resurrects a
-        // deleted session. Scoped to THIS (profile, session id) pair, so a
-        // colliding legacy id in another profile is never silently unbound.
-        if let Err(error) =
-            super::workspace_registry::remove_session_refs(&state, &candidate_profile_id, &key.0)
-        {
-            tracing::warn!(session_key = %key, error = ?error,
-                "failed to remove deleted session's session_ref registry rows");
-        }
-        super::ui_protocol_transport::restore_session_chat_folder(&state, &key);
-        let Some(sessions) = super::ui_protocol_transport::resolve_session_transcript_manager(
-            &state,
-            None,
-            routed_profile_id.as_deref(),
-            &key,
-        )
-        .await
-        else {
-            if canonical {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "session store is unavailable",
-                )
-                    .into_response();
-            }
-            let permission_data_dir =
-                super::ui_protocol_transport::resolve_session_profile_runtime(
-                    &state,
-                    Some(&candidate_profile_id),
-                )
-                .map(|runtime| runtime.data_dir.clone())
-                .or_else(|| {
-                    let store = state.profile_store.as_ref()?;
-                    let profile = store.get(&candidate_profile_id).ok().flatten()?;
-                    Some(store.resolve_data_dir(&profile))
-                });
-            if let Some(data_dir) = permission_data_dir
-                && let Err(error) =
-                    crate::runtime::session_permissions::clear_session_permission_scope(
-                        &data_dir,
-                        Some(&candidate_profile_id),
-                        &key,
-                    )
-            {
-                tracing::warn!(session_key = %key, error = %error.detail, "failed to clear durable session permission without runtime");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "could not delete session settings",
-                )
-                    .into_response();
-            }
-            state
-                .session_cache
-                .invalidate(&candidate_profile_id, &key)
-                .await;
-            super::ui_protocol_transport::clear_session_side_metadata(&candidate_profile_id, &key);
-            continue;
-        };
-        let mut sess = match super::session_mutation_proxy::lock_sessions(sessions).await {
-            Ok(guard) => guard,
-            Err(_) => return super::session_mutation_proxy::busy_response(),
-        };
-        match shared_session_gateway(gateway.as_ref(), &sess.data_dir(), &key) {
-            Err(response) => return response,
-            Ok(Some(endpoint)) => {
-                delegated = true;
-                let permission_data_dir =
-                    super::ui_protocol_transport::resolve_session_profile_runtime(
-                        &state,
-                        Some(&candidate_profile_id),
-                    )
-                    .map(|runtime| runtime.data_dir.clone())
-                    .unwrap_or_else(|| sess.data_dir());
-                let response = super::session_mutation_proxy::delegate(
-                    state.clone(),
-                    sess,
-                    key.clone(),
-                    endpoint,
-                    None,
-                    Some((candidate_profile_id.clone(), permission_data_dir)),
-                )
-                .await;
-                if !response.status().is_success() {
-                    return response;
-                }
-                deleted = true;
-                state
-                    .session_cache
-                    .invalidate(&candidate_profile_id, &key)
-                    .await;
-                super::ui_protocol_transport::clear_session_side_metadata(
-                    &candidate_profile_id,
-                    &key,
-                );
-                continue; // The worker also cleared the sidecar before replying.
-            }
-            Ok(None) => {}
-        }
-        // A chat's folder goes before its transcript and its record after it,
-        // so a folder that cannot be removed leaves the whole chat, and
-        // deleting it again retries (UPCR-2026-R1EFC56A3).
-        // BH3GEI r4: derive by record roots + key hash — a broken/missing
-        // folder or an already-removed record (delete retry) must not skip
-        // the store.
-        let chat_snapshot_dirs =
-            crate::runtime::chat_workspace::chat_snapshot_dirs(&sess.data_dir(), &key);
-        if let Err(error) = super::ui_protocol_transport::remove_session_chat_folder(&state, &key) {
-            tracing::warn!(session_key = %key, %error, "failed to remove the chat workspace");
-            return chat_workspace_not_deleted();
-        }
-        // T-0793 (N12 P1): the chat's snapshot store keeps plaintext copies
-        // OUTSIDE the chat folder and must not survive the delete. Chat
-        // folders are per-session, so only this session's snapshot dir goes
-        // — never another session's or workspace's store. (Code sessions
-        // share a workspace's snapshot store by design; that boundary is
-        // recorded in the task.)
-        for dir in chat_snapshot_dirs {
-            if dir.is_dir()
-                && let Err(error) = std::fs::remove_dir_all(&dir)
-            {
-                tracing::warn!(session_key = %key, %error, "failed to remove the chat snapshot store");
-                return chat_workspace_not_deleted();
-            }
-        }
-        let existed = match sess.clear_existing(&key).await {
-            Ok(existed) => existed,
-            Err(e) => {
-                tracing::error!(session_key = %key, error = %e, "delete session from profile-scoped store failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "could not delete session",
-                )
-                    .into_response();
-            }
-        };
-        // `SessionManager::clear` removes only the chat JSONL. The
-        // per-session reasoning/thinking effort lives in a sidecar
-        // (`<topic>.reasoning_effort.json`) next to it, keyed off the same
-        // `data_dir`. Clear it for every candidate INDEPENDENTLY of whether a
-        // chat JSONL loaded: a sidecar can outlive its JSONL — an older delete
-        // that left it behind, or a `session/open` that wrote the sidecar for
-        // an otherwise-fresh key before any message was persisted. Without this
-        // unlink a deleted session's stale effort is resurrected on the next
-        // `session/open` of the same key. The helper reuses
-        // `reasoning_effort_path` so the encoding matches, and is
-        // idempotent (missing file = `Ok(())`).
-        let data_dir = sess.data_dir();
-        if let Err(error) = super::ui_protocol_transport::remove_session_chat_record(&state, &key) {
-            tracing::warn!(session_key = %key, %error, "failed to remove the chat record");
-            return chat_workspace_not_deleted();
-        }
-        let permission_data_dir = super::ui_protocol_transport::resolve_session_profile_runtime(
-            &state,
-            Some(&candidate_profile_id),
-        )
-        .map(|runtime| runtime.data_dir.clone())
-        .unwrap_or_else(|| data_dir.clone());
-        if let Err(error) = crate::runtime::session_permissions::clear_session_permission_scope(
-            &permission_data_dir,
-            Some(&candidate_profile_id),
-            &key,
-        ) {
-            tracing::warn!(session_key = %key, error = %error.detail, "failed to clear durable session permission");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not delete session settings",
-            )
-                .into_response();
-        }
-        if let Err(e) = super::ui_protocol_reasoning_effort::clear_reasoning_effort(&data_dir, &key)
-        {
-            tracing::warn!(
-                session_key = %key,
-                error = %e,
-                "failed to clear per-session reasoning_effort sidecar on delete"
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not delete session settings",
-            )
-                .into_response();
-        }
-        deleted |= existed;
-        // Cache hits take the manager lock when refreshing transcript weight.
-        // Release it before acquiring the cache's write lock.
-        drop(sess);
-        state
-            .session_cache
-            .invalidate(&candidate_profile_id, &key)
-            .await;
-        super::ui_protocol_transport::clear_session_side_metadata(&candidate_profile_id, &key);
-    }
-
-    if let Some((profile_id, endpoint)) = gateway.filter(|_| !canonical && !delegated) {
-        let path = format!("/sessions/{}", encode_api_session_path_id(&id));
-        let response = super::webhook_proxy::api_delete_proxy(
-            &state,
-            endpoint.port,
-            &path,
-            endpoint.token.as_deref(),
-        )
-        .await;
-        if !response.status().is_success() {
-            if !deleted {
-                return response;
-            }
-            tracing::warn!(profile = %profile_id, status = %response.status(),
-                "gateway deletion synchronization failed after local success");
-        }
-    }
-
-    StatusCode::NO_CONTENT.into_response()
-}
+pub(crate) use workspace_delete::delete_session;
 
 /// POST /api/upload -- upload files, returns paths for use as turn-input media handles.
 ///
@@ -3765,16 +3508,6 @@ pub async fn serve_file_by_query(
     .await
 }
 
-/// The stored copy of a file the agent delivered in the request's `session`,
-/// looked up under the session-owning profile data dir. That profile is the
-/// authorization boundary; the session id selects a copy within it.
-struct DeliveredDownloadRequest {
-    profile_root: std::path::PathBuf,
-    session: SessionKey,
-    reference: String,
-    retention: octos_bus::session_artifacts::ArtifactRetentionPolicy,
-}
-
 fn delivered_copy_for_request(
     state: &AppState,
     auth_profile: Option<&str>,
@@ -3789,23 +3522,26 @@ fn delivered_copy_for_request(
         profile
     };
     let profile_root = resolve_profile_data_dir_by_id(state, profile).ok()?;
-    let retention = state
-        .profiles
-        .get(profile)
-        .map(|runtime| runtime.artifact_retention)
-        .or_else(|| {
-            state.profile_store.as_ref().and_then(|store| {
-                store
-                    .get(profile)
-                    .ok()
-                    .flatten()
-                    .and_then(|profile| profile.config.artifact_retention)
-            })
-        })
-        .unwrap_or_default();
+    let retention = super::delivered_media::retention_policy(state, profile);
+    if filename.starts_with("bg-output/sr_")
+        && !super::delivered_media::admits_background_download(
+            state,
+            profile,
+            &profile_root,
+            session_id,
+            filename,
+        )
+    {
+        return None;
+    }
+    let session = SessionKey(session_id.clone());
+    let transcript_root =
+        super::ui_protocol_transport::bound_session_transcript_root(state, profile, &session)
+            .unwrap_or_else(|| profile_root.clone());
     Some(DeliveredDownloadRequest {
         profile_root,
-        session: SessionKey(session_id.clone()),
+        transcript_root,
+        session,
         reference: filename.to_string(),
         retention,
     })
@@ -3882,7 +3618,7 @@ async fn read_file_no_follow(path: std::path::PathBuf) -> std::io::Result<Vec<u8
 }
 
 #[cfg(unix)]
-fn open_workspace_file(
+pub(super) fn open_workspace_file(
     root: &std::path::Path,
     relative: &std::path::Path,
 ) -> std::io::Result<std::fs::File> {
@@ -3930,7 +3666,7 @@ fn open_workspace_file(
 }
 
 #[cfg(not(unix))]
-fn open_workspace_file(
+pub(super) fn open_workspace_file(
     root: &std::path::Path,
     relative: &std::path::Path,
 ) -> std::io::Result<std::fs::File> {
@@ -4045,7 +3781,9 @@ async fn serve_file_impl(
     session: &FileRequestSession,
     delivered_copy: Option<DeliveredDownloadRequest>,
 ) -> Response {
-    let resolved = resolve_scoped_download_path(data_dir, filename, auth_profile, session);
+    let resolved = (!filename.starts_with("bg-output/sr_"))
+        .then(|| resolve_scoped_download_path(data_dir, filename, auth_profile, session))
+        .flatten();
     let (path, data) = if let Some(path) = resolved {
         // Keep the existing nofollow read for ordinary profile/workspace files.
         let data = match read_file_no_follow(path.clone()).await {
@@ -4054,19 +3792,7 @@ async fn serve_file_impl(
         };
         (path, data)
     } else if let Some(delivered) = delivered_copy {
-        let profile_root = delivered.profile_root;
-        let session = delivered.session;
-        let reference = delivered.reference;
-        let retention = delivered.retention;
-        let opened = tokio::task::spawn_blocking(move || {
-            octos_bus::session_artifacts::open_delivered_download(
-                &profile_root,
-                &session,
-                &reference,
-                retention,
-            )
-        })
-        .await;
+        let opened = tokio::task::spawn_blocking(move || delivered.open()).await;
         let (path, file) = match opened {
             Ok(Ok(octos_bus::session_artifacts::DeliveredDownloadOpen::Present { path, file })) => {
                 (path, file)

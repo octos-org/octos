@@ -134,8 +134,8 @@ is wrong, explain the pixel evidence rather than adjusting a tolerance or owner
 box until the warning disappears. Fix through the page generator; rerun the same
 label on the new actual render and inspect its neighbors.
 
-`evidence_record` leaves omitted/unresolved findings unknown and rejects stale
-panel hashes. It checks coverage and provenance, **not the truth of the visual
+Omitted/unresolved findings stay unknown and stale panel hashes are rejected.
+These checks cover coverage and provenance, **not the truth of the visual
 judgment**. A model can still misjudge a picture; independent peer review remains
 necessary. Unchanged pages reuse evidence; a change to images or comparison label
 geometry invalidates that page's old review. Do not impose extra revision rounds

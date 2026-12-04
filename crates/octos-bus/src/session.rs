@@ -19,6 +19,9 @@ pub mod delivery;
 mod lifecycle;
 #[path = "session_mutations.rs"]
 mod mutations;
+#[path = "session_snapshot.rs"]
+mod snapshot;
+pub use snapshot::with_session_snapshot;
 
 #[cfg(unix)]
 type DeliveryWorkspaceHandle = (PathBuf, octos_core::gateway::DeliveryFileStamp);
@@ -252,6 +255,15 @@ fn content_display_text(content: &str) -> String {
         .unwrap_or_else(|| plain.to_string())
 }
 
+/// UPCR-2026-RF506E103: whether `message` is a workspace peer message recorded
+/// in its recipient's history. The row has the `user` role because the model
+/// was prompted with it, but another agent wrote it. It is therefore not the
+/// person's prompt: it never titles the session, is never the `last_prompt`
+/// preview, and never roots a rollback turn.
+pub(crate) fn is_peer_message_record(message: &Message) -> bool {
+    message.source.as_deref() == Some(octos_core::ui_protocol::WORKSPACE_PEER_MESSAGE_SOURCE)
+}
+
 fn derive_title_from_message(content: &str) -> String {
     content_display_text(content)
         .trim()
@@ -446,21 +458,28 @@ fn fold_session_timeline(timeline: Vec<SessionTimelineItem>) -> Vec<Message> {
 fn fold_session_timeline_tracking_spill(
     timeline: Vec<SessionTimelineItem>,
 ) -> (Vec<Message>, bool) {
-    let mut messages: Vec<Message> = Vec::new();
+    let mut messages = Vec::new();
+    let spilled = replay_session_timeline(&mut messages, timeline);
+    synthesize_thread_ids(&mut messages);
+    (messages, spilled)
+}
+
+fn replay_session_timeline(
+    messages: &mut Vec<Message>,
+    timeline: impl IntoIterator<Item = SessionTimelineItem>,
+) -> bool {
     let mut spilled = false;
     for item in timeline {
         match item {
             SessionTimelineItem::Message(message) => messages.push(*message),
             SessionTimelineItem::Rollback { num_turns, .. } => {
-                synthesize_thread_ids(&mut messages);
-                let dropped =
-                    crate::resume_policy::drop_last_n_user_turns(&mut messages, num_turns);
+                synthesize_thread_ids(messages);
+                let dropped = crate::resume_policy::drop_last_n_user_turns(messages, num_turns);
                 spilled |= dropped < num_turns;
             }
         }
     }
-    synthesize_thread_ids(&mut messages);
-    (messages, spilled)
+    spilled
 }
 
 /// Assemble the ordered `Message` list from a session JSONL's post-meta lines,
@@ -1813,7 +1832,7 @@ fn is_zero_usize(v: &usize) -> bool {
 /// `title` and `updated_at` are `None` for legacy files that pre-date those meta
 /// fields (with `updated_at` falling back to the JSONL mtime when available);
 /// `work_mode` is the raw stored [`Session::work_mode`].
-pub type SessionTitleMetaRow = (
+pub(crate) type SessionTitleMetaRow = (
     String,
     usize,
     Option<String>,
@@ -1913,7 +1932,9 @@ fn last_user_prompt_from_jsonl(content: &str) -> Option<String> {
         return assemble_session_messages(content.lines())
             .iter()
             .rev()
-            .find(|message| matches!(message.role, MessageRole::User))
+            .find(|message| {
+                matches!(message.role, MessageRole::User) && !is_peer_message_record(message)
+            })
             .and_then(|message| last_prompt_preview(&message.content));
     }
     for line in content.lines().rev() {
@@ -1928,7 +1949,7 @@ fn last_user_prompt_from_jsonl(content: &str) -> Option<String> {
             continue;
         }
         if let Ok(message) = serde_json::from_str::<Message>(line) {
-            if matches!(message.role, MessageRole::User) {
+            if matches!(message.role, MessageRole::User) && !is_peer_message_record(&message) {
                 if let Some(preview) = last_prompt_preview(&message.content) {
                     return Some(preview);
                 }
@@ -2024,17 +2045,6 @@ impl SessionManager {
         self.list_sessions_inner(false)
     }
 
-    /// Like [`Self::list_sessions`] but also returns persisted title.
-    ///
-    /// None for sessions persisted before #617. Used by the gateway's
-    /// `GET /sessions` endpoint to surface server-authoritative titles.
-    pub fn list_sessions_with_title(&self) -> Vec<(String, usize, Option<String>)> {
-        self.list_sessions_inner_with_title(false)
-            .into_iter()
-            .map(|(id, count, title, ..)| (id, count, title))
-            .collect()
-    }
-
     /// List only top-level sessions — those whose topic is empty (the
     /// canonical `default.jsonl` per user dir) or a user-facing topic such
     /// as `research`. Internal runtime topics (`child-*` spawn fanouts and
@@ -2048,16 +2058,6 @@ impl SessionManager {
     /// `/api/sessions/{id}/messages`.
     pub fn list_top_level_sessions(&self) -> Vec<(String, usize)> {
         self.list_sessions_inner(true)
-    }
-
-    /// Like [`Self::list_top_level_sessions`] but also returns the persisted
-    /// title for each session (None when the file has no `title` field, e.g.
-    /// pre-#617 sessions).
-    pub fn list_top_level_sessions_with_title(&self) -> Vec<(String, usize, Option<String>)> {
-        self.list_sessions_inner_with_title(true)
-            .into_iter()
-            .map(|(id, count, title, ..)| (id, count, title))
-            .collect()
     }
 
     /// Like [`Self::list_top_level_sessions_with_title`] but also returns each
@@ -2769,7 +2769,7 @@ impl SessionManager {
         // Auto-derive title from first user message before persistence so the
         // first append_to_disk includes the title in the JSONL meta line.
         // Manual titles (set via update_title) are preserved.
-        if matches!(message.role, MessageRole::User) {
+        if matches!(message.role, MessageRole::User) && !is_peer_message_record(&message) {
             let session = self.get_or_create(key).await;
             if !session.title_manual && session.title.is_none() {
                 let derived = derive_title_from_message(&message.content);
@@ -3209,7 +3209,7 @@ impl SessionManager {
 
     /// Replace the cached copy of `key` with a full-history load when the
     /// resident one is a partial window. No-op when it is already complete.
-    pub async fn ensure_full_history(&mut self, key: &SessionKey) {
+    pub(crate) async fn ensure_full_history(&mut self, key: &SessionKey) {
         let partial = self.cache.peek(&key.0).is_some_and(Session::is_partial);
         if !partial {
             return;
@@ -3821,60 +3821,9 @@ impl SessionManager {
         })
     }
 
-    /// Number of sessions currently in memory.
-    pub fn cache_len(&self) -> usize {
-        self.cache.len()
-    }
-
     /// Number of sessions the LRU cache can hold.
     pub fn capacity(&self) -> usize {
         self.cache.cap().get()
-    }
-
-    /// Delete session files that haven't been updated in `max_age` days.
-    ///
-    /// Returns the number of files removed. Only touches disk files;
-    /// stale entries still in the LRU cache are also evicted.
-    pub fn purge_stale(&mut self, max_age_days: u64) -> usize {
-        let cutoff = Utc::now() - chrono::Duration::days(max_age_days as i64);
-        let mut removed = 0;
-
-        let Ok(dir) = std::fs::read_dir(&self.sessions_dir) else {
-            return 0;
-        };
-
-        for entry in dir.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-
-            // Read only the first line (metadata) to check updated_at
-            let Ok(content) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Some(meta_line) = content.lines().next() else {
-                continue;
-            };
-            let Ok(meta) = serde_json::from_str::<SessionMeta>(meta_line) else {
-                continue;
-            };
-
-            if meta.updated_at < cutoff {
-                // Evict from LRU cache if present
-                self.cache.pop(&meta.session_key);
-                if std::fs::remove_file(&path).is_ok() {
-                    // Purge is best-effort; the stale active file is already gone.
-                    if let Err(error) = remove_segments(&path) {
-                        warn!(key = meta.session_key, %error, "failed to purge stale session segments");
-                    }
-                    debug!(key = meta.session_key, "purged stale session");
-                    removed += 1;
-                }
-            }
-        }
-
-        removed
     }
 
     /// Drop the cached in-memory copy of a session so the next read consults
@@ -4011,7 +3960,7 @@ impl SessionManager {
     /// Used by topic-less watcher reconnects so the replay path can union
     /// every topic-specific JSONL the actor has written under this user even
     /// when the URL didn't carry an explicit `?topic=...` parameter.
-    pub fn list_user_session_keys(&self, base_key: &str) -> Vec<SessionKey> {
+    pub(crate) fn list_user_session_keys(&self, base_key: &str) -> Vec<SessionKey> {
         let encoded_base = encode_path_component(base_key);
         let user_sessions_dir = self
             .sessions_dir
@@ -4538,12 +4487,6 @@ impl SessionHandle {
         Self::open_with_budget(data_dir, key, session_load_budget_bytes())
     }
 
-    /// Like [`Self::open`], but loads the WHOLE history regardless of the
-    /// load budget. For callers that must see every message.
-    pub fn open_full(data_dir: &Path, key: &SessionKey) -> Self {
-        Self::open_with_budget(data_dir, key, u64::MAX)
-    }
-
     fn open_with_budget(data_dir: &Path, key: &SessionKey, budget: u64) -> Self {
         let lifecycle = lifecycle::Guard::acquire(data_dir, key);
         let epoch = match &lifecycle {
@@ -4934,6 +4877,7 @@ impl SessionHandle {
         // first append_to_disk includes the title in the JSONL meta line.
         // Manual titles set via update_title elsewhere are preserved.
         if matches!(message.role, MessageRole::User)
+            && !is_peer_message_record(&message)
             && !self.session.title_manual
             && self.session.title.is_none()
         {
@@ -5334,7 +5278,7 @@ impl SessionManager {
     ///
     /// Scans the sessions directory for files matching the base key or base key + topic suffix.
     /// Returns entries sorted by updated_at descending (most recent first).
-    pub fn list_sessions_for_chat(&self, base_key: &str) -> Vec<SessionListEntry> {
+    pub(crate) fn list_sessions_for_chat(&self, base_key: &str) -> Vec<SessionListEntry> {
         let mut entries = Vec::new();
         let Ok(dir) = std::fs::read_dir(&self.sessions_dir) else {
             return entries;
@@ -5374,13 +5318,6 @@ impl SessionManager {
 
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at));
         entries
-    }
-
-    /// Update the summary field for a session (rewrites metadata line).
-    pub async fn update_summary(&mut self, key: &SessionKey, summary: String) -> Result<()> {
-        let session = self.get_or_create(key).await;
-        session.summary = Some(summary);
-        self.rewrite(key).await
     }
 
     /// List sessions for a chat, merging per-user and legacy flat layouts.

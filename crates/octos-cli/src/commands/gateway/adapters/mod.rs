@@ -11,59 +11,38 @@ use std::sync::atomic::AtomicBool;
 use octos_bus::{ChannelManager, SessionManager};
 use tokio::sync::{Mutex, Notify};
 
-#[cfg(any(feature = "telegram", feature = "feishu"))]
+#[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
 use crate::bot_owner::BotOwner;
 use crate::config::ChannelEntry;
 
 #[cfg(feature = "api")]
 mod api;
 mod cli;
-#[cfg(feature = "dingtalk")]
-mod dingtalk;
 #[cfg(feature = "discord")]
 mod discord;
 #[cfg(feature = "email")]
 mod email;
 #[cfg(feature = "feishu")]
 mod feishu;
-#[cfg(feature = "line")]
-mod line;
 #[cfg(feature = "matrix")]
 mod matrix;
-#[cfg(feature = "qq-bot")]
-mod qq_bot;
-#[cfg(feature = "slack")]
-mod slack;
 #[cfg(feature = "telegram")]
 mod telegram;
-#[cfg(feature = "twilio")]
-mod twilio;
-#[cfg(feature = "wechat")]
-mod wechat;
 #[cfg(feature = "wecom")]
 mod wecom;
 #[cfg(feature = "wecom-bot")]
 mod wecom_bot;
-#[cfg(feature = "whatsapp")]
-mod whatsapp;
 
 /// Re-export `settings_str` so individual adapter files can `use super::settings_str`.
 #[allow(unused_imports)]
 #[cfg(any(
     feature = "telegram",
     feature = "discord",
-    feature = "dingtalk",
-    feature = "slack",
-    feature = "whatsapp",
     feature = "email",
     feature = "feishu",
-    feature = "twilio",
     feature = "wecom",
     feature = "wecom-bot",
-    feature = "line",
-    feature = "matrix",
-    feature = "qq-bot",
-    feature = "wechat"
+    feature = "matrix"
 ))]
 pub(crate) use super::prompt::settings_str;
 
@@ -79,7 +58,7 @@ pub type TaskRelaunchCb =
 
 /// The bots a gateway's channels consume (T-0654): where their locks are,
 /// who this gateway is, and the locks it holds while it runs.
-#[cfg(any(feature = "telegram", feature = "feishu"))]
+#[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
 pub struct BotOwners<'a> {
     pub dir: Option<&'a Path>,
     pub holder: &'a str,
@@ -107,12 +86,11 @@ pub struct ChannelRegistrationCtx<'a> {
     pub task_relaunch: Option<TaskRelaunchCb>,
     pub gateway_profile_id: Option<&'a str>,
     pub api_port_override: Option<u16>,
-    pub wechat_bridge_url: Option<&'a str>,
     /// Callback to stop the session actor when a session is deleted via API.
     pub on_session_deleted: Option<SessionDeletedCallback>,
     #[cfg(feature = "matrix")]
     pub matrix_channel: &'a mut Option<Arc<octos_bus::MatrixChannel>>,
-    #[cfg(any(feature = "telegram", feature = "feishu"))]
+    #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
     pub bot_owners: BotOwners<'a>,
 }
 
@@ -141,12 +119,6 @@ pub fn register_all(
             )?,
             #[cfg(feature = "discord")]
             "discord" => discord::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
-            #[cfg(feature = "dingtalk")]
-            "dingtalk" => dingtalk::register(channel_mgr, entry, ctx.shutdown)?,
-            #[cfg(feature = "slack")]
-            "slack" => slack::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
-            #[cfg(feature = "whatsapp")]
-            "whatsapp" => whatsapp::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
             #[cfg(feature = "email")]
             "email" => email::register(channel_mgr, entry, ctx.shutdown)?,
             #[cfg(feature = "feishu")]
@@ -157,8 +129,6 @@ pub fn register_all(
                 ctx.media_dir,
                 &mut ctx.bot_owners,
             )?,
-            #[cfg(feature = "twilio")]
-            "twilio" => twilio::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
             #[cfg(feature = "wecom")]
             "wecom" => wecom::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
             #[cfg(feature = "api")]
@@ -176,9 +146,9 @@ pub fn register_all(
                 ctx.on_session_deleted.clone(),
             )?,
             #[cfg(feature = "wecom-bot")]
-            "wecom-bot" => wecom_bot::register(channel_mgr, entry, ctx.shutdown)?,
-            #[cfg(feature = "line")]
-            "line" => line::register(channel_mgr, entry, ctx.shutdown, ctx.media_dir)?,
+            "wecom-bot" => {
+                wecom_bot::register(channel_mgr, entry, ctx.shutdown, &mut ctx.bot_owners)?
+            }
             #[cfg(feature = "matrix")]
             "matrix" => matrix::register(
                 channel_mgr,
@@ -188,10 +158,6 @@ pub fn register_all(
                 ctx.shutdown,
                 ctx.data_dir,
             )?,
-            #[cfg(feature = "qq-bot")]
-            "qq-bot" => qq_bot::register(channel_mgr, entry, ctx.shutdown)?,
-            #[cfg(feature = "wechat")]
-            "wechat" => wechat::register(channel_mgr, entry, ctx.shutdown, ctx.wechat_bridge_url)?,
             other => {
                 tracing::warn!(channel = other, "channel not supported, skipping");
             }

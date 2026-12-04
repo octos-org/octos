@@ -1,11 +1,10 @@
 //! Config file watcher with hot-reload support.
 //!
-//! Polls config files every 5 seconds using SHA-256 hash comparison.
+//! Polls config files every 5 seconds for changes.
 //! Classifies changes as hot-reloadable or restart-required.
 
 use std::path::PathBuf;
 
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -27,7 +26,7 @@ pub enum ConfigChange {
 /// Watches config file(s) and emits changes via a watch channel.
 pub struct ConfigWatcher {
     paths: Vec<PathBuf>,
-    last_hash: Option<[u8; 32]>,
+    last_read: Vec<(PathBuf, Vec<u8>)>,
     last_config: Config,
     tx: watch::Sender<Option<ConfigChange>>,
     /// Path of the global `profile-defaults.json` base layer, when the gateway
@@ -46,11 +45,10 @@ impl ConfigWatcher {
         initial_config: Config,
         tx: watch::Sender<Option<ConfigChange>>,
     ) -> Self {
-        let buffers = Self::read_files(&paths);
-        let hash = Self::hash_buffers(&buffers);
+        let last_read = Self::read_files(&paths);
         Self {
             paths,
-            last_hash: hash,
+            last_read,
             last_config: initial_config,
             tx,
             defaults_path: None,
@@ -70,9 +68,7 @@ impl ConfigWatcher {
         // reads the main config from `buffers.first()`.
         self.paths.push(path.clone());
         self.defaults_path = Some(path);
-        // Re-seed the hash so the newly-watched defaults file contributes to
-        // change detection from the first poll onward.
-        self.last_hash = Self::hash_buffers(&Self::read_files(&self.paths));
+        self.last_read = Self::read_files(&self.paths);
         self
     }
 
@@ -98,20 +94,19 @@ impl ConfigWatcher {
     }
 
     fn check(&mut self) {
-        // Read all files once to avoid TOCTOU between hash and parse.
         let buffers = Self::read_files(&self.paths);
-        let new_hash = Self::hash_buffers(&buffers);
-        if new_hash == self.last_hash {
+        if buffers == self.last_read {
             return;
         }
-        self.last_hash = new_hash;
+        self.last_read = buffers;
 
         // Refresh the defaults base layer (FIX 3). A malformed edit to a
         // previously-valid file retains the last-known-good base rather than
         // dropping it; a deleted file clears it.
         self.refresh_defaults();
 
-        let new_config = match Self::parse_first(&buffers, self.last_good_defaults.as_ref()) {
+        let new_config = match Self::parse_first(&self.last_read, self.last_good_defaults.as_ref())
+        {
             Some(c) => c,
             None => return,
         };
@@ -160,7 +155,7 @@ impl ConfigWatcher {
             if let Some(defaults) = defaults {
                 profile.config = merge_profile_defaults(&profile.config, defaults);
             }
-            let mut c = crate::profiles::config_from_profile(&profile, None, None);
+            let mut c = crate::profiles::config_from_profile(&profile, None);
             crate::config::merge_env_plugin_policy_pub(&mut c);
             c
         };
@@ -340,17 +335,5 @@ impl ConfigWatcher {
             .iter()
             .filter_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), b)))
             .collect()
-    }
-
-    /// Hash all file buffers combined. Returns None if no files were read.
-    fn hash_buffers(buffers: &[(PathBuf, Vec<u8>)]) -> Option<[u8; 32]> {
-        if buffers.is_empty() {
-            return None;
-        }
-        let mut hasher = Sha256::new();
-        for (_, bytes) in buffers {
-            hasher.update(bytes);
-        }
-        Some(hasher.finalize().into())
     }
 }

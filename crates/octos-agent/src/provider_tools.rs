@@ -82,15 +82,6 @@ impl ProviderToolsets {
         registry
     }
 
-    /// Get preferred tool ordering for a provider.
-    /// Returns tool names that should appear first in the tools list.
-    pub fn preferred_order(&self, provider: &str) -> Vec<&str> {
-        self.adjustments
-            .get(provider)
-            .map(|a| a.prefer.iter().map(|s| s.as_str()).collect())
-            .unwrap_or_default()
-    }
-
     /// Get demoted tools for a provider (tools to hide from prominent listing).
     pub fn demoted(&self, provider: &str) -> Vec<&str> {
         self.adjustments

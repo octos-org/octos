@@ -4,7 +4,7 @@ use eyre::{WrapErr, ensure};
 use serde::{Deserialize, Serialize};
 
 /// How a cron job is scheduled.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum CronSchedule {
     /// Fire once at a specific timestamp.
@@ -122,6 +122,51 @@ pub struct CronJobState {
     /// backoff changes next_run_at_ms but must not change the dedupe key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_fire_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_run_id: Option<String>,
+    #[serde(default)]
+    pub failed_runs: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronWindow {
+    pub starts_at_ms: Option<i64>,
+    pub ends_at_ms: Option<i64>,
+}
+
+#[derive(Debug)]
+pub struct CronWindowError;
+
+impl std::fmt::Display for CronWindowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid cron active window or no eligible next occurrence")
+    }
+}
+
+impl std::error::Error for CronWindowError {}
+
+impl CronWindow {
+    pub fn validate(&self) -> eyre::Result<()> {
+        if ![self.starts_at_ms, self.ends_at_ms]
+            .into_iter()
+            .flatten()
+            .all(|ms| ms >= 0 && is_supported_cron_run_at_ms(ms))
+            || matches!((self.starts_at_ms, self.ends_at_ms), (Some(a), Some(b)) if a >= b)
+        {
+            return Err(CronWindowError.into());
+        }
+        Ok(())
+    }
+
+    pub fn contains(&self, ms: i64) -> bool {
+        self.starts_at_ms.is_none_or(|start| ms >= start)
+            && self.ends_at_ms.is_none_or(|end| ms < end)
+    }
+
+    fn from(&self, now_ms: i64) -> i64 {
+        self.starts_at_ms
+            .map_or(now_ms, |start| now_ms.max(start.saturating_sub(1)))
+    }
 }
 
 /// A single cron job.
@@ -130,6 +175,10 @@ pub struct CronJob {
     pub id: String,
     pub name: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub window: CronWindow,
     pub schedule: CronSchedule,
     pub payload: CronPayload,
     pub state: CronJobState,
@@ -146,14 +195,88 @@ pub struct CronJob {
 }
 
 impl CronJob {
+    pub fn set_enabled(&mut self, enabled: bool, now_ms: i64) {
+        self.revision = self.revision.saturating_add(1);
+        self.enabled = enabled;
+        if enabled {
+            self.state.failed_runs = 0;
+            self.compute_next_run(now_ms);
+        } else {
+            self.state.next_run_at_ms = None;
+        }
+    }
+
     /// True when this job was created by `loop_id`'s turn.
     ///
     /// Matched on the recorded id, never on `name`. Names are derived from the
     /// message text, so a job called `loop_03_hi` may have nothing to do with
     /// `loop_03` — reaping on a name would delete whatever a user happened to
     /// mention in a message.
-    pub fn belongs_to_loop(&self, loop_id: &str) -> bool {
+    pub(crate) fn belongs_to_loop(&self, loop_id: &str) -> bool {
         self.origin.loop_id.as_deref() == Some(loop_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronRunStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Interrupted,
+    Unknown,
+}
+
+impl CronRunStatus {
+    pub(crate) fn settled(self) -> bool {
+        !matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CronRun {
+    pub job_id: String,
+    pub run_id: String,
+    pub at_ms: i64,
+    #[serde(default)]
+    pub(crate) revision: u64,
+    pub status: CronRunStatus,
+    pub ended_at_ms: Option<i64>,
+    pub error: Option<String>,
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    pub request: Option<(String, String)>,
+    pub(crate) attempt_at_ms: i64,
+    pub(crate) pending: Option<CronJob>,
+}
+
+impl CronRun {
+    pub(crate) fn new(mut job: CronJob, at_ms: i64, request: Option<(String, String)>) -> Self {
+        let cost_usd = (job.payload.mode == CronMode::Notify).then_some(0.0);
+        let run_id = uuid::Uuid::new_v4().to_string();
+        job.state.delivery_run_id = Some(run_id.clone());
+        if request.is_some() {
+            job.state.delivery_fire_at_ms = None;
+        }
+        Self {
+            job_id: job.id.clone(),
+            run_id,
+            at_ms,
+            revision: job.revision,
+            status: CronRunStatus::Queued,
+            ended_at_ms: None,
+            error: None,
+            turn_id: None,
+            artifacts: Vec::new(),
+            cost_usd,
+            request,
+            attempt_at_ms: at_ms,
+            pending: Some(job),
+        }
     }
 }
 
@@ -162,6 +285,8 @@ impl CronJob {
 pub struct CronStore {
     pub version: u32,
     pub jobs: Vec<CronJob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<CronRun>,
 }
 
 impl Default for CronStore {
@@ -169,6 +294,7 @@ impl Default for CronStore {
         Self {
             version: 1,
             jobs: Vec::new(),
+            runs: Vec::new(),
         }
     }
 }
@@ -296,62 +422,74 @@ impl CronJob {
     /// Compute a new job's first run, rejecting unschedulable cron expressions
     /// before callers mutate their stores. Existing jobs retain `compute_next_run`.
     pub fn compute_first_run(&mut self, now_ms: i64) -> eyre::Result<()> {
-        if let CronSchedule::Cron { expr } = &self.schedule {
-            let schedule = expr
-                .parse::<cron::Schedule>()
-                .wrap_err("invalid cron expression")?;
-            self.state.next_run_at_ms = Some(next_new_cron_run_at_ms(
-                &schedule,
-                self.timezone.as_deref(),
-                now_ms,
-            )?);
-        } else {
-            self.compute_next_run(now_ms);
+        self.window.validate()?;
+        self.state.next_run_at_ms = match &self.schedule {
+            CronSchedule::Cron { expr } => {
+                let schedule = expr
+                    .parse::<cron::Schedule>()
+                    .wrap_err("invalid cron expression")?;
+                Some(next_new_cron_run_at_ms(
+                    &schedule,
+                    self.timezone.as_deref(),
+                    self.window.from(now_ms),
+                )?)
+            }
+            CronSchedule::Every { every_ms } => {
+                next_every_run_at_ms(now_ms, *every_ms).map(|next| {
+                    self.window
+                        .starts_at_ms
+                        .map_or(next, |start| start.max(next))
+                })
+            }
+            CronSchedule::At { at_ms } => Some(*at_ms),
+        }
+        .filter(|ms| self.window.contains(*ms));
+        if self.state.next_run_at_ms.is_none() {
+            return Err(CronWindowError.into());
         }
         Ok(())
     }
 
     /// Compute the next run time based on schedule and current state.
     pub fn compute_next_run(&mut self, now_ms: i64) {
-        match &self.schedule {
-            CronSchedule::At { at_ms } => {
-                if self.state.last_run_at_ms.is_some() {
-                    // Already ran, no next run
-                    self.state.next_run_at_ms = None;
-                } else {
-                    self.state.next_run_at_ms = Some(*at_ms);
-                }
-            }
+        self.state.next_run_at_ms = match &self.schedule {
+            CronSchedule::At { at_ms } if self.state.last_run_at_ms.is_none() => Some(*at_ms),
+            CronSchedule::At { .. } => None,
             CronSchedule::Every { every_ms } => {
                 let base = self.state.last_run_at_ms.unwrap_or(now_ms);
-                self.state.next_run_at_ms = next_every_run_at_ms(base, *every_ms);
+                next_every_run_at_ms(base, *every_ms).map(|next| {
+                    self.window
+                        .starts_at_ms
+                        .map_or(next, |start| start.max(next))
+                })
             }
             CronSchedule::Cron { expr } => {
-                use std::str::FromStr;
-                if let Ok(schedule) = cron::Schedule::from_str(expr) {
-                    let next_ms = if let Some(tz_name) = &self.timezone {
-                        if let Ok(tz) = tz_name.parse::<chrono_tz::Tz>() {
-                            schedule.upcoming(tz).next().map(|t| t.timestamp_millis())
-                        } else {
-                            // Invalid timezone, fall back to UTC
-                            schedule
-                                .upcoming(chrono::Utc)
-                                .next()
-                                .map(|t| t.timestamp_millis())
-                        }
-                    } else {
-                        schedule
-                            .upcoming(chrono::Utc)
-                            .next()
-                            .map(|t| t.timestamp_millis())
-                    };
-                    self.state.next_run_at_ms = next_ms;
-                } else {
-                    self.state.next_run_at_ms = None;
-                }
+                let timezone = self
+                    .timezone
+                    .as_deref()
+                    .and_then(|name| name.parse().ok())
+                    .unwrap_or(chrono_tz::UTC);
+                let from = chrono::DateTime::from_timestamp_millis(self.window.from(now_ms));
+                expr.parse::<cron::Schedule>().ok().and_then(|schedule| {
+                    schedule
+                        .after(&from?.with_timezone(&timezone))
+                        .next()
+                        .map(|next| next.timestamp_millis())
+                })
             }
         }
+        .filter(|ms| self.window.contains(*ms));
         self.disable_invalid_timestamps();
+        self.expire(now_ms);
+    }
+
+    pub(crate) fn expire(&mut self, now_ms: i64) -> bool {
+        if !self.enabled || !self.window.ends_at_ms.is_some_and(|end| now_ms >= end) {
+            return false;
+        }
+        self.enabled = false;
+        self.state.next_run_at_ms = None;
+        true
     }
 
     /// Quarantine only this job when persisted timing cannot denote a UTC instant.
@@ -383,7 +521,7 @@ impl CronJob {
     }
 
     /// Returns true if this job is due to run.
-    pub fn is_due(&self, now_ms: i64) -> bool {
+    pub(crate) fn is_due(&self, now_ms: i64) -> bool {
         self.enabled
             && self
                 .state

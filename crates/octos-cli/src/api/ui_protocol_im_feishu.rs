@@ -8,7 +8,7 @@ use axum::{
     routing::post,
 };
 use chrono::{DateTime, Utc};
-use octos_bus::feishu_channel::{FeishuChannel, signed_webhook};
+use octos_bus::feishu_channel::{FeishuChannel, feishu_group_mention, signed_webhook};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,22 @@ pub(super) struct FeishuBot {
 impl ImChannel<String> for FeishuBot {
     fn id(&self) -> ImChannelId<String> {
         self.id.clone()
+    }
+
+    async fn notify(
+        &self,
+        chat: String,
+        text: &str,
+    ) -> octos_store::notification_outbox::SendResult {
+        use octos_store::notification_outbox::SendResult;
+        if self.shutdown.is_cancelled() {
+            return SendResult::Disconnected;
+        }
+        match self.api.send_text_to_chat(&chat, text).await {
+            Ok(true) => SendResult::Confirmed,
+            Ok(false) => SendResult::ProviderRefused,
+            Err(_) => SendResult::Unconfirmed,
+        }
     }
 
     async fn send(&self, _chat: String, text: &str, parent: Option<String>) -> eyre::Result<()> {
@@ -49,27 +65,32 @@ pub(super) fn valid_id(value: &str, prefix: &str) -> bool {
 }
 
 struct Callback {
-    app: String,
+    bot: Arc<FeishuBot>,
+    bot_open_id: tokio::sync::OnceCell<String>,
     key: String,
     token: String,
     bridge: Arc<ServeImBridge<String>>,
+    ledger: Arc<super::UiProtocolLedger>,
     shutdown: CancellationToken,
 }
 
 pub(super) fn router(
-    app: String,
+    bot: Arc<FeishuBot>,
     key: String,
     token: String,
     bridge: Arc<ServeImBridge<String>>,
+    ledger: Arc<super::UiProtocolLedger>,
     shutdown: CancellationToken,
 ) -> Router {
     Router::new()
         .route("/webhook/event", post(receive))
         .with_state(Arc::new(Callback {
-            app,
+            bot,
+            bot_open_id: Default::default(),
             key,
             token,
             bridge,
+            ledger,
             shutdown,
         }))
 }
@@ -87,23 +108,69 @@ async fn receive(
 
 impl Callback {
     async fn dispatch(&self, event: Value) -> Response {
-        if event.pointer("/header/app_id").and_then(Value::as_str) != Some(self.app.as_str()) {
+        let app = self.bot.id.bot.as_str();
+        if event.pointer("/header/app_id").and_then(Value::as_str) != Some(app) {
             return StatusCode::FORBIDDEN.into_response();
         }
         if event.pointer("/header/event_type").and_then(Value::as_str)
             == Some("im.message.receive_v1")
         {
+            if event
+                .pointer("/event/message/chat_type")
+                .and_then(Value::as_str)
+                == Some("group")
+            {
+                if event
+                    .pointer("/event/message/mentions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|mentions| !mentions.is_empty())
+                {
+                    let Ok(bot_id) = self
+                        .bot_open_id
+                        .get_or_try_init(|| self.bot.api.bot_open_id())
+                        .await
+                    else {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    };
+                    if let Some((tenant, message)) = feishu_group_mention(&event, app, bot_id) {
+                        let installation = octos_store::im_group_bindings::Installation {
+                            platform: octos_store::im_group_bindings::Platform::Feishu,
+                            bot: app.into(),
+                            tenant: Some(tenant),
+                        };
+                        if let Err(error) = super::group_bindings::handle_pairing(
+                            &self.ledger,
+                            installation,
+                            message,
+                        )
+                        .await
+                        {
+                            tracing::error!(%error, "Feishu group pairing storage unavailable");
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                    }
+                }
+                return Json(json!({ "code": 0 })).into_response();
+            }
             let Some(message) = direct_message(&event) else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
             tokio::select! {
                 biased;
                 _ = self.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                _ = self.bridge.handle(message) => {}
+                _ = self.bridge.handle_with_tenant(message, private_tenant(&event)) => {}
             }
         }
         Json(json!({ "code": 0 })).into_response()
     }
+}
+
+fn private_tenant(event: &Value) -> Option<String> {
+    let tenant = event.pointer("/header/tenant_key")?.as_str()?;
+    (tenant.len() <= 256
+        && valid_id(tenant, "")
+        && event.pointer("/event/sender/tenant_key")?.as_str()? == tenant)
+        .then(|| tenant.to_owned())
 }
 
 fn direct_message(event: &Value) -> Option<ImMessage<String>> {

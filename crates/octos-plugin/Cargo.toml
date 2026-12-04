@@ -21,6 +21,3 @@ tokio = { workspace = true }
 metrics = { workspace = true }
 sha2 = { workspace = true }
 
-[[bin]]
-name = "validate_manifests"
-path = "src/bin/validate_manifests.rs"

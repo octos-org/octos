@@ -448,18 +448,6 @@ impl PreviewTokens {
         Some(grant)
     }
 
-    /// Number of outstanding entries. Used by the integration test
-    /// suite to assert the background sweeper actually evicted expired
-    /// grants, and as a debug/metrics aid. The value is best-effort:
-    /// concurrent `issue` / `consume` / sweeper calls race with this
-    /// read, and a busy daemon may see the count change between reads.
-    /// Not load-bearing for any auth decision — the auth surface uses
-    /// `consume` which is properly serialised against the write lock.
-    #[allow(clippy::len_without_is_empty)]
-    pub async fn len(&self) -> usize {
-        self.entries.read().await.len()
-    }
-
     /// Public hook for the background sweeper task. Acquires the
     /// write lock just long enough to drop every expired entry, then
     /// releases it. Codex NEEDS-FOLLOWUP 6 fix.
@@ -516,8 +504,7 @@ impl PreviewTokens {
 /// sweeper exits exactly when the cache that owns it goes away.
 ///
 /// The wrapper is also `Clone`-free on purpose — there should be at
-/// most one owner of the abort signal at any time. Tests that need to
-/// reach the inner handle can call [`Self::into_inner`] before drop.
+/// most one owner of the abort signal at any time.
 pub struct PreviewSweeperHandle {
     handle: Option<JoinHandle<()>>,
 }
@@ -537,12 +524,6 @@ impl PreviewSweeperHandle {
         Self::new(PreviewTokens::spawn_background_sweeper(cache, interval))
     }
 
-    /// Take ownership of the inner `JoinHandle`, disarming the abort.
-    /// Useful in tests that want to `await` the sweeper directly.
-    pub fn into_inner(mut self) -> Option<JoinHandle<()>> {
-        self.handle.take()
-    }
-
     /// Abort the sweeper task immediately without waiting for drop.
     /// Idempotent — subsequent calls are no-ops.
     pub fn abort(&mut self) {
@@ -554,15 +535,12 @@ impl PreviewSweeperHandle {
 
 impl Drop for PreviewSweeperHandle {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-        }
+        self.abort();
     }
 }
 
 /// Drop every entry whose `expires_at` is in the past. Called inline
-/// from `issue` and `consume`, which both already hold the write
-/// lock. Not called from `len` because that would defeat the test.
+/// from `issue` and `consume`, which both already hold the write lock.
 fn sweep_expired(map: &mut HashMap<String, Grant>) {
     let now = Instant::now();
     map.retain(|_, grant| grant.expires_at > now);

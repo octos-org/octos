@@ -206,9 +206,17 @@ pub struct RefreshKnobs {
     pub pending_confirm_days: u32,
 }
 
+mod model_spend;
+pub use model_spend::{ConfiguredModelPrice, ModelSpendConfig};
+
 /// LLM provider configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limits: Option<ModelSpendConfig>,
+    /// Runtime binding for providers serving this profile, including detached calls.
+    #[serde(skip)]
+    pub spend_profile: Option<(String, std::path::PathBuf)>,
     /// Config version for migration.
     #[serde(default)]
     pub version: Option<u32>,
@@ -474,6 +482,10 @@ pub struct Config {
     #[serde(default)]
     pub appui: AppUiConfig,
 
+    /// Operator-owned configuration for read-only, per-session browser streaming.
+    #[serde(default)]
+    pub browser_view: octos_agent::tools::browser::view::BrowserViewConfig,
+
     /// Plugin loader policy. When `plugins.require_signed = true`, plugins
     /// without a `manifest.sha256` declaration are rejected at load time
     /// (instead of the legacy "warn and proceed" path). Default: false
@@ -525,6 +537,14 @@ pub enum ServeImChannel {
         ttl_secs: u64,
         bindings: Vec<ServeImBinding<i64>>,
     },
+    Wecom {
+        bot_id: String,
+        secret_env: String,
+        allowed_senders: Vec<String>,
+        #[serde(default = "default_serve_im_ttl_secs")]
+        ttl_secs: u64,
+        bindings: Vec<ServeImBinding<String>>,
+    },
     Feishu {
         app_id: String,
         app_secret_env: String,
@@ -550,6 +570,16 @@ pub struct ServeImBinding<I = i64> {
     pub sender: I,
     pub profile: String,
     pub session: String,
+    /// Operator identity explicitly allowed to select this private notification destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_owner: Option<ServeNotificationOwner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServeNotificationOwner {
+    LocalAdmin,
+    User(String),
 }
 
 /// Plugin loader policy.
@@ -558,7 +588,7 @@ pub struct ServeImBinding<I = i64> {
 /// continue to load plugins exactly as they did before this struct was
 /// introduced. Set `require_signed = true` to enforce strict signature
 /// verification — plugins without `manifest.sha256` will be rejected at
-/// load time and re-hash gates apply on every invocation.
+/// load time.
 ///
 /// # Bundled / first-party skills caveat
 ///
@@ -574,9 +604,7 @@ pub struct ServeImBinding<I = i64> {
 #[serde(deny_unknown_fields)]
 pub struct PluginsConfig {
     /// When `true`, plugins must declare a `sha256` in their `manifest.json`
-    /// and that hash must match the bytes on disk both at load time and
-    /// before every invocation (pre-spawn re-hash closes the load→exec
-    /// TOCTOU window). When `false` (default), unsigned plugins still load
+    /// and that hash must match the bytes on disk at load time. When `false` (default), unsigned plugins still load
     /// with a warning to preserve backward compatibility.
     ///
     /// See the [`PluginsConfig`] struct docs for a note on bundled
@@ -2100,11 +2128,6 @@ pub fn resolve_config_file_path(
 }
 
 impl Config {
-    /// Path to the runtime config file under the resolved data dir.
-    pub fn data_dir_config_path(data_dir: &Path) -> PathBuf {
-        data_dir.join("config.json")
-    }
-
     /// Load config from the current project plus the canonical config context.
     ///
     /// This is the preferred entrypoint: it threads the single
@@ -2517,16 +2540,10 @@ impl Config {
                 "cli",
                 "telegram",
                 "discord",
-                "dingtalk",
-                "slack",
-                "whatsapp",
                 "email",
                 "feishu",
-                "twilio",
                 "wecom",
                 "wecom-bot",
-                "qq-bot",
-                "wechat",
             ];
             for ch in &gw.channels {
                 if !VALID_CHANNELS.contains(&ch.channel_type.as_str()) {

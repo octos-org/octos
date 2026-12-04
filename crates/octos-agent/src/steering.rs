@@ -41,7 +41,7 @@ impl SteerBuffer {
 
     /// Wake the current model request without polling. Register before checking
     /// the buffer so input arriving at the check/await boundary is not missed.
-    pub async fn wait_for_input(&self) {
+    pub(crate) async fn wait_for_input(&self) {
         loop {
             let changed = self.changed.notified();
             if !self.is_empty() {
@@ -104,16 +104,4 @@ pub enum SteeringMessage {
 /// Create a steering channel with the given buffer size.
 pub fn channel(buffer: usize) -> (SteeringSender, SteeringReceiver) {
     mpsc::channel(buffer)
-}
-
-/// Default buffer size for steering channels.
-pub const DEFAULT_BUFFER: usize = 16;
-
-/// Drain all pending steering messages from the receiver (non-blocking).
-pub fn drain_pending(rx: &mut SteeringReceiver) -> Vec<SteeringMessage> {
-    let mut messages = Vec::new();
-    while let Ok(msg) = rx.try_recv() {
-        messages.push(msg);
-    }
-    messages
 }

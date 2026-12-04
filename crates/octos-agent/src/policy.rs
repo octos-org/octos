@@ -35,7 +35,7 @@ pub enum ApprovalPolicy {
 
 impl ApprovalPolicy {
     /// Whether this policy permits an interactive approval prompt.
-    pub fn allows_prompt(self) -> bool {
+    pub(crate) fn allows_prompt(self) -> bool {
         !matches!(self, Self::Never)
     }
 }
@@ -120,7 +120,7 @@ pub enum RuntimeMode {
 }
 
 impl RuntimeMode {
-    pub fn allows_dangerous(self) -> bool {
+    pub(crate) fn allows_dangerous(self) -> bool {
         matches!(self, Self::Solo)
     }
 }
@@ -288,7 +288,7 @@ pub trait CommandPolicy: Send + Sync {
 
 /// Default policy that allows all commands.
 /// Use this for trusted environments.
-pub struct AllowAllPolicy;
+pub(crate) struct AllowAllPolicy;
 
 impl CommandPolicy for AllowAllPolicy {
     fn check(&self, _command: &str, _cwd: &std::path::Path) -> Decision {
@@ -347,27 +347,8 @@ impl Default for SafePolicy {
     }
 }
 
-/// Whether `command` names another process's environment or command line
-/// (`/proc/<pid>/environ`, `/proc/<pid>/cmdline`, or anything else under a
-/// process's `/proc/<pid>` view): where a parent or sibling process's secrets
-/// live.
-///
-/// BEST-EFFORT DEFENSE IN DEPTH, not a boundary. It reads the command's words
-/// as paths: quotes and backslashes are dropped, `.`/`..` are folded, glob
-/// patterns (`*`, `?`, `[..]`, `{a,b}`) and `$VAR` words count as matching
-/// whatever they could match, and `cd`/`pushd` to a relative or absolute
-/// directory is followed, so `cat /pro[c]/1/env*` and
-/// `cd /proc && cat 1/environ` are caught as well as the plain spelling. A
-/// shell can still build a path this cannot see (`eval`, command
-/// substitution, variables set earlier, a script file). The real controls
-/// are the sandbox and, for the external clients of
-/// `octos serve --host-managed`, having no shell at all.
-pub fn names_process_secrets(command: &str) -> bool {
-    names_process_secrets_in(command, None)
-}
-
 /// [`names_process_secrets`] for a command that runs in `cwd`.
-pub fn names_process_secrets_in(command: &str, cwd: Option<&std::path::Path>) -> bool {
+pub(crate) fn names_process_secrets_in(command: &str, cwd: Option<&std::path::Path>) -> bool {
     let normalized: String = command
         .chars()
         .filter(|c| !matches!(c, '"' | '\'' | '\\'))

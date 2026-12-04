@@ -43,16 +43,11 @@
               "compare",
               "crop",
               "geometry",
-              "evidence_init",
-              "evidence_record",
-              "evidence_status",
               "ocr",
               "raster_overlap",
-              "evidence_retarget",
               "compare_cycle",
               "qa_check",
               "qa_help",
-              "finding_register",
               "operations",
               "review_view"
             ]
@@ -211,7 +206,7 @@
           },
           "register": {
             "type": "boolean",
-            "description": "layout_search: freeze object constraints for automatic actual-PPTX native QA in every later cycle/evidence_record. Does not edit deck source."
+            "description": "layout_search: freeze object constraints for automatic actual-PPTX native QA in every later cycle. Does not edit deck source."
           },
           "targets": {
             "type": "array",
@@ -248,9 +243,6 @@
           "image": {
             "type": "string",
             "description": "For geometry: actual blank image used to probe the proposed boundary. Quad units are source-image pixels."
-          },
-          "review": {
-            "type": "string"
           },
           "filter": {
             "type": "string"
@@ -339,81 +331,28 @@
           "padding": {
             "type": "number"
           },
-          "task_id": {
-            "type": "string"
-          },
-          "owner_agent": {
-            "type": "string"
-          },
-          "stagnant_attempts": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "deliverables": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
           "languages": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "reason": {
-            "type": "string",
-            "description": "Why the final delivery paths changed; task/checks/history stay unchanged."
-          },
-          "extend_scope_reason": {
-            "type": "string",
-            "description": "For evidence_record: explicitly add pages after the previous batch passed. Retains all prior pages, findings and attempts."
-          },
           "comparisons": {
             "type": "string",
-            "description": "For evidence_record: whole-page comparison manifest from compare_cycle for a legacy cycle."
+            "description": "For review_pack: whole-page comparison manifest from compare_cycle for a legacy cycle."
           },
           "reuse_comparisons": {
             "type": "string",
             "description": "For cycle/compare_cycle: previous comparison manifest; reuse only unchanged reference/blank/render bytes."
           },
-          "previous_review": {
-            "type": "string",
-            "description": "review_pack: prior bound review with previous_cycle. Rust reuses only identical local pixels and unchanged neighboring declarations."
-          },
-          "verification_mode": {
-            "type": "string",
-            "enum": [
-              "strict",
-              "independent_visual"
-            ],
-            "description": "evidence_init only. Freeze before work; default strict. Independent route retains unknown measurements and requires a different host reviewer."
-          },
-          "reviewer_agent": {
-            "type": "string",
-            "description": "evidence_init: exact independent reviewer session identity from peer handoff; not a nickname."
-          },
-          "arbiter_agent": {
-            "type": "string",
-            "description": "evidence_init with independent_visual: optional frozen third-session identity, distinct from Maker and Reviewer, allowed to adjudicate a registered fidelity false positive using current bound evidence. Cannot be added after work starts."
-          },
-          "findings": {
-            "type": "array",
-            "items": {
-              "type": "object"
-            },
-            "description": "finding_register: stable id, page, object_id or box, check, state open, note. Captures current pixels immediately before repairs."
-          },
           "topic": {
             "type": "string",
             "enum": [
-              "evidence_record",
               "review",
-              "finding_register",
               "review_pack",
               "review_submit"
             ],
-            "description": "action=help: request focused evidence or review documentation without unrelated builder schemas."
+            "description": "action=help: request focused review documentation without unrelated builder schemas."
           },
           "steps": {
             "type": "array",
@@ -463,8 +402,7 @@
         }
       },
       "env": [
-        "OCTOS_SESSION_WORKSPACE",
-        "OCTOS_CONTINUATION_OWNER"
+        "OCTOS_SESSION_WORKSPACE"
       ]
     }
   ]
