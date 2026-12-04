@@ -294,7 +294,7 @@
       "cost_in": 0.14,
       "cost_out": 0.28,
       "context_window": 1048576,
-      "max_output": 384000,
+      "max_output": 393216,
       "endpoints": [
         {
           "id": "deepseek",
@@ -638,7 +638,7 @@
       "cost_in": 0.0,
       "cost_out": 0.0,
       "context_window": 1000000,
-      "max_output": 0,
+      "max_output": 131072,
       "endpoints": [
         {
           "id": "minimax-coding",
@@ -1237,7 +1237,7 @@
       "cost_in": 0.14,
       "cost_out": 0.28,
       "context_window": 1048576,
-      "max_output": 384000
+      "max_output": 393216
     },
     {
       "provider": "openrouter/deepseek/deepseek-v4-pro",
