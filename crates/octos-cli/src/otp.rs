@@ -164,10 +164,26 @@ impl AuthManager {
         self
     }
 
-    /// Persist current sessions to disk (best-effort).
-    fn persist_sessions_blocking(sessions: &HashMap<String, ActiveSession>, path: &PathBuf) {
-        if let Ok(data) = serde_json::to_string(sessions) {
-            let _ = std::fs::write(path, data);
+    /// Persist current sessions to disk atomically with `0600` permissions.
+    fn persist_sessions_blocking(
+        sessions: &HashMap<String, ActiveSession>,
+        path: &std::path::Path,
+    ) {
+        match serde_json::to_string(sessions) {
+            Ok(data) => {
+                if let Err(err) =
+                    octos_store::private_file::write_private_atomic(path, data.as_bytes())
+                {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to persist auth sessions file"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to serialize auth sessions");
+            }
         }
     }
 
@@ -381,12 +397,14 @@ impl AuthManager {
         Ok(true)
     }
 
-    /// Verify OTP code. Returns session token on success.
-    /// Check if a code is a static token (bypasses OTP for E2E testing).
+    /// Check if a code is a static token (test/fixture builds only; constant-time).
     pub fn is_static_token(&self, code: &str) -> bool {
+        if !cfg!(any(test, feature = "transport-test-fixtures")) {
+            return false;
+        }
         self.static_tokens
             .iter()
-            .any(|t| !t.is_empty() && t == code)
+            .any(|t| !t.is_empty() && constant_time_eq(t.as_bytes(), code.as_bytes()))
     }
 
     /// Verify with ANONYMOUS registration semantics: a generated id
@@ -863,4 +881,39 @@ fn hex_encode(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+#[cfg(test)]
+mod t06_otp_security_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn should_persist_sessions_file_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("sessions.json");
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            "secret-session-bearer".to_string(),
+            ActiveSession {
+                user_id: "alice".to_string(),
+                role: UserRole::User,
+                created_at: Utc::now(),
+                expires_at: Utc::now() + Duration::hours(1),
+            },
+        );
+        AuthManager::persist_sessions_blocking(&sessions, &path);
+
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "sessions.json must have 0600 permissions, got {mode:04o}"
+        );
+    }
 }

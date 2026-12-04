@@ -2,6 +2,8 @@
 //! Replaces the static config/env bootstrap token once rotated.
 
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use eyre::{Result, WrapErr};
@@ -53,14 +55,22 @@ fn hash_with_salt(salt: &[u8], token: &str) -> String {
     URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
 
+#[derive(Clone)]
+struct CachedAdminToken {
+    stamp: Option<(u64, Option<SystemTime>)>,
+    record: Option<AdminTokenRecord>,
+}
+
 pub struct AdminTokenStore {
     path: PathBuf,
+    cache: RwLock<Option<CachedAdminToken>>,
 }
 
 impl AdminTokenStore {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join(FILE_NAME),
+            cache: RwLock::new(None),
         }
     }
 
@@ -72,44 +82,100 @@ impl AdminTokenStore {
         self.path.exists()
     }
 
+    fn current_file_stamp(&self) -> Option<(u64, Option<SystemTime>)> {
+        let meta = std::fs::metadata(&self.path).ok()?;
+        Some((meta.len(), meta.modified().ok()))
+    }
+
     pub fn load(&self) -> Result<Option<AdminTokenRecord>> {
-        if !self.path.exists() {
-            return Ok(None);
+        let stamp = self.current_file_stamp();
+        if let Some(cached) = self
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|c| c.stamp == stamp)
+        {
+            return Ok(cached.record.clone());
         }
-        let body = std::fs::read_to_string(&self.path)
-            .wrap_err_with(|| format!("failed to read {}", self.path.display()))?;
-        let record = serde_json::from_str(&body)
-            .wrap_err_with(|| format!("failed to parse {}", self.path.display()))?;
-        Ok(Some(record))
+        let record = if stamp.is_none() {
+            None
+        } else {
+            let body = std::fs::read_to_string(&self.path)
+                .wrap_err_with(|| format!("failed to read {}", self.path.display()))?;
+            let record = serde_json::from_str(&body)
+                .wrap_err_with(|| format!("failed to parse {}", self.path.display()))?;
+            Some(record)
+        };
+        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedAdminToken {
+            stamp,
+            record: record.clone(),
+        });
+        Ok(record)
     }
 
     pub fn save(&self, record: &AdminTokenRecord) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .wrap_err_with(|| format!("failed to create dir: {}", parent.display()))?;
-        }
         let body = serde_json::to_string_pretty(record)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &body)
-            .wrap_err_with(|| format!("failed to write {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .wrap_err_with(|| format!("failed to rename into {}", self.path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            if let Err(e) = std::fs::set_permissions(&self.path, perms) {
-                tracing::warn!(path = %self.path.display(), error = %e, "failed to chmod admin_token.json");
-            }
-        }
+        crate::private_file::write_private_atomic(&self.path, body.as_bytes())
+            .wrap_err_with(|| format!("failed to write {}", self.path.display()))?;
+        let stamp = self.current_file_stamp();
+        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedAdminToken {
+            stamp,
+            record: Some(record.clone()),
+        });
         Ok(())
     }
 
     pub fn clear(&self) -> Result<()> {
-        match std::fs::remove_file(&self.path) {
+        let res = match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e).wrap_err_with(|| format!("failed to delete {}", self.path.display())),
+        };
+        if res.is_ok() {
+            *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedAdminToken {
+                stamp: None,
+                record: None,
+            });
         }
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_save_admin_token_with_0600_and_cache_loaded_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "octos-store-admin-token-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = AdminTokenStore::new(&dir);
+        assert!(store.load().expect("empty load").is_none());
+
+        let rec = AdminTokenRecord::from_plaintext("admin-t06-secret");
+        store.save(&rec).expect("save");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store.path())
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = store.load().expect("load").expect("present");
+        assert!(loaded.verify("admin-t06-secret"));
+        assert!(!loaded.verify("wrong"));
+
+        store.clear().expect("clear");
+        assert!(store.load().expect("after clear").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

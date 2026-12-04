@@ -76,28 +76,33 @@ fn make_http_trace_span(request: &axum::http::Request<axum::body::Body>) -> trac
     )
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
 /// Compose the CORS allowlist for a given base domain.
 ///
-/// The returned list always contains the bare-`ominix.io` entries and
-/// the loopback dev origins, plus the three `app./admin./api.` entries
-/// for the configured base domain. `None` falls back to the legacy
-/// `crew.ominix.io` triple so existing minis keep working without config
-/// changes.
+/// Only emits origins for an explicitly configured `base` domain; localhost
+/// Vite dev servers require explicit `OCTOS_DEV_CORS=1` opt-in so production
+/// daemons never expose cross-origin access to arbitrary local web apps.
 pub fn cors_allowlist_for_base_domain(base: Option<&str>) -> Vec<String> {
-    let base = base.unwrap_or(DEFAULT_BASE_DOMAIN);
-    vec![
-        "https://app.ominix.io".to_string(),
-        "https://admin.ominix.io".to_string(),
-        "https://api.ominix.io".to_string(),
-        format!("https://app.{base}"),
-        format!("https://admin.{base}"),
-        format!("https://api.{base}"),
-        "http://localhost:3000".to_string(),
-        "http://localhost:5173".to_string(),
-        // octos-web Vite dev server (embedded same-origin at /app in prod, so
-        // CORS is only needed when running the web app from `vite dev`).
-        "http://localhost:5174".to_string(),
-    ]
+    let mut origins = Vec::new();
+    if let Some(base) = base.map(str::trim).filter(|b| !b.is_empty()) {
+        origins.push(format!("https://app.{base}"));
+        origins.push(format!("https://admin.{base}"));
+        origins.push(format!("https://api.{base}"));
+    }
+    if env_flag_enabled("OCTOS_DEV_CORS") {
+        origins.push("http://localhost:3000".to_string());
+        origins.push("http://localhost:5173".to_string());
+        origins.push("http://localhost:5174".to_string());
+    }
+    origins
 }
 
 /// Compose the exact browser-origin allowlist shared by CORS and both
@@ -810,8 +815,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         admin_api
     };
 
-    // Determine whether auth middleware is needed
-    let has_auth = state.auth_token.is_some() || state.auth_manager.is_some();
+    // Determine whether auth middleware is needed (include rotated admin_token.json).
+    let has_auth = state.auth_token.is_some()
+        || state.auth_manager.is_some()
+        || state.admin_token_store.exists();
 
     // Build the authenticated routes
     let protected = if has_auth {
@@ -1127,6 +1134,20 @@ pub(crate) use octos_core::constant_time_eq;
 /// literal `+`, only `%XX` triples are decoded — so the two auth paths
 /// accept the same token format. `application/x-www-form-urlencoded`
 /// (`+` → space) would break tokens containing `+`.
+fn route_allows_query_token(path: &str) -> bool {
+    path.starts_with("/api/ui-protocol")
+        || path.starts_with("/api/files")
+        || path.starts_with("/api/preview")
+        || path.starts_with("/api/upload")
+        || path.starts_with("/api/audio")
+        || path.ends_with("/events")
+        || path.ends_with("/stream")
+}
+
+fn trust_proxy_profile_header_enabled() -> bool {
+    env_flag_enabled("OCTOS_TRUST_PROXY_PROFILE_HEADER") || !trusted_proxy_cidrs().is_empty()
+}
+
 fn extract_token(req: &axum::http::Request<axum::body::Body>) -> String {
     // Try Authorization header first
     let header_token = req
@@ -1145,7 +1166,12 @@ fn extract_token(req: &axum::http::Request<axum::body::Body>) -> String {
         return token.to_string();
     }
 
-    // Fall back to ?token= or ?_token= query param (for SSE / EventSource / img tags)
+    // Fall back to ?token= or ?_token= ONLY on WS / SSE / file / preview routes
+    // where browsers cannot attach an Authorization header.
+    if !route_allows_query_token(req.uri().path()) {
+        return String::new();
+    }
+
     let query_token = req
         .uri()
         .query()
@@ -1250,7 +1276,8 @@ async fn resolve_identity(state: &AppState, token: &str) -> Option<AuthIdentity>
         }
     }
 
-    // 1b. Check OCTOS_TEST_TOKEN for e2e test auth bypass
+    // 1b. Check OCTOS_TEST_TOKEN for test/fixture builds only (never compiled into release prod).
+    #[cfg(any(test, feature = "transport-test-fixtures"))]
     if let Ok(test_token) = std::env::var("OCTOS_TEST_TOKEN") {
         if !test_token.is_empty() && constant_time_eq(token.as_bytes(), test_token.as_bytes()) {
             return Some(AuthIdentity::User {
@@ -1350,7 +1377,7 @@ async fn user_auth_middleware(
         .map(|ci| ci.0.ip());
     let is_trusted_hop = is_trusted_proxy_addr(remote_ip);
 
-    if !profile_id.is_empty() && is_trusted_hop {
+    if !profile_id.is_empty() && is_trusted_hop && trust_proxy_profile_header_enabled() {
         // Validate that the profile actually exists to prevent spoofing.
         if let Some(ref store) = state.profile_store {
             if store.get(&profile_id).ok().flatten().is_none() {
@@ -1419,5 +1446,117 @@ async fn admin_auth_middleware(
             log_admin_auth_rejection(&method, request_log_path(&req), &token);
             Err(StatusCode::UNAUTHORIZED)
         }
+    }
+}
+
+#[cfg(test)]
+mod t06_router_security_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[test]
+    fn should_not_include_dev_localhost_or_ominix_cors_origins_by_default() {
+        let origins = cors_allowlist_for_base_domain(None);
+        assert!(
+            !origins.iter().any(|o| o.contains("localhost:")),
+            "dev localhost CORS origins must not be enabled by default: {origins:?}"
+        );
+        assert!(
+            !origins.iter().any(|o| o.contains("ominix.io")),
+            "hardcoded ominix.io CORS origins must not be enabled when base_domain is None: {origins:?}"
+        );
+    }
+
+    #[test]
+    fn should_reject_query_token_on_admin_and_my_routes_while_allowing_ws_and_files() {
+        let admin_req = Request::builder()
+            .uri("/api/admin/profiles?token=secret-admin-tok")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_token(&admin_req),
+            "",
+            "?token= must not be accepted on /api/admin/* routes"
+        );
+
+        let my_req = Request::builder()
+            .uri("/api/my/profile?token=secret-user-tok")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            extract_token(&my_req),
+            "",
+            "?token= must not be accepted on /api/my/* routes"
+        );
+
+        let ws_req = Request::builder()
+            .uri("/api/ui-protocol?token=ws-tok")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(extract_token(&ws_req), "ws-tok");
+
+        let file_req = Request::builder()
+            .uri("/api/files/pic.png?token=file-tok")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(extract_token(&file_req), "file-tok");
+    }
+
+    #[tokio::test]
+    async fn should_require_auth_when_only_admin_token_store_exists() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let admin_store = Arc::new(crate::admin_token_store::AdminTokenStore::new(tmp.path()));
+        let rec =
+            crate::admin_token_store::AdminTokenRecord::from_plaintext("rotated-admin-secret");
+        admin_store.save(&rec).expect("save admin token");
+
+        let state = Arc::new(AppState {
+            auth_token: None,
+            auth_manager: None,
+            admin_token_store: admin_store,
+            ..AppState::empty_for_tests()
+        });
+        let router = build_router(state);
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/profiles")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "rotated admin_token.json alone must enforce auth middleware"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_reject_loopback_x_profile_id_without_explicit_proxy_opt_in() {
+        let state = Arc::new(AppState {
+            auth_token: Some("admin-secret".to_string()),
+            ..AppState::empty_for_tests()
+        });
+        let router = build_router(state);
+        let mut req = Request::builder()
+            .uri("/api/files/secret.txt")
+            .header("x-profile-id", "victim-profile")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        let resp = router.oneshot(req).await.expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "loopback X-Profile-Id must require explicit proxy opt-in"
+        );
     }
 }

@@ -1587,6 +1587,19 @@ impl ProfileStore {
 
     /// Save a profile (create or update). Also initializes the data directory.
     pub fn save(&self, profile: &UserProfile) -> Result<()> {
+        validate_profile_id(&profile.id)?;
+        let consent = crate::runtime::chat_workspace::connector_revisions::ProfileLock::acquire(
+            self,
+            &profile.id,
+        )?;
+        self.save_with_lock(profile, &consent)
+    }
+
+    fn save_with_lock(
+        &self,
+        profile: &UserProfile,
+        consent: &crate::runtime::chat_workspace::connector_revisions::ProfileLock,
+    ) -> Result<()> {
         let mut normalized = profile.clone();
         normalized.config.normalize_llm_contract();
 
@@ -1605,10 +1618,6 @@ impl ProfileStore {
             std::fs::create_dir_all(data_dir.join(sub)).ok();
         }
 
-        let consent = crate::runtime::chat_workspace::connector_revisions::ProfileLock::acquire(
-            self,
-            &normalized.id,
-        )?;
         consent.before_change(self, &normalized.id, Some(&normalized))?;
         let path = self.profile_path(&normalized.id);
         let mut serialized =
@@ -1617,27 +1626,9 @@ impl ProfileStore {
         let content =
             serde_json::to_string_pretty(&serialized).wrap_err("failed to serialize profile")?;
 
-        // Atomic write: write to temp file, then rename to avoid partial writes
-        // if the process is interrupted or concurrent saves race.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &content)
-            .wrap_err_with(|| format!("failed to write temp profile: {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path)
-            .wrap_err_with(|| format!("failed to rename profile: {}", path.display()))?;
-
-        // Restrict file permissions to owner-only (mode 0600)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            if let Err(e) = std::fs::set_permissions(&path, perms) {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "failed to set restrictive permissions on profile file"
-                );
-            }
-        }
+        // Atomic write with unique temp file and 0600 mode set at file creation time.
+        octos_store::private_file::write_private_atomic(&path, content.as_bytes())
+            .wrap_err_with(|| format!("failed to atomically write profile: {}", path.display()))?;
 
         Ok(())
     }
@@ -1649,6 +1640,11 @@ impl ProfileStore {
     /// This prevents the masked values returned by GET from overwriting
     /// real secrets or keychain markers.
     pub fn save_with_merge(&self, profile: &mut UserProfile) -> Result<()> {
+        validate_profile_id(&profile.id)?;
+        let consent = crate::runtime::chat_workspace::connector_revisions::ProfileLock::acquire(
+            self,
+            &profile.id,
+        )?;
         if let Some(existing) = self.get(&profile.id)? {
             for (key, new_val) in profile.config.env_vars.iter_mut() {
                 let is_masked = is_display_secret_value(new_val) || new_val.is_empty();
@@ -1692,7 +1688,7 @@ impl ProfileStore {
                 restore_masked_optional_secret(&mut new_smart_home.token, &old_smart_home.token);
             }
         }
-        self.save(profile)
+        self.save_with_lock(profile, &consent)
     }
 
     /// Delete a profile by ID.
@@ -3138,4 +3134,85 @@ pub fn api_channel_port(profile: &UserProfile) -> Option<u16> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod t06_profile_security_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn should_save_profile_atomically_with_0600_and_safe_concurrent_merge() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = std::sync::Arc::new(ProfileStore::open_unified(tmp.path()).expect("store"));
+        let now = Utc::now();
+
+        let mut initial = UserProfile {
+            id: "t06-alice".to_string(),
+            name: "Alice".to_string(),
+            public_subdomain: None,
+            enabled: false,
+            data_dir: None,
+            parent_id: None,
+            config: ProfileConfig::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        initial.config.env_vars.insert(
+            "OPENAI_API_KEY".to_string(),
+            "sk-real-secret-12345".to_string(),
+        );
+        store.save(&initial).expect("initial save");
+
+        let path = store.profile_path("t06-alice");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Concurrent save_with_merge calls must never fail with ENOENT on a shared .tmp
+        // and must preserve the unmasked secret.
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    let mut updated = UserProfile {
+                        id: "t06-alice".to_string(),
+                        name: format!("Alice-{i}"),
+                        public_subdomain: None,
+                        enabled: false,
+                        data_dir: None,
+                        parent_id: None,
+                        config: ProfileConfig::default(),
+                        created_at: now,
+                        updated_at: Utc::now(),
+                    };
+                    updated
+                        .config
+                        .env_vars
+                        .insert("OPENAI_API_KEY".to_string(), "sk-***45".to_string());
+                    store
+                        .save_with_merge(&mut updated)
+                        .expect("concurrent merge");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        let loaded = store.get("t06-alice").expect("get").expect("present");
+        assert_eq!(
+            loaded
+                .config
+                .env_vars
+                .get("OPENAI_API_KEY")
+                .map(String::as_str),
+            Some("sk-real-secret-12345")
+        );
+    }
 }

@@ -403,8 +403,17 @@ pub async fn update_profile(
     body: String,
 ) -> Result<Json<ProfileResponse>, (StatusCode, String)> {
     let req: UpdateProfileRequest = serde_json::from_str(&body).map_err(|e| {
-        tracing::warn!(profile_id = %id, error = %e, body = %body, "failed to parse profile update request");
-        (StatusCode::BAD_REQUEST, format!("Invalid request body: {e}"))
+        tracing::warn!(
+            profile_id = %id,
+            line = e.line(),
+            column = e.column(),
+            error = %e,
+            "failed to parse profile update request"
+        );
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid request body: {e}"),
+        )
     })?;
     let store = state.profile_store.as_ref().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
@@ -4947,4 +4956,54 @@ fn build_register_setup_email(
         ssh_port = tenant.ssh_port,
     );
     (subject, html)
+}
+
+#[cfg(test)]
+mod t06_security_tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn should_not_log_raw_body_secrets_when_update_profile_json_fails_to_parse() {
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = CaptureWriter(captured.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let state = Arc::new(AppState::empty_for_tests());
+        let secret_marker = "sk-live-SUPER_SECRET_T06_BODY_LEAK";
+        let malformed_body = format!(r#"{{"config":{{"api_key":"{secret_marker}"}}, invalid_json"#);
+        let result = update_profile(
+            Some(axum::Extension(AuthIdentity::Admin)),
+            State(state),
+            Path("alice".to_string()),
+            malformed_body,
+        )
+        .await;
+        assert!(result.is_err());
+
+        let logged = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        assert!(
+            !logged.contains(secret_marker),
+            "malformed profile update body secret leaked to logs: {logged}"
+        );
+    }
 }
