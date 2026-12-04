@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use eyre::Result;
 pub use octos_core::notifications::{DeliveryState, EventKind, Subscription};
 use redb::{Database, ReadableTable, TableDefinition};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use uuid::Uuid;
@@ -72,6 +73,16 @@ pub enum SetResult {
 /// authenticated owner, profile, resource kind and canonical resource id.
 pub struct NotificationOutbox(Database);
 
+fn read_json<T: DeserializeOwned>(
+    table: &impl ReadableTable<&'static str, &'static str>,
+    key: &str,
+) -> Result<Option<T>> {
+    Ok(table
+        .get(key)?
+        .map(|row| serde_json::from_str(row.value()))
+        .transpose()?)
+}
+
 impl NotificationOutbox {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Database::create(path)?;
@@ -114,11 +125,7 @@ impl NotificationOutbox {
     pub fn setting(&self, source: &str) -> Result<Setting> {
         let tx = self.0.begin_read()?;
         let table = tx.open_table(SETTINGS)?;
-        Ok(table
-            .get(source)?
-            .map(|v| serde_json::from_str(v.value()))
-            .transpose()?
-            .unwrap_or_default())
+        Ok(read_json(&table, source)?.unwrap_or_default())
     }
 
     pub fn set(
@@ -130,11 +137,7 @@ impl NotificationOutbox {
     ) -> Result<SetResult> {
         let tx = self.0.begin_write()?;
         let mut settings = tx.open_table(SETTINGS)?;
-        let mut row: Setting = settings
-            .get(source)?
-            .map(|v| serde_json::from_str(v.value()))
-            .transpose()?
-            .unwrap_or_default();
+        let mut row: Setting = read_json(&settings, source)?.unwrap_or_default();
         if row.subscription == subscription {
             return Ok(SetResult::Applied(row));
         }
@@ -162,14 +165,12 @@ impl NotificationOutbox {
     ) -> Result<Option<Uuid>> {
         let tx = self.0.begin_write()?;
         let settings = tx.open_table(SETTINGS)?;
-        let Some(setting) = settings
-            .get(source)?
-            .map(|v| serde_json::from_str::<Setting>(v.value()))
-            .transpose()?
+        let Some(Setting {
+            subscription: Some(subscription),
+            revision,
+            since,
+        }) = read_json(&settings, source)?
         else {
-            return Ok(None);
-        };
-        let Some(subscription) = setting.subscription else {
             return Ok(None);
         };
         if event.kind == EventKind::ApprovalRequested {
@@ -187,7 +188,7 @@ impl NotificationOutbox {
             }
         }
         if !subscription.events.contains(&event.kind)
-            || setting.since.is_none_or(|since| event.occurred_at < since)
+            || since.is_none_or(|since| event.occurred_at < since)
             || event.expires_at.is_some_and(|expiry| expiry <= now)
         {
             return Ok(None);
@@ -208,7 +209,7 @@ impl NotificationOutbox {
             event_id,
             source: source.into(),
             destination_id: subscription.destination_id,
-            revision: setting.revision,
+            revision,
             event,
             state: DeliveryState::Queued,
             outcome: None,
@@ -243,10 +244,8 @@ impl NotificationOutbox {
             .take(20)
             .map(|entry| {
                 let (_, id) = entry?;
-                let row = rows
-                    .get(id.value())?
-                    .ok_or_else(|| eyre::eyre!("indexed notification missing"))?;
-                Ok(serde_json::from_str(row.value())?)
+                read_json(&rows, id.value())?
+                    .ok_or_else(|| eyre::eyre!("indexed notification missing"))
             })
             .collect()
     }
@@ -264,10 +263,7 @@ impl NotificationOutbox {
     pub fn get(&self, event_id: Uuid) -> Result<Option<Delivery>> {
         let tx = self.0.begin_read()?;
         let table = tx.open_table(EVENTS)?;
-        Ok(table
-            .get(event_id.to_string().as_str())?
-            .map(|v| serde_json::from_str(v.value()))
-            .transpose()?)
+        read_json(&table, &event_id.to_string())
     }
 
     /// A subscription edit and a send claim serialize on this transaction.
@@ -279,18 +275,10 @@ impl NotificationOutbox {
             return Ok(None);
         }
         let mut events = tx.open_table(EVENTS)?;
-        let mut row: Delivery = serde_json::from_str(
-            events
-                .get(id.as_str())?
-                .ok_or_else(|| eyre::eyre!("queued notification missing"))?
-                .value(),
-        )?;
-        let setting: Setting = serde_json::from_str(
-            tx.open_table(SETTINGS)?
-                .get(row.source.as_str())?
-                .ok_or_else(|| eyre::eyre!("notification setting missing"))?
-                .value(),
-        )?;
+        let mut row: Delivery =
+            read_json(&events, &id)?.ok_or_else(|| eyre::eyre!("queued notification missing"))?;
+        let setting: Setting = read_json(&tx.open_table(SETTINGS)?, &row.source)?
+            .ok_or_else(|| eyre::eyre!("notification setting missing"))?;
         row.state = if row.revision != setting.revision {
             DeliveryState::Revoked
         } else if row.event.expires_at.is_some_and(|expiry| expiry <= now) {
@@ -309,12 +297,8 @@ impl NotificationOutbox {
         let id = event_id.to_string();
         let tx = self.0.begin_write()?;
         let mut events = tx.open_table(EVENTS)?;
-        let mut row: Delivery = serde_json::from_str(
-            events
-                .get(id.as_str())?
-                .ok_or_else(|| eyre::eyre!("notification missing"))?
-                .value(),
-        )?;
+        let mut row: Delivery =
+            read_json(&events, &id)?.ok_or_else(|| eyre::eyre!("notification missing"))?;
         if row.state != DeliveryState::Unconfirmed || row.outcome.is_some() {
             eyre::ensure!(
                 row.outcome == Some(outcome),
