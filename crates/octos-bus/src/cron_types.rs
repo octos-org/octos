@@ -118,12 +118,13 @@ pub struct CronJobState {
     /// Last queue/delivery error. Cleared when the session queue accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// Original scheduled fire time for the in-flight occurrence. Retry
-    /// backoff changes next_run_at_ms but must not change the dedupe key.
+    /// Original due time, retained across backoff and after delivery exhaustion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_fire_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_workspace: Option<std::path::PathBuf>,
     #[serde(default)]
     pub failed_runs: u8,
 }
@@ -250,6 +251,12 @@ pub struct CronRun {
     #[serde(default)]
     pub cost_usd: Option<f64>,
     pub request: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) event_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) event_workspace: Option<std::path::PathBuf>,
     pub(crate) attempt_at_ms: i64,
     pub(crate) pending: Option<CronJob>,
 }
@@ -274,10 +281,23 @@ impl CronRun {
             artifacts: Vec::new(),
             cost_usd,
             request,
+            event_id: None,
+            event_session: None,
+            event_workspace: None,
             attempt_at_ms: at_ms,
             pending: Some(job),
         }
     }
+}
+
+/// An occurrence supplied by an authorized, server-owned event source.
+pub struct CronEvent {
+    pub job_id: String,
+    pub id: String,
+    pub profile_id: String,
+    pub session_id: String,
+    pub workspace: std::path::PathBuf,
+    pub message: String,
 }
 
 /// Persistent store format for all cron jobs.
@@ -287,6 +307,9 @@ pub struct CronStore {
     pub jobs: Vec<CronJob>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<CronRun>,
+    /// Keep event admissions invisible to Core versions without event policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<CronRun>,
 }
 
 impl Default for CronStore {
@@ -295,6 +318,7 @@ impl Default for CronStore {
             version: 1,
             jobs: Vec::new(),
             runs: Vec::new(),
+            events: Vec::new(),
         }
     }
 }
@@ -452,6 +476,12 @@ impl CronJob {
 
     /// Compute the next run time based on schedule and current state.
     pub fn compute_next_run(&mut self, now_ms: i64) {
+        self.state.delivery_fire_at_ms = None;
+        self.state.delivery_attempts = 0;
+        if !self.enabled {
+            self.state.next_run_at_ms = None;
+            return;
+        }
         self.state.next_run_at_ms = match &self.schedule {
             CronSchedule::At { at_ms } if self.state.last_run_at_ms.is_none() => Some(*at_ms),
             CronSchedule::At { .. } => None,
