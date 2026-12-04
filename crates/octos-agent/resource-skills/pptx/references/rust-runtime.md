@@ -64,15 +64,25 @@ unknown. Grouped text, chart labels, raster text, semantic glyph ownership and
 occlusion require the model's visual review. Font substitution is reported.
 Never convert these limitations into a successful check.
 
-## Fewer model round trips
+## Fewer model round trips (`review_sheet`, auto-preview `cycle`, and `operations`)
 
-Use `operations` for mechanical steps whose arguments are already known. They run
+- **`cycle` auto-preview:** Every `cycle` automatically emits `review-overview.jpg` (side-by-side `[design | render]` compact JPEG when `design` is set, ~150–300 KB) and attaches it directly in `model_media` (pass `"attach_preview": false` to disable).
+- **`review_sheet` (preferred over `crop`):** Standalone top-level `crop` is disabled. Use `review_sheet` with `.jpg` output to pack up to 16 tiles or side-by-side `(left / [middle] / right)` cropped comparisons into ONE compact JPEG returned directly in `model_media`:
+
+```json
+{"action":"review_sheet","output":"work/overview.jpg","columns":2,"items":["delivery/P01-preview.png","delivery/P03-preview.png","delivery/P10-preview.png","delivery/P17-preview.png"]}
+{"action":"review_sheet","output":"work/p17-zoom.jpg","items":[{"label":"phone","left":"input/p17/original.png","right":"delivery/P17-preview.png","box":[0.05,0.22,0.48,0.65]},{"label":"cards","left":"input/p17/original.png","right":"delivery/P17-preview.png","box":[0.55,0.22,0.42,0.60]}]}
+```
+
+`box` accepts `[x, y, width, height]` in `0..1` normalized fractions (automatically mapping across mismatched original/render dimensions such as `2752x1536` vs `1600x900`) or pixel coordinates in `left`'s space. Top border stripe: blue = left (reference), amber = middle (plate), green = right (candidate).
+
+Use `operations` to bundle mechanical `patch` + `cycle` + `review_sheet` (or `crop`) steps in one call. They run
 in order under the ordinary validators. A failure returns `completed_steps`,
 `failed_step` and the successful prefix; it is **not a rollback**. Do not repeat
 completed edits blindly. Nested operations are rejected.
 
 ```json
-{"action":"operations","steps":[{"action":"crop","input":"render.png","box":[100,200,500,180],"output":"review/current.png"},{"action":"crop","input":"reference.png","box":[100,200,500,180],"output":"review/ref.png"}],"images":["review/ref.png","review/current.png"]}
+{"action":"operations","steps":[{"action":"patch","spec":"work/d1.json","output":"work/d2.json","edits":[]},{"action":"cycle","spec":"work/d2.json","output":"work/c2","width":1376},{"action":"review_sheet","output":"work/c2/zoom.jpg","items":[{"label":"header","left":"input/original.png","right":"work/c2/rendered/slide-001.png","box":[0.0,0.0,1.0,0.22]}]}]}
 ```
 
 Note: `box` is always `[x, y, width, height]` in source image pixels (never `[x1, y1, x2, y2]`). Only include `{"action":"ocr",...}` when `doctor` reports `ocr.available: true` (macOS Vision); on Linux, use supplied OCR JSON files instead.
