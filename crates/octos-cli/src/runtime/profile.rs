@@ -1318,7 +1318,9 @@ impl ProfileRuntime {
             )
         })?;
 
-        if let Some(limits) = &config.spend_limits {
+        config.spend_profile = Some((profile.id.clone(), data_dir.to_owned()));
+        {
+            let limits = config.spend_limits.clone().unwrap_or_default();
             let (daily, per_session) = (limits.daily_microusd, limits.per_session_microusd);
             let db = octos_store::usage_ledger::PersistentUsageLedger::open(data_dir).await?;
             let id = profile.id.clone();

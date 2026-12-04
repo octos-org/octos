@@ -1979,6 +1979,7 @@ struct ActiveTurn {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ConnectionUiFeatures {
     notification_access: bool,
+    spend_access: bool,
     snapshot_sharing: bool,
     typed_approvals: bool,
     pane_snapshots: bool,
@@ -2315,6 +2316,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
             ),
             notification_access: false,
+            spend_access: false,
             snapshot_sharing: false,
             header_present: has_any_ui_feature_token(headers, query),
             stdio_transport: false,
@@ -2383,6 +2385,7 @@ impl ConnectionUiFeatures {
             mcp_connector_manage_v1: true,
             mcp_oauth_v1: true,
             notification_access: false,
+            spend_access: false,
             snapshot_sharing: false,
             header_present: true,
             stdio_transport: true,
@@ -2471,6 +2474,7 @@ impl ConnectionUiFeatures {
             ),
             mcp_oauth_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
             notification_access: false,
+            spend_access: false,
             snapshot_sharing: false,
             header_present: true,
             stdio_transport,
@@ -2693,6 +2697,9 @@ impl ConnectionUiFeatures {
 
     fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
+        if self.spend_access {
+            spend_rpc::advertise(&mut capabilities);
+        }
         if chat_connector::available(state, self) {
             push_capability_feature(
                 &mut capabilities.supported_features,
@@ -5578,7 +5585,7 @@ fn combine_typed_prompt_with_transcript(typed_prompt: &str, transcript: &str) ->
     }
 }
 
-/// Register the per-project ledger storage scope for a just-materialized
+/// Identify the per-project ledger storage scope for a
 /// [`SessionRuntime`] — the UI-protocol half of `appui.sessions_in_cwd`
 /// isolation (#1666).
 ///
@@ -5591,50 +5598,16 @@ fn combine_typed_prompt_with_transcript(typed_prompt: &str, transcript: &str) ->
 /// hint) resolves `sessions_root == profile.data_dir` → scope `None` →
 /// byte-identical legacy behavior (and clears a stale registration if the
 /// flag was toggled off).
-///
-/// MUST be called before the flow replays the session (`session/open` calls
-/// it right after the runtime cache materializes, before
-/// `replay_after_with_head`) so replay and subsequent appends agree.
-fn register_session_ledger_scope(
-    state: &AppState,
-    ledger: &UiProtocolLedger,
-    runtime: &crate::runtime::SessionRuntime,
-) {
-    if let Some(observer) = state.ui_protocol.commit_observer.get() {
-        octos_bus::set_scoped_message_commit_observer(&runtime.sessions_root, observer);
-    }
-    let scope = (runtime.sessions_root != runtime.profile.data_dir).then(|| {
+fn session_storage_scope(root: &std::path::Path, profile_dir: &std::path::Path) -> Option<String> {
+    (root != profile_dir).then(|| {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(runtime.sessions_root.as_os_str().as_encoded_bytes());
+        hasher.update(root.as_os_str().as_encoded_bytes());
         hasher.finalize()[..8]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
-    });
-    ledger.set_session_scope(&runtime.session_key, scope.clone());
-    // #1666 residue — mirror the SAME cwd scope into the goal/autonomy store so
-    // a goal set in one folder does not leak into a fresh session that reuses
-    // this wire key in another folder. The goal store was keyed by the bare
-    // wire key while #1666 only cwd-scoped the ledger, so the goal chip leaked
-    // across folders (same profile). Keeping the two scope maps in lock-step
-    // (registered at the same site, cleared together when the flag is off) is
-    // what makes the goal store isolate cwds exactly as the transcript already
-    // does. The goal continuation dispatch strips this scope back to the wire
-    // key when it reaches the session runtime / actor.
-    let _ = default_agent_orchestrator().set_goal_scope(&runtime.session_key, scope.clone());
-    // Topic-suffixed sessions also emit ledger events under their BASE key:
-    // the alpha-9 file/visual bridges deliberately strip the `#topic` before
-    // appending so base-bucket subscribers see them (see
-    // `ui_protocol_alpha9_bridge.rs`). Register the base alias with the same
-    // scope so those appends land in the same per-project dir instead of the
-    // unscoped legacy one (codex v2 P2). Same cwd → same scope, so this can
-    // never mis-route a different project's base-key session.
-    let base = runtime.session_key.base_key();
-    if base != runtime.session_key.0 {
-        ledger.set_session_scope(&SessionKey(base.to_owned()), scope.clone());
-        let _ = default_agent_orchestrator().set_goal_scope(&SessionKey(base.to_owned()), scope);
-    }
+    })
 }
 
 /// A multiplexed reconnect may have reopened a peer but not its master. A
@@ -7781,6 +7754,8 @@ async fn ui_protocol_connection(
         ..WsConnection::new(writer_tx)
     };
     features.notification_access = ws.notification_identity.is_some();
+    features.spend_access =
+        spend_rpc::settings_owner(&ws, &state, &connection_headers, None).is_ok();
     ws.snapshot_owner =
         super::snapshot_sharing::connection_owner(&state, ws.notification_identity.as_ref())
             .map(Arc::new);
@@ -8047,13 +8022,25 @@ async fn ui_protocol_connection(
             }
         };
         let id = request.id.clone();
+        if matches!(
+            request.method.as_str(),
+            "session/open" | APPUI_METHOD_CONFIG_CAPABILITIES_LIST
+        ) {
+            features.spend_access = spend_rpc::settings_owner(
+                &ws,
+                &state,
+                &connection_headers,
+                session_open_profile_id.as_deref(),
+            )
+            .is_ok();
+        }
         if handle_client_hello_rpc(
             &ws,
             &state,
             id.clone(),
             &request,
             &mut features,
-            session_ingress_scope.is_some(),
+            &connection_headers,
         ) {
             continue;
         }
@@ -8113,6 +8100,7 @@ async fn ui_protocol_connection(
             &connection_headers,
             connection_identity.as_ref(),
             connection_profile_id,
+            session_open_profile_id.as_deref(),
             id.clone(),
             &request,
         )
@@ -9349,7 +9337,14 @@ where
             record_stdio_dispatch_for_test(&dispatch_count);
             let id = request.id.clone();
             // stdio transport is never a session-ingress socket.
-            if handle_client_hello_rpc(&ws, &state, id.clone(), &request, &mut features, false) {
+            if handle_client_hello_rpc(
+                &ws,
+                &state,
+                id.clone(),
+                &request,
+                &mut features,
+                &connection_headers,
+            ) {
                 if !connection_mode_recorded {
                     record_ui_protocol_connection_mode(features, "stdio");
                     connection_mode_recorded = true;
@@ -21853,6 +21848,7 @@ async fn handle_raw_appui_rpc(
         &HeaderMap::new(),
         None,
         connection_profile_id,
+        None,
         id,
         request,
     )
@@ -21871,6 +21867,7 @@ async fn handle_raw_appui_rpc_with_identity(
     connection_headers: &HeaderMap,
     connection_identity: Option<&AuthIdentity>,
     connection_profile_id: Option<&str>,
+    opened_profile: Option<&str>,
     id: String,
     request: &RpcRequest<Value>,
 ) -> bool {
@@ -22021,6 +22018,9 @@ async fn handle_raw_appui_rpc_with_identity(
                 )
                 .await
             }
+        }
+        spend_rpc::GET | spend_rpc::SET => {
+            spend_rpc::settings(ws, state, connection_headers, opened_profile, request).await
         }
         workspace_team::LIST | workspace_team::LEADER | workspace_team::MESSAGE => {
             workspace_team_rpc::rpc(ws, state, request, connection_profile_id).await
@@ -22588,7 +22588,7 @@ fn handle_client_hello_rpc(
     id: String,
     request: &RpcRequest<Value>,
     features: &mut ConnectionUiFeatures,
-    session_ingress: bool,
+    connection_headers: &HeaderMap,
 ) -> bool {
     if request.method != APPUI_METHOD_CLIENT_HELLO {
         return false;
@@ -22624,6 +22624,7 @@ fn handle_client_hello_rpc(
         features.session_workspace_cwd = false;
     }
     features.notification_access = ws.notification_identity.is_some();
+    features.spend_access = spend_rpc::settings_owner(ws, state, connection_headers, None).is_ok();
     features.snapshot_sharing = ws.snapshot_owner.is_some();
     ws.update_live_features(*features);
     let transport = if features.stdio_transport {
@@ -22635,7 +22636,7 @@ fn handle_client_hello_rpc(
     // #1594 follow-up: a session-ingress credential can only call the
     // session-scoped surface, so don't advertise the raw/global methods it
     // would be denied — keep advertised == callable.
-    if session_ingress {
+    if ws.session_ingress {
         filter_capabilities_for_session_ingress(&mut capabilities);
     }
     if ws.is_external() {
@@ -22823,7 +22824,8 @@ fn string_session_with_optional_topic(session_id: &str, topic: Option<&str>) -> 
 /// adding it here without a matching arm panics the `unreachable!`. Both point
 /// back to this one function.
 fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
-    if notification_rpc::METHODS.contains(&method)
+    if matches!(method, spend_rpc::GET | spend_rpc::SET)
+        || notification_rpc::METHODS.contains(&method)
         || super::snapshot_sharing::METHODS.contains(&method)
     {
         return !stdio_transport;
@@ -41198,7 +41200,7 @@ async fn run_standalone_turn(
                 octos_llm::with_lane_context(
                     lane_ctx,
                     octos_agent::tools::TOOL_APPROVAL_CTX.scope(approval_requester,
-                        octos_llm::openai::with_turn_billing(billing, connect_timeout, scoped_message_future)),
+                        octos_llm::openai::with_turn_billing(Some(billing), connect_timeout, scoped_message_future)),
                 ),
             ),
         )

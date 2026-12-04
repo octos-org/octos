@@ -25,18 +25,13 @@ impl GatewaySpend {
         home: &Path,
         outbound: mpsc::Sender<OutboundMessage>,
     ) -> eyre::Result<Option<Arc<Self>>> {
-        let Some(limits) = &config.spend_limits else {
-            return Ok(None);
-        };
+        let limits = config.spend_limits.clone().unwrap_or_default();
         let (daily, session) = (limits.daily_microusd, limits.per_session_microusd);
         let (db, id) = (db.clone(), profile.to_owned());
         tokio::task::spawn_blocking(move || db.configure_profile_spend(&id, daily, session))
             .await??;
-        if !limits.capped() {
-            return Ok(None);
-        }
         Ok(Some(Arc::new(Self {
-            limits: limits.clone(),
+            limits,
             outbound,
             users: Arc::new(UserStore::open(home)?),
             connect_timeout: config
