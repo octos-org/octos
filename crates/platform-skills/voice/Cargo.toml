@@ -17,3 +17,6 @@ base64 = "0.22"
 
 [package.metadata.release]
 release = false
+
+[lints]
+workspace = true

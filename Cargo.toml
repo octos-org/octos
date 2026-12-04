@@ -55,11 +55,6 @@ octos-swarm = { path = "crates/octos-swarm" }
 octos-fleet = { path = "crates/octos-fleet" }
 octos-fleet-worker = { path = "crates/octos-fleet-worker" }
 octos-embed-llama = { path = "crates/octos-embed-llama" }
-# codex-rs crates (reused)
-codex-execpolicy = { git = "https://github.com/openai/codex", path = "codex-rs/execpolicy" }
-codex-state = { git = "https://github.com/openai/codex", path = "codex-rs/state" }
-codex-file-search = { git = "https://github.com/openai/codex", path = "codex-rs/file-search" }
-codex-linux-sandbox = { git = "https://github.com/openai/codex", path = "codex-rs/linux-sandbox" }
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"

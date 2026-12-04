@@ -26,3 +26,6 @@ zip = { version = "9.2.2", default-features = false, features = ["deflate"] }
 
 [package.metadata.release]
 release = false
+
+[lints]
+workspace = true

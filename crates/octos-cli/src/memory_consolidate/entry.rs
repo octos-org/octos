@@ -273,12 +273,7 @@ pub fn sha256_hex(s: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// CJK-aware token estimate: ASCII chars count 1/4 token, every non-ASCII
-/// char counts a full token. Local implementation on purpose — the engine
-/// must not depend on provider tokenizers.
+/// CJK-aware token estimate shared with `octos-memory` (no provider tokenizer).
 pub fn estimate_tokens(s: &str) -> usize {
-    let (ascii, non_ascii) = s.chars().fold((0usize, 0usize), |(a, n), c| {
-        if c.is_ascii() { (a + 1, n) } else { (a, n + 1) }
-    });
-    ascii.div_ceil(4) + non_ascii
+    octos_memory::estimate_tokens(s)
 }

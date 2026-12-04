@@ -10,8 +10,14 @@
 /// `Bearer <token>`, `KEY=value` / `TOKEN: value` assignments, and long
 /// unbroken base64/hex runs (32+ chars with at least one digit).
 pub(crate) fn redact_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
+    // Delegate known key prefixes, PEM blocks, JWTs, URL credentials, and
+    // header patterns to the canonical workspace redactor first, normalizing
+    // its marker to `[redacted]`, then apply extraction-specific masking for
+    // generic `KEY=value` assignments and 32+ char high-entropy runs.
+    let canonical = octos_core::secret_redaction::redact_secrets_in_text(text)
+        .replace("[REDACTED]", "[redacted]");
+    let mut out = String::with_capacity(canonical.len());
+    for line in canonical.split_inclusive('\n') {
         out.push_str(&redact_line(line));
     }
     out
@@ -66,9 +72,7 @@ fn redact_line(line: &str) -> String {
         }
 
         if replaced.is_none() {
-            if has_secret_prefix(inner) {
-                replaced = Some(token.replace(inner, "[redacted]"));
-            } else if let Some((key, value)) = split_assignment(bare) {
+            if let Some((key, value)) = split_assignment(bare) {
                 if key_is_sensitive(key) {
                     let value = unquote(value);
                     if looks_tokenish(value) {
@@ -93,24 +97,6 @@ fn redact_line(line: &str) -> String {
         }
     }
     result
-}
-
-fn has_secret_prefix(token: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_live_",
-        "sk_test_",
-        "ghp_",
-        "gho_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "AKIA",
-        "ASIA",
-        "ya29.",
-        "AIza",
-    ];
-    PREFIXES.iter().any(|p| token.starts_with(p)) && token.len() >= 12
 }
 
 fn split_assignment(token: &str) -> Option<(&str, &str)> {
@@ -155,4 +141,19 @@ fn is_long_token_run(token: &str) -> bool {
         && token
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
+}
+
+#[cfg(test)]
+mod t15_redact_tests {
+    use super::*;
+
+    #[test]
+    fn t15_redact_secrets_uses_canonical_redactor_plus_assignment_masking() {
+        let input = "key=sk-1234567890abcdefghij123456 PASSWORD = hunter222 https://user:mysecretpass@example.com/api";
+        let out = redact_secrets(input);
+        assert!(!out.contains("sk-1234567890abcdefghij123456"), "out={out}");
+        assert!(!out.contains("hunter222"), "out={out}");
+        assert!(!out.contains("mysecretpass"), "out={out}");
+        assert!(out.contains("[redacted]"), "out={out}");
+    }
 }
