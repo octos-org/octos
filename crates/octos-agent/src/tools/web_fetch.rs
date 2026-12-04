@@ -130,11 +130,7 @@ impl Tool for WebFetchTool {
         let max_chars = input.max_chars.or(cfg_max_chars).unwrap_or(50_000);
 
         if !input.url.starts_with("http://") && !input.url.starts_with("https://") {
-            return Ok(ToolResult {
-                output: "URL must start with http:// or https://".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("URL must start with http:// or https://"));
         }
 
         // SSRF-safe fetch: validate initial URL, disable auto-redirects,
@@ -143,11 +139,7 @@ impl Tool for WebFetchTool {
         let response = match ssrf_safe_fetch(&input.url, self.host_allowlist.as_deref()).await {
             Ok(r) => r,
             Err(msg) => {
-                return Ok(ToolResult {
-                    output: msg,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(msg));
             }
         };
 
@@ -161,11 +153,7 @@ impl Tool for WebFetchTool {
         let final_url = response.url().to_string();
 
         if !status.is_success() {
-            return Ok(ToolResult {
-                output: format!("HTTP {status} for {}", input.url),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!("HTTP {status} for {}", input.url)));
         }
 
         // Cap response body to prevent OOM on huge responses.
@@ -174,11 +162,9 @@ impl Tool for WebFetchTool {
         const MAX_BODY_BYTES: usize = 5_000_000;
         if let Some(len) = response.content_length() {
             if len > MAX_BODY_BYTES as u64 {
-                return Ok(ToolResult {
-                    output: format!("Response too large ({len} bytes, max {MAX_BODY_BYTES})"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Response too large ({len} bytes, max {MAX_BODY_BYTES})"
+                )));
             }
         }
         let body = {

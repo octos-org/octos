@@ -42,19 +42,13 @@ impl Tool for PeerPublishTool {
         let input = match serde_json::from_value::<Input>(args.clone()) {
             Ok(v) => v,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("invalid peer_publish arguments: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_publish arguments: {e}"
+                )));
             }
         };
         if input.message.trim().is_empty() || input.message.len() > 8192 {
-            return Ok(ToolResult {
-                output: "message must contain 1..8192 UTF-8 bytes".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("message must contain 1..8192 UTF-8 bytes"));
         }
         Ok(match (self.publish)(input.message) {
             Ok(output) => ToolResult {

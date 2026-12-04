@@ -67,11 +67,7 @@ struct Input {
 }
 
 fn failure(output: impl Into<String>) -> ToolResult {
-    ToolResult {
-        output: output.into(),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(output)
 }
 
 #[async_trait]
@@ -169,11 +165,7 @@ impl Tool for PeerGatherTool {
             }
         }
         match (self.gather)(slugs) {
-            Ok(text) => Ok(ToolResult {
-                output: text,
-                success: true,
-                ..Default::default()
-            }),
+            Ok(text) => Ok(ToolResult::ok(text)),
             Err(err) => Ok(failure(err)),
         }
     }

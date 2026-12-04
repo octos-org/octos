@@ -136,11 +136,7 @@ struct Input {
 }
 
 fn fail(output: impl Into<String>) -> ToolResult {
-    ToolResult {
-        output: output.into(),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(output)
 }
 
 #[async_trait]
@@ -351,11 +347,9 @@ impl Tool for PeerRespondTool {
                     Some(d) => format!("approval {d}d"),
                     None => "answer delivered".to_string(),
                 };
-                Ok(ToolResult {
-                    output: format!("peer {slug} unblocked — {what}; it will resume its turn"),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "peer {slug} unblocked — {what}; it will resume its turn"
+                )))
             }
             Err(e) => Ok(fail(format!("failed to respond to peer {slug}: {e}"))),
         }

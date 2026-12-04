@@ -1603,11 +1603,9 @@ impl ToolRegistry {
                     "tool execution timed out — degraded to a failed tool error; \
                      caller turn preserved"
                 );
-                Ok(ToolResult {
-                    output: format!("Tool '{name}' timed out after {timeout_secs}s"),
-                    success: false,
-                    ..Default::default()
-                })
+                Ok(ToolResult::fail(format!(
+                    "Tool '{name}' timed out after {timeout_secs}s"
+                )))
             }
         }
     }
@@ -1628,11 +1626,7 @@ fn panic_to_failed_result(name: &str, panic: Box<dyn std::any::Any + Send>) -> T
         panic = %detail,
         "tool execution panicked — isolated to a tool error; session actor preserved"
     );
-    ToolResult {
-        output: format!("tool '{name}' failed (internal error): {detail}"),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(format!("tool '{name}' failed (internal error): {detail}"))
 }
 
 impl ToolRegistry {
