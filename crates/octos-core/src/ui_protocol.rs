@@ -3309,6 +3309,8 @@ pub struct HydratedTurn {
     pub completed_at_durable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub im_sender: Option<ImGroupSender>,
 }
 
 /// Result for `session/hydrate` (UPCR-2026-009). All non-`session_id` /
@@ -6400,11 +6402,24 @@ pub struct SessionOrchestrationEvent {
     pub phase: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImGroupSender {
+    pub binding_id: Uuid,
+    pub binding_revision: u64,
+    pub platform: crate::im_group_bindings::Platform,
+    pub sender_id: String,
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_label: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnStartedEvent {
     pub session_id: SessionKey,
     pub turn_id: TurnId,
     pub timestamp: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub im_sender: Option<ImGroupSender>,
     /// UPCR-2026-014 (M9-α-9): optional sub-topic suffix that scopes the
     /// turn within a session (mirrors the `<session>#<topic>` shape
     /// carried on REST/SSE chat). Multi-topic specs need this to filter

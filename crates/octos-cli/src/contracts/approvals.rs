@@ -39,6 +39,7 @@ struct ApprovalEntry {
     /// the entry so the rule holds even if the transport's side table has
     /// evicted the id.
     external: bool,
+    group: Option<octos_store::notification_outbox::GroupApproval>,
 }
 
 #[derive(Clone, Debug)]
@@ -341,6 +342,7 @@ impl PendingApprovalStore {
                 connector: None,
                 host_route: None,
                 external: false,
+                group: None,
             },
         );
         event
@@ -362,7 +364,7 @@ impl PendingApprovalStore {
         event: ApprovalRequestedEvent,
         owner_connection: Option<u64>,
     ) -> tokio::sync::oneshot::Receiver<ApprovalDecision> {
-        self.request_runtime_entry(event, owner_connection, false, None, None)
+        self.request_runtime_entry(event, owner_connection, false, None, None, None)
     }
 
     /// [`Self::request_runtime_owned`] with the UPCR-2026-035 flags: a
@@ -376,6 +378,7 @@ impl PendingApprovalStore {
         once_only: bool,
         host_route: Option<String>,
         connector: Option<ConnectorDecision>,
+        group: Option<octos_store::notification_outbox::GroupApproval>,
     ) -> tokio::sync::oneshot::Receiver<ApprovalDecision> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
@@ -392,9 +395,24 @@ impl PendingApprovalStore {
                 connector,
                 host_route,
                 external: false,
+                group,
             },
         );
         rx
+    }
+
+    #[cfg(feature = "api")]
+    pub(crate) fn group(
+        &self,
+        id: &ApprovalId,
+    ) -> Option<octos_store::notification_outbox::GroupApproval> {
+        self.entries
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .filter(|entry| matches!(entry.state, ApprovalEntryState::Pending))?
+            .group
+            .clone()
     }
 
     /// State visible to the external connection that owns this exact turn's approval.

@@ -189,9 +189,14 @@ pub const RESERVED_BUILTIN_TOOL_NAMES: &[&str] = &[
     "run_tool",
 ];
 
+type WorkspaceWriteAuthorization = dyn Fn() -> futures::future::BoxFuture<'static, Result<tokio::sync::OwnedMutexGuard<()>>>
+    + Send
+    + Sync;
+
 /// Registry of available tools.
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
+    workspace_write_authorization: Option<Arc<WorkspaceWriteAuthorization>>,
     workspace_root: Option<PathBuf>,
     #[cfg(unix)]
     private_chat_writers: bool,
@@ -335,6 +340,7 @@ impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: HashMap::new(),
+            workspace_write_authorization: None,
             workspace_root: None,
             #[cfg(unix)]
             private_chat_writers: false,
@@ -365,6 +371,14 @@ impl ToolRegistry {
             sandbox: Arc::new(NoSandbox),
             host_tool_allowlist: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Keep the returned permit through the native writer invocation.
+    pub fn set_workspace_write_authorization(
+        &mut self,
+        authorize: Arc<WorkspaceWriteAuthorization>,
+    ) {
+        self.workspace_write_authorization = Some(authorize);
     }
 
     /// #1607: the session sandbox stored on this registry. Threaded into the
@@ -1286,6 +1300,7 @@ impl ToolRegistry {
 
         let mut snapshot = Self {
             tools,
+            workspace_write_authorization: self.workspace_write_authorization.clone(),
             // Carried, not reset: a snapshot that EXCLUDES the MCP tools would
             // otherwise replace the last owner and let the transport die when
             // the original registry drops. Cheap — one Arc per server.
@@ -1527,6 +1542,10 @@ impl ToolRegistry {
             }
         }
         let invocation = async {
+            let _write = match &self.workspace_write_authorization {
+                Some(authorize) if tool.records_turn_writes() => Some(authorize().await?),
+                _ => None,
+            };
             let result = tool.execute_with_context(ctx, args).await?;
             if result.file_modified.is_some()
                 && !tool.records_turn_writes()

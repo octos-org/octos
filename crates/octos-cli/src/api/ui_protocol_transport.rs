@@ -2689,6 +2689,10 @@ impl ConnectionUiFeatures {
             let methods = &mut capabilities.supported_methods;
             methods.extend(notification_rpc::METHODS.map(str::to_owned));
             methods.extend(octos_core::im_group_bindings::METHODS.map(str::to_owned));
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                octos_core::im_group_bindings::FEATURE,
+            );
         }
         background_run_rpc::advertise(self, &mut capabilities);
         for method in APPUI_EXTRA_METHODS {
@@ -6503,6 +6507,11 @@ struct UiProtocolApprovalRequester {
 #[async_trait::async_trait]
 impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApprovalDecision {
+        if let Some(group) = self.ws.group()
+            && !group.current(&self.state, &self.ledger).await
+        {
+            return ToolApprovalDecision::Deny;
+        }
         let approval_id = ApprovalId::new();
         // UPCR-2026-035: a once-only approval (a host-routed app tool's exact
         // call) is never answered by a remembered scope.
@@ -6513,7 +6522,7 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
         // hydrate) nor answer it. Registered before anything about it
         // reaches the ledger.
         let external_turn = self.ws.is_external();
-        if external_turn {
+        if external_turn && self.ws.group().is_none() {
             super::host_managed::register_external_prompt(
                 &approval_id.0.to_string(),
                 self.ws.connection_id().0,
@@ -6681,14 +6690,15 @@ impl UiProtocolApprovalRequester {
         let response_rx = self.contracts.approvals.request_runtime_entry(
             event.clone(),
             Some(self.ws.connection_id().0),
-            once_only,
+            once_only || self.ws.group().is_some(),
             host_route.clone(),
             connector,
+            self.ws.group().map(external_turns::AdmittedGroup::approval),
         );
         if let Some(route) = host_route {
             crate::peers::host_tools::register_host_approval(&approval_id.0.to_string(), route);
         }
-        if external_turn {
+        if external_turn && self.ws.group().is_none() {
             self.contracts.approvals.mark_external(&approval_id);
         }
 
@@ -36178,6 +36188,7 @@ async fn run_native_code_review_turn(
         turn_id: turn_id.clone(),
         timestamp: Utc::now(),
         topic: None,
+        im_sender: None,
     });
     if send_notification_lifecycle(&ws, &ledger, started).is_err() && !ws.server_owns_turns() {
         let _ = transition_to_terminal_settling_steers(
@@ -37792,11 +37803,14 @@ async fn run_standalone_turn(
         // UPCR-2026-014 (M9-α-9): legacy WS turn-start path; topic is
         // not in scope here (the SSE bridge surfaces it via α-9).
         topic: None,
+        im_sender: ws.group().map(external_turns::AdmittedGroup::sender),
     });
     // An accepted WebSocket turn keeps running even if its initial lifecycle
     // delivery races a disconnect. The ledger already contains turn/started.
     // Connection-bound transports keep their existing fail-closed behavior.
-    if send_notification_lifecycle(&ws, &ledger, started).is_err() && !ws.server_owns_turns() {
+    if send_notification_lifecycle(&ws, &ledger, started).is_err()
+        && (!ws.server_owns_turns() || ws.group().is_some())
+    {
         let _ = transition_to_terminal_settling_steers(
             &turn_state,
             TerminalReason::Errored,
@@ -38092,7 +38106,16 @@ async fn run_standalone_turn(
     // T-0653: the runtime was just built from the live chat record. A
     // connection that may drive only chats does not run in a session that is
     // no longer one, as a chat deleted after its turn was admitted is.
-    if ws.chats_only() && session_runtime.chat_root.is_none() {
+    let missing_target = if ws.chats_only() && session_runtime.chat_root.is_none() {
+        Some("the session is no longer a chat")
+    } else if let Some(group) = ws.group()
+        && (group.root() != session_runtime.workspace_root || !group.current(&state, &ledger).await)
+    {
+        Some("the workspace group binding no longer admits this turn")
+    } else {
+        None
+    };
+    if let Some(message) = missing_target {
         try_emit_terminal(
             &turn_state,
             TerminalReason::Errored,
@@ -38100,7 +38123,7 @@ async fn run_standalone_turn(
             &ledger,
             &session_id,
             &turn_id,
-            Some(("runtime_unavailable", "the session is no longer a chat")),
+            Some(("runtime_unavailable", message)),
             None,
             steer_buffer.as_ref(),
             None,
@@ -39981,6 +40004,8 @@ async fn run_standalone_turn(
                 .apply_tool_envelope(&mut tool_registry);
         }
     }
+    let inline_tool_approval =
+        external_turns::configure_group_tools(&approval_requester, &mut tool_registry);
     let approval_requester: Arc<dyn octos_agent::ToolApprovalRequester> = approval_requester;
     let tool_registry = Arc::new(tool_registry);
 
@@ -41245,7 +41270,7 @@ async fn run_standalone_turn(
         let result = match prompt_commit {
             Err(error) => Err(error.wrap_err("cannot persist turn prompt; reconnect and resend")),
             Ok(_) => {
-                octos_llm::with_llm_call_policy(
+                let future = octos_llm::with_llm_call_policy(
             call_policy,
             octos_llm::with_router_context(
                 router_ctx,
@@ -41255,8 +41280,8 @@ async fn run_standalone_turn(
                         octos_llm::openai::with_turn_billing(Some(billing), connect_timeout, scoped_message_future)),
                 ),
             ),
-        )
-        .await
+        );
+                octos_agent::Agent::with_inline_tool_approval(inline_tool_approval, future).await
             }
         };
         let llm_latency = start.elapsed();

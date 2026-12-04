@@ -70,8 +70,7 @@ struct Callback {
     key: String,
     token: String,
     bridge: Arc<ServeImBridge<String>>,
-    ledger: Arc<super::UiProtocolLedger>,
-    shutdown: CancellationToken,
+    turns: Arc<super::external_turns::ExternalTurns>,
 }
 
 pub(super) fn router(
@@ -79,8 +78,7 @@ pub(super) fn router(
     key: String,
     token: String,
     bridge: Arc<ServeImBridge<String>>,
-    ledger: Arc<super::UiProtocolLedger>,
-    shutdown: CancellationToken,
+    turns: Arc<super::external_turns::ExternalTurns>,
 ) -> Router {
     Router::new()
         .route("/webhook/event", post(receive))
@@ -90,8 +88,7 @@ pub(super) fn router(
             key,
             token,
             bridge,
-            ledger,
-            shutdown,
+            turns,
         }))
 }
 
@@ -138,14 +135,17 @@ impl Callback {
                             bot: app.into(),
                             tenant: Some(tenant),
                         };
-                        if let Err(error) = super::group_bindings::handle_pairing(
-                            &self.ledger,
-                            installation,
-                            message,
-                        )
-                        .await
+                        let bot = self.bot.clone();
+                        let parent = message.message_id.clone();
+                        let thread = message.topic_id.is_some();
+                        if let Err(error) = self
+                            .turns
+                            .receive_group(installation, message, move |text| async move {
+                                bot.api.reply_group_text(&parent, &text, thread).await
+                            })
+                            .await
                         {
-                            tracing::error!(%error, "Feishu group pairing storage unavailable");
+                            tracing::warn!(%error, "Feishu group message unavailable");
                             return StatusCode::SERVICE_UNAVAILABLE.into_response();
                         }
                     }
@@ -157,7 +157,7 @@ impl Callback {
             };
             tokio::select! {
                 biased;
-                _ = self.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                _ = self.bot.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 _ = self.bridge.handle_with_tenant(message, private_tenant(&event)) => {}
             }
         }
