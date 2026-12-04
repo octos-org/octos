@@ -486,6 +486,17 @@ Session, turn, and approval core:
 - `session/rollback` (conversation-only rewind; drops the last N user turns and
   re-projects the trimmed thread exactly like `session/hydrate`; #1516)
 - `session/fork` (branch a session into a new one with copied history; #1613)
+  An attested workspace- and profile-scoped `session/list` row for an explicit
+  fork may include `fork_origin: {parent_session_id, copied_messages, after_turn?}`.
+  The count is the number of messages copied at creation. The optional ordinal
+  counts user-rooted turns in the original parent at the fork boundary, even
+  when only a suffix was copied. Zero is a known boundary before any user turn.
+  The child's meta line records the parent's creation timestamp with this origin.
+  Return the origin only while the same parent incarnation is visible in that
+  listing. Global listings and historical rows lacking this record omit it.
+  A scoped result sets `fork_origins_complete: true` when this check has run,
+  even when no visible edges remain. Clients can then discard stale local fork
+  receipts without losing same-client fallback on an older server.
 - `session/btw` (quick aside question answered while the current turn runs; #1609)
 - `session/append_message` (record-only history write: appends one row without starting
   a turn, accepted `UPCR-2026-042`)
