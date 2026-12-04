@@ -7,6 +7,12 @@ description: "制作或修改可编辑 PPTX，尤其适用于沿用既有插画�
 
 制作模型负责内容、设计、看图与修复；独立评审会话负责复核实际交付稿。工具负责文件、字体计算、实际渲染、测量和证据整理；工具成功或检查项全绿不等于视觉通过。普通文案、解释或只读检查不自动启动整稿重做。
 
+**高效低轮次流程与常见坑（还原与返修）：**
+1. **先查能力与参数：** 首次先调一次 `doctor`（Linux 下 `ocr.available == false`，切勿调用 `action: "ocr"`，直接使用提供的 OCR JSON）。不确定的参数先调 `{"action":"help","topic":"<action>"}`（支持 `source_lines`/`operations`/`cycle`/`patch`/`crop`/`raster_overlap`/`fit`/`layout_region`）。
+2. **三条硬约束：** `box` 一律为 `[x, y, width, height]`（**不是** `[x1, y1, x2, y2]`）；`patch`/`cycle` 的 `output` 必须是**新路径**（不可覆盖已有文件）；`canvas.width_px / height_px` 必须与 `width_in / height_in` 比例一致。`source_lines` 的 `ocr` 文件须包含 `{source_sha256, canvas:[w,h], lines}`，外部 OCR 文件若缺该格式请先规范化或改传 `additional_lines`。
+3. **一次出稿、尽早交接：** 先量清坐标，一次性写完完整页面 spec 并运行一次 `cycle`，核对构建、页数与预览存在后即用 `peer_publish` 发布，不要先自修几十轮。
+4. **用 `operations` 一次返回测量与像素：** 不要反复逐个调用单次 `crop` 再 `read_file`；将多处 `patch` / `cycle` / `crop` 放入同一次 `action: "operations"` 的 `steps`，并传入 `images: [...]` 在同一回合直接返回裁图像素。
+
 新环境首次制作时先按 [portable runtime](references/portable-runtime.md) 检查依赖，
 调用随包的 `pptx_tool`（`action: doctor`）；具体接口见 [Rust runtime](references/rust-runtime.md)，技能目录来自当前 catalog。
 不依赖已有评测目录，不把安装完成称为视觉验收通过。

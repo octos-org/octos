@@ -49,7 +49,7 @@ fn run() -> i32 {
         } else {
             serde_json::from_str(&input)?
         };
-        ctx.execute(request)
+        ctx.execute_top_level(request)
     })();
     let (code, value) = match result {
         Ok(value) if value["mcp_closed"] == true => return 0,

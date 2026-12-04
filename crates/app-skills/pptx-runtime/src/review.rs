@@ -742,7 +742,13 @@ pub fn crop(ctx: &Context, r: &Value) -> Result<Value> {
             && b[1] >= 0.
             && b[0] + b[2] <= img.width() as f64
             && b[1] + b[3] <= img.height() as f64,
-        "crop is outside image"
+        "crop box [x={}, y={}, w={}, h={}] is outside {}x{} image (box uses [x, y, width, height], NOT [x1, y1, x2, y2])",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        img.width(),
+        img.height()
     );
     let left = b[0].floor() as u32;
     let top = b[1].floor() as u32;

@@ -9,6 +9,12 @@ an image generator or another task scheduler. Use the existing image-generation 
 and peer sessions selected for the task. Read the returned PNG files with the host's
 image-capable `read_file` tool; paths alone are not visual review.
 
+**Recommended low-turn workflow & schema pitfalls (reconstruction & repair):**
+1. **Check capabilities & schemas first:** Call `doctor` once (`ocr.available == false` on Linux → never call `action: "ocr"`; use supplied OCR JSON files instead). Use `{"action":"help","topic":"<action>"}` for any action's exact schema (`source_lines`, `operations`, `cycle`, `patch`, `crop`, `raster_overlap`, `fit`, `layout_region`).
+2. **Key coordinate & file rules:** `box` is ALWAYS `[x, y, width, height]` (NOT `[x1, y1, x2, y2]`); `patch` and `cycle` require a **fresh** `output` path (never overwrite in-place); `canvas.width_px / height_px` must match physical `width_in / height_in`. For `source_lines`, `ocr` requires `{source_sha256, canvas:[w,h], lines:[{text,box:[x,y,w,h]}]}` (or omit `ocr` and pass `additional_lines`).
+3. **Build once, hand off early:** Measure coordinates up front, author the complete page spec in one pass, run `cycle` once, verify build/slide count/preview existence, and publish immediately via `peer_publish` without 15+ self-tweaking rounds.
+4. **Batch measurements + pixels in `operations`:** Never alternate standalone `crop` and `read_file` turn-by-turn. Bundle multi-region `crop` / `patch` / `cycle` steps with `images: [...]` in one `action: "operations"` call so measurements and cropped pixels return together in a single tool response.
+
 Choose local text targets and same-role sizes from the artwork before fitting.
 `patch` merges partial `set.format` values by default and reports effective
 before/after formatting; use explicit `format_mode:"replace"` to reset overrides.

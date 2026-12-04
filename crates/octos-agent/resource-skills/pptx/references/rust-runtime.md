@@ -72,8 +72,27 @@ in order under the ordinary validators. A failure returns `completed_steps`,
 completed edits blindly. Nested operations are rejected.
 
 ```json
-{"action":"operations","steps":[{"action":"crop","input":"render.png","box":[100,200,500,180],"output":"review/current.png"},{"action":"ocr","input":"review/current.png"}],"images":["reference.png","review/current.png"]}
+{"action":"operations","steps":[{"action":"crop","input":"render.png","box":[100,200,500,180],"output":"review/current.png"},{"action":"crop","input":"reference.png","box":[100,200,500,180],"output":"review/ref.png"}],"images":["review/ref.png","review/current.png"]}
 ```
+
+Note: `box` is always `[x, y, width, height]` in source image pixels (never `[x1, y1, x2, y2]`). Only include `{"action":"ocr",...}` when `doctor` reports `ocr.available: true` (macOS Vision); on Linux, use supplied OCR JSON files instead.
+
+### Source-line registration (`source_lines`) and `raster_overlap`
+
+Register original text lines before drafting only when you have either an `octos-source-lines-v1` OCR JSON (`{"source_sha256":"<sha256 of design>","canvas":[w,h],"lines":[{"text":"...","box":[x,y,w,h]}]}`) or explicit `additional_lines`:
+
+```json
+{"action":"source_lines","page":"p1","design":"input/original.png","ocr":"work/p1-source-ocr.json"}
+{"action":"source_lines","page":"p1","design":"input/original.png","additional_lines":[{"text":"Title","box":[100,50,600,70]}]}
+```
+
+For `raster_overlap`, pass both `cycle` (path to `cycle.json`) and a fresh `output` path:
+
+```json
+{"action":"raster_overlap","cycle":"work/cyc1/cycle.json","output":"work/cyc1/overlap.json","objects":["p1/t01"]}
+```
+
+For any action schema on the fly, call `{"action":"help","topic":"<action>"}`.
 
 This returns measurements AND real image attachments in one tool result. `images`
 are workspace paths, validated and snapshotted by Octos. A failed media attachment
