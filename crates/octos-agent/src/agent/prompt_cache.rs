@@ -43,28 +43,6 @@ pub(super) struct PromptFingerprint {
     pub estimated_tokens: usize,
 }
 
-impl PromptFingerprint {
-    pub fn message_count(&self) -> usize {
-        self.system_segments.len() + self.conversation_segments.len()
-    }
-
-    pub fn tool_count(&self) -> usize {
-        self.tool_segments.len()
-    }
-
-    /// Safe to log: the value contains no prompt, reasoning, media payload, or
-    /// tool-schema text. Hashes still correlate repeated content, so emit this
-    /// at TRACE rather than including it in normal user-visible diagnostics.
-    pub fn redacted_manifest(&self) -> Value {
-        serde_json::to_value(self).unwrap_or_else(|_| {
-            json!({
-                "schema": PROMPT_FINGERPRINT_SCHEMA,
-                "error": "manifest_serialization_failed",
-            })
-        })
-    }
-}
-
 fn uncached_tool_segments(tools: &[ToolSpec]) -> Vec<PromptSegmentFingerprint> {
     tools
         .iter()

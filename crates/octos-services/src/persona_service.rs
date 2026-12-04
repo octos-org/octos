@@ -11,8 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::Utc;
-use octos_core::{Message, MessageRole};
+use octos_core::Message;
 use octos_llm::{ChatConfig, LlmProvider, ToolChoice};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -191,33 +190,8 @@ impl PersonaService {
         let user_content = format!("{META_PROMPT}\n\nRecent conversations:\n\n{conversations}");
 
         let messages = vec![
-            Message {
-                role: MessageRole::System,
-                content: "You are a communication style analyzer. Output only bullet points."
-                    .into(),
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: Utc::now(),
-                source: None,
-                participant: None,
-            },
-            Message {
-                role: MessageRole::User,
-                content: user_content,
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: Utc::now(),
-                source: None,
-                participant: None,
-            },
+            Message::system("You are a communication style analyzer. Output only bullet points."),
+            Message::user(user_content),
         ];
 
         let config = ChatConfig {
@@ -364,32 +338,8 @@ impl PersonaService {
         info!("generating status words...");
 
         let messages = vec![
-            Message {
-                role: MessageRole::System,
-                content: "You generate JSON arrays. Output only valid JSON, no explanation.".into(),
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: Utc::now(),
-                source: None,
-                participant: None,
-            },
-            Message {
-                role: MessageRole::User,
-                content: STATUS_WORDS_META_PROMPT.into(),
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: Utc::now(),
-                source: None,
-                participant: None,
-            },
+            Message::system("You generate JSON arrays. Output only valid JSON, no explanation."),
+            Message::user(STATUS_WORDS_META_PROMPT),
         ];
 
         let config = ChatConfig {

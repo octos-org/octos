@@ -21,7 +21,7 @@ pub enum StreamProgressEvent {
     /// A chunk of streaming text from the LLM.
     Chunk { text: String, iteration: u32 },
     /// Streaming finished for this iteration.
-    StreamDone { iteration: u32 },
+    StreamDone,
     /// A tool is about to run.
     ToolStarted { name: String },
     /// A tool completed.
@@ -50,7 +50,6 @@ struct StreamBudget {
     max_bytes: usize,
     semaphore: Arc<Semaphore>,
     queued_bytes: AtomicUsize,
-    high_water_bytes: AtomicUsize,
     high_water_events: AtomicUsize,
     dropped_noncritical: AtomicU64,
 }
@@ -61,15 +60,13 @@ impl StreamBudget {
             max_bytes: bytes,
             semaphore: Arc::new(Semaphore::new(bytes)),
             queued_bytes: AtomicUsize::new(0),
-            high_water_bytes: AtomicUsize::new(0),
             high_water_events: AtomicUsize::new(0),
             dropped_noncritical: AtomicU64::new(0),
         })
     }
 
     fn track(&self, bytes: usize) {
-        let current = self.queued_bytes.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        self.high_water_bytes.fetch_max(current, Ordering::AcqRel);
+        self.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
     }
 }
 
@@ -129,10 +126,6 @@ impl StreamEventReceiver {
         self.inner.recv().await
     }
 
-    pub fn try_recv(&mut self) -> Result<StreamEventEnvelope, mpsc::error::TryRecvError> {
-        self.inner.try_recv()
-    }
-
     /// Close the receiver explicitly (e.g. when the turn is cancelled or the
     /// forwarder is aborted). Equivalent to dropping the receiver: queued
     /// envelopes are drained (releasing their byte permits) and both the
@@ -154,16 +147,6 @@ impl Drop for StreamEventReceiver {
     fn drop(&mut self) {
         self.close();
     }
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, Copy)]
-pub struct StreamEventStats {
-    pub queued_bytes: usize,
-    pub high_water_bytes: usize,
-    pub high_water_events: usize,
-    pub dropped_noncritical: u64,
-    pub queued_events: usize,
 }
 
 pub fn stream_event_channel() -> (StreamEventSender, StreamEventReceiver) {
@@ -198,7 +181,7 @@ fn stream_event_bytes(event: &StreamProgressEvent) -> usize {
             StreamProgressEvent::ToolProgress { name, message } => name.len() + message.len(),
             StreamProgressEvent::LlmStatus { message } => message.len(),
             StreamProgressEvent::RawSse { json } => json.len(),
-            StreamProgressEvent::StreamDone { .. } | StreamProgressEvent::BufferReset => 0,
+            StreamProgressEvent::StreamDone | StreamProgressEvent::BufferReset => 0,
         }
 }
 
@@ -363,17 +346,6 @@ impl StreamEventSender {
             }
         }
     }
-
-    #[cfg(test)]
-    pub fn stats(&self) -> StreamEventStats {
-        StreamEventStats {
-            queued_bytes: self.budget.queued_bytes.load(Ordering::Acquire),
-            high_water_bytes: self.budget.high_water_bytes.load(Ordering::Acquire),
-            high_water_events: self.budget.high_water_events.load(Ordering::Acquire),
-            dropped_noncritical: self.budget.dropped_noncritical.load(Ordering::Relaxed),
-            queued_events: self.tx.max_capacity() - self.tx.capacity(),
-        }
-    }
 }
 
 /// A `ProgressReporter` that forwards stream events through a bounded channel.
@@ -495,9 +467,7 @@ impl ProgressReporter for ChannelStreamReporter {
                     json: payload.to_string(),
                 }
             }
-            ProgressEvent::StreamDone { iteration } => {
-                StreamProgressEvent::StreamDone { iteration }
-            }
+            ProgressEvent::StreamDone { .. } => StreamProgressEvent::StreamDone,
             ProgressEvent::ToolStarted {
                 ref name,
                 ref tool_id,
@@ -722,8 +692,6 @@ pub(crate) fn strip_invoke_from_buffer(buf: &str) -> String {
 pub struct StreamResult {
     /// The platform message ID of the streamed message, if any was sent.
     pub message_id: Option<String>,
-    /// The full accumulated text that was streamed.
-    pub text: String,
     /// Set when an `app_reply`-tagged tool (e.g. `send_app_card`) succeeded and
     /// the forwarder suppressed the LLM's follow-up text: the GPU card IS the
     /// reply on capable clients. The session actor must then NOT also send
@@ -837,7 +805,6 @@ pub async fn run_stream_forwarder(
     matrix_app_reply_tools: Arc<HashSet<String>>,
 ) -> StreamResult {
     let mut buffer = String::new();
-    let mut message_id: Option<String> = None;
     let mut last_edit = Instant::now() - EDIT_THROTTLE; // allow immediate first edit
     let mut first_chunk = true;
     let mut last_chunk_iteration: u32 = 0;
@@ -849,9 +816,14 @@ pub async fn run_stream_forwarder(
     let suppress_matrix_transient_status =
         channel.name() == "matrix" && !matrix_app_reply_tools.is_empty();
     let mut suppress_follow_up_text_after_app_reply = false;
-    // When true, the channel doesn't support send_with_id (returned None),
-    // so we stop streaming edits and let the final reply go through out_tx.
-    let mut no_edit_support = false;
+    let mut stream = StreamMessage {
+        channel: &channel,
+        chat_id: &chat_id,
+        sender_user_id: sender_user_id.as_deref(),
+        thread_id: thread_id.as_deref(),
+        message_id: None,
+        no_edit_support: false,
+    };
 
     while let Some(mut envelope) = rx.recv().await {
         let event = envelope
@@ -907,49 +879,29 @@ pub async fn run_stream_forwarder(
                 buffer.push_str(&text);
 
                 // Throttled edit — strip <think> blocks before showing to user
-                if !no_edit_support && last_edit.elapsed() >= EDIT_THROTTLE && !buffer.is_empty() {
+                if !stream.no_edit_support
+                    && last_edit.elapsed() >= EDIT_THROTTLE
+                    && !buffer.is_empty()
+                {
                     if !is_session_active(&session_key, &active_sessions).await {
                         continue;
                     }
-                    let visible = strip_think_from_buffer(&buffer);
-                    if !visible.is_empty() {
-                        flush_to_channel(
-                            &channel,
-                            &chat_id,
-                            &visible,
-                            &mut message_id,
-                            &mut no_edit_support,
-                            sender_user_id.as_deref(),
-                            thread_id.as_deref(),
-                        )
-                        .await;
+                    if stream.show(&buffer, false).await {
                         last_edit = Instant::now();
                     }
                 }
             }
-            StreamProgressEvent::StreamDone { .. } => {
+            StreamProgressEvent::StreamDone => {
                 if suppress_follow_up_text_after_app_reply {
                     continue;
                 }
                 // Flush remaining buffer — strip think tags. Use finish flush
                 // so channels like WeCom can send `finish: true`.
-                if !no_edit_support
+                if !stream.no_edit_support
                     && !buffer.is_empty()
                     && is_session_active(&session_key, &active_sessions).await
                 {
-                    let visible = strip_think_from_buffer(&buffer);
-                    if !visible.is_empty() {
-                        finish_flush_to_channel(
-                            &channel,
-                            &chat_id,
-                            &visible,
-                            &mut message_id,
-                            &mut no_edit_support,
-                            sender_user_id.as_deref(),
-                            thread_id.as_deref(),
-                        )
-                        .await;
-                    }
+                    stream.show(&buffer, true).await;
                 }
             }
             StreamProgressEvent::ToolStarted { name } => {
@@ -961,25 +913,15 @@ pub async fn run_stream_forwarder(
                     updater(&format!("Running {name}"));
                 }
                 // Show tool status line in the streaming message
-                if !no_edit_support && is_session_active(&session_key, &active_sessions).await {
+                if !stream.no_edit_support
+                    && is_session_active(&session_key, &active_sessions).await
+                {
                     if buffer.is_empty() {
                         buffer.push_str(&format!("⚙ `{name}`..."));
                     } else {
                         buffer.push_str(&format!("\n\n⚙ `{name}`..."));
                     }
-                    let visible = strip_think_from_buffer(&buffer);
-                    if !visible.is_empty() {
-                        flush_to_channel(
-                            &channel,
-                            &chat_id,
-                            &visible,
-                            &mut message_id,
-                            &mut no_edit_support,
-                            sender_user_id.as_deref(),
-                            thread_id.as_deref(),
-                        )
-                        .await;
-                    }
+                    stream.show(&buffer, false).await;
                     last_edit = Instant::now();
                 }
             }
@@ -994,7 +936,7 @@ pub async fn run_stream_forwarder(
                 }
                 let icon = if success { "✓" } else { "✗" };
                 // Update tool status in the existing message
-                if !no_edit_support && !buffer.is_empty() {
+                if !stream.no_edit_support && !buffer.is_empty() {
                     // Replace the "⚙ `tool`..." with the result
                     let pending = format!("⚙ `{name}`...");
                     let completed = format!("{icon} `{name}`");
@@ -1002,19 +944,7 @@ pub async fn run_stream_forwarder(
                         buffer = buffer.replace(&pending, &completed);
                     }
                     if is_session_active(&session_key, &active_sessions).await {
-                        let visible = strip_think_from_buffer(&buffer);
-                        if !visible.is_empty() {
-                            flush_to_channel(
-                                &channel,
-                                &chat_id,
-                                &visible,
-                                &mut message_id,
-                                &mut no_edit_support,
-                                sender_user_id.as_deref(),
-                                thread_id.as_deref(),
-                            )
-                            .await;
-                        }
+                        stream.show(&buffer, false).await;
                         last_edit = Instant::now();
                     }
                 }
@@ -1044,19 +974,7 @@ pub async fn run_stream_forwarder(
                 if last_edit.elapsed() >= EDIT_THROTTLE
                     && is_session_active(&session_key, &active_sessions).await
                 {
-                    let visible = strip_think_from_buffer(&buffer);
-                    if !visible.is_empty() {
-                        flush_to_channel(
-                            &channel,
-                            &chat_id,
-                            &visible,
-                            &mut message_id,
-                            &mut no_edit_support,
-                            sender_user_id.as_deref(),
-                            thread_id.as_deref(),
-                        )
-                        .await;
-                    }
+                    stream.show(&buffer, false).await;
                     last_edit = Instant::now();
                 }
             }
@@ -1082,16 +1000,7 @@ pub async fn run_stream_forwarder(
                 // Show retry/failover status as a temporary message
                 if is_session_active(&session_key, &active_sessions).await {
                     let status_text = format!("⟳ {message}");
-                    flush_to_channel(
-                        &channel,
-                        &chat_id,
-                        &status_text,
-                        &mut message_id,
-                        &mut no_edit_support,
-                        sender_user_id.as_deref(),
-                        thread_id.as_deref(),
-                    )
-                    .await;
+                    stream.flush(&status_text, false).await;
                     last_edit = Instant::now();
                 }
             }
@@ -1108,19 +1017,7 @@ pub async fn run_stream_forwarder(
                 if !buffer.is_empty() {
                     buffer.push_str(&format!("\n📄 Saved `{filename}`"));
                     if is_session_active(&session_key, &active_sessions).await {
-                        let visible = strip_think_from_buffer(&buffer);
-                        if !visible.is_empty() {
-                            flush_to_channel(
-                                &channel,
-                                &chat_id,
-                                &visible,
-                                &mut message_id,
-                                &mut no_edit_support,
-                                sender_user_id.as_deref(),
-                                thread_id.as_deref(),
-                            )
-                            .await;
-                        }
+                        stream.show(&buffer, false).await;
                         last_edit = Instant::now();
                     }
                 }
@@ -1152,172 +1049,137 @@ pub async fn run_stream_forwarder(
 
     // Final flush — only if we have unsent buffer (no message_id yet).
     // Use finish flush so streams are properly closed.
-    if !no_edit_support
+    if !stream.no_edit_support
         && !buffer.is_empty()
-        && message_id.is_none()
+        && stream.message_id.is_none()
         && is_session_active(&session_key, &active_sessions).await
     {
-        let visible = strip_think_from_buffer(&buffer);
-        if !visible.is_empty() {
-            finish_flush_to_channel(
-                &channel,
-                &chat_id,
-                &visible,
-                &mut message_id,
-                &mut no_edit_support,
-                sender_user_id.as_deref(),
-                thread_id.as_deref(),
-            )
-            .await;
-        }
+        stream.show(&buffer, true).await;
     }
 
     StreamResult {
-        message_id,
-        text: buffer,
+        message_id: stream.message_id,
         suppressed_by_app_reply: suppress_follow_up_text_after_app_reply,
     }
 }
 
-/// Send or edit the streaming message on the channel.
-///
-/// If `send_with_id` returns `None` (channel doesn't support message editing),
-/// sets `no_edit_support` to true so the caller stops attempting to stream.
-/// The final reply will go through the normal `out_tx` path instead.
-#[allow(clippy::too_many_arguments)]
-async fn flush_to_channel(
-    channel: &Arc<dyn Channel>,
-    chat_id: &str,
-    text: &str,
-    message_id: &mut Option<String>,
-    no_edit_support: &mut bool,
-    sender_user_id: Option<&str>,
-    thread_id: Option<&str>,
-) {
-    do_flush(
-        channel,
-        chat_id,
-        text,
-        message_id,
-        no_edit_support,
-        false,
-        sender_user_id,
-        thread_id,
-    )
-    .await;
+/// The streamed bubble: where it goes, its platform message id once sent, and
+/// whether the channel can edit it.
+struct StreamMessage<'a> {
+    channel: &'a Arc<dyn Channel>,
+    chat_id: &'a str,
+    sender_user_id: Option<&'a str>,
+    thread_id: Option<&'a str>,
+    message_id: Option<String>,
+    /// When true, the channel doesn't support send_with_id (returned None),
+    /// so we stop streaming edits and let the final reply go through out_tx.
+    no_edit_support: bool,
 }
 
-/// Send the final streaming chunk, signaling the stream is complete.
-///
-/// Channels that need special finalization (e.g. WeCom `finish: true`) will
-/// receive this via `Channel::finish_stream()`.
-#[allow(clippy::too_many_arguments)]
-async fn finish_flush_to_channel(
-    channel: &Arc<dyn Channel>,
-    chat_id: &str,
-    text: &str,
-    message_id: &mut Option<String>,
-    no_edit_support: &mut bool,
-    sender_user_id: Option<&str>,
-    thread_id: Option<&str>,
-) {
-    // Preserve the asserted virtual-user identity when the final flush is the
-    // first send; otherwise Matrix falls back to the main bot user.
-    do_flush(
-        channel,
-        chat_id,
-        text,
-        message_id,
-        no_edit_support,
-        true,
-        sender_user_id,
-        thread_id,
-    )
-    .await;
-}
+impl StreamMessage<'_> {
+    /// Flush `buffer` with `<think>` blocks stripped; nothing (and `false`) when
+    /// that leaves it empty.
+    async fn show(&mut self, buffer: &str, finish: bool) -> bool {
+        let visible = strip_think_from_buffer(buffer);
+        if !visible.is_empty() {
+            self.flush(&visible, finish).await;
+        }
+        !visible.is_empty()
+    }
 
-#[allow(clippy::too_many_arguments)]
-async fn do_flush(
-    channel: &Arc<dyn Channel>,
-    chat_id: &str,
-    text: &str,
-    message_id: &mut Option<String>,
-    no_edit_support: &mut bool,
-    finish: bool,
-    sender_user_id: Option<&str>,
-    thread_id: Option<&str>,
-) {
-    if let Some(mid) = message_id.as_ref() {
-        // PR F (M8.10 thread-binding chain `#649 → #740`): use the
-        // `_bound` variants so the originating turn's `thread_id`
-        // (captured at this forwarder's task spawn and threaded through
-        // `flush_to_channel`/`finish_flush_to_channel`) is the ONLY
-        // input to the api_channel's wire-side `thread_id` resolution
-        // when the bound id is present. Falling back to the legacy
-        // (non-bound) trait methods here re-opens LEAK 2 — the sticky
-        // map rotates under rapid-fire so late deltas of an earlier
-        // turn would mis-route to a later turn's bubble.
-        let result = if finish {
-            channel
-                .finish_stream_bound(chat_id, mid, text, thread_id)
-                .await
+    /// Send or edit the streaming message on the channel.
+    ///
+    /// If `send_with_id` returns `None` (channel doesn't support message editing),
+    /// sets `no_edit_support` to true so the caller stops attempting to stream.
+    /// The final reply will go through the normal `out_tx` path instead.
+    ///
+    /// `finish` sends the final streaming chunk, signaling the stream is complete.
+    /// Channels that need special finalization (e.g. WeCom `finish: true`) will
+    /// receive this via `Channel::finish_stream()`. A finish flush that is the
+    /// first send still carries `sender_user_id`, preserving the asserted
+    /// virtual-user identity; otherwise Matrix falls back to the main bot user.
+    async fn flush(&mut self, text: &str, finish: bool) {
+        let Self {
+            channel,
+            chat_id,
+            sender_user_id,
+            thread_id,
+            message_id,
+            no_edit_support,
+        } = self;
+        let (chat_id, sender_user_id, thread_id) = (*chat_id, *sender_user_id, *thread_id);
+        if let Some(mid) = message_id.as_ref() {
+            // PR F (M8.10 thread-binding chain `#649 → #740`): use the
+            // `_bound` variants so the originating turn's `thread_id`
+            // (captured at this forwarder's task spawn and held by
+            // `StreamMessage`) is the ONLY
+            // input to the api_channel's wire-side `thread_id` resolution
+            // when the bound id is present. Falling back to the legacy
+            // (non-bound) trait methods here re-opens LEAK 2 — the sticky
+            // map rotates under rapid-fire so late deltas of an earlier
+            // turn would mis-route to a later turn's bubble.
+            let result = if finish {
+                channel
+                    .finish_stream_bound(chat_id, mid, text, thread_id)
+                    .await
+            } else {
+                channel
+                    .edit_message_bound(chat_id, mid, text, thread_id)
+                    .await
+            };
+            if let Err(e) = result {
+                warn!("stream edit failed: {e}");
+            }
         } else {
-            channel
-                .edit_message_bound(chat_id, mid, text, thread_id)
-                .await
-        };
-        if let Err(e) = result {
-            warn!("stream edit failed: {e}");
-        }
-    } else {
-        // Send new message and capture its ID
-        //
-        // #649 follow-up (rapid-fire): stamp the originating turn's
-        // `thread_id` into the outbound metadata so the API channel's
-        // `send_with_id` captures THIS turn's cmid into the encoded
-        // message_id rather than falling back to the per-chat sticky
-        // map (which has been rotated by every concurrent rapid-fire
-        // request that arrived between this turn's bind and first chunk).
-        let mut metadata = match sender_user_id {
-            Some(uid) => {
-                serde_json::json!({ METADATA_SENDER_USER_ID: uid, "streaming": true })
-            }
-            None => serde_json::json!({ "streaming": true }),
-        };
-        if let Some(tid) = thread_id.filter(|s| !s.is_empty()) {
-            if let Some(map) = metadata.as_object_mut() {
-                map.insert(
-                    "thread_id".to_string(),
-                    serde_json::Value::String(tid.to_string()),
-                );
-            }
-        }
-        let msg = OutboundMessage {
-            channel: channel.name().to_string(),
-            chat_id: chat_id.to_string(),
-            content: text.to_string(),
-            reply_to: None,
-            media: vec![],
-            metadata,
-        };
-        match channel.send_with_id(&msg).await {
-            Ok(Some(mid)) => {
-                // If this is also the final flush (only one chunk total),
-                // finalize the stream immediately.
-                if finish {
-                    if let Err(e) = channel.finish_stream(chat_id, &mid, text).await {
-                        warn!("stream finish failed: {e}");
-                    }
+            // Send new message and capture its ID
+            //
+            // #649 follow-up (rapid-fire): stamp the originating turn's
+            // `thread_id` into the outbound metadata so the API channel's
+            // `send_with_id` captures THIS turn's cmid into the encoded
+            // message_id rather than falling back to the per-chat sticky
+            // map (which has been rotated by every concurrent rapid-fire
+            // request that arrived between this turn's bind and first chunk).
+            let mut metadata = match sender_user_id {
+                Some(uid) => {
+                    serde_json::json!({ METADATA_SENDER_USER_ID: uid, "streaming": true })
                 }
-                *message_id = Some(mid);
+                None => serde_json::json!({ "streaming": true }),
+            };
+            if let Some(tid) = thread_id.filter(|s| !s.is_empty()) {
+                if let Some(map) = metadata.as_object_mut() {
+                    map.insert(
+                        "thread_id".to_string(),
+                        serde_json::Value::String(tid.to_string()),
+                    );
+                }
             }
-            Ok(None) => {
-                // Channel doesn't support edit — stop streaming to avoid
-                // sending duplicate messages. The final reply goes via out_tx.
-                *no_edit_support = true;
-            }
-            Err(e) => {
-                warn!("stream send failed: {e}");
+            let msg = OutboundMessage {
+                channel: channel.name().to_string(),
+                chat_id: chat_id.to_string(),
+                content: text.to_string(),
+                reply_to: None,
+                media: vec![],
+                metadata,
+            };
+            match channel.send_with_id(&msg).await {
+                Ok(Some(mid)) => {
+                    // If this is also the final flush (only one chunk total),
+                    // finalize the stream immediately.
+                    if finish {
+                        if let Err(e) = channel.finish_stream(chat_id, &mid, text).await {
+                            warn!("stream finish failed: {e}");
+                        }
+                    }
+                    *message_id = Some(mid);
+                }
+                Ok(None) => {
+                    // Channel doesn't support edit — stop streaming to avoid
+                    // sending duplicate messages. The final reply goes via out_tx.
+                    *no_edit_support = true;
+                }
+                Err(e) => {
+                    warn!("stream send failed: {e}");
+                }
             }
         }
     }

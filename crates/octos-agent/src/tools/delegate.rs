@@ -48,26 +48,26 @@ use crate::compaction::CompactionRunner;
 use crate::harness_errors::HarnessError;
 use crate::harness_events::HARNESS_EVENT_SCHEMA_V1;
 use crate::sandbox::{SandboxConfig, create_sandbox};
-use crate::task_supervisor::{TaskLifecycleState, TaskSupervisor};
+use crate::task_supervisor::TaskSupervisor;
 use crate::validators::ValidatorPhase;
 use crate::workspace_contract::run_declared_validators;
 use crate::workspace_policy::{CompactionSummarizerKind, read_workspace_policy};
 use crate::{Agent, AgentConfig};
 
 /// Group that deny-lists every child surface forbidden under delegation.
-pub const DELEGATED_DENY_GROUP: &str = "group:delegated";
+pub(crate) const DELEGATED_DENY_GROUP: &str = "group:delegated";
 
 /// Hard ceiling on delegation depth. Level-0 (top) delegates produce
 /// level-1 children; level-1 children may delegate one final level-2
 /// child; any attempt past that must return `DelegateDepthExceeded`.
-pub const MAX_DEPTH: u32 = 2;
+pub(crate) const MAX_DEPTH: u32 = 2;
 
 /// Prometheus counter emitted on every terminal delegation outcome.
-pub const DELEGATION_METRIC: &str = "octos_delegation_total";
+pub(crate) const DELEGATION_METRIC: &str = "octos_delegation_total";
 
 /// Harness delegation event kind — surfaces through
 /// `octos.harness.event.v1` with `{ kind: "delegation", ... }`.
-pub const DELEGATION_EVENT_KIND: &str = "delegation";
+pub(crate) const DELEGATION_EVENT_KIND: &str = "delegation";
 
 /// Typed delegation depth budget.
 ///
@@ -77,7 +77,7 @@ pub const DELEGATION_EVENT_KIND: &str = "delegation";
 /// level `current` whose `current >= max` rejects delegation without
 /// spawning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct DepthBudget {
+pub(crate) struct DepthBudget {
     pub current: u32,
     pub max: u32,
 }
@@ -90,17 +90,9 @@ impl Default for DepthBudget {
 
 impl DepthBudget {
     /// Top-level delegation budget: depth 0, cap at [`MAX_DEPTH`].
-    pub const fn top_level() -> Self {
+    pub(crate) const fn top_level() -> Self {
         Self {
             current: 0,
-            max: MAX_DEPTH,
-        }
-    }
-
-    /// Budget the *owning* tool at the given level with the configured cap.
-    pub const fn at_level(current: u32) -> Self {
-        Self {
-            current,
             max: MAX_DEPTH,
         }
     }
@@ -112,7 +104,7 @@ impl DepthBudget {
     }
 
     /// The depth at which the next child would run (current + 1).
-    pub const fn child_depth(&self) -> u32 {
+    pub(crate) const fn child_depth(&self) -> u32 {
         self.current.saturating_add(1)
     }
 
@@ -138,7 +130,7 @@ impl DepthBudget {
 
 /// Outcome labels used for the delegation metric and event payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DelegationOutcome {
+pub(crate) enum DelegationOutcome {
     Accepted,
     Completed,
     Failed,
@@ -170,7 +162,7 @@ fn record_delegation(depth: u32, outcome: DelegationOutcome) {
 /// Consumers should read these off the `octos.harness.event.v1` stream.
 /// The event's `kind` discriminator is always `"delegation"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DelegationEvent {
+pub(crate) struct DelegationEvent {
     pub schema: String,
     pub kind: String,
     pub depth: u32,
@@ -228,7 +220,7 @@ fn emit_delegation_event(sink_path: Option<&str>, event: &DelegationEvent) -> st
 /// The caller's `allow` list (if any) narrows the child toolset further;
 /// `group:delegated` is always added to `deny`. Deny-wins semantics mean the
 /// group is effective regardless of what the parent allows.
-pub fn build_delegated_child_policy(allowed_tools: Vec<String>) -> ToolPolicy {
+pub(crate) fn build_delegated_child_policy(allowed_tools: Vec<String>) -> ToolPolicy {
     ToolPolicy {
         allow: allowed_tools,
         deny: vec![DELEGATED_DENY_GROUP.to_string()],
@@ -318,13 +310,6 @@ impl DelegateTool {
         self
     }
 
-    /// Use a custom depth budget (primarily for constructing a child tool
-    /// for a sub-level registry).
-    pub fn with_depth_budget(mut self, budget: DepthBudget) -> Self {
-        self.depth_budget = budget;
-        self
-    }
-
     pub fn with_worker_prompt(mut self, prompt: String) -> Self {
         self.worker_prompt = Some(prompt);
         self
@@ -345,25 +330,10 @@ impl DelegateTool {
         self
     }
 
-    pub fn with_parent_task_id(mut self, task_id: impl Into<String>) -> Self {
-        self.parent_task_id = Some(task_id.into());
-        self
-    }
-
-    pub fn with_harness_event_sink(mut self, sink_path: impl Into<String>) -> Self {
-        self.harness_event_sink = Some(sink_path.into());
-        self
-    }
-
     /// Propagate the parent's embedding provider onto delegated children.
     pub fn with_embedder(mut self, embedder: Arc<dyn octos_llm::EmbeddingProvider>) -> Self {
         self.embedder = Some(embedder);
         self
-    }
-
-    /// Test-only visibility: whether an embedder was threaded through.
-    pub fn embedder_for_test(&self) -> Option<&Arc<dyn octos_llm::EmbeddingProvider>> {
-        self.embedder.as_ref()
     }
 
     /// Like [`Self::with_embedder`] but tolerates `None` — call-site
@@ -388,37 +358,6 @@ impl DelegateTool {
     ) -> Self {
         self.child_prompt_context_manager_factory = Some(factory);
         self
-    }
-
-    /// Owned budget of this tool. Useful for tests that need to assert the
-    /// child tool was constructed with the expected incremented level.
-    pub fn depth_budget(&self) -> DepthBudget {
-        self.depth_budget
-    }
-
-    /// Build a fresh child `DelegateTool` that sits one level deeper.
-    /// Returns `Err` if this tool has already saturated its budget.
-    pub fn child_tool(&self) -> std::result::Result<Self, HarnessError> {
-        let child_budget = self.depth_budget.increment()?;
-        Ok(Self {
-            llm: self.llm.clone(),
-            memory: self.memory.clone(),
-            working_dir: self.working_dir.clone(),
-            worker_prompt: self.worker_prompt.clone(),
-            depth_budget: child_budget,
-            child_count: AtomicU32::new(0),
-            provider_policy: self.provider_policy.clone(),
-            task_supervisor: self.task_supervisor.clone(),
-            session_key: self.session_key.clone(),
-            parent_task_id: self.parent_task_id.clone(),
-            harness_event_sink: self.harness_event_sink.clone(),
-            worker_config: self.worker_config.clone(),
-            embedder: self.embedder.clone(),
-            child_prompt_context_manager_factory: self.child_prompt_context_manager_factory.clone(),
-            // #1607: a deeper delegate level inherits the same session sandbox.
-            sandbox: self.sandbox.clone(),
-            require_shared_write_claims: self.require_shared_write_claims.clone(),
-        })
     }
 }
 
@@ -875,21 +814,6 @@ impl Tool for DelegateTool {
                 terminal_outcome,
             ),
         );
-
-        // Invariant #5 sanity check — if the supervisor is wired, the task
-        // must have settled into a terminal lifecycle state by now.
-        if let Some(supervisor) = self.task_supervisor.as_ref() {
-            if let Some(task) = supervisor.get_task(&child_task_id) {
-                let state = task.lifecycle_state();
-                debug_assert!(
-                    matches!(
-                        state,
-                        TaskLifecycleState::Ready | TaskLifecycleState::Failed
-                    ),
-                    "delegate child must reach Ready/Failed before returning, got {state:?}"
-                );
-            }
-        }
 
         Ok(ToolResult {
             output,

@@ -231,7 +231,7 @@ impl OutputClaimGuard {
         Ok(Some(Self { lease }))
     }
 
-    pub fn bind_task(&self, task_id: &str) {
+    pub(crate) fn bind_task(&self, task_id: &str) {
         let mut owners = registry().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(owner) = owners.iter_mut().find(|owner| owner.lease == self.lease) {
             owner.task_id = Some(task_id.into());

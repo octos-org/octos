@@ -45,7 +45,7 @@ pub const CREDENTIAL_POOL_SCHEMA_VERSION: u32 = 1;
 
 /// Default schema version used when deserializing rows that predate the
 /// `schema_version` field.
-pub fn default_credential_pool_schema_version() -> u32 {
+pub(crate) fn default_credential_pool_schema_version() -> u32 {
     CREDENTIAL_POOL_SCHEMA_VERSION
 }
 
@@ -430,11 +430,6 @@ impl PersistentCredentialPoolOptions {
         self.event_sink = sink;
         self
     }
-
-    pub fn with_refresher(mut self, refresher: Arc<dyn OAuthRefresher>) -> Self {
-        self.refresher = refresher;
-        self
-    }
 }
 
 /// Default cooldown (60s) applied when a 429 has no `reset_at`.
@@ -444,16 +439,6 @@ pub const DEFAULT_COOLDOWN_US: u64 = 60 * 1_000_000;
 /// Callers that root their data directory in `~/.octos/` should join this
 /// constant onto that path to match the spec-documented location.
 pub const DEFAULT_CREDENTIAL_POOL_DB_FILENAME: &str = "credential_pool.redb";
-
-/// Resolve the default credential pool db path at `<home>/.octos/credential_pool.redb`.
-/// Returns `None` when the home directory cannot be detected.
-pub fn default_credential_pool_path() -> Option<std::path::PathBuf> {
-    let mut home = dirs_home()?;
-    home.push(".octos");
-    home.push(DEFAULT_CREDENTIAL_POOL_DB_FILENAME);
-    Some(home)
-}
-
 fn dirs_home() -> Option<std::path::PathBuf> {
     // Avoid a hard dependency on the `dirs` crate at this layer; the CLI
     // passes the resolved path in explicitly. We still check the env vars
@@ -844,12 +829,6 @@ impl PersistentCredentialPool {
             }
         }
     }
-
-    /// Explicitly replace one corrupted credential row with fresh state.
-    pub async fn repair_credential_state(&self, credential_id: &str) -> Result<()> {
-        self.repair_credential_state_with_persist(credential_id, Self::persist_state)
-    }
-
     fn repair_credential_state_with_persist<F>(&self, credential_id: &str, persist: F) -> Result<()>
     where
         F: FnOnce(&PoolInner, &CredentialState) -> Result<()>,

@@ -1,7 +1,6 @@
 //! CLI commands for octos.
 
 mod account;
-pub mod acp;
 mod admin;
 mod auth;
 mod cache;
@@ -52,14 +51,6 @@ use clap::{Parser, Subcommand};
 use eyre::Result;
 
 pub use account::AccountCommand;
-pub use acp::{AcpCommand, NotifyIfBusy, NotifyRequest, NotifyResponse};
-// Test-support seam for the `octos acp` bridge: the end-to-end integration test
-// in `crates/octos-cli/tests/acp_integration.rs` drives the real ACP handler
-// wiring with a `MockLlm`-backed agent over an in-process transport. Hidden
-// from docs; not part of the stable surface.
-#[doc(hidden)]
-#[cfg(feature = "api")]
-pub use acp::{OctosAcpAgentTransport, TestAgentFactory};
 pub use admin::AdminCommand;
 pub use auth::AuthCommand;
 pub use cache::CacheCommand;
@@ -133,8 +124,6 @@ pub enum Command {
     HostPatch(HostPatchCommand),
     /// Manage sub-accounts under profiles.
     Account(AccountCommand),
-    /// Run as an Agent Client Protocol (ACP) agent over stdio (Zed, etc.).
-    Acp(AcpCommand),
     /// Admin commands for tenant and tunnel management.
     Admin(AdminCommand),
     /// Manage authentication for LLM providers.
@@ -210,7 +199,7 @@ pub enum Command {
 /// Every other command keeps its historical stdout console routing untouched.
 pub fn reserve_stdout(command: &Command) -> bool {
     match command {
-        Command::Acp(_) | Command::Profile(_) | Command::McpServe(_) | Command::Chat(_) => true,
+        Command::Profile(_) | Command::McpServe(_) | Command::Chat(_) => true,
         // `inbox path` is a machine-readable single path.
         Command::Inbox(_) => true,
         Command::Doctor(cmd) => cmd.json,
@@ -283,12 +272,14 @@ pub(crate) fn load_prompt(name: &str, compiled_default: &str) -> String {
     compiled_default.to_string()
 }
 
+pub(crate) const BOOTSTRAP_FILES: [&str; 5] =
+    ["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md"];
+
 /// Load optional bootstrap/personality files from the .octos/ directory.
 /// Used by both chat and gateway to build the system prompt from AGENTS.md, SOUL.md, etc.
 pub(crate) fn load_bootstrap_files(data_dir: &std::path::Path) -> String {
-    const FILES: &[&str] = &["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md"];
     let mut parts = Vec::new();
-    for filename in FILES {
+    for filename in BOOTSTRAP_FILES {
         let path = data_dir.join(filename);
         if let Ok(content) = std::fs::read_to_string(&path) {
             let trimmed = content.trim();
@@ -341,7 +332,6 @@ impl Executable for Command {
         match self {
             Self::HostPatch(cmd) => cmd.execute(),
             Self::Account(cmd) => cmd.execute(),
-            Self::Acp(cmd) => cmd.execute(),
             Self::Admin(cmd) => cmd.execute(),
             Self::Auth(cmd) => cmd.execute(),
             Self::Channels(cmd) => cmd.execute(),

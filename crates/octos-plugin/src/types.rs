@@ -8,14 +8,9 @@ use crate::manifest::PluginManifest;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginOrigin {
-    /// Per-profile plugin directory (`<data_dir>/plugins/`).
-    Profile,
-    /// User-installed (`~/.octos/plugins/`).
+    /// User-installed (`~/.octos/plugins/` and per-profile plugin dirs; the
+    /// loader tags every discovery root with this origin today).
     User,
-    /// Bundled into the binary.
-    Bundled,
-    /// Legacy app-skills directory (`~/.octos/skills/`).
-    Legacy,
 }
 
 /// Whether a plugin is available to be loaded.

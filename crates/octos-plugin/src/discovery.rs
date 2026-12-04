@@ -37,25 +37,16 @@ pub struct PluginDiscoveryError {
     pub message: String,
 }
 
-/// Discover plugins from a list of sources.
+/// Discover plugins from a list of sources, retaining manifest rejections
+/// for strict callers.
 ///
 /// Sources are listed in priority order (highest first). If the same plugin
-/// `id` appears in multiple sources, the first occurrence wins.
+/// `id` appears in multiple sources, the first occurrence wins. Hosts that
+/// rebuild an already-published runtime can use the `errors` field to reject
+/// a partial replacement rather than silently publishing it.
 ///
 /// `extra_env` contains additional environment variables (e.g. from profile
 /// config) that should be considered when checking `requires.env`.
-pub fn discover_plugins(
-    sources: &[PluginSource],
-    extra_env: &HashMap<String, String>,
-) -> Vec<DiscoveredPlugin> {
-    discover_plugins_with_errors(sources, extra_env).plugins
-}
-
-/// Discover plugins while retaining manifest rejections for strict callers.
-///
-/// The legacy [`discover_plugins`] API continues to expose only accepted
-/// plugins. Hosts that rebuild an already-published runtime can use this
-/// result to reject a partial replacement rather than silently publishing it.
 pub fn discover_plugins_with_errors(
     sources: &[PluginSource],
     extra_env: &HashMap<String, String>,

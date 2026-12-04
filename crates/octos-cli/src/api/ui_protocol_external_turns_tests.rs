@@ -8,7 +8,6 @@ use super::*;
 /// was offered.
 pub(crate) struct ScriptedLlm {
     pub(crate) prompts: StdMutex<Vec<String>>,
-    tools: StdMutex<Vec<String>>,
     pub(crate) release: tokio::sync::Semaphore,
 }
 
@@ -17,7 +16,7 @@ impl octos_llm::LlmProvider for ScriptedLlm {
     async fn chat(
         &self,
         messages: &[Message],
-        tools: &[octos_llm::ToolSpec],
+        _tools: &[octos_llm::ToolSpec],
         _config: &octos_llm::ChatConfig,
     ) -> eyre::Result<octos_llm::ChatResponse> {
         let prompt = messages
@@ -26,7 +25,6 @@ impl octos_llm::LlmProvider for ScriptedLlm {
             .map(|m| m.content.clone())
             .unwrap_or_default();
         self.prompts.lock().unwrap().push(prompt.clone());
-        (self.tools.lock().unwrap()).extend(tools.iter().map(|tool| tool.name.clone()));
         if prompt.contains("hold") {
             self.release.acquire().await.unwrap().forget();
         }
@@ -43,7 +41,6 @@ impl octos_llm::LlmProvider for ScriptedLlm {
 pub(crate) fn scripted() -> Arc<ScriptedLlm> {
     Arc::new(ScriptedLlm {
         prompts: StdMutex::default(),
-        tools: StdMutex::default(),
         release: tokio::sync::Semaphore::new(0),
     })
 }

@@ -58,8 +58,6 @@ pub struct SkillInfo {
 /// Earlier directories take priority over later ones for skills with the same name.
 pub struct SkillsLoader {
     skills_dirs: Vec<PathBuf>,
-    // Packaged defaults stay below every user / explicitly added directory.
-    bundled_resources_dir: PathBuf,
     /// Optional skill-selection filter (skill layering v1). `None` ⇒ no
     /// filtering: every discovered skill is listed / loadable exactly as
     /// before this feature existed (backwards-compatible).
@@ -86,7 +84,6 @@ impl SkillsLoader {
         }
         Self {
             skills_dirs,
-            bundled_resources_dir,
             filter: None,
         }
     }
@@ -99,36 +96,11 @@ impl SkillsLoader {
         self
     }
 
-    /// Attach a skill-selection filter in place.
-    pub fn set_skill_filter(&mut self, filter: Option<SkillFilter>) {
-        self.filter = filter;
-    }
-
     /// True when `name` is permitted by the active filter (or no filter).
     fn skill_allowed(&self, name: &str) -> bool {
         self.filter
             .as_ref()
             .is_none_or(|filter| filter.allows(name))
-    }
-
-    /// Add an additional skills directory (appends `/skills` to the given dir).
-    /// Skills from earlier-added directories take priority over later ones.
-    pub fn add_skills_dir(&mut self, dir: impl AsRef<Path>) {
-        self.add_skills_path(dir.as_ref().join("skills"));
-    }
-
-    /// Add a raw skills directory path (no `/skills` suffix appended).
-    /// Used for layered dirs like `platform-skills/` and `bundled-app-skills/`.
-    pub fn add_skills_path(&mut self, path: impl AsRef<Path>) {
-        let path = path.as_ref().to_path_buf();
-        if !self.skills_dirs.contains(&path) {
-            let defaults = self
-                .skills_dirs
-                .iter()
-                .position(|p| p == &self.bundled_resources_dir)
-                .unwrap_or(self.skills_dirs.len());
-            self.skills_dirs.insert(defaults, path);
-        }
     }
 
     /// List all skills (built-in system skills + installed workspace skills).

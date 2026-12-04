@@ -12,9 +12,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::vision;
 
-use crate::cache_manifest::{
-    PromptCacheInputManifest, prompt_cache_features_enabled, without_cache_markers,
-};
+use crate::cache_manifest::prompt_cache_features_enabled;
 use crate::config::ChatConfig;
 use crate::config::ReasoningEffort;
 use crate::provider::{LlmProvider, endpoint_label_from_base_url};
@@ -257,68 +255,6 @@ impl AnthropicProvider {
         }
     }
 
-    fn prompt_cache_input_manifest(
-        &self,
-        request: &AnthropicRequest<'_>,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let normalized = without_cache_markers(
-            serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({})),
-        );
-        let mut stable = Vec::new();
-        if let Some(system) = normalized.get("system") {
-            stable.push(("system".to_owned(), system.clone()));
-        }
-        if let Some(tools) = normalized.get("tools").and_then(|value| value.as_array()) {
-            stable.extend(
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tool)| (format!("tool:{index}"), tool.clone())),
-            );
-        }
-        for key in [
-            "thinking",
-            "output_config",
-            "context_management",
-            "tool_choice",
-        ] {
-            if let Some(value) = normalized.get(key) {
-                stable.push((format!("config:{key}"), value.clone()));
-            }
-        }
-        let conversation = normalized
-            .get("messages")
-            .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(index, message)| {
-                let role = message
-                    .get("role")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("unknown");
-                (format!("message:{index}:{role}"), message.clone())
-            })
-            .collect();
-        PromptCacheInputManifest::from_normalized_segments(
-            self.provider_label.clone(),
-            self.model.clone(),
-            config
-                .prompt_cache_context
-                .as_ref()
-                .map(|context| context.epoch_id.as_str()),
-            stable,
-            conversation,
-        )
-    }
-
-    fn trace_prompt_cache_input(&self, request: &AnthropicRequest<'_>, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest(request, config).trace();
-        }
-    }
-
     /// Resolve the request's sampling fields (`temperature`, `top_p`,
     /// `top_k`) from the config, **model-capability-aware** (#2172 — before
     /// this, the whole Anthropic protocol path silently ignored both knobs;
@@ -457,7 +393,6 @@ impl LlmProvider for AnthropicProvider {
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
         let request = self.build_request(messages, tools, config);
-        self.trace_prompt_cache_input(&request, config);
 
         let response = self
             .client
@@ -507,7 +442,6 @@ impl LlmProvider for AnthropicProvider {
         config: &ChatConfig,
     ) -> Result<ChatStream> {
         let request = self.build_request(messages, tools, config);
-        self.trace_prompt_cache_input(&request, config);
 
         let mut body = serde_json::to_value(&request).wrap_err_with(|| {
             self.operational_message(crate::provider::OperationalStage::SerializeRequest)

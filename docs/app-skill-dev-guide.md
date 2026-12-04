@@ -1002,7 +1002,6 @@ For skill authors with existing skills, here's what to align with as of 2026-05-
 - **Plugin SDK protocol:** [`crates/octos-plugin/docs/protocol-v2.md`](../crates/octos-plugin/docs/protocol-v2.md).
 - **Compatibility contract:** [`docs/OCTOS_HARNESS_SKILL_COMPAT.md`](./OCTOS_HARNESS_SKILL_COMPAT.md) — the productization boundary every third-party skill must uphold.
 - **Fleet deploy runbook:** [`docs/SKILL_DEPLOYMENT.md`](./SKILL_DEPLOYMENT.md).
-- **Worked examples that already conform:** the four `crates/app-skills/harness-starter-*/` templates (audio / coding / generic / report). Their manifests demonstrate `spawn_only` + `concurrency_class` and they intentionally ship without skill-internal validators.
 - **Real spawn-only contracts in production:** see `WorkspacePolicy::for_session()` entries for `fm_tts`, `podcast_generate`, `voice_synthesize`, `fm_voice_save`, `mofa_slides`, `mofa_cards`, `mofa_comic`, `mofa_infographic`, `mofa_publish`, `manage_skills`, `synthesize_research`, `deep_search` (`workspace_policy.rs:692-1087`).
 
 ---
@@ -1217,16 +1216,6 @@ Skills don't need to provide tools. Valid combinations:
 
 ## Examples
 
-### Example 1: Clock (Local, No Network)
-
-```
-crates/app-skills/time/
-├── Cargo.toml          # chrono, chrono-tz, serde, serde_json
-├── manifest.json       # 1 tool: get_time, timeout_secs: 5
-├── SKILL.md            # Triggers: time, clock
-└── src/main.rs         # System clock + timezone formatting
-```
-
 ### Example 2: Weather (Network API)
 
 ```
@@ -1235,16 +1224,6 @@ crates/app-skills/weather/
 ├── manifest.json       # 2 tools: get_weather, get_forecast, timeout_secs: 15
 ├── SKILL.md            # Triggers: weather, forecast
 └── src/main.rs         # Geocode city → Open-Meteo API
-```
-
-### Example 3: Email (Environment Credentials)
-
-```
-crates/app-skills/send-email/
-├── Cargo.toml          # lettre, serde, serde_json
-├── manifest.json       # 1 tool: send_email
-├── SKILL.md            # requires_env: SMTP_HOST,SMTP_USERNAME,SMTP_PASSWORD
-└── src/main.rs         # SMTP with credential validation
 ```
 
 ### Example 4: Deep Search (Protocol v2 + Synthesis)
@@ -1259,19 +1238,6 @@ crates/app-skills/deep-search/
 ```
 
 Demonstrates the full v2 protocol: structured stderr events, host-injected synthesis LLM config, spawn_only background execution, and contract tests under `crates/octos-plugin/tests/lifecycle_sandbox.rs`.
-
-### Example 5: Harness Starters (Templates to Copy)
-
-The four `crates/app-skills/harness-starter-*` crates are working examples of harnessed skills you can copy and adapt:
-
-- `harness-starter-generic` — minimal echo-style harness for any text task
-- `harness-starter-coding` — code-task harness with worktree integration
-- `harness-starter-report` — report-generation harness with artifact production
-- `harness-starter-audio` — audio-task harness with attachment validation (header + silence + duration)
-
-Their `SKILL.md` says "Replace with a real ... when adapting the starter." Use them as the structural starting point — they include the manifest fields, contract tests, and event-emission scaffolding for v2.
-
----
 
 ## Checklists
 

@@ -679,7 +679,16 @@ async fn install_ominix_binary(
     let (archive_name, expected_sha) = select_release_archive(&checksums)
         .ok_or_else(|| "checksums.txt did not list a darwin-aarch64 OMiniX archive".to_string())?;
     let archive_url = format!("{base_url}/{archive_name}");
-    let archive_bytes = fetch_bytes(client, &archive_url, INSTALL_DOWNLOAD_TIMEOUT).await?;
+    let archive_bytes = client
+        .get(&archive_url)
+        .timeout(INSTALL_DOWNLOAD_TIMEOUT)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("failed to download {archive_url}: {e}"))?
+        .bytes()
+        .await
+        .map_err(|e| format!("failed to read {archive_url}: {e}"))?;
     actions.push(format!("downloaded {archive_url}"));
 
     verify_sha256(&archive_bytes, &expected_sha)?;
@@ -701,31 +710,11 @@ async fn fetch_text(
         .timeout(timeout)
         .send()
         .await
-        .map_err(|e| format!("failed to download {url}: {e}"))?
-        .error_for_status()
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("failed to download {url}: {e}"))?
         .text()
         .await
         .map_err(|e| format!("failed to read {url}: {e}"))
-}
-
-async fn fetch_bytes(
-    client: &reqwest::Client,
-    url: &str,
-    timeout: Duration,
-) -> Result<Vec<u8>, String> {
-    let bytes = client
-        .get(url)
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(|e| format!("failed to download {url}: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("failed to download {url}: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("failed to read {url}: {e}"))?;
-    Ok(bytes.to_vec())
 }
 
 fn select_release_archive(checksums: &str) -> Option<(String, String)> {
@@ -807,21 +796,21 @@ async fn service_action_with_config(
     }
 
     match action {
-        ServiceAction::Start => {
-            bootstrap(config).await?;
-            kickstart().await?;
-            actions.push("started launchd service".to_string());
-        }
         ServiceAction::Stop => {
             bootout(config).await;
             actions.push("stopped launchd service".to_string());
         }
-        ServiceAction::Restart => {
-            bootout(config).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        ServiceAction::Start | ServiceAction::Restart => {
+            let message = if matches!(action, ServiceAction::Restart) {
+                bootout(config).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                "restarted launchd service"
+            } else {
+                "started launchd service"
+            };
             bootstrap(config).await?;
             kickstart().await?;
-            actions.push("restarted launchd service".to_string());
+            actions.push(message.to_string());
         }
     }
 

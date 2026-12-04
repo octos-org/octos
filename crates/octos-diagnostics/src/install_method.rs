@@ -5,10 +5,7 @@
 //! rather than being hardcoded. The path classifier ([`classify_path`]) stays
 //! pure/testable; [`detect`] wires it to the live host.
 //!
-//! Stage 1 is dependency-light: the cargo-dist install-receipt probe is a
-//! Stage-3 stub that always returns "no receipt", so `detect` classifies via
-//! path heuristics + env. When the `update` engine lands (Stage 3) this is the
-//! one seam that flips to an axoupdater receipt check.
+//! Live detection uses path heuristics and environment variables.
 
 use std::path::{Path, PathBuf};
 
@@ -83,9 +80,7 @@ impl InstallMethod {
             InstallMethod::CargoGit => Some(format!(
                 "cargo install --git {} {} --force",
                 spec.github_url(),
-                spec.cargo_install
-                    .clone()
-                    .unwrap_or_else(|| spec.binary_name.clone())
+                spec.cargo_install.as_deref().unwrap_or(&spec.binary_name)
             )),
             // No package manager owns the binary; suggest the one-line installer.
             InstallMethod::Unknown => Some(self.installer_hint(spec)),
@@ -94,10 +89,7 @@ impl InstallMethod {
 
     /// The one-line cargo-dist installer command for this product.
     fn installer_hint(&self, spec: &ProductSpec) -> String {
-        let app = spec
-            .cargo_dist_app
-            .clone()
-            .unwrap_or_else(|| spec.binary_name.clone());
+        let app = spec.cargo_dist_app.as_deref().unwrap_or(&spec.binary_name);
         format!(
             "curl --proto '=https' --tlsv1.2 -LsSf \
 {}/releases/latest/download/{app}-installer.sh | sh",
@@ -189,18 +181,7 @@ pub fn classify_path(input: &PathClassifierInput) -> InstallMethod {
 
 /// Returns true when `ancestor` is a component-wise path prefix of `path`.
 fn is_ancestor(ancestor: &Path, path: &Path) -> bool {
-    if ancestor.as_os_str().is_empty() {
-        return false;
-    }
-    let mut a = ancestor.components();
-    let mut p = path.components();
-    loop {
-        match (a.next(), p.next()) {
-            (Some(ac), Some(pc)) if ac == pc => continue,
-            (Some(_), _) => return false, // ancestor longer / diverged
-            (None, _) => return true,     // ancestor fully consumed → prefix
-        }
-    }
+    !ancestor.as_os_str().is_empty() && path.starts_with(ancestor)
 }
 
 /// Whether any path component equals `segment`.
@@ -220,24 +201,9 @@ fn path_has_segments(path: &Path, segments: &[&str]) -> bool {
         .any(|w| w.iter().zip(segments).all(|(a, b)| a == b))
 }
 
-/// Detect the install method for `spec` against the live host.
-///
-/// Stage 1: the cargo-dist receipt probe is a stub (always "absent"), so this
-/// classifies via [`classify_path`] over `current_exe()` + best-effort
-/// package-manager prefix resolution. Stage 3 flips [`receipt_for_this_executable`]
-/// to a real axoupdater receipt check behind an `update` feature.
+/// Detect the install method using [`classify_path`] and live package-manager prefixes.
 pub fn detect(spec: &ProductSpec) -> InstallMethod {
-    if receipt_for_this_executable(spec) {
-        return InstallMethod::CargoDistInstaller;
-    }
     classify_path(&live_classifier_input(spec))
-}
-
-/// Stage-1 stub: there is no axoupdater receipt to load without the (Stage-3)
-/// `update` feature, so path heuristics decide. Kept as a named seam so Stage 3
-/// only has to change this function.
-fn receipt_for_this_executable(_spec: &ProductSpec) -> bool {
-    false
 }
 
 /// Assemble the live classifier input from `current_exe()` + best-effort

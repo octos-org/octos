@@ -218,5 +218,7 @@ fn parse_requested_grant(value: Option<&Value>) -> WorkerGrant {
         // per-path fence. The request is advisory anyway — the keeper decides.
         write_paths: None,
         create_only: false,
+        // Escalation requests never opt into host registry secrets implicitly.
+        cargo_registry_credentials: false,
     }
 }

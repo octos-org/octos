@@ -1,5 +1,9 @@
 //! OpenAI (GPT) provider implementation.
 
+mod billing;
+pub use billing::{OpenAiBilling, has_turn_billing, with_turn_billing};
+pub(crate) use billing::{billing_origin, without_turn_billing};
+
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use futures::StreamExt;
@@ -12,9 +16,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::vision;
 
-use crate::cache_manifest::{
-    PromptCacheInputManifest, prompt_cache_features_enabled, without_cache_markers,
-};
+use crate::cache_manifest::prompt_cache_features_enabled;
 use crate::config::ChatConfig;
 use crate::provider::{LlmProvider, endpoint_label_from_base_url};
 use crate::sse::SseEvent;
@@ -263,7 +265,10 @@ fn tool_call_arguments_to_wire(arguments: &serde_json::Value) -> String {
 }
 
 /// OpenAI GPT provider.
+#[derive(Clone)]
 pub struct OpenAIProvider {
+    billing: Option<billing::Billing>,
+    connect_timeout_secs: u64,
     client: Client,
     /// Separate client for streaming requests, built without a total request
     /// timeout so a healthy long generation is never cut off mid-stream. See
@@ -305,6 +310,8 @@ impl OpenAIProvider {
         let model = model.into();
         let hints = ModelHints::detect(&model);
         Self {
+            billing: None,
+            connect_timeout_secs: crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
             client: crate::provider::build_http_client(
                 crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
                 crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
@@ -414,6 +421,10 @@ impl OpenAIProvider {
     /// it never takes a total timeout, so a long streamed generation is not
     /// capped regardless of this value.
     pub fn with_http_timeout(mut self, timeout_secs: u64, connect_timeout_secs: u64) -> Self {
+        self.connect_timeout_secs = connect_timeout_secs;
+        if let Some(billing) = &mut self.billing {
+            billing.set_connect_timeout(connect_timeout_secs);
+        }
         self.client = crate::provider::build_http_client(timeout_secs, connect_timeout_secs);
         self.stream_client = crate::provider::build_streaming_http_client(connect_timeout_secs);
         self
@@ -430,8 +441,12 @@ impl OpenAIProvider {
     /// POST a non-streaming chat request. Factored so the graceful
     /// image-modality fallback can re-send a rebuilt (text-only) request
     /// without duplicating the wire setup.
-    async fn post_chat(&self, request: &OpenAIRequest<'_>) -> Result<reqwest::Response> {
-        self.client
+    async fn post_chat(
+        &self,
+        request: &OpenAIRequest<'_>,
+    ) -> Result<(reqwest::Response, Option<billing::Attempt>)> {
+        let builder = self
+            .client
             .post(format!("{}/chat/completions", self.base_url))
             .header(
                 "Authorization",
@@ -441,23 +456,16 @@ impl OpenAIProvider {
             .timeout(std::time::Duration::from_secs(
                 crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
             ))
-            .json(request)
-            .send()
-            .await
-            .inspect_err(|error| crate::provider::log_android_transport_failure(error, false))
-            .wrap_err_with(|| {
-                crate::provider::transport_error_message(
-                    false,
-                    &self.provider_label,
-                    &self.model,
-                    crate::provider::ApiStyle::OpenAiChatCompletions,
-                )
-            })
+            .json(request);
+        self.send_chat(builder, false).await
     }
 
     /// POST a streaming chat request (adds `stream` + `stream_options`).
     /// Factored for the same image-modality fallback as [`Self::post_chat`].
-    async fn post_chat_stream(&self, request: &OpenAIRequest<'_>) -> Result<reqwest::Response> {
+    async fn post_chat_stream(
+        &self,
+        request: &OpenAIRequest<'_>,
+    ) -> Result<(reqwest::Response, Option<billing::Attempt>)> {
         let mut body = serde_json::to_value(request).wrap_err_with(|| {
             self.operational_message(crate::provider::OperationalStage::SerializeRequest)
         })?;
@@ -474,25 +482,16 @@ impl OpenAIProvider {
         // Stream client: no total timeout, so a long healthy generation is not
         // cut off. Stalls are bounded by the client's per-read timeout and the
         // agent's stream-timeout guards (see build_streaming_http_client).
-        self.stream_client
+        let builder = self
+            .stream_client
             .post(format!("{}/chat/completions", self.base_url))
             .header(
                 "Authorization",
                 format!("Bearer {}", self.api_key.expose_secret()),
             )
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .inspect_err(|error| crate::provider::log_android_transport_failure(error, true))
-            .wrap_err_with(|| {
-                crate::provider::transport_error_message(
-                    true,
-                    &self.provider_label,
-                    &self.model,
-                    crate::provider::ApiStyle::OpenAiChatCompletions,
-                )
-            })
+            .json(&body);
+        self.send_chat(builder, true).await
     }
 
     /// Lane-attributed wording for operational failures (see
@@ -818,16 +817,19 @@ impl OpenAIProvider {
                 _ => (None, None),
             };
 
+        let max_tokens = config.max_tokens.or_else(|| {
+            billing::has_turn_billing().then(|| crate::context::max_output_tokens(&self.model))
+        });
         OpenAIRequest {
             model: &self.model,
             messages: openai_messages,
             max_tokens: if self.hints.uses_completion_tokens {
                 None
             } else {
-                config.max_tokens
+                max_tokens
             },
             max_completion_tokens: if self.hints.uses_completion_tokens {
-                config.max_tokens.or(Some(4096))
+                max_tokens.or(Some(4096))
             } else {
                 None
             },
@@ -867,60 +869,6 @@ impl OpenAIProvider {
             tool_choice: config.tool_choice.openai_chat_wire(!tools.is_empty()),
         }
     }
-
-    fn prompt_cache_input_manifest(
-        &self,
-        request: &OpenAIRequest<'_>,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let normalized = without_cache_markers(
-            serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({})),
-        );
-        let mut stable = Vec::new();
-        let mut conversation = Vec::new();
-        if let Some(messages) = normalized
-            .get("messages")
-            .and_then(|value| value.as_array())
-        {
-            for (index, message) in messages.iter().enumerate() {
-                let role = message
-                    .get("role")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("unknown");
-                let segment = (format!("message:{index}:{role}"), message.clone());
-                if role == "system" || role == "developer" {
-                    stable.push(segment);
-                } else {
-                    conversation.push(segment);
-                }
-            }
-        }
-        if let Some(tools) = normalized.get("tools").and_then(|value| value.as_array()) {
-            stable.extend(
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tool)| (format!("tool:{index}"), tool.clone())),
-            );
-        }
-        let metadata = self.provider_metadata();
-        PromptCacheInputManifest::from_normalized_segments(
-            metadata.provider,
-            metadata.model,
-            config
-                .prompt_cache_context
-                .as_ref()
-                .map(|context| context.epoch_id.as_str()),
-            stable,
-            conversation,
-        )
-    }
-
-    fn trace_prompt_cache_input(&self, request: &OpenAIRequest<'_>, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest(request, config).trace();
-        }
-    }
 }
 
 /// Request keys octos sets via dedicated `OpenAIRequest` fields; if an operator
@@ -951,8 +899,7 @@ impl LlmProvider for OpenAIProvider {
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
         let request = self.build_request(messages, tools, config, false);
-        self.trace_prompt_cache_input(&request, config);
-        let mut response = self.post_chat(&request).await?;
+        let (mut response, mut attempt) = self.post_chat(&request).await?;
 
         // Graceful image-modality fallback: a vision-capable model behind a
         // proxy that rejects `image_url` parts (or a genuinely text-only
@@ -997,8 +944,7 @@ impl LlmProvider for OpenAIProvider {
             };
             match retry {
                 Some(retry) => {
-                    self.trace_prompt_cache_input(&retry, config);
-                    response = self.post_chat(&retry).await?;
+                    (response, attempt) = self.post_chat(&retry).await?;
                 }
                 None => {
                     let body = unretried_body(keeps_images, &body);
@@ -1039,9 +985,7 @@ impl LlmProvider for OpenAIProvider {
             .into());
         }
 
-        let api_response: OpenAIResponse = response.json().await.wrap_err_with(|| {
-            self.operational_message(crate::provider::OperationalStage::ParseResponse)
-        })?;
+        let api_response = self.decode_chat_response(response, attempt).await?;
 
         let choice = api_response.choices.into_iter().next().ok_or_else(|| {
             eyre::Report::msg(
@@ -1162,8 +1106,7 @@ impl LlmProvider for OpenAIProvider {
         config: &ChatConfig,
     ) -> Result<ChatStream> {
         let request = self.build_request(messages, tools, config, false);
-        self.trace_prompt_cache_input(&request, config);
-        let mut response = self.post_chat_stream(&request).await?;
+        let (mut response, mut attempt) = self.post_chat_stream(&request).await?;
 
         // Graceful image-modality fallback (see `chat()`): retry once
         // text-only if the endpoint rejected the image content parts.
@@ -1199,8 +1142,7 @@ impl LlmProvider for OpenAIProvider {
                 None
             };
             if let Some(retry) = retry {
-                self.trace_prompt_cache_input(&retry, config);
-                response = self.post_chat_stream(&retry).await?;
+                (response, attempt) = self.post_chat_stream(&retry).await?;
             } else {
                 let body = unretried_body(keeps_images, &text);
                 return Err(crate::error::LlmError::from_status_with_label(
@@ -1229,6 +1171,9 @@ impl LlmProvider for OpenAIProvider {
         }
 
         let sse_stream = crate::sse::parse_sse_response(response);
+        if let Some(attempt) = attempt {
+            return Ok(attempt.stream(sse_stream));
+        }
         let event_stream =
             sse_stream.flat_map(|event| futures::stream::iter(parse_openai_sse_events(&event)));
 
@@ -1451,7 +1396,7 @@ fn unretried_body(keeps_images: bool, body: &str) -> String {
 }
 
 /// Leads the error of a request refused for an image its task requires.
-pub const REQUIRED_IMAGE_REFUSED: &str = "required image not delivered: the endpoint refuses \
+pub(crate) const REQUIRED_IMAGE_REFUSED: &str = "required image not delivered: the endpoint refuses \
     image input, and the request was not sent again without it.";
 
 /// Whether the request carries at least one user-uploaded image we would have
@@ -1776,6 +1721,13 @@ struct PromptTokensDetails {
 // --- Streaming SSE helpers (shared with OpenRouter) ---
 
 pub(crate) fn parse_openai_sse_events(event: &SseEvent) -> Vec<StreamEvent> {
+    parse_openai_sse_with_usage(event, None)
+}
+
+fn parse_openai_sse_with_usage(
+    event: &SseEvent,
+    final_usage: Option<(&mut Option<serde_json::Value>, bool)>,
+) -> Vec<StreamEvent> {
     if event.data == "[DONE]" {
         return vec![];
     }
@@ -1794,7 +1746,7 @@ pub(crate) fn parse_openai_sse_events(event: &SseEvent) -> Vec<StreamEvent> {
         return vec![StreamEvent::Error(msg)];
     }
 
-    let data: serde_json::Value = match serde_json::from_str(&event.data) {
+    let mut data: serde_json::Value = match serde_json::from_str(&event.data) {
         Ok(v) => v,
         Err(e) => {
             return vec![StreamEvent::Error(format!(
@@ -1880,6 +1832,18 @@ pub(crate) fn parse_openai_sse_events(event: &SseEvent) -> Vec<StreamEvent> {
             cache_write_tokens: cache_write,
             ..Default::default()
         }));
+    }
+
+    if let Some((slot, finished)) = final_usage
+        && data["usage"].is_object()
+        && data["choices"].as_array().is_some_and(|choices| {
+            (finished && choices.is_empty())
+                || choices
+                    .iter()
+                    .any(|choice| choice["finish_reason"].is_string())
+        })
+    {
+        *slot = Some(data["usage"].take());
     }
 
     events
