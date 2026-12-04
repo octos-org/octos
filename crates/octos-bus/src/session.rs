@@ -17,6 +17,9 @@ use tracing::{debug, warn};
 pub mod delivery;
 #[path = "session_lifecycle.rs"]
 mod lifecycle;
+#[path = "session_listing.rs"]
+mod listing;
+pub use listing::SessionTitleMetaRow;
 #[path = "session_mutations.rs"]
 mod mutations;
 #[path = "session_snapshot.rs"]
@@ -1415,6 +1418,14 @@ fn inherited_media_grants(
     grants
 }
 
+/// The parent incarnation stays on disk. Clients receive only the public origin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct StoredForkOrigin {
+    #[serde(flatten)]
+    origin: octos_core::ui_protocol::SessionForkOrigin,
+    parent_created_at: DateTime<Utc>,
+}
+
 /// Metadata stored as the first line of each JSONL session file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionMeta {
@@ -1424,6 +1435,8 @@ struct SessionMeta {
     session_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_origin: Option<StoredForkOrigin>,
     /// Topic name for multi-session support (e.g. "research", "code").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     topic: Option<String>,
@@ -1476,6 +1489,7 @@ impl SessionMeta {
             schema_version: CURRENT_SESSION_SCHEMA,
             session_key: key.0.clone(),
             parent_key: None,
+            fork_origin: None,
             topic: key.topic().map(str::to_owned),
             summary: None,
             title: None,
@@ -1498,6 +1512,7 @@ pub struct Session {
     pub key: SessionKey,
     /// Parent session key if this session was forked.
     pub parent_key: Option<SessionKey>,
+    fork_origin: Option<StoredForkOrigin>,
     /// Topic name for multi-session support.
     pub topic: Option<String>,
     /// Short summary of the session content.
@@ -1554,6 +1569,7 @@ impl Session {
         Self {
             key,
             parent_key: None,
+            fork_origin: None,
             topic,
             summary: None,
             title: None,
@@ -1827,154 +1843,6 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-/// One row of the title/recency session listing:
-/// `(session_key, message_count, title, updated_at, last_prompt, work_mode)`.
-/// `title` and `updated_at` are `None` for legacy files that pre-date those meta
-/// fields (with `updated_at` falling back to the JSONL mtime when available);
-/// `work_mode` is the raw stored [`Session::work_mode`].
-pub(crate) type SessionTitleMetaRow = (
-    String,
-    usize,
-    Option<String>,
-    Option<DateTime<Utc>>,
-    Option<String>,
-    Option<String>,
-);
-
-/// Byte budget for the `last_prompt` preview surfaced on `session/list`.
-/// UTF-8 safe truncation (see [`last_user_prompt_from_jsonl`]) keeps this a
-/// soft ~100-character cap; multibyte scripts yield fewer characters.
-const LAST_PROMPT_PREVIEW_BYTES: usize = 100;
-
-/// A cached listing row for one session file, validated by the file's
-/// `(len, modified)` pair. Every in-process mutation — message append, seal
-/// roll, meta rewrite, delete — changes at least one of the two, so an entry
-/// matching both is the same content and the walk skips its reads. An
-/// EXTERNAL writer that restores files while preserving mtimes (`rsync -a`,
-/// `cp -p`) can keep a restored file matching a stale entry until its next
-/// real write — accepted, since no in-process signal exists for that case
-/// and the write heals it (#2392: a listing runs under the manager lock, so
-/// repeating a full meta + tail + row-count read of every active file on
-/// each poll held that lock for the whole scan).
-#[derive(Clone)]
-struct CachedListingRow {
-    len: u64,
-    modified: std::time::SystemTime,
-    row: SessionTitleMetaRow,
-}
-
-/// Process-wide listing row cache, keyed by file path. Held off the manager
-/// so the per-request managers of the profile-scoped listing paths share one
-/// warm map with the process-wide store. Each walk merges its rows under the
-/// walk's own root and drops the entries it no longer saw, so rows for
-/// deleted files disappear without a separate eviction policy while other
-/// roots' warm rows survive the walk.
-fn listing_row_cache()
--> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CachedListingRow>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<PathBuf, CachedListingRow>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
-
-/// Extract the text of the MOST RECENT user message from an already-loaded
-/// session JSONL transcript, truncated to [`LAST_PROMPT_PREVIEW_BYTES`].
-///
-/// Cheap by construction: the listing walk already loads the whole file into
-/// memory to parse the first (`SessionMeta`) line, so this reuses that same
-/// `content` string and adds no extra I/O. It scans lines from the tail and
-/// returns the first that decodes as a [`Message`] with `role == User`, so a
-/// typical transcript only decodes the trailing assistant/tool reply plus the
-/// last user line before short-circuiting. Control records (rollback markers)
-/// and the leading meta line never decode as a user `Message`, so they are
-/// skipped implicitly. Returns `None` when the session has no user message.
-///
-/// Honors `/rewind`: a rolled-back session keeps its dropped rows on disk
-/// (removed only by [`fold_session_timeline`] at load), so previewing the raw
-/// last line could show a prompt hydrate no longer shows (codex P2). When a
-/// rollback marker is present the timeline is folded first; the common
-/// (unrewound) case stays a cheap O(tail) reverse scan.
-/// [`last_user_prompt_from_jsonl`] over a file, reading its last 256 KiB
-/// first. The whole file is read only when that tail yields nothing — no user
-/// row in it, or a rollback marker there that dropped every user row the tail
-/// held (a marker only ever trims rows BEFORE it, so a user row found after
-/// one is final).
-fn last_user_prompt_from_file(path: &Path) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    const TAIL_BYTES: u64 = 256 * 1024;
-    let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    if len > TAIL_BYTES {
-        file.seek(SeekFrom::Start(len - TAIL_BYTES)).ok()?;
-        let mut tail = Vec::with_capacity(TAIL_BYTES as usize);
-        file.read_to_end(&mut tail).ok()?;
-        // Skip the line the seek landed inside; this also lands on a UTF-8
-        // boundary, since '\n' never occurs inside a multi-byte sequence.
-        let start = tail
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(tail.len(), |i| i + 1);
-        if let Ok(tail) = std::str::from_utf8(&tail[start..])
-            && let Some(prompt) = last_user_prompt_from_jsonl(tail)
-        {
-            return Some(prompt);
-        }
-        file.seek(SeekFrom::Start(0)).ok()?;
-    }
-    let mut content = String::new();
-    file.read_to_string(&mut content).ok()?;
-    last_user_prompt_from_jsonl(&content)
-}
-
-fn last_user_prompt_from_jsonl(content: &str) -> Option<String> {
-    // The rollback control record serializes as `{"kind":"rollback",…}`.
-    if content.contains("\"rollback\"") {
-        return assemble_session_messages(content.lines())
-            .iter()
-            .rev()
-            .find(|message| {
-                matches!(message.role, MessageRole::User) && !is_peer_message_record(message)
-            })
-            .and_then(|message| last_prompt_preview(&message.content));
-    }
-    for line in content.lines().rev() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // Cheap pre-filter: a serialized user `Message` always contains the
-        // `"role":"user"` token (role is the first field, lowercase-renamed).
-        // This lets us skip full JSON decode of large assistant/tool blobs.
-        if !line.contains("\"role\":\"user\"") {
-            continue;
-        }
-        if let Ok(message) = serde_json::from_str::<Message>(line) {
-            if matches!(message.role, MessageRole::User) && !is_peer_message_record(&message) {
-                if let Some(preview) = last_prompt_preview(&message.content) {
-                    return Some(preview);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Content-part-unwrapped, trimmed, byte-truncated preview of a user message's
-/// content, or `None` when it is empty. `[{"type":"text","text":"…"}]` content
-/// parts (codex P2) surface their inner text, never the raw JSON wrapper.
-fn last_prompt_preview(content: &str) -> Option<String> {
-    let text = content_display_text(content);
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    Some(octos_core::truncated_utf8(
-        text,
-        LAST_PROMPT_PREVIEW_BYTES,
-        "…",
-    ))
-}
-
 /// Manages sessions with in-memory LRU cache and JSONL disk persistence.
 ///
 /// Uses `lru::LruCache` for O(1) get/put with automatic eviction of the
@@ -2058,229 +1926,6 @@ impl SessionManager {
     /// `/api/sessions/{id}/messages`.
     pub fn list_top_level_sessions(&self) -> Vec<(String, usize)> {
         self.list_sessions_inner(true)
-    }
-
-    /// Like [`Self::list_top_level_sessions_with_title`] but also returns each
-    /// session's recency timestamp and a preview of its most recent user
-    /// prompt:
-    /// - `updated_at`: `SessionMeta.updated_at`, or the JSONL file's mtime when
-    ///   the meta line is missing/unparseable (the LATER of the two when both
-    ///   exist), or `None` when neither is available. Backs the `updated_at`
-    ///   field on the WS `session/list` RPC so clients can sort by recency.
-    /// - `last_prompt`: the truncated text of the session's most recent
-    ///   user-role message (see [`last_user_prompt_from_jsonl`]), or `None`
-    ///   when the session has no user message. Backs the `last_prompt` field on
-    ///   `session/list` so the `/resume` picker can preview each session.
-    pub fn list_top_level_sessions_with_meta(&self) -> Vec<SessionTitleMetaRow> {
-        self.list_sessions_inner_with_title(true)
-    }
-
-    /// Enumerate top-level history without opening a writer or creating a store.
-    /// Reads both `sessions/` and `users/*/sessions/`, including stores where
-    /// only the per-user layout exists. A missing store yields an empty list.
-    pub fn list_top_level_sessions_with_meta_at(data_dir: &Path) -> Vec<SessionTitleMetaRow> {
-        Self::list_sessions_inner_with_title_at(&data_dir.join("sessions"), true)
-    }
-
-    fn list_sessions_inner_with_title(
-        &self,
-        skip_internal_topics: bool,
-    ) -> Vec<SessionTitleMetaRow> {
-        Self::list_sessions_inner_with_title_at(&self.sessions_dir, skip_internal_topics)
-    }
-
-    fn list_sessions_inner_with_title_at(
-        sessions_dir: &Path,
-        skip_internal_topics: bool,
-    ) -> Vec<SessionTitleMetaRow> {
-        // Reuse the path discovery from list_sessions_inner, but read each
-        // file's first line to extract the title alongside the line count.
-        // The walk runs through the canonical sessions dir so cache keys are
-        // immune to how the data dir was spelled when the manager was opened
-        // (same device as `set_scoped_message_commit_observer`).
-        // Only a real sessions DIRECTORY is canonicalized for the walk.
-        // A plain-file / dangling / loop `sessions` branch must not be
-        // canonicalized into a redirect: `root.parent()` below derives the
-        // users branch, and following a file link would discover users from
-        // the link TARGET's parent instead of this store (T-0216). For a
-        // non-directory branch the flat read simply fails and users stay at
-        // the store itself.
-        let root = if sessions_dir.is_dir() {
-            std::fs::canonicalize(sessions_dir).unwrap_or_else(|_| sessions_dir.to_path_buf())
-        } else {
-            sessions_dir.to_path_buf()
-        };
-        let mut seen = std::collections::HashSet::new();
-        let mut result = Vec::new();
-        // Rows land in a fresh map that merges into the shared cache when
-        // the walk ends (scoped to this walk's dirs), so a concurrent
-        // listing never waits on this one's cold scans.
-        let mut fresh: std::collections::HashMap<PathBuf, CachedListingRow> =
-            std::collections::HashMap::new();
-
-        let push_with_title = |path: &Path,
-                               session_key: String,
-                               seen: &mut std::collections::HashSet<String>,
-                               fresh: &mut std::collections::HashMap<PathBuf, CachedListingRow>,
-                               out: &mut Vec<SessionTitleMetaRow>| {
-            if seen.contains(&session_key) {
-                return;
-            }
-            // A (len, modified) stat is the whole cost of a warm poll. Every
-            // in-process mutation — append, seal roll, meta rewrite, delete —
-            // changes at least one of the two, so an entry matching both is
-            // the same content; anything else falls through to the reads
-            // below (#2392: the stat replaced a per-poll rescan of every
-            // active file, up to the 8 MiB segment size each). The one blind
-            // spot is an external writer that preserves mtimes, noted on
-            // [`CachedListingRow`].
-            let file_meta = std::fs::metadata(path).ok();
-            let stat = file_meta
-                .as_ref()
-                .and_then(|meta| meta.modified().ok().map(|modified| (meta.len(), modified)));
-            if let Some((len, modified)) = stat
-                && let Some(cached) = listing_row_cache()
-                    .lock()
-                    .unwrap()
-                    .get(path)
-                    .filter(|cached| cached.len == len && cached.modified == modified)
-                    .cloned()
-            {
-                seen.insert(session_key);
-                seen.insert(cached.row.0.clone());
-                fresh.insert(path.to_owned(), cached.clone());
-                out.push(cached.row);
-                return;
-            }
-            // Read the meta line and the tail of the file, never the whole
-            // file: a listing runs under the manager lock and a session file
-            // is now allowed to be large (#2392). The persisted key is
-            // authoritative when a bounded flat filename cannot be decoded
-            // back to the original (truncated + hash-suffixed) wire id.
-            let stored_meta = read_session_meta(path);
-            let session_key = stored_meta
-                .as_ref()
-                .map(|meta| meta.session_key.clone())
-                .unwrap_or(session_key);
-            if seen.contains(&session_key) {
-                return;
-            }
-            let (title, meta_updated_at, work_mode) = stored_meta
-                .map(|meta| (meta.title, Some(meta.updated_at), meta.work_mode))
-                .unwrap_or((None, None, None));
-            // Recency for the `session/list` sort. `SessionMeta.updated_at` is
-            // only rewritten on create / rename / summary rewrite — NOT on an
-            // ordinary message append — so an active chat's meta timestamp goes
-            // stale while its JSONL file mtime keeps advancing. Take the LATER
-            // of the two (codex P2) so recency tracks real writes; the file
-            // mtime alone also covers the missing / unparseable-meta case.
-            let file_mtime = file_meta
-                .as_ref()
-                .and_then(|meta| meta.modified().ok())
-                .map(DateTime::<Utc>::from);
-            let updated_at = match (meta_updated_at, file_mtime) {
-                (Some(meta_at), Some(mtime)) => Some(meta_at.max(mtime)),
-                (Some(only), None) | (None, Some(only)) => Some(only),
-                (None, None) => None,
-            };
-            // Preview the session's most recent user prompt for the `/resume`
-            // picker from the file's tail.
-            let last_prompt = last_user_prompt_from_file(path);
-            let count = Self::count_lines(path);
-            seen.insert(session_key.clone());
-            let row = (
-                session_key,
-                count,
-                title,
-                updated_at,
-                last_prompt,
-                work_mode,
-            );
-            if let Some((len, modified)) = stat {
-                fresh.insert(
-                    path.to_owned(),
-                    CachedListingRow {
-                        len,
-                        modified,
-                        row: row.clone(),
-                    },
-                );
-            }
-            out.push(row);
-        };
-
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                    continue;
-                }
-                let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let decoded = Self::decode_filename(name);
-                if skip_internal_topics && Self::is_internal_session_key(&decoded) {
-                    continue;
-                }
-                push_with_title(&path, decoded, &mut seen, &mut fresh, &mut result);
-            }
-        }
-
-        let users_dir = root.parent().unwrap_or(&root).join("users");
-        if let Ok(user_entries) = std::fs::read_dir(&users_dir) {
-            for user_entry in user_entries.flatten() {
-                let user_path = user_entry.path();
-                if !user_path.is_dir() {
-                    continue;
-                }
-                let base_key_encoded = match user_path.file_name().and_then(|n| n.to_str()) {
-                    Some(n) => n,
-                    None => continue,
-                };
-                let base_key = Self::decode_filename(base_key_encoded);
-                let sessions_subdir = user_path.join("sessions");
-                if let Ok(session_files) = std::fs::read_dir(&sessions_subdir) {
-                    for file_entry in session_files.flatten() {
-                        let file_path = file_entry.path();
-                        if file_path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                            continue;
-                        }
-                        let topic_encoded = match file_path.file_stem().and_then(|n| n.to_str()) {
-                            Some(n) => n,
-                            None => continue,
-                        };
-                        let topic = Self::decode_filename(topic_encoded);
-                        if skip_internal_topics && Self::is_internal_session_topic(&topic) {
-                            continue;
-                        }
-                        let session_key = if topic == "default" {
-                            base_key.clone()
-                        } else {
-                            format!("{base_key}#{topic}")
-                        };
-                        push_with_title(
-                            &file_path,
-                            session_key,
-                            &mut seen,
-                            &mut fresh,
-                            &mut result,
-                        );
-                    }
-                }
-            }
-        }
-
-        // Merge this walk's rows into the shared cache, dropping only the
-        // entries under the dirs THIS walk covers: another listing's root
-        // (the per-profile dirs, other data dirs) must keep its warm rows —
-        // a wholesale replace would thrash the cache on every /sessions
-        // request, which walks two different roots back to back.
-        {
-            let mut cache = listing_row_cache().lock().unwrap();
-            cache.retain(|path, _| !(path.starts_with(&root) || path.starts_with(&users_dir)));
-            cache.extend(fresh);
-        }
-        result
     }
 
     fn list_sessions_inner(&self, skip_internal_topics: bool) -> Vec<(String, usize)> {
@@ -3283,6 +2928,7 @@ impl SessionManager {
             Session {
                 key: key.clone(),
                 parent_key: meta.parent_key.map(SessionKey),
+                fork_origin: meta.fork_origin,
                 topic: meta.topic,
                 summary: meta.summary,
                 title: meta.title,
@@ -3395,6 +3041,10 @@ impl SessionManager {
                         .parent_key
                         .or(flat_meta.parent_key)
                         .map(SessionKey),
+                    fork_origin: match (per_user_meta.fork_origin, flat_meta.fork_origin) {
+                        (Some(a), Some(b)) if a != b => None,
+                        (a, b) => a.or(b),
+                    },
                     topic: per_user_meta.topic.or(flat_meta.topic),
                     summary: per_user_meta.summary.or(flat_meta.summary),
                     title: per_user_meta.title.or(flat_meta.title),
@@ -3443,6 +3093,8 @@ impl SessionManager {
         // Prepare metadata outside spawn_blocking (needs cache access)
         let session_peek = self.cache.peek(&key.0);
         let parent_key = session_peek.and_then(|s| s.parent_key.as_ref().map(|k| k.0.clone()));
+        let fork_origin = session_peek.and_then(|s| s.fork_origin.clone());
+        let created_at = session_peek.map(|s| s.created_at).unwrap_or_else(Utc::now);
         let topic = session_peek.and_then(|s| s.topic.clone());
         let summary = session_peek.and_then(|s| s.summary.clone());
         let title = session_peek.and_then(|s| s.title.clone());
@@ -3474,6 +3126,7 @@ impl SessionManager {
                 schema_version: CURRENT_SESSION_SCHEMA,
                 session_key: key_str.clone(),
                 parent_key,
+                fork_origin,
                 topic,
                 summary,
                 title,
@@ -3482,7 +3135,7 @@ impl SessionManager {
                 work_mode,
                 fork_inherited_media,
                 fork_inherited_row_ids,
-                created_at: Utc::now(),
+                created_at,
                 updated_at: Utc::now(),
                 sealed_segments,
                 base_seq,
@@ -3547,6 +3200,7 @@ impl SessionManager {
             schema_version: CURRENT_SESSION_SCHEMA,
             session_key: key.0.clone(),
             parent_key: session.parent_key.as_ref().map(|k| k.0.clone()),
+            fork_origin: session.fork_origin.clone(),
             topic: session.topic.clone(),
             summary: session.summary.clone(),
             title: session.title.clone(),
@@ -3601,6 +3255,30 @@ impl SessionManager {
     ) -> Result<SessionKey> {
         let parent = self.get_or_create(parent_key).await;
         let messages: Vec<Message> = parent.get_history(copy_messages).to_vec();
+        // The copy is a suffix. Its last message is at the end of the original
+        // history, even when the suffix contains no user message itself.
+        let after_turn = if parent.is_partial() {
+            None
+        } else {
+            let turns = parent
+                .messages
+                .iter()
+                .filter(|m| matches!(m.role, MessageRole::User))
+                .count();
+            if messages.is_empty() && turns != 0 {
+                None
+            } else {
+                u32::try_from(turns).ok()
+            }
+        };
+        let fork_origin = StoredForkOrigin {
+            origin: octos_core::ui_protocol::SessionForkOrigin {
+                parent_session_id: parent_key.0.clone(),
+                copied_messages: u32::try_from(messages.len())?,
+                after_turn,
+            },
+            parent_created_at: parent.created_at,
+        };
         // A fork of a chat is a chat.
         let work_mode = parent.work_mode.clone();
         // Shared derivation rule (SessionKey::fork_child): profile +
@@ -3611,6 +3289,7 @@ impl SessionManager {
         let session = Session {
             key: new_key.clone(),
             parent_key: Some(parent_key.clone()),
+            fork_origin: Some(fork_origin),
             topic: None,
             summary: None,
             title: None,
@@ -4044,6 +3723,7 @@ impl SessionManager {
                 schema_version: CURRENT_SESSION_SCHEMA,
                 session_key: session_key_str,
                 parent_key: None,
+                fork_origin: None,
                 fork_inherited_media: Vec::new(),
                 fork_inherited_row_ids: Vec::new(),
                 topic: if topic.is_empty() {
@@ -5040,6 +4720,7 @@ impl SessionHandle {
             schema_version: CURRENT_SESSION_SCHEMA,
             session_key: self.session.key.0.clone(),
             parent_key: self.session.parent_key.as_ref().map(|k| k.0.clone()),
+            fork_origin: self.session.fork_origin.clone(),
             topic: self.session.topic.clone(),
             summary: self.session.summary.clone(),
             title: self.session.title.clone(),
@@ -5148,6 +4829,7 @@ impl SessionHandle {
             schema_version: CURRENT_SESSION_SCHEMA,
             session_key: session.key.0.clone(),
             parent_key: session.parent_key.as_ref().map(|k| k.0.clone()),
+            fork_origin: session.fork_origin.clone(),
             topic: session.topic.clone(),
             summary: session.summary.clone(),
             title: session.title.clone(),
@@ -5174,6 +4856,8 @@ impl SessionHandle {
     ) -> Result<(bool, Option<ActiveFileFingerprint>)> {
         let path = self.session_path();
         let parent_key = self.session.parent_key.as_ref().map(|k| k.0.clone());
+        let fork_origin = self.session.fork_origin.clone();
+        let created_at = self.session.created_at;
         let topic = self.session.topic.clone();
         let summary = self.session.summary.clone();
         let title = self.session.title.clone();
@@ -5196,6 +4880,7 @@ impl SessionHandle {
                 schema_version: CURRENT_SESSION_SCHEMA,
                 session_key: key_str.clone(),
                 parent_key,
+                fork_origin,
                 topic,
                 summary,
                 title,
@@ -5204,7 +4889,7 @@ impl SessionHandle {
                 work_mode,
                 fork_inherited_media,
                 fork_inherited_row_ids,
-                created_at: Utc::now(),
+                created_at,
                 updated_at: Utc::now(),
                 sealed_segments,
                 base_seq,
@@ -5240,6 +4925,7 @@ impl SessionHandle {
         Some(Session {
             key: key.clone(),
             parent_key: meta.parent_key.map(SessionKey),
+            fork_origin: meta.fork_origin,
             topic: meta.topic,
             summary: meta.summary,
             title: meta.title,
