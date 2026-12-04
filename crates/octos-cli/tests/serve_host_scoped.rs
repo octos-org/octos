@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-fn command(home: &Path, instance: Option<&Path>, workspace: &Path) -> Command {
+fn command(home: &Path, instance: &Path, workspace: &Path) -> Command {
     let mut cmd = Command::new(serve_process::octos_binary());
     cmd.args([
         "serve",
@@ -29,9 +29,7 @@ fn command(home: &Path, instance: Option<&Path>, workspace: &Path) -> Command {
     for key in ["OCTOS_HOME", "OCTOS_DATA_DIR", "OCTOS_INSTANCE_DATA_DIR"] {
         cmd.env_remove(key);
     }
-    if let Some(instance) = instance {
-        cmd.arg("--instance-data-dir").arg(instance);
-    }
+    cmd.arg("--instance-data-dir").arg(instance);
     cmd
 }
 
@@ -234,7 +232,7 @@ async fn should_confine_real_stdio_sessions_to_the_host_profile_and_workspace() 
                 "route":{"base_url":format!("http://127.0.0.1:{port}/v1"),"api_type":"openai"}}}}
         }).to_string()).unwrap();
     }
-    let mut cmd = command(&home, Some(&instance), &workspace);
+    let mut cmd = command(&home, &instance, &workspace);
     cmd.args(["--no-network", "--solo"]);
     let mut client = StdioClient::start(cmd, &instance);
     let hello = client.ok("hello", "client_hello", json!({}));

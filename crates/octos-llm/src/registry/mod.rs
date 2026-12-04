@@ -61,7 +61,7 @@ fn family_defaults() -> &'static HashMap<String, String> {
 /// The catalog-declared default model for a provider family, if it has one.
 ///
 /// `None` means the family requires an explicit model.
-pub fn catalog_default_model(family: &str) -> Option<&'static str> {
+pub(crate) fn catalog_default_model(family: &str) -> Option<&'static str> {
     family_defaults().get(family).map(String::as_str)
 }
 
@@ -75,6 +75,7 @@ mod groq;
 mod local;
 mod minimax;
 mod minimax_cn;
+mod minimax_coding;
 mod moonshot;
 mod moonshot_coding;
 mod nvidia;
@@ -210,6 +211,7 @@ static ALL: &[ProviderEntry] = &[
     // Region-variant families FIRST so an explicit `minimax-cn` resolves to
     // the China endpoint before the base family's name/aliases.
     minimax_cn::ENTRY,
+    minimax_coding::ENTRY,
     minimax::ENTRY,
     zai_coding::ENTRY,
     zhipu::ENTRY,

@@ -24,8 +24,5 @@ serde_json = { workspace = true }
 # (rather than inheriting) also supports Cargo's older workspace-dependency rules.
 zip = { version = "9.2.2", default-features = false, features = ["deflate"] }
 
-[dev-dependencies]
-tempfile = { workspace = true }
-
 [package.metadata.release]
 release = false

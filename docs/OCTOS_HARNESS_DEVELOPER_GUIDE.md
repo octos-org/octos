@@ -302,7 +302,7 @@ Write `manifest.json`:
 
 ```json
 {
-  "name": "harness-starter-report",
+  "name": "my-report-app",
   "version": "1.0.0",
   "author": "you",
   "description": "Generate a markdown report from a prompt.",
@@ -402,10 +402,6 @@ Every starter in this guide has a `cargo test` smoke test that asserts:
 3. at least one declared artifact is produced under a fake run.
 4. `lifecycle_state` transitions `Queued → Running → Verifying → Ready` via
    a `BackgroundTask` fixture.
-
-Use the starter crates in `crates/app-skills/harness-starter-*` as a
-copyable template. Each smoke test runs under `cargo test -p <crate>` with
-no API keys, no network, and no external dependencies.
 
 ---
 
@@ -741,71 +737,6 @@ large, filesystem error), the task still reaches `ready` because the
 artifact was produced and validated. The **delivery** failure is separate
 from task success. Check the operator dashboard for per-channel delivery
 status.
-
----
-
-## Part 9: Starter Apps
-
-Four starter apps live under `crates/app-skills/`. Copy the one closest to
-your use case and adapt.
-
-### `harness-starter-generic`
-
-A minimal single-artifact app. Useful as a reference for the smallest legal
-harnessed skill. Declares:
-
-- one `primary` artifact
-- one `on_verify` file-exists check
-- no hooks
-
-### `harness-starter-report`
-
-A markdown report generator. Demonstrates:
-
-- `primary = "reports/*.md"`
-- size-based validator (`file_size_min`)
-- `on_failure` notification
-
-### `harness-starter-audio`
-
-An audio file generator (synthesizes a tiny WAV via a pure-Rust helper, no
-external synth). Demonstrates:
-
-- `primary_audio = "*.wav"`
-- multi-validator contract (existence + minimum size)
-- `on_failure` notification
-
-### `harness-starter-coding`
-
-A coding-assistant-style starter that produces a diff artifact. Demonstrates:
-
-- `primary = "patches/*.diff"`
-- validator using `file_size_min` for non-empty patches
-- `preview` artifact (the changed file list)
-
-Each starter crate has:
-
-```
-crates/app-skills/harness-starter-<name>/
-├── Cargo.toml
-├── manifest.json
-├── SKILL.md
-├── workspace-policy.toml    # example policy; copy to workspace root
-└── src/
-    ├── lib.rs               # tool logic + smoke tests
-    └── main.rs              # thin CLI binary
-```
-
-Run the smoke test:
-
-```bash
-cargo test -p harness-starter-report
-cargo test -p harness-starter-audio
-cargo test -p harness-starter-coding
-cargo test -p harness-starter-generic
-```
-
-No API keys, no network, no external deps.
 
 ---
 

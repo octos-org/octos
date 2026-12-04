@@ -66,11 +66,6 @@ pub struct VectorCoverage {
 }
 
 impl VectorCoverage {
-    /// Documents searchable by BM25 only.
-    pub fn bm25_only(&self) -> usize {
-        self.total.saturating_sub(self.vectorized)
-    }
-
     /// Fraction of documents reachable by vector search, `0.0..=1.0`.
     /// An empty index reports `1.0` — nothing is missing.
     pub fn ratio(&self) -> f64 {
@@ -363,7 +358,7 @@ impl HybridIndex {
     }
 
     /// Whether `id` is indexed (not tombstoned) and carries a vector.
-    pub fn has_vector(&self, id: &str) -> bool {
+    pub(crate) fn has_vector(&self, id: &str) -> bool {
         self.ids
             .iter()
             .position(|x| x == id)
@@ -371,27 +366,27 @@ impl HybridIndex {
     }
 
     /// Points currently held by the HNSW graph (tombstones included).
-    pub fn hnsw_points(&self) -> usize {
+    pub(crate) fn hnsw_points(&self) -> usize {
         self.hnsw.as_ref().map(|h| h.get_nb_point()).unwrap_or(0)
     }
 
     /// Graph points that still belong to a live (non-tombstoned) entry.
-    pub fn live_vector_points(&self) -> usize {
+    pub(crate) fn live_vector_points(&self) -> usize {
         self.hnsw_points().saturating_sub(self.tombstoned_vectors)
     }
 
     /// Vector-bearing entries removed since this index was built.
-    pub fn tombstoned_vectors(&self) -> usize {
+    pub(crate) fn tombstoned_vectors(&self) -> usize {
         self.tombstoned_vectors
     }
 
     /// Entries removed since this index was built (BM25 postings retained).
-    pub fn tombstoned_docs(&self) -> usize {
+    pub(crate) fn tombstoned_docs(&self) -> usize {
         self.tombstoned_docs
     }
 
     /// Entries that are not tombstoned.
-    pub fn live_docs(&self) -> usize {
+    pub(crate) fn live_docs(&self) -> usize {
         self.ids.len().saturating_sub(self.tombstoned_docs)
     }
 
@@ -489,7 +484,7 @@ impl HybridIndex {
 
     /// Add an embedding to an existing document (by episode_id).
     /// Returns false if the episode_id is not found or dimension mismatches.
-    pub fn add_embedding(&mut self, episode_id: &str, embedding: &[f32]) -> bool {
+    pub(crate) fn add_embedding(&mut self, episode_id: &str, embedding: &[f32]) -> bool {
         if embedding.len() != self.dimension {
             tracing::warn!(
                 "embedding dimension mismatch for {episode_id}: got {}, index expects {} — \
@@ -625,7 +620,7 @@ impl HybridIndex {
     /// Ranking still uses the same configured weighted sum as
     /// [`Self::search`] — this method only adds the per-modality
     /// breakdown so callers can gate independently from ranking.
-    pub fn search_scored(
+    pub(crate) fn search_scored(
         &self,
         query_text: &str,
         query_embedding: Option<&[f32]>,
@@ -656,7 +651,7 @@ impl HybridIndex {
     ///
     /// `min_best_modality == None` matches [`Self::search_scored`]
     /// semantics exactly.
-    pub fn search_scored_filtered(
+    pub(crate) fn search_scored_filtered(
         &self,
         query_text: &str,
         query_embedding: Option<&[f32]>,

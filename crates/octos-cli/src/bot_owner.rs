@@ -93,6 +93,14 @@ impl BotOwner {
         Ok(Self { file })
     }
 
+    #[cfg(any(feature = "api", feature = "wecom-bot"))]
+    pub(crate) fn claim_wecom(dir: &Path, id: &str, holder: &str) -> Result<Self, String> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("invalid WeCom bot id (expected letters or digits)".into());
+        }
+        Self::claim(dir, "wecom-bot", id, holder, HANDOFF)
+    }
+
     /// Feishu's app id is public and identifies the bot across token rotations.
     pub(crate) fn claim_feishu(dir: &Path, app_id: &str, holder: &str) -> Result<Self, String> {
         if !app_id

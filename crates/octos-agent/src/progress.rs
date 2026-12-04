@@ -14,7 +14,7 @@ use crate::abi_schema::PROGRESS_EVENT_SCHEMA_VERSION;
 /// Producers that emit progress envelopes into the structured event transport
 /// MUST use this string; consumers can branch on it to identify supported
 /// payload shapes. See `docs/OCTOS_HARNESS_ABI_VERSIONING.md`.
-pub const HARNESS_PROGRESS_EVENT_SCHEMA: &str = "octos.agent.progress.event.v1";
+pub(crate) const HARNESS_PROGRESS_EVENT_SCHEMA: &str = "octos.agent.progress.event.v1";
 
 /// Versioned wrapper for a [`ProgressEvent`] when it is serialized onto the
 /// transport. This is the durable ABI consumers should branch on — the raw
@@ -218,10 +218,30 @@ pub fn agent_progress_message(
     }
 }
 
+/// Complete raw UTF-8 contents and Git executable bit observed at a file mutation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FileImage {
+    Absent,
+    File { content: String, executable: bool },
+}
+
+/// Private writer-side channel. Images never enter model output or progress events.
+/// A host must reject unfinished or lost captures, including after restart.
+pub trait TurnWriteSink: Send + Sync {
+    fn begin(&self, path: &std::path::Path) -> Option<String>;
+    fn finish(&self, token: &str, before: FileImage, after: FileImage);
+    fn invalidate(&self);
+}
+
 /// Trait for receiving progress updates.
 pub trait ProgressReporter: Send + Sync {
     /// Called when a progress event occurs.
     fn report(&self, event: ProgressEvent);
+
+    /// Only a turn-bound native writer uses this channel.
+    fn turn_write_sink(&self) -> Option<&dyn TurnWriteSink> {
+        None
+    }
 
     /// M8.10 follow-up (#649): the per-turn `thread_id` (typically the user
     /// message's `client_message_id`) bound to this reporter. Tools that
@@ -265,18 +285,6 @@ impl ConsoleReporter {
             verbose: false,
             stdout: std::sync::Mutex::new(std::io::BufWriter::new(std::io::stdout())),
         }
-    }
-
-    /// Enable or disable colors.
-    pub fn with_colors(mut self, use_colors: bool) -> Self {
-        self.use_colors = use_colors;
-        self
-    }
-
-    /// Enable or disable verbose output.
-    pub fn with_verbose(mut self, verbose: bool) -> Self {
-        self.verbose = verbose;
-        self
     }
 
     fn cyan(&self, s: &str) -> String {

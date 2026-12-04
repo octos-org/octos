@@ -76,19 +76,18 @@ pub async fn rotate_token(
             }),
         ));
     }
-    let record = AdminTokenRecord::from_plaintext(&body.new_token);
-    state.admin_token_store.save(&record).map_err(|e| {
-        tracing::error!(error = ?e, "failed to persist rotated admin token");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorBody {
-                code: "save_failed",
-                message: e.to_string(),
-            }),
-        )
-    })?;
-    audit(serde_json::json!({ "rotated": true })).map_err(|e| {
-        tracing::error!(error = ?e, "failed to record admin audit entry");
+    // alan0x (T-0937 rework): the audit INTENT must be durable before the
+    // irreversible save — a failed intent refuses the rotation; a failed
+    // save records the abort; a failed completion still leaves the intent.
+    let identity_ref = identity.as_ref().map(|identity| &identity.0);
+    super::admin_audit::record_admin_intent(
+        &state,
+        identity_ref,
+        "admin.token.rotate",
+        "admin-token",
+        None,
+    )
+    .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorBody {
@@ -97,6 +96,31 @@ pub async fn rotate_token(
             }),
         )
     })?;
+    let record = AdminTokenRecord::from_plaintext(&body.new_token);
+    if let Err(e) = state.admin_token_store.save(&record) {
+        tracing::error!(error = ?e, "failed to persist rotated admin token");
+        super::admin_audit::record_admin_abort(
+            &state,
+            identity_ref,
+            "admin.token.rotate",
+            "admin-token",
+            "save_failed",
+        );
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                code: "save_failed",
+                message: e.to_string(),
+            }),
+        ));
+    }
+    super::admin_audit::record_admin_outcome(
+        &state,
+        identity_ref,
+        "admin.token.rotate",
+        "admin-token",
+        serde_json::json!({ "rotated": true }),
+    );
     tracing::info!("admin token rotated via dashboard");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -480,6 +504,25 @@ pub async fn post_smtp(
         return Err(rejection);
     }
 
+    // alan0x (T-0937 rework): intent durable before any write.
+    let identity_ref = identity.as_ref().map(|identity| &identity.0);
+    super::admin_audit::record_admin_intent(
+        &state,
+        identity_ref,
+        "admin.smtp.update",
+        "smtp",
+        None,
+    )
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorBody {
+                code: "admin_audit_failed",
+                message: e.to_string(),
+            }),
+        )
+    })?;
+
     if let Some(ref pw) = body.password {
         if !pw.is_empty() {
             let data_dir = data_dir_from_state(&state).ok_or((
@@ -489,20 +532,27 @@ pub async fn post_smtp(
                     message: "server has no resolvable data directory".into(),
                 }),
             ))?;
-            SmtpSecretStore::new(&data_dir).save(pw).map_err(|e| {
-                (
+            if let Err(e) = SmtpSecretStore::new(&data_dir).save(pw) {
+                super::admin_audit::record_admin_abort(
+                    &state,
+                    identity_ref,
+                    "admin.smtp.update",
+                    "smtp",
+                    "password_save_failed",
+                );
+                return Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorBody {
                         code: "save_failed",
                         message: e.to_string(),
                     }),
-                )
-            })?;
+                ));
+            }
         }
     }
 
     let path = require_config_path(&state)?;
-    crate::config::write_mutation(&path, |value| {
+    let config_write = crate::config::write_mutation(&path, |value| {
         let obj = value
             .as_object_mut()
             .ok_or_else(|| eyre::eyre!("config.json root is not a JSON object"))?;
@@ -534,16 +584,23 @@ pub async fn post_smtp(
             auth_obj.insert("allow_self_registration".into(), serde_json::json!(allow));
         }
         Ok(())
-    })
-    .map_err(|e| {
-        (
+    });
+    if let Err(e) = config_write {
+        super::admin_audit::record_admin_abort(
+            &state,
+            identity_ref,
+            "admin.smtp.update",
+            "smtp",
+            "config_save_failed",
+        );
+        return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorBody {
                 code: "save_failed",
                 message: e.to_string(),
             }),
-        )
-    })?;
+        ));
+    }
 
     // Refresh the in-memory SMTP config so the test endpoint and subsequent OTP
     // sends pick up the new values without a server restart.
@@ -562,16 +619,13 @@ pub async fn post_smtp(
         }
     }
 
-    audit(summary(None)).map_err(|e| {
-        tracing::error!(error = ?e, "failed to record admin audit entry");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorBody {
-                code: "admin_audit_failed",
-                message: e.to_string(),
-            }),
-        )
-    })?;
+    super::admin_audit::record_admin_outcome(
+        &state,
+        identity_ref,
+        "admin.smtp.update",
+        "smtp",
+        summary(None),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -835,4 +889,81 @@ pub async fn get_deployment_mode_detect(
     Json(DeploymentModeDetection {
         detected: detected.into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(dir: &std::path::Path) -> Arc<AppState> {
+        let mut state = AppState::empty_for_tests();
+        state.admin_audit_store = Some(Arc::new(
+            octos_store::admin_audit_store::AdminAuditStore::open(dir).unwrap(),
+        ));
+        Arc::new(state)
+    }
+
+    fn audit_phases(state: &AppState) -> Vec<String> {
+        state
+            .admin_audit_store
+            .as_ref()
+            .unwrap()
+            .list(octos_store::admin_audit_store::AdminAuditQuery::default())
+            .unwrap()
+            .entries
+            .iter()
+            .filter_map(|e| {
+                e.after_summary
+                    .as_ref()?
+                    .get("phase")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    /// alan0x (T-0937 rework): the two-phase audit is restart-durable; a
+    /// failed token save leaves an intent+abort pair and NO rotated token.
+    #[tokio::test]
+    async fn rotate_audit_intent_outcome_durable_and_save_failure_aborts_accountably() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = state(temp.path());
+        let rotate = |state: &Arc<AppState>| {
+            rotate_token(
+                None,
+                State(state.clone()),
+                Json(RotateBody {
+                    new_token: "new-secret-token-123".into(),
+                }),
+            )
+        };
+
+        // alan0x: platform-independent failure fixture — a regular file at
+        // the would-be record directory. The save's create_dir_all fails,
+        // the record path itself never exists (`exists()` stays false), and
+        // this also fails as root (no permission bits involved).
+        let record_dir = state
+            .admin_token_store
+            .path()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let _ = std::fs::remove_dir_all(&record_dir);
+        std::fs::write(&record_dir, b"blocked").unwrap();
+        let err = rotate(&state).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!state.admin_token_store.exists(), "no token may persist");
+        let mut phases = audit_phases(&state);
+        phases.sort();
+        assert_eq!(phases, ["aborted", "intent"], "abort is accountable");
+
+        // Unblock: the retry succeeds; redb commits are durable at commit
+        // time, so the same handle reads what a restart would see.
+        std::fs::remove_file(&record_dir).unwrap();
+        rotate(&state).await.unwrap();
+        assert!(state.admin_token_store.exists());
+        let mut phases = audit_phases(&state);
+        phases.sort();
+        assert_eq!(phases, ["aborted", "completed", "intent", "intent"]);
+    }
 }

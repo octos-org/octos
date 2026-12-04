@@ -9,7 +9,7 @@ use octos_core::constant_time_eq;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const WORK_SECRET_VERSION: u8 = 1;
+pub(crate) const WORK_SECRET_VERSION: u8 = 1;
 const FILE_NAME: &str = "work_secrets.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,21 +53,6 @@ impl WorkSecret {
             eyre::bail!("work secret missing api_base_url");
         }
         Ok(secret)
-    }
-
-    pub fn session_ingress_ws_url(&self, session_id: &str) -> Result<String> {
-        let mut base = self.api_base_url.trim().trim_end_matches('/').to_owned();
-        if let Some(rest) = base.strip_prefix("https://") {
-            base = format!("wss://{rest}");
-        } else if let Some(rest) = base.strip_prefix("http://") {
-            base = format!("ws://{rest}");
-        } else if !(base.starts_with("ws://") || base.starts_with("wss://")) {
-            eyre::bail!("api_base_url must start with http://, https://, ws://, or wss://");
-        }
-        Ok(format!(
-            "{base}/v1/session_ingress/ws/{}",
-            percent_encode_path_segment(session_id)
-        ))
     }
 }
 
@@ -249,16 +234,6 @@ impl WorkSecretGrantStore {
         Ok(self.load_file()?.grants)
     }
 
-    /// Async counterpart of [`Self::list`], keeping disk latency off the
-    /// caller's executor. Callers must invoke this BEFORE taking shared
-    /// admission locks rather than awaiting it while holding those locks.
-    pub async fn list_async(&self) -> Result<Vec<WorkSecretGrantRecord>> {
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || store.list())
-            .await
-            .wrap_err("work-secret list blocking task failed")?
-    }
-
     /// Read a consistent grant snapshot while holding a shared cross-process
     /// admission fence. Both lock acquisition and file I/O stay off the async
     /// executor and, crucially, happen before callers take `active_turns`.
@@ -334,17 +309,4 @@ impl WorkSecretGrantStore {
 
 pub fn hash_token(token: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
-}
-
-fn percent_encode_path_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b':' | b'@' => {
-                out.push(byte as char)
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }

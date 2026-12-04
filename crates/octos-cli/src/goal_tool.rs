@@ -257,12 +257,22 @@ fn parse_grant(value: Option<&Value>, task_id: &str) -> Result<WorkerGrant, Stri
         Some(fs) => parse_fs(fs, task_id)?,
     };
 
+    let cargo_registry_credentials = match obj.get("cargo_registry_credentials") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(format!(
+                "task `{task_id}`: `grant.cargo_registry_credentials` must be a boolean"
+            ));
+        }
+    };
     let grant = WorkerGrant {
         network,
         tools,
         fs: fs.scope,
         write_paths: fs.write_paths,
         create_only: fs.create_only,
+        cargo_registry_credentials,
     };
     grant
         .validate()
@@ -398,6 +408,12 @@ fn parse_fs(value: &Value, task_id: &str) -> Result<ParsedFs, String> {
 /// user/system-owned (see the module docs). Keep in sync with the
 /// `input_schema` enum below.
 const MODEL_ALLOWED_TRANSITIONS: [&str; 2] = ["complete", "blocked"];
+
+fn may_delegate_registry_credentials(ctx: &ToolContext) -> bool {
+    ctx.effective_permissions
+        .as_ref()
+        .is_some_and(|permissions| permissions.is_dangerous())
+}
 
 fn session_from_ctx(ctx: &ToolContext) -> Option<SessionKey> {
     ctx.parent_session_key
@@ -719,7 +735,11 @@ impl Tool for GoalPlanTool {
                                     "tools": {
                                         "type": "array",
                                         "items": { "type": "string" },
-                                        "description": "The tools the worker may hold. Omit = the base file tools (read_file/write_file/edit_file/glob/grep/list_dir/shell). Add web_fetch/web_search (each REQUIRES a network grant)."
+                                        "description": "The tools the worker may hold. Omit = the base file tools (read_file/write_file/edit_file/glob/grep/list_dir/shell). cargo_fetch/web_fetch/web_search each REQUIRE a network grant; cargo_fetch also honors the fs write fence."
+                                    },
+                                    "cargo_registry_credentials": {
+                                        "type": "boolean",
+                                        "description": "Explicitly allow cargo_fetch to read origin-bound CARGO_REGISTRIES_* host credentials. Omit = denied; network alone never grants them. Keeper must have DangerFullAccess."
                                     },
                                     "fs": {
                                         "description": "Omit/workspace: read+write in own scratch dir. host: full daemon-user filesystem access; grant only if needed. Object: only listed workspace-relative paths are writable (* and ? per segment; no **); all others read-only. Enforced for file tools and shell. create_only permits creation, never edits, overwrites or deletion.",
@@ -796,7 +816,13 @@ impl Tool for GoalPlanTool {
             }
         };
         match default_agent_orchestrator()
-            .model_create_fleet_plan(&session_id, &self.profile_id, tasks, fleet_now_ms())
+            .model_create_fleet_plan(
+                &session_id,
+                &self.profile_id,
+                tasks,
+                may_delegate_registry_credentials(ctx),
+                fleet_now_ms(),
+            )
             .await
         {
             Ok(outcome) => Ok(ToolResult {
@@ -963,6 +989,10 @@ impl Tool for GoalGrantTool {
                             "additionalProperties": false
                         },
                         "tools": { "type": "array", "items": { "type": "string" } },
+                        "cargo_registry_credentials": {
+                            "type": "boolean",
+                            "description": "Explicitly allow cargo_fetch to use origin-bound CARGO_REGISTRIES_* host credentials; omit = denied. Keeper must have DangerFullAccess."
+                        },
                         "fs": {
                             "description": "\"workspace\" | \"host\", or the #1976 per-path write fence object {\"write\": [globs], \"create_only\": bool} (same shape as goal_plan's task grant).",
                             "oneOf": [
@@ -1045,6 +1075,7 @@ impl Tool for GoalGrantTool {
                 &self.profile_id,
                 task_id,
                 grant,
+                may_delegate_registry_credentials(ctx),
                 fleet_now_ms(),
             )
             .await
@@ -1465,10 +1496,7 @@ impl Tool for GoalUpdateTool {
                 .map(|dd| orchestrator.model_goal_ledger_findings(dd, &snapshot.goal_id))
                 .unwrap_or_default();
             let evidence = completion_evidence_with_ledger(reason, &ledger_findings);
-            // evo-goal-verifier — the SINGLE shared recovery entry: digest
-            // gate → single call → per-attempt charge → budget gate →
-            // bounded retry (≤2 calls) → ledger append. The wrapper owns
-            // the charge; this call site no longer charges directly.
+            // The wrapper charges each verifier call (≤2) to the goal.
             let outcome = orchestrator
                 .verify_goal_completion_bounded(
                     &session_id,

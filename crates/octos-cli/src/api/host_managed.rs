@@ -560,6 +560,7 @@ pub fn external_identity() -> AuthIdentity {
     AuthIdentity::User {
         id: MAIN_PROFILE_ID.to_owned(),
         role: UserRole::User,
+        account_created_at: None,
     }
 }
 
@@ -626,24 +627,6 @@ pub(crate) async fn enable_pairing(
     let Some(host_managed) = &state.host_managed else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    enable_pairing_audited(host_managed, |_| {
-        super::admin_audit::record_admin_action(
-            &state,
-            identity.as_ref().map(|identity| &identity.0),
-            "host.pairing.enable",
-            "external",
-            None,
-            Some(serde_json::json!({ "expires_in_secs": super::pairing::PAIR_CODE_TTL.as_secs() })),
-        )
-    })
-}
-
-/// Mint a code, audit it, and answer; an unauditable code is turned off
-/// again before anyone can see it (fail closed).
-fn enable_pairing_audited(
-    host_managed: &HostManaged,
-    audit: impl FnOnce(&PairingState) -> eyre::Result<()>,
-) -> Response {
     let Some(pairing) = host_managed.enable_pairing() else {
         return (
             StatusCode::CONFLICT,
@@ -651,8 +634,15 @@ fn enable_pairing_audited(
         )
             .into_response();
     };
-    // Audited without the code: who enabled pairing, and for how long.
-    if let Err(error) = audit(&pairing) {
+    // Code stays private. If auditing fails, turn pairing off before answering.
+    if let Err(error) = super::admin_audit::record_admin_action(
+        &state,
+        identity.as_ref().map(|identity| &identity.0),
+        "host.pairing.enable",
+        "external",
+        None,
+        Some(serde_json::json!({ "expires_in_secs": super::pairing::PAIR_CODE_TTL.as_secs() })),
+    ) {
         host_managed.disable_pairing();
         tracing::error!(%error, "could not audit the pairing; pairing stays off");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();

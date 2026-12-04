@@ -7,7 +7,6 @@
 
 pub mod auth;
 pub mod cli_agent_adapter;
-pub mod compaction;
 pub mod config;
 pub mod config_context;
 pub mod embed_model;

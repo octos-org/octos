@@ -5,9 +5,9 @@
 octos 是一个 Rust 工作区（Edition 2024，rust-version 1.85.0），提供编码 Agent CLI 和多频道消息网关。通过 rustls 实现纯 Rust TLS（无 OpenSSL 依赖）。错误处理使用 `eyre`/`color-eyre`。
 
 **工作区成员**（取自 `Cargo.toml`）：
-- **分层核心**（7 个）：`octos-core`（共享类型）→ `octos-memory` + `octos-llm` → `octos-agent`（agent 循环、工具、沙箱、MCP、压缩）→ `octos-cli`（命令、配置、serve/API），外加 `octos-bus`（14 个渠道、会话、合并、cron）与 `octos-diagnostics`（支撑 `octos doctor`）。
+- **分层核心**（6 个）：`octos-core`（共享类型）→ `octos-memory` + `octos-llm` → `octos-agent`（agent 循环、工具、沙箱、MCP、压缩）→ `octos-cli`（命令、配置、serve/API），外加 `octos-bus`（14 个渠道、会话、合并、cron）与 `octos-diagnostics`（支撑 `octos doctor`）。
 - **agent 周边**（3 个）：`octos-plugin`（插件/技能 SDK）、`octos-swarm`（多 agent 契约创作）、`octos-sandbox`。
-- **内置技能 crate**（15 个）：`crates/app-skills/` 下每个应用技能都是独立 crate——`news`、`deep-search`、`deep-crawl`、`send-email`、`account-manager`、`time`、`weather`、`smart-home`、`wechat-bridge`、`skill-evolve`，以及 `harness-starter-{generic,report,audio,coding}` 模板——再加上 `platform-skills/voice`（ASR/TTS）。
+- **内置技能 crate**（5 个）：`crates/app-skills/` 下每个应用技能都是独立 crate——`deep-search`、`deep-crawl`、`weather`、`smart-home`——再加上 `platform-skills/voice`（ASR/TTS）。
 
 （Web SPA 与终端客户端分别位于独立的 `octos-web` 和 `octoscode` 仓库，通过 UI Protocol 与 `octos serve` 通信。）
 
@@ -478,10 +478,11 @@ pub struct Episode {
 - `MEMORY.md` — 长期记忆（全量覆写）
 - `YYYY-MM-DD.md` — 每日笔记（带日期头的追加）
 
-**`get_memory_context()`** 构建系统提示注入：
-1. `## Long-term Memory` — 完整的 MEMORY.md
+**`get_injectable_context(max_tokens)`** 按 token 上限构建提示词记忆块：
+1. `## Long-term Memory` — MEMORY.md，必要时截断
 2. `## Recent Activity` — 7 天滚动窗口的每日笔记
 3. `## Today's Notes` — 当天内容
+4. `## Memory Bank` — 实体摘要
 
 ### HybridIndex — BM25 + 向量搜索
 
@@ -586,7 +587,7 @@ pub struct AgentConfig {
 
 ### 内置应用技能（`bundled_app_skills.rs`）
 
-编译时嵌入的应用技能条目。每个应用技能 crate（news、deep-search、deep-crawl 等）注册为运行时可用的内置技能。
+编译时嵌入的应用技能条目。每个应用技能 crate（deep-search、deep-crawl 等）注册为运行时可用的内置技能。
 
 ### 引导（`bootstrap.rs`）
 
@@ -1060,12 +1061,9 @@ pub trait Channel: Send + Sync {
 | **CLI** | stdin/stdout | （始终启用） | 无 | 无 |
 | **Telegram** | teloxide 长轮询 | `telegram` | Bot token (env) | teloxide 内置 |
 | **Discord** | serenity gateway | `discord` | Bot token (env) | serenity 内置 |
-| **Slack** | Socket Mode (tokio-tungstenite) | `slack` | Bot token + App token | message_ts |
-| **WhatsApp** | WebSocket 桥接 (ws://localhost:3001) | `whatsapp` | Baileys 桥接 | HashSet（10K 上限，溢出时清空） |
 | **飞书** | WebSocket (tokio-tungstenite) | `feishu` | App ID + Secret → tenant token (TTL 6000s) | HashSet（10K 上限，溢出时清空） |
 | **邮件** | IMAP 轮询 + SMTP 发送 | `email` | 用户名/密码，rustls TLS | IMAP UNSEEN 标志 |
 | **企业微信** | 企业微信 API | `wecom` | Corp ID + Agent Secret | message_id |
-| **Twilio** | Twilio SMS/MMS | `twilio` | Account SID + Auth Token | message SID |
 
 **邮件细节**：IMAP 通过 `async-imap` + rustls 接收（轮询未读，标记 \Seen）。SMTP 通过 `lettre` 发送（端口 465=隐式 TLS，其他=STARTTLS）。`mailparse` 用于 RFC822 正文提取。正文通过 `truncate_utf8(max_body_chars)` 截断。
 
@@ -1085,7 +1083,6 @@ pub trait Channel: Send + Sync {
 |---|---|
 | Telegram | 4000 |
 | Discord | 1900 |
-| Slack | 3900 |
 
 **断开优先级**：段落（`\n\n`）> 换行（`\n`）> 句号（`. `）> 空格（` `）> 硬截断。
 
@@ -1130,7 +1127,7 @@ JSON 持久化位于 `.octos/cron.json`。
 | `status` | 显示配置、提供商、API 密钥、引导文件 |
 | `auth login/logout/status` | OAuth PKCE（OpenAI）、设备码、粘贴 token |
 | `cron list/add/remove/enable` | CLI 定时任务管理 |
-| `channels status/login` | 频道编译状态、WhatsApp 桥接设置 |
+| `channels status` | 频道编译状态 |
 | `skills list/install/remove` | 技能管理、GitHub 获取 |
 | `office` | Office/工作区管理 |
 | `account` | 账户管理 |
@@ -1252,8 +1249,6 @@ JSON 持久化位于 `.octos/cron.json`。
 # octos-bus
 telegram = ["teloxide"]
 discord  = ["serenity"]
-slack    = ["tokio-tungstenite"]
-whatsapp = ["tokio-tungstenite"]
 feishu   = ["tokio-tungstenite"]
 email    = ["async-imap", "tokio-rustls", "rustls", "webpki-roots", "lettre", "mailparse"]
 
@@ -1264,18 +1259,14 @@ admin-bot = [...]                   # admin/ directory tools
 
 # octos-bus (additional)
 wecom    = [...]                    # WeCom/WeChat Work channel
-twilio   = [...]                    # Twilio SMS/MMS channel
 
 # octos-cli
 api      = ["axum", "tower-http", "futures"]
 telegram = ["octos-bus/telegram"]
 discord  = ["octos-bus/discord"]
-slack    = ["octos-bus/slack"]
-whatsapp = ["octos-bus/whatsapp"]
 feishu   = ["octos-bus/feishu"]
 email    = ["octos-bus/email"]
 wecom    = ["octos-bus/wecom"]
-twilio   = ["octos-bus/twilio"]
 ```
 
 ---
@@ -1313,8 +1304,8 @@ crates/
 ├── octos-bus/src/
 │   ├── lib.rs, bus.rs, channel.rs, session.rs, coalesce.rs, media.rs
 │   ├── cli_channel.rs, telegram_channel.rs, discord_channel.rs
-│   ├── slack_channel.rs, whatsapp_channel.rs, feishu_channel.rs, email_channel.rs
-│   ├── wecom_channel.rs, twilio_channel.rs, markdown_html.rs
+│   ├── feishu_channel.rs, email_channel.rs
+│   ├── wecom_channel.rs, markdown_html.rs
 │   ├── cron_service.rs, cron_types.rs, heartbeat.rs
 └── octos-cli/src/
     ├── main.rs, config.rs, config_watcher.rs, cron_tool.rs, compaction.rs
@@ -1475,4 +1466,4 @@ Dashboard (octos serve)
 - **安全测试**：沙箱路径注入、环境清理、SSRF 阻断、符号链接拒绝（O_NOFOLLOW）、私有 IP 检测、去重溢出、工具参数大小限制、会话分段滚动与加载预算、熔断器阈值边界、MCP schema 验证
 - **频道测试**：allowed_senders、消息解析、去重逻辑、邮件地址提取
 
-本地 CI：`./scripts/ci.sh`（与 GitHub Actions 一致 + 针对性子系统测试）。见 [TESTING.md](./TESTING.md)。
+CI：见 [测试](./testing.md)。

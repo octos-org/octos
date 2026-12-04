@@ -16,15 +16,6 @@ impl AgentHandle {
         self.in_rx.recv().await
     }
 
-    /// Drain all currently buffered inbound messages without blocking.
-    pub fn try_recv_all(&mut self) -> Vec<InboundMessage> {
-        let mut msgs = Vec::new();
-        while let Ok(msg) = self.in_rx.try_recv() {
-            msgs.push(msg);
-        }
-        msgs
-    }
-
     /// `clippy::result_large_err` fires here on Rust 1.98+: tokio's
     /// `SendError<T>` is `T`-sized, and `OutboundMessage` is ~192 bytes.
     ///
@@ -57,10 +48,6 @@ pub struct BusPublisher {
 impl BusPublisher {
     pub fn inbound_sender(&self) -> mpsc::Sender<InboundMessage> {
         self.in_tx.clone()
-    }
-
-    pub async fn recv_outbound(&mut self) -> Option<OutboundMessage> {
-        self.out_rx.recv().await
     }
 
     /// Decompose into parts. Allows dropping the publisher's own `in_tx`
