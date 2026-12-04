@@ -268,19 +268,7 @@ impl Agent {
     }
 
     pub(super) async fn build_initial_messages(&self, task: &Task) -> Vec<Message> {
-        let mut messages = vec![Message {
-            role: MessageRole::System,
-            content: super::execution::compose_system_prompt(self),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        }];
+        let mut messages = vec![Message::system(super::execution::compose_system_prompt(self))];
 
         // Add working memory from context
         messages.extend(task.context.working_memory.clone());
@@ -323,19 +311,7 @@ impl Agent {
             }
         };
 
-        messages.push(Message {
-            role: MessageRole::User,
-            content: task_content,
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        });
+        messages.push(Message::user(task_content));
 
         messages
     }

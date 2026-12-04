@@ -504,33 +504,9 @@ impl Agent {
     ) -> Result<VerifierVerdict> {
         let prompt = verifier_prompt(ledger, proposed_answer);
         let messages = vec![
-            Message {
-                role: MessageRole::System,
-                content: "You are the Octos verifier. Return only the requested JSON verdict."
-                    .to_string(),
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: chrono::Utc::now(),
-                source: None,
-                participant: None,
-            },
-            Message {
-                role: MessageRole::User,
-                content: prompt,
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: chrono::Utc::now(),
-                source: None,
-                participant: None,
-            },
+            Message::system("You are the Octos verifier. Return only the requested JSON verdict."
+                    .to_string()),
+            Message::user(prompt),
         ];
         let verifier_config = verifier_chat_config();
         // Open until the call returns; its usage is recorded below before the

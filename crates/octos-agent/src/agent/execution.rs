@@ -830,19 +830,7 @@ impl Agent {
                             duration: tool_start.elapsed(),
                         });
                         return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: deny_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
+                            super::tool_message(tc_id, deny_msg),
                             Vec::new(),
                             Vec::new(),
                             None,
@@ -900,19 +888,7 @@ impl Agent {
                             duration: tool_start.elapsed(),
                         });
                         return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: deny_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
+                            super::tool_message(tc_id, deny_msg),
                             Vec::new(),
                             Vec::new(),
                             None,
@@ -958,19 +934,7 @@ impl Agent {
                             duration: tool_start.elapsed(),
                         });
                         return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: err_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
+                            super::tool_message(tc_id, err_msg),
                             Vec::new(),
                             Vec::new(),
                             None,
@@ -1054,19 +1018,7 @@ impl Agent {
                         duration: tool_start.elapsed(),
                     });
                     return (
-                        Message {
-                            role: MessageRole::Tool,
-                            content: cap_msg,
-                            media: vec![],
-                            tool_calls: None,
-                            tool_call_id: Some(tc_id),
-                            reasoning_content: None,
-                            client_message_id: None,
-                            thread_id: None,
-                            timestamp: chrono::Utc::now(),
-                            source: None,
-                            participant: None,
-                        },
+                        super::tool_message(tc_id, cap_msg),
                         Vec::new(),
                         Vec::new(),
                         None,
@@ -2190,19 +2142,7 @@ impl Agent {
                     tools.spawn_only_message(&tc_name)
                 };
                 return (
-                    Message {
-                        role: MessageRole::Tool,
-                        content: handle_payload,
-                        media: vec![],
-                        tool_calls: None,
-                        tool_call_id: Some(tc_id),
-                        reasoning_content: None,
-                        client_message_id: None,
-                        thread_id: None,
-                        timestamp: chrono::Utc::now(),
-                        source: None,
-                        participant: None,
-                    },
+                    super::tool_message(tc_id, handle_payload),
                     Vec::new(),
                     Vec::new(),
                     None,
@@ -3433,19 +3373,7 @@ fn turn_cancelled_message(tool_name: &str) -> String {
 /// [`cancelled_result`] so protocol pairing is preserved.
 fn cancelled_result_for(tool_name: &str, tool_id: &str) -> ToolCallResult {
     (
-        Message {
-            role: MessageRole::Tool,
-            content: turn_cancelled_message(tool_name),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_id.to_owned()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
+        super::tool_message(tool_id.to_owned(), turn_cancelled_message(tool_name)),
         Vec::new(),
         Vec::new(),
         None,
@@ -3470,22 +3398,10 @@ fn steering_deferred_result(tool_call: &octos_core::ToolCall) -> ToolCallResult 
 /// a sibling tool errored in a serial (M8.8) batch.
 fn cancelled_result(tool_call: &octos_core::ToolCall) -> ToolCallResult {
     (
-        Message {
-            role: MessageRole::Tool,
-            content: format!(
+        super::tool_message(tool_call.id.clone(), format!(
                 "Tool '{}' cancelled due to earlier sibling error in the same batch. Re-issue this call on the next turn if still needed.",
                 tool_call.name
-            ),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
+            )),
         Vec::new(),
         Vec::new(),
         None,
@@ -3529,22 +3445,10 @@ fn report_timed_out(
 /// itself is NOT aborted — it keeps running detached for cleanup.
 fn timed_out_result(tool_call: &octos_core::ToolCall, elapsed_secs: u64) -> ToolCallResult {
     (
-        Message {
-            role: MessageRole::Tool,
-            content: format!(
+        super::tool_message(tool_call.id.clone(), format!(
                 "Tool '{}' timed out after {} seconds",
                 tool_call.name, elapsed_secs
-            ),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
+            )),
         Vec::new(),
         Vec::new(),
         None,
@@ -3558,19 +3462,7 @@ fn timed_out_result(tool_call: &octos_core::ToolCall, elapsed_secs: u64) -> Tool
 /// Build a tool-result message describing a panic inside a spawned tool task.
 fn panic_result(tool_call: &octos_core::ToolCall, reason: &str) -> ToolCallResult {
     (
-        Message {
-            role: MessageRole::Tool,
-            content: format!("Tool '{}' panicked: {}", tool_call.name, reason),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
+        super::tool_message(tool_call.id.clone(), format!("Tool '{}' panicked: {}", tool_call.name, reason)),
         Vec::new(),
         Vec::new(),
         None,
