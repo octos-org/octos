@@ -1,6 +1,9 @@
 //! UPCR-2026-R94F8B0DC. The manifest producer owns its continuation data.
 use super::*;
-use crate::{api::workspace_registry, runtime::SessionRuntime};
+use crate::{
+    api::{notification_events::owner_key_for_account, workspace_registry},
+    runtime::SessionRuntime,
+};
 use octos_core::ui_protocol::background_runs::{self as wire, RunState};
 use octos_store::background_runs::{
     AttemptOutcome, BackgroundRun, BackgroundRuns, ProducedFile, ResumeRun, RunProducer,
@@ -56,12 +59,21 @@ impl Scope {
         connection_profile: Option<&str>,
         session_ref: &str,
     ) -> Result<Self, RpcError> {
-        let profile_filter = match identity {
-            AuthIdentity::User { id, .. } if connection_profile.is_none_or(|scope| scope == id) => {
-                Some(id.as_str())
+        let (profile_filter, principal) = match identity {
+            AuthIdentity::User {
+                id,
+                account_created_at,
+                ..
+            } => {
+                let generation =
+                    notification_rpc::check_owner(state, identity, connection_profile, id)
+                        .ok()
+                        .filter(|generation| generation == account_created_at)
+                        .ok_or_else(not_found)?;
+                let owner = owner_key_for_account(state, id, generation).map_err(storage_error)?;
+                (Some(id.as_str()), format!("user:{owner}"))
             }
-            AuthIdentity::User { .. } => return Err(not_found()),
-            AuthIdentity::Admin => connection_profile,
+            AuthIdentity::Admin => (connection_profile, "admin".to_owned()),
         };
         let profile = workspace_registry::resolve_session_ref(state, profile_filter, session_ref)
             .map_err(|_| not_found())?
@@ -71,14 +83,6 @@ impl Scope {
         let (session, workspace) =
             workspace_registry::notification_session(state, &data_dir, &profile, session_ref)
                 .ok_or_else(not_found)?;
-        let principal = match identity {
-            AuthIdentity::Admin => "admin".to_owned(),
-            AuthIdentity::User { .. } => format!(
-                "user:{}",
-                crate::api::notification_events::owner_key(state, &profile)
-                    .map_err(storage_error)?
-            ),
-        };
         Ok(Self {
             profile,
             data_dir,
@@ -196,9 +200,7 @@ pub(super) async fn dispatch(
         let params: wire::ListParams = parse_raw_params(request)?;
         let limit = params.limit.unwrap_or(25) as usize;
         if !(1..=100).contains(&limit) {
-            return Err(RpcError::invalid_params(
-                "Run list limit must be between 1 and 100",
-            ));
+            return Err(RpcError::invalid_params("Run list limit must be 1–100"));
         }
         let mut rows = match store.as_deref() {
             Some(store) => {
