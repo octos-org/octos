@@ -96,7 +96,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use futures::{FutureExt, SinkExt, StreamExt};
+use futures::{FutureExt, StreamExt};
 use octos_agent::{
     Agent, BackgroundResultKind, BackgroundResultPayload, PromptContextManager, PromptContextPhase,
     PromptContextReport, PromptContextRequest, ToolApprovalDecision, ToolApprovalRequest,
@@ -895,8 +895,14 @@ impl ConnectionFailureSignal {
     }
 }
 
+#[path = "ui_protocol_browser.rs"]
+mod browser_view;
+#[path = "ui_protocol_transport/writer.rs"]
+mod writer;
+
 #[derive(Clone)]
 pub(crate) struct WsConnection {
+    browser_authenticated: bool,
     notification_identity: Option<AuthIdentity>,
     snapshot_owner: Option<Arc<super::snapshot_sharing::Owner>>,
     writer: mpsc::Sender<WsMessage>,
@@ -953,6 +959,7 @@ impl WsConnection {
     pub(crate) fn new(writer: mpsc::Sender<WsMessage>) -> Self {
         Self {
             writer,
+            browser_authenticated: false,
             stdio_writer: None,
             metrics: Arc::new(ConnectionMetrics::default()),
             connection_id: ConnectionId::next(),
@@ -986,6 +993,7 @@ impl WsConnection {
         Self {
             writer: unused_writer,
             stdio_writer: Some(writer),
+            browser_authenticated: false,
             metrics: Arc::new(ConnectionMetrics::default()),
             connection_id: ConnectionId::next(),
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1365,71 +1373,6 @@ impl WsConnection {
                 }
             }
         }
-    }
-
-    /// Dedicated writer-task loop: drains the channel into the actual sink.
-    ///
-    /// Exits on the first sink error (peer gone) or once all senders drop.
-    /// We deliberately do not hold a lock across `sink.send().await` — the
-    /// channel is the lock-free coordination point.
-    pub(crate) async fn writer_loop(mut sink: WsSink, mut rx: mpsc::Receiver<WsMessage>) {
-        let mut ping_interval = tokio::time::interval(ws_liveness_ping_interval());
-        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // First tick fires immediately; skip it so we don't ship a heartbeat
-        // before any real frame.
-        ping_interval.tick().await;
-        loop {
-            tokio::select! {
-                maybe_msg = rx.recv() => {
-                    match maybe_msg {
-                        Some(msg) => {
-                            let closing = matches!(&msg, WsMessage::Close(_));
-                            if sink.send(msg).await.is_err() || closing {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                _ = ping_interval.tick() => {
-                    // Send a JSON-RPC notification as the keepalive instead of
-                    // a binary `Ping`. Codex review on the mini5 intermittent
-                    // disconnect (2026-05-13): browsers auto-Pong control
-                    // frames at the WebSocket layer — they never reach
-                    // JS-land `onmessage`. The SPA bridge tracks its own
-                    // 60 s idle timeout (`ui-protocol-bridge.ts:195`) that
-                    // only refreshes on text frames observed by the JS
-                    // handler. Binary Ping kept the TCP connection alive
-                    // for proxies but left the bridge timer starving, so
-                    // it tore the socket down after every minute of idle.
-                    // A text-frame heartbeat ticks both meters at once.
-                    //
-                    // The binary Ping rides along anyway (#2447): it is the
-                    // inbound evidence the read loop's liveness deadline
-                    // needs, since a text heartbeat can never be answered by
-                    // an idle client. It stays invisible to JS `onmessage`,
-                    // so the bridge timer above still runs on the text frame.
-                    if sink
-                        .send(WsMessage::Ping(Vec::new().into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    let payload =
-                        "{\"jsonrpc\":\"2.0\",\"method\":\"server/heartbeat\",\"params\":{}}";
-                    if sink
-                        .send(WsMessage::Text(payload.into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-        // Best-effort close — ignore errors; peer may already be gone.
-        let _ = sink.close().await;
     }
 }
 
@@ -2090,6 +2033,7 @@ pub(crate) struct ConnectionUiFeatures {
     session_execution_environment_v1: bool,
     /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
     workspace_session_refs_v1: bool,
+    browser_view: bool,
     /// UPCR-2026-R9631FCFB: bounded authenticated catalog bootstrap.
     catalog_bootstrap_v1: bool,
     /// UPCR-2026-062: profile-scoped MCP connector management.
@@ -2269,6 +2213,7 @@ impl ConnectionUiFeatures {
                 query,
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
             ),
+            browser_view: has_ui_feature(headers, query, browser_view::FEATURE),
             workspace_session_refs_v1: has_ui_feature(
                 headers,
                 query,
@@ -2355,6 +2300,7 @@ impl ConnectionUiFeatures {
             session_execution_environment_v1: true,
             // The negotiated session/list result shape is opt-in; legacy stdio
             // clients without a feature list must keep the legacy listing.
+            browser_view: false,
             workspace_session_refs_v1: false,
             catalog_bootstrap_v1: false,
             chat_connector_consent: false,
@@ -2441,6 +2387,7 @@ impl ConnectionUiFeatures {
             session_execution_environment_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
             ),
+            browser_view: !stdio_transport && has(browser_view::FEATURE),
             workspace_session_refs_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             ),
@@ -2686,6 +2633,9 @@ impl ConnectionUiFeatures {
             for method in [chat_connector::SET_ACCESS, chat_connector::FORGET_TOOL] {
                 capabilities.supported_methods.push(method.to_owned());
             }
+        }
+        if self.browser_view && self.workspace_session_refs_v1 && !self.stdio_transport {
+            browser_view::advertise(&mut capabilities);
         }
         if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
             push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
@@ -7532,6 +7482,7 @@ fn decide_session_ingress_ws_origin_gate(
 pub async fn ws_handler(
     State(state): State<Arc<AppState>>,
     identity: Option<Extension<AuthIdentity>>,
+    browser_credential: Option<Extension<super::router::BrowserCredential>>,
     headers: HeaderMap,
     uri: Uri,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
@@ -7619,6 +7570,7 @@ pub async fn ws_handler(
                 features,
                 headers,
                 identity: auth_identity,
+                browser_credential: browser_credential.map(|Extension(value)| value),
                 session_ingress_scope: None,
             },
         )
@@ -7688,6 +7640,7 @@ pub(crate) async fn ws_handler_for_session_ingress(
                 features,
                 headers,
                 identity: auth_identity,
+                browser_credential: None,
                 session_ingress_scope: Some(scope),
             },
         )
@@ -7695,6 +7648,7 @@ pub(crate) async fn ws_handler_for_session_ingress(
 }
 
 struct UiProtocolConnectionOptions {
+    browser_credential: Option<super::router::BrowserCredential>,
     connection_profile_id: Option<String>,
     routed_profile_id: Option<String>,
     features: ConnectionUiFeatures,
@@ -7709,6 +7663,7 @@ async fn ui_protocol_connection(
     options: UiProtocolConnectionOptions,
 ) {
     let UiProtocolConnectionOptions {
+        browser_credential,
         connection_profile_id,
         routed_profile_id,
         mut features,
@@ -7734,8 +7689,30 @@ async fn ui_protocol_connection(
     // and a dedicated drainer task. No handler ever holds a lock across an
     // await on the socket — that fixes the slow-client wedge.
     let (writer_tx, writer_rx) = mpsc::channel::<WsMessage>(WS_WRITER_CHANNEL_CAPACITY);
-    let mut writer_handle = tokio::spawn(WsConnection::writer_loop(ws_sink, writer_rx));
+    let (frames, frame_rx) = tokio::sync::watch::channel(None);
+    let browser_authenticated = (state.solo_login_enabled
+        && matches!(&connection_identity, Some(AuthIdentity::Admin))
+        || matches!(
+            &connection_identity,
+            Some(AuthIdentity::User {
+                account_created_at: Some(_),
+                ..
+            })
+        ))
+        && browser_credential.is_some()
+        && !connection_is_external
+        && session_ingress_scope.is_none();
+    features.browser_view &= browser_authenticated;
+    let mut browser_connection = browser_view::BrowserConnection::new(
+        browser_credential,
+        routed_profile_id
+            .clone()
+            .or_else(|| connection_profile_id.clone()),
+        frames,
+    );
+    let mut writer_handle = tokio::spawn(writer::run(ws_sink, writer_rx, frame_rx));
     let mut ws = WsConnection {
+        browser_authenticated,
         session_ingress: session_ingress_scope.is_some(),
         notification_identity: connection_identity
             .clone()
@@ -8031,6 +8008,9 @@ async fn ui_protocol_connection(
             &mut features,
             &connection_headers,
         ) {
+            if !features.browser_view || !features.workspace_session_refs_v1 {
+                browser_connection.end(&ws, "disabled");
+            }
             continue;
         }
         // SECURITY (#1594): `handle_raw_appui_rpc` dispatches raw methods BEFORE
@@ -8076,6 +8056,17 @@ async fn ui_protocol_connection(
             refuse_foreign_host_peer_session_call(&state, &ws, &request.method, &request.params)
         {
             let _ = send_rpc_error(&ws, Some(id), error);
+            continue;
+        }
+        if browser_view::METHODS.contains(&request.method.as_str()) {
+            browser_connection
+                .request(
+                    &ws,
+                    &state,
+                    &request,
+                    features.browser_view && features.workspace_session_refs_v1,
+                )
+                .await;
             continue;
         }
         if handle_raw_appui_rpc_with_identity(
@@ -22643,6 +22634,7 @@ fn handle_client_hello_rpc(
     features.notification_access = ws.notification_identity.is_some();
     features.spend_access = spend_rpc::settings_owner(ws, state, connection_headers, None).is_ok();
     features.snapshot_sharing = ws.snapshot_owner.is_some();
+    features.browser_view &= ws.browser_authenticated;
     ws.update_live_features(*features);
     let transport = if features.stdio_transport {
         "stdio"
