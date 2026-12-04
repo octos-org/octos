@@ -3757,26 +3757,6 @@ impl InProcessAgentOrchestrator {
         self.persist_cron_continuation(request)
     }
 
-    /// A folder batch records success only once the queue handoff is durable.
-    pub(crate) fn enqueue_folder_fire_continuation(
-        &self,
-        target_session: &SessionKey,
-        profile_id: &str,
-        job_id: &str,
-        scheduled_fire_at_ms: i64,
-        message: &str,
-    ) -> std::io::Result<()> {
-        let request = cron_fire_request(
-            target_session,
-            profile_id,
-            job_id,
-            scheduled_fire_at_ms,
-            message,
-            false,
-        );
-        self.persist_cron_continuation(request)
-    }
-
     fn persist_cron_continuation(&self, request: MasterContinuationRequest) -> std::io::Result<()> {
         let mut state = self.state();
         if state.supervisor_store.is_none() {

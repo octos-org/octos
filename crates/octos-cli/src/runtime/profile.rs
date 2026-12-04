@@ -1689,13 +1689,18 @@ impl ProfileRuntime {
                 let session = octos_core::SessionKey(session_id.to_owned());
                 // A newly opened session has no transcript file yet; its
                 // rehydrated workspace is the authoritative live-session check.
-                if crate::api::ui_protocol_transport::session_workspace_root_for_profile(
-                    Some(&self.profile_id),
-                    &session,
-                )
-                .is_none()
-                {
+                let Some(root) =
+                    crate::api::ui_protocol_transport::session_workspace_root_for_profile(
+                        Some(&self.profile_id),
+                        &session,
+                    )
+                else {
                     return Err("session_open_required".to_owned());
+                };
+                if let Some(workspace) = &job.state.delivery_workspace
+                    && root.canonicalize().ok().as_ref() != Some(workspace)
+                {
+                    return Err("cron_event_workspace_changed".to_owned());
                 }
                 let scheduled_fire_at_ms = job.state.delivery_fire_at_ms;
                 let run_id = job

@@ -34754,6 +34754,7 @@ async fn handle_cron_list(
                     "count": count,
                     "gateway_running": gateway_running,
                     "folder_trigger_supported": result.folder_trigger_supported,
+                    "webhook_trigger_supported": result.webhook_trigger_supported,
                     "truncated": truncated,
                 }),
             );

@@ -3264,6 +3264,11 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 - A run advances from `queued` to `running` only as a specific turn is admitted. The terminal status, error and artifacts come from that turn. Cost is absent when Core cannot identify it exactly. A direct reminder has zero model cost, and its outcome is unknown without a delivery confirmation.
 - Scheduled delivery failures retry with the same occurrence identity; failure after admission does not replay the turn. Three consecutive failed scheduled turns pause recurrence. Interruption, manual outcomes and notification delivery are independent.
 
+#### Event triggers ([UPCR-2026-R42D607C9](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R42D607C9_EVENT_AUTOMATION.md))
+
+- `cron/list` reports `webhook_trigger_supported` for an eligible Serve session. `cron/create` accepts `Webhook` with a server key alias. POST admission uses the exact path returned in the job schedule.
+- Rows with `event_history: true` expose `cron/runs` under the same session scope. An event occurrence carries `trigger: "event"` and has the same outcome fields as a timer occurrence.
+
 #### `cron/toggle`
 
 - Gate: `auxiliary.rest_to_ws.v1`
