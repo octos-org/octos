@@ -67,7 +67,32 @@ pub trait LlmProvider: Send + Sync {
 
     /// Get the maximum output tokens this model supports per call.
     fn max_output_tokens(&self) -> u32 {
-        context::max_output_tokens(self.model_id())
+        context::native_output_limits(self.provider_name(), self.model_id()).map_or_else(
+            || context::max_output_tokens(self.model_id()),
+            |(_, output)| output,
+        )
+    }
+
+    /// Resolve at the leaf so fallback requests use the model that actually serves them.
+    /// Leave an unknown optional wire limit to the endpoint. Explicit budgets for
+    /// short tasks remain meaningful even for an unlisted model.
+    fn request_output_tokens(
+        &self,
+        config: &ChatConfig,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Option<u32> {
+        let Some((window, native)) =
+            context::native_output_limits(self.provider_name(), self.model_id())
+        else {
+            return config.max_tokens;
+        };
+        let limit = config.max_tokens.unwrap_or(native).min(native);
+        Some(context::fit_output(
+            limit,
+            window,
+            self.estimate_request_tokens(messages, tools),
+        ))
     }
 
     /// Whether a user message's images are sent to the model as images.
