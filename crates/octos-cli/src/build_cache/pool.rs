@@ -796,33 +796,16 @@ pub fn acquire_detached(
     config: &BuildCacheConfig,
     holder: &HolderInfo,
 ) -> Result<DetachedSlot, BuildCacheError> {
-    let pid = holder.pid_override.unwrap_or_else(std::process::id);
-    let holder = HolderInfo {
-        pid_override: Some(pid),
-        ..holder.clone()
-    };
-    let mut slot = acquire(pool_root, repo_key, SlotPurpose::Verify, config, &holder)?;
-    let detached = DetachedSlot {
-        path: slot.path.clone(),
-        target_dir: slot.target_dir.clone(),
-        claim_token: slot.claim_token.clone(),
-    };
-    // Drop the flock ON PURPOSE, right here — the defining property of the
-    // detached (#6) model: from this line on, the slot's held-state is
-    // `holder.json` + pid liveness, nothing else. We do NOT leak the fd
-    // (`std::mem::forget`): a leaked fd would keep the flock alive for the
-    // whole CLI process, which (a) is indistinguishable from a peer-style
-    // live holder for the duration of a long-lived CLI, and (b) pushes the
-    // transition point to "whenever the process happens to exit" instead
-    // of this explicit, documented line. Closing the fd here makes
-    // `release_detached` (and `gc`) see exactly the §3.5 arm-2 world:
-    // no flock, metadata present, pid alive ⇒ held; pid dead ⇒ reapable.
-    slot.lock = None;
-    Ok(detached)
+    let slot = acquire(pool_root, repo_key, SlotPurpose::Verify, config, holder)?;
+    drop(slot.lock);
+    Ok(DetachedSlot {
+        path: slot.path,
+        target_dir: slot.target_dir,
+        claim_token: slot.claim_token,
+    })
 }
 
-/// Identity of a slot acquired by [`acquire_detached`] — paths only, no
-/// lock handle (the fd was leaked by design; see that function).
+/// Identity of a slot acquired by [`acquire_detached`], with its lock released.
 #[derive(Debug, Clone)]
 pub struct DetachedSlot {
     /// The slot directory (`<pool-root>/<repo-key>/verify-N`).
@@ -837,7 +820,7 @@ pub struct DetachedSlot {
 /// one that acquired it (`octos cache release --slot <path> --token <token>`).
 ///
 /// Truth model (§3.5 arm 2, the cross-process half — see the long comment
-/// on [`leak_for_detached_holder`]): between the acquire CLI exiting and
+/// on [`acquire_detached`]): between the acquire CLI exiting and
 /// the release CLI running, the only thing keeping this slot "held" is
 /// `holder.json` + pid liveness. Re-acquiring the `.lock` here is
 /// therefore SAFE only because a detached holder never keeps the flock;
