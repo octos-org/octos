@@ -2525,7 +2525,7 @@ async fn read_session_workspace_file(
     })
 }
 
-fn workspace_mime_type(path: &std::path::Path) -> &'static str {
+pub(super) fn workspace_mime_type(path: &std::path::Path) -> &'static str {
     match path
         .extension()
         .and_then(|value| value.to_str())

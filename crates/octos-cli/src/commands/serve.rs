@@ -448,6 +448,14 @@ pub struct ServeCommand {
     /// redirect to this origin, defaulting to the local web client on 127.0.0.1:4173.
     #[arg(long, value_name = "URL")]
     pub web_url: Option<String>,
+    /// Separate origin for the public snapshot viewer. Serve its page on that origin.
+    #[arg(long, requires_all = ["share_read_port", "web_url"], conflicts_with_all = ["stdio", "host_managed"])]
+    pub share_viewer_url: Option<String>,
+
+    /// Dedicated loopback HTTP port for the viewer's public read endpoint.
+    /// Configure per-client read limits at the trusted viewer proxy.
+    #[arg(long, requires = "share_viewer_url")]
+    pub share_read_port: Option<u16>,
 
     /// Enable the no-password "solo" login (`POST /api/auth/solo*`) for a
     /// local single-user install. OFF by default. Only honoured for direct
@@ -2150,6 +2158,19 @@ impl ServeCommand {
             // only). Keep this install ahead of any future eager boot reconcile.
             crate::api::ui_protocol_transport::spawn_monitor_expired_sink(state.clone());
         }
+
+        let _share_listener = if !self.stdio && !self.host_managed {
+            crate::api::snapshot_sharing::start(
+                &state,
+                &data_dir,
+                self.share_viewer_url.as_deref(),
+                self.web_url.as_deref(),
+                self.share_read_port,
+            )
+            .await?
+        } else {
+            None
+        };
 
         // T-0654: `serve.im` bots are this serve's alone. Take them and check
         // every binding before a gateway starts or a request arrives; held

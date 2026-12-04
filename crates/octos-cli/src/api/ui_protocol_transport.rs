@@ -886,6 +886,7 @@ impl ConnectionFailureSignal {
 #[derive(Clone)]
 pub(crate) struct WsConnection {
     notification_identity: Option<AuthIdentity>,
+    snapshot_owner: Option<Arc<super::snapshot_sharing::Owner>>,
     writer: mpsc::Sender<WsMessage>,
     stdio_writer: Option<std::sync::mpsc::SyncSender<WsMessage>>,
     metrics: Arc<ConnectionMetrics>,
@@ -972,6 +973,7 @@ impl WsConnection {
             external: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_ingress: false,
             notification_identity: None,
+            snapshot_owner: None,
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
@@ -1005,6 +1007,7 @@ impl WsConnection {
             external: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_ingress: false,
             notification_identity: None,
+            snapshot_owner: None,
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
@@ -1976,6 +1979,7 @@ struct ActiveTurn {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ConnectionUiFeatures {
     notification_access: bool,
+    snapshot_sharing: bool,
     typed_approvals: bool,
     pane_snapshots: bool,
     session_workspace_cwd: bool,
@@ -2311,6 +2315,7 @@ impl ConnectionUiFeatures {
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
             ),
             notification_access: false,
+            snapshot_sharing: false,
             header_present: has_any_ui_feature_token(headers, query),
             stdio_transport: false,
         }
@@ -2378,6 +2383,7 @@ impl ConnectionUiFeatures {
             mcp_connector_manage_v1: true,
             mcp_oauth_v1: true,
             notification_access: false,
+            snapshot_sharing: false,
             header_present: true,
             stdio_transport: true,
         }
@@ -2465,6 +2471,7 @@ impl ConnectionUiFeatures {
             ),
             mcp_oauth_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
             notification_access: false,
+            snapshot_sharing: false,
             header_present: true,
             stdio_transport,
         }
@@ -2740,6 +2747,9 @@ impl ConnectionUiFeatures {
             &mut capabilities.supported_features,
             APPUI_FEATURE_PEER_PREPARE_INPUTS,
         );
+        if self.snapshot_sharing {
+            super::snapshot_sharing::advertise(&mut capabilities);
+        }
         for method in APPUI_EXTRA_METHODS {
             if notification_rpc::METHODS.contains(method) && !self.notification_access {
                 continue;
@@ -7771,6 +7781,10 @@ async fn ui_protocol_connection(
         ..WsConnection::new(writer_tx)
     };
     features.notification_access = ws.notification_identity.is_some();
+    ws.snapshot_owner =
+        super::snapshot_sharing::connection_owner(&state, ws.notification_identity.as_ref())
+            .map(Arc::new);
+    features.snapshot_sharing = ws.snapshot_owner.is_some();
     ws.set_external(connection_is_external);
     if !ws.server_owns_turns() {
         features.chat_connector_consent = false;
@@ -21949,6 +21963,9 @@ async fn handle_raw_appui_rpc_with_identity(
     }
 
     let result = match request.method.as_str() {
+        method if super::snapshot_sharing::METHODS.contains(&method) => {
+            super::snapshot_sharing::rpc(state, ws.snapshot_owner.as_deref(), request).await
+        }
         method if notification_rpc::METHODS.contains(&method) => {
             notification_rpc::dispatch(
                 ws,
@@ -22601,6 +22618,7 @@ fn handle_client_hello_rpc(
         features.session_workspace_cwd = false;
     }
     features.notification_access = ws.notification_identity.is_some();
+    features.snapshot_sharing = ws.snapshot_owner.is_some();
     ws.update_live_features(*features);
     let transport = if features.stdio_transport {
         "stdio"
@@ -22797,7 +22815,9 @@ fn string_session_with_optional_topic(session_id: &str, topic: Option<&str>) -> 
 /// adding it here without a matching arm panics the `unreachable!`. Both point
 /// back to this one function.
 fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
-    if notification_rpc::METHODS.contains(&method) {
+    if notification_rpc::METHODS.contains(&method)
+        || super::snapshot_sharing::METHODS.contains(&method)
+    {
         return !stdio_transport;
     }
     if cfg!(unix) && matches!(method, EDIT_OPEN | EDIT_SAVE) {
