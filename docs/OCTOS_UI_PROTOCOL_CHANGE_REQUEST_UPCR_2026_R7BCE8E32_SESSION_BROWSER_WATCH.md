@@ -122,6 +122,14 @@ Notifications go only to the connection holding the watch. They are ephemeral: t
 
   A denial reveals nothing about the session's browser.
 
+On a multi-user server, the operator grants live viewing to an existing account login for an individual workspace. In the server data directory, next to `auth_sessions.json`, create `browser_workspace_owners.json` with a JSON array of records:
+
+```json
+[{"profile_id":"account-id","workspace_id":"ws_…","bearer_sha256":"<64 lowercase hex characters>"}]
+```
+
+Use the workspace ID returned by `workspace/list` and the SHA-256 of the exact login bearer bytes, without a trailing newline. Keep the file owner-writable only and replace it atomically when changing grants. Removing a record takes effect on open watches before further delivery on the next authorization check (at most two seconds on an idle connection). The account must still own the profile and its login must remain valid. These grants apply only to browser viewing. Solo instances continue to accept their authenticated operator.
+
 ## Compatibility
 
 Nothing existing changes on the wire. A client that does not negotiate the feature never receives these notifications. An older server without the feature fails closed: the client offers no browser view. With viewing disabled, which is the default, the browser tool behaves as today.

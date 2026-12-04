@@ -17,6 +17,8 @@ use tokio::sync::RwLock;
 
 use crate::user_store::{User, UserRole, UserStore};
 
+mod browser_auth;
+
 pub use octos_services::config::{DashboardAuthConfig, SmtpConfig};
 
 struct PendingOtp {

@@ -34,6 +34,10 @@ use super::user_admin;
 use super::webhook_proxy;
 use crate::user_store::UserRole;
 
+/// Original bearer for a browser watch that must survive repeated authorization.
+#[derive(Clone)]
+pub struct BrowserCredential(pub(crate) String);
+
 /// Authentication identity extracted by the auth middleware.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthIdentity {
@@ -1333,6 +1337,9 @@ async fn user_auth_middleware(
         {
             log_user_auth_rejection(&method, request_log_path(&req), &token);
             return Err(StatusCode::FORBIDDEN);
+        }
+        if uri.path() == "/api/ui-protocol/ws" {
+            req.extensions_mut().insert(BrowserCredential(token));
         }
         req.extensions_mut().insert(identity);
         return Ok(next.run(req).await);
