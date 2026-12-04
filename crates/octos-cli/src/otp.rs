@@ -585,6 +585,14 @@ impl AuthManager {
         Ok(token)
     }
 
+    /// Validate a session token. Returns (user_id, role) if valid.
+    /// Re-reads user role from disk to reflect role changes / deletions.
+    pub async fn validate_session(&self, token: &str) -> Option<(String, UserRole)> {
+        self.validated_session_user(token)
+            .await
+            .map(|user| (user.id, user.role))
+    }
+
     /// Return the account whose identity and role were checked for this token.
     pub(crate) async fn validated_session_user(&self, token: &str) -> Option<User> {
         let (user_id, account_created_at, issued_at) = {

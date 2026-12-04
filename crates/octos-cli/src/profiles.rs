@@ -2992,14 +2992,13 @@ pub fn diff_profiles(old: &UserProfile, new: &UserProfile) -> ProfileChange {
     ProfileChange::Unchanged
 }
 
-/// Webhook port needed by any profile channel that listens for HTTP webhooks
-/// (today only a Feishu channel in webhook mode).
+/// Check if a profile has a Feishu channel and return its webhook port configuration.
 ///
 /// Returns:
 /// - `Some(Some(port))` — Feishu channel exists with explicit webhook port
 /// - `Some(None)` — Feishu channel exists but needs an auto-assigned port
 /// - `None` — no Feishu channel
-pub fn profile_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
+pub fn feishu_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
     for ch in &profile.config.channels {
         if let ChannelCredentials::Feishu {
             mode, webhook_port, ..
@@ -3008,6 +3007,15 @@ pub fn profile_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
             if mode == "webhook" {
                 return Some(*webhook_port);
             }
+        }
+    }
+    None
+}
+
+/// Webhook port needed by any profile channel that listens for HTTP webhooks.
+pub fn profile_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
+    feishu_webhook_port(profile)
+}
         }
     }
     None

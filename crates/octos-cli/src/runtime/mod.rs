@@ -42,7 +42,7 @@
 //! assembler. Per-session state — workspace_root, the workspace-
 //! bound tool registry, the per-session Agent, the per-session
 //! SessionManager — lives on [`SessionRuntime`] and is materialized
-//! on demand via [`SessionRuntimeCache::get_or_init_with_permissions`].
+//! on demand via [`SessionRuntimeCache::get_or_init`].
 //!
 //! Every `/api/chat` and UI Protocol turn dispatcher resolves
 //! through `state.profiles` + `state.session_cache` and fails
