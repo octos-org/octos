@@ -62,6 +62,15 @@ impl GatewayDispatcher {
         }
     }
 
+    /// Send a plain text reply on `channel`/`chat_id`; a closed outbound
+    /// channel means the gateway is shutting down, so the error is dropped.
+    async fn reply(&self, channel: &str, chat_id: &str, content: impl Into<String>) {
+        let _ = self
+            .out_tx
+            .send(make_reply(channel, chat_id, content))
+            .await;
+    }
+
     /// Set the data directory for per-user files (soul.md, etc.).
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.data_dir = Some(data_dir);
@@ -118,9 +127,7 @@ impl GatewayDispatcher {
         if name.is_empty() {
             match self.session_mgr.lock().await.clear(session_key).await {
                 Ok(()) => {
-                    let _ = self
-                        .out_tx
-                        .send(make_reply(reply_channel, reply_chat_id, "Session cleared."))
+                    self.reply(reply_channel, reply_chat_id, "Session cleared.")
                         .await;
                 }
                 Err(e) => {
@@ -128,14 +135,12 @@ impl GatewayDispatcher {
                 }
             }
         } else if let Err(reason) = validate_topic_name(name) {
-            let _ = self
-                .out_tx
-                .send(make_reply(
-                    reply_channel,
-                    reply_chat_id,
-                    format!("Invalid session name: {reason}"),
-                ))
-                .await;
+            self.reply(
+                reply_channel,
+                reply_chat_id,
+                format!("Invalid session name: {reason}"),
+            )
+            .await;
         } else {
             // Issue #1016: normalize the plural `sites` alias to the canonical
             // singular `site` form BEFORE touching session state. The WS path
@@ -239,10 +244,7 @@ impl GatewayDispatcher {
                 format!("Switched to session: {name}")
             };
 
-            let _ = self
-                .out_tx
-                .send(make_reply(reply_channel, reply_chat_id, reply))
-                .await;
+            self.reply(reply_channel, reply_chat_id, reply).await;
         }
         Some(DispatchResult::Handled)
     }
@@ -274,25 +276,17 @@ impl GatewayDispatcher {
                 .await
                 .switch_to(base_key_str, "")
                 .unwrap_or_else(|e| warn!("switch_to failed: {e}"));
-            let _ = self
-                .out_tx
-                .send(make_reply(
-                    reply_channel,
-                    reply_chat_id,
-                    "Switched to default session.",
-                ))
+            self.reply(reply_channel, reply_chat_id, "Switched to default session.")
                 .await;
             let target_key = self.profiled_key(&inbound.channel, &inbound.chat_id, "");
             self.flush_pending(&target_key.to_string()).await;
         } else if let Err(reason) = validate_topic_name(name) {
-            let _ = self
-                .out_tx
-                .send(make_reply(
-                    reply_channel,
-                    reply_chat_id,
-                    format!("Invalid session name: {reason}"),
-                ))
-                .await;
+            self.reply(
+                reply_channel,
+                reply_chat_id,
+                format!("Invalid session name: {reason}"),
+            )
+            .await;
         } else {
             self.active_sessions
                 .write()
@@ -319,14 +313,12 @@ impl GatewayDispatcher {
                 }
             };
 
-            let _ = self
-                .out_tx
-                .send(make_reply(
-                    reply_channel,
-                    reply_chat_id,
-                    format!("Switched to session: {name}{preview}"),
-                ))
-                .await;
+            self.reply(
+                reply_channel,
+                reply_chat_id,
+                format!("Switched to session: {name}{preview}"),
+            )
+            .await;
 
             self.flush_pending(&new_key.to_string()).await;
         }
@@ -357,14 +349,12 @@ impl GatewayDispatcher {
             .to_string();
 
         if entries.is_empty() {
-            let _ = self
-                .out_tx
-                .send(make_reply(
-                    reply_channel,
-                    reply_chat_id,
-                    "No sessions found. Use /new <name> to create one.",
-                ))
-                .await;
+            self.reply(
+                reply_channel,
+                reply_chat_id,
+                "No sessions found. Use /new <name> to create one.",
+            )
+            .await;
         } else {
             let keyboard = session_ui::build_session_keyboard(&entries, &active_topic);
             let text = session_ui::build_session_text(&entries, &active_topic);
@@ -395,27 +385,23 @@ impl GatewayDispatcher {
                 } else {
                     topic.clone()
                 };
-                let _ = self
-                    .out_tx
-                    .send(make_reply(
-                        reply_channel,
-                        reply_chat_id,
-                        format!("Switched back to session: {label}"),
-                    ))
-                    .await;
+                self.reply(
+                    reply_channel,
+                    reply_chat_id,
+                    format!("Switched back to session: {label}"),
+                )
+                .await;
 
                 let target_key = self.profiled_key(&inbound.channel, &inbound.chat_id, &topic);
                 self.flush_pending(&target_key.to_string()).await;
             }
             Ok(None) => {
-                let _ = self
-                    .out_tx
-                    .send(make_reply(
-                        reply_channel,
-                        reply_chat_id,
-                        "No previous session to switch to.",
-                    ))
-                    .await;
+                self.reply(
+                    reply_channel,
+                    reply_chat_id,
+                    "No previous session to switch to.",
+                )
+                .await;
             }
             Err(e) => {
                 warn!("go_back failed: {e}");
@@ -453,14 +439,12 @@ impl GatewayDispatcher {
                 .get_active_topic(base_key_str)
                 .to_string();
             if current_topic.is_empty() {
-                let _ = self
-                    .out_tx
-                    .send(make_reply(
-                        reply_channel,
-                        reply_chat_id,
-                        "Cannot delete the default session. Use /clear to reset it.",
-                    ))
-                    .await;
+                self.reply(
+                    reply_channel,
+                    reply_chat_id,
+                    "Cannot delete the default session. Use /clear to reset it.",
+                )
+                .await;
             } else {
                 let del_key = self.profiled_key(&inbound.channel, &inbound.chat_id, &current_topic);
                 match self.session_mgr.lock().await.delete(&del_key).await {
@@ -471,14 +455,12 @@ impl GatewayDispatcher {
                             .await
                             .remove_topic(base_key_str, &current_topic)
                             .unwrap_or_else(|e| warn!("remove_topic failed: {e}"));
-                        let _ = self
-                            .out_tx
-                            .send(make_reply(
-                                reply_channel,
-                                reply_chat_id,
-                                format!("Deleted session: {current_topic}"),
-                            ))
-                            .await;
+                        self.reply(
+                            reply_channel,
+                            reply_chat_id,
+                            format!("Deleted session: {current_topic}"),
+                        )
+                        .await;
                     }
                     Err(e) => {
                         warn!("session delete failed: {e}");
@@ -495,14 +477,12 @@ impl GatewayDispatcher {
                         .await
                         .remove_topic(base_key_str, name)
                         .unwrap_or_else(|e| warn!("remove_topic failed: {e}"));
-                    let _ = self
-                        .out_tx
-                        .send(make_reply(
-                            reply_channel,
-                            reply_chat_id,
-                            format!("Deleted session: {name}"),
-                        ))
-                        .await;
+                    self.reply(
+                        reply_channel,
+                        reply_chat_id,
+                        format!("Deleted session: {name}"),
+                    )
+                    .await;
                 }
                 Err(e) => {
                     warn!("delete session failed: {e}");
@@ -581,14 +561,12 @@ impl GatewayDispatcher {
         let data_dir = match &self.data_dir {
             Some(d) => d,
             None => {
-                let _ = self
-                    .out_tx
-                    .send(make_reply(
-                        reply_channel,
-                        reply_chat_id,
-                        "Soul not available (no data directory configured).",
-                    ))
-                    .await;
+                self.reply(
+                    reply_channel,
+                    reply_chat_id,
+                    "Soul not available (no data directory configured).",
+                )
+                .await;
                 return Some(DispatchResult::Handled);
             }
         };
@@ -609,10 +587,7 @@ impl GatewayDispatcher {
                     None => "No custom soul set. Using default.".to_string(),
                 },
             };
-            let _ = self
-                .out_tx
-                .send(make_reply(reply_channel, reply_chat_id, reply))
-                .await;
+            self.reply(reply_channel, reply_chat_id, reply).await;
         } else if arg.eq_ignore_ascii_case("reset") {
             match crate::soul_service::remove_soul_for_session(data_dir, &soul_key) {
                 Ok(()) => {
@@ -624,46 +599,37 @@ impl GatewayDispatcher {
                     } else {
                         "Soul reset to default. Takes effect in new sessions."
                     };
-                    let _ = self
-                        .out_tx
-                        .send(make_reply(reply_channel, reply_chat_id, msg))
-                        .await;
+                    self.reply(reply_channel, reply_chat_id, msg).await;
                 }
                 Err(e) => {
                     warn!("failed to remove soul: {e}");
-                    let _ = self
-                        .out_tx
-                        .send(make_reply(
-                            reply_channel,
-                            reply_chat_id,
-                            format!("Failed to reset soul: {e}"),
-                        ))
-                        .await;
+                    self.reply(
+                        reply_channel,
+                        reply_chat_id,
+                        format!("Failed to reset soul: {e}"),
+                    )
+                    .await;
                 }
             }
         } else {
             match crate::soul_service::write_soul_for_session(data_dir, &soul_key, arg) {
                 Ok(()) => {
                     info!(session = %soul_key, soul_len = arg.len(), "user soul updated");
-                    let _ = self
-                        .out_tx
-                        .send(make_reply(
-                            reply_channel,
-                            reply_chat_id,
-                            "Soul updated. Takes effect in new sessions.",
-                        ))
-                        .await;
+                    self.reply(
+                        reply_channel,
+                        reply_chat_id,
+                        "Soul updated. Takes effect in new sessions.",
+                    )
+                    .await;
                 }
                 Err(e) => {
                     warn!("failed to write soul: {e}");
-                    let _ = self
-                        .out_tx
-                        .send(make_reply(
-                            reply_channel,
-                            reply_chat_id,
-                            format!("Failed to update soul: {e}"),
-                        ))
-                        .await;
+                    self.reply(
+                        reply_channel,
+                        reply_chat_id,
+                        format!("Failed to update soul: {e}"),
+                    )
+                    .await;
                 }
             }
         }

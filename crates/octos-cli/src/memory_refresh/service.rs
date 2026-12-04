@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 use eyre::{Result, WrapErr};
 use fs2::FileExt;
 use octos_bus::SessionManager;
-use octos_core::{Message, MessageRole};
+use octos_core::Message;
 use octos_llm::{ChatConfig, LlmProvider};
 use octos_memory::MemoryStore;
 
@@ -855,32 +855,8 @@ async fn extract_one_session(
     );
 
     let messages = vec![
-        Message {
-            role: MessageRole::System,
-            content: EXTRACTION_SYSTEM_PROMPT.to_string(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Message {
-            role: MessageRole::User,
-            content: user_prompt.clone(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
+        Message::system(EXTRACTION_SYSTEM_PROMPT),
+        Message::user(user_prompt.clone()),
     ];
     let config = ChatConfig {
         max_tokens: Some(2_000),
