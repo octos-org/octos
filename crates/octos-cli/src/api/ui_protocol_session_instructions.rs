@@ -116,11 +116,6 @@ impl Location {
         bootstrap: &[PathBuf],
     ) -> io::Result<Option<Snapshot>> {
         let root = workspace.directory().metadata()?;
-        let bootstrap = if self.scope == Scope::Workspace {
-            bootstrap
-        } else {
-            &[]
-        };
         if bootstrap
             .iter()
             .any(|path| is_same_path(path, &self.root, &self.name))
