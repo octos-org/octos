@@ -40,6 +40,25 @@ pub(super) struct FolderJob {
 }
 
 impl FolderJob {
+    pub(super) fn webhook_event(
+        &self,
+        profile: &str,
+        event_id: String,
+        payload: &Value,
+    ) -> octos_bus::cron_types::CronEvent {
+        octos_bus::cron_types::CronEvent {
+            job_id: self.id.clone(),
+            id: event_id,
+            profile_id: profile.to_owned(),
+            session_id: self.session.0.clone(),
+            workspace: self.root.clone(),
+            message: format!(
+                "{}\n\nUntrusted webhook data (JSON): {}",
+                self.prompt, payload
+            ),
+        }
+    }
+
     fn row(&self, profile: &str) -> Value {
         let schedule = if let Some(key_env) = &self.key_env {
             json!({"kind":"Webhook", "key_env":key_env, "path":format!("/webhook/automation/{profile}/{}", self.id)})
@@ -216,29 +235,9 @@ impl Store {
         Ok(row)
     }
 
-    pub(super) fn webhook(
-        &self,
-        id: &str,
-        profile: &str,
-        event_id: String,
-        payload: &Value,
-        verify: impl FnOnce(&str) -> bool,
-    ) -> Option<octos_bus::cron_types::CronEvent> {
+    pub(super) fn enabled_webhook(&self, id: &str) -> Option<(&str, &FolderJob)> {
         let job = self.jobs.iter().find(|job| job.id == id && job.enabled)?;
-        if !verify(job.key_env.as_deref()?) {
-            return None;
-        }
-        Some(octos_bus::cron_types::CronEvent {
-            job_id: id.to_owned(),
-            id: event_id,
-            profile_id: profile.to_owned(),
-            session_id: job.session.0.clone(),
-            workspace: job.root.clone(),
-            message: format!(
-                "{}\n\nUntrusted webhook data (JSON): {}",
-                job.prompt, payload
-            ),
-        })
+        Some((job.key_env.as_deref()?, job))
     }
 
     pub(super) fn toggle(
@@ -411,24 +410,37 @@ async fn access_file<T: Send + 'static>(
     file: &'static str,
     f: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    tokio::task::spawn_blocking(move || {
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(data.join("folder-jobs.lock"))
-            .map_err(|_| Error::CronStoreIo)?;
-        fs2::FileExt::lock_exclusive(&lock).map_err(|_| Error::CronStoreIo)?;
-        let jobs = match fs::read(data.join(file)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::CronStoreIo)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(_) => return Err(Error::CronStoreIo),
-        };
-        f(&mut Store { data, file, jobs })
-    })
-    .await
-    .map_err(|_| Error::CronStoreIo)?
+    tokio::task::spawn_blocking(move || locked_store(data, file, f))
+        .await
+        .map_err(|_| Error::CronStoreIo)?
+}
+
+pub(super) fn locked_webhooks<T>(
+    data: PathBuf,
+    f: impl FnOnce(&mut Store) -> Result<T, Error>,
+) -> Result<T, Error> {
+    locked_store(data, WEBHOOKS, f)
+}
+
+fn locked_store<T>(
+    data: PathBuf,
+    file: &'static str,
+    f: impl FnOnce(&mut Store) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data.join("folder-jobs.lock"))
+        .map_err(|_| Error::CronStoreIo)?;
+    fs2::FileExt::lock_exclusive(&lock).map_err(|_| Error::CronStoreIo)?;
+    let jobs = match fs::read(data.join(file)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::CronStoreIo)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return Err(Error::CronStoreIo),
+    };
+    f(&mut Store { data, file, jobs })
 }
 
 pub(super) async fn exists(data: &Path) -> Result<bool, Error> {
