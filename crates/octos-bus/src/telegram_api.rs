@@ -288,8 +288,7 @@ impl TelegramBotApi {
         if let Some(topic) = topic {
             body["message_thread_id"] = json!(topic);
         }
-        self.call("sendMessage", body).await?;
-        Ok(())
+        self.call("sendMessage", body).await.map(drop)
     }
 
     /// [`Self::send_message`] with an inline keyboard (one `(label, callback

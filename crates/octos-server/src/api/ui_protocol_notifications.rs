@@ -360,7 +360,7 @@ async fn resolve(
             if !super::super::notification_events::group_delivery_current(
                 state,
                 ledger,
-                group,
+                Some(group),
                 row.event.approval_id.as_deref(),
             )
             .await

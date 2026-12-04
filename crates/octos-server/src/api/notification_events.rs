@@ -406,18 +406,13 @@ impl NotificationEvents {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&row.destination_id)
                     .cloned();
-                let group_live = match &row.group {
-                    None => true,
-                    Some(group) => {
-                        group_delivery_current(
-                            state,
-                            ledger,
-                            group,
-                            row.event.approval_id.as_deref(),
-                        )
-                        .await
-                    }
-                };
+                let group_live = group_delivery_current(
+                    state,
+                    ledger,
+                    row.group.as_ref(),
+                    row.event.approval_id.as_deref(),
+                )
+                .await;
                 let result = match (target, self.link(id)) {
                     (Some(target), Some(link))
                         if group_live
@@ -457,19 +452,21 @@ pub(super) async fn group_approval_binding(
 pub(super) async fn group_delivery_current(
     state: &AppState,
     ledger: &UiProtocolLedger,
-    group: &GroupApproval,
+    group: Option<&GroupApproval>,
     approval: Option<&str>,
 ) -> bool {
-    let Some(id) = approval
-        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        .map(octos_ui_protocol::ui_protocol::ApprovalId)
-    else {
+    let Some(group) = group else {
+        return true;
+    };
+    let Some(id) = approval.and_then(|id| uuid::Uuid::parse_str(id).ok()) else {
         return false;
     };
     let Some(binding) = group_approval_binding(state, ledger, group).await else {
         return false;
     };
-    let pending = crate::contracts::contract_stores().approvals.group(&id);
+    let pending = crate::contracts::contract_stores()
+        .approvals
+        .group(&octos_ui_protocol::ui_protocol::ApprovalId(id));
     pending.as_ref() == Some(group)
         && ledger
             .notifications

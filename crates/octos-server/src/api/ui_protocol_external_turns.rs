@@ -30,7 +30,7 @@ use crate::runtime::chat_workspace;
 use sha2::Digest;
 
 pub(crate) use group::AdmittedGroup;
-pub(super) use group::group_rule_approval;
+pub(super) use group::configure_group_tools;
 
 /// Where a profile keeps the ids of the external turns it was asked to run.
 const JOURNAL_DIR: &str = "external_turns";
@@ -178,6 +178,21 @@ pub(crate) struct ExternalTurns {
     starting: TokioMutex<()>,
 }
 
+fn text_turn(session_id: &SessionKey, turn_id: &TurnId, text: String) -> TurnStartParams {
+    TurnStartParams {
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        input: vec![InputItem::Text { text }],
+        media: Vec::new(),
+        topic: None,
+        rewrite_for: None,
+        reasoning_effort: None,
+        tool_context: None,
+        live_video: false,
+        origin: None,
+    }
+}
+
 impl ExternalTurns {
     pub(crate) fn new(
         state: Arc<AppState>,
@@ -258,18 +273,6 @@ impl ExternalTurns {
         record_dispatch(&chat.profile.data_dir, &chat.session_id, &turn_id).map_err(|error| {
             RpcError::internal_error(format!("could not record the turn before it runs: {error}"))
         })?;
-        let params = TurnStartParams {
-            session_id: chat.session_id.clone(),
-            turn_id: turn_id.clone(),
-            input: vec![InputItem::Text { text: text.into() }],
-            media: Vec::new(),
-            topic: None,
-            rewrite_for: None,
-            reasoning_effort: None,
-            tool_context: None,
-            live_video: false,
-            origin: None,
-        };
         let profile = Some(chat.profile.id.as_str());
         let start = SessionTurnService::new(&self.state, &self.ledger)
             .start_turn(
@@ -280,7 +283,7 @@ impl ExternalTurns {
                 profile,
                 profile,
                 Self::ui_features(),
-                params,
+                text_turn(&chat.session_id, &turn_id, text.into()),
                 None,
             )
             .await;
@@ -462,26 +465,21 @@ mod group {
     use octos_bus::im_group_message::GroupMessage;
     use octos_ui_protocol::ui_protocol::ImGroupSender;
     use octos_store::im_group_bindings as store;
+    use octos_store::notification_outbox::GroupApproval;
 
     use crate::api::{notification_events::owner_key, workspace_registry};
 
     pub(crate) struct AdmittedGroup {
-        group: store::Group,
-        claim: store::Claim,
+        approval: GroupApproval,
         workspace: store::Workspace,
         root: PathBuf,
-        destination_id: String,
         private_sender: String,
         pub(in super::super) owner: AuthIdentity,
     }
 
     impl AdmittedGroup {
-        pub(in super::super) fn approval(&self) -> octos_store::notification_outbox::GroupApproval {
-            octos_store::notification_outbox::GroupApproval {
-                group: self.group.clone(),
-                claim: self.claim.clone(),
-                destination_id: self.destination_id.clone(),
-            }
+        pub(in super::super) fn approval(&self) -> GroupApproval {
+            self.approval.clone()
         }
 
         pub(in super::super) fn root(&self) -> &Path {
@@ -489,12 +487,13 @@ mod group {
         }
 
         pub(in super::super) fn sender(&self) -> ImGroupSender {
+            let claim = &self.approval.claim;
             ImGroupSender {
-                binding_id: self.claim.binding_id,
-                binding_revision: self.claim.revision,
-                platform: self.group.installation.platform,
-                sender_id: self.claim.sender_id.clone(),
-                message_id: self.claim.message_id.clone(),
+                binding_id: claim.binding_id,
+                binding_revision: claim.revision,
+                platform: self.approval.group.installation.platform,
+                sender_id: claim.sender_id.clone(),
+                message_id: claim.message_id.clone(),
                 display_label: None,
             }
         }
@@ -507,11 +506,8 @@ mod group {
             let Ok(bindings) = ledger.group_bindings().await else {
                 return false;
             };
-            bindings
-                .current(&self.group, &self.claim)
-                .is_ok_and(|binding| {
-                    binding.is_some_and(|binding| binding.workspace == self.workspace)
-                })
+            let GroupApproval { group, claim, .. } = &self.approval;
+            matches!(bindings.current(group, claim), Ok(Some(binding)) if binding.workspace == self.workspace)
                 && workspace_root(state, &self.workspace).is_ok_and(|path| path == self.root)
         }
     }
@@ -524,10 +520,24 @@ mod group {
             + Sync,
     >;
 
-    pub(in super::super) fn group_rule_approval(
+    pub(in super::super) fn configure_group_tools(
         requester: &Arc<UiProtocolApprovalRequester>,
+        registry: &mut octos_agent::ToolRegistry,
     ) -> Option<InlineApproval> {
         let group = requester.ws.group()?;
+        let admission = requester.clone();
+        registry.set_workspace_write_authorization(Arc::new(move || {
+            let admission = admission.clone();
+            Box::pin(async move {
+                let permit = admission.ledger.group_admission.clone().lock_owned().await;
+                let group = admission.ws.group().expect("group tool configuration");
+                eyre::ensure!(
+                    group.current(&admission.state, &admission.ledger).await,
+                    "The workspace group binding no longer allows this write"
+                );
+                Ok(permit)
+            })
+        }));
         let owner = group.workspace.profile.clone();
         let sender = group.private_sender.clone();
         let requester = requester.clone();
@@ -621,13 +631,12 @@ mod group {
                 sender_id: &message.sender_id,
                 sent_at: message.sent_at,
             })?;
-            let (claim, replay) = match decision {
-                store::Decision::Ignore => return Ok(()),
+            let claim = match decision {
+                store::Decision::Ignore | store::Decision::Replay(_) => return Ok(()),
                 store::Decision::Deny => {
                     return reply("You cannot start work in this group.".into()).await;
                 }
-                store::Decision::Admit(claim) => (claim, false),
-                store::Decision::Replay(claim) => (claim, true),
+                store::Decision::Admit(claim) => claim,
             };
             let Some(binding) = bindings.current(&group, &claim)? else {
                 return Ok(());
@@ -635,10 +644,6 @@ mod group {
             let profile = binding.workspace.profile.as_str();
             let session = session_id(profile, &claim, message.topic_id.as_deref());
             let turn = TurnId(claim.turn_id);
-            if replay {
-                ledger_record(&self.ledger, &session, &turn).map_err(|e| eyre::eyre!(e.message))?;
-                return Ok(());
-            }
             let root = workspace_root(&self.state, &binding.workspace)?;
             let cwd = root
                 .to_str()
@@ -657,12 +662,14 @@ mod group {
                 });
             let mut connection = LedgerConnection::new();
             connection.group = Some(AdmittedGroup {
-                group,
-                claim,
+                approval: GroupApproval {
+                    group,
+                    claim,
+                    destination_id: binding.destination.id,
+                },
                 workspace: binding.workspace.clone(),
                 root: root.clone(),
-                destination_id: binding.destination.id.clone(),
-                private_sender: binding.destination.sender_id.clone(),
+                private_sender: binding.destination.sender_id,
                 owner,
             });
             let connection = Arc::new(connection);
@@ -699,26 +706,13 @@ mod group {
                 .and_then(|reference| self.ledger.notifications.session_link(reference));
 
             let group = connection
-                .group
-                .as_ref()
+                .group()
                 .expect("the group connection carries its admission");
             let guard = self.ledger.group_admission.lock().await;
             if !group.current(&self.state, &self.ledger).await {
                 return Ok(());
             }
             let mut events = self.ledger.subscribe(&session);
-            let params = TurnStartParams {
-                session_id: session.clone(),
-                turn_id: turn.clone(),
-                input: vec![InputItem::Text { text: message.text }],
-                media: Vec::new(),
-                topic: None,
-                rewrite_for: None,
-                reasoning_effort: None,
-                tool_context: None,
-                live_video: false,
-                origin: None,
-            };
             let start = SessionTurnService::new(&self.state, &self.ledger)
                 .start_turn(
                     &caller,
@@ -728,7 +722,7 @@ mod group {
                     Some(profile),
                     Some(profile),
                     features,
-                    params,
+                    text_turn(&session, &turn, message.text),
                     None,
                 )
                 .await;

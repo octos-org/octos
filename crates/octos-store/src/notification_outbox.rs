@@ -171,32 +171,29 @@ impl NotificationOutbox {
         source: &str,
         mut event: Observation,
         now: DateTime<Utc>,
-        direct: Option<GroupApproval>,
+        group: Option<GroupApproval>,
     ) -> Result<Option<Uuid>> {
         let tx = self.0.begin_write()?;
-        let settings = tx.open_table(SETTINGS)?;
-        let (group, setting) = match direct {
-            Some(group) if event.kind == EventKind::ApprovalRequested => {
-                let setting = Setting {
-                    revision: group.claim.revision,
-                    since: Some(event.occurred_at),
-                    subscription: Some(Subscription {
-                        destination_id: group.destination_id.clone(),
-                        events: [EventKind::ApprovalRequested].into(),
-                    }),
-                };
-                (Some(group), Some(setting))
+        let (destination_id, revision) = if let Some(group) = &group {
+            if event.kind != EventKind::ApprovalRequested {
+                return Ok(None);
             }
-            Some(_) => return Ok(None),
-            None => (None, read_json(&settings, source)?),
-        };
-        let Some(Setting {
-            subscription: Some(subscription),
-            revision,
-            since,
-        }) = setting
-        else {
-            return Ok(None);
+            (group.destination_id.clone(), group.claim.revision)
+        } else {
+            let Some(Setting {
+                subscription: Some(subscription),
+                revision,
+                since,
+            }) = read_json(&tx.open_table(SETTINGS)?, source)?
+            else {
+                return Ok(None);
+            };
+            if !subscription.events.contains(&event.kind)
+                || since.is_none_or(|since| event.occurred_at < since)
+            {
+                return Ok(None);
+            }
+            (subscription.destination_id, revision)
         };
         if event.kind == EventKind::ApprovalRequested {
             let ttls = tx.open_table(APPROVAL_TTLS)?;

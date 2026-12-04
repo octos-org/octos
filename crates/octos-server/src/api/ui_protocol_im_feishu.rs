@@ -70,7 +70,7 @@ struct Callback {
     key: String,
     token: String,
     bridge: Arc<ServeImBridge<String>>,
-    shutdown: CancellationToken,
+    turns: Arc<super::external_turns::ExternalTurns>,
 }
 
 pub(super) fn router(
@@ -78,7 +78,7 @@ pub(super) fn router(
     key: String,
     token: String,
     bridge: Arc<ServeImBridge<String>>,
-    shutdown: CancellationToken,
+    turns: Arc<super::external_turns::ExternalTurns>,
 ) -> Router {
     Router::new()
         .route("/webhook/event", post(receive))
@@ -88,7 +88,7 @@ pub(super) fn router(
             key,
             token,
             bridge,
-            shutdown,
+            turns,
         }))
 }
 
@@ -139,7 +139,6 @@ impl Callback {
                         let parent = message.message_id.clone();
                         let thread = message.topic_id.is_some();
                         if let Err(error) = self
-                            .bridge
                             .turns
                             .receive_group(installation, message, move |text| async move {
                                 bot.api.reply_group_text(&parent, &text, thread).await
@@ -158,7 +157,7 @@ impl Callback {
             };
             tokio::select! {
                 biased;
-                _ = self.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                _ = self.bot.shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 _ = self.bridge.handle_with_tenant(message, private_tenant(&event)) => {}
             }
         }
