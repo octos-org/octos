@@ -857,6 +857,16 @@ impl SessionRuntimeCache {
         canonical
     }
 
+    pub(crate) async fn invalidate_store(&self, profile: &str, key: &SessionKey, store: &Path) {
+        self.inner
+            .write()
+            .await
+            .remove(&(profile.to_owned(), key.clone(), store.to_owned()));
+        if let Some(pool) = &self.browser_views {
+            pool.session_deleted(profile, &key.0, store).await;
+        }
+    }
+
     /// Drop every cached entry for `(profile_id, session_key)` regardless of
     /// the resolved sessions root. Used by M11-D's
     /// `/api/sessions/:id/delete` handler and by the config watcher when a
