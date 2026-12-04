@@ -193,6 +193,7 @@ audio_mp3 = ["octos-agent/audio_mp3"]
 workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 octos-core = { workspace = true }
 tower = { workspace = true }
 axum = { workspace = true }
