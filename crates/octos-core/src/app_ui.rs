@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ui_protocol::{
-    self, ApprovalRespondParams, ApprovalScopesListParams, DiffPreviewGetParams, SessionOpenParams,
+    ApprovalRespondParams, ApprovalScopesListParams, DiffPreviewGetParams, SessionOpenParams,
     TaskCancelParams, TaskListParams, TaskOutputReadParams, TaskRestartFromNodeParams,
     TaskRuntimeState, TurnId, TurnInterruptParams, TurnStartParams, UiCommand, UiNotification,
     UiProgressEvent, methods,
