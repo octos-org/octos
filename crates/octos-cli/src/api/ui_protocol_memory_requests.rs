@@ -133,14 +133,18 @@ async fn admit_request(
 }
 
 pub(super) async fn handle_memory_request(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: MemoryRequestParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_REQUEST;
     let Some(identity) = identity else {
         if close_on_auth_unavailable {
@@ -215,14 +219,18 @@ fn validate_promotion(params: &MemoryPromoteParams) -> Result<usize, RpcError> {
 }
 
 pub(super) async fn handle_memory_promote(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: MemoryPromoteParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_PROMOTE;
     let Some(identity) = identity else {
         if close_on_auth_unavailable {
