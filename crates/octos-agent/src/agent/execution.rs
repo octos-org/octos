@@ -818,38 +818,12 @@ impl Agent {
                                 "[HOOK DENIED] Tool '{tc_name}' was blocked: {reason}. Do not retry."
                             )
                         };
-                        // Clear the activity chip: this early-return skips the
-                        // normal completion paths, so emit the matching
-                        // ToolCompleted the ToolStarted (above) requires. Without
-                        // it the TUI shows a phantom "Using <tool>" chip forever.
-                        reporter.report(ProgressEvent::ToolCompleted {
-                            name: tc_name.clone(),
-                            tool_id: tc_id.clone(),
-                            success: false,
-                            output_preview: octos_core::truncated_utf8(&deny_msg, 200, "..."),
-                            duration: tool_start.elapsed(),
-                        });
-                        return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: deny_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                            false, // hook denial is a failure — cascade in serial mode
-                            None,
-                            // hook denial is an intentional stop — cascade to peers
-                            true,
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            deny_msg,
+                            tool_start,
                         );
                     }
                     HookResult::Modified(new_args) => {
@@ -888,38 +862,12 @@ impl Agent {
                         let deny_msg = format!(
                             "[POLICY DENIED] Tool '{tc_name}' is blocked by provider policy ({reason}). Do not retry."
                         );
-                        // Clear the activity chip: this early-return skips the
-                        // normal completion paths, so emit the matching
-                        // ToolCompleted the ToolStarted (above) requires. Without
-                        // it the TUI shows a phantom "Using <tool>" chip forever.
-                        reporter.report(ProgressEvent::ToolCompleted {
-                            name: tc_name.clone(),
-                            tool_id: tc_id.clone(),
-                            success: false,
-                            output_preview: octos_core::truncated_utf8(&deny_msg, 200, "..."),
-                            duration: tool_start.elapsed(),
-                        });
-                        return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: deny_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                            false, // policy denial is a failure — cascade in serial mode
-                            None,
-                            // policy denial is an intentional stop — cascade to peers
-                            true,
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            deny_msg,
+                            tool_start,
                         );
                     }
                 }
@@ -944,40 +892,12 @@ impl Agent {
                             "[VALIDATION FAILED] Tool '{tc_name}' rejected input: {msg}\n\n\
                              Fix the input and retry."
                         );
-                        // Clear the activity chip: this early-return skips the
-                        // normal completion paths, so emit the matching
-                        // ToolCompleted the ToolStarted (above) requires. Without
-                        // it the TUI shows a phantom "Using <tool>" chip forever
-                        // (reproduced live on mini5: a bad run_pipeline name left
-                        // an "Orchestrating… (1 active)" chip stuck 15+ min).
-                        reporter.report(ProgressEvent::ToolCompleted {
-                            name: tc_name.clone(),
-                            tool_id: tc_id.clone(),
-                            success: false,
-                            output_preview: octos_core::truncated_utf8(&err_msg, 200, "..."),
-                            duration: tool_start.elapsed(),
-                        });
-                        return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: err_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                            false,
-                            None,
-                            // pre-execution denial is an intentional stop — cascade
-                            true,
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            err_msg,
+                            tool_start,
                         );
                     }
                 }
@@ -1046,35 +966,7 @@ impl Agent {
                          running tasks to finish (or cancel them) before starting more. \
                          Do not retry immediately."
                     );
-                    reporter.report(ProgressEvent::ToolCompleted {
-                        name: tc_name.clone(),
-                        tool_id: tc_id.clone(),
-                        success: false,
-                        output_preview: octos_core::truncated_utf8(&cap_msg, 200, "..."),
-                        duration: tool_start.elapsed(),
-                    });
-                    return (
-                        Message {
-                            role: MessageRole::Tool,
-                            content: cap_msg,
-                            media: vec![],
-                            tool_calls: None,
-                            tool_call_id: Some(tc_id),
-                            reasoning_content: None,
-                            client_message_id: None,
-                            thread_id: None,
-                            timestamp: chrono::Utc::now(),
-                            source: None,
-                            participant: None,
-                        },
-                        Vec::new(),
-                        Vec::new(),
-                        None,
-                        false,
-                        None,
-                        // fanout-cap denial is an intentional stop — cascade
-                        true,
-                    );
+                    return refused_result(reporter.as_ref(), &tc_name, tc_id, cap_msg, tool_start);
                 }
                 // The worker may start after the foreground turn has already
                 // finished. Invalidate before handing the job to a detached task.
@@ -2190,19 +2082,7 @@ impl Agent {
                     tools.spawn_only_message(&tc_name)
                 };
                 return (
-                    Message {
-                        role: MessageRole::Tool,
-                        content: handle_payload,
-                        media: vec![],
-                        tool_calls: None,
-                        tool_call_id: Some(tc_id),
-                        reasoning_content: None,
-                        client_message_id: None,
-                        thread_id: None,
-                        timestamp: chrono::Utc::now(),
-                        source: None,
-                        participant: None,
-                    },
+                    super::tool_message(tc_id, handle_payload),
                     Vec::new(),
                     Vec::new(),
                     None,
@@ -3424,31 +3304,45 @@ fn turn_cancelled_message(tool_name: &str) -> String {
     )
 }
 
+/// A failed call's result: the tool message plus no files, usage or metadata.
+/// `cascades` says whether it cancels the remaining peers of a serial batch.
+fn failed_result(tool_call_id: String, message: String, cascades: bool) -> ToolCallResult {
+    (
+        super::tool_message(tool_call_id, message),
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        None,
+        cascades,
+    )
+}
+
+/// Refuse a call before it runs: report the matching `ToolCompleted` (the
+/// early return skips the normal completion path, and without it the UI keeps
+/// a phantom "Using <tool>" chip) and return a cascading failure.
+fn refused_result(
+    reporter: &dyn ProgressReporter,
+    tool_name: &str,
+    tool_call_id: String,
+    message: String,
+    started: Instant,
+) -> ToolCallResult {
+    reporter.report(ProgressEvent::ToolCompleted {
+        name: tool_name.to_string(),
+        tool_id: tool_call_id.clone(),
+        success: false,
+        output_preview: octos_core::truncated_utf8(&message, 200, "..."),
+        duration: started.elapsed(),
+    });
+    failed_result(tool_call_id, message, true)
+}
+
 /// Build a synthetic tool-result message for a tool call that never
 /// started because the turn was already cancelled (T-0241). Same shape as
 /// [`cancelled_result`] so protocol pairing is preserved.
 fn cancelled_result_for(tool_name: &str, tool_id: &str) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: turn_cancelled_message(tool_name),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_id.to_owned()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        false,
-    )
+    failed_result(tool_id.to_owned(), turn_cancelled_message(tool_name), false)
 }
 
 /// Preserve protocol pairing for a call not started because the user steered.
@@ -3465,29 +3359,12 @@ fn steering_deferred_result(tool_call: &octos_core::ToolCall) -> ToolCallResult 
 /// Build a synthetic tool-result message for a peer that was cancelled after
 /// a sibling tool errored in a serial (M8.8) batch.
 fn cancelled_result(tool_call: &octos_core::ToolCall) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: format!(
-                "Tool '{}' cancelled due to earlier sibling error in the same batch. Re-issue this call on the next turn if still needed.",
-                tool_call.name
-            ),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        // a cancelled peer raised no error of its own — do not further cascade
+    failed_result(
+        tool_call.id.clone(),
+        format!(
+            "Tool '{}' cancelled due to earlier sibling error in the same batch. Re-issue this call on the next turn if still needed.",
+            tool_call.name
+        ),
         false,
     )
 }
@@ -3524,55 +3401,21 @@ fn report_timed_out(
 /// work started" bubble without content-prefix matching. The spawned task
 /// itself is NOT aborted — it keeps running detached for cleanup.
 fn timed_out_result(tool_call: &octos_core::ToolCall, elapsed_secs: u64) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: format!(
-                "Tool '{}' timed out after {} seconds",
-                tool_call.name, elapsed_secs
-            ),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        // a timeout cascades to peers the same way a regular error does
+    failed_result(
+        tool_call.id.clone(),
+        format!(
+            "Tool '{}' timed out after {} seconds",
+            tool_call.name, elapsed_secs
+        ),
         true,
     )
 }
 
 /// Build a tool-result message describing a panic inside a spawned tool task.
 fn panic_result(tool_call: &octos_core::ToolCall, reason: &str) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: format!("Tool '{}' panicked: {}", tool_call.name, reason),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        // a panic is an unexpected hard failure — cascade to peers
+    failed_result(
+        tool_call.id.clone(),
+        format!("Tool '{}' panicked: {}", tool_call.name, reason),
         true,
     )
 }
