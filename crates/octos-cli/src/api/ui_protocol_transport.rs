@@ -10174,13 +10174,28 @@ where
     .await;
     // All accepted output is ahead of this FIFO Close. Do not wait for every
     // background sender clone to disappear before letting the writer exit.
+    // Offload blocking channel send and OS thread join to Tokio's blocking pool
+    // so stdio teardown never stalls an async executor worker.
     ws.mark_failed();
     if !writer_finished && let Some(writer) = ws.stdio_writer.as_ref() {
-        let _ = writer.send(WsMessage::Close(None));
+        if let Err(std::sync::mpsc::TrySendError::Full(close_msg)) =
+            writer.try_send(WsMessage::Close(None))
+        {
+            let writer = writer.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = writer.send(close_msg);
+            })
+            .await;
+        }
     }
     drop(ws);
     if writer_finished {
-        if writer_handle.join().is_err() {
+        let joined = tokio::task::spawn_blocking(move || writer_handle.join()).await;
+        if joined
+            .map_err(|_| ())
+            .and_then(|res| res.map_err(|_| ()))
+            .is_err()
+        {
             return Err(eyre::eyre!("AppUI stdio writer thread panicked"));
         }
         if let Some(error) = writer_exit_error {
@@ -10189,7 +10204,12 @@ where
         return dispatch_result;
     }
     let writer_result = writer_done_rx.await;
-    if writer_handle.join().is_err() {
+    let joined = tokio::task::spawn_blocking(move || writer_handle.join()).await;
+    if joined
+        .map_err(|_| ())
+        .and_then(|res| res.map_err(|_| ()))
+        .is_err()
+    {
         return Err(eyre::eyre!("AppUI stdio writer thread panicked"));
     }
     match writer_result {

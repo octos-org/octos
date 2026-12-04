@@ -578,23 +578,31 @@ impl Tool for GoalGetTool {
                     map.insert("peer_findings".to_owned(), Value::Array(live_findings));
                 }
             }
+            // Offload SQLite GoalLedger reads to Tokio's blocking pool so
+            // `GoalLedger::open` / busy_timeout never stalls an executor worker.
             // Also fold in the DURABLE ledger findings (persisted when each
-            // goal-scoped peer completed a turn). These survive restarts and
-            // result.md overwrites — the authoritative history.
-            let ledger_findings = orchestrator.model_goal_ledger_findings(data_dir, &goal_id);
+            // goal-scoped peer completed a turn), OPEN escalations (#1967,
+            // compact shape ≤300 chars, omitted when none are open), and the
+            // bounded ledger DIGEST (#1945, fixed-size summary with task
+            // counts, finding aggregates, and cost_tokens).
+            let (ledger_findings, open_escalations, ledger_digest) = {
+                let data_dir = data_dir.clone();
+                let goal_id = goal_id.clone();
+                let orch = orchestrator.clone();
+                tokio::task::spawn_blocking(move || {
+                    let findings = orch.model_goal_ledger_findings(&data_dir, &goal_id);
+                    let escalations = orch.model_goal_ledger_open_escalations(&data_dir, &goal_id);
+                    let digest = orch.model_goal_ledger_digest(&data_dir, &goal_id);
+                    (findings, escalations, digest)
+                })
+                .await
+                .unwrap_or_default()
+            };
             if !ledger_findings.is_empty() {
                 if let Value::Object(map) = &mut snapshot {
                     map.insert("ledger_findings".to_owned(), Value::Array(ledger_findings));
                 }
             }
-            // #1967 — fold in the goal's OPEN escalations (rows written when a
-            // goal-scoped peer parks on an approval/question). Until this read
-            // the escalations table was write-only: a master that missed the
-            // park-time wake could never rediscover a blocked peer from
-            // goal_get. Open rows only, compact shape (question ≤300 chars),
-            // omitted entirely when none are open.
-            let open_escalations =
-                orchestrator.model_goal_ledger_open_escalations(data_dir, &goal_id);
             if !open_escalations.is_empty() {
                 if let Value::Object(map) = &mut snapshot {
                     map.insert(
@@ -603,18 +611,7 @@ impl Tool for GoalGetTool {
                     );
                 }
             }
-            // #1945 — and the bounded ledger DIGEST, what a master
-            // re-orienting after a restart reads: fixed-size however large
-            // the goal grew, absent when the goal has no ledger file. Keys:
-            // `tasks` = counts by status over the ledger's FK stub rows —
-            // production only ever writes `running` stubs today and nothing
-            // updates them, so real counts read {"running": N} until a task-
-            // status writer lands; `findings.total`/`by_lifecycle`/`by_kind`
-            // = SQL aggregates over ALL findings, task-less rows included;
-            // `cost_tokens` sums the real per-finding charges (#1965) —
-            // Completed peer turns carry real usage; errored/interrupted
-            // turns under-charge 0 until #1969 lands.
-            if let Some(ledger_digest) = orchestrator.model_goal_ledger_digest(data_dir, &goal_id) {
+            if let Some(ledger_digest) = ledger_digest {
                 if let Value::Object(map) = &mut snapshot {
                     map.insert("ledger_digest".to_owned(), ledger_digest);
                 }
@@ -1490,11 +1487,15 @@ impl Tool for GoalUpdateTool {
             // reply-only verifier can confirm a genuinely-complete goal instead
             // of looping on "no ledger content". Empty ledger (single-agent goal,
             // or no data_dir wired) → reason unchanged.
-            let ledger_findings = self
-                .data_dir
-                .as_ref()
-                .map(|dd| orchestrator.model_goal_ledger_findings(dd, &snapshot.goal_id))
-                .unwrap_or_default();
+            let ledger_findings = if let Some(dd) = self.data_dir.clone() {
+                let goal_id = snapshot.goal_id.clone();
+                let orch = orchestrator.clone();
+                tokio::task::spawn_blocking(move || orch.model_goal_ledger_findings(&dd, &goal_id))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let evidence = completion_evidence_with_ledger(reason, &ledger_findings);
             // The wrapper charges each verifier call (≤2) to the goal.
             let outcome = orchestrator

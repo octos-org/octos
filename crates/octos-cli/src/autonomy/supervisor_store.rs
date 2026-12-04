@@ -1130,6 +1130,10 @@ pub struct SupervisorStore {
     /// `None` (default): appends are never fsynced (see `append_ledger_row`).
     append_fsync_every: Option<u64>,
     seq_cache: Arc<Mutex<SeqCache>>,
+    /// Async in-process serialization gate for offloaded `spawn_blocking`
+    /// writes so concurrent background persistence tasks do not spin against
+    /// each other's append lockfile or block Tokio worker threads.
+    io_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug)]
@@ -1153,8 +1157,35 @@ impl SupervisorStore {
             snapshot_every_appends: SNAPSHOT_EVERY_APPENDS,
             append_fsync_every: None,
             seq_cache: Arc::new(Mutex::new(SeqCache::default())),
+            io_gate: Arc::new(tokio::sync::Mutex::new(())),
             root_dir,
         }
+    }
+
+    /// Run a best-effort blocking write off the async executor when inside a
+    /// Tokio runtime, serialized through `self.io_gate`. Outside a Tokio
+    /// runtime (sync callers / sync tests), runs inline.
+    pub fn spawn_best_effort<F>(&self, work: F)
+    where
+        F: FnOnce(SupervisorStore) + Send + 'static,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let gate = Arc::clone(&self.io_gate);
+                let store = self.clone();
+                handle.spawn(async move {
+                    let _permit = gate.lock().await;
+                    let _ = tokio::task::spawn_blocking(move || work(store)).await;
+                });
+            }
+            Err(_) => work(self.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush_pending_writes(&self) {
+        tokio::task::yield_now().await;
+        let _permit = self.io_gate.lock().await;
     }
 
     /// Load the current state: snapshot (if any) plus a replay of the ledger

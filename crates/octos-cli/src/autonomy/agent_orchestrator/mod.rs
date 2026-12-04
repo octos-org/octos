@@ -1129,6 +1129,12 @@ impl InProcessAgentOrchestrator {
         }
         let mut state = self.state();
         state.supervisor_store = Some(store);
+        state.admitted_agent_ids.extend(
+            supervisor_state
+                .children
+                .values()
+                .map(|child| child.child_id.clone()),
+        );
         state.workspace_message_occurrences.extend(
             supervisor_state
                 .continuations
@@ -1803,6 +1809,7 @@ impl InProcessAgentOrchestrator {
             });
         persist_agent_admission(&state, &agent, cohort.clone())
             .map_err(|error| agent_persist_error(&agent, error))?;
+        state.admitted_agent_ids.insert(agent.agent_id.clone());
         if let Some(cohort) = cohort {
             let join = state.scatter_join_state.entry(cohort_key).or_default();
             join.join_epoch = join.join_epoch.max(cohort.epoch);
@@ -2235,16 +2242,24 @@ impl InProcessAgentOrchestrator {
         status: &str,
         last_task: Option<String>,
     ) -> Result<Value, RpcError> {
-        let mut state = self.state();
-        let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
-        let mut agent = agent.clone();
-        agent.status = status.to_owned();
-        if let Some(last_task) = last_task {
-            agent.last_task = Some(last_task);
-        }
-        agent.updated_at_ms = now_ms();
-        persist_agent_started(&state, &agent)
+        // Snapshot the updated record and release `self.state()` BEFORE
+        // performing blocking `SupervisorStore` disk I/O so a contended
+        // lockfile or compaction never stalls unrelated orchestrator calls.
+        let (agent, store) = {
+            let mut state = self.state();
+            let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
+            let mut agent = agent.clone();
+            agent.status = status.to_owned();
+            if let Some(last_task) = last_task {
+                agent.last_task = Some(last_task);
+            }
+            agent.updated_at_ms = now_ms();
+            (agent, state.supervisor_store.clone())
+        };
+        persist_agent_admission_with_store(store.as_ref(), &agent, None)
             .map_err(|error| agent_persist_error(&agent, error))?;
+        let mut state = self.state();
+        state.admitted_agent_ids.insert(agent.agent_id.clone());
         state.agents.insert(agent_id.to_owned(), agent.clone());
         let payload = autonomy_agent_json(&agent);
         if is_agent_terminal_status(&agent.status) {
@@ -2266,25 +2281,36 @@ impl InProcessAgentOrchestrator {
         message: Option<String>,
         progress_percent: Option<u8>,
     ) -> Result<Value, RpcError> {
-        let mut state = self.state();
-        let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
-        if !is_agent_terminal_status(&agent.status) {
-            agent.status = "running".to_owned();
+        let (agent, store, needs_admission, payload) = {
+            let mut state = self.state();
+            let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
+            if !is_agent_terminal_status(&agent.status) {
+                agent.status = "running".to_owned();
+            }
+            if let Some(message) = message.as_ref().filter(|message| !message.is_empty()) {
+                agent.last_task = Some(message.clone());
+            }
+            agent.updated_at_ms = now_ms();
+            let agent = agent.clone();
+            let needs_admission = !state.admitted_agent_ids.contains(&agent.agent_id);
+            let store = state.supervisor_store.clone();
+            let payload = autonomy_agent_json(&agent);
+            (agent, store, needs_admission, payload)
+        };
+        if let Some(store) = store {
+            let this = self.clone();
+            persist_agent_heartbeat_detached(
+                store,
+                agent,
+                needs_admission,
+                ping_id,
+                state_label,
+                message,
+                progress_percent,
+                this,
+            );
         }
-        if let Some(message) = message.as_ref().filter(|message| !message.is_empty()) {
-            agent.last_task = Some(message.clone());
-        }
-        agent.updated_at_ms = now_ms();
-        let agent = agent.clone();
-        persist_agent_heartbeat(
-            &state,
-            &agent,
-            ping_id,
-            state_label,
-            message,
-            progress_percent,
-        );
-        Ok(autonomy_agent_json(&agent))
+        Ok(payload)
     }
 
     pub(crate) fn append_agent_output(
@@ -2360,13 +2386,20 @@ impl InProcessAgentOrchestrator {
         profile_id: &str,
         artifacts: Vec<AgentArtifactRecord>,
     ) -> Result<Value, RpcError> {
-        let mut state = self.state();
-        let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
-        agent.artifacts = artifacts;
-        agent.updated_at_ms = now_ms();
-        let agent = agent.clone();
-        persist_agent_artifacts(&state, &agent);
-        Ok(autonomy_agent_json(&agent))
+        let (agent, store, payload) = {
+            let mut state = self.state();
+            let agent = scoped_agent_mut(&mut state, agent_id, session_id, profile_id)?;
+            agent.artifacts = artifacts;
+            agent.updated_at_ms = now_ms();
+            let agent = agent.clone();
+            let store = state.supervisor_store.clone();
+            let payload = autonomy_agent_json(&agent);
+            (agent, store, payload)
+        };
+        if let Some(store) = store {
+            persist_agent_artifacts_with_store(store, agent);
+        }
+        Ok(payload)
     }
 
     /// Atomic drain-and-claim for the cross-subsystem occupancy race (#1529).
@@ -3083,16 +3116,22 @@ impl InProcessAgentOrchestrator {
         if !ledger_path.is_file() {
             return;
         }
-        // `status_changed == false` syncs the base and returns before the
-        // decision append; counters already settled additively are MAX-preserved.
-        self.sync_transition_to_ledger_blocking(
-            ledger_data_dir,
-            snapshot,
-            "post-turn token reconcile",
-            decided_by,
-            false,
-            false,
-        );
+        let this = self.clone();
+        let ledger_data_dir = ledger_data_dir.to_path_buf();
+        let snapshot = snapshot.clone();
+        let decided_by = decided_by.clone();
+        offload_goal_ledger_io(move || {
+            // `status_changed == false` syncs the base and returns before the
+            // decision append; counters already settled additively are MAX-preserved.
+            this.sync_transition_to_ledger_blocking(
+                &ledger_data_dir,
+                &snapshot,
+                "post-turn token reconcile",
+                &decided_by,
+                false,
+                false,
+            );
+        });
     }
 
     /// #1650 — the `goal_id` of the session's active goal for
@@ -3190,30 +3229,34 @@ impl InProcessAgentOrchestrator {
     /// claim is persisted through the goal's own ledger, so it is recovered
     /// by any process that reopens the ledger after a restart.
     pub(crate) fn claim_main_tree_owner(&self, profile_data_dir: &std::path::Path, goal_id: &str) {
-        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        if let Err(error) = std::fs::create_dir_all(&ledger_dir) {
-            tracing::warn!(%error, "main-tree owner claim: ledger dir create failed (best-effort)");
-            return;
-        }
-        let ledger_path = Self::goal_ledger_path(profile_data_dir, goal_id);
-        let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
-            Ok(ledger) => ledger,
-            Err(error) => {
-                tracing::warn!(%error, ledger = %ledger_path.display(),
-                    "main-tree owner claim: ledger open failed (best-effort)");
+        let profile_data_dir = profile_data_dir.to_path_buf();
+        let goal_id = goal_id.to_owned();
+        offload_goal_ledger_io(move || {
+            let ledger_dir = Self::goal_ledger_dir(&profile_data_dir);
+            if let Err(error) = std::fs::create_dir_all(&ledger_dir) {
+                tracing::warn!(%error, "main-tree owner claim: ledger dir create failed (best-effort)");
                 return;
             }
-        };
-        let now = current_epoch_ms() as i64;
-        match ledger.claim_main_tree_owner(goal_id, now) {
-            Ok(owner) if owner != goal_id => tracing::info!(
-                owner = %owner,
-                claimant = %goal_id,
-                "main tree already owned — claim ignored (first-writer-wins)"
-            ),
-            Ok(_) => tracing::info!(owner = %goal_id, "main-tree owner recorded"),
-            Err(error) => tracing::warn!(%error, "main-tree owner claim failed (best-effort)"),
-        }
+            let ledger_path = Self::goal_ledger_path(&profile_data_dir, &goal_id);
+            let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
+                Ok(ledger) => ledger,
+                Err(error) => {
+                    tracing::warn!(%error, ledger = %ledger_path.display(),
+                        "main-tree owner claim: ledger open failed (best-effort)");
+                    return;
+                }
+            };
+            let now = current_epoch_ms() as i64;
+            match ledger.claim_main_tree_owner(&goal_id, now) {
+                Ok(owner) if owner != goal_id => tracing::info!(
+                    owner = %owner,
+                    claimant = %goal_id,
+                    "main tree already owned — claim ignored (first-writer-wins)"
+                ),
+                Ok(_) => tracing::info!(owner = %goal_id, "main-tree owner recorded"),
+                Err(error) => tracing::warn!(%error, "main-tree owner claim failed (best-effort)"),
+            }
+        });
     }
 
     /// #20b — wire the shell tool's main-tree sovereignty provider for this
@@ -4532,14 +4575,19 @@ impl InProcessAgentOrchestrator {
         // round 3; the async facade + retry profile exist for the
         // fleet/goal_update paths only).
         if let Some(data_dir) = ledger_data_dir {
-            self.sync_transition_to_ledger_blocking(
-                data_dir,
-                &snapshot,
-                "goal completion sentinel confirmed by verifier",
-                session_id,
-                true,
-                false,
-            );
+            let this = self.clone();
+            let data_dir = data_dir.to_path_buf();
+            let session_id = session_id.clone();
+            offload_goal_ledger_io(move || {
+                this.sync_transition_to_ledger_blocking(
+                    &data_dir,
+                    &snapshot,
+                    "goal completion sentinel confirmed by verifier",
+                    &session_id,
+                    true,
+                    false,
+                );
+            });
         }
         true
     }
@@ -5501,11 +5549,17 @@ impl InProcessAgentOrchestrator {
                 let mut snapshot = goal;
                 snapshot.status = "cleared".to_owned();
                 snapshot.updated_at_ms = now_ms();
-                // SYNC caller (the clear RPC arm): blocking core, plain open
-                // profile — same inline best-effort class as the pre-existing
-                // finding/escalation writers (#1865 keeps the bounded retry
-                // exclusive to the spawn_blocking facade).
-                self.stamp_goal_cleared_blocking(data_dir, &snapshot, &request.session_id);
+                let this = self.clone();
+                let data_dir = data_dir.to_path_buf();
+                let decided_by = request.session_id.clone();
+                // Move `clear_claim_guard` into the offloaded work so the claim
+                // is only released after the durable stamp lands, without
+                // blocking a Tokio worker thread on SQLite open.
+                let offloaded_guard = clear_claim_guard.take();
+                offload_goal_ledger_io(move || {
+                    this.stamp_goal_cleared_blocking(&data_dir, &snapshot, &decided_by);
+                    drop(offloaded_guard);
+                });
             }
         }
         // #2064(a)/#2066 round 2 (codex R4) — release the clear's own claim
@@ -5800,53 +5854,59 @@ impl InProcessAgentOrchestrator {
             return;
         };
         let goal_id = goal_row.goal_id.clone();
-        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        if let Err(e) = std::fs::create_dir_all(&ledger_dir) {
-            tracing::warn!(error = %e, "write-grant denial: cannot create ledger dir; dropping finding");
-            return;
-        }
-        let ledger_path = ledger_dir.join(ledger_file_name(&goal_id));
-        let Ok(ledger) = octos_fleet::GoalLedger::open(&ledger_path) else {
-            tracing::warn!(path = %ledger_path.display(), "write-grant denial: cannot open ledger; dropping finding");
-            return;
-        };
-        // FK: goals row before findings; task stub before a task-scoped finding.
-        let _ = ledger.upsert_goal_counter_base(&goal_row);
-        let now_ms = current_epoch_ms();
-        // #2055 — if-absent upsert preserves a registration-created (and
-        // possibly already-settled) row; see model_goal_record_peer_finding.
-        let task_stub = running_task_row(
-            task_id.clone(),
-            goal_id.clone(),
-            String::new(),
-            None,
-            now_ms,
-        );
-        let _ = ledger.create_task_if_absent(&task_stub);
-        let finding = octos_fleet::Finding {
-            rowid: None,
-            finding_id: format!("denied-{fleet_id}-{}", uuid::Uuid::now_v7()),
-            seq: 0,
-            task_id: Some(task_id),
-            goal_id,
-            // A denied write is a hard, evidenced CONSTRAINT the worker hit —
-            // high confidence (it is a fact: the write was refused).
-            kind: "constraint".to_owned(),
-            lifecycle: "observed".to_owned(),
-            confidence: "high".to_owned(),
-            review_state: "unreviewed".to_owned(),
-            assertion: detail.chars().take(500).collect(),
-            evidence: None,
-            config_version: None,
-            derived_from: None,
-            supersedes: Vec::new(),
-            cost_tokens: 0,
-            created_at_ms: now_ms,
-            created_by: "host:write-grant".to_owned(),
-        };
-        if let Err(e) = ledger.append_finding(&finding) {
-            tracing::warn!(error = %e, "write-grant denial: append_finding failed; dropping");
-        }
+        let profile_data_dir = profile_data_dir.to_path_buf();
+        let detail = detail.to_owned();
+        let fleet_id = fleet_id.to_owned();
+        let task_id = task_id.to_owned();
+        offload_goal_ledger_io(move || {
+            let ledger_dir = Self::goal_ledger_dir(&profile_data_dir);
+            if let Err(e) = std::fs::create_dir_all(&ledger_dir) {
+                tracing::warn!(error = %e, "write-grant denial: cannot create ledger dir; dropping finding");
+                return;
+            }
+            let ledger_path = ledger_dir.join(ledger_file_name(&goal_id));
+            let Ok(ledger) = octos_fleet::GoalLedger::open(&ledger_path) else {
+                tracing::warn!(path = %ledger_path.display(), "write-grant denial: cannot open ledger; dropping finding");
+                return;
+            };
+            // FK: goals row before findings; task stub before a task-scoped finding.
+            let _ = ledger.upsert_goal_counter_base(&goal_row);
+            let now_ms = current_epoch_ms();
+            // #2055 — if-absent upsert preserves a registration-created (and
+            // possibly already-settled) row; see model_goal_record_peer_finding.
+            let task_stub = running_task_row(
+                task_id.clone(),
+                goal_id.clone(),
+                String::new(),
+                None,
+                now_ms,
+            );
+            let _ = ledger.create_task_if_absent(&task_stub);
+            let finding = octos_fleet::Finding {
+                rowid: None,
+                finding_id: format!("denied-{fleet_id}-{}", uuid::Uuid::now_v7()),
+                seq: 0,
+                task_id: Some(task_id),
+                goal_id,
+                // A denied write is a hard, evidenced CONSTRAINT the worker hit —
+                // high confidence (it is a fact: the write was refused).
+                kind: "constraint".to_owned(),
+                lifecycle: "observed".to_owned(),
+                confidence: "high".to_owned(),
+                review_state: "unreviewed".to_owned(),
+                assertion: detail.chars().take(500).collect(),
+                evidence: None,
+                config_version: None,
+                derived_from: None,
+                supersedes: Vec::new(),
+                cost_tokens: 0,
+                created_at_ms: now_ms,
+                created_by: "host:write-grant".to_owned(),
+            };
+            if let Err(e) = ledger.append_finding(&finding) {
+                tracing::warn!(error = %e, "write-grant denial: append_finding failed; dropping");
+            }
+        });
     }
 
     /// Peer-agent-based goal: record a peer escalation into the goal's
@@ -10012,6 +10072,10 @@ struct AutonomyRuntimeState {
     monitors: HashMap<String, AutonomyMonitorRecord>,
     continuations: MasterContinuationScheduler,
     supervisor_store: Option<SupervisorStore>,
+    /// Agent IDs whose admission/registration snapshot has already been
+    /// recorded in `supervisor_store`, so subsequent heartbeats only append a
+    /// single `Heartbeat` row instead of rewriting `AgentAdmitted` every tick.
+    admitted_agent_ids: HashSet<String>,
     /// #1857 PR 4a — durable fleet-kernel store, opened at serve boot beside
     /// `supervisor_store`. The fleet outbox consumer (`autonomy::fleet_wake`) drains
     /// it against `continuations`. `None` until `set_fleet_store` (never wired
@@ -12809,7 +12873,15 @@ fn persist_agent_admission(
     agent: &AutonomyAgentRecord,
     cohort: Option<CohortEpochAdmission>,
 ) -> std::io::Result<()> {
-    let Some(store) = state.supervisor_store.as_ref() else {
+    persist_agent_admission_with_store(state.supervisor_store.as_ref(), agent, cohort)
+}
+
+fn persist_agent_admission_with_store(
+    store: Option<&SupervisorStore>,
+    agent: &AutonomyAgentRecord,
+    cohort: Option<CohortEpochAdmission>,
+) -> std::io::Result<()> {
+    let Some(store) = store else {
         return Ok(());
     };
     let group_id = agent_continuation_group_id(agent);
@@ -12849,38 +12921,33 @@ fn persist_agent_admission(
     Ok(())
 }
 
-fn persist_agent_started(
-    state: &AutonomyRuntimeState,
-    agent: &AutonomyAgentRecord,
-) -> std::io::Result<()> {
-    persist_agent_admission(state, agent, None)
-}
-
 fn persist_agent_terminal(state: &AutonomyRuntimeState, agent: &AutonomyAgentRecord) {
-    if let Err(error) = persist_agent_started(state, agent) {
-        tracing::warn!(agent_id = %agent.agent_id, %error, "terminal child snapshot persist failed");
-    }
+    let Some(store) = state.supervisor_store.clone() else {
+        return;
+    };
+    let agent = agent.clone();
+    store.spawn_best_effort(move |store| {
+        if let Err(error) = persist_agent_admission_with_store(Some(&store), &agent, None) {
+            tracing::warn!(agent_id = %agent.agent_id, %error, "terminal child snapshot persist failed");
+        }
+    });
 }
 
-fn persist_agent_heartbeat(
-    state: &AutonomyRuntimeState,
-    agent: &AutonomyAgentRecord,
+#[allow(clippy::too_many_arguments)]
+fn persist_agent_heartbeat_detached(
+    store: SupervisorStore,
+    agent: AutonomyAgentRecord,
+    needs_admission: bool,
     ping_id: Option<String>,
     state_label: Option<String>,
     message: Option<String>,
     progress_percent: Option<u8>,
+    orchestrator: InProcessAgentOrchestrator,
 ) {
-    let Some(store) = state.supervisor_store.as_ref() else {
-        return;
-    };
-    if let Err(error) = persist_agent_started(state, agent) {
-        tracing::warn!(agent_id = %agent.agent_id, %error, "heartbeat child snapshot persist failed");
-        return;
-    }
-    let group_id = agent_continuation_group_id(agent);
+    let group_id = agent_continuation_group_id(&agent);
     let mut metadata = SupervisorMetadata::new();
     metadata.insert("backend_kind".into(), json!(agent.backend_kind));
-    let _ = store.record_heartbeat(HeartbeatPing {
+    let ping = HeartbeatPing {
         group_id,
         child_id: agent.agent_id.clone(),
         ping_id,
@@ -12889,35 +12956,52 @@ fn persist_agent_heartbeat(
         message,
         progress_percent,
         metadata,
+    };
+    store.spawn_best_effort(move |store| {
+        if needs_admission {
+            if let Err(error) = persist_agent_admission_with_store(Some(&store), &agent, None) {
+                tracing::warn!(agent_id = %agent.agent_id, %error, "heartbeat child snapshot persist failed");
+                return;
+            }
+            orchestrator.state().admitted_agent_ids.insert(agent.agent_id.clone());
+        }
+        let _ = store.record_heartbeat(ping);
     });
 }
 
-fn persist_agent_artifacts(state: &AutonomyRuntimeState, agent: &AutonomyAgentRecord) {
-    let Some(store) = state.supervisor_store.as_ref() else {
+fn persist_agent_artifacts_with_store(store: SupervisorStore, agent: AutonomyAgentRecord) {
+    let group_id = agent_continuation_group_id(&agent);
+    let records: Vec<SupervisorArtifactRecord> = agent
+        .artifacts
+        .iter()
+        .filter_map(|artifact| {
+            let path = artifact.path.clone()?;
+            Some(SupervisorArtifactRecord {
+                group_id: group_id.clone(),
+                child_id: Some(agent.agent_id.clone()),
+                artifact_id: artifact.id.clone(),
+                kind: artifact.kind.clone(),
+                path,
+                display_name: Some(artifact.title.clone()),
+                version: now_ms_u64(),
+                updated_at_ms: now_ms_u64(),
+                sha256: None,
+                bytes: artifact
+                    .content
+                    .as_ref()
+                    .and_then(|content| content.len().try_into().ok()),
+                metadata: SupervisorMetadata::new(),
+            })
+        })
+        .collect();
+    if records.is_empty() {
         return;
-    };
-    let group_id = agent_continuation_group_id(agent);
-    for artifact in &agent.artifacts {
-        let Some(path) = artifact.path.clone() else {
-            continue;
-        };
-        let _ = store.record_artifact_updated(SupervisorArtifactRecord {
-            group_id: group_id.clone(),
-            child_id: Some(agent.agent_id.clone()),
-            artifact_id: artifact.id.clone(),
-            kind: artifact.kind.clone(),
-            path,
-            display_name: Some(artifact.title.clone()),
-            version: now_ms_u64(),
-            updated_at_ms: now_ms_u64(),
-            sha256: None,
-            bytes: artifact
-                .content
-                .as_ref()
-                .and_then(|content| content.len().try_into().ok()),
-            metadata: SupervisorMetadata::new(),
-        });
     }
+    store.spawn_best_effort(move |store| {
+        for record in records {
+            let _ = store.record_artifact_updated(record);
+        }
+    });
 }
 
 /// Folds and status corrections share a continuation's event-ID
@@ -13594,7 +13678,9 @@ fn persist_goal_state_with_store(
         group.group_id,
         unique_event_suffix()
     );
-    let _ = store.append_event(event_id, SupervisorEvent::GroupRegistered { group });
+    store.spawn_best_effort(move |store| {
+        let _ = store.append_event(event_id, SupervisorEvent::GroupRegistered { group });
+    });
 }
 
 fn persist_loop_state(state: &AutonomyRuntimeState, loop_record: &AutonomyLoopRecord) {
@@ -13644,7 +13730,9 @@ fn persist_loop_state_with_store(
         group.group_id,
         unique_event_suffix()
     );
-    let _ = store.append_event(event_id, SupervisorEvent::GroupRegistered { group });
+    store.spawn_best_effort(move |store| {
+        let _ = store.append_event(event_id, SupervisorEvent::GroupRegistered { group });
+    });
 }
 
 /// A monitor's group metadata is a complete snapshot for
@@ -13708,7 +13796,9 @@ fn persist_monitor_state_with_store(
         group.group_id,
         unique_event_suffix()
     );
-    let _ = store.append_event(event_id, SupervisorEvent::GroupRegistered { group });
+    store.spawn_best_effort(move |store| {
+        let _ = store.append_event(event_id, SupervisorEvent::GroupRegistered { group });
+    });
 }
 
 fn autonomy_monitor_group_id(record: &AutonomyMonitorRecord) -> String {
@@ -14382,4 +14472,120 @@ pub(crate) fn parse_self_paced_next_delay(text: &str) -> Option<Duration> {
         return None;
     }
     Some(Duration::from_secs(seconds.saturating_mul(unit)))
+}
+
+#[cfg(test)]
+mod t10_orchestrator_async_tests {
+    use super::*;
+
+    fn sample_upsert(session_id: &SessionKey, agent_id: &str) -> AgentUpsert {
+        AgentUpsert {
+            agent_id: agent_id.to_owned(),
+            parent_agent_id: None,
+            session_id: session_id.clone(),
+            task_id: None,
+            path: "/worker-1".to_owned(),
+            role: "worker".to_owned(),
+            nickname: "worker-1".to_owned(),
+            backend_kind: "native".to_owned(),
+            status: "running".to_owned(),
+            last_task: Some("initial".to_owned()),
+            cwd: None,
+            profile_id: "default".to_owned(),
+        }
+    }
+
+    fn count_events_lines(root: &Path) -> usize {
+        std::fs::read_to_string(root.join("supervisor-events.jsonl"))
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn t10_heartbeat_writes_one_row_not_two_after_agent_admitted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let orchestrator = InProcessAgentOrchestrator::default();
+        orchestrator
+            .configure_supervisor_store(tmp.path())
+            .expect("configure store");
+        let session = SessionKey("t10-hb-session".into());
+        orchestrator
+            .upsert_agent_scoped(sample_upsert(&session, "agent-1"), None)
+            .expect("admit agent");
+
+        let before = count_events_lines(tmp.path());
+        orchestrator
+            .record_agent_ping(
+                "agent-1",
+                &session,
+                "default",
+                Some("ping-1".into()),
+                Some("running".into()),
+                Some("working".into()),
+                Some(50),
+            )
+            .expect("record ping");
+        let after = count_events_lines(tmp.path());
+
+        assert_eq!(
+            after - before,
+            1,
+            "heartbeat persistence for an already-admitted agent must append exactly 1 row (Heartbeat), not rewrite AgentAdmitted"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn t10_contended_lockfile_does_not_block_single_worker_tokio_runtime() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let orchestrator = InProcessAgentOrchestrator::default();
+        orchestrator
+            .configure_supervisor_store(tmp.path())
+            .expect("configure store");
+        let session = SessionKey("t10-lock-session".into());
+        orchestrator
+            .upsert_agent_scoped(sample_upsert(&session, "agent-lock"), None)
+            .expect("admit agent");
+
+        // Hold the supervisor append lockfile from a separate OS thread for 400ms.
+        let lock_path = tmp.path().join("supervisor-events.lock");
+        std::fs::write(&lock_path, "pid=999999\n").expect("create lockfile");
+        let lock_path_clone = lock_path.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = std::fs::remove_file(&lock_path_clone);
+        });
+
+        let started = std::time::Instant::now();
+        orchestrator
+            .record_agent_ping(
+                "agent-lock",
+                &session,
+                "default",
+                Some("ping-lock".into()),
+                Some("running".into()),
+                Some("still working".into()),
+                Some(25),
+            )
+            .expect("record ping");
+        // Sibling orchestrator call on the same single-worker runtime must remain instant.
+        assert!(orchestrator.has_supervisor_store());
+        let elapsed = started.elapsed();
+
+        releaser.join().expect("join releaser");
+        // Verify the background heartbeat still landed durably once the lockfile cleared.
+        let store = orchestrator
+            .state()
+            .supervisor_store
+            .clone()
+            .expect("store");
+        store.flush_pending_writes().await;
+        assert!(
+            count_events_lines(tmp.path()) >= 2,
+            "deferred heartbeat should land durably after lockfile release"
+        );
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "contended supervisor lockfile must NOT block the single-worker Tokio runtime or AutonomyRuntimeState mutex (elapsed={elapsed:?})"
+        );
+    }
 }
