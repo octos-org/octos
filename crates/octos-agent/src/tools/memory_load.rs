@@ -114,11 +114,9 @@ impl Tool for MemoryLoadTool {
         .await
         .wrap_err("memory_load task failed")??;
         let Some(record) = record else {
-            return Ok(ToolResult {
-                output: format!("No memory record with id {id:?}. Ids come from memory_search."),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "No memory record with id {id:?}. Ids come from memory_search."
+            )));
         };
         let page = if record.kind == RecordKind::Knowledge {
             let slug = record.id.strip_prefix("bank:").unwrap_or(&record.id);

@@ -105,24 +105,16 @@ impl Tool for ListProfilesTool {
                 }
 
                 if lines.is_empty() {
-                    Ok(ToolResult {
-                        output: "No profiles match the filter.".into(),
-                        success: true,
-                        ..Default::default()
-                    })
+                    Ok(ToolResult::ok("No profiles match the filter."))
                 } else {
-                    Ok(ToolResult {
-                        output: format!("{} profiles:\n{}", lines.len(), lines.join("\n")),
-                        success: true,
-                        ..Default::default()
-                    })
+                    Ok(ToolResult::ok(format!(
+                        "{} profiles:\n{}",
+                        lines.len(),
+                        lines.join("\n")
+                    )))
                 }
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to list profiles: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!("Failed to list profiles: {e}"))),
         }
     }
 }
@@ -165,16 +157,12 @@ impl Tool for ProfileStatusTool {
             .get(&format!("/api/admin/profiles/{}", input.profile_id))
             .await
         {
-            Ok(profile) => Ok(ToolResult {
-                output: serde_json::to_string_pretty(&profile).unwrap_or_else(|_| "{}".into()),
-                success: true,
-                ..Default::default()
-            }),
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to get profile status: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Ok(profile) => Ok(ToolResult::ok(
+                serde_json::to_string_pretty(&profile).unwrap_or_else(|_| "{}".into()),
+            )),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to get profile status: {e}"
+            ))),
         }
     }
 }
@@ -225,17 +213,15 @@ impl Tool for StartProfileTool {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Started");
-                Ok(ToolResult {
-                    output: format!("Gateway '{}': {msg}", input.profile_id),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "Gateway '{}': {msg}",
+                    input.profile_id
+                )))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to start '{}': {e}", input.profile_id),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to start '{}': {e}",
+                input.profile_id
+            ))),
         }
     }
 }
@@ -286,17 +272,15 @@ impl Tool for StopProfileTool {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Stopped");
-                Ok(ToolResult {
-                    output: format!("Gateway '{}': {msg}", input.profile_id),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "Gateway '{}': {msg}",
+                    input.profile_id
+                )))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to stop '{}': {e}", input.profile_id),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to stop '{}': {e}",
+                input.profile_id
+            ))),
         }
     }
 }
@@ -347,17 +331,15 @@ impl Tool for RestartProfileTool {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Restarted");
-                Ok(ToolResult {
-                    output: format!("Gateway '{}': {msg}", input.profile_id),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "Gateway '{}': {msg}",
+                    input.profile_id
+                )))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to restart '{}': {e}", input.profile_id),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to restart '{}': {e}",
+                input.profile_id
+            ))),
         }
     }
 }
@@ -410,17 +392,15 @@ impl Tool for EnableProfileTool {
         {
             Ok(_) => {
                 let state = if input.enabled { "enabled" } else { "disabled" };
-                Ok(ToolResult {
-                    output: format!("Profile '{}' auto-start {}.", input.profile_id, state),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "Profile '{}' auto-start {}.",
+                    input.profile_id, state
+                )))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to update '{}': {e}", input.profile_id),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to update '{}': {e}",
+                input.profile_id
+            ))),
         }
     }
 }
@@ -655,17 +635,12 @@ impl Tool for UpdateProfileTool {
                     }
                 }
 
-                Ok(ToolResult {
-                    output: msg,
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(msg))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to update '{}': {e}", input.profile_id),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to update '{}': {e}",
+                input.profile_id
+            ))),
         }
     }
 }

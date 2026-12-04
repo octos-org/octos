@@ -139,10 +139,8 @@ impl Tool for CheckWorkspaceContractTool {
             "contracts": contracts,
         });
 
-        Ok(ToolResult {
-            output: serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string()),
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(
+            serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string()),
+        ))
     }
 }
