@@ -445,16 +445,6 @@ mod test_store {
     pub(super) fn root() -> Option<PathBuf> {
         ROOT.with(|slot| slot.borrow().clone())
     }
-    pub struct RootGuard {
-        previous: Option<PathBuf>,
-        _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
-    }
-
-    impl Drop for RootGuard {
-        fn drop(&mut self) {
-            ROOT.with(|slot| *slot.borrow_mut() = self.previous.take());
-        }
-    }
 
     #[cfg(unix)]
     pub(super) use super::linux_file::{delete_secret, get_secret, is_accessible, set_secret};
