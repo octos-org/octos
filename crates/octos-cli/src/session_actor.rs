@@ -4,7 +4,8 @@
 //! `set_context()` race condition where shared tools could route messages
 //! to the wrong chat.
 
-use eyre::WrapErr;
+mod spend;
+pub use spend::GatewaySpend;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -3268,7 +3269,7 @@ pub struct ActorFactory {
     pub data_dir: std::path::PathBuf,
     /// Durable per-profile usage ledger for completed LLM runs.
     pub usage_ledger: Option<Arc<PersistentUsageLedger>>,
-    pub spend: Option<Arc<crate::runtime::gateway_spend::GatewaySpend>>,
+    pub spend: Option<Arc<GatewaySpend>>,
     pub out_tx: mpsc::Sender<OutboundMessage>,
     pub spawn_inbound_tx: mpsc::Sender<InboundMessage>,
     pub cron_service: Option<Arc<octos_bus::CronService>>,
@@ -4949,7 +4950,7 @@ struct SessionActor {
     /// Durable per-profile usage ledger. `None` only in tests or if startup
     /// deliberately omitted usage accounting.
     usage_ledger: Option<Arc<PersistentUsageLedger>>,
-    spend: Option<Arc<crate::runtime::gateway_spend::GatewaySpend>>,
+    spend: Option<Arc<GatewaySpend>>,
     /// Session-cumulative usage base shared with the agent (see the
     /// `octos_agent::session_usage` module docs). Seeded from
     /// `usage_ledger` at run() start so it survives the runtime-cache
@@ -5167,50 +5168,6 @@ async fn record_run_usage(
 }
 
 impl SessionActor {
-    fn spend_for_turn(
-        &self,
-        inbound: &InboundMessage,
-    ) -> Option<(Arc<crate::runtime::model_spend::TurnSpend>, u64)> {
-        let spend = self.spend.as_ref()?;
-        let thread = inbound_client_message_id(inbound);
-        // Shared channels get a pointer to the owner's private approval, even
-        // when the actor would normally buffer replies for an inactive topic.
-        let notice = text_outbound(
-            &self.channel,
-            &self.chat_id,
-            "This turn is paused. Sign in to Octos as the profile owner and open this gateway conversation to review the pending approval. Approving continues the same turn.",
-            inbound.message_id.clone(),
-            serde_json::json!({
-                "thread_id": thread,
-                "topic": self.session_key.topic(),
-                METADATA_SENDER_USER_ID: self.sender_user_id,
-            }),
-        );
-        let outbound = spend.outbound.clone();
-        let turn = thread
-            .and_then(|id| uuid::Uuid::parse_str(&id).ok())
-            .map(octos_core::ui_protocol::TurnId)
-            .unwrap_or_default();
-        let billing = crate::runtime::model_spend::for_turn(
-            &spend.limits,
-            &self.usage_profile_id,
-            &self.data_dir,
-            self.session_key.clone(),
-            turn,
-            Some(spend.users.clone()),
-            move |_| {
-                let (outbound, notice) = (outbound.clone(), notice.clone());
-                async move {
-                    outbound
-                        .send(notice)
-                        .await
-                        .wrap_err("Sending the gateway approval notice")
-                }
-            },
-        );
-        Some((billing, spend.connect_timeout))
-    }
-
     async fn record_usage_event(&self, response: &ConversationResponse, run_id: Option<&str>) {
         record_run_usage(
             &self.session_usage,

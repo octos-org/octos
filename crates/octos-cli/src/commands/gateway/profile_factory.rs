@@ -1096,7 +1096,7 @@ impl ProfileActorFactoryBuilder {
                 profile_id: Some(profile_id.to_string()),
             }),
             data_dir: profile_data_dir,
-            spend: crate::runtime::gateway_spend::GatewaySpend::from_config(
+            spend: crate::session_actor::GatewaySpend::from_config(
                 &profile_config,
                 profile_id,
                 &usage_ledger,
