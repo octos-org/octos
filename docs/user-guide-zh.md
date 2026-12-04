@@ -57,7 +57,6 @@ octos serve（控制面板 + 仪表盘，约 140 个 REST 端点）
        │      每轮发送全部已启用工具；spawn_only 自动转后台
        ├── 沙箱（bwrap / sandbox-exec / Docker / Windows AppContainer）
        ├── Pipeline 引擎（DOT 图，逐节点模型，限流扇出）
-       ├── Swarm 调度器（/api/swarm/dispatch — 扇出到 N 个子 Agent）
        ├── 子 Agent 输出路由器（M8.7 — 摘要 + 持久化全文）
        ├── 任务监督者（限流扇出、孤立任务清理、运行时恢复）
        ├── 会话存储（JSONL，sticky thread_id，committed_seq，三层压缩）
@@ -990,7 +989,6 @@ octos cron enable <job-id> --disable
 | `spawn` (`mode: "sync"`) | 单子 Agent，父级阻塞 | 同轮次内联返回 |
 | `spawn` (`mode: "background"`) | 单子 Agent，父级继续 | 通过 gateway 以新入站消息回送 |
 | `delegate` | 单个限定子 Agent，父级阻塞 | 内联摘要 + 全文落盘（M8.7 子 Agent 输出路由器） |
-| `/api/swarm/dispatch` | N 个并行子 Agent | 聚合产物、校验器审核、单次调度账本 |
 
 ```
 用户：深入研究这个主题，使用子智能体
@@ -1015,8 +1013,6 @@ octos cron enable <job-id> --disable
 ```
 
 **子 Agent 输出路由器（M8.7）**：长子 Agent 文稿由 `AgentSummaryGenerator` 生成精简摘要进入父上下文；完整文稿落盘以便事后查看。即使委派大型研究任务也能保持父上下文紧凑。
-
-**Swarm 调度**：扇出工作请使用 swarm API 而非多次 spawn。单次 swarm 调度将契约扇出到 N 个子 Agent，聚合产物，通过校验器审核，并把成本汇总回父级。状态持久化在 `crates/octos-swarm/src/persistence.rs`，账本在 `crates/octos-swarm/src/ledger.rs`。
 
 **`spawn_only` 技能工具自动转后台**：清单里 `spawn_only: true` 的插件工具会在执行层（`crates/octos-agent/src/agent/execution.rs`）被拦截，无论调用方意图如何都强制后台执行。Agent 立即收到「任务已启动」回执，结果稍后以新入站消息送达。子 Agent 不能再生成更深层子 Agent（`group:delegated` 递归 deny-wins）。
 

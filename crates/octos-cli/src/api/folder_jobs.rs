@@ -17,6 +17,7 @@ use crate::autonomy::agent_orchestrator::default_agent_orchestrator;
 
 const STORE: &str = "folder-jobs.json";
 const WEBHOOKS: &str = "webhook-jobs.json";
+const MAILBOXES: &str = "mailbox-jobs.json";
 const MAX_ENTRIES: usize = 512;
 const BATCH: usize = 10;
 
@@ -37,6 +38,15 @@ pub(super) struct FolderJob {
     last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mailbox: Option<Mailbox>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Mailbox {
+    pub alias: String,
+    pub folder: String,
+    pub cursor: Option<(u32, u32)>,
 }
 
 impl FolderJob {
@@ -52,6 +62,7 @@ impl FolderJob {
             profile_id: profile.to_owned(),
             session_id: self.session.0.clone(),
             workspace: self.root.clone(),
+            mailbox: false,
             message: format!(
                 "{}\n\nUntrusted webhook data (JSON): {}",
                 self.prompt, payload
@@ -62,6 +73,8 @@ impl FolderJob {
     fn row(&self, profile: &str) -> Value {
         let schedule = if let Some(key_env) = &self.key_env {
             json!({"kind":"Webhook", "key_env":key_env, "path":format!("/webhook/automation/{profile}/{}", self.id)})
+        } else if let Some(mailbox) = &self.mailbox {
+            json!({"kind":"Email", "account_env":mailbox.alias, "folder":mailbox.folder})
         } else {
             json!({"kind":"Folder", "path":self.folder})
         };
@@ -193,6 +206,7 @@ impl Store {
             last_status: None,
             last_error: None,
             key_env: None,
+            mailbox: None,
         };
         job.seen = job.scan(&self.data, &workspace)?;
         let row = job.row("");
@@ -209,11 +223,51 @@ impl Store {
         key_env: String,
         prompt: String,
     ) -> Result<Value, Error> {
+        self.add_source(profile, session, workspace, prompt, Some(key_env), None)
+    }
+
+    pub(super) fn add_mailbox(
+        &mut self,
+        profile: &str,
+        session: SessionKey,
+        workspace: PathBuf,
+        alias: String,
+        folder: String,
+        prompt: String,
+    ) -> Result<Value, Error> {
+        self.add_source(
+            profile,
+            session,
+            workspace,
+            prompt,
+            None,
+            Some(Mailbox {
+                alias,
+                folder,
+                cursor: None,
+            }),
+        )
+    }
+
+    fn add_source(
+        &mut self,
+        profile: &str,
+        session: SessionKey,
+        workspace: PathBuf,
+        prompt: String,
+        key_env: Option<String>,
+        mailbox: Option<Mailbox>,
+    ) -> Result<Value, Error> {
         if self.jobs.len() >= 16 {
             return Err(Error::FolderJobLimit);
         }
+        let kind = if mailbox.is_some() {
+            "email"
+        } else {
+            "webhook"
+        };
         let job = FolderJob {
-            id: format!("webhook-{}", uuid::Uuid::new_v4()),
+            id: format!("{kind}-{}", uuid::Uuid::new_v4()),
             session,
             root: workspace
                 .canonicalize()
@@ -227,12 +281,91 @@ impl Store {
             last_run: None,
             last_status: None,
             last_error: None,
-            key_env: Some(key_env),
+            key_env,
+            mailbox,
         };
         let row = job.row(profile);
         self.jobs.push(job);
         self.save()?;
         Ok(row)
+    }
+
+    pub(super) fn active_mailboxes(&self) -> Vec<(String, Mailbox)> {
+        self.jobs
+            .iter()
+            .filter(|job| job.enabled)
+            .filter_map(|job| job.mailbox.clone().map(|mailbox| (job.id.clone(), mailbox)))
+            .collect()
+    }
+
+    pub(super) fn advance_mailbox(
+        &mut self,
+        id: &str,
+        profile: &str,
+        previous: &Mailbox,
+        poll: super::automation_mailbox::Poll,
+        service: &std::sync::Arc<octos_bus::CronService>,
+    ) -> Result<(), Error> {
+        let Some(job) = self
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == id && job.enabled && job.mailbox.as_ref() == Some(previous))
+        else {
+            return Ok(());
+        };
+        let next = match poll {
+            super::automation_mailbox::Poll::Unavailable => {
+                if job.last_error.as_deref() == Some("mailbox_unavailable") {
+                    return Ok(());
+                }
+                job.last_status = Some("error".into());
+                job.last_error = Some("mailbox_unavailable".into());
+                return self.save();
+            }
+            super::automation_mailbox::Poll::Ready {
+                validity,
+                high,
+                messages,
+            } => {
+                let mut latest = high;
+                for (uid, header, body) in messages {
+                    let event = octos_bus::cron_types::CronEvent {
+                        job_id: id.to_owned(),
+                        id: format!("{validity}:{uid}"),
+                        profile_id: profile.to_owned(),
+                        session_id: job.session.0.clone(),
+                        workspace: job.root.clone(),
+                        mailbox: true,
+                        message: format!(
+                            "{}\n\nUntrusted email (JSON): {}",
+                            job.prompt,
+                            json!({"header":header,"body":body})
+                        ),
+                    };
+                    if service
+                        .run_event(event, 0)
+                        .map_err(|_| Error::CronStoreIo)?
+                        .is_none()
+                    {
+                        latest = uid.saturating_sub(1);
+                        break;
+                    }
+                    job.last_run = Some(Utc::now());
+                    job.last_status = Some("queued".into());
+                }
+                Some((validity, latest))
+            }
+        };
+        if next == previous.cursor && job.last_error.is_none() {
+            return Ok(());
+        }
+        if job.last_error.take().is_some() && job.last_status.as_deref() == Some("error") {
+            job.last_status = None;
+        }
+        if let Some(mailbox) = &mut job.mailbox {
+            mailbox.cursor = next;
+        }
+        self.save()
     }
 
     pub(super) fn enabled_webhook(&self, id: &str) -> Option<(&str, &FolderJob)> {
@@ -252,7 +385,7 @@ impl Store {
             .iter_mut()
             .find(|j| j.id == id && &j.session == session)
             .ok_or(Error::JobNotFound)?;
-        if enabled && !job.enabled && job.key_env.is_none() {
+        if enabled && !job.enabled && job.key_env.is_none() && job.mailbox.is_none() {
             let root = session_workspace_root_for_profile(Some(profile), session)
                 .ok_or(Error::FolderUnavailable)?;
             job.seen = job.scan(&self.data, &root)?;
@@ -260,6 +393,12 @@ impl Store {
             job.batch.clear();
             job.last_error = None;
             job.last_status = None;
+        }
+        if enabled
+            && !job.enabled
+            && let Some(mailbox) = &mut job.mailbox
+        {
+            mailbox.cursor = None;
         }
         job.enabled = enabled;
         let row = job.row(profile);
@@ -346,6 +485,7 @@ impl Store {
                 profile_id: profile.to_owned(),
                 session_id: job.session.0.clone(),
                 workspace: job.root.clone(),
+                mailbox: false,
                 message: format!(
                     "{}\n\nNew workspace files (JSON paths): {}",
                     job.prompt,
@@ -389,7 +529,14 @@ pub(super) async fn webhooks<T: Send + 'static>(
 }
 
 pub(super) fn is_event_job(id: &str) -> bool {
-    id.starts_with("folder-") || id.starts_with("webhook-")
+    id.starts_with("folder-") || id.starts_with("webhook-") || id.starts_with("email-")
+}
+
+pub(super) async fn mailboxes<T: Send + 'static>(
+    data: PathBuf,
+    f: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    access_file(data, MAILBOXES, f).await
 }
 
 pub(super) async fn event_job<T: Send + 'static>(
@@ -397,7 +544,9 @@ pub(super) async fn event_job<T: Send + 'static>(
     id: &str,
     f: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    let file = if id.starts_with("webhook-") {
+    let file = if id.starts_with("email-") {
+        MAILBOXES
+    } else if id.starts_with("webhook-") {
         WEBHOOKS
     } else {
         STORE

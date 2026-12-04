@@ -156,6 +156,7 @@ pub(crate) struct CronListApplicationResult {
     pub(crate) gateway_running: bool,
     pub(crate) folder_trigger_supported: bool,
     pub(crate) webhook_trigger_supported: bool,
+    pub(crate) email_trigger_supported: bool,
 }
 
 #[derive(Debug)]
@@ -175,6 +176,7 @@ pub(crate) enum CronApplicationError {
     FolderTooLarge,
     FolderJobLimit,
     InvalidWebhook,
+    InvalidMailbox,
     MessageRequired,
     EveryMsMustBePositive,
     InvalidAtMs,
@@ -206,6 +208,7 @@ impl CronApplicationError {
             | Self::FolderTooLarge
             | Self::FolderJobLimit
             | Self::InvalidWebhook
+            | Self::InvalidMailbox
             | Self::MessageRequired
             | Self::EveryMsMustBePositive
             | Self::InvalidAtMs
@@ -243,6 +246,7 @@ impl CronApplicationError {
             Self::InvalidWebhook => {
                 "webhook_invalid: choose a key alias of up to 48 uppercase letters and digits"
             }
+            Self::InvalidMailbox => "mailbox_invalid: choose a server account alias and a folder",
             Self::MessageRequired => "message_required",
             Self::EveryMsMustBePositive => "every_ms_must_be_positive",
             Self::InvalidAtMs => {
@@ -485,8 +489,15 @@ impl CronApplicationService {
             if self.state.host_managed.is_none() {
                 let (webhook_session, profile) = (session.clone(), profile_id.clone());
                 folders.extend(
-                    super::folder_jobs::webhooks(data_dir, move |s| {
+                    super::folder_jobs::webhooks(data_dir.clone(), move |s| {
                         Ok(s.list(&webhook_session, &profile))
+                    })
+                    .await?,
+                );
+                let (session, profile) = (session.clone(), profile_id.clone());
+                folders.extend(
+                    super::folder_jobs::mailboxes(data_dir, move |store| {
+                        Ok(store.list(&session, &profile))
                     })
                     .await?,
                 );
@@ -543,6 +554,7 @@ impl CronApplicationService {
             folder_trigger_supported,
             webhook_trigger_supported: folder_trigger_supported
                 && self.state.host_managed.is_none(),
+            email_trigger_supported: folder_trigger_supported && self.state.host_managed.is_none(),
         })
     }
 
@@ -571,9 +583,12 @@ impl CronApplicationService {
         };
         let now_ms = Utc::now().timestamp_millis();
         let schedule = match params.schedule {
-            source @ (CronCreateSchedule::Folder { .. } | CronCreateSchedule::Webhook { .. }) => {
+            source @ (CronCreateSchedule::Folder { .. }
+            | CronCreateSchedule::Webhook { .. }
+            | CronCreateSchedule::Email { .. }) => {
                 let invalid = match &source {
                     CronCreateSchedule::Webhook { .. } => CronApplicationError::InvalidWebhook,
+                    CronCreateSchedule::Email { .. } => CronApplicationError::InvalidMailbox,
                     _ => CronApplicationError::InvalidFolder,
                 };
                 if params.mode != CronCreateMode::Agent
@@ -606,6 +621,25 @@ impl CronApplicationService {
                     {
                         super::folder_jobs::webhooks(data_dir, move |s| {
                             s.add_webhook(&profile_id, params.session_id, root, key_env, prompt)
+                        })
+                        .await?
+                    }
+                    CronCreateSchedule::Email {
+                        account_env,
+                        folder,
+                    } if self.state.host_managed.is_none()
+                        && super::automation_webhook_auth::valid_key_env(&account_env)
+                        && super::automation_mailbox::valid_folder(&folder) =>
+                    {
+                        super::folder_jobs::mailboxes(data_dir, move |s| {
+                            s.add_mailbox(
+                                &profile_id,
+                                params.session_id,
+                                root,
+                                account_env,
+                                folder,
+                                prompt,
+                            )
                         })
                         .await?
                     }
@@ -903,9 +937,9 @@ fn timer_schedule(
         return Err(Error::InvalidTimezone);
     }
     match schedule {
-        CronCreateSchedule::Folder { .. } | CronCreateSchedule::Webhook { .. } => {
-            Err(Error::InvalidPatch)
-        }
+        CronCreateSchedule::Folder { .. }
+        | CronCreateSchedule::Webhook { .. }
+        | CronCreateSchedule::Email { .. } => Err(Error::InvalidPatch),
         CronCreateSchedule::At { at_ms }
             if octos_bus::cron_types::is_supported_cron_run_at_ms(at_ms) =>
         {

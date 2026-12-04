@@ -19,14 +19,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::adaptive::ModelType;
-
 /// Abstract routing tier used by the content classifier.
 ///
 /// `Cheap` maps to the fast/cheap lane; `Strong` maps to the large model
-/// lane. Keeping this a dedicated enum (rather than reusing [`ModelType`])
-/// preserves the classifier's public vocabulary even if the underlying
-/// router changes its capability labels.
+/// lane. Keeping this a dedicated enum (rather than reusing
+/// [`ModelType`](crate::adaptive::ModelType)) preserves the classifier's public
+/// vocabulary even if the underlying router changes its capability labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelTier {
