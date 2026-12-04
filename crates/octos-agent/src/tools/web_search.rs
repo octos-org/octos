@@ -1261,7 +1261,7 @@ impl WebSearchTool {
                 "max_results": count,
                 "include_answer": false,
             }));
-        let tavily: TavilyResponse = match send_provider(req, "Tavily").await? {
+        let tavily: TavilyResponse = match send_provider(req, "Tavily", "Tavily API").await? {
             Ok(parsed) => parsed,
             Err(failure) => return Ok(failure),
         };
@@ -1292,7 +1292,7 @@ impl WebSearchTool {
                     }
                 }
             }));
-        let exa: ExaResponse = match send_provider(req, "Exa").await? {
+        let exa: ExaResponse = match send_provider(req, "Exa", "Exa API").await? {
             Ok(parsed) => parsed,
             Err(failure) => return Ok(failure),
         };
@@ -1330,7 +1330,7 @@ impl WebSearchTool {
                 // No max_tokens: output size is left to the provider (standing
                 // decision: no hard-coded output caps on model calls).
             }));
-        let pplx: PerplexityResponse = match send_provider(req, "Perplexity").await? {
+        let pplx: PerplexityResponse = match send_provider(req, "Perplexity", "Perplexity API").await? {
             Ok(parsed) => parsed,
             Err(failure) => return Ok(failure),
         };
@@ -1366,7 +1366,7 @@ impl WebSearchTool {
             .get("https://ydc-index.io/v1/search")
             .header("X-API-Key", api_key)
             .query(&[("query", query), ("count", &count.to_string())]);
-        let you: YouResponse = match send_provider(req, "You.com").await? {
+        let you: YouResponse = match send_provider(req, "You.com", "You.com Search API").await? {
             Ok(parsed) => parsed,
             Err(failure) => return Ok(failure),
         };
@@ -1431,7 +1431,7 @@ impl WebSearchTool {
             .header("X-Subscription-Token", api_key)
             .header("Accept", "application/json")
             .query(&[("q", query), ("count", &count.to_string())]);
-        let brave: BraveResponse = match send_provider(req, "Brave Search").await? {
+        let brave: BraveResponse = match send_provider(req, "Brave Search", "Brave Search API").await? {
             Ok(parsed) => parsed,
             Err(failure) => return Ok(failure),
         };
@@ -1877,16 +1877,17 @@ fn keenable_error_output(status: reqwest::StatusCode, body: &str) -> String {
 }
 
 /// Send a paid search provider request. A non-2xx reply becomes the
-/// `"{label} API error ({status}): {body}"` failure result; a transport or
-/// decode error is an `Err`.
+/// `"{label} API error ({status}): {body}"` failure result; a transport error
+/// is `failed to call {api}` and a decode error `failed to parse {label} response`.
 async fn send_provider<T: serde::de::DeserializeOwned>(
     req: reqwest::RequestBuilder,
     label: &str,
+    api: &str,
 ) -> Result<std::result::Result<T, ToolResult>> {
     let response = req
         .send()
         .await
-        .wrap_err_with(|| format!("failed to call {label} API"))?;
+        .wrap_err_with(|| format!("failed to call {api}"))?;
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();

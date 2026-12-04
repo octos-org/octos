@@ -2183,7 +2183,7 @@ impl Drop for ChildGroupGuard {
 /// the timeout result has already been returned to the caller.
 pub(super) async fn kill_timed_out_child(child_pid: Option<u32>) {
     if let Some(pid) = child_pid {
-        crate::validators::kill_process_tree(pid, Duration::from_millis(500)).await;
+        crate::validators::kill_process_tree(pid, Duration::from_millis(500), true).await;
     }
 }
 
