@@ -123,11 +123,7 @@ fn migrate_legacy_redb_if_needed(db: &EpisodeSqliteDb, data_dir: &Path) -> Resul
     let legacy_db = match RedbDatabase::open(&legacy_path) {
         Ok(db) => db,
         Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
-            warn!(
-                path = %legacy_path.display(),
-                "legacy episodes.redb is currently locked by another process; skipping migration on this open"
-            );
-            return Ok(());
+            return Err(eyre::Report::new(EpisodeStoreLocked { path: legacy_path }));
         }
         Err(err) => {
             return Err(eyre::Report::new(err).wrap_err(format!(
@@ -622,6 +618,17 @@ pub struct EpisodeStore {
     /// canonical and degraded processes and make crash/restart handoffs
     /// retryable without duplicate recall/embed work (#1620).
     handoff_marker_root: Option<PathBuf>,
+    /// Last SQLite `PRAGMA data_version` observed on `db` when building or
+    /// refreshing `index`. SQLite automatically increments `data_version`
+    /// whenever another connection commits a write, letting concurrent handles
+    /// refresh their in-memory hybrid index before ranking.
+    last_data_version: std::sync::atomic::AtomicI64,
+}
+
+fn sqlite_data_version(db: &EpisodeSqliteDb) -> Result<i64> {
+    let conn = db.lock();
+    let version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+    Ok(version)
 }
 
 fn rebuild_hybrid_index_from_db(
@@ -661,6 +668,7 @@ impl EpisodeStore {
     /// and writes, discarded when the last handle is dropped.
     pub fn in_memory() -> Result<Self> {
         let db = EpisodeSqliteDb::open_in_memory()?;
+        let data_version = sqlite_data_version(&db).unwrap_or(0);
         Ok(Self {
             db: Some(Arc::new(db)),
             index: RwLock::new(HybridIndex::new(DEFAULT_DIMENSION)),
@@ -669,6 +677,7 @@ impl EpisodeStore {
             stored_provenance: RwLock::new(None),
             provenance_mismatch: RwLock::new(None),
             handoff_marker_root: None,
+            last_data_version: std::sync::atomic::AtomicI64::new(data_version),
         })
     }
 
@@ -774,13 +783,14 @@ impl EpisodeStore {
             HybridIndex,
             Option<EmbeddingProvenance>,
             Option<EmbeddingProvenanceMismatch>,
+            i64,
         );
 
         // SQLite WAL supports concurrent readers and writers across `octos serve`
         // and `octos gateway`, eliminating `open_or_degraded` silent memory drops.
         // We run the initial open, one-shot legacy `.redb` -> `.db` migration,
         // provenance check, and index rebuild on a blocking worker thread.
-        let (db, index, stored_provenance, provenance_mismatch): OpenBundle =
+        let (db, index, stored_provenance, provenance_mismatch, initial_data_version): OpenBundle =
             tokio::task::spawn_blocking(move || -> Result<OpenBundle> {
                 let db = EpisodeSqliteDb::open_file(&db_path)?;
                 migrate_legacy_redb_if_needed(&db, &data_dir)?;
@@ -835,6 +845,7 @@ impl EpisodeStore {
                 // vectors when provenance disagrees so incompatible vector spaces
                 // are never silently mixed.
                 let load_embeddings = provenance_mismatch.is_none();
+                let initial_data_version = sqlite_data_version(&db)?;
                 let index = rebuild_hybrid_index_from_db(&db, dimension, load_embeddings)?;
 
                 // One summary instead of one line per episode. `insert` warns on
@@ -860,7 +871,13 @@ impl EpisodeStore {
                     total = coverage.total,
                     "opened SQLite WAL episode store"
                 );
-                Ok((db, index, stored_provenance, provenance_mismatch))
+                Ok((
+                    db,
+                    index,
+                    stored_provenance,
+                    provenance_mismatch,
+                    initial_data_version,
+                ))
             })
             .await??;
 
@@ -872,6 +889,7 @@ impl EpisodeStore {
             stored_provenance: RwLock::new(stored_provenance),
             provenance_mismatch: RwLock::new(provenance_mismatch),
             handoff_marker_root: Some(handoff_marker_root),
+            last_data_version: std::sync::atomic::AtomicI64::new(initial_data_version),
         })
     }
 
@@ -1710,6 +1728,52 @@ impl EpisodeStore {
     ///
     /// `min_best_modality == None` matches
     /// [`Self::find_relevant_hybrid_scored`] semantics exactly.
+    /// Refresh the in-memory `HybridIndex` when another SQLite WAL connection
+    /// (e.g. a sibling `octos gateway` or `octos serve` process) has committed
+    /// changes to `episodes.db` since this handle last built or synced its
+    /// index. Uses SQLite's O(1) `PRAGMA data_version` so local-only queries
+    /// incur zero rebuilds.
+    async fn sync_index_if_external_writes(&self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let Some(db) = self.db.clone() else {
+            return Ok(());
+        };
+        let observed = self.last_data_version.load(Ordering::Acquire);
+        let db_check = Arc::clone(&db);
+        let current = tokio::task::spawn_blocking(move || sqlite_data_version(&db_check))
+            .await
+            .wrap_err("join data_version check")??;
+        if current == observed {
+            return Ok(());
+        }
+
+        let _gate = self.index_write_gate.lock().await;
+        // Double-check after acquiring the write gate in case a sibling task
+        // already refreshed the index for this version.
+        if current == self.last_data_version.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let dimension = self.dimension;
+        let load_embeddings = self
+            .provenance_mismatch
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        let (rebuilt, synced_version) =
+            tokio::task::spawn_blocking(move || -> Result<(HybridIndex, i64)> {
+                let ver = sqlite_data_version(&db)?;
+                let idx = rebuild_hybrid_index_from_db(&db, dimension, load_embeddings)?;
+                Ok((idx, ver))
+            })
+            .await
+            .wrap_err("join hybrid index external sync")??;
+        *self.index.write().unwrap_or_else(|e| e.into_inner()) = rebuilt;
+        self.last_data_version
+            .store(synced_version, Ordering::Release);
+        Ok(())
+    }
+
     pub async fn find_relevant_hybrid_scored_filtered(
         &self,
         query: &str,
@@ -1718,6 +1782,7 @@ impl EpisodeStore {
         min_best_modality: Option<f32>,
         exclude_conversation: bool,
     ) -> Result<Vec<(Episode, HybridScore)>> {
+        self.sync_index_if_external_writes().await?;
         // When excluding conversation episodes (task recall, #1587), the
         // index has no source field, so over-fetch and filter AFTER
         // resolving episodes, then truncate to `limit`. Excluding is a
@@ -1991,12 +2056,66 @@ mod t14_store_tests {
         let ep = make_episode("gw-ep-1", "written by gateway while serve holds store");
         gateway_store.store(ep).await.unwrap();
 
-        // Visible immediately from the concurrent serve handle via WAL.
+        // Visible immediately from the concurrent serve handle via WAL both on
+        // direct lookup (`get_by_id`) and hybrid recall (`find_relevant_hybrid`).
         let loaded = serve_store
             .get_by_id("gw-ep-1")
             .await
             .unwrap()
             .expect("episode written by concurrent handle must be visible");
         assert_eq!(loaded.summary, "written by gateway while serve holds store");
+
+        let recalled = serve_store
+            .find_relevant_hybrid("written by gateway while serve holds store", None, 5)
+            .await
+            .unwrap();
+        assert!(
+            recalled.iter().any(|e| e.id == "gw-ep-1"),
+            "concurrent handle writes must be visible to hybrid recall, got: {:?}",
+            recalled.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn m4_codex_locked_legacy_redb_returns_retryable_error_without_stranding_episodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join(LEGACY_REDB_FILENAME);
+
+        // Hold legacy episodes.redb open as if an older binary is still running.
+        let legacy_db = RedbDatabase::create(&legacy_path).unwrap();
+        {
+            let ep = make_episode("stranded-check-1", "must never be stranded during cutover");
+            let json = serde_json::to_string(&ep).unwrap();
+            let wtx = legacy_db.begin_write().unwrap();
+            {
+                let mut t = wtx.open_table(EPISODES_TABLE).unwrap();
+                t.insert(ep.id.as_str(), json.as_str()).unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+
+        // Opening EpisodeStore while legacy redb is locked must fail with a
+        // retryable lock error rather than opening an empty SQLite DB.
+        let err = EpisodeStore::open_with_dimension(dir.path(), 4)
+            .await
+            .err()
+            .expect("open while legacy redb is locked must fail");
+        assert!(
+            is_episode_store_locked(&err),
+            "expected EpisodeStoreLocked error, got: {err:#}"
+        );
+
+        // Once the legacy process releases episodes.redb, reopening migrates
+        // every legacy episode cleanly.
+        drop(legacy_db);
+        let store = EpisodeStore::open_with_dimension(dir.path(), 4)
+            .await
+            .unwrap();
+        let migrated = store
+            .get_by_id("stranded-check-1")
+            .await
+            .unwrap()
+            .expect("legacy episode must be migrated once lock clears");
+        assert_eq!(migrated.summary, "must never be stranded during cutover");
     }
 }

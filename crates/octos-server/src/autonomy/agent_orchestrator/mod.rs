@@ -210,6 +210,13 @@ pub fn default_agent_orchestrator() -> &'static InProcessAgentOrchestrator {
     ORCHESTRATOR.get_or_init(InProcessAgentOrchestrator::default)
 }
 
+#[derive(Debug, Clone)]
+struct FleetPoolHostConfig {
+    store: Arc<FleetKernelStore>,
+    host_semaphore: Arc<tokio::sync::Semaphore>,
+    owner_epoch: u64,
+}
+
 #[derive(Debug, Default)]
 struct AutonomyRuntimeState {
     agents: HashMap<String, AutonomyAgentRecord>,
@@ -332,6 +339,11 @@ struct AutonomyRuntimeState {
     fleet_pools: HashMap<String, Arc<FleetWorkerPool>>,
     /// Per-profile goal-ledger data directories paired with `fleet_pools`.
     fleet_ledger_data_dirs: HashMap<String, std::path::PathBuf>,
+    /// Shared host-level fleet worker pool factory settings (fleet store,
+    /// owner epoch, and ONE shared host-wide concurrency semaphore) installed
+    /// at serve boot so lazily bootstrapped and live-reloaded profiles get a
+    /// fresh pool without multiplying the host-wide concurrency ceiling.
+    fleet_pool_host: Option<FleetPoolHostConfig>,
     /// Default profile id for legacy single-profile `fleet_pool()` accessors.
     default_fleet_profile_id: Option<String>,
     /// Legacy single-profile fallback dir when `set_fleet_ledger_data_dir` is
@@ -1014,6 +1026,7 @@ mod t10_orchestrator_async_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FleetKernelStore::open(dir.path()).await.unwrap());
+        let shared_sem = Arc::new(tokio::sync::Semaphore::new(4));
         let make_pool = |profile_id: &str| {
             let mem = Arc::new(octos_memory::EpisodeStore::in_memory().unwrap());
             let sandbox_factory: octos_fleet_worker::SandboxFactory = Arc::new(|_, _| {
@@ -1029,7 +1042,7 @@ mod t10_orchestrator_async_tests {
                 sandbox_factory,
             ));
             let cfg = octos_fleet_worker::PoolConfig {
-                global_concurrency: 2,
+                global_concurrency: 4,
                 per_fleet_concurrency: 2,
                 deadline: Duration::from_secs(60),
                 owner_epoch: 1,
@@ -1039,11 +1052,12 @@ mod t10_orchestrator_async_tests {
                 keeper_profile_id: profile_id.to_string(),
                 repo_git_write_supported: false,
             };
-            Arc::new(FleetWorkerPool::new(
+            Arc::new(FleetWorkerPool::with_shared_global_semaphore(
                 Arc::clone(&store),
                 factory,
                 cfg,
                 Arc::new(|| 1_000),
+                Arc::clone(&shared_sem),
             ))
         };
 
@@ -1056,17 +1070,17 @@ mod t10_orchestrator_async_tests {
         orchestrator.register_fleet_pool("profile-b", make_pool("profile-b"), dir_b.clone());
 
         assert!(orchestrator.has_any_fleet_pool());
-        assert_eq!(
-            orchestrator
-                .fleet_pool_for_profile("profile-a")
-                .map(|p| p.keeper_profile_id().to_string()),
-            Some("profile-a".to_string())
-        );
-        assert_eq!(
-            orchestrator
-                .fleet_pool_for_profile("profile-b")
-                .map(|p| p.keeper_profile_id().to_string()),
-            Some("profile-b".to_string())
+        let pool_a = orchestrator
+            .fleet_pool_for_profile("profile-a")
+            .expect("profile-a pool");
+        let pool_b = orchestrator
+            .fleet_pool_for_profile("profile-b")
+            .expect("profile-b pool");
+        assert_eq!(pool_a.keeper_profile_id(), "profile-a");
+        assert_eq!(pool_b.keeper_profile_id(), "profile-b");
+        assert!(
+            Arc::ptr_eq(pool_a.global_semaphore(), pool_b.global_semaphore()),
+            "per-profile fleet pools must share one host-wide concurrency semaphore"
         );
         assert!(
             orchestrator.fleet_pool_for_profile("profile-c").is_none(),
@@ -1085,5 +1099,16 @@ mod t10_orchestrator_async_tests {
                 .fleet_ledger_data_dir_for_profile("profile-c")
                 .is_none()
         );
+
+        // Unregistering an invalidated/deleted profile drops its pool and
+        // ledger dir while keeping sibling profiles intact.
+        orchestrator.unregister_fleet_pool("profile-a");
+        assert!(orchestrator.fleet_pool_for_profile("profile-a").is_none());
+        assert!(
+            orchestrator
+                .fleet_ledger_data_dir_for_profile("profile-a")
+                .is_none()
+        );
+        assert!(orchestrator.fleet_pool_for_profile("profile-b").is_some());
     }
 }

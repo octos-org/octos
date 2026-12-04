@@ -72,6 +72,9 @@ async fn bootstrap_with_profile_root(
     state.solo_login_enabled = true;
     state.default_network_denied = !runtime.default_sandbox.allow_network;
     state.task_query_store = Some(crate::session_actor::SessionTaskQueryStore::default());
+    if let Some(lifecycle) = runtime.runtime_lifecycle.as_ref() {
+        lifecycle.attach_server_runtime(state.server_runtime().clone());
+    }
     state.profiles.insert(runtime.profile_id.clone(), runtime);
     Ok(Arc::new(state))
 }

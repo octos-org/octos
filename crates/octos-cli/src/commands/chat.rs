@@ -911,7 +911,13 @@ impl ChatCommand {
         } else {
             SessionKey::new("cli", &format!("chat-{}", uuid::Uuid::now_v7()))
         };
-        let session = SessionRuntime::bootstrap(&runtime, session_key, Some(cwd)).await?;
+        let session = SessionRuntime::bootstrap_with_permissions(
+            &runtime,
+            session_key,
+            Some(cwd),
+            permissions,
+        )
+        .await?;
         let engine = TurnEngine::from_session(session);
         let approvals: Arc<dyn ToolApprovalRequester> = Arc::new(CliApprovalRequester::default());
         let questions: Arc<dyn UserQuestionRequester> = Arc::new(CliUserQuestionRequester);

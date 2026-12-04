@@ -148,6 +148,20 @@ impl FleetWorkerPool {
         cfg: PoolConfig,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Self {
+        let global_sem = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
+        Self::with_shared_global_semaphore(store, factory, cfg, clock, global_sem)
+    }
+
+    /// Build a pool sharing a host-wide `global_sem` permit pool with sibling
+    /// per-profile pools so multi-profile deployments preserve the single
+    /// host-wide worker concurrency ceiling.
+    pub fn with_shared_global_semaphore(
+        store: Arc<FleetKernelStore>,
+        factory: Arc<AgentFactory>,
+        cfg: PoolConfig,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        global_sem: Arc<Semaphore>,
+    ) -> Self {
         // P2-1: a zero permit would launch the child then wait forever on a
         // permit that never frees. Clamp to ≥1 so the pool always makes
         // progress; a misconfigured `0` self-heals to serial execution.
@@ -158,7 +172,6 @@ impl FleetWorkerPool {
                 "fleet worker pool: zero concurrency clamped to 1 (would otherwise hang)",
             );
         }
-        let global_sem = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
         Self {
             store,
             factory,
@@ -168,6 +181,11 @@ impl FleetWorkerPool {
             preflight_locks: Arc::new(Mutex::new(HashMap::new())),
             clock,
         }
+    }
+
+    /// Expose the underlying host-wide semaphore (e.g. for inspection/tests).
+    pub fn global_semaphore(&self) -> &Arc<Semaphore> {
+        &self.global_sem
     }
 
     /// Get-or-create the per-(fleet, task) preflight lock, pruning dead entries.

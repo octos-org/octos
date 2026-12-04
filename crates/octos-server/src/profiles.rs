@@ -2744,17 +2744,12 @@ pub fn config_from_profile(profile: &UserProfile, feishu_port_override: Option<u
         env_vars: profile.config.env_vars.clone(),
         // Explicit `profile.config.env_vars` always takes highest precedence in
         // `Config::resolve_api_key` (`profile.env_vars > global AuthStore > host
-        // env`). Non-`_main` profiles always bypass the host's global
-        // `auth.json` OAuth store so operator login tokens never silently
-        // hijack another profile's billing. When a non-`_main` profile supplies
-        // its own `env_vars`, it also bypasses the host process environment
-        // (`bypass_host_env: true`) so switching providers cannot leak an
-        // operator shell key, while operator-managed profiles with empty
-        // `env_vars` still honor process-level env injection (e.g. systemd /
-        // `serve_sigterm`).
+        // env`). Non-`_main` profiles unconditionally bypass both the host's
+        // global `auth.json` OAuth store and the host process environment so a
+        // tenant (including one that clears `env_vars` via self-service
+        // settings) never silently bills on the host operator's credentials.
         bypass_auth_store: profile.id != octos_core::MAIN_PROFILE_ID,
-        bypass_host_env: profile.id != octos_core::MAIN_PROFILE_ID
-            && !profile.config.env_vars.is_empty(),
+        bypass_host_env: profile.id != octos_core::MAIN_PROFILE_ID,
         exact_api_key_env: false,
         api_type: primary.and_then(|selection| {
             selection

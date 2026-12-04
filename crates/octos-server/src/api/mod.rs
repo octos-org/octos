@@ -563,6 +563,8 @@ impl AppState {
         let bootstrap_lock = self.profiles.bootstrap_lock(profile_id);
         let _guard = bootstrap_lock.lock().await;
         let generation = self.profiles.invalidate(profile_id);
+        crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+            .unregister_fleet_pool(profile_id);
         if permanently_deleted {
             self.profiles.drop_retired(profile_id);
         }

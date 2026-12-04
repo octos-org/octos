@@ -21,7 +21,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// ```no_run
 /// # async fn serve(home: &std::path::Path, io: tokio::io::DuplexStream) -> eyre::Result<()> {
 /// # let (reader, writer) = tokio::io::split(io);
-/// # octos_cli::embedded::serve_io(home, reader, writer).await
+/// # octos_server::embedded::serve_io(home, reader, writer).await
 /// # }
 /// let runtime = tokio::runtime::Builder::new_multi_thread()
 ///     .enable_all()

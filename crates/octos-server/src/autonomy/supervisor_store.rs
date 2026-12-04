@@ -1239,10 +1239,11 @@ impl SupervisorStore {
     fn load_state_with_cutoff(&self) -> io::Result<(SupervisorState, u64)> {
         let (mut state, snapshot_last_sequence) = self.load_jsonl_state_with_cutoff()?;
         if self.continuations_db_path.exists() {
-            let wal_continuations = self.load_continuations_from_sqlite()?;
+            let (wal_continuations, wal_event_ids) = self.load_continuations_from_sqlite()?;
             for (key, rec) in wal_continuations {
                 state.continuations.insert(key, rec);
             }
+            state.applied_event_ids.extend(wal_event_ids);
         }
         Ok((state, snapshot_last_sequence))
     }
@@ -1289,6 +1290,9 @@ impl SupervisorStore {
                      continuation_key TEXT PRIMARY KEY,
                      record_json TEXT NOT NULL
                  );
+                 CREATE TABLE IF NOT EXISTS continuation_events (
+                     event_id TEXT PRIMARY KEY
+                 );
                  CREATE TABLE IF NOT EXISTS continuation_meta (
                      k TEXT PRIMARY KEY,
                      v TEXT NOT NULL
@@ -1315,15 +1319,30 @@ impl SupervisorStore {
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(sqlite_io_err)?;
                 if let Some(legacy_state) = legacy {
-                    let mut stmt = tx
-                        .prepare(
-                            "INSERT OR IGNORE INTO continuations (continuation_key, record_json)
-                             VALUES (?1, ?2)",
-                        )
-                        .map_err(sqlite_io_err)?;
-                    for (key, rec) in legacy_state.continuations {
-                        let json = serde_json::to_string(&rec).map_err(invalid_data)?;
-                        stmt.execute(params![key, json]).map_err(sqlite_io_err)?;
+                    {
+                        let mut stmt = tx
+                            .prepare(
+                                "INSERT OR IGNORE INTO continuations (continuation_key, record_json)
+                                 VALUES (?1, ?2)",
+                            )
+                            .map_err(sqlite_io_err)?;
+                        for (key, rec) in legacy_state.continuations {
+                            let json = serde_json::to_string(&rec).map_err(invalid_data)?;
+                            stmt.execute(params![key, json]).map_err(sqlite_io_err)?;
+                        }
+                    }
+                    {
+                        let mut ev_stmt = tx
+                            .prepare(
+                                "INSERT OR IGNORE INTO continuation_events (event_id)
+                                 VALUES (?1)",
+                            )
+                            .map_err(sqlite_io_err)?;
+                        for event_id in legacy_state.applied_event_ids {
+                            if !event_id.is_empty() {
+                                ev_stmt.execute(params![event_id]).map_err(sqlite_io_err)?;
+                            }
+                        }
                     }
                     let seq_str = legacy_state.last_sequence.to_string();
                     tx.execute(
@@ -1347,7 +1366,7 @@ impl SupervisorStore {
 
     fn load_continuations_from_sqlite(
         &self,
-    ) -> io::Result<HashMap<String, PendingContinuationRecord>> {
+    ) -> io::Result<(HashMap<String, PendingContinuationRecord>, HashSet<String>)> {
         self.with_continuations_conn(|conn| {
             let mut stmt =
                 conn.prepare("SELECT continuation_key, record_json FROM continuations")?;
@@ -1360,7 +1379,16 @@ impl SupervisorStore {
                     out.insert(key, rec);
                 }
             }
-            Ok(out)
+            let mut ev_stmt = conn.prepare("SELECT event_id FROM continuation_events")?;
+            let mut ev_rows = ev_stmt.query([])?;
+            let mut event_ids = HashSet::new();
+            while let Some(row) = ev_rows.next()? {
+                let event_id: String = row.get(0)?;
+                if !event_id.is_empty() {
+                    event_ids.insert(event_id);
+                }
+            }
+            Ok((out, event_ids))
         })
     }
 
@@ -1394,19 +1422,33 @@ impl SupervisorStore {
                 return Ok(ContinuationQueueOutcome::AlreadyCompleted(current.clone()));
             }
 
-            let mut scratch = SupervisorState::default();
-            if let Some(current) = existing {
-                scratch.continuations.insert(key.clone(), current);
-            }
-            scratch.apply_event(&event, recorded_at_ms);
-            if let Some(updated) = scratch.continuations.get(&key) {
-                let json = serde_json::to_string(updated)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+            // Durable event-id deduplication inside the same transaction so
+            // replaying an older attempt-1 enqueue after an attempt-2
+            // correction can never overwrite the newer payload.
+            let is_duplicate = if event_id.is_empty() {
+                false
+            } else {
                 tx.execute(
-                    "INSERT INTO continuations (continuation_key, record_json) VALUES (?1, ?2)
-                     ON CONFLICT(continuation_key) DO UPDATE SET record_json = excluded.record_json",
-                    params![key.as_str(), json.as_str()],
-                )?;
+                    "INSERT OR IGNORE INTO continuation_events (event_id) VALUES (?1)",
+                    params![event_id.as_str()],
+                )? == 0
+            };
+
+            if !is_duplicate {
+                let mut scratch = SupervisorState::default();
+                if let Some(current) = existing {
+                    scratch.continuations.insert(key.clone(), current);
+                }
+                scratch.apply_event(&event, recorded_at_ms);
+                if let Some(updated) = scratch.continuations.get(&key) {
+                    let json = serde_json::to_string(updated)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    tx.execute(
+                        "INSERT INTO continuations (continuation_key, record_json) VALUES (?1, ?2)
+                         ON CONFLICT(continuation_key) DO UPDATE SET record_json = excluded.record_json",
+                        params![key.as_str(), json.as_str()],
+                    )?;
+                }
             }
 
             let prev_seq: u64 = tx
@@ -1781,37 +1823,47 @@ impl SupervisorStore {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
             for entry in entries {
-                let key = continuation_key(&entry.group_id, &entry.continuation_id);
-                let existing: Option<PendingContinuationRecord> = tx
-                    .query_row(
-                        "SELECT record_json FROM continuations WHERE continuation_key = ?1",
-                        params![key.as_str()],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .and_then(|json| serde_json::from_str(&json).ok());
-                let mut scratch = SupervisorState::default();
-                if let Some(current) = existing {
-                    scratch.continuations.insert(key.clone(), current);
-                }
-                scratch.apply_event(
-                    &SupervisorEvent::ContinuationCompleted {
-                        group_id: entry.group_id.clone(),
-                        continuation_id: entry.continuation_id.clone(),
-                        completed_at_ms: entry.completed_at_ms,
-                        result: Some(entry.result.clone()),
-                        attempt: entry.attempt,
-                    },
-                    recorded_at_ms,
+                let event_id = format!(
+                    "continuation_completed:{}:{}:{}:{}",
+                    entry.group_id, entry.continuation_id, entry.completed_at_ms, entry.attempt
                 );
-                if let Some(updated) = scratch.continuations.get(&key) {
-                    let json = serde_json::to_string(updated)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                    tx.execute(
-                        "INSERT INTO continuations (continuation_key, record_json) VALUES (?1, ?2)
-                         ON CONFLICT(continuation_key) DO UPDATE SET record_json = excluded.record_json",
-                        params![key.as_str(), json.as_str()],
-                    )?;
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO continuation_events (event_id) VALUES (?1)",
+                    params![event_id.as_str()],
+                )?;
+                if inserted > 0 {
+                    let key = continuation_key(&entry.group_id, &entry.continuation_id);
+                    let existing: Option<PendingContinuationRecord> = tx
+                        .query_row(
+                            "SELECT record_json FROM continuations WHERE continuation_key = ?1",
+                            params![key.as_str()],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .and_then(|json| serde_json::from_str(&json).ok());
+                    let mut scratch = SupervisorState::default();
+                    if let Some(current) = existing {
+                        scratch.continuations.insert(key.clone(), current);
+                    }
+                    scratch.apply_event(
+                        &SupervisorEvent::ContinuationCompleted {
+                            group_id: entry.group_id.clone(),
+                            continuation_id: entry.continuation_id.clone(),
+                            completed_at_ms: entry.completed_at_ms,
+                            result: Some(entry.result.clone()),
+                            attempt: entry.attempt,
+                        },
+                        recorded_at_ms,
+                    );
+                    if let Some(updated) = scratch.continuations.get(&key) {
+                        let json = serde_json::to_string(updated)
+                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                        tx.execute(
+                            "INSERT INTO continuations (continuation_key, record_json) VALUES (?1, ?2)
+                             ON CONFLICT(continuation_key) DO UPDATE SET record_json = excluded.record_json",
+                            params![key.as_str(), json.as_str()],
+                        )?;
+                    }
                 }
                 prev_seq = prev_seq.saturating_add(1);
             }
@@ -2869,5 +2921,63 @@ mod t22_supervisor_sqlite_tests {
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+
+    #[test]
+    fn m4_codex_sqlite_continuation_outbox_deduplicates_replayed_event_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SupervisorStore::new(dir.path());
+
+        let attempt1 = PendingContinuationRecord {
+            group_id: "g-dedupe".to_string(),
+            continuation_id: "c-dedupe".to_string(),
+            child_id: None,
+            prompt: Some("attempt 1 stale payload".to_string()),
+            status: ContinuationStatus::Queued,
+            queued_at_ms: 1_000,
+            started_at_ms: None,
+            completed_at_ms: None,
+            result: None,
+            attempt: 1,
+            metadata: SupervisorMetadata::new(),
+        };
+        store
+            .record_continuation_queued(attempt1.clone())
+            .expect("enqueue attempt 1");
+
+        // Attempt-2 correction updates the queued payload while still Queued.
+        let attempt2 = PendingContinuationRecord {
+            prompt: Some("attempt 2 corrected payload".to_string()),
+            queued_at_ms: 2_000,
+            attempt: 2,
+            ..attempt1.clone()
+        };
+        store
+            .record_continuation_queued(attempt2)
+            .expect("enqueue attempt 2 correction");
+
+        // Replaying the attempt-1 enqueue (same event_id) must be deduplicated
+        // and must NOT overwrite attempt 2's corrected payload.
+        store
+            .record_continuation_queued(attempt1)
+            .expect("replay attempt 1 is a deduplicated no-op");
+
+        let reloaded = SupervisorStore::new(dir.path()).load_state().unwrap();
+        let rec = reloaded
+            .continuations
+            .get("g-dedupe/c-dedupe")
+            .expect("continuation exists");
+        assert_eq!(rec.attempt, 2);
+        assert_eq!(rec.prompt.as_deref(), Some("attempt 2 corrected payload"));
+        assert!(
+            reloaded
+                .applied_event_ids
+                .contains("continuation_queued:g-dedupe:c-dedupe:1")
+        );
+        assert!(
+            reloaded
+                .applied_event_ids
+                .contains("continuation_queued:g-dedupe:c-dedupe:2")
+        );
     }
 }

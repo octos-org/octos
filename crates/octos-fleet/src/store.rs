@@ -1105,19 +1105,11 @@ impl FleetKernelStore {
                 fleet.updated_at_ms = now_ms;
                 fleets.insert(fleet_id.as_str(), serde_json::to_string(&fleet)?.as_str())?;
 
-                append_outbox(
-                    &mut outbox,
-                    outbox_event(
-                        FleetEventKind::ChildDone,
-                        &fleet_id,
-                        Some(&child_id),
-                        Some(&attempt_id),
-                    ),
-                )?;
-
-                // T-22: emit durable `FleetDrained` atomically in the same
-                // transaction when completing this child leaves zero
-                // non-terminal children in the fleet.
+                // T-22: detect whether completing this child leaves zero
+                // non-terminal children in the fleet so we can stamp the
+                // companion `ChildDone` payload (letting `fleet_wake` schedule
+                // a single terminal keeper turn instead of two) and emit
+                // durable `FleetDrained` atomically in the same transaction.
                 let mut fleet_has_children = false;
                 let mut all_terminal = true;
                 for item in children.iter()? {
@@ -1139,7 +1131,20 @@ impl FleetKernelStore {
                         }
                     }
                 }
-                if fleet_has_children && all_terminal {
+                let emit_fleet_drained = fleet_has_children && all_terminal;
+
+                let mut child_done = outbox_event(
+                    FleetEventKind::ChildDone,
+                    &fleet_id,
+                    Some(&child_id),
+                    Some(&attempt_id),
+                );
+                if emit_fleet_drained {
+                    child_done.payload = serde_json::json!({ "fleet_drained": true });
+                }
+                append_outbox(&mut outbox, child_done)?;
+
+                if emit_fleet_drained {
                     append_outbox(
                         &mut outbox,
                         outbox_event(FleetEventKind::FleetDrained, &fleet_id, None, None),
@@ -2772,6 +2777,11 @@ mod t22_fleet_sqlite_tests {
             .unwrap()
             .expect("ChildDone for child-1");
         assert_eq!(ev1.kind, FleetEventKind::ChildDone);
+        assert_ne!(
+            ev1.payload.get("fleet_drained").and_then(|v| v.as_bool()),
+            Some(true),
+            "non-final ChildDone must NOT carry fleet_drained=true"
+        );
         store
             .ack(ev1.sequence, "test", ev1.claim_token.as_deref().unwrap())
             .await
@@ -2785,7 +2795,9 @@ mod t22_fleet_sqlite_tests {
             "FleetDrained must NOT be emitted while child-2 is still running"
         );
 
-        // Complete child-2 (last non-terminal child) -> emits ChildDone AND durable FleetDrained!
+        // Complete child-2 (last non-terminal child) -> emits ChildDone (with
+        // fleet_drained=true so fleet_wake avoids scheduling a duplicate wake)
+        // AND durable FleetDrained!
         assert_eq!(
             store
                 .complete_child(
@@ -2808,6 +2820,11 @@ mod t22_fleet_sqlite_tests {
             .unwrap()
             .expect("ChildDone for child-2");
         assert_eq!(ev2.kind, FleetEventKind::ChildDone);
+        assert_eq!(
+            ev2.payload.get("fleet_drained").and_then(|v| v.as_bool()),
+            Some(true),
+            "final ChildDone must carry fleet_drained=true alongside durable FleetDrained"
+        );
         store
             .ack(ev2.sequence, "test", ev2.claim_token.as_deref().unwrap())
             .await
@@ -2821,5 +2838,58 @@ mod t22_fleet_sqlite_tests {
         assert_eq!(ev3.kind, FleetEventKind::FleetDrained);
         assert_eq!(ev3.fleet_id, fleet_id);
         assert!(ev3.child_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn m4_codex_locked_legacy_fleet_redb_returns_retryable_error_without_stranding() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join(sqlite_kv::LEGACY_REDB_FILENAME);
+
+        let legacy_db = RedbDatabase::create(&legacy_path).unwrap();
+        {
+            let fleet = FleetRecord {
+                schema_version: SCHEMA_VERSION,
+                fleet_id: "fleet-locked-1".into(),
+                controller_session_key: SessionKey::new("api", "locked"),
+                controller_workspace_root: None,
+                controller_workspace_has_runtime_hint: None,
+                profile_id: "_main".into(),
+                budget: FleetBudget {
+                    token_budget: 1_000,
+                    tokens_reserved: 0,
+                    tokens_committed: 0,
+                    hard: false,
+                },
+                status: FleetStatus::Active,
+                generation: 0,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            };
+            let json = serde_json::to_string(&fleet).unwrap();
+            let wtx = legacy_db.begin_write().unwrap();
+            {
+                let def: RedbTableDefinition<&str, &str> = RedbTableDefinition::new("fleets");
+                let mut t = wtx.open_table(def).unwrap();
+                t.insert("fleet-locked-1", json.as_str()).unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+
+        // Must fail while legacy redb is locked so writes cannot strand data.
+        assert!(
+            FleetKernelStore::open(dir.path()).await.is_err(),
+            "open while legacy fleet-kernel.redb is locked must fail"
+        );
+
+        // Once unlocked, reopening migrates legacy fleets cleanly.
+        drop(legacy_db);
+        let store = FleetKernelStore::open(dir.path()).await.unwrap();
+        let migrated = store
+            .get_fleet("fleet-locked-1")
+            .await
+            .unwrap()
+            .expect("legacy fleet must be migrated once lock clears");
+        assert_eq!(migrated.profile_id, "_main");
+        assert_eq!(migrated.budget.token_budget, 1_000);
     }
 }

@@ -249,11 +249,10 @@ fn migrate_legacy_redb_if_needed(db: &SqliteKvDatabase, dir: &Path) -> Result<()
     let legacy_db = match RedbDatabase::open(&legacy_path) {
         Ok(db) => db,
         Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
-            warn!(
-                path = %legacy_path.display(),
-                "legacy fleet-kernel.redb is locked by another process; skipping migration on this open"
-            );
-            return Ok(());
+            return Err(eyre::eyre!(
+                "legacy fleet-kernel.redb at {} is locked by another process; retry after the legacy process exits",
+                legacy_path.display()
+            ));
         }
         Err(err) => {
             return Err(eyre::Report::new(err).wrap_err(format!(

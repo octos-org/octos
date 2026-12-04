@@ -3356,6 +3356,8 @@ pub(super) async fn ensure_session_profile_runtime_inner(
             .profiles
             .insert_if_current(profile_id, generation, runtime.clone())
         {
+            crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                .ensure_fleet_pool_for_profile(&runtime);
             return Ok(Some(runtime));
         }
         tracing::debug!(
@@ -3404,7 +3406,7 @@ pub(super) async fn rebuild_profile_runtime_after_skill_mutation(
         generation,
         &current,
         base_is_startup_pinned,
-        replacement,
+        replacement.clone(),
     ) {
         // The racing commit already invalidated the session cache and dropped
         // the stale entry and re-bootstrapped from the committed file (which
@@ -3417,6 +3419,8 @@ pub(super) async fn rebuild_profile_runtime_after_skill_mutation(
         );
         return Ok(());
     }
+    crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+        .ensure_fleet_pool_for_profile(&replacement);
     state.session_cache.invalidate_profile(profile_id).await;
     Ok(())
 }

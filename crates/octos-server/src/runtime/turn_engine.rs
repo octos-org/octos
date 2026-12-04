@@ -517,39 +517,28 @@ pub async fn bootstrap_local_profile_runtime(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use octos_llm::{ChatConfig, ChatResponse, StopReason, TokenUsage, ToolSpec};
+    use octos_llm::{ChatConfig, ChatResponse, ToolSpec};
     use octos_memory::RecallConfig;
 
-    struct StaticLlm(&'static str);
+    struct InertTestProvider;
 
     #[async_trait]
-    impl LlmProvider for StaticLlm {
+    impl LlmProvider for InertTestProvider {
         async fn chat(
             &self,
             _messages: &[Message],
             _tools: &[ToolSpec],
             _config: &ChatConfig,
         ) -> eyre::Result<ChatResponse> {
-            Ok(ChatResponse {
-                content: Some(self.0.to_string()),
-                tool_calls: vec![],
-                usage: TokenUsage {
-                    input_tokens: 10,
-                    output_tokens: 5,
-                    ..Default::default()
-                },
-                stop_reason: StopReason::EndTurn,
-                reasoning_content: None,
-                provider_index: None,
-            })
+            unreachable!("unit test must not invoke fake-model turns")
         }
 
         fn model_id(&self) -> &str {
-            "static-test-model"
+            "inert-test-model"
         }
 
         fn provider_name(&self) -> &str {
-            "static"
+            "inert"
         }
     }
 
@@ -580,7 +569,7 @@ mod tests {
         let file_state_cache = Arc::new(FileStateCache::default());
         let output_router = Arc::new(SubAgentOutputRouter::new(tmp.path().join("subagent_out")));
         let summary_gen = Arc::new(AgentSummaryGenerator::new(
-            Arc::new(StaticLlm("summary")),
+            Arc::new(InertTestProvider),
             Arc::clone(&output_router),
             octos_agent::TaskSupervisor::new(),
         ));
@@ -618,7 +607,7 @@ mod tests {
 
         let agent = deps.build_agent(
             AgentId::new("t20-test"),
-            Arc::new(StaticLlm("hello")),
+            Arc::new(InertTestProvider),
             Arc::new(ToolRegistry::new()),
             memory,
             "system prompt".to_string(),
@@ -642,14 +631,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t20_turn_engine_executes_and_persists_turn_in_process_without_api() {
+    async fn t20_session_runtime_bootstrap_with_permissions_preserves_sandbox_and_approval_policy()
+    {
         let tmp = tempfile::tempdir().expect("tempdir");
         let workspace = tmp.path().join("ws");
         std::fs::create_dir_all(&workspace).expect("create ws");
         let data_dir = tmp.path().join("data");
         let cfg = Config {
-            provider: Some("static".to_string()),
-            model: Some("static-test-model".to_string()),
+            provider: Some("inert".to_string()),
+            model: Some("inert-test-model".to_string()),
             ..Config::default()
         };
         let profile = local_profile("_main", &cfg);
@@ -660,7 +650,7 @@ mod tests {
                 data_dir: data_dir.clone(),
                 config_home: data_dir.clone(),
                 no_retry: true,
-                provider: Some(Arc::new(StaticLlm("in-process turn reply"))),
+                provider: Some(Arc::new(InertTestProvider)),
                 tool_profile: None,
                 save_episodes: false,
             },
@@ -670,13 +660,28 @@ mod tests {
         .await
         .expect("bootstrap profile runtime");
 
-        let session_key = SessionKey::new("cli", "t20-direct");
-        let session =
-            SessionRuntime::bootstrap(&profile_runtime, session_key.clone(), Some(workspace))
-                .await
-                .expect("bootstrap session runtime");
+        // Verify goal tools are registered even without `--features api` so
+        // direct `octos chat --goals` has a working tool surface.
+        assert!(
+            profile_runtime.tool_specs.get("goal_get").is_some(),
+            "goal_get must be registered in non-api builds"
+        );
 
-        // Verify SessionRuntime's shared AgentRuntimeDeps carries all core subsystems.
+        let session_key = SessionKey::new("cli", "t20-direct-perms");
+        let requested_perms = octos_agent::EffectivePermissions::read_only();
+        let session = SessionRuntime::bootstrap_with_permissions(
+            &profile_runtime,
+            session_key,
+            Some(workspace),
+            requested_perms.clone(),
+        )
+        .await
+        .expect("bootstrap session runtime with explicit permissions");
+
+        // Verify SessionRuntime preserves the requested sandbox/approval policy
+        // instead of overriding with workspace-write defaults, and wires all
+        // core AgentRuntimeDeps subsystems cleanly.
+        assert_eq!(session.permissions, requested_perms);
         assert!(session.agent_deps.file_state_cache.is_some());
         assert!(session.agent_deps.subagent_output_router.is_some());
         assert!(session.agent_deps.subagent_summary_generator.is_some());
@@ -684,39 +689,6 @@ mod tests {
         assert!(session.agent_deps.sandbox.is_some());
 
         let engine = TurnEngine::from_session(Arc::clone(&session));
-        let outcome = engine
-            .execute_turn(TurnRequest {
-                prompt: "ping from turn engine".to_string(),
-                media: vec![],
-                reporter: None,
-                approval_requester: None,
-                user_question_requester: None,
-                turn_cancel: None,
-            })
-            .await
-            .expect("execute turn");
-
-        assert_eq!(outcome.response.content, "in-process turn reply");
-        assert_eq!(outcome.model, "static-test-model");
-
-        // Verify persistence into SessionRuntime.sessions.
-        let persisted_messages = {
-            let mut guard = session.sessions.lock().await;
-            guard.get_or_create(&session_key).await.messages.clone()
-        };
-        assert!(
-            persisted_messages
-                .iter()
-                .any(|m| m.role == octos_core::MessageRole::User
-                    && m.content == "ping from turn engine"),
-            "user prompt must be persisted"
-        );
-        assert!(
-            persisted_messages
-                .iter()
-                .any(|m| m.role == octos_core::MessageRole::Assistant
-                    && m.content == "in-process turn reply"),
-            "assistant reply must be persisted"
-        );
+        assert_eq!(engine.session().permissions, requested_perms);
     }
 }

@@ -252,7 +252,21 @@ where
             break;
         };
 
-        let durable = if matches!(
+        let durable = if ev.kind == FleetEventKind::ChildDone
+            && ev.payload.get("fleet_drained").and_then(|v| v.as_bool()) == Some(true)
+        {
+            // T-22 / M4: `complete_child` emitted a durable `FleetDrained`
+            // event atomically alongside this final `ChildDone`. Ack the
+            // `ChildDone` directly so the keeper receives exactly ONE wake
+            // (from `FleetDrained`) for the terminal drain transition instead
+            // of scheduling two back-to-back keeper turns.
+            tracing::debug!(
+                sequence = ev.sequence,
+                fleet_id = %ev.fleet_id,
+                "fleet outbox: deferring terminal keeper wake from final ChildDone to companion FleetDrained"
+            );
+            true
+        } else if matches!(
             ev.kind,
             FleetEventKind::ChildDone | FleetEventKind::FleetDrained
         ) {
@@ -502,4 +516,101 @@ pub async fn enqueue_fleet_boot_resume_wakes(
         );
     }
     Ok(enqueued)
+}
+
+#[cfg(test)]
+mod m4_codex_fleet_wake_tests {
+    use super::*;
+    use octos_fleet::{
+        AcceptanceVerdict, ChildResultSnapshot, Fleet, FleetBudget, LaunchOutcome,
+        MarkRunningOutcome, TaskSpec, WorkerGrant,
+    };
+
+    #[tokio::test]
+    async fn m4_codex_final_child_completion_schedules_single_keeper_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(FleetKernelStore::open(dir.path()).await.unwrap());
+        let fleet_id = "fleet-wake-dedupe-1";
+        let budget = FleetBudget {
+            token_budget: 10_000,
+            tokens_reserved: 0,
+            tokens_committed: 0,
+            hard: false,
+        };
+        let tasks = vec![TaskSpec {
+            task_id: "only-child".into(),
+            title: "finish the job".into(),
+            detail: "finish the job".into(),
+            deps: vec![],
+            acceptance: vec![],
+            grant: WorkerGrant::minimal(),
+            inputs: vec![],
+            failing_test: None,
+        }];
+        Fleet::create_with_workspace_provenance(
+            std::sync::Arc::clone(&store),
+            fleet_id.to_string(),
+            SessionKey::new("api", "keeper-wake"),
+            None,
+            None,
+            "_main",
+            budget,
+            "single terminal keeper wake test".to_string(),
+            tasks,
+            100,
+        )
+        .await
+        .unwrap();
+        let LaunchOutcome::Launched { attempt_id, .. } = store
+            .launch_child(fleet_id, "only-child", 100, 150, 1, 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("only-child must launch");
+        };
+        assert_eq!(
+            store.mark_running("only-child", &attempt_id).await.unwrap(),
+            MarkRunningOutcome::Running
+        );
+        // Drain initial launch event(s) before completing the final child.
+        let _ = drain_fleet_outbox_once(&store, || 160, 10, |_| WakeCommit::Durable)
+            .await
+            .unwrap();
+
+        store
+            .complete_child(
+                fleet_id,
+                "only-child",
+                &attempt_id,
+                AcceptanceVerdict::Accepted { evidence: vec![] },
+                ChildResultSnapshot::default(),
+                100,
+                1,
+                200,
+            )
+            .await
+            .unwrap();
+
+        // Drain the outbox: both durable events (`ChildDone` + `FleetDrained`)
+        // are acked, and the keeper receives EXACTLY ONE continuation wake.
+        let mut scheduled = Vec::new();
+        let acked = drain_fleet_outbox_once(
+            &store,
+            || 250,
+            10,
+            |req| {
+                scheduled.push(req);
+                WakeCommit::Durable
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(acked, 2, "both ChildDone and FleetDrained must be acked");
+        assert_eq!(
+            scheduled.len(),
+            1,
+            "final child completion must schedule exactly ONE keeper wake, not two"
+        );
+    }
 }

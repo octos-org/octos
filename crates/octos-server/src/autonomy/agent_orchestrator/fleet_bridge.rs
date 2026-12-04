@@ -2,10 +2,207 @@
 
 use super::*;
 
+// #1857 PR 5a — fleet worker pool defaults (serve boot). Conservative single-
+// host values; not yet operator-configurable (5a is the dispatch backbone, not
+// the tuning surface).
+/// Max fleet attempts running across ALL fleets and ALL profiles on this host at once.
+const FLEET_POOL_GLOBAL_CONCURRENCY: usize = 4;
+/// Max fleet attempts running per single fleet at once.
+const FLEET_POOL_PER_FLEET_CONCURRENCY: usize = 2;
+/// Hard wall-clock ceiling for one attempt's agent run.
+const FLEET_POOL_ATTEMPT_DEADLINE_SECS: u64 = 600;
+/// Lease TTL stamped at launch. Chosen > the attempt deadline so boot
+/// reconciliation reclaims only genuinely-abandoned (crashed-owner) leases, not
+/// a healthy in-flight attempt.
+const FLEET_POOL_LEASE_TTL_MS: u64 = 900_000;
+/// Tokens reserved on the fleet budget at launch (soft admission). #1857 PR 5a
+/// fix (MEDIUM): reduced from 50k — that is a whole small goal's budget, so a
+/// modestly-budgeted goal would have EVERY task rejected. This is a per-attempt
+/// admission estimate, not a hard cap (the attempt's real usage is committed on
+/// completion), so a conservative 12k admits many more tasks per budget while
+/// still bounding fan-out.
+const FLEET_POOL_PROJECTED_TOKENS: u64 = 12_000;
+
+/// #1857 PR 5a fix (HIGH 1) — a fleet worker's shell reach is bounded ONLY by
+/// the sandbox (the closed worker tool set is a denylist, not a boundary). Fail
+/// closed: the pool must be installed ONLY when the configured sandbox
+/// constructs a REAL isolating backend — never [`NoSandbox`], which a disabled
+/// sandbox (or `Auto` finding no backend on this host) yields and which would
+/// give the worker unbounded network/host reach. Returns whether `sandbox_cfg`
+/// yields real isolation.
+///
+/// [`NoSandbox`]: octos_agent::sandbox::NoSandbox
+fn fleet_sandbox_is_isolating(sandbox_cfg: &octos_agent::sandbox::SandboxConfig) -> bool {
+    let sandbox = octos_agent::sandbox::create_sandbox(sandbox_cfg);
+    // A refusing resolution (explicit mode unhonorable on this host, or
+    // sandbox.fail_closed with no backend) is fail-closed but useless to a
+    // pool: every worker command would refuse. Treat it like a missing
+    // backend — the pool is not installed — matching the pre-refusal
+    // behaviour where these configs resolved to `NoSandbox` and were caught
+    // by `is_noop()`.
+    !sandbox.is_noop() && sandbox.refusal().is_none()
+}
+
+/// Whether the resolved sandbox backend can run the fleet WORKTREE flow (§5):
+/// grant a `FsGrant::Host` worker FULL daemon-user FS write together with the
+/// reads git needs, AND run the POSIX sh strings the flow feeds the worker.
+/// Computed from the base sandbox's `supports_repo_git_write()` AND
+/// `runs_posix_sh()`: the write capability is `true` for bwrap and macOS,
+/// `false` for docker, Landlock, AppContainer, and no sandbox; the sh
+/// capability keeps a future full-FS backend that wraps `cmd /C` from
+/// degrading every worktree attempt into empty-branch rejections (#2707 — the
+/// populate/commit commands are POSIX sh, see `octos-core`'s `git_worktree`).
+/// When either is `false`, the pool falls back to a scratch workspace for every
+/// task (a worktree worker whose `git commit` can't reach `<repo>/.git` would
+/// lose its deliverable when the checkout is removed). Threaded into
+/// `PoolConfig.repo_git_write_supported`.
+fn fleet_sandbox_supports_worktree(sandbox_cfg: &octos_agent::sandbox::SandboxConfig) -> bool {
+    let sandbox = octos_agent::sandbox::create_sandbox(sandbox_cfg);
+    sandbox.supports_repo_git_write() && sandbox.runs_posix_sh()
+}
+
 impl InProcessAgentOrchestrator {
     pub fn set_fleet_store(&self, store: FleetKernelStore) {
         let mut state = self.state();
         state.fleet_store = Some(store);
+    }
+
+    /// Install the host-wide fleet worker pool settings (shared fleet store,
+    /// owner epoch, and ONE shared host concurrency semaphore) at serve boot so
+    /// startup, lazily bootstrapped, and live-reloaded `ProfileRuntime`s all
+    /// register pools sharing the single host-wide worker limit.
+    pub fn configure_fleet_pool_host(&self, store: FleetKernelStore, owner_epoch: u64) {
+        let mut state = self.state();
+        state.fleet_pool_host = Some(FleetPoolHostConfig {
+            store: Arc::new(store),
+            host_semaphore: Arc::new(tokio::sync::Semaphore::new(FLEET_POOL_GLOBAL_CONCURRENCY)),
+            owner_epoch,
+        });
+    }
+
+    /// Build and register (or replace) the [`FleetWorkerPool`] for `rt` using
+    /// the host-wide shared semaphore configured by [`Self::configure_fleet_pool_host`].
+    /// No-op when fleet dispatch is not configured on this host; unregisters
+    /// any stale pool if the profile's reloaded sandbox is no longer isolating.
+    pub fn ensure_fleet_pool_for_profile(&self, rt: &crate::runtime::ProfileRuntime) {
+        let Some(host) = self.state().fleet_pool_host.clone() else {
+            return;
+        };
+        // PR-3 requires a network-isolated sandbox: the worker tool set is a
+        // denylist, not a boundary, so the shell's reach is bounded only by the
+        // sandbox. Base the sandbox on the profile default with network OFF;
+        // PR A re-enables raw egress PER-ATTEMPT only for a `Full` network
+        // grant (see the factory closure below). `None`/`Hosts` keep it off
+        // (`Hosts` is enforced by the granted web tools, not raw egress).
+        let mut sandbox_cfg = rt.default_sandbox.clone();
+        sandbox_cfg.allow_network = false;
+        // #1857 PR 5a fix (HIGH 1) — FAIL CLOSED: install the pool ONLY when
+        // the sandbox is a REAL isolating backend. Leave the pool unset so
+        // goal_dispatch cleanly reports "unavailable" instead of running a
+        // fleet worker unsandboxed.
+        if !fleet_sandbox_is_isolating(&sandbox_cfg) {
+            self.unregister_fleet_pool(&rt.profile_id);
+            tracing::error!(
+                keeper_profile = %rt.profile_id,
+                sandbox_mode = ?sandbox_cfg.mode,
+                "fleet dispatch disabled for profile: no network-isolating sandbox available \
+                 (requires a real backend: bwrap / macos / docker). goal_dispatch \
+                 will report the pool unavailable."
+            );
+            return;
+        }
+        // §5 gate condition 3: compute the repo-`.git`-write capability BEFORE
+        // the factory closure moves `sandbox_cfg` in.
+        let repo_git_write_supported = fleet_sandbox_supports_worktree(&sandbox_cfg);
+        let sandbox_factory: octos_fleet_worker::SandboxFactory = Arc::new(
+            move |_cwd: &std::path::Path, grant: octos_fleet_worker::SandboxGrant| {
+                let mut cfg = sandbox_cfg.clone();
+                cfg.allow_network = grant.allow_network;
+                cfg.repo_git_write = grant.repo_git_dir;
+                // #1976 — fold the per-path SHELL write fence onto the base
+                // config. macOS enforces it as SBPL regex rules; bwrap/docker
+                // degrade the workspace to read-only for the shell (warned in
+                // create_sandbox). Deny-wins with the file tools' own fence.
+                cfg.write_allow_globs = grant.write_allow_globs;
+                Arc::<dyn octos_agent::sandbox::Sandbox>::from(
+                    octos_agent::sandbox::create_sandbox(&cfg),
+                )
+            },
+        );
+        // #1976 — the `[denied]` write-grant violation sink: a fenced worker's
+        // refused write is returned to the model by the tool AND recorded here
+        // as a durable `[denied]`-class finding on the offending task's goal
+        // ledger. Detached to the blocking pool (sqlite I/O) so a rare
+        // violation never stalls the worker's async turn.
+        let denial_data_dir = rt.data_dir.clone();
+        let denial_profile_id = rt.profile_id.clone();
+        let orchestrator = self.clone();
+        let violation_sink: octos_agent::tools::write_grant::WriteGrantViolationSink = Arc::new(
+            move |v: octos_agent::tools::write_grant::WriteGrantViolation| {
+                let data_dir = denial_data_dir.clone();
+                let profile_id = denial_profile_id.clone();
+                let orch = orchestrator.clone();
+                let record = move || {
+                    orch.record_fleet_write_grant_denial(
+                        &data_dir,
+                        &profile_id,
+                        &v.workspace,
+                        &v.detail,
+                    );
+                };
+                match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => {
+                        handle.spawn_blocking(record);
+                    }
+                    Err(_) => record(),
+                }
+            },
+        );
+        let factory = Arc::new(
+            octos_fleet_worker::AgentFactory::new(
+                rt.llm.clone(),
+                rt.memory.clone(),
+                sandbox_factory,
+            )
+            .with_violation_sink(violation_sink),
+        );
+        let cfg = octos_fleet_worker::PoolConfig {
+            global_concurrency: FLEET_POOL_GLOBAL_CONCURRENCY,
+            per_fleet_concurrency: FLEET_POOL_PER_FLEET_CONCURRENCY,
+            deadline: std::time::Duration::from_secs(FLEET_POOL_ATTEMPT_DEADLINE_SECS),
+            owner_epoch: host.owner_epoch,
+            lease_ttl_ms: FLEET_POOL_LEASE_TTL_MS,
+            projected_tokens: FLEET_POOL_PROJECTED_TOKENS,
+            // Each attempt gets its own `<profile_data_dir>/fleet-work/<fleet>/<task>` cwd.
+            workspace_root: rt.data_dir.join("fleet-work"),
+            // Bind this pool strictly to its owning ProfileRuntime.
+            keeper_profile_id: rt.profile_id.clone(),
+            repo_git_write_supported,
+        };
+        let pool = octos_fleet_worker::FleetWorkerPool::with_shared_global_semaphore(
+            Arc::clone(&host.store),
+            factory,
+            cfg,
+            Arc::new(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+            Arc::clone(&host.host_semaphore),
+        );
+        self.register_fleet_pool(rt.profile_id.clone(), Arc::new(pool), rt.data_dir.clone());
+        tracing::info!(
+            keeper_profile = %rt.profile_id,
+            "fleet worker pool registered for profile (goal keeper dispatch enabled)"
+        );
+    }
+
+    /// Remove a profile's [`FleetWorkerPool`] and ledger data directory when
+    /// the profile runtime is invalidated or deleted so stale provider/sandbox
+    /// handles are never reused.
+    pub fn unregister_fleet_pool(&self, profile_id: &str) {
+        let mut state = self.state();
+        state.fleet_pools.remove(profile_id);
+        state.fleet_ledger_data_dirs.remove(profile_id);
+        if state.default_fleet_profile_id.as_deref() == Some(profile_id) {
+            state.default_fleet_profile_id = state.fleet_pools.keys().next().cloned();
+        }
     }
 
     /// The installed fleet-kernel store, cloned out of the lock (`Arc`

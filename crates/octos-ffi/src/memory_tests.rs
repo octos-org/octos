@@ -184,7 +184,7 @@ fn should_persist_stores_under_data_dir_across_runtimes() {
     }
     // Dropping a data_dir runtime must NOT remove the caller's directory.
     assert!(
-        data_dir.join("episodes.redb").exists(),
+        data_dir.join("episodes.db").exists(),
         "episode store persisted"
     );
     assert!(

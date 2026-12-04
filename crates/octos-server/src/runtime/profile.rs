@@ -1850,11 +1850,10 @@ impl ProfileRuntime {
         // budget) and goal_update (model-owned complete|blocked ONLY,
         // executor-enforced). Session resolved per-call from
         // ToolContext::parent_session_key; profile scope pinned here.
-        // The orchestrator itself now lives in the un-gated `crate::autonomy`
-        // (so `goal_tool` compiles without `api`), but REGISTRATION stays
-        // `api`-gated: only the serve/AppUI runtime drives goal turns today.
-        // Wiring `octos chat` onto the same engine is a separate change.
-        #[cfg(feature = "api")]
+        // The orchestrator and `goal_tool` live in un-gated `crate::autonomy`
+        // / `crate::goal_tool`, so registering them unconditionally lets both
+        // serve/AppUI and direct `octos chat --goals` (TurnEngine) share the
+        // exact same goal tool surface.
         {
             // Peer-agent-based goal: pass the profile's data_dir so
             // `goal_get` can aggregate BOTH live peer findings (under
