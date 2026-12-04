@@ -151,22 +151,6 @@ pub fn spawn_default_model_download(data_dir: &Path, download: bool) {
 /// `download` is true. Returns the model path. Fails when the file is absent
 /// and downloading is not allowed, or when the download does not verify.
 pub fn ensure_default_model(data_dir: &Path, download: bool) -> Result<PathBuf> {
-    ensure_default_model_with(data_dir, download, |dest, total| {
-        download_default_model(dest, total)
-    })
-}
-
-/// [`ensure_default_model`] with the fetch injected, so the concurrency
-/// contract can be tested without downloading 300 MB. The fetch may be
-/// invoked several times — failed attempts are retried, bounded by
-/// [`DOWNLOAD_ATTEMPTS`] tries within one shared [`DOWNLOAD_TIMEOUT`] budget
-/// (passed to each attempt as its remaining time) — and every attempt writes
-/// a fresh `.part` file.
-fn ensure_default_model_with(
-    data_dir: &Path,
-    download: bool,
-    mut fetch: impl FnMut(&Path, Duration) -> Result<()>,
-) -> Result<PathBuf> {
     let status = model_status(data_dir);
     if status.complete {
         return Ok(status.path);
@@ -215,7 +199,7 @@ fn ensure_default_model_with(
             tracing::warn!("default embedding model fetch budget exhausted; giving up");
             break;
         }
-        match fetch(&status.path, remaining) {
+        match download_default_model(&status.path, remaining) {
             Ok(()) => return Ok(status.path),
             Err(err) => {
                 tracing::warn!(
