@@ -161,11 +161,17 @@ impl OpenAIResponsesProvider {
             let api_tools: Vec<serde_json::Value> = tools
                 .iter()
                 .map(|t| {
+                    // OpenAI `/v1/responses` defaults `strict: true` when omitted,
+                    // which forces models (including gpt-6*) to emit every optional
+                    // property with empty/null placeholders and breaks mutually-exclusive
+                    // schemas like `discover_tools` (`name` vs `query`) and `read_file`
+                    // (`path` vs `files`).
                     serde_json::json!({
                         "type": "function",
                         "name": &t.name,
                         "description": &t.description,
                         "parameters": &t.input_schema,
+                        "strict": false,
                     })
                 })
                 .collect();
@@ -1007,5 +1013,23 @@ mod gpt6_responses_routing_tests {
             Some(ApiStyle::OpenAiResponses),
             "custom proxy base_url must stay on OpenAI-compatible Chat Completions"
         );
+    }
+
+    #[test]
+    fn responses_function_tools_explicitly_set_strict_false() {
+        let provider = OpenAIResponsesProvider::new("sk-test-key", "gpt-6.2-astra");
+        let tools = vec![ToolSpec {
+            name: "discover_tools".to_string(),
+            description: "Discover tools".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "query": { "type": "string" }
+                }
+            }),
+        }];
+        let body = provider.build_request(&[Message::user("hi")], &tools, &ChatConfig::default());
+        assert_eq!(body["tools"][0]["strict"], serde_json::json!(false));
     }
 }

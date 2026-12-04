@@ -162,20 +162,32 @@ impl ToolRegistry {
             bail!("discover_tools arguments exceed 1 MB");
         }
         let request: Discovery = serde_json::from_value(args.clone())?;
-        if request.name.is_some() && request.query.is_some() {
+        let request_name = request
+            .name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let request_query = request
+            .query
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let request_pointer = request
+            .schema_pointer
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if request_name.is_some() && request_query.is_some() {
             bail!("provide name or query, not both");
         }
         let limit = request.limit.unwrap_or(5);
         if !(1..=10).contains(&limit) {
             bail!("limit must be between 1 and 10");
         }
-        let value = if let Some(name) = request.name {
+        let value = if let Some(name) = request_name {
             if !self.dispatcher_allows(&name, permissions) || self.is_dispatch_gateway(&name) {
                 bail!("requested tool is unknown or unavailable in this session");
             }
             let tool = self.get(&name).expect("authorized registered tool");
             let schema = tool.input_schema();
-            if let Some(pointer) = request.schema_pointer {
+            if let Some(pointer) = request_pointer {
                 let fragment = schema
                     .pointer(&pointer)
                     .ok_or_else(|| eyre::eyre!("unknown schema_pointer"))?;
@@ -184,10 +196,10 @@ impl ToolRegistry {
                 json!({"name":name,"description":tool.description(),"input_schema":schema})
             }
         } else {
-            if request.schema_pointer.is_some() {
+            if request_pointer.is_some() {
                 bail!("schema_pointer requires name");
             }
-            let query = request.query.unwrap_or_default().to_lowercase();
+            let query = request_query.unwrap_or_default().to_lowercase();
             let terms: Vec<_> = query.split_whitespace().collect();
             let mut matches: Vec<_> = self
                 .dispatch_catalog(permissions)
@@ -240,5 +252,30 @@ impl ToolRegistry {
             success: true,
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod responses_empty_option_tests {
+    use super::*;
+
+    #[test]
+    fn discover_tools_treats_empty_name_and_schema_pointer_as_absent() {
+        let mut registry = ToolRegistry::new();
+        registry.register(DiscoverTools);
+        let perms = ToolPermissions::default();
+        let res = registry
+            .discover_tools(
+                &json!({
+                    "name": "",
+                    "query": "pptx",
+                    "schema_pointer": "",
+                    "limit": 5,
+                    "offset": 0
+                }),
+                &perms,
+            )
+            .expect("empty placeholder name/schema_pointer must not fail mutual exclusion");
+        assert!(res.success);
     }
 }
