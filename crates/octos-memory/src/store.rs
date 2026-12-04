@@ -20,6 +20,41 @@ const CWD_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("cwd_i
 /// Table for episode embeddings: key = episode_id, value = bincode-serialized Vec<f32>
 const EMBEDDINGS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("embeddings");
 
+/// Table for store-level metadata (embedding provenance, etc.): key = meta key, value = JSON
+const METADATA_TABLE: TableDefinition<&str, &str> = TableDefinition::new("metadata");
+const EMBEDDING_PROVENANCE_KEY: &str = "embedding_provenance";
+
+/// Identity of the embedding space stored in `episodes.redb`.
+///
+/// Two models can share the same dimension (e.g. two 1536-dim models) while
+/// producing incompatible cosine geometries. Persisting `(provider, model,
+/// dimension)` lets the store detect same-dimension switches at boot rather
+/// than silently mixing vectors from different spaces.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EmbeddingProvenance {
+    pub provider: String,
+    pub model: String,
+    pub dimension: usize,
+}
+
+impl EmbeddingProvenance {
+    pub fn new(provider: impl Into<String>, model: impl Into<String>, dimension: usize) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+            dimension,
+        }
+    }
+}
+
+/// Recorded when an `EpisodeStore` is opened with an active embedding space
+/// that disagrees with the provenance persisted in `episodes.redb`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingProvenanceMismatch {
+    pub stored: EmbeddingProvenance,
+    pub active: EmbeddingProvenance,
+}
+
 /// Default embedding dimension (OpenAI text-embedding-3-small), used when the
 /// caller opens the store without declaring a width.
 ///
@@ -332,11 +367,47 @@ pub struct EpisodeStore {
     /// another process (see the type-level docs).
     db: Option<Arc<Database>>,
     index: RwLock<HybridIndex>,
+    dimension: usize,
+    /// Persisted embedding provenance loaded from `episodes.redb`.
+    stored_provenance: RwLock<Option<EmbeddingProvenance>>,
+    /// Set when the store was opened with an active embedding model/provider
+    /// that disagrees with the persisted provenance (including same-dimension
+    /// model switches), flagging that stored embeddings must be re-embedded.
+    provenance_mismatch: RwLock<Option<EmbeddingProvenanceMismatch>>,
     /// Per-episode OS locks and durable completion markers used by
     /// `store_if_absent`. Unlike the locked redb, these files are shared by
     /// canonical and degraded processes and make crash/restart handoffs
     /// retryable without duplicate recall/embed work (#1620).
     handoff_marker_root: Option<PathBuf>,
+}
+
+fn rebuild_hybrid_index_from_db(
+    db: &Database,
+    dimension: usize,
+    load_embeddings: bool,
+) -> Result<HybridIndex> {
+    let mut index = HybridIndex::new(dimension);
+    let read_txn = db.begin_read()?;
+    let episodes_table = read_txn.open_table(EPISODES_TABLE)?;
+    let embeddings_table = read_txn.open_table(EMBEDDINGS_TABLE)?;
+
+    for entry in episodes_table.iter()? {
+        let (key, value) = entry?;
+        let ep_id = key.value().to_string();
+        if let Ok(episode) = serde_json::from_str::<Episode>(value.value()) {
+            let embedding: Option<Vec<f32>> = if load_embeddings {
+                embeddings_table
+                    .get(ep_id.as_str())
+                    .ok()
+                    .flatten()
+                    .and_then(|v| bincode::deserialize(v.value()).ok())
+            } else {
+                None
+            };
+            index.insert(&ep_id, &episode.summary, embedding.as_deref());
+        }
+    }
+    Ok(index)
 }
 
 impl EpisodeStore {
@@ -352,11 +423,15 @@ impl EpisodeStore {
             let _ = write_txn.open_table(EPISODES_TABLE)?;
             let _ = write_txn.open_table(CWD_INDEX_TABLE)?;
             let _ = write_txn.open_table(EMBEDDINGS_TABLE)?;
+            let _ = write_txn.open_table(METADATA_TABLE)?;
         }
         write_txn.commit()?;
         Ok(Self {
             db: Some(Arc::new(db)),
             index: RwLock::new(HybridIndex::new(DEFAULT_DIMENSION)),
+            dimension: DEFAULT_DIMENSION,
+            stored_provenance: RwLock::new(None),
+            provenance_mismatch: RwLock::new(None),
             handoff_marker_root: None,
         })
     }
@@ -375,7 +450,7 @@ impl EpisodeStore {
     /// when the canonical store is owned elsewhere), use
     /// [`Self::open_or_degraded`].
     pub async fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(data_dir.as_ref(), false, DEFAULT_DIMENSION).await
+        Self::open_inner(data_dir.as_ref(), false, DEFAULT_DIMENSION, None).await
     }
 
     /// Like [`Self::open`] but sizes the vector index to `dimension` instead of
@@ -393,7 +468,17 @@ impl EpisodeStore {
     /// they stay in redb but are skipped on rebuild (with a warning) until
     /// the episodes are re-embedded.
     pub async fn open_with_dimension(data_dir: impl AsRef<Path>, dimension: usize) -> Result<Self> {
-        Self::open_inner(data_dir.as_ref(), false, dimension).await
+        Self::open_inner(data_dir.as_ref(), false, dimension, None).await
+    }
+
+    /// Like [`Self::open_with_dimension`] while persisting and checking full
+    /// `(provider, model, dimension)` embedding provenance in `episodes.redb`.
+    pub async fn open_with_provenance(
+        data_dir: impl AsRef<Path>,
+        provenance: EmbeddingProvenance,
+    ) -> Result<Self> {
+        let dim = provenance.dimension;
+        Self::open_inner(data_dir.as_ref(), false, dim, Some(provenance)).await
     }
 
     /// Open or create an episode store at the given path, falling
@@ -413,7 +498,7 @@ impl EpisodeStore {
     /// degraded fallback; corruption / I/O / permission errors are
     /// returned as `Err`.
     pub async fn open_or_degraded(data_dir: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(data_dir.as_ref(), true, DEFAULT_DIMENSION).await
+        Self::open_inner(data_dir.as_ref(), true, DEFAULT_DIMENSION, None).await
     }
 
     /// [`Self::open_or_degraded`] with an explicit vector-index width.
@@ -422,10 +507,24 @@ impl EpisodeStore {
         data_dir: impl AsRef<Path>,
         dimension: usize,
     ) -> Result<Self> {
-        Self::open_inner(data_dir.as_ref(), true, dimension).await
+        Self::open_inner(data_dir.as_ref(), true, dimension, None).await
     }
 
-    async fn open_inner(data_dir: &Path, allow_degraded: bool, dimension: usize) -> Result<Self> {
+    /// [`Self::open_or_degraded`] with persisted embedding provenance checking.
+    pub async fn open_or_degraded_with_provenance(
+        data_dir: impl AsRef<Path>,
+        provenance: EmbeddingProvenance,
+    ) -> Result<Self> {
+        let dim = provenance.dimension;
+        Self::open_inner(data_dir.as_ref(), true, dim, Some(provenance)).await
+    }
+
+    async fn open_inner(
+        data_dir: &Path,
+        allow_degraded: bool,
+        dimension: usize,
+        active_provenance: Option<EmbeddingProvenance>,
+    ) -> Result<Self> {
         let data_dir = data_dir.to_path_buf();
         tokio::fs::create_dir_all(&data_dir)
             .await
@@ -435,83 +534,121 @@ impl EpisodeStore {
         let db_path_for_log = db_path.clone();
         let handoff_marker_root = data_dir.join("conversation-episode-handoff");
 
+        type OpenBundle = (
+            Database,
+            HybridIndex,
+            Option<EmbeddingProvenance>,
+            Option<EmbeddingProvenanceMismatch>,
+        );
+
         // redb is sync, so we spawn_blocking for the initial open + table init + index rebuild.
         //
         // We surface the `DatabaseAlreadyOpen` case as a typed sentinel
         // (`Ok(None)`) so the outer task can decide whether to install
         // the degraded fallback (gateway) or propagate the error
         // (serve). Every other error bubbles up verbatim.
-        let result: Result<Option<(Database, HybridIndex)>> =
-            tokio::task::spawn_blocking(move || {
-                let db = match Database::create(&db_path) {
-                    Ok(db) => db,
-                    Err(redb::DatabaseError::DatabaseAlreadyOpen) => return Ok(None),
-                    Err(e) => {
-                        return Err(eyre::Report::new(e).wrap_err("failed to open redb database"));
-                    }
-                };
-
-                // Initialize tables
-                let write_txn = db.begin_write()?;
-                {
-                    let _ = write_txn.open_table(EPISODES_TABLE)?;
-                    let _ = write_txn.open_table(CWD_INDEX_TABLE)?;
-                    let _ = write_txn.open_table(EMBEDDINGS_TABLE)?;
+        let result: Result<Option<OpenBundle>> = tokio::task::spawn_blocking(move || {
+            let db = match Database::create(&db_path) {
+                Ok(db) => db,
+                Err(redb::DatabaseError::DatabaseAlreadyOpen) => return Ok(None),
+                Err(e) => {
+                    return Err(eyre::Report::new(e).wrap_err("failed to open redb database"));
                 }
-                write_txn.commit()?;
+            };
 
-                // Rebuild in-memory hybrid index from stored data
-                let mut index = HybridIndex::new(dimension);
-                {
-                    let read_txn = db.begin_read()?;
-                    let episodes_table = read_txn.open_table(EPISODES_TABLE)?;
-                    let embeddings_table = read_txn.open_table(EMBEDDINGS_TABLE)?;
+            // Initialize tables
+            let write_txn = db.begin_write()?;
+            {
+                let _ = write_txn.open_table(EPISODES_TABLE)?;
+                let _ = write_txn.open_table(CWD_INDEX_TABLE)?;
+                let _ = write_txn.open_table(EMBEDDINGS_TABLE)?;
+                let _ = write_txn.open_table(METADATA_TABLE)?;
+            }
+            write_txn.commit()?;
 
-                    for entry in episodes_table.iter()? {
-                        let (key, value) = entry?;
-                        let ep_id = key.value().to_string();
-                        if let Ok(episode) = serde_json::from_str::<Episode>(value.value()) {
-                            let embedding: Option<Vec<f32>> = embeddings_table
-                                .get(ep_id.as_str())
-                                .ok()
-                                .flatten()
-                                .and_then(|v| bincode::deserialize(v.value()).ok());
-                            index.insert(&ep_id, &episode.summary, embedding.as_deref());
+            // Read persisted embedding provenance (if any) and detect mismatch
+            // against the active embedder, including same-dimension model changes.
+            let mut stored_provenance: Option<EmbeddingProvenance> = {
+                let read_txn = db.begin_read()?;
+                let meta_table = read_txn.open_table(METADATA_TABLE)?;
+                meta_table
+                    .get(EMBEDDING_PROVENANCE_KEY)?
+                    .and_then(|v| serde_json::from_str::<EmbeddingProvenance>(v.value()).ok())
+            };
+            let mut provenance_mismatch: Option<EmbeddingProvenanceMismatch> = None;
+            if let Some(active) = active_provenance {
+                match &stored_provenance {
+                    Some(stored) if *stored != active => {
+                        warn!(
+                            path = %data_dir.display(),
+                            stored_provider = %stored.provider,
+                            stored_model = %stored.model,
+                            stored_dimension = stored.dimension,
+                            active_provider = %active.provider,
+                            active_model = %active.model,
+                            active_dimension = active.dimension,
+                            "episode store embedding provenance mismatch — \
+                             skipping persisted vectors (BM25-only until re-embedded)"
+                        );
+                        provenance_mismatch = Some(EmbeddingProvenanceMismatch {
+                            stored: stored.clone(),
+                            active,
+                        });
+                    }
+                    Some(_) => {}
+                    None => {
+                        let write_txn = db.begin_write()?;
+                        {
+                            let mut meta_table = write_txn.open_table(METADATA_TABLE)?;
+                            let json = serde_json::to_string(&active)?;
+                            meta_table.insert(EMBEDDING_PROVENANCE_KEY, json.as_str())?;
                         }
+                        write_txn.commit()?;
+                        stored_provenance = Some(active);
                     }
                 }
+            }
 
-                // One summary instead of one line per episode. `insert` warns on
-                // the first mismatch and counts the rest, so without this a
-                // model change was either a single warning buried in the boot
-                // log or (before) thousands of identical ones.
-                let coverage = index.vector_coverage();
-                if coverage.has_dimension_mismatch() {
-                    warn!(
-                        path = %data_dir.display(),
-                        expected_dimension = coverage.dimension,
-                        mismatched = coverage.dimension_mismatches,
-                        vectorized = coverage.vectorized,
-                        total = coverage.total,
-                        "episode store rebuilt with dimension-mismatched embeddings dropped — \
-                         those episodes are BM25-only until re-embedded. This happens when the \
-                         configured embedding model changed; stored vectors cannot be converted."
-                    );
-                }
-                debug!(
+            // Rebuild in-memory hybrid index from stored data; skip persisted
+            // vectors when provenance disagrees so incompatible vector spaces
+            // are never silently mixed.
+            let load_embeddings = provenance_mismatch.is_none();
+            let index = rebuild_hybrid_index_from_db(&db, dimension, load_embeddings)?;
+
+            // One summary instead of one line per episode. `insert` warns on
+            // the first mismatch and counts the rest, so without this a
+            // model change was either a single warning buried in the boot
+            // log or (before) thousands of identical ones.
+            let coverage = index.vector_coverage();
+            if coverage.has_dimension_mismatch() {
+                warn!(
                     path = %data_dir.display(),
+                    expected_dimension = coverage.dimension,
+                    mismatched = coverage.dimension_mismatches,
                     vectorized = coverage.vectorized,
                     total = coverage.total,
-                    "opened episode store"
+                    "episode store rebuilt with dimension-mismatched embeddings dropped — \
+                     those episodes are BM25-only until re-embedded. This happens when the \
+                     configured embedding model changed; stored vectors cannot be converted."
                 );
-                Ok(Some((db, index)))
-            })
-            .await?;
+            }
+            debug!(
+                path = %data_dir.display(),
+                vectorized = coverage.vectorized,
+                total = coverage.total,
+                "opened episode store"
+            );
+            Ok(Some((db, index, stored_provenance, provenance_mismatch)))
+        })
+        .await?;
 
         match result? {
-            Some((db, index)) => Ok(Self {
+            Some((db, index, stored_provenance, provenance_mismatch)) => Ok(Self {
                 db: Some(Arc::new(db)),
                 index: RwLock::new(index),
+                dimension,
+                stored_provenance: RwLock::new(stored_provenance),
+                provenance_mismatch: RwLock::new(provenance_mismatch),
                 handoff_marker_root: Some(handoff_marker_root.clone()),
             }),
             None if allow_degraded => {
@@ -526,6 +663,9 @@ impl EpisodeStore {
                 Ok(Self {
                     db: None,
                     index: RwLock::new(HybridIndex::new(dimension)),
+                    dimension,
+                    stored_provenance: RwLock::new(None),
+                    provenance_mismatch: RwLock::new(None),
                     handoff_marker_root: Some(handoff_marker_root),
                 })
             }
@@ -556,6 +696,79 @@ impl EpisodeStore {
     /// persistence-dependent codepaths.
     pub fn is_degraded(&self) -> bool {
         self.db.is_none()
+    }
+
+    /// Persisted embedding provenance stored in `episodes.redb`, if recorded.
+    pub fn stored_embedding_provenance(&self) -> Option<EmbeddingProvenance> {
+        self.stored_provenance
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Present when the active embedding model/provider disagreed with the
+    /// stored provenance at open time (including same-dimension model switches),
+    /// signaling that stored embeddings need reindexing.
+    pub fn provenance_mismatch(&self) -> Option<EmbeddingProvenanceMismatch> {
+        self.provenance_mismatch
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Clear stale embeddings after a provenance change, persist `active`,
+    /// rebuild the BM25-only in-memory index, and clear the mismatch flag.
+    pub async fn reset_embedding_provenance(&self, active: EmbeddingProvenance) -> Result<()> {
+        let Some(db) = self.db.clone() else {
+            return Ok(());
+        };
+        let active_for_db = active.clone();
+        let rebuilt = tokio::task::spawn_blocking(move || -> Result<HybridIndex> {
+            let write_txn = db.begin_write()?;
+            {
+                let mut embeddings = write_txn.open_table(EMBEDDINGS_TABLE)?;
+                let keys: Vec<String> = embeddings
+                    .iter()?
+                    .filter_map(|entry| entry.ok().map(|(k, _)| k.value().to_string()))
+                    .collect();
+                for k in keys {
+                    embeddings.remove(k.as_str())?;
+                }
+                let mut meta = write_txn.open_table(METADATA_TABLE)?;
+                let json = serde_json::to_string(&active_for_db)?;
+                meta.insert(EMBEDDING_PROVENANCE_KEY, json.as_str())?;
+            }
+            write_txn.commit()?;
+            rebuild_hybrid_index_from_db(&db, active_for_db.dimension, false)
+        })
+        .await??;
+
+        *self.index.write().unwrap_or_else(|e| e.into_inner()) = rebuilt;
+        *self
+            .stored_provenance
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(active);
+        *self
+            .provenance_mismatch
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+
+    /// Rebuild the in-memory hybrid index from `episodes.redb` to reclaim
+    /// accumulated tombstones from deletions. Returns `true` if compacted.
+    pub async fn compact_index(&self) -> Result<bool> {
+        let Some(db) = self.db.clone() else {
+            return Ok(false);
+        };
+        let dim = self.dimension;
+        let load_embeddings = self.provenance_mismatch().is_none();
+        let rebuilt = tokio::task::spawn_blocking(move || {
+            rebuild_hybrid_index_from_db(&db, dim, load_embeddings)
+        })
+        .await??;
+        *self.index.write().unwrap_or_else(|e| e.into_inner()) = rebuilt;
+        Ok(true)
     }
 
     /// Store an episode.
@@ -1192,13 +1405,22 @@ impl EpisodeStore {
         })
         .await??;
 
-        // Remove from in-memory hybrid index
+        // Remove from in-memory hybrid index and compact if tombstones crossed threshold
         if found {
-            match self.index.write() {
+            let needs_compaction = match self.index.write() {
                 Ok(mut idx) => {
                     idx.remove(episode_id);
+                    idx.needs_compaction()
                 }
-                Err(e) => warn!("index write lock poisoned, skipping removal: {e}"),
+                Err(e) => {
+                    warn!("index write lock poisoned, skipping removal: {e}");
+                    false
+                }
+            };
+            if needs_compaction {
+                if let Err(e) = self.compact_index().await {
+                    warn!("failed to compact hybrid index after deletes: {e}");
+                }
             }
         }
 
@@ -1354,5 +1576,108 @@ impl EpisodeStore {
             Ok(scored)
         })
         .await?
+    }
+}
+
+#[cfg(test)]
+mod t14_store_tests {
+    use super::*;
+    use crate::episode::EpisodeOutcome;
+
+    fn make_episode(id: &str, summary: &str) -> Episode {
+        Episode {
+            schema_version: 1,
+            id: id.to_string(),
+            task_id: octos_core::TaskId::new(),
+            agent_id: octos_core::AgentId::new("test-agent"),
+            working_dir: PathBuf::from("/tmp/work"),
+            summary: summary.to_string(),
+            outcome: EpisodeOutcome::Success,
+            source: EpisodeSource::Task,
+            key_decisions: vec![],
+            files_modified: vec![],
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn t14_same_dimension_model_switch_triggers_provenance_mismatch_and_blocks_mixed_vectors()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let prov_a = EmbeddingProvenance::new("openai", "text-embedding-3-small", 4);
+        let prov_b = EmbeddingProvenance::new("cohere", "embed-v4-1536", 4);
+
+        {
+            let store = EpisodeStore::open_with_provenance(dir.path(), prov_a.clone())
+                .await
+                .unwrap();
+            assert!(store.provenance_mismatch().is_none());
+            assert_eq!(store.stored_embedding_provenance(), Some(prov_a.clone()));
+            let ep = make_episode("ep-1", "rust memory vector search");
+            store.store(ep).await.unwrap();
+            store
+                .store_embedding("ep-1", vec![1.0, 0.0, 0.0, 0.0])
+                .await
+                .unwrap();
+            assert_eq!(store.vector_coverage().vectorized, 1);
+        }
+
+        // Re-open with a DIFFERENT model of the SAME dimension (4):
+        // must detect mismatch and skip loading incompatible vectors into HNSW.
+        let store_b = EpisodeStore::open_with_provenance(dir.path(), prov_b.clone())
+            .await
+            .unwrap();
+        let mismatch = store_b
+            .provenance_mismatch()
+            .expect("same-dimension model switch must be flagged as provenance mismatch");
+        assert_eq!(mismatch.stored, prov_a);
+        assert_eq!(mismatch.active, prov_b);
+        assert_eq!(
+            store_b.vector_coverage().vectorized,
+            0,
+            "mismatched-provenance vectors must not be loaded into HNSW"
+        );
+        assert_eq!(
+            store_b.vector_coverage().total,
+            1,
+            "BM25 text search must remain available during mismatch"
+        );
+
+        // Resetting provenance clears stale vectors and clears the mismatch flag.
+        store_b
+            .reset_embedding_provenance(prov_b.clone())
+            .await
+            .unwrap();
+        assert!(store_b.provenance_mismatch().is_none());
+        assert_eq!(store_b.stored_embedding_provenance(), Some(prov_b));
+    }
+
+    #[tokio::test]
+    async fn t14_delete_auto_compacts_index_when_tombstone_ratio_exceeds_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EpisodeStore::open_with_dimension(dir.path(), 4)
+            .await
+            .unwrap();
+        for i in 0..80 {
+            let id = format!("ep-{i}");
+            let ep = make_episode(&id, &format!("episode summary token {i}"));
+            store.store(ep).await.unwrap();
+            store
+                .store_embedding(&id, vec![1.0, (i as f32) * 0.01, 0.0, 0.0])
+                .await
+                .unwrap();
+        }
+        // Delete 64 of 80 docs (hits COMPACT_MIN_TOMBSTONES = 64 and > 25% of 16 live docs)
+        for i in 0..64 {
+            assert!(store.delete_by_id(&format!("ep-{i}")).await.unwrap());
+        }
+        let idx = store.index.read().unwrap();
+        assert_eq!(idx.live_docs(), 16);
+        assert_eq!(
+            idx.tombstoned_docs(),
+            0,
+            "auto-compaction must clear tombstones once threshold is crossed"
+        );
+        assert_eq!(idx.len(), 16);
     }
 }
