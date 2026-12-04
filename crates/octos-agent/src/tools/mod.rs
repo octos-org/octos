@@ -187,16 +187,19 @@ impl ToolPermissions {
     /// - the profile carries an allow list and the tool is not in it.
     pub(crate) fn is_tool_allowed(&self, tool: &str) -> bool {
         let equivalents = registry::policy_equivalent_tool_names(tool);
-        if equivalents
-            .iter()
-            .any(|candidate| self.denied_tools.contains(*candidate))
-        {
+        if equivalents.iter().any(|candidate| {
+            self.denied_tools
+                .iter()
+                .any(|entry| policy::entry_matches(entry, candidate))
+        }) {
             return false;
         }
         match &self.allowed_tools {
-            Some(allow) => equivalents
-                .iter()
-                .any(|candidate| allow.contains(*candidate)),
+            Some(allow) => equivalents.iter().any(|candidate| {
+                allow
+                    .iter()
+                    .any(|entry| policy::allow_entry_matches(entry, candidate))
+            }),
             None => true,
         }
     }
@@ -1839,5 +1842,40 @@ pub(crate) fn file_io_error(e: std::io::Error, display_path: &str) -> ToolResult
             success: false,
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod m1_codex_tool_permissions_tests {
+    use super::*;
+    use crate::profile::{PermissionMode, ProfileDefinition, ProfileTools};
+
+    #[test]
+    fn m1_codex_tool_permissions_matches_wildcard_allow_and_deny_patterns() {
+        let allow_profile = ProfileDefinition {
+            tools: ProfileTools::AllowList {
+                tools: vec!["sh*".to_string(), "mcp__*".to_string()],
+            },
+            permissions: PermissionMode::Default,
+            ..Default::default()
+        };
+        let perms = ToolPermissions::from_profile(&allow_profile);
+        assert!(perms.is_tool_allowed("shell"));
+        assert!(perms.is_tool_allowed("exec_command"));
+        assert!(perms.is_tool_allowed("mcp__github__list_issues"));
+        assert!(!perms.is_tool_allowed("read_file"));
+        // Exact-allow-only tools like cargo_fetch are still never matched by wildcards.
+        assert!(!perms.is_tool_allowed("cargo_fetch"));
+
+        let deny_profile = ProfileDefinition {
+            tools: ProfileTools::DenyList {
+                tools: vec!["mcp__*".to_string()],
+            },
+            permissions: PermissionMode::Default,
+            ..Default::default()
+        };
+        let deny_perms = ToolPermissions::from_profile(&deny_profile);
+        assert!(!deny_perms.is_tool_allowed("mcp__slack__post"));
+        assert!(deny_perms.is_tool_allowed("read_file"));
     }
 }

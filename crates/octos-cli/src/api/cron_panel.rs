@@ -171,6 +171,7 @@ pub(crate) enum CronApplicationError {
     CronExprRequired,
     InvalidTimezone,
     InvalidCronExpr,
+    NotifyUnsupported,
     GatewayRunning,
     CronStoreIo,
     JobNotFound,
@@ -194,7 +195,8 @@ impl CronApplicationError {
             | Self::InvalidEveryMs
             | Self::CronExprRequired
             | Self::InvalidTimezone
-            | Self::InvalidCronExpr => StatusCode::BAD_REQUEST,
+            | Self::InvalidCronExpr
+            | Self::NotifyUnsupported => StatusCode::BAD_REQUEST,
             Self::GatewayRunning => StatusCode::CONFLICT,
         }
     }
@@ -230,6 +232,9 @@ impl CronApplicationError {
             }
             Self::InvalidCronExpr => {
                 "invalid_cron_expr: expected six fields including seconds, no explicit year, and an upcoming run on or before 2099-12-31; for example 0 0 9 * * *"
+            }
+            Self::NotifyUnsupported => {
+                "notify_unsupported: mode=notify requires an outbound delivery channel; use mode=agent in serve mode"
             }
             Self::GatewayRunning => "gateway_running",
             Self::CronStoreIo => "cron_store_io",
@@ -563,6 +568,12 @@ impl CronApplicationService {
             return Err(CronApplicationError::GatewayRunning);
         }
         let service = mutation_service(&self.state, &profile_id, cron_path_for(&data_dir));
+        validate_cron_create_mode(
+            &service,
+            mode,
+            params.channel.as_deref(),
+            params.chat_id.as_deref(),
+        )?;
         let origin = octos_bus::CronOrigin {
             session_id: Some(params.session_id.0),
             profile_id: Some(profile_id.clone()),
@@ -668,5 +679,49 @@ impl CronApplicationService {
             Err(ToggleError::NotFound) => Err(CronApplicationError::JobNotFound),
             Err(ToggleError::Io) => Err(CronApplicationError::CronStoreIo),
         }
+    }
+}
+
+fn validate_cron_create_mode(
+    service: &CronService,
+    mode: octos_bus::CronMode,
+    channel: Option<&str>,
+    chat_id: Option<&str>,
+) -> Result<(), CronApplicationError> {
+    if mode == octos_bus::CronMode::Notify {
+        if !service.supports_notify_delivery() {
+            return Err(CronApplicationError::NotifyUnsupported);
+        }
+        let has_channel = channel.is_some_and(|c| !c.trim().is_empty());
+        let has_chat_id = chat_id.is_some_and(|c| !c.trim().is_empty());
+        if !has_channel || !has_chat_id {
+            return Err(CronApplicationError::NotifyUnsupported);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod m1_codex_cron_panel_tests {
+    use super::*;
+
+    #[test]
+    fn m1_codex_cron_panel_rejects_notify_mode_without_outbound_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let service = CronService::new(dir.path().join("cron.json"), tx);
+        assert_eq!(
+            validate_cron_create_mode(
+                &service,
+                octos_bus::CronMode::Notify,
+                Some("telegram"),
+                Some("12345"),
+            ),
+            Err(CronApplicationError::NotifyUnsupported)
+        );
+        assert_eq!(
+            validate_cron_create_mode(&service, octos_bus::CronMode::Agent, None, None),
+            Ok(())
+        );
     }
 }

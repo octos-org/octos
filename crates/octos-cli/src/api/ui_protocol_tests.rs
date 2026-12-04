@@ -194,3 +194,28 @@ async fn should_isolate_session_compaction_mode_override_per_profile() {
         "compaction mode set by profile A must not bleed into profile B"
     );
 }
+
+#[tokio::test]
+async fn m1_codex_compact_mode_set_uses_open_profile_fallback_for_raw_session_id() {
+    let state = Arc::new(AppState::empty_for_tests());
+    let session = SessionKey("m1-codex-raw-unscoped-session".to_string());
+    session_open_profiles().record(session.clone(), "tenant-open-prof");
+
+    let resp = dispatch_raw_rpc_for_test(
+        &state,
+        APPUI_METHOD_SESSION_COMPACT_MODE_SET,
+        json!({ "session_id": session.0, "mode": "llm" }),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(resp["result"]["mode"].as_str(), Some("llm"));
+    assert!(
+        session_compaction_llm_enabled("tenant-open-prof", &session, &state),
+        "unscoped raw session_id must bind compaction override to its open profile"
+    );
+    assert!(
+        !session_compaction_llm_enabled(MAIN_PROFILE_ID, &session, &state),
+        "override must not land under _main when raw session belongs to tenant-open-prof"
+    );
+}

@@ -1140,6 +1140,12 @@ fn route_allows_query_token(path: &str) -> bool {
         || path.starts_with("/api/preview")
         || path.starts_with("/api/upload")
         || path.starts_with("/api/audio")
+        || path == "/api/my/profile/logs"
+        || path == "/api/events/harness"
+        || path
+            .strip_prefix("/api/admin/profiles/")
+            .and_then(|rest| rest.strip_suffix("/logs"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
         || path.ends_with("/events")
         || path.ends_with("/stream")
 }
@@ -1502,6 +1508,30 @@ mod t06_router_security_tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(extract_token(&file_req), "file-tok");
+
+        // M1 Codex fix #1: Dashboard EventSource SSE routes must still accept
+        // `?token=` since browsers cannot send Authorization headers on SSE.
+        for sse_path in [
+            "/api/my/profile/logs?token=sse-tok",
+            "/api/admin/profiles/alice/logs?token=sse-tok",
+            "/api/events/harness?token=sse-tok",
+        ] {
+            let req = Request::builder()
+                .uri(sse_path)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                extract_token(&req),
+                "sse-tok",
+                "SSE route {sse_path} must accept query token"
+            );
+        }
+        // Admin non-log routes remain blocked from query tokens.
+        let blocked_admin = Request::builder()
+            .uri("/api/admin/profiles/alice/logs/extra?token=bad")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(extract_token(&blocked_admin), "");
     }
 
     #[tokio::test]

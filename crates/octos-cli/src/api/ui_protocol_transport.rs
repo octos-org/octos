@@ -4711,6 +4711,34 @@ fn appui_manual_compact_session(
     )
 }
 
+/// Shared profile-id resolution for `session/compact` and
+/// `session/compact/mode/set`: enforces connection scope via
+/// `raw_scoped_llm_profile_id` and, for an unscoped connection passing a raw
+/// (unprefixed) session ID without an explicit `profile_id`, consults
+/// `session_open_profiles()` so both RPCs target the same profile.
+fn resolve_session_compact_profile_id(
+    params_profile_id: Option<String>,
+    session_id: &SessionKey,
+    connection_profile_id: Option<&str>,
+) -> Result<String, RpcError> {
+    let authorized_profile_id = raw_scoped_llm_profile_id(
+        params_profile_id.clone(),
+        Some(session_id),
+        connection_profile_id,
+    )?;
+    if connection_profile_id.is_none()
+        && authorized_profile_id == MAIN_PROFILE_ID
+        && nonempty(params_profile_id).is_none()
+        && session_id.profile_id().is_none()
+    {
+        Ok(session_open_profiles()
+            .lookup(session_id)
+            .unwrap_or(authorized_profile_id))
+    } else {
+        Ok(authorized_profile_id)
+    }
+}
+
 /// `session/compact/mode/set`: set the per-session compaction-mode override
 /// from the `/context` menu. Params `{ session_id, mode: "llm" | "heuristic" }`.
 /// The override wins over the server `--llm-compaction` default for BOTH the
@@ -4724,11 +4752,8 @@ fn handle_session_compact_mode_set(
     let Some(session_id) = params.session_id.clone() else {
         return Err(RpcError::invalid_params("session_id is required"));
     };
-    let profile_id = raw_scoped_llm_profile_id(
-        params.profile_id.clone(),
-        Some(&session_id),
-        connection_profile_id,
-    )?;
+    let profile_id =
+        resolve_session_compact_profile_id(params.profile_id, &session_id, connection_profile_id)?;
     let llm = match request.params.get("mode").and_then(Value::as_str) {
         Some("llm") => true,
         Some("heuristic") => false,
@@ -4763,27 +4788,8 @@ async fn handle_session_compact(
     let Some(session_id) = params.session_id.clone() else {
         return Err(RpcError::invalid_params("session_id is required"));
     };
-    let authorized_profile_id = raw_scoped_llm_profile_id(
-        params.profile_id.clone(),
-        Some(&session_id),
-        connection_profile_id,
-    )?;
-    let profile_id = if connection_profile_id.is_none()
-        && authorized_profile_id == MAIN_PROFILE_ID
-        && nonempty(params.profile_id.clone()).is_none()
-        && session_id.profile_id().is_none()
-    {
-        // #2162: a raw id carries no profile and an unscoped connection
-        // supplies none either — without this, compact would bootstrap a
-        // fresh `_main` runtime and compact the wrong profile's session.
-        // Consult the open binding first, the same tier the sessions-manager
-        // lookup uses.
-        session_open_profiles()
-            .lookup(&session_id)
-            .unwrap_or(authorized_profile_id)
-    } else {
-        authorized_profile_id
-    };
+    let profile_id =
+        resolve_session_compact_profile_id(params.profile_id, &session_id, connection_profile_id)?;
     let Some(profile_runtime) = ensure_session_profile_runtime(state, Some(&profile_id)).await?
     else {
         return Err(runtime_unavailable_error(format!(
