@@ -513,15 +513,6 @@ impl HiddenFolders {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(handler);
     }
-
-    /// Remove the missing-folder owner, returning to strict fail-closed.
-    pub fn clear_missing_folder_handler(&self) {
-        *self
-            .missing_handler
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
     /// Resolve an existing hidden folder through the registered owner, if any.
     pub fn resolve_existing_folder(&self, folder: &Path, canonical: &Path) -> Result<(), String> {
         let handler = self
@@ -1049,27 +1040,6 @@ impl SessionScope {
         self.hidden = hidden;
         self
     }
-
-    /// Return a new `SessionScope` with `dir` added to `granted_dirs`.
-    /// Solo-mode only. Calling on multi-tenant returns
-    /// [`SessionScopeError::GrantNotAllowedInMultiTenant`] per codex
-    /// round-1: silent no-op invites callers to assume the grant
-    /// applied when it didn't.
-    pub fn with_granted_dir(mut self, dir: PathBuf) -> Result<Self, SessionScopeError> {
-        if !dir.is_absolute() {
-            return Err(SessionScopeError::GrantedDirNotAbsolute(0, dir));
-        }
-        match &mut self.mode {
-            ScopeMode::Solo { granted_dirs } => {
-                if !granted_dirs.iter().any(|d| d == &dir) {
-                    granted_dirs.push(dir);
-                }
-                Ok(self)
-            }
-            ScopeMode::MultiTenant { .. } => Err(SessionScopeError::GrantNotAllowedInMultiTenant),
-        }
-    }
-
     /// Classify `path` against this scope using pure-lexical rules.
     /// The single validator that every component must use; bespoke
     /// equivalents in the codebase should migrate to this and be

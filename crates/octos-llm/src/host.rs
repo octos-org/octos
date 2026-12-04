@@ -123,38 +123,6 @@ pub struct ToolCallResponse {
     pub content: String,
     pub is_error: bool,
 }
-
-/// Preserve reasoning and provider tool metadata when adapting a brokered
-/// completion to the agent's streaming interface. Version 1 transports one
-/// bounded completion per request; it does not open another network stream.
-pub fn response_stream(response: crate::ChatResponse) -> crate::ChatStream {
-    use crate::StreamEvent;
-    let mut events = Vec::new();
-    if let Some(index) = response.provider_index {
-        events.push(StreamEvent::ProviderIndex(index));
-    }
-    if let Some(reasoning) = response.reasoning_content {
-        events.push(StreamEvent::ReasoningDelta(reasoning));
-    }
-    if let Some(content) = response.content {
-        events.push(StreamEvent::TextDelta(content));
-    }
-    for (index, tool) in response.tool_calls.into_iter().enumerate() {
-        events.push(StreamEvent::ToolCallDelta {
-            index,
-            id: Some(tool.id),
-            name: Some(tool.name),
-            arguments_delta: tool.arguments.to_string(),
-        });
-        if let Some(metadata) = tool.metadata {
-            events.push(StreamEvent::ToolCallMetadata { index, metadata });
-        }
-    }
-    events.push(StreamEvent::Usage(response.usage));
-    events.push(StreamEvent::Done(response.stop_reason));
-    Box::pin(futures::stream::iter(events))
-}
-
 /// Bound JSON payloads without allocating a second serialized copy. Reserve
 /// space for the surrounding JSON-RPC envelope and request identifier.
 pub fn validate_payload_size(value: &impl Serialize) -> Result<(), &'static str> {
