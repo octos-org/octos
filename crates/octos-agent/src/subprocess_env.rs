@@ -87,12 +87,22 @@ fn is_always_retain_env_name(name: &str) -> bool {
     upper.starts_with("LC_")
 }
 
-/// Names the harness itself injects into plugin processes; the strict
-/// allowlist gate must not strip these because the wrapper later sets
-/// them to plumb harness identity (session id, work dir, event sink).
+/// Exact names the harness itself injects into plugin processes; the strict
+/// allowlist gate retains only these explicit plumbing vars rather than a
+/// blanket `OCTOS_*` prefix (which could leak internal host config vars).
+const HARNESS_ENV_NAMES: &[&str] = &[
+    "OCTOS_EVENT_SINK",
+    "OCTOS_SESSION_ID",
+    "OCTOS_TASK_ID",
+    "OCTOS_HARNESS_SESSION_ID",
+    "OCTOS_HARNESS_TASK_ID",
+    "OCTOS_WORK_DIR",
+    "OCTOS_SESSION_WORKSPACE",
+];
+
 fn is_harness_env_name(name: &str) -> bool {
     let upper = normalize_env_name(name);
-    upper.starts_with("OCTOS_")
+    HARNESS_ENV_NAMES.iter().any(|&n| upper == n)
 }
 
 /// Strict variant of [`should_forward_env_name`] for plugin tools that
@@ -200,4 +210,35 @@ pub(crate) fn sanitize_command_env(cmd: &mut Command, allowlist: &EnvAllowlist) 
         cmd.env_remove(name);
     }
     sanitize_git_config_group_env(cmd.as_std_mut());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_not_forward_arbitrary_octos_vars_in_strict_mode() {
+        let allowlist = EnvAllowlist::from_names(["OCTOS_RESPECT_ROBOTS"]);
+        assert!(should_forward_env_name_strict("OCTOS_WORK_DIR", &allowlist));
+        assert!(should_forward_env_name_strict(
+            "OCTOS_SESSION_ID",
+            &allowlist
+        ));
+        assert!(should_forward_env_name_strict(
+            "OCTOS_RESPECT_ROBOTS",
+            &allowlist
+        ));
+        assert!(!should_forward_env_name_strict(
+            "OCTOS_ADMIN_TOKEN",
+            &allowlist
+        ));
+        assert!(
+            !should_forward_env_name_strict("OCTOS_SERVE_URL", &allowlist),
+            "arbitrary non-allowlisted OCTOS_* host var must not pass strict filter"
+        );
+        assert!(
+            !should_forward_env_name_strict("OCTOS_HOME", &allowlist),
+            "OCTOS_HOME must not pass strict filter unless explicitly allowlisted"
+        );
+    }
 }
