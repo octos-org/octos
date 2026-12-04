@@ -5743,7 +5743,7 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
     // `state.agent` was removed; report the canonical "_main" profile
     // when present, falling back to "none" so the dashboard can still
     // render an unconfigured-server placeholder.
-    let main_runtime = state.profiles.get(octos_core::MAIN_PROFILE_ID).cloned();
+    let main_runtime = state.profiles.get(octos_core::MAIN_PROFILE_ID);
     let (model, provider) = match &main_runtime {
         Some(rt) => (rt.primary_model_id.clone(), rt.provider_name.clone()),
         None => ("none".to_string(), "none".to_string()),

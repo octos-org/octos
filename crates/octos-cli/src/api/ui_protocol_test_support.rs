@@ -198,7 +198,7 @@ pub(crate) async fn state_with_profile_llm_and_sandbox(
     profiles.insert(profile_id.to_string(), profile_runtime.clone());
 
     let state = Arc::new(AppState {
-        profiles,
+        profiles: crate::runtime::ProfileRuntimeRegistry::from_startup(profiles),
         sessions: Some(sessions),
         ..AppState::empty_for_tests()
     });

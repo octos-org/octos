@@ -3269,6 +3269,7 @@ pub(crate) fn build_peer_handoff_callback(
             cwd: staged.cwd.to_string_lossy().into_owned(),
             worktree_branch: staged.worktree_branch.clone(),
             profile_id: profile_id.clone(),
+            server_autonomous: None,
         });
         Ok(octos_agent::PeerHandoffStaged {
             slug: staged.slug,

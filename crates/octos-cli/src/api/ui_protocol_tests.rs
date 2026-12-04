@@ -219,3 +219,250 @@ async fn m1_codex_compact_mode_set_uses_open_profile_fallback_for_raw_session_id
         "override must not land under _main when raw session belongs to tenant-open-prof"
     );
 }
+
+#[tokio::test]
+async fn t17_profile_list_set_default_delete_rpcs_and_tenant_authorization() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(
+        crate::profiles::ProfileStore::open_unified(tmp.path()).expect("open profile store"),
+    );
+    let now = chrono::Utc::now();
+    for id in ["personal", "work", "alice"] {
+        store
+            .save(&crate::profiles::UserProfile {
+                id: id.to_string(),
+                name: format!("Profile {id}"),
+                public_subdomain: None,
+                enabled: true,
+                data_dir: None,
+                parent_id: None,
+                config: crate::profiles::ProfileConfig::default(),
+                created_at: now,
+                updated_at: now,
+            })
+            .expect("save profile");
+    }
+
+    let state = Arc::new(AppState {
+        profile_store: Some(store.clone()),
+        ..AppState::without_services(tmp.path())
+    });
+
+    // 1. Local solo profile/list sees all top-level profiles.
+    let list_resp =
+        dispatch_raw_rpc_for_test(&state, APPUI_METHOD_PROFILE_LIST, json!({}), None, None).await;
+    let listed_ids: Vec<&str> = list_resp["result"]["profiles"]
+        .as_array()
+        .expect("profiles array")
+        .iter()
+        .filter_map(|entry| entry["profile_id"].as_str())
+        .collect();
+    assert_eq!(listed_ids, vec!["alice", "personal", "work"]);
+
+    // 2. Non-admin tenant user sees ONLY their own profile and cannot mutate defaults/delete.
+    let alice_id = AuthIdentity::User {
+        id: "alice".to_string(),
+        role: crate::user_store::UserRole::User,
+    };
+    let alice_list = dispatch_raw_rpc_for_test(
+        &state,
+        APPUI_METHOD_PROFILE_LIST,
+        json!({}),
+        Some(&alice_id),
+        Some("alice"),
+    )
+    .await;
+    let alice_ids: Vec<&str> = alice_list["result"]["profiles"]
+        .as_array()
+        .expect("alice profiles array")
+        .iter()
+        .filter_map(|entry| entry["profile_id"].as_str())
+        .collect();
+    assert_eq!(alice_ids, vec!["alice"]);
+
+    let alice_set_def = dispatch_raw_rpc_for_test(
+        &state,
+        APPUI_METHOD_PROFILE_SET_DEFAULT,
+        json!({ "profile_id": "work" }),
+        Some(&alice_id),
+        Some("alice"),
+    )
+    .await;
+    assert!(
+        alice_set_def.get("error").is_some(),
+        "non-admin tenant must not call profile/set_default: {alice_set_def}"
+    );
+
+    let alice_delete = dispatch_raw_rpc_for_test(
+        &state,
+        APPUI_METHOD_PROFILE_DELETE,
+        json!({ "profile_id": "work" }),
+        Some(&alice_id),
+        Some("alice"),
+    )
+    .await;
+    assert!(
+        alice_delete.get("error").is_some(),
+        "non-admin tenant must not call profile/delete: {alice_delete}"
+    );
+
+    // 3. Local solo profile/set_default updates default pointer.
+    let set_def = dispatch_raw_rpc_for_test(
+        &state,
+        APPUI_METHOD_PROFILE_SET_DEFAULT,
+        json!({ "profile_id": "work" }),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        set_def["result"]["default_profile_id"].as_str(),
+        Some("work")
+    );
+    assert_eq!(store.default_profile().as_deref(), Some("work"));
+
+    // 4. Deleting _main is rejected.
+    let del_main = dispatch_raw_rpc_for_test(
+        &state,
+        APPUI_METHOD_PROFILE_DELETE,
+        json!({ "profile_id": MAIN_PROFILE_ID }),
+        None,
+        None,
+    )
+    .await;
+    assert!(del_main.get("error").is_some());
+
+    // 5. Deleting "work" removes it from store, clears default pointer, and invalidates runtime generation.
+    let gen_before = state.profiles.generation("work");
+    let del_work = dispatch_raw_rpc_for_test(
+        &state,
+        APPUI_METHOD_PROFILE_DELETE,
+        json!({ "profile_id": "work" }),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_work["result"]["deleted"].as_bool(), Some(true));
+    assert!(del_work["result"]["default_profile_id"].is_null());
+    assert!(store.get("work").expect("get work").is_none());
+    assert!(store.default_profile().is_none());
+    assert!(
+        state.profiles.generation("work") > gen_before,
+        "profile/delete must invalidate cached ProfileRuntime generation"
+    );
+}
+
+#[tokio::test]
+async fn t17_peer_prepare_auto_start_registers_peer_wire_and_emits_peer_updated() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let store = Arc::new(
+        crate::profiles::ProfileStore::open_unified(tmp.path()).expect("open profile store"),
+    );
+    let now = chrono::Utc::now();
+    let owner_profile = "peer-owner";
+    store
+        .save(&crate::profiles::UserProfile {
+            id: owner_profile.to_string(),
+            name: "Peer Owner".to_string(),
+            public_subdomain: None,
+            enabled: true,
+            data_dir: None,
+            parent_id: None,
+            config: crate::profiles::ProfileConfig::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .expect("save peer-owner");
+
+    let state = Arc::new(AppState {
+        profile_store: Some(store),
+        ..AppState::without_services(tmp.path())
+    });
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let ws = WsConnection::new(tx);
+    let ledger = Arc::new(UiProtocolLedger::with_config(
+        crate::api::ui_protocol_ledger::LedgerConfig::ephemeral(64),
+    ));
+    let contracts = Arc::new(UiProtocolContractStores::default());
+    let active_turns: SharedActiveTurns = Arc::new(TokioMutex::new(HashMap::new()));
+    let connection_turns: SharedConnectionTurns = Arc::new(TokioMutex::new(HashMap::new()));
+    let master_session = SessionKey::with_profile(owner_profile, "api", "t17-peer-master");
+    let req = RpcRequest {
+        jsonrpc: "2.0".to_string(),
+        id: "req-peer".to_string(),
+        method: APPUI_METHOD_PEER_PREPARE.to_string(),
+        params: json!({
+            "brief": "Audit server-autonomous peer launch",
+            "cwd": workspace.to_string_lossy(),
+            "profile_id": owner_profile,
+            "session_id": master_session.0,
+            "names": ["t17-auto-peer"],
+            "auto_start": true
+        }),
+    };
+    let handled = handle_raw_appui_rpc_with_identity(
+        &ws,
+        &state,
+        &ledger,
+        &contracts,
+        &active_turns,
+        &connection_turns,
+        ConnectionUiFeatures::default(),
+        &HeaderMap::new(),
+        None,
+        None,
+        "req-peer".to_string(),
+        &req,
+    )
+    .await;
+    assert!(handled);
+
+    let mut rpc_resp: Option<Value> = None;
+    let mut saw_peer_updated = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && (rpc_resp.is_none() || !saw_peer_updated) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Some(WsMessage::Text(text))) => {
+                let frame: Value = serde_json::from_str(&text).expect("valid frame json");
+                if frame.get("id").and_then(Value::as_str) == Some("req-peer") {
+                    rpc_resp = Some(frame);
+                } else if frame.get("method").and_then(Value::as_str)
+                    == Some(octos_ui_protocol::ui_protocol::methods::PEER_UPDATED)
+                {
+                    saw_peer_updated = true;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let resp = rpc_resp.expect("expected peer/prepare rpc response");
+    assert_eq!(
+        resp["result"]["auto_started"].as_bool(),
+        Some(true),
+        "{resp}"
+    );
+    let peer_session_id = resp["result"]["peer_session_id"]
+        .as_str()
+        .expect("peer_session_id in result");
+    assert!(
+        peer_session_id.contains("#peer-t17-auto-peer"),
+        "unexpected peer_session_id: {peer_session_id}"
+    );
+    assert!(
+        saw_peer_updated,
+        "server-autonomous peer/prepare must emit passive peer/updated notification"
+    );
+    assert_eq!(
+        peer_wire_registry()
+            .resolve(&peer_wire_key(owner_profile, "t17-auto-peer"))
+            .as_ref()
+            .map(|k| k.0.as_str()),
+        Some(peer_session_id),
+        "server-autonomous peer must register its wire session key immediately"
+    );
+}

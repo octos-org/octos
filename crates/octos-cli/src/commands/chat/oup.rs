@@ -235,7 +235,10 @@ impl ChatCommand {
         } else {
             bootstrap(options).await?
         };
-        let runtime = &state.profiles[&profile_id];
+        let runtime = state
+            .profiles
+            .get(&profile_id)
+            .ok_or_else(|| eyre::eyre!("profile runtime '{profile_id}' not registered"))?;
         let model = runtime.primary_model_id.clone();
         let tool_config = runtime.tool_config.clone();
         if !self.json {

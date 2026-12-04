@@ -1984,7 +1984,7 @@ impl ServeCommand {
         let shared_token = self.shared.then(|| auth_token.clone()).flatten();
         let state = Arc::new(AppState {
             ui_protocol: crate::api::UiProtocolRuntimeResources::default(),
-            profiles: profile_runtimes,
+            profiles: crate::runtime::ProfileRuntimeRegistry::from_startup(profile_runtimes),
             session_cache,
             profile_skill_mutation_locks: Arc::new(crate::api::ProfileSkillMutationLocks::new()),
             sessions,

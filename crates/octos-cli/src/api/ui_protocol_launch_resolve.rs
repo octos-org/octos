@@ -151,7 +151,7 @@ fn resolve_launch_result_with_sticky_policy(
     // listing for a deterministic default + cross-profile result. Empty (no
     // profiles) → `NoProfile`.
     let mut known_set: std::collections::BTreeSet<String> =
-        state.profiles.keys().cloned().collect();
+        state.profiles.keys().into_iter().collect();
     if let Some(store) = state.profile_store.as_ref() {
         if let Ok(profiles) = store.list() {
             for profile in profiles {

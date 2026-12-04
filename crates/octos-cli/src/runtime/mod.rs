@@ -63,6 +63,7 @@ pub mod launch;
 pub(crate) mod local_oup;
 pub mod memory_namespace;
 pub mod profile;
+pub mod profile_registry;
 pub mod session;
 pub mod session_ownership;
 pub mod session_permissions;
@@ -71,4 +72,5 @@ pub(crate) mod workspace_history;
 
 pub use cache::SessionRuntimeCache;
 pub use profile::{BootstrapRole, ProfileRuntime};
+pub use profile_registry::ProfileRuntimeRegistry;
 pub use session::SessionRuntime;

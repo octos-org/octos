@@ -29,7 +29,11 @@ impl OupPeerHost {
     pub(crate) fn event(&self, event: &UiNotification) {
         match event {
             UiNotification::PeerStaged(event) => {
-                self.open_peer(event.clone());
+                // Server-autonomous peers are already opened and started
+                // server-side; avoid opening a duplicate client transport.
+                if event.server_autonomous != Some(true) {
+                    self.open_peer(event.clone());
+                }
             }
             UiNotification::PeerClosed(event) => {
                 let key = SessionKey(format!("{}#{}", event.session_id.base_key(), event.topic));
@@ -141,6 +145,7 @@ impl OupPeerHost {
                 cwd: cwd.to_string_lossy().into_owned(),
                 slug,
                 profile_id: profile_id.to_owned(),
+                server_autonomous: None,
             };
             if let Some(ready) = self.open_peer(event) {
                 ready

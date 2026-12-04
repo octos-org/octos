@@ -1190,6 +1190,12 @@ pub mod methods {
     /// UPCR-2026-067 actual backend/image/tool facts for one session runtime.
     pub const SESSION_EXECUTION_ENVIRONMENT_READ: &str = "session/execution_environment/read";
     pub const PROFILE_LOCAL_CREATE: &str = "profile/local/create";
+    /// List accessible profiles and the current global default profile id.
+    pub const PROFILE_LIST: &str = "profile/list";
+    /// Set the machine's global default profile id (local solo / admin).
+    pub const PROFILE_SET_DEFAULT: &str = "profile/set_default";
+    /// Delete a non-`_main` profile and invalidate its cached runtimes (local solo / admin).
+    pub const PROFILE_DELETE: &str = "profile/delete";
     pub const SESSION_OPEN: &str = "session/open";
     /// UPCR-2026-060 create a new session inside a registered Workspace.
     pub const SESSION_CREATE: &str = "session/create";
@@ -1546,6 +1552,10 @@ pub mod methods {
     /// the background. `session_id` is the ORIGINATING session; replayed on
     /// reconnect, so clients dedup by existing session.
     pub const PEER_STAGED: &str = "peer/staged";
+    /// Passive server-autonomous peer lifecycle update (`started`, `completed`,
+    /// `failed`, `staged`, `closed`). Emitted when the server opens and runs a
+    /// peer session directly without waiting for a client round-trip.
+    pub const PEER_UPDATED: &str = "peer/updated";
     /// `peer/closed` — the model's `peer_close` tool tore down a staged peer
     /// session (durable brief + optional fenced worktree evicted). Mirrors
     /// [`PEER_STAGED`]: `session_id` is the ORIGINATING session; durable so
@@ -1755,6 +1765,7 @@ pub const UI_PROTOCOL_NOTIFICATION_METHODS: &[&str] = &[
     methods::CONTEXT_STATE_REPORTED,
     methods::SESSION_ORCHESTRATION,
     methods::PEER_STAGED,
+    methods::PEER_UPDATED,
     methods::PEER_CLOSED,
     methods::BACKGROUND_ACTIVITY,
     methods::PEER_TEAM_MESSAGE_RECEIVED,
@@ -2913,6 +2924,66 @@ pub struct ProfileLocalCreateResult {
     pub email: String,
     pub created: bool,
     pub runtime_mode: String,
+}
+
+/// Parameters for `profile/list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileListParams {
+    /// When `true`, include sub-account profiles in addition to top-level profiles.
+    #[serde(default)]
+    pub include_sub_accounts: bool,
+}
+
+/// One profile summary returned by `profile/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileListEntry {
+    pub profile_id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub is_default: bool,
+    pub has_llm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+}
+
+/// Result for `profile/list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileListResult {
+    pub profiles: Vec<ProfileListEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile_id: Option<String>,
+}
+
+/// Parameters for `profile/set_default`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSetDefaultParams {
+    pub profile_id: String,
+}
+
+/// Result for `profile/set_default`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSetDefaultResult {
+    pub profile_id: String,
+    pub default_profile_id: String,
+}
+
+/// Parameters for `profile/delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileDeleteParams {
+    pub profile_id: String,
+}
+
+/// Result for `profile/delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileDeleteResult {
+    pub profile_id: String,
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8047,6 +8118,45 @@ pub struct PeerStagedEvent {
     pub worktree_branch: Option<String>,
     /// Profile the peer session runs under.
     pub profile_id: String,
+    /// Compatibility flag indicating whether the server already opened and
+    /// started the peer session autonomously (emitting `peer/updated`).
+    /// Legacy clients ignore this field; autonomous-aware clients skip
+    /// sending redundant `session/open` + `turn/start` requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_autonomous: Option<bool>,
+}
+
+/// `peer/updated` — passive lifecycle update for a server-autonomous peer
+/// session. Routed on `session_id` (the originating master session) while
+/// carrying the peer's own `peer_session_id` and lifecycle `status`
+/// (`"staged"`, `"started"`, `"completed"`, `"failed"`, `"closed"`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerUpdatedEvent {
+    /// Originating session that staged or owns the peer.
+    pub session_id: SessionKey,
+    /// Server-assigned session key of the peer session itself.
+    pub peer_session_id: SessionKey,
+    /// Topic of the peer session (`peer-<slug>`).
+    pub topic: String,
+    /// Directory slug under the profile's `peers/` root.
+    pub slug: String,
+    /// Profile the peer runs under.
+    pub profile_id: String,
+    /// Current lifecycle state (`"staged"`, `"started"`, `"completed"`, `"failed"`, `"closed"`).
+    pub status: String,
+    /// Absolute path of the durable brief (`peers/<slug>/brief.md`).
+    pub brief_path: String,
+    /// Working directory for the peer session.
+    pub cwd: String,
+    /// Fence branch (`peer/<slug>`) when a worktree was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    /// Server-minted initial turn id when the peer was started autonomously.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+    /// Optional human-readable lifecycle detail (e.g. failure summary).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// `peer/closed` — the model's `peer_close` tool tore down a staged peer
@@ -8251,6 +8361,8 @@ pub enum UiNotification {
     /// session (durable brief + optional fenced worktree); the client opens
     /// the staged session in the background. See [`PeerStagedEvent`].
     PeerStaged(PeerStagedEvent),
+    /// Passive server-autonomous peer lifecycle update. See [`PeerUpdatedEvent`].
+    PeerUpdated(PeerUpdatedEvent),
     /// The model's `peer_close` tool tore down a staged peer session; the
     /// client closes the peer pane it opened. See [`PeerClosedEvent`].
     PeerClosed(PeerClosedEvent),
@@ -8332,6 +8444,7 @@ impl UiNotification {
             Self::ContextStateReported(_) => methods::CONTEXT_STATE_REPORTED,
             Self::SessionOrchestration(_) => methods::SESSION_ORCHESTRATION,
             Self::PeerStaged(_) => methods::PEER_STAGED,
+            Self::PeerUpdated(_) => methods::PEER_UPDATED,
             Self::PeerClosed(_) => methods::PEER_CLOSED,
             Self::BackgroundActivity(_) => methods::BACKGROUND_ACTIVITY,
             Self::PeerTeamMessageReceived(_) => methods::PEER_TEAM_MESSAGE_RECEIVED,
@@ -8391,6 +8504,7 @@ impl UiNotification {
             Self::ContextStateReported(event) => &event.session_id,
             Self::SessionOrchestration(event) => &event.session_id,
             Self::PeerStaged(event) => &event.session_id,
+            Self::PeerUpdated(event) => &event.session_id,
             Self::PeerClosed(event) => &event.session_id,
             Self::BackgroundActivity(event) => &event.session_id,
             Self::PeerTeamMessageReceived(event) => &event.session_id,
@@ -8569,6 +8683,7 @@ impl UiNotification {
             // `stamp_topic_from_session` catch-all above leaves it alone,
             // and routing keys off `session_id` (the originating session).
             Self::PeerStaged(params) => serde_json::to_value(params),
+            Self::PeerUpdated(params) => serde_json::to_value(params),
             Self::PeerClosed(params) => serde_json::to_value(params),
             // #2019: routing keys off `session_id` like every other
             // session-scoped notification; the origin fields are payload.
@@ -8724,6 +8839,7 @@ impl UiNotification {
                 Ok(Self::SessionOrchestration(decode_params(method, params)?))
             }
             methods::PEER_STAGED => Ok(Self::PeerStaged(decode_params(method, params)?)),
+            methods::PEER_UPDATED => Ok(Self::PeerUpdated(decode_params(method, params)?)),
             methods::PEER_CLOSED => Ok(Self::PeerClosed(decode_params(method, params)?)),
             methods::BACKGROUND_ACTIVITY => {
                 Ok(Self::BackgroundActivity(decode_params(method, params)?))

@@ -147,18 +147,11 @@ fn turn_send_file_tool(
 
 /// Whether a workspace at `path` would reach into any profile's chat folders.
 fn path_overlaps_chat_folders(state: &AppState, path: &Path) -> bool {
-    let dynamic = dynamic_profile_runtimes()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .map(|runtime| runtime.data_dir.clone())
-        .collect::<Vec<_>>();
     state
         .profiles
         .values()
-        .map(|runtime| runtime.data_dir.clone())
-        .chain(dynamic)
-        .any(|data_dir| chat_workspace::overlaps_chat_folders(&data_dir, path))
+        .into_iter()
+        .any(|runtime| chat_workspace::overlaps_chat_folders(&runtime.data_dir, path))
 }
 
 /// The workspace `session/open` uses: a chat's own folder (a different `cwd`

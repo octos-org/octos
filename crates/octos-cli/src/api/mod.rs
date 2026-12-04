@@ -126,7 +126,7 @@ use crate::login_allowlist::LoginAllowlistStore;
 use crate::otp::AuthManager;
 use crate::process_manager::ProcessManager;
 use crate::profiles::ProfileStore;
-use crate::runtime::{ProfileRuntime, SessionRuntimeCache};
+use crate::runtime::SessionRuntimeCache;
 use crate::setup_state_store::SetupStateStore;
 use crate::tenant::TenantStore;
 use crate::user_store::UserStore;
@@ -294,17 +294,15 @@ pub struct UiProtocolRuntimeResources {
 /// Shared application state for API handlers.
 pub struct AppState {
     pub ui_protocol: UiProtocolRuntimeResources,
-    /// Per-profile runtime catalog. Built at startup from
-    /// `ProfileStore::list()` — one [`ProfileRuntime`] per enabled
-    /// profile with an active primary LLM. The `/api/chat` handler
-    /// and UI Protocol dispatcher resolve the request's profile here,
-    /// then ask [`Self::session_cache`] to materialize the matching
-    /// `SessionRuntime` on demand.
+    /// Per-profile runtime registry owned by this `AppState`. Built at startup
+    /// from `ProfileStore::list()` — one [`ProfileRuntime`] per enabled profile
+    /// with an active primary LLM — and updated/invalidated atomically on both
+    /// REST and WS profile mutations via [`Self::invalidate_profile_runtime`].
     ///
     /// An unregistered profile is a configuration bug (M11-F deleted
     /// the legacy server-wide `agent` fallback); handlers fail closed
     /// with 503 when a request routes to a missing profile.
-    pub profiles: HashMap<String, Arc<ProfileRuntime>>,
+    pub profiles: crate::runtime::ProfileRuntimeRegistry,
     /// TTL/LRU cache of per-session runtimes keyed by
     /// `(profile_id, session_key)`. Built once at startup;
     /// `/api/chat` and other dispatchers call `get_or_init` to
@@ -543,13 +541,34 @@ impl AppState {
         Self::without_services(&tmp)
     }
 
+    /// Invalidate cached session and profile runtimes for `profile_id` across
+    /// both REST and WS mutation paths. Bumps the per-profile and global
+    /// generations under the profile's bootstrap lock so concurrent cold
+    /// bootstraps cannot re-insert a pre-mutation runtime.
+    pub async fn invalidate_profile_runtime(
+        &self,
+        profile_id: &str,
+        permanently_deleted: bool,
+    ) -> u64 {
+        self.session_cache.invalidate_profile(profile_id).await;
+        let bootstrap_lock = self.profiles.bootstrap_lock(profile_id);
+        let _guard = bootstrap_lock.lock().await;
+        let generation = self.profiles.invalidate(profile_id);
+        if permanently_deleted {
+            self.profiles.drop_retired(profile_id);
+        }
+        // Cover any session initialized while we waited for the bootstrap lock.
+        self.session_cache.invalidate_profile(profile_id).await;
+        generation
+    }
+
     /// State for an embedded local OUP transport. No HTTP listener, account
     /// services, login routes or gateway processes are started. Callers must
     /// install a profile runtime before accepting session/open.
     pub(crate) fn without_services(data_dir: &std::path::Path) -> Self {
         Self {
             ui_protocol: UiProtocolRuntimeResources::default(),
-            profiles: HashMap::new(),
+            profiles: crate::runtime::ProfileRuntimeRegistry::new(),
             session_cache: Arc::new(SessionRuntimeCache::new(
                 64,
                 std::time::Duration::from_secs(1800),

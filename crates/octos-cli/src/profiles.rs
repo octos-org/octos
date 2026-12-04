@@ -1789,6 +1789,22 @@ impl ProfileStore {
         Ok(())
     }
 
+    /// Clear the machine's global default-profile pointer (e.g. when the
+    /// default profile is deleted). No-op if no pointer file exists.
+    pub fn clear_default_profile(&self) -> Result<()> {
+        let path = self.default_profile_pointer_path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).wrap_err_with(|| {
+                format!(
+                    "failed to remove default-profile pointer: {}",
+                    path.display()
+                )
+            }),
+        }
+    }
+
     /// List sub-accounts for a given parent profile.
     ///
     /// NOTE(#148): This performs an O(N) scan over all profiles and filters by parent_id.
@@ -2729,9 +2745,14 @@ pub(crate) fn config_from_profile(
                 .and_then(|route| route.api_key_env.clone())
         }),
         env_vars: profile.config.env_vars.clone(),
-        // Internal-only flag (octos-ffi opt-out); profiles always use the
-        // default auth-store resolution order.
-        bypass_auth_store: false,
+        // Explicit `profile.config.env_vars` always takes highest precedence in
+        // `Config::resolve_api_key` (`profile.env_vars > global AuthStore > host
+        // env`). For non-`_main` tenant profiles, also bypass the host's global
+        // `auth.json` when the profile is a tenant/sub-account with explicit
+        // credentials or distinct identity so host operator login tokens never
+        // silently bill on a tenant profile's behalf.
+        bypass_auth_store: profile.id != octos_core::MAIN_PROFILE_ID
+            && !profile.config.env_vars.is_empty(),
         exact_api_key_env: false,
         api_type: primary.and_then(|selection| {
             selection

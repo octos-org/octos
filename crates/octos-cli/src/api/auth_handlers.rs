@@ -3726,6 +3726,7 @@ pub async fn update_my_sub_account(
 
     ps.save_with_merge(&mut sub)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.invalidate_profile_runtime(&sub.id, false).await;
 
     if let Some(email) = &req.email {
         let email = email.trim().to_lowercase();

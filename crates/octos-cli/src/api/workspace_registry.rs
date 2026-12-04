@@ -205,7 +205,7 @@ pub(crate) fn scoped_profile_ids(state: &AppState, profile_id: Option<&str>) -> 
     if let Some(profile_id) = profile_id {
         return vec![profile_id.to_owned()];
     }
-    let mut ids: Vec<String> = state.profiles.keys().cloned().collect();
+    let mut ids: Vec<String> = state.profiles.keys();
     // Profiles that exist only in the store (runtime not yet bootstrapped)
     // still own registries and refs; include them so an unscoped (admin)
     // lookup can resolve their sessions (#2890 follow-up).

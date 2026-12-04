@@ -110,7 +110,9 @@ use octos_ui_protocol::ui_protocol::{
     MEMORY_INGEST_MAX_RECORDS, MEMORY_SEARCH_DEFAULT_LIMIT, MEMORY_SEARCH_MAX_LIMIT,
     MemoryEntityParams, MemoryIngestParams, MemoryLoadParams, MemoryOverviewParams,
     MemorySearchParams, MessageDeltaEvent, MessageMeta, OutputCursor, PayloadV2, PeerClosedEvent,
-    PeerStagedEvent, ReplayLossyEvent, RpcError, RpcErrorResponse, RpcRequest, RpcResponse,
+    PeerStagedEvent, PeerUpdatedEvent, ProfileDeleteParams, ProfileDeleteResult, ProfileListEntry,
+    ProfileListParams, ProfileListResult, ProfileSetDefaultParams, ProfileSetDefaultResult,
+    ReplayLossyEvent, RpcError, RpcErrorResponse, RpcRequest, RpcResponse,
     SESSION_APPEND_MESSAGE_MAX_CONTENT_CHARS, SESSION_APPEND_MESSAGE_MAX_SOURCE_CHARS,
     SESSION_HYDRATE_INCLUDE_MAX, SESSION_MESSAGES_PAGE_DEFAULT_LIMIT,
     SESSION_MESSAGES_PAGE_MAX_LIMIT, SESSION_MESSAGES_PAGE_MAX_OFFSET, SESSION_TITLE_SET_MAX_CHARS,
@@ -428,6 +430,12 @@ const APPUI_METHOD_SESSION_STATUS_READ: &str =
     octos_ui_protocol::ui_protocol::methods::SESSION_STATUS_READ;
 const APPUI_METHOD_PROFILE_LOCAL_CREATE: &str =
     octos_ui_protocol::ui_protocol::methods::PROFILE_LOCAL_CREATE;
+const APPUI_METHOD_PROFILE_LIST: &str = octos_ui_protocol::ui_protocol::methods::PROFILE_LIST;
+const APPUI_METHOD_PROFILE_SET_DEFAULT: &str =
+    octos_ui_protocol::ui_protocol::methods::PROFILE_SET_DEFAULT;
+const APPUI_METHOD_PROFILE_DELETE: &str = octos_ui_protocol::ui_protocol::methods::PROFILE_DELETE;
+const APPUI_FEATURE_PROFILE_MANAGE_V1: &str = "profile.manage.v1";
+const APPUI_FEATURE_PEER_AUTONOMOUS_V1: &str = "peer.autonomous.v1";
 const APPUI_METHOD_PROFILE_LLM_LIST: &str = "profile/llm/list";
 const APPUI_METHOD_PROFILE_LLM_SELECT: &str = "profile/llm/select";
 const APPUI_METHOD_MCP_STATUS_LIST: &str = "mcp/status/list";
@@ -646,6 +654,9 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,
     APPUI_METHOD_PROFILE_LOCAL_CREATE,
+    APPUI_METHOD_PROFILE_LIST,
+    APPUI_METHOD_PROFILE_SET_DEFAULT,
+    APPUI_METHOD_PROFILE_DELETE,
     APPUI_METHOD_SERVER_SHUTDOWN,
     APPUI_METHOD_PROFILE_LLM_LIST,
     APPUI_METHOD_PROFILE_LLM_SELECT,
@@ -774,8 +785,6 @@ impl ConnectionTurn {
 }
 
 type SharedConnectionTurns = Arc<tokio::sync::Mutex<HashMap<SessionKey, ConnectionTurn>>>;
-type DynamicProfileRuntimeMap =
-    std::sync::RwLock<HashMap<String, Arc<crate::runtime::ProfileRuntime>>>;
 
 /// Per-connection registry of live ledger-forwarder tasks keyed by session.
 /// Each entry pumps `LedgeredUiProtocolEvent`s from the ledger broadcast
@@ -2741,6 +2750,16 @@ impl ConnectionUiFeatures {
             &mut capabilities.supported_features,
             APPUI_FEATURE_PEER_PREPARE_INPUTS,
         );
+        push_capability_feature(
+            &mut capabilities.supported_features,
+            APPUI_FEATURE_PEER_AUTONOMOUS_V1,
+        );
+        if state.profile_store.is_some() {
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                APPUI_FEATURE_PROFILE_MANAGE_V1,
+            );
+        }
         for method in APPUI_EXTRA_METHODS {
             if notification_rpc::METHODS.contains(method) && !self.notification_access {
                 continue;
@@ -2752,6 +2771,22 @@ impl ConnectionUiFeatures {
             }
             if *method == APPUI_METHOD_PROFILE_LOCAL_CREATE
                 && !supports_local_solo_profile_create(state)
+            {
+                continue;
+            }
+            if matches!(
+                *method,
+                APPUI_METHOD_PROFILE_LIST
+                    | APPUI_METHOD_PROFILE_SET_DEFAULT
+                    | APPUI_METHOD_PROFILE_DELETE
+            ) && state.profile_store.is_none()
+            {
+                continue;
+            }
+            if matches!(
+                *method,
+                APPUI_METHOD_PROFILE_SET_DEFAULT | APPUI_METHOD_PROFILE_DELETE
+            ) && crate::runtime::host_scope::profile().is_some()
             {
                 continue;
             }
@@ -11514,6 +11549,196 @@ fn create_fresh_local_solo_profile(
 /// when the client set `make_default`. A no-op when the flag is absent or
 /// false. Called on every `profile/local/create` success path so "make default"
 /// applies whether the profile was freshly minted or already existed.
+fn supports_profile_manage_mutation(
+    state: &AppState,
+    connection_identity: Option<&AuthIdentity>,
+) -> bool {
+    if crate::runtime::host_scope::profile().is_some() {
+        return false;
+    }
+    if matches!(connection_identity, Some(AuthIdentity::Admin)) {
+        return true;
+    }
+    if matches!(connection_identity, Some(AuthIdentity::User { .. })) {
+        return false;
+    }
+    supports_local_solo_profile_create(state)
+        || (state.deployment_mode == crate::config::DeploymentMode::Local
+            && state.profile_store.is_some()
+            && state.auth_manager.is_none()
+            && state.auth_token.is_none()
+            && !state.admin_token_store.exists())
+}
+
+fn raw_profile_list(
+    state: &Arc<AppState>,
+    request: &RpcRequest<Value>,
+    connection_identity: Option<&AuthIdentity>,
+    connection_profile_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    let params: ProfileListParams = if request.params.is_null() {
+        ProfileListParams::default()
+    } else {
+        parse_raw_params(request)?
+    };
+    let store = profile_store(state)?;
+    let all = store
+        .list()
+        .map_err(|error| runtime_unavailable_error(format!("failed to list profiles: {error}")))?;
+    let default_profile_id = store.default_profile();
+    let host_scoped = crate::runtime::host_scope::profile();
+    let restricted_profile = match connection_identity {
+        Some(AuthIdentity::Admin) => host_scoped.as_deref(),
+        _ => host_scoped.as_deref().or(connection_profile_id),
+    };
+
+    let mut entries = Vec::new();
+    for profile in all {
+        if !params.include_sub_accounts && profile.parent_id.is_some() {
+            continue;
+        }
+        if let Some(allowed) = restricted_profile
+            && profile.id != allowed
+            && profile.parent_id.as_deref() != Some(allowed)
+        {
+            continue;
+        }
+        let primary = profile.config.primary_llm();
+        entries.push(ProfileListEntry {
+            is_default: default_profile_id.as_deref() == Some(profile.id.as_str()),
+            has_llm: profile.config.has_llm_selection(),
+            provider: primary.and_then(|sel| sel.family_id.clone()),
+            model: primary.and_then(|sel| sel.model_id.clone()),
+            parent_id: profile.parent_id,
+            profile_id: profile.id,
+            name: profile.name,
+            enabled: profile.enabled,
+        });
+    }
+    entries.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+
+    let visible_default = default_profile_id.filter(|id| {
+        restricted_profile.is_none_or(|allowed| id == allowed)
+            && entries.iter().any(|entry| entry.profile_id == *id)
+    });
+    serde_json::to_value(ProfileListResult {
+        profiles: entries,
+        default_profile_id: visible_default,
+    })
+    .map_err(|error| RpcError::internal_error(format!("failed to serialize profile/list: {error}")))
+}
+
+fn raw_profile_set_default(
+    state: &Arc<AppState>,
+    request: &RpcRequest<Value>,
+    connection_identity: Option<&AuthIdentity>,
+    _connection_profile_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    if !supports_profile_manage_mutation(state, connection_identity) {
+        return Err(RpcError::permission_denied(
+            "profile/set_default requires local solo mode or admin authorization",
+        ));
+    }
+    let params: ProfileSetDefaultParams = parse_raw_params(request)?;
+    let profile_id = params.profile_id.trim();
+    if profile_id.is_empty() {
+        return Err(RpcError::invalid_params("profile_id is required"));
+    }
+    let store = profile_store(state)?;
+    let existing = store
+        .get(profile_id)
+        .map_err(|error| runtime_unavailable_error(format!("failed to read profile: {error}")))?;
+    let Some(existing) = existing else {
+        return Err(RpcError::invalid_params(format!(
+            "profile '{profile_id}' not found"
+        )));
+    };
+    if existing.parent_id.is_some() {
+        return Err(RpcError::invalid_params(
+            "sub-account profiles cannot be set as the global default",
+        ));
+    }
+    store.set_default_profile(profile_id).map_err(|error| {
+        runtime_unavailable_error(format!("failed to set default profile: {error}"))
+    })?;
+    serde_json::to_value(ProfileSetDefaultResult {
+        profile_id: profile_id.to_owned(),
+        default_profile_id: profile_id.to_owned(),
+    })
+    .map_err(|error| {
+        RpcError::internal_error(format!("failed to serialize profile/set_default: {error}"))
+    })
+}
+
+async fn raw_profile_delete(
+    state: &Arc<AppState>,
+    request: &RpcRequest<Value>,
+    connection_identity: Option<&AuthIdentity>,
+    _connection_profile_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    if !supports_profile_manage_mutation(state, connection_identity) {
+        return Err(RpcError::permission_denied(
+            "profile/delete requires local solo mode or admin authorization",
+        ));
+    }
+    let params: ProfileDeleteParams = parse_raw_params(request)?;
+    let profile_id = params.profile_id.trim();
+    if profile_id.is_empty() {
+        return Err(RpcError::invalid_params("profile_id is required"));
+    }
+    if profile_id == MAIN_PROFILE_ID {
+        return Err(RpcError::invalid_params(
+            "cannot delete the canonical _main profile",
+        ));
+    }
+    let store = profile_store(state)?;
+    let existing = store
+        .get(profile_id)
+        .map_err(|error| runtime_unavailable_error(format!("failed to read profile: {error}")))?;
+    let Some(profile) = existing else {
+        return Err(RpcError::invalid_params(format!(
+            "profile '{profile_id}' not found"
+        )));
+    };
+
+    let subs = store.list_sub_accounts(profile_id).unwrap_or_default();
+    for sub in &subs {
+        let sub_data_dir = store.resolve_data_dir(sub);
+        crate::runtime::chat_workspace::unregister_profile(&sub_data_dir);
+        let _ = store.delete(&sub.id);
+        state.invalidate_profile_runtime(&sub.id, true).await;
+    }
+
+    let deleted = store
+        .delete(profile_id)
+        .map_err(|error| runtime_unavailable_error(format!("failed to delete profile: {error}")))?;
+    if !deleted {
+        return Err(RpcError::invalid_params(format!(
+            "profile '{profile_id}' not found"
+        )));
+    }
+    let data_dir = store.resolve_data_dir(&profile);
+    crate::runtime::chat_workspace::unregister_profile(&data_dir);
+    state.invalidate_profile_runtime(profile_id, true).await;
+
+    let mut default_profile_id = store.default_profile();
+    if default_profile_id.as_deref() == Some(profile_id) {
+        store.clear_default_profile().map_err(|error| {
+            runtime_unavailable_error(format!("failed to clear default profile: {error}"))
+        })?;
+        default_profile_id = None;
+    }
+
+    serde_json::to_value(ProfileDeleteResult {
+        profile_id: profile_id.to_owned(),
+        deleted: true,
+        default_profile_id,
+    })
+    .map_err(|error| {
+        RpcError::internal_error(format!("failed to serialize profile/delete: {error}"))
+    })
+}
+
 fn persist_default_if_requested(
     profile_store: &crate::profiles::ProfileStore,
     params: &octos_ui_protocol::ui_protocol::ProfileLocalCreateParams,
@@ -12701,8 +12926,7 @@ fn runtime_policy_stamp_for_profile(
     profile: Option<&crate::profiles::UserProfile>,
 ) -> Result<Value, RpcError> {
     let runtime = resolve_session_profile_runtime(state, Some(profile_id));
-    let invalidated = dynamic_profile_runtime_key(state, profile_id)
-        .is_some_and(|key| current_profile_runtime_generation(&key) > 0);
+    let invalidated = state.profile_store.is_some() && state.profiles.generation(profile_id) > 0;
     // A failed/deferred replacement must not advertise either the retired
     // startup model or a saved model that has not become live yet.
     let primary = (!invalidated)
@@ -15940,31 +16164,14 @@ pub(crate) async fn commit_profile_llm_runtime_transition(
     profile_id: &str,
     config_revision: Option<String>,
 ) -> ProfileLlmRuntimeTransition {
-    // Evict FIRST, generation before removal: the session cache bumps its own
-    // guard inside `invalidate_profile`, and the dynamic map's guard must be
-    // bumped before the drop so an in-flight bootstrap that read the
+    // Evict FIRST, generation before removal: `invalidate_profile_runtime`
+    // invalidates `session_cache` and bumps the registry generation under the
+    // profile's bootstrap lock so an in-flight bootstrap that read the
     // pre-commit file is refused at insert time.
-    state.session_cache.invalidate_profile(profile_id).await;
-    if let Some(key) = dynamic_profile_runtime_key(state, profile_id) {
-        // Serialize retirement with bootstrap so a replacement always receives
-        // the stores held by the runtime it replaces.
-        let bootstrap_lock = profile_bootstrap_lock(&key);
-        let _guard = bootstrap_lock.lock().await;
-        let generation = bump_profile_runtime_generation(&key);
-        let removed = dynamic_profile_runtimes()
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&key);
-        if let Some(removed) = removed {
-            retire_profile_runtime(&key, &removed);
-        } else if generation == 1 {
-            if let Some(startup) = state.profiles.get(profile_id) {
-                retire_profile_runtime(&key, startup);
-            }
-        }
-        // Cover a session initialized while we waited for the bootstrap lock.
+    if state.profile_store.is_some() {
+        state.invalidate_profile_runtime(profile_id, false).await;
+    } else if state.profiles.contains_startup(profile_id) {
         state.session_cache.invalidate_profile(profile_id).await;
-    } else if state.profiles.contains_key(profile_id) {
         // A legacy runtime with no profile store has no persisted configuration
         // from which to assemble a replacement.
         return ProfileLlmRuntimeTransition {
@@ -15972,6 +16179,8 @@ pub(crate) async fn commit_profile_llm_runtime_transition(
             config_revision,
             error: None,
         };
+    } else {
+        state.session_cache.invalidate_profile(profile_id).await;
     }
 
     match ensure_session_profile_runtime(state, Some(profile_id)).await {
@@ -16299,6 +16508,11 @@ struct RawPeerPrepareParams {
     /// was created. Required to resume it.
     #[serde(default)]
     host_token: Option<String>,
+    /// When `true` on an ordinary (non-host-owned) peer, open and start the
+    /// peer's initial turn directly on the server via `SessionRuntimeCache`
+    /// and emit passive `peer/updated` notifications to attached clients.
+    #[serde(default)]
+    auto_start: Option<bool>,
 }
 
 /// UPCR-2026-034 — the profile's peer-model view, resolved as ONE read so the
@@ -16474,13 +16688,302 @@ fn resume_host_peer(
     Ok(Value::Object(result))
 }
 
+/// Compute the canonical server-side peer session key for an autonomous peer
+/// staged from `originating_session` under `profile_id` with `topic`.
+fn autonomous_peer_session_key(
+    originating_session: &SessionKey,
+    profile_id: &str,
+    topic: &str,
+) -> SessionKey {
+    let base = originating_session.base_key();
+    if originating_session.profile_id().is_some() || profile_id == MAIN_PROFILE_ID {
+        SessionKey(format!("{base}#{topic}"))
+    } else if base.contains(':') {
+        SessionKey(format!("{profile_id}:{base}#{topic}"))
+    } else {
+        SessionKey::with_profile_topic(profile_id, "api", base, topic)
+    }
+}
+
+/// Open and start a staged peer session directly on the server via
+/// `SessionRuntimeCache` + `run_standalone_turn`, emitting passive durable
+/// `peer/updated` notifications to attached clients without requiring any
+/// client-driven `session/open` + `turn/start` round-trip.
+#[allow(clippy::too_many_arguments)]
+fn spawn_autonomous_peer_session(
+    runtime_handle: &tokio::runtime::Handle,
+    state: Arc<AppState>,
+    ledger: Arc<UiProtocolLedger>,
+    contracts: Arc<UiProtocolContractStores>,
+    notify_ws: Arc<dyn TurnConnection>,
+    originating_session: SessionKey,
+    profile_id: String,
+    slug: String,
+    topic: String,
+    brief: String,
+    brief_path: String,
+    cwd: PathBuf,
+    worktree_branch: Option<String>,
+) -> SessionKey {
+    let peer_session_id = autonomous_peer_session_key(&originating_session, &profile_id, &topic);
+    if peer_session_id.profile_id().is_none() {
+        session_open_profiles().record(peer_session_id.clone(), &profile_id);
+    }
+    session_workspaces().set_resolved(
+        &profile_id,
+        peer_session_id.clone(),
+        cwd.clone(),
+        Some(cwd.clone()),
+    );
+    register_peer_wire_session(&state, &peer_session_id);
+
+    let peer_session_for_task = peer_session_id.clone();
+    runtime_handle.spawn(async move {
+        let emit_update = |status: &str, turn_id: Option<TurnId>, detail: Option<String>| {
+            let _ = send_notification_durable(
+                &notify_ws,
+                &ledger,
+                UiNotification::PeerUpdated(PeerUpdatedEvent {
+                    session_id: originating_session.clone(),
+                    peer_session_id: peer_session_for_task.clone(),
+                    topic: topic.clone(),
+                    slug: slug.clone(),
+                    profile_id: profile_id.clone(),
+                    status: status.to_owned(),
+                    brief_path: brief_path.clone(),
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    worktree_branch: worktree_branch.clone(),
+                    turn_id,
+                    detail,
+                }),
+            );
+        };
+
+        let profile_runtime = match ensure_session_profile_runtime(&state, Some(&profile_id)).await
+        {
+            Ok(Some(runtime)) => runtime,
+            Ok(None) => {
+                emit_update(
+                    "staged",
+                    None,
+                    Some("profile runtime unavailable; peer staged without auto-start".to_owned()),
+                );
+                return;
+            }
+            Err(err) => {
+                emit_update(
+                    "failed",
+                    None,
+                    Some(format!(
+                        "failed to resolve peer profile runtime: {}",
+                        err.message
+                    )),
+                );
+                return;
+            }
+        };
+
+        if let Err(err) = state
+            .session_cache
+            .get_or_init(
+                &profile_runtime,
+                peer_session_for_task.clone(),
+                Some(cwd.clone()),
+            )
+            .await
+        {
+            emit_update(
+                "failed",
+                None,
+                Some(format!("failed to materialize peer SessionRuntime: {err}")),
+            );
+            return;
+        }
+
+        let active_turns = active_turns_registry();
+        let turn_id = TurnId::new();
+        let _admission = TurnAdmission::enter(&peer_session_for_task, &turn_id);
+        let (turn_state, interrupt_rx, steer_buffer, turn_cancel, start_tx, start_rx) = {
+            let active = active_turns.lock().await;
+            let occupied = match active.get(&peer_session_for_task) {
+                Some(existing) => {
+                    let existing_state = existing.state.lock().await;
+                    !matches!(*existing_state, TurnState::Terminal(_))
+                }
+                None => false,
+            };
+            if occupied {
+                emit_update("running", None, None);
+                return;
+            }
+            let turn_state = Arc::new(TokioMutex::new(TurnState::Active));
+            let (interrupt_tx, interrupt_rx) = mpsc::channel::<()>(1);
+            let interrupt_tx = Arc::new(TokioMutex::new(Some(interrupt_tx)));
+            let steer_buffer: octos_agent::SharedSteerBuffer =
+                Arc::new(octos_agent::SteerBuffer::default());
+            let turn_cancel = tokio_util::sync::CancellationToken::new();
+            let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+            (
+                turn_state,
+                (interrupt_tx, interrupt_rx),
+                steer_buffer,
+                turn_cancel,
+                start_tx,
+                start_rx,
+            )
+        };
+
+        let (interrupt_tx, interrupt_rx) = interrupt_rx;
+        let Some(background_work) =
+            contracts
+                .background_work
+                .admit(&peer_session_for_task, &profile_id, &turn_id, None)
+        else {
+            emit_update(
+                "staged",
+                None,
+                Some("peer background work admission declined".to_owned()),
+            );
+            return;
+        };
+
+        let (writer_tx, mut writer_rx) = mpsc::channel::<WsMessage>(WS_WRITER_CHANNEL_CAPACITY);
+        tokio::spawn(async move { while writer_rx.recv().await.is_some() {} });
+        let detached_ws = Arc::new(WsConnection::new(writer_tx));
+        let params = TurnStartParams {
+            session_id: peer_session_for_task.clone(),
+            turn_id: turn_id.clone(),
+            input: vec![InputItem::Text {
+                text: brief.clone(),
+            }],
+            media: Vec::new(),
+            topic: Some(topic.clone()),
+            rewrite_for: None,
+            reasoning_effort: None,
+            tool_context: None,
+            live_video: false,
+            origin: None,
+        };
+        let features = ConnectionUiFeatures::stdio_defaults();
+        let turn_state_for_task = turn_state.clone();
+        let state_for_task = state.clone();
+        let ledger_for_task = ledger.clone();
+        let contracts_for_task = contracts.clone();
+        let routed_profile_for_task = Some(profile_id.clone());
+        let steer_for_task = steer_buffer.clone();
+        let cancel_for_task = turn_cancel.clone();
+        let turn_id_for_notify = turn_id.clone();
+        let peer_session_for_done = peer_session_for_task.clone();
+        let originating_for_done = originating_session.clone();
+        let topic_for_done = topic.clone();
+        let slug_for_done = slug.clone();
+        let profile_for_done = profile_id.clone();
+        let brief_path_for_done = brief_path.clone();
+        let cwd_for_done = cwd.to_string_lossy().into_owned();
+        let branch_for_done = worktree_branch.clone();
+        let notify_ws_for_done = notify_ws.clone();
+        let ledger_for_done = ledger.clone();
+
+        let handle = tokio::spawn(async move {
+            if start_rx.await.is_err() {
+                return;
+            }
+            run_standalone_turn(
+                detached_ws,
+                state_for_task,
+                ledger_for_task,
+                contracts_for_task,
+                background_work,
+                features,
+                params,
+                brief,
+                None,
+                routed_profile_for_task,
+                turn_state_for_task.clone(),
+                interrupt_rx,
+                Some(steer_for_task),
+                true,
+                None,
+                None,
+                None,
+                true,
+                None,
+                None,
+                false,
+                None,
+                cancel_for_task,
+                None,
+            )
+            .await;
+            let final_status = match &*turn_state_for_task.lock().await {
+                TurnState::Terminal(TerminalReason::Completed) => "completed",
+                _ => "failed",
+            };
+            let _ = send_notification_durable(
+                &notify_ws_for_done,
+                &ledger_for_done,
+                UiNotification::PeerUpdated(PeerUpdatedEvent {
+                    session_id: originating_for_done,
+                    peer_session_id: peer_session_for_done,
+                    topic: topic_for_done,
+                    slug: slug_for_done,
+                    profile_id: profile_for_done,
+                    status: final_status.to_owned(),
+                    brief_path: brief_path_for_done,
+                    cwd: cwd_for_done,
+                    worktree_branch: branch_for_done,
+                    turn_id: Some(turn_id_for_notify),
+                    detail: None,
+                }),
+            );
+        });
+
+        {
+            let mut active = active_turns.lock().await;
+            let occupied = match active.get(&peer_session_for_task) {
+                Some(existing) => {
+                    let existing_state = existing.state.lock().await;
+                    !matches!(*existing_state, TurnState::Terminal(_))
+                }
+                None => false,
+            };
+            if occupied {
+                handle.abort();
+                emit_update("running", None, None);
+                return;
+            }
+            active.insert(
+                peer_session_for_task.clone(),
+                ActiveTurn {
+                    dispatched_prompt: None,
+                    turn_id: turn_id.clone(),
+                    profile_id: profile_id.clone(),
+                    state: turn_state,
+                    interrupt_tx,
+                    steer: Some(steer_buffer),
+                    abort: handle.abort_handle(),
+                    turn_cancel,
+                    owner: None,
+                },
+            );
+        }
+        emit_update("started", Some(turn_id), None);
+        let _ = start_tx.send(());
+    });
+
+    peer_session_id
+}
+
 /// `peer/prepare` (#1800): stage a peer-agent spin-off. Writes the durable
-/// brief and (optionally) creates a fenced worktree; the client then opens
-/// the session and starts the kickoff turn through the ordinary core
-/// methods. Pure resource staging — no session state is touched here, so a
-/// crash between prepare and open leaks at most an inert directory.
+/// brief and (optionally) creates a fenced worktree; when `auto_start` is true
+/// (non-host-owned peers), also opens and starts the peer session autonomously
+/// on the server and emits `peer/updated`.
+#[allow(clippy::too_many_arguments)]
 async fn raw_peer_prepare(
+    ws: &WsConnection,
     state: &Arc<AppState>,
+    ledger: &Arc<UiProtocolLedger>,
+    contracts: &Arc<UiProtocolContractStores>,
     request: &RpcRequest<Value>,
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
@@ -16830,6 +17333,30 @@ async fn raw_peer_prepare(
             &model_lane_keys,
         );
         let lane = read_peer_model_lane(&peers_root, &member.slug);
+        let auto_started_session = if params.auto_start == Some(true) && host_namespace.is_none() {
+            let originating = params
+                .session_id
+                .clone()
+                .unwrap_or_else(|| SessionKey::with_profile(&profile_id, "api", "peer-root"));
+            let peer_session_id = spawn_autonomous_peer_session(
+                &tokio::runtime::Handle::current(),
+                state.clone(),
+                ledger.clone(),
+                contracts.clone(),
+                Arc::new(ws.clone()),
+                originating,
+                profile_id.clone(),
+                member.slug.clone(),
+                member.topic.clone(),
+                brief.to_owned(),
+                member.brief_path.to_string_lossy().into_owned(),
+                member.cwd.clone(),
+                member.worktree_branch.clone(),
+            );
+            Some(peer_session_id)
+        } else {
+            None
+        };
         entries.push(json!({
             "slug": member.slug,
             "topic": member.topic,
@@ -16846,6 +17373,8 @@ async fn raw_peer_prepare(
             "model_note": model_note,
             "memory_namespace": host_namespace.clone(),
             "resumed": false,
+            "auto_started": auto_started_session.is_some(),
+            "peer_session_id": auto_started_session,
             // Returned ONCE, at creation: the credential for every later
             // control call on this host-owned app peer.
             "host_token": minted_token.as_ref().map(|(token, _)| token.clone()),
@@ -22146,6 +22675,15 @@ async fn handle_raw_appui_rpc_with_identity(
         APPUI_METHOD_PROFILE_LLM_SELECT => {
             raw_profile_llm_select(state, request, connection_profile_id).await
         }
+        APPUI_METHOD_PROFILE_LIST => {
+            raw_profile_list(state, request, connection_identity, connection_profile_id)
+        }
+        APPUI_METHOD_PROFILE_SET_DEFAULT => {
+            raw_profile_set_default(state, request, connection_identity, connection_profile_id)
+        }
+        APPUI_METHOD_PROFILE_DELETE => {
+            raw_profile_delete(state, request, connection_identity, connection_profile_id).await
+        }
         APPUI_METHOD_PROFILE_LLM_DELETE => {
             raw_profile_llm_delete(state, request, connection_profile_id).await
         }
@@ -22184,7 +22722,9 @@ async fn handle_raw_appui_rpc_with_identity(
             raw_snapshot_restore(state, request, connection_profile_id).await
         }
         APPUI_METHOD_PEER_PREPARE => {
-            let result = raw_peer_prepare(state, request, connection_profile_id).await;
+            let result =
+                raw_peer_prepare(ws, state, ledger, contracts, request, connection_profile_id)
+                    .await;
             if let Ok(value) = &result {
                 invalidate_bound_topics(state, value["peers"].as_array().into_iter().flatten())
                     .await;
@@ -22951,6 +23491,9 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_SESSION_STATUS_READ
             | APPUI_METHOD_SESSION_HISTORY_LIST
             | APPUI_METHOD_SESSION_HISTORY_SEARCH
+            | APPUI_METHOD_PROFILE_LIST
+            | APPUI_METHOD_PROFILE_SET_DEFAULT
+            | APPUI_METHOD_PROFILE_DELETE
             | APPUI_METHOD_PROFILE_LLM_CATALOG
             | APPUI_METHOD_PROFILE_LLM_LIST
             | APPUI_METHOD_PROFILE_LLM_UPSERT
@@ -24004,6 +24547,7 @@ fn ledger_event_matches_profile_scope(
         // unstamped rows exist), so a plain comparison is lossless.
         UiNotification::AgentUpdated(update) => update.agent.profile_id == profile_id,
         UiNotification::PeerStaged(staged) => staged.profile_id == profile_id,
+        UiNotification::PeerUpdated(updated) => updated.profile_id == profile_id,
         UiNotification::PeerClosed(closed) => closed.profile_id == profile_id,
         _ => true,
     }
@@ -26331,145 +26875,7 @@ pub(crate) fn resolve_session_profile_runtime(
     if crate::runtime::host_scope::profile().is_some_and(|id| id != candidate) {
         return None;
     }
-    let dynamic = dynamic_profile_runtime_key(state, candidate).and_then(|key| {
-        dynamic_profile_runtimes()
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&key)
-            .cloned()
-    });
-    dynamic.or_else(|| current_startup_profile_runtime(state, candidate))
-}
-
-/// Startup entries are immutable, but cease to be eligible after the first
-/// configuration commit. In particular, a failed rebuild or final-model
-/// deletion must not resurrect the old provider through a cache miss.
-fn current_startup_profile_runtime(
-    state: &AppState,
-    profile_id: &str,
-) -> Option<Arc<crate::runtime::ProfileRuntime>> {
-    if dynamic_profile_runtime_key(state, profile_id)
-        .is_some_and(|key| current_profile_runtime_generation(&key) > 0)
-    {
-        return None;
-    }
-    state.profiles.get(profile_id).cloned()
-}
-
-fn dynamic_profile_runtimes() -> &'static DynamicProfileRuntimeMap {
-    static RUNTIMES: OnceLock<DynamicProfileRuntimeMap> = OnceLock::new();
-    RUNTIMES.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
-}
-
-/// Stores of runtimes a configuration commit removed from the cache, held
-/// until a replacement takes them over. An in-flight turn's agent keeps the
-/// single-writer episode store open even after the runtime itself is gone,
-/// so the replacement must reuse these handles rather than reopen the files.
-fn retired_profile_runtimes()
--> &'static std::sync::Mutex<HashMap<String, crate::runtime::profile::RetiredProfileRuntime>> {
-    static RETIRED: OnceLock<
-        std::sync::Mutex<HashMap<String, crate::runtime::profile::RetiredProfileRuntime>>,
-    > = OnceLock::new();
-    RETIRED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn retire_profile_runtime(key: &str, runtime: &crate::runtime::ProfileRuntime) {
-    retired_profile_runtimes()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(key.to_owned(), runtime.retire());
-}
-
-fn take_retired_profile_runtime(
-    key: &str,
-) -> Option<crate::runtime::profile::RetiredProfileRuntime> {
-    retired_profile_runtimes()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(key)
-}
-
-/// Return a retiree whose replacement failed, unless a newer commit already
-/// retired another runtime under the same key.
-fn restore_retired_profile_runtime(
-    key: &str,
-    retired: crate::runtime::profile::RetiredProfileRuntime,
-) {
-    retired_profile_runtimes()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(key.to_owned())
-        .or_insert(retired);
-}
-
-fn dynamic_profile_runtime_key(state: &AppState, profile_id: &str) -> Option<String> {
-    let store = state.profile_store.as_ref()?;
-    Some(format!(
-        "{}::{profile_id}",
-        store.octos_home_dir().to_string_lossy()
-    ))
-}
-
-fn profile_bootstrap_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
-    type Locks = std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>;
-    static LOCKS: OnceLock<Locks> = OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    if let Some(lock) = locks.get(key).and_then(std::sync::Weak::upgrade) {
-        return lock;
-    }
-    let lock = Arc::new(tokio::sync::Mutex::new(()));
-    locks.insert(key.to_owned(), Arc::downgrade(&lock));
-    lock
-}
-
-/// Generation guard for the dynamic ProfileRuntime cache (#2164): the
-/// post-commit Profile LLM transition bumps the generation BEFORE dropping
-/// the cached runtime, so an in-flight bootstrap that read the PRE-commit
-/// profile file is refused at insert time and cannot repopulate the cache
-/// with a stale provider chain (mirrors `SessionRuntimeCache::generations`).
-fn profile_runtime_generations() -> &'static std::sync::RwLock<HashMap<String, u64>> {
-    static GENERATIONS: OnceLock<std::sync::RwLock<HashMap<String, u64>>> = OnceLock::new();
-    GENERATIONS.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
-}
-
-fn current_profile_runtime_generation(key: &str) -> u64 {
-    profile_runtime_generations()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(key)
-        .copied()
-        .unwrap_or(0)
-}
-
-fn bump_profile_runtime_generation(key: &str) -> u64 {
-    let mut generations = profile_runtime_generations()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let generation = generations.entry(key.to_owned()).or_insert(0);
-    *generation += 1;
-    *generation
-}
-
-/// Insert `runtime` under `key` only while `generation` is still current.
-/// Returns `false` — leaving the cache untouched — when a post-commit
-/// invalidation bumped the generation while this bootstrap was in flight.
-fn insert_profile_runtime_if_current(
-    key: &str,
-    generation: u64,
-    runtime: Arc<crate::runtime::ProfileRuntime>,
-) -> bool {
-    let mut runtimes = dynamic_profile_runtimes()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if current_profile_runtime_generation(key) != generation {
-        return false;
-    }
-    runtimes.entry(key.to_owned()).or_insert(runtime);
-    true
+    state.profiles.get(candidate)
 }
 
 /// T-0718: an EXTERNAL installer (`octos skills` runs in its own process)
@@ -26536,7 +26942,7 @@ async fn ensure_profile_runtime_skills_fresh(
 ) -> Arc<crate::runtime::ProfileRuntime> {
     // Startup-pinned profiles (no dynamic store) keep restart semantics —
     // the same answer the committed-runtime race gives them today.
-    if dynamic_profile_runtime_key(state, profile_id).is_none() {
+    if state.profile_store.is_none() {
         return runtime;
     }
     let dirs = runtime
@@ -26563,13 +26969,7 @@ async fn ensure_profile_runtime_skills_fresh(
         tracing::warn!(error = ?error, profile_id = %profile_id, "skill refresh rebuild failed");
         return runtime;
     }
-    let key = dynamic_profile_runtime_key(state, profile_id);
-    if let Some(key) = key
-        && let Some(replacement) = dynamic_profile_runtimes()
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&key)
-            .cloned()
+    if let Some(replacement) = state.profiles.live_get(profile_id)
         && !Arc::ptr_eq(&replacement, &runtime)
     {
         return replacement;
@@ -26579,7 +26979,6 @@ async fn ensure_profile_runtime_skills_fresh(
     state
         .profiles
         .get(profile_id)
-        .cloned()
         .filter(|pinned| !Arc::ptr_eq(pinned, &runtime))
         .unwrap_or(runtime)
 }
@@ -26606,28 +27005,20 @@ async fn ensure_session_profile_runtime_inner(
             ));
         }
         // Never lazily reopen an ambient profile or its custom data directory.
-        return Ok(state.profiles.get(profile_id).cloned());
+        return Ok(state.profiles.get(profile_id));
     }
     let Some(store) = state.profile_store.as_ref() else {
-        return Ok(state.profiles.get(profile_id).cloned());
-    };
-    let Some(key) = dynamic_profile_runtime_key(state, profile_id) else {
-        return Ok(None);
+        return Ok(state.profiles.get(profile_id));
     };
 
     // First-page auxiliary requests and session/open can observe the same
     // cold cache. Bootstrap only once per profile; otherwise our own parallel
     // attempt holds redb's exclusive lock and the other reports a false
     // "another process" failure (#2299). Recheck the cache under this guard.
-    let bootstrap_lock = profile_bootstrap_lock(&key);
+    let bootstrap_lock = state.profiles.bootstrap_lock(profile_id);
     let _bootstrap_guard = bootstrap_lock.lock().await;
 
-    let cached = dynamic_profile_runtimes()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key)
-        .cloned();
-    if let Some(runtime) = cached {
+    if let Some(runtime) = state.profiles.live_get(profile_id) {
         if !refresh_skills {
             return Ok(Some(runtime));
         }
@@ -26639,7 +27030,7 @@ async fn ensure_session_profile_runtime_inner(
             ensure_profile_runtime_skills_fresh(state, profile_id, runtime).await,
         ));
     }
-    if let Some(runtime) = current_startup_profile_runtime(state, profile_id) {
+    if let Some(runtime) = state.profiles.current_startup(profile_id) {
         if !refresh_skills {
             return Ok(Some(runtime));
         }
@@ -26656,7 +27047,7 @@ async fn ensure_session_profile_runtime_inner(
     // up front, verify it at insert time, and on a lost race retry once from
     // the freshly committed file.
     for attempt in 0..2 {
-        let generation = current_profile_runtime_generation(&key);
+        let generation = state.profiles.generation(profile_id);
         let profile = store.get(profile_id).map_err(|error| {
             runtime_unavailable_error(format!("failed to read profile: {error}"))
         })?;
@@ -26682,7 +27073,7 @@ async fn ensure_session_profile_runtime_inner(
         // Lazily-created profiles must honour host-level policy too — without
         // host_memory, a host opt-out of (default-on) memory refresh would not
         // bind profiles created after startup.
-        let mut retired = take_retired_profile_runtime(&key);
+        let mut retired = state.profiles.take_retired(profile_id);
         let had_retired = retired.is_some();
         // Boxed: the bootstrap future is large, and this function is awaited
         // inside many request futures that run on worker-thread stacks.
@@ -26693,16 +27084,19 @@ async fn ensure_session_profile_runtime_inner(
             crate::runtime::BootstrapRole::Serve,
             state
                 .profiles
-                .get(profile_id)
+                .startup_get(profile_id)
                 .map(|runtime| &runtime.config.plugins),
-            state.profiles.get(profile_id).map(|runtime| &runtime.voice),
+            state
+                .profiles
+                .startup_get(profile_id)
+                .map(|runtime| &runtime.voice),
             state.host_memory.as_ref(),
             &mut retired,
         ))
         .await;
         if bootstrap.is_err() {
             if let Some(retired) = retired.take() {
-                restore_retired_profile_runtime(&key, retired);
+                state.profiles.restore_retired(profile_id, retired);
             }
         }
         let runtime = bootstrap.map_err(|error| {
@@ -26726,7 +27120,10 @@ async fn ensure_session_profile_runtime_inner(
                 ))
             }
         })?;
-        if insert_profile_runtime_if_current(&key, generation, runtime.clone()) {
+        if state
+            .profiles
+            .insert_if_current(profile_id, generation, runtime.clone())
+        {
             return Ok(Some(runtime));
         }
         tracing::debug!(
@@ -26741,54 +27138,11 @@ async fn ensure_session_profile_runtime_inner(
     )))
 }
 
-/// Replace the cached runtime under `key` only while the entry is still the
-/// one `base` was read from — the skill-mutation counterpart of
-/// `insert_profile_runtime_if_current` (#2186). A cold bootstrap fills an empty
-/// slot (`or_insert`), but the rebuild's whole point is refreshing the plugin
-/// layer IN PLACE, so this replaces the existing entry. Two checks, both under
-/// the same write lock:
-///
-/// - the generation must still be `generation` — a post-commit invalidation
-///   bumps it before dropping the cache;
-/// - if an entry is cached it must BE `base` (pointer identity). The commit's
-///   bump and remove are separate lock acquisitions, so a rebuild can capture
-///   the POST-bump generation yet still read the PRE-commit entry — the
-///   generation check alone cannot catch that window, and without this the
-///   replacement (which carries base's provider chain) would overwrite the
-///   committed runtime.
-///
-/// An absent entry is only acceptable when `base` came from the startup-pinned
-/// map (`base_is_startup_pinned`) — a dynamic-map base is always re-inserted
-/// by its own bootstrap, and the only remover bumps the generation first.
-/// Returns `false` — leaving the cache untouched — when either check fails.
-fn replace_profile_runtime_if_current(
-    key: &str,
-    generation: u64,
-    base: &Arc<crate::runtime::ProfileRuntime>,
-    base_is_startup_pinned: bool,
-    runtime: Arc<crate::runtime::ProfileRuntime>,
-) -> bool {
-    let mut runtimes = dynamic_profile_runtimes()
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if current_profile_runtime_generation(key) != generation {
-        return false;
-    }
-    match runtimes.get(key) {
-        Some(cached) if !Arc::ptr_eq(cached, base) => return false,
-        Some(_) => {}
-        None if !base_is_startup_pinned => return false,
-        None => {}
-    }
-    runtimes.insert(key.to_owned(), runtime);
-    true
-}
-
 async fn rebuild_profile_runtime_after_skill_mutation(
     state: &AppState,
     profile_id: &str,
 ) -> Result<(), RpcError> {
-    // #2186: capture the key and generation BEFORE fetching the runtime. The
+    // #2186: capture the generation BEFORE fetching the runtime. The
     // replacement derives from the CURRENT cached runtime, so it carries that
     // runtime's provider chain — if a profile/llm commit lands anywhere after
     // this point (generation bump + cache drop + fresh bootstrap), the guarded
@@ -26796,28 +27150,28 @@ async fn rebuild_profile_runtime_after_skill_mutation(
     // rebuilt from the pre-commit chain. The per-profile skill mutation lock
     // held by the callers serializes rebuilds against each other, but NOT
     // against profile/llm commits, which is the race this guards.
-    let key = dynamic_profile_runtime_key(state, profile_id);
-    let generation = key.as_deref().map(current_profile_runtime_generation);
+    let generation = state.profiles.generation(profile_id);
     let Some(current) =
         ensure_session_profile_runtime_inner(state, Some(profile_id), false).await?
     else {
         return Ok(());
     };
-    let key = key.ok_or_else(|| {
-        runtime_unavailable_error("profile runtime catalog is unavailable for skill mutation")
-    })?;
-    let generation = generation.expect("generation is captured together with the key");
+    if state.profile_store.is_none() {
+        return Err(runtime_unavailable_error(
+            "profile runtime catalog is unavailable for skill mutation",
+        ));
+    }
     let base_is_startup_pinned = state
         .profiles
-        .get(profile_id)
+        .startup_get(profile_id)
         .is_some_and(|pinned| Arc::ptr_eq(pinned, &current));
     let replacement = current.rebuild_plugin_layer().await.map_err(|error| {
         runtime_unavailable_error(format!(
             "failed to rebuild profile runtime after skill mutation: {error}"
         ))
     })?;
-    if !replace_profile_runtime_if_current(
-        &key,
+    if !state.profiles.replace_if_current(
+        profile_id,
         generation,
         &current,
         base_is_startup_pinned,
@@ -29436,9 +29790,9 @@ pub(crate) fn spawn_global_master_continuation_drain(state: Arc<AppState>) {
                     );
                 }
             }
-            for (profile_id, profile_runtime) in &state.profiles {
+            for (profile_id, profile_runtime) in state.profiles.entries() {
                 let sweep_data_dir = profile_runtime.data_dir.clone();
-                default_agent_orchestrator().steer_inbox_sweep(&sweep_data_dir, profile_id);
+                default_agent_orchestrator().steer_inbox_sweep(&sweep_data_dir, &profile_id);
             }
 
             // codex P2 (reap): this loop never closes, so the per-connection
@@ -39436,7 +39790,10 @@ async fn run_standalone_turn(
         // briefly-disconnected client still opens the peer on replay.
         if peer_handoff_allowed_for_session(&session_id) {
             let peer_ws = ws.clone();
+            let peer_state = state.clone();
             let peer_ledger = ledger.clone();
+            let peer_contracts = contracts.clone();
+            let peer_runtime_handle = tokio::runtime::Handle::current();
             // #1868 Phase 1 — enroll the peer as SUPERVISED work. Peers were
             // never registered with the `TaskSupervisor` (`goal_tool.rs` had
             // zero supervisor references), so the master's task count never
@@ -39522,10 +39879,32 @@ async fn run_standalone_turn(
                             );
                         }
                     }
+                    let peer_session_id = spawn_autonomous_peer_session(
+                        &peer_runtime_handle,
+                        peer_state.clone(),
+                        peer_ledger.clone(),
+                        peer_contracts.clone(),
+                        peer_ws.clone(),
+                        event.session_id.clone(),
+                        event.profile_id.clone(),
+                        event.slug.clone(),
+                        event.topic.clone(),
+                        event.brief.clone(),
+                        event.brief_path.clone(),
+                        PathBuf::from(&event.cwd),
+                        event.worktree_branch.clone(),
+                    );
+                    let mut compat_event = event;
+                    compat_event.server_autonomous = Some(true);
+                    tracing::debug!(
+                        slug = %compat_event.slug,
+                        peer_session = %peer_session_id,
+                        "started server-autonomous peer session from peer_handoff"
+                    );
                     let _ = send_notification_durable(
                         &peer_ws,
                         &peer_ledger,
-                        UiNotification::PeerStaged(event),
+                        UiNotification::PeerStaged(compat_event),
                     );
                 },
             );
@@ -47168,6 +47547,9 @@ fn ledger_event_cursor(event: &UiProtocolLedgerEvent) -> Option<UiCursor> {
             // cwd / branch), not a replay cursor; the durable ledger cursor
             // on the surrounding LedgeredUiProtocolEvent is authoritative.
             | UiNotification::PeerStaged(_)
+            // Passive server-autonomous peer lifecycle update carries no
+            // independent replay cursor; ledger cursor is authoritative.
+            | UiNotification::PeerUpdated(_)
             // peer/closed likewise carries only teardown facts (slug / topic),
             // not a replay cursor — same authoritative-ledger-cursor rule.
             | UiNotification::PeerClosed(_)

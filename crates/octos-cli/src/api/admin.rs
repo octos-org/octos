@@ -374,6 +374,7 @@ pub async fn create_profile(
         tracing::error!(profile = %profile.id, error = %e, "failed to create profile");
         (StatusCode::BAD_REQUEST, e.to_string())
     })?;
+    state.invalidate_profile_runtime(&profile.id, false).await;
 
     tracing::info!(profile = %profile.id, name = %profile.name, "profile created");
     let status = pm.status(&profile.id).await;
@@ -469,6 +470,7 @@ pub async fn update_profile(
         tracing::error!(profile = %id, error = %e, "failed to update profile");
         (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     })?;
+    state.invalidate_profile_runtime(&id, false).await;
 
     // Update or create User entry for OTP login
     if let Some(email) = &req.email {
@@ -582,6 +584,10 @@ pub async fn delete_profile(
     if !deleted {
         return Err((StatusCode::NOT_FOUND, format!("profile '{id}' not found")));
     }
+    for sub in &subs {
+        state.invalidate_profile_runtime(&sub.id, true).await;
+    }
+    state.invalidate_profile_runtime(&id, true).await;
 
     release_deleted_profiles_keychain_items(store, profile.iter().chain(subs.iter()));
 

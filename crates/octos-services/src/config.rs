@@ -2418,9 +2418,23 @@ impl Config {
         self.resolve_api_key(provider, env_var)
     }
 
-    /// Shared resolution body: auth store → env_vars (keychain) → process
-    /// env, with the var name secret-registered first.
+    /// Shared resolution body: explicit `env_vars` (profile/config, keychain) →
+    /// global auth store (unless `bypass_auth_store`) → process env, with the
+    /// var name secret-registered first.
+    ///
+    /// Checking `self.env_vars` BEFORE the global `AuthStore` guarantees that a
+    /// tenant or profile that configured its own API key is never silently
+    /// hijacked by the host operator's `~/.config/octos/auth.json` credential.
     fn resolve_api_key(&self, provider: &str, env_var: String) -> Result<String> {
+        self.resolve_api_key_with_auth_home(provider, env_var, None)
+    }
+
+    fn resolve_api_key_with_auth_home(
+        &self,
+        provider: &str,
+        env_var: String,
+        auth_home_override: Option<&std::path::Path>,
+    ) -> Result<String> {
         // Candidate env-var names. A provider may declare sibling key vars in
         // the registry (e.g. Moonshot accepts MOONSHOT_API_KEY or KIMI_API_KEY).
         // We only expand to those siblings when the configured var is ITSELF one
@@ -2441,17 +2455,33 @@ impl Config {
         }
         octos_agent::register_secret_env_names(candidates.iter());
 
-        // Check auth store first. Auth is GLOBAL: it lives under the resolver's
-        // `auth_home` (OCTOS_CONFIG_DIR if set, else the XDG default). This is
-        // independent of `--data-dir`, so per-profile gateways keep the host's
-        // shared `octos auth login` credentials. We resolve the context with no
-        // cli_data_dir because auth_home never depends on it.
+        // 1. Explicit per-profile / per-config `env_vars` (highest precedence):
+        //    an explicit tenant or profile key MUST win over global `auth.json`
+        //    and host process env so host login tokens cannot silently hijack
+        //    tenant billing.
+        for name in &candidates {
+            if let Some(value) = self.env_vars.get(name).and_then(|value| {
+                crate::auth::keychain::resolve_value(name, value).filter(|value| !value.is_empty())
+            }) {
+                return Ok(value);
+            }
+        }
+
+        // 2. Global auth store (`auth_home/auth.json`) unless bypassed. Auth is
+        //    GLOBAL: it lives under the resolver's `auth_home` (OCTOS_CONFIG_DIR
+        //    if set, else the XDG default). This is independent of `--data-dir`,
+        //    so local profiles without explicit `env_vars` keep the host's
+        //    shared `octos auth login` credentials.
         //
-        // `bypass_auth_store` opts out (used by octos-ffi): a caller that passed
-        // an explicit key must have it win over any ambient login credential.
+        //    `bypass_auth_store` opts out (used by octos-ffi and non-main tenant
+        //    profiles): a tenant without its own key must not silently fall back
+        //    to the host operator's personal `auth.json`.
         let mut auth_store_error: Option<eyre::Report> = None;
         if !self.bypass_auth_store {
-            let auth_home = crate::config_context::resolve_config_context(None).auth_home;
+            let auth_home = match auth_home_override {
+                Some(path) => path.to_path_buf(),
+                None => crate::config_context::resolve_config_context(None).auth_home,
+            };
             match crate::auth::AuthStore::at(&auth_home) {
                 Ok(store) => {
                     if let Some(cred) = store.get(provider) {
@@ -2471,14 +2501,7 @@ impl Config {
             }
         }
 
-        for name in &candidates {
-            if let Some(value) = self.env_vars.get(name).and_then(|value| {
-                crate::auth::keychain::resolve_value(name, value).filter(|value| !value.is_empty())
-            }) {
-                return Ok(value);
-            }
-        }
-
+        // 3. Host process environment variable fallback.
         for name in &candidates {
             if let Ok(value) = std::env::var(name) {
                 if !value.is_empty() {
@@ -2634,4 +2657,73 @@ fn is_valid_model_for_provider(provider: &str, model: &str) -> bool {
 /// Detect LLM provider from model name when no explicit provider is set.
 pub fn detect_provider(model: &str) -> Option<&'static str> {
     octos_llm::registry::detect_provider(model)
+}
+
+#[cfg(test)]
+mod t17_credential_precedence_tests {
+    use super::*;
+    use crate::auth::{AuthCredential, AuthStore};
+
+    #[test]
+    fn t17_profile_env_vars_precedes_global_auth_store() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut store = AuthStore::at(tmp.path()).expect("open auth store");
+        store
+            .set(
+                "openai",
+                AuthCredential {
+                    access_token: "host-auth-store-token".to_string(),
+                    refresh_token: None,
+                    expires_at: None,
+                    provider: "openai".to_string(),
+                    auth_method: "paste_token".to_string(),
+                },
+            )
+            .expect("save auth store");
+
+        // 1. Explicit env_vars MUST beat global AuthStore even when bypass_auth_store=false.
+        let mut tenant_cfg = Config::default();
+        tenant_cfg.env_vars.insert(
+            "OPENAI_API_KEY".to_string(),
+            "tenant-explicit-key".to_string(),
+        );
+        let resolved = tenant_cfg
+            .resolve_api_key_with_auth_home(
+                "openai",
+                "OPENAI_API_KEY".to_string(),
+                Some(tmp.path()),
+            )
+            .expect("resolve tenant key");
+        assert_eq!(resolved, "tenant-explicit-key");
+
+        // 2. Without env_vars and bypass_auth_store=false, global AuthStore is used.
+        let local_cfg = Config::default();
+        let resolved_auth = local_cfg
+            .resolve_api_key_with_auth_home(
+                "openai",
+                "OPENAI_API_KEY".to_string(),
+                Some(tmp.path()),
+            )
+            .expect("resolve auth store key");
+        assert_eq!(resolved_auth, "host-auth-store-token");
+
+        // 3. With bypass_auth_store=true and a provider-specific custom key var
+        //    absent from env_vars/process env, AuthStore is skipped.
+        let mut isolated_cfg = Config {
+            bypass_auth_store: true,
+            ..Default::default()
+        };
+        isolated_cfg
+            .env_vars
+            .insert("OTHER_KEY".to_string(), "other".to_string());
+        let isolated = isolated_cfg.resolve_api_key_with_auth_home(
+            "openai",
+            "OCTOS_T17_ISOLATED_TEST_KEY".to_string(),
+            Some(tmp.path()),
+        );
+        assert!(
+            isolated.is_err(),
+            "bypass_auth_store=true must not fall back to global AuthStore"
+        );
+    }
 }
