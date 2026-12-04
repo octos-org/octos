@@ -488,6 +488,17 @@ impl CronService {
             };
             run.status = CronRunStatus::Running;
             run.turn_id = Some(turn_id.to_owned());
+            // Admission can be persisted before the delivery callback returns.
+            // A restart in that interval must consume this occurrence.
+            if run.request.is_none()
+                && run.pending.is_some()
+                && let Some(job) = store
+                    .jobs
+                    .iter_mut()
+                    .find(|job| job.id == run.job_id && job.revision == run.revision)
+            {
+                job.state.last_run_at_ms = Some(Utc::now().timestamp_millis());
+            }
             (true, true)
         })
     }
@@ -997,13 +1008,10 @@ impl CronService {
                     if !job.is_due(now) {
                         continue;
                     }
-                    let mut snapshot = job.clone();
-                    if snapshot.state.delivery_fire_at_ms.is_none() {
-                        snapshot.state.delivery_fire_at_ms = job.state.next_run_at_ms;
-                    }
-                    store.runs.push(CronRun::new(snapshot, now, None));
+                    job.state.delivery_fire_at_ms =
+                        job.state.delivery_fire_at_ms.or(job.state.next_run_at_ms);
+                    store.runs.push(CronRun::new(job.clone(), now, None));
                     job.state.next_run_at_ms = None;
-                    job.state.last_run_at_ms = Some(now);
                     changed = true;
                 }
                 let due = store
@@ -1111,17 +1119,20 @@ fn finish_attempt(
                 .into(),
             );
         }
-        stored.state.delivery_attempts = attempts;
-        stored.state.delivery_fire_at_ms = None;
-        if !retry {
-            stored.state.last_run_at_ms = Some(now);
-            stored.state.delivery_attempts = 0;
-            if job.delete_after_run || error.is_some() {
+        if error.is_some() {
+            // Older stores stamped the job at reservation, before it was accepted.
+            stored.state.last_run_at_ms = job.state.last_run_at_ms;
+            stored.state.delivery_fire_at_ms = job.state.delivery_fire_at_ms;
+            stored.state.delivery_attempts = attempts;
+            if !retry {
                 stored.enabled = false;
             }
-            if stored.enabled {
-                stored.compute_next_run(now);
+        } else {
+            stored.state.last_run_at_ms = Some(now);
+            if job.delete_after_run {
+                stored.enabled = false;
             }
+            stored.compute_next_run(now);
         }
     }
     keep_recent_runs(store, &job.id);
