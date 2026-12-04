@@ -83,6 +83,7 @@ struct ExecSession {
     output: CommandOutput,
     exit_code: Arc<Mutex<Option<i32>>>,
     exited_at: Arc<Mutex<Option<Instant>>>,
+    exit_notify: Arc<tokio::sync::Notify>,
     created_at: Instant,
     expires_at: Instant,
     pending_stdin_line: Arc<Mutex<String>>,
@@ -750,9 +751,11 @@ impl ExecCommandTool {
         let output = CommandOutput::new(&self.base_dir)?;
         let exit_code = Arc::new(Mutex::new(None));
         let exited_at = Arc::new(Mutex::new(None));
+        let exit_notify = Arc::new(tokio::sync::Notify::new());
         let stdin_slot: Arc<Mutex<Option<SessionInput>>> = Arc::new(Mutex::new(None));
         let status = exit_code.clone();
         let exited_at_watch = exited_at.clone();
+        let exit_notify_watch = exit_notify.clone();
         let stdin_watch = stdin_slot.clone();
         let evict_id = session_id.clone();
         let seconds = exec_timeout_secs(input.timeout_secs);
@@ -776,6 +779,7 @@ impl ExecCommandTool {
                 stdin_watch.lock().await.take();
                 *status.lock().await = Some(code);
                 *exited_at_watch.lock().await = Some(Instant::now());
+                exit_notify_watch.notify_waiters();
                 schedule_exited_session_eviction(evict_id);
             });
             (Some(SessionInput::Terminal(terminal.writer)), pid)
@@ -837,6 +841,7 @@ impl ExecCommandTool {
                 stdin_watch.lock().await.take();
                 *status.lock().await = Some(code);
                 *exited_at_watch.lock().await = Some(Instant::now());
+                exit_notify_watch.notify_waiters();
                 schedule_exited_session_eviction(evict_id);
             });
             (stdin, pid)
@@ -855,6 +860,7 @@ impl ExecCommandTool {
             output,
             exit_code,
             exited_at,
+            exit_notify,
             created_at,
             expires_at,
             pending_stdin_line: Arc::new(Mutex::new(String::new())),
@@ -864,17 +870,33 @@ impl ExecCommandTool {
             .lock()
             .await
             .insert(session_id.clone(), session.clone());
-        tokio::time::sleep(Duration::from_millis(
+        wait_for_yield_or_exit(
+            &session,
             input
                 .yield_time_ms
                 .unwrap_or(DEFAULT_EXEC_YIELD_MS)
                 .min(30_000),
-        ))
+        )
         .await;
         let result = exec_session_result(&session_id, &session, input.max_output_tokens).await;
         startup_guard.disarm();
         Ok(result)
     }
+}
+
+/// Wait up to `yield_ms` for output, returning immediately if the child exits
+/// before the yield window elapses so short commands never burn the full sleep.
+async fn wait_for_yield_or_exit(session: &ExecSession, yield_ms: u64) {
+    if yield_ms == 0 {
+        return;
+    }
+    let notified = session.exit_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if session.exit_code.lock().await.is_some() {
+        return;
+    }
+    let _ = timeout(Duration::from_millis(yield_ms), notified).await;
 }
 
 async fn exec_session_result(id: &str, session: &ExecSession, budget: Option<usize>) -> ToolResult {
@@ -1100,10 +1122,7 @@ impl Tool for WriteStdinTool {
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(
-            input.yield_time_ms.unwrap_or(250).min(30_000),
-        ))
-        .await;
+        wait_for_yield_or_exit(&session, input.yield_time_ms.unwrap_or(250).min(30_000)).await;
         let result =
             exec_session_result(&input.session_id, &session, input.max_output_tokens).await;
         if session.exit_code.lock().await.is_some() {
@@ -4379,5 +4398,82 @@ mod tests {
             !exec_sessions().lock().await.contains_key(&long_id),
             "expired session {long_id} should be pruned"
         );
+    }
+
+    #[tokio::test]
+    async fn should_wake_early_from_yield_time_ms_when_exec_session_exits() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let exec = ExecCommandTool::new(tmp.path(), Arc::new(NoSandbox));
+        let write_stdin =
+            WriteStdinTool::new().with_policy(Arc::new(crate::policy::AllowAllPolicy));
+        let ctx = ctx_for_tenant(tmp.path(), "tenant-wake", "sess-wake");
+
+        // 1. exec_command with a large yield_time_ms must return as soon as the command exits.
+        let t0 = Instant::now();
+        let fast = exec
+            .execute_with_context(
+                &ctx,
+                &json!({
+                    "cmd": "echo fast-exit",
+                    "yield_time_ms": 10_000,
+                    "timeout_secs": 10
+                }),
+            )
+            .await
+            .expect("fast exec");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "fast command should wake on exit instead of sleeping 10s, took {elapsed:?}"
+        );
+        let parsed: Value = serde_json::from_str(&fast.output).expect("json");
+        assert_eq!(parsed["running"], false);
+        assert_eq!(parsed["exit_code"], 0);
+        assert!(
+            parsed["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("fast-exit")
+        );
+        let fast_id = parsed["session_id"].as_str().expect("session_id");
+        exec_sessions().lock().await.remove(fast_id);
+
+        // 2. write_stdin with a large yield_time_ms must also wake as soon as the session exits.
+        let started_sh = exec
+            .execute_with_context(
+                &ctx,
+                &json!({
+                    "cmd": "sh",
+                    "yield_time_ms": 50,
+                    "timeout_secs": 10
+                }),
+            )
+            .await
+            .expect("start sh");
+        let sh_id = serde_json::from_str::<Value>(&started_sh.output).expect("json")["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_string();
+        let t1 = Instant::now();
+        let ended = write_stdin
+            .execute_with_context(
+                &ctx,
+                &json!({
+                    "session_id": sh_id,
+                    "chars": "echo bye && exit 0\n",
+                    "yield_time_ms": 10_000
+                }),
+            )
+            .await
+            .expect("write_stdin exit");
+        let elapsed_stdin = t1.elapsed();
+        assert!(
+            elapsed_stdin < Duration::from_secs(2),
+            "write_stdin should wake on exit instead of sleeping 10s, took {elapsed_stdin:?}"
+        );
+        let ended_json: Value = serde_json::from_str(&ended.output).expect("json");
+        assert_eq!(ended_json["running"], false);
+        assert_eq!(ended_json["exit_code"], 0);
+        assert!(ended_json["output"].as_str().unwrap_or("").contains("bye"));
     }
 }
