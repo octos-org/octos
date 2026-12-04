@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::router::AuthIdentity;
 use super::{AppState, ominix_runtime};
+use crate::process_manager::ProcessManager;
 use crate::profiles::{ProfileConfig, ProfileStore, UserProfile, mask_secrets};
 
 const DEFAULT_SERVE_LOG_TAIL_N: usize = 200;
@@ -51,6 +52,44 @@ pub(crate) fn validate_email(email: &str) -> Result<(), String> {
 
 const MODEL_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60 * 60 * 2);
 const MODEL_BOOTSTRAP_SPACE_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Load profile `id`, mapping a store error to 500 and absence to 404.
+fn load_profile(store: &ProfileStore, id: &str) -> Result<UserProfile, (StatusCode, String)> {
+    store
+        .get(id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))
+}
+
+impl AppState {
+    /// The profile store, or 503 "admin not configured" when the server
+    /// runs without one.
+    pub(crate) fn admin_profiles(&self) -> Result<&Arc<ProfileStore>, (StatusCode, String)> {
+        self.profile_store.as_ref().ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admin not configured".into(),
+        ))
+    }
+
+    pub(crate) fn admin_processes(&self) -> Result<&Arc<ProcessManager>, (StatusCode, String)> {
+        self.process_manager.as_ref().ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admin not configured".into(),
+        ))
+    }
+
+    pub(crate) fn profiles_or_503(&self) -> Result<&Arc<ProfileStore>, StatusCode> {
+        self.profile_store
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    pub(crate) fn processes_or_503(&self) -> Result<&Arc<ProcessManager>, StatusCode> {
+        self.process_manager
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct OminixModelBootstrapResult {
@@ -166,19 +205,11 @@ pub async fn overview(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<OverviewResponse>, (StatusCode, String)> {
     let profiles = state
-        .profile_store
-        .as_ref()
-        .ok_or((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "admin not configured".into(),
-        ))?
+        .admin_profiles()?
         .list()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let pm = state.admin_processes()?;
 
     let mut running = 0;
     let mut items = Vec::with_capacity(profiles.len());
@@ -187,12 +218,7 @@ pub async fn overview(
         if status.running {
             running += 1;
         }
-        items.push(ProfileResponse {
-            runtime: None,
-            email: None,
-            profile: mask_secrets(&p),
-            status,
-        });
+        items.push(ProfileResponse::from(mask_secrets(&p), status));
     }
 
     let total = items.len();
@@ -217,14 +243,8 @@ pub async fn list_profiles(
     State(state): State<Arc<AppState>>,
     Query(pagination): Query<PaginationParams>,
 ) -> Result<Json<Vec<ProfileResponse>>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
     let profiles = store
         .list()
@@ -241,12 +261,7 @@ pub async fn list_profiles(
     let mut items = Vec::with_capacity(page.len());
     for p in page {
         let status = pm.status(&p.id).await;
-        items.push(ProfileResponse {
-            runtime: None,
-            email: None,
-            profile: mask_secrets(&p),
-            status,
-        });
+        items.push(ProfileResponse::from(mask_secrets(&p), status));
     }
     Ok(Json(items))
 }
@@ -256,29 +271,15 @@ pub async fn get_profile(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<ProfileResponse>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
-    let profile = store
-        .get(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))?;
+    let profile = load_profile(store, &id)?;
 
     let status = pm.status(&id).await;
     Ok(Json(
-        ProfileResponse {
-            runtime: None,
-            email: None,
-            profile: mask_secrets(&profile),
-            status,
-        }
-        .with_email_lookup(state.user_store.as_deref()),
+        ProfileResponse::from(mask_secrets(&profile), status)
+            .with_email_lookup(state.user_store.as_deref()),
     ))
 }
 
@@ -327,14 +328,8 @@ pub async fn create_profile(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateProfileRequest>,
 ) -> Result<(StatusCode, Json<ProfileResponse>), (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
     // Check for duplicates
     if store
@@ -377,12 +372,7 @@ pub async fn create_profile(
 
     tracing::info!(profile = %profile.id, name = %profile.name, "profile created");
     let status = pm.status(&profile.id).await;
-    let response = ProfileResponse {
-        runtime: None,
-        email: None,
-        profile: mask_secrets(&profile),
-        status,
-    };
+    let response = ProfileResponse::from(mask_secrets(&profile), status);
     super::admin_audit::record_admin_action(
         &state,
         identity.as_ref().map(|identity| &identity.0),
@@ -406,19 +396,10 @@ pub async fn update_profile(
         tracing::warn!(profile_id = %id, error = %e, body = %body, "failed to parse profile update request");
         (StatusCode::BAD_REQUEST, format!("Invalid request body: {e}"))
     })?;
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
-    let mut profile = store
-        .get(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))?;
+    let mut profile = load_profile(store, &id)?;
     let before_profile = profile.clone();
 
     if let Some(name) = req.name {
@@ -500,12 +481,7 @@ pub async fn update_profile(
 
     tracing::info!(profile = %id, "profile updated");
     let status = pm.status(&id).await;
-    let response = ProfileResponse {
-        runtime: None,
-        email: None,
-        profile: mask_secrets(&profile),
-        status,
-    };
+    let response = ProfileResponse::from(mask_secrets(&profile), status);
     let before_summary = super::admin_audit::summary_value(&mask_secrets(&before_profile));
     let after_summary = super::admin_audit::summary_value(&response.profile);
     super::admin_audit::record_admin_action(
@@ -531,14 +507,8 @@ pub async fn delete_profile(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<ActionResponse>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
     // Load the profile before deleting so we can clean up its data directory
     let profile = store
@@ -615,19 +585,10 @@ pub async fn start_gateway(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<ActionResponse>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
-    let profile = store
-        .get(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))?;
+    let profile = load_profile(store, &id)?;
 
     // Validate LLM provider is configured (resolve inheritance for sub-accounts)
     let effective = crate::profiles::resolve_effective_profile(store, &profile)
@@ -662,10 +623,7 @@ pub async fn stop_gateway(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<ActionResponse>, (StatusCode, String)> {
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let pm = state.admin_processes()?;
 
     let stopped = pm
         .stop(&id)
@@ -692,19 +650,10 @@ pub async fn restart_gateway(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<ActionResponse>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
-    let profile = store
-        .get(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))?;
+    let profile = load_profile(store, &id)?;
 
     if let Err(e) = pm.restart(&profile).await {
         tracing::error!(profile = %id, error = %e, "admin gateway failed to restart");
@@ -723,10 +672,7 @@ pub async fn gateway_status(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<crate::process_manager::ProcessStatus>, (StatusCode, String)> {
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let pm = state.admin_processes()?;
 
     Ok(Json(pm.status(&id).await))
 }
@@ -736,10 +682,7 @@ pub async fn provider_metrics(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let pm = state.admin_processes()?;
 
     match pm.read_metrics(&id).await {
         Some(metrics) => Ok(Json(metrics)),
@@ -747,27 +690,13 @@ pub async fn provider_metrics(
     }
 }
 
-/// GET /api/admin/profiles/:id/logs — SSE log stream.
-pub async fn gateway_logs(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<
-    Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>>,
-    (StatusCode, String),
-> {
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-
-    // Get buffered history first, then subscribe for live logs.
-    let history = pm.log_history(&id).await;
-    let rx = pm.subscribe_logs(&id).await.ok_or((
-        StatusCode::NOT_FOUND,
-        format!("gateway '{id}' is not running"),
-    ))?;
-
-    // Emit history lines first, then stream live.
+/// SSE stream of a gateway's buffered log `history` followed by live lines
+/// from `rx` (lagged receivers skip ahead; the stream ends when the gateway
+/// closes its log channel).
+pub(crate) fn gateway_log_sse(
+    history: Vec<String>,
+    rx: tokio::sync::broadcast::Receiver<String>,
+) -> Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>> {
     let history_stream = futures::stream::iter(
         history
             .into_iter()
@@ -787,7 +716,28 @@ pub async fn gateway_logs(
         }
     });
 
-    Ok(Sse::new(history_stream.chain(live_stream)).keep_alive(KeepAlive::default()))
+    Sse::new(history_stream.chain(live_stream)).keep_alive(KeepAlive::default())
+}
+
+/// GET /api/admin/profiles/:id/logs — SSE log stream.
+pub async fn gateway_logs(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<
+    Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>>,
+    (StatusCode, String),
+> {
+    let pm = state.admin_processes()?;
+
+    // Get buffered history first, then subscribe for live logs.
+    let history = pm.log_history(&id).await;
+    let rx = pm.subscribe_logs(&id).await.ok_or((
+        StatusCode::NOT_FOUND,
+        format!("gateway '{id}' is not running"),
+    ))?;
+
+    // Emit history lines first, then stream live.
+    Ok(gateway_log_sse(history, rx))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -840,10 +790,7 @@ pub async fn serve_logs(
     Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>>,
     (StatusCode, String),
 > {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let filter = ServeLogFilter::from_query(&query).map_err(|error| {
         (
             StatusCode::BAD_REQUEST,
@@ -1757,14 +1704,8 @@ pub struct TestSearchResponse {
 pub async fn start_all(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<BulkActionResponse>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
     let profiles = store
         .list()
@@ -1792,10 +1733,7 @@ pub async fn start_all(
 pub async fn stop_all(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<BulkActionResponse>, (StatusCode, String)> {
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let pm = state.admin_processes()?;
 
     tracing::info!("stop-all requested");
     let count = pm.stop_all().await;
@@ -1826,14 +1764,8 @@ pub async fn list_sub_accounts(
     State(state): State<Arc<AppState>>,
     Path(parent_id): Path<String>,
 ) -> Result<Json<Vec<ProfileResponse>>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
     let subs = store
         .list_sub_accounts(&parent_id)
@@ -1842,12 +1774,7 @@ pub async fn list_sub_accounts(
     let mut items = Vec::with_capacity(subs.len());
     for s in subs {
         let status = pm.status(&s.id).await;
-        items.push(ProfileResponse {
-            runtime: None,
-            email: None,
-            profile: mask_secrets(&s),
-            status,
-        });
+        items.push(ProfileResponse::from(mask_secrets(&s), status));
     }
     Ok(Json(items))
 }
@@ -1984,14 +1911,8 @@ pub async fn create_sub_account(
     Path(parent_id): Path<String>,
     Json(req): Json<CreateSubAccountRequest>,
 ) -> Result<(StatusCode, Json<ProfileResponse>), (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
     // Validate channel credentials if any are provided
     if !req.channels.is_empty() {
@@ -2027,12 +1948,7 @@ pub async fn create_sub_account(
     let status = pm.status(&sub.id).await;
     Ok((
         StatusCode::CREATED,
-        Json(ProfileResponse {
-            runtime: None,
-            email: None,
-            profile: mask_secrets(&sub),
-            status,
-        }),
+        Json(ProfileResponse::from(mask_secrets(&sub), status)),
     ))
 }
 
@@ -2155,10 +2071,7 @@ pub async fn system_metrics(
 pub async fn operator_summary(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<super::metrics::OperatorSummary>, StatusCode> {
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let pm = state.processes_or_503()?;
 
     let mut sources = Vec::new();
     if let Some(ref handle) = state.metrics_handle {
@@ -2266,10 +2179,7 @@ const MAX_SESSIONS_PER_GATEWAY: usize = 32;
 pub async fn operator_tasks(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<super::metrics::OperatorTasksResponse>, StatusCode> {
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let pm = state.processes_or_503()?;
 
     let mut statuses = pm.all_statuses().await.into_iter().collect::<Vec<_>>();
     statuses.sort_by(|left, right| left.0.cmp(&right.0));
@@ -2542,26 +2452,13 @@ pub async fn toggle_watchdog(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MonitorToggleRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let before = state
-        .watchdog_enabled
-        .as_ref()
-        .map(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-        .unwrap_or(false);
-    if let Some(ref flag) = state.watchdog_enabled {
-        flag.store(req.enabled, std::sync::atomic::Ordering::Relaxed);
-    }
-    super::admin_audit::record_admin_action(
+    toggle_monitor_flag(
         &state,
-        identity.as_ref().map(|identity| &identity.0),
-        "monitor.watchdog.toggle",
-        "monitor.watchdog",
-        Some(serde_json::json!({ "enabled": before })),
-        Some(serde_json::json!({ "enabled": req.enabled })),
+        identity,
+        &state.watchdog_enabled,
+        "watchdog",
+        req.enabled,
     )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(
-        serde_json::json!({ "ok": true, "watchdog_enabled": req.enabled }),
-    ))
 }
 
 /// POST /api/admin/monitor/alerts — toggle alerts.
@@ -2570,25 +2467,40 @@ pub async fn toggle_alerts(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MonitorToggleRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let before = state
-        .alerts_enabled
-        .as_ref()
-        .map(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
-        .unwrap_or(false);
-    if let Some(ref flag) = state.alerts_enabled {
-        flag.store(req.enabled, std::sync::atomic::Ordering::Relaxed);
+    toggle_monitor_flag(
+        &state,
+        identity,
+        &state.alerts_enabled,
+        "alerts",
+        req.enabled,
+    )
+}
+
+/// Flip one monitor flag, audit it as `monitor.<name>.toggle`, and answer
+/// `{ok, <name>_enabled}`.
+fn toggle_monitor_flag(
+    state: &AppState,
+    identity: Option<axum::Extension<AuthIdentity>>,
+    flag: &Option<Arc<std::sync::atomic::AtomicBool>>,
+    name: &str,
+    enabled: bool,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = flag.as_ref().map(|f| f.load(Relaxed)).unwrap_or(false);
+    if let Some(flag) = flag {
+        flag.store(enabled, Relaxed);
     }
     super::admin_audit::record_admin_action(
-        &state,
+        state,
         identity.as_ref().map(|identity| &identity.0),
-        "monitor.alerts.toggle",
-        "monitor.alerts",
+        &format!("monitor.{name}.toggle"),
+        format!("monitor.{name}"),
         Some(serde_json::json!({ "enabled": before })),
-        Some(serde_json::json!({ "enabled": req.enabled })),
+        Some(serde_json::json!({ "enabled": enabled })),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(
-        serde_json::json!({ "ok": true, "alerts_enabled": req.enabled }),
+        serde_json::json!({ "ok": true, (format!("{name}_enabled")): enabled }),
     ))
 }
 
@@ -2598,15 +2510,9 @@ pub async fn update_profile_monitor(
     Path(id): Path<String>,
     Json(req): Json<ProfileMonitorUpdateRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
 
-    let mut profile = store
-        .get(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))?;
+    let mut profile = load_profile(store, &id)?;
 
     if let Some(watchdog) = req.watchdog {
         profile.config.gateway.watchdog_enabled = watchdog.as_option_bool();
@@ -2640,15 +2546,7 @@ pub async fn list_profile_skills(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &id)
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    let skills = crate::commands::skills::list_skills(&skills_dir)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(serde_json::json!({ "skills": skills })))
+    list_skills_for(state.admin_profiles()?, &id)
 }
 
 #[derive(Deserialize)]
@@ -2671,13 +2569,41 @@ pub async fn install_profile_skill(
     Path(id): Path<String>,
     Json(req): Json<InstallSkillRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &id)
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+    install_skill_for(state.admin_profiles()?, &id, req).await
+}
 
+/// DELETE /api/admin/profiles/:id/skills/:name — remove an installed skill.
+pub async fn remove_profile_skill(
+    State(state): State<Arc<AppState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<Json<ActionResponse>, (StatusCode, String)> {
+    remove_skill_for(state.admin_profiles()?, &id, name).await
+}
+
+fn profile_skills_dir(
+    store: &ProfileStore,
+    profile_id: &str,
+) -> Result<PathBuf, (StatusCode, String)> {
+    crate::commands::skills::resolve_profile_skills_dir(store, profile_id)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))
+}
+
+/// Skills installed for `profile_id` (shared by the admin and self-service routes).
+pub(crate) fn list_skills_for(
+    store: &ProfileStore,
+    profile_id: &str,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let skills = crate::commands::skills::list_skills(&profile_skills_dir(store, profile_id)?)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({ "skills": skills })))
+}
+
+pub(crate) async fn install_skill_for(
+    store: &ProfileStore,
+    profile_id: &str,
+    req: InstallSkillRequest,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let skills_dir = profile_skills_dir(store, profile_id)?;
     // install_via_git is blocking (spawns git process)
     let result = tokio::task::spawn_blocking(move || {
         crate::commands::skills::install_skill(&skills_dir, &req.repo, req.force, &req.branch)
@@ -2694,21 +2620,16 @@ pub async fn install_profile_skill(
     })))
 }
 
-/// DELETE /api/admin/profiles/:id/skills/:name — remove an installed skill.
-pub async fn remove_profile_skill(
-    State(state): State<Arc<AppState>>,
-    Path((id, name)): Path<(String, String)>,
+pub(crate) async fn remove_skill_for(
+    store: &ProfileStore,
+    profile_id: &str,
+    name: String,
 ) -> Result<Json<ActionResponse>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &id)
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-
-    // Defer to spawn_blocking so remove_skill's internal current-thread
-    // tokio runtime doesn't try to construct inside the axum runtime
-    // (mirrors install_skill).
+    let skills_dir = profile_skills_dir(store, profile_id)?;
+    // remove_skill builds its own current-thread tokio runtime via block_on
+    // to drive the optional shutdown lifecycle phase — that panics if invoked
+    // from inside the axum runtime. Defer to spawn_blocking so the new
+    // runtime constructs on a separate OS thread (mirrors install_skill).
     let name_for_remove = name.clone();
     tokio::task::spawn_blocking(move || {
         crate::commands::skills::remove_skill(&skills_dir, &name_for_remove)
@@ -2737,10 +2658,7 @@ fn models_dir() -> std::path::PathBuf {
 pub async fn list_platform_skills(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let skills_dir = store
         .octos_home_dir()
         .join(octos_agent::bootstrap::PLATFORM_SKILLS_DIR);
@@ -2835,10 +2753,7 @@ pub async fn platform_runtime_install(
 pub async fn platform_runtime_bootstrap(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let octos_home = store.octos_home_dir();
     let mut actions = Vec::new();
 
@@ -2943,10 +2858,7 @@ pub async fn install_platform_skill(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> Result<Json<ActionResponse>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let octos_home = store.octos_home_dir();
 
     if octos_agent::bootstrap::bootstrap_single_skill(octos_home, &name) {
@@ -2967,10 +2879,7 @@ pub async fn remove_platform_skill(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> Result<Json<ActionResponse>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let skills_dir = store
         .octos_home_dir()
         .join(octos_agent::bootstrap::PLATFORM_SKILLS_DIR);
@@ -3282,10 +3191,7 @@ fn human_bytes(bytes: u64) -> String {
 pub async fn platform_models_catalog(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let allowlist = octos_llm::ominix::PlatformModels::load_or_create(store.octos_home_dir())
         .map_err(|e| {
             (
@@ -3344,10 +3250,7 @@ pub async fn platform_models_download(
         .and_then(|v| v.as_str())
         .ok_or((StatusCode::BAD_REQUEST, "missing model_id".into()))?;
 
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let allowlist = octos_llm::ominix::PlatformModels::load_or_create(store.octos_home_dir())
         .map_err(|e| {
             (
@@ -3455,10 +3358,7 @@ pub async fn platform_models_remove(
 pub async fn platform_models_available(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let allowlist = octos_llm::ominix::PlatformModels::load_or_create(store.octos_home_dir())
         .map_err(|e| {
             (
@@ -3510,10 +3410,7 @@ pub async fn platform_models_enable(
         "missing role (asr, tts, etc.)".into(),
     ))?;
 
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let octos_home = store.octos_home_dir();
     let mut allowlist =
         octos_llm::ominix::PlatformModels::load_or_create(octos_home).map_err(|e| {
@@ -3561,10 +3458,7 @@ pub async fn platform_models_disable(
         .and_then(|v| v.as_str())
         .ok_or((StatusCode::BAD_REQUEST, "missing model_id".into()))?;
 
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let octos_home = store.octos_home_dir();
     let mut allowlist =
         octos_llm::ominix::PlatformModels::load_or_create(octos_home).map_err(|e| {
@@ -3756,15 +3650,9 @@ pub async fn list_sessions(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let pm = state.admin_processes()?;
     let ps = pm.profile_store();
-    let profile = ps
-        .get(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))?;
+    let profile = load_profile(ps, &id)?;
     let data_dir = ps.resolve_data_dir(&profile);
     let sessions_dir = data_dir.join("sessions");
 
@@ -3890,15 +3778,9 @@ pub async fn read_session(
     Path(id): Path<String>,
     Query(query): Query<ReadSessionQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let pm = state.admin_processes()?;
     let ps = pm.profile_store();
-    let profile = ps
-        .get(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))?;
+    let profile = load_profile(ps, &id)?;
     let data_dir = ps.resolve_data_dir(&profile);
 
     // Read session file directly (read-only, no side effects)
@@ -3967,15 +3849,9 @@ pub async fn list_cron_jobs(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let pm = state.admin_processes()?;
     let ps = pm.profile_store();
-    let profile = ps
-        .get(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))?;
+    let profile = load_profile(ps, &id)?;
     let data_dir = ps.resolve_data_dir(&profile);
     let cron_path = data_dir.join("cron.json");
 
@@ -4041,15 +3917,9 @@ pub async fn config_check(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let pm = state.admin_processes()?;
     let ps = pm.profile_store();
-    let profile = ps
-        .get(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((StatusCode::NOT_FOUND, format!("profile '{id}' not found")))?;
+    let profile = load_profile(ps, &id)?;
     let data_dir = ps.resolve_data_dir(&profile);
 
     // Check which env vars are set (names only, not values)
