@@ -98,12 +98,17 @@ pub(crate) struct ToolMedia {
 impl ToolMedia {}
 
 /// Index of the assistant row whose tool calls the transcript's trailing
-/// tool rows answer: the last assistant row carrying tool calls. Tool rows
-/// after it are the batch the model is about to see for the first time.
+/// tool rows answer. A later user or non-calling assistant closes the batch;
+/// looking backwards for any historical call would resend its images on a
+/// resumed turn even with current-batch-only media explicitly selected.
 pub(crate) fn current_batch_start(messages: &[Message]) -> Option<usize> {
-    messages.iter().rposition(|m| {
-        m.role == MessageRole::Assistant && m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
-    })
+    let boundary = messages
+        .iter()
+        .rposition(|m| !matches!(m.role, MessageRole::Tool | MessageRole::System))?;
+    let message = &messages[boundary];
+    (message.role == MessageRole::Assistant
+        && message.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()))
+    .then_some(boundary)
 }
 
 /// Whether the tool row at `idx` belongs to the current batch.
@@ -284,4 +289,67 @@ pub(crate) fn estimate_media_tokens(paths: &[String]) -> u32 {
             }
         })
         .sum()
+}
+
+#[cfg(test)]
+mod batch_boundary_tests {
+    use super::*;
+
+    fn push_image_batch(messages: &mut Vec<Message>, paths: &[&str]) {
+        let mut assistant = Message::assistant("inspect");
+        assistant.tool_calls = Some(vec![octos_core::ToolCall {
+            id: format!("call_{}", messages.len()),
+            name: "view_image".into(),
+            arguments: serde_json::json!({}),
+            metadata: None,
+        }]);
+        messages.push(assistant);
+        let mut tool = Message::tool_with_thread(
+            "ok",
+            format!("call_{}", messages.len() - 1),
+            octos_core::ThreadId("t1".into()),
+        );
+        tool.media = paths.iter().map(|p| (*p).to_string()).collect();
+        messages.push(tool);
+    }
+
+    #[test]
+    fn current_batch_only_does_not_resend_images_after_a_user_resume() {
+        let mut messages = vec![];
+        push_image_batch(&mut messages, &["source.png", "current.png"]);
+        assert_eq!(
+            for_tool_row_with_image_history(&messages, 1, false, true, false).images,
+            ["source.png", "current.png"]
+        );
+        messages.push(Message::user("Continue from the recorded findings."));
+        let shown = for_tool_row_with_image_history(&messages, 1, false, true, false);
+        assert!(shown.images.is_empty());
+        assert!(shown.note.is_some());
+        // The default retained-image mode keeps images in place for prefix caching.
+        assert_eq!(
+            for_tool_row_with_image_history(&messages, 1, false, true, true).images,
+            ["source.png", "current.png"]
+        );
+    }
+
+    #[test]
+    fn completed_assistant_closes_current_batch_but_system_note_does_not() {
+        let mut messages = vec![];
+        push_image_batch(&mut messages, &["source.png", "current.png"]);
+        let mut note = Message::assistant("Runtime guidance.");
+        note.role = MessageRole::System;
+        messages.push(note);
+        assert_eq!(
+            for_tool_row_with_image_history(&messages, 1, false, true, false)
+                .images
+                .len(),
+            2
+        );
+        messages.push(Message::assistant("Recorded the observations."));
+        assert!(
+            for_tool_row_with_image_history(&messages, 1, false, true, false)
+                .images
+                .is_empty()
+        );
+    }
 }
