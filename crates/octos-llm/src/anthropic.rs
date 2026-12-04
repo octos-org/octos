@@ -558,6 +558,14 @@ impl LlmProvider for AnthropicProvider {
             .saturating_add(REQUEST_ENVELOPE_OVERHEAD)
     }
 
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.output_probe.cached()
+    }
+
+    async fn ensure_ready(&self) {
+        self.probe_output_limits_once().await;
+    }
+
     fn model_id(&self) -> &str {
         &self.model
     }

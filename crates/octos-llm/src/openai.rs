@@ -1327,6 +1327,14 @@ impl LlmProvider for OpenAIProvider {
         Ok(Box::pin(event_stream))
     }
 
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.output_probe.cached()
+    }
+
+    async fn ensure_ready(&self) {
+        self.probe_output_limits_once().await;
+    }
+
     fn accepts_image_input(&self) -> bool {
         !self.hints.lacks_vision
     }

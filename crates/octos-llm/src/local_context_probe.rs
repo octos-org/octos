@@ -735,6 +735,14 @@ impl LlmProvider for LocalContextProbe {
         self.inner.context_window()
     }
 
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        let (inner_window, inner_output) = self.inner.probed_model_limits();
+        (
+            self.window.get().copied().flatten().or(inner_window),
+            inner_output,
+        )
+    }
+
     fn max_output_tokens(&self) -> u32 {
         self.inner.max_output_tokens()
     }

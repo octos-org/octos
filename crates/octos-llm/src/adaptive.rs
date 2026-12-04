@@ -1714,7 +1714,7 @@ impl AdaptiveRouter {
                         if v > 0 {
                             v
                         } else {
-                            crate::context::context_window_tokens(s.provider.model_id()) as u64
+                            u64::from(s.provider.context_window())
                         }
                     },
                     max_output: {
@@ -1722,11 +1722,9 @@ impl AdaptiveRouter {
                         if v > 0 {
                             v
                         } else {
-                            crate::context::native_output_limits(
-                                s.provider.provider_name(),
-                                s.provider.model_id(),
-                            )
-                            .map_or(0, |(_, output)| u64::from(output))
+                            s.provider
+                                .resolved_output_limits()
+                                .map_or(0, |(_, output)| u64::from(output))
                         }
                     },
                 }

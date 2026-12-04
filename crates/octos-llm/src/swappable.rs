@@ -121,6 +121,14 @@ impl LlmProvider for SwappableProvider {
             .context_window()
     }
 
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .provider
+            .probed_model_limits()
+    }
+
     fn max_output_tokens(&self) -> u32 {
         self.state
             .read()

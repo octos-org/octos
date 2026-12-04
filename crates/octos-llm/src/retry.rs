@@ -471,6 +471,10 @@ impl LlmProvider for RetryProvider {
         self.inner.estimate_request_tokens(messages, tools)
     }
 
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.inner.probed_model_limits()
+    }
+
     fn max_output_tokens(&self) -> u32 {
         self.inner.max_output_tokens()
     }
