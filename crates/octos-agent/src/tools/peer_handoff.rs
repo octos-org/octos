@@ -301,11 +301,7 @@ impl Tool for PeerHandoffTool {
                     );
                     output.push_str(note);
                 }
-                Ok(ToolResult {
-                    output,
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(output))
             }
             Err(err) => Ok(failure(err)),
         }

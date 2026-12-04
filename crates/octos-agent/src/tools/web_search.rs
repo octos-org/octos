@@ -433,11 +433,7 @@ impl FreeTierAnswer {
                 "Note: news.google.com links are redirects whose robots.txt disallows automated fetching; cite them as headlines (publisher and date above) rather than fetching them.\n",
             );
         }
-        ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        }
+        ToolResult::ok(output)
     }
 }
 
@@ -998,11 +994,7 @@ impl Tool for WebSearchTool {
         for note in &free_notes {
             output.push_str(&format!("Note: {note}\n"));
         }
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 
@@ -1515,11 +1507,7 @@ impl WebSearchTool {
             output.push_str(&format!("{}. {title}\n   {url}\n   {snippet}\n\n", i + 1));
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     /// Bing in headless Chrome as search hits (for merging with the free
@@ -1592,11 +1580,7 @@ impl WebSearchTool {
         let results = match self.bing_results(query, count, bound, executable).await {
             Ok(r) => r,
             Err(output) => {
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         };
         if results.is_empty() {
@@ -1610,11 +1594,7 @@ impl WebSearchTool {
             }
             output.push('\n');
         }
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     /// Bing's results page rendered in headless Chrome, as
@@ -1964,9 +1944,5 @@ fn format_keenable_results(query: &str, response: KeenableResponse) -> ToolResul
         }
         output.push('\n');
     }
-    ToolResult {
-        output,
-        success: true,
-        ..Default::default()
-    }
+    ToolResult::ok(output)
 }

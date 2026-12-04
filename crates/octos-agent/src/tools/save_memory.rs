@@ -128,10 +128,6 @@ impl Tool for SaveMemoryTool {
             format!("Memory entity '{slug}' created.")
         };
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }

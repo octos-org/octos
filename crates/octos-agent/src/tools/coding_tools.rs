@@ -409,11 +409,7 @@ impl Tool for ExecCommandTool {
         ) {
             Ok(cwd) => cwd,
             Err(output) => {
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         };
         if let Some(result) = request_command_approval(
@@ -2090,11 +2086,7 @@ impl Tool for BashTool {
         ) {
             Ok(cwd) => cwd,
             Err(output) => {
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         };
 

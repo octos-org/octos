@@ -202,11 +202,7 @@ impl Tool for WebFetchTool {
         output.push_str(&format!("Length: {} chars\n\n", content.len()));
         output.push_str(&content);
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 

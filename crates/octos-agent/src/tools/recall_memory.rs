@@ -247,11 +247,7 @@ impl Tool for RecallMemoryTool {
                         );
                         output.push('_');
                     }
-                    return Ok(ToolResult {
-                        output,
-                        success: true,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::ok(output));
                 }
                 best
             }
@@ -292,11 +288,7 @@ impl Tool for RecallMemoryTool {
             } else {
                 render_registry_page(&full, input.page.unwrap_or(0))
             };
-            return Ok(ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(output));
         }
 
         let slug = to_slug(&name);
