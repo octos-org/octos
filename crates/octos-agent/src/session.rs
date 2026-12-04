@@ -95,8 +95,4 @@ impl SessionUsage {
         *self.tool_calls.entry(tool_name.to_string()).or_insert(0) += 1;
     }
 
-    /// Record a tool round (one batch of parallel tool calls).
-    pub(crate) fn record_tool_round(&mut self) {
-        self.tool_rounds += 1;
-    }
 }
