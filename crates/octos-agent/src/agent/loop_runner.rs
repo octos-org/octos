@@ -1002,19 +1002,7 @@ impl Agent {
                 // execution.rs so conversation + task loops compose the same
                 // prompt. This is where realtime sensor summary gets appended
                 // once per turn (bounded by `sensor_budget_tokens`).
-                let mut messages = vec![Message {
-                    role: MessageRole::System,
-                    content: super::execution::compose_system_prompt(self),
-                    media: vec![],
-                    tool_calls: None,
-                    tool_call_id: None,
-                    reasoning_content: None,
-                    client_message_id: None,
-                    thread_id: None,
-                    timestamp: chrono::Utc::now(),
-                    source: None,
-                    participant: None,
-                }];
+                let mut messages = vec![Message::system(super::execution::compose_system_prompt(self))];
 
                 // #1587: session-start conversational episodic recall.
                 // Recall on an EMPTY-history turn — normally the first turn
@@ -1247,21 +1235,9 @@ impl Agent {
                                 }
                                 messages.insert(
                                     1,
-                                    Message {
-                                        role: MessageRole::System,
-                                        content: format!(
+                                    Message::system(format!(
                                             "[UserPromptSubmit hook context]\n{trimmed}"
-                                        ),
-                                        media: vec![],
-                                        tool_calls: None,
-                                        tool_call_id: None,
-                                        reasoning_content: None,
-                                        client_message_id: None,
-                                        thread_id: None,
-                                        timestamp: chrono::Utc::now(),
-                                        source: None,
-                                        participant: None,
-                                    },
+                                        )),
                                 );
                             }
                         }
@@ -4385,19 +4361,7 @@ fn inject_loop_detected_synthetic_results_with_log(
 
     for (idx, tc) in sanitized_response.tool_calls.iter().enumerate() {
         let body = if idx == 0 { &primary_body } else { stub_body };
-        let tool_msg = Message {
-            role: MessageRole::Tool,
-            content: body.to_string(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tc.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        };
+        let tool_msg = super::tool_message(tc.id.clone(), body.to_string());
         messages.push(tool_msg.clone());
         rows_for_log.push(tool_msg);
     }

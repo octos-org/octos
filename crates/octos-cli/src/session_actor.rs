@@ -4880,32 +4880,9 @@ pub(crate) fn format_failover_push(event: &FailoverEvent) -> String {
     )
 }
 
-fn master_continuation_reason_name(reason: &MasterContinuationReason) -> &str {
-    match reason {
-        MasterContinuationReason::ChildCompleted => "child_completed",
-        MasterContinuationReason::ScatterJoinComplete => "scatter_join_complete",
-        MasterContinuationReason::LoopFire => "loop_fire",
-        MasterContinuationReason::GoalContinue => "goal_continue",
-        MasterContinuationReason::GoalWrapUp => "goal_wrap_up",
-        MasterContinuationReason::External(_) => "external",
-    }
-}
-
-/// Canonicalized (codex HIGH): delegate to the single renderer in
-/// [`crate::autonomy::agent_orchestrator::master_continuation_prompt`] so both
-/// continuation-render paths — the AppUI / WS path and this SessionActor
-/// gateway path — emit byte-identical prompts.
-///
-/// This SessionActor copy had drifted from the canonical renderer: its
-/// `GoalContinue` arm lacked the richer goal steering (Fidelity / Completion
-/// audit / tangent-pollution guard) AND rendered the raw, unescaped objective
-/// through the generic metadata list — an objective-injection gap the
-/// canonical renderer closes by escaping and fencing the objective and
-/// dropping it from the raw metadata. Forwarding eliminates the drift and
-/// prevents it from recurring (the two renderers can no longer diverge).
-fn master_continuation_prompt(continuation: &QueuedMasterContinuation) -> String {
-    crate::autonomy::agent_orchestrator::master_continuation_prompt(continuation)
-}
+use crate::autonomy::agent_orchestrator::{
+    master_continuation_prompt, master_continuation_reason_name,
+};
 
 // ── SessionActor ────────────────────────────────────────────────────────────
 
