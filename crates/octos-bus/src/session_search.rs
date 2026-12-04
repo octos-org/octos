@@ -36,10 +36,7 @@ fn header(file: &File) -> Result<SessionMeta> {
 fn paths(root: &Path, key: &SessionKey) -> [PathBuf; 2] {
     [
         SessionManager::session_path_static(&root.join("sessions"), key),
-        root.join("users")
-            .join(encode_path_component(key.base_key()))
-            .join("sessions")
-            .join(SessionHandle::topic_filename(key)),
+        per_user_session_path(root, key),
     ]
 }
 

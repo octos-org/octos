@@ -307,6 +307,7 @@ fn stdio_config(
         oauth: false,
         scopes,
         concurrency_class: Some(concurrency.unwrap_or_else(|| "exclusive".into())),
+        text_elicitation: None,
     })
 }
 
@@ -335,6 +336,7 @@ fn http_config(
         oauth,
         scopes,
         concurrency_class: concurrency,
+        text_elicitation: None,
     })
 }
 

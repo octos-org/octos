@@ -22,8 +22,7 @@ impl octos_llm::LlmProvider for ScriptedLlm {
         let prompt = messages
             .iter()
             .rfind(|m| m.role == MessageRole::User)
-            .map(|m| m.content.clone())
-            .unwrap_or_default();
+            .map_or_else(String::new, |m| m.content.clone());
         self.prompts.lock().unwrap().push(prompt.clone());
         if prompt.contains("hold") {
             self.release.acquire().await.unwrap().forget();
@@ -103,6 +102,7 @@ impl ExternalTurns {
             session_id: chat.session_id().clone(),
             turn_id: turn,
             features: ExternalTurns::ui_features(),
+            mcp_text: None,
         };
         let request = ToolApprovalRequest {
             tool_id: "fixture".into(),
