@@ -113,6 +113,7 @@ impl ModelHints {
             || m.starts_with("gpt-6")
             || m.contains("kimi-k2")
             || m.contains("kimi-k3")
+            || m.contains("minimax-m4")
             || m == "k3"
             // Kimi Code context-window variants (`k3-256k`) share the
             // temperature restriction; dash-prefix only, so an unrelated
@@ -173,6 +174,10 @@ impl ModelHints {
             // already pin temperature above; they must get the graded style
             // too or `/thinking` is a no-op.)
             ReasoningStyle::EffortLowHighMax
+        } else if m.contains("minimax-m4") {
+            // MiniMax-M4 has always-on adaptive reasoning (low|medium|high|xhigh|max,
+            // default max) and rejects reasoning_effort:"none" with HTTP 400.
+            ReasoningStyle::EffortAlwaysOn
         } else if m.contains("glm-4.5")
             || m.contains("glm-4.6")
             || m.contains("glm-5")
@@ -238,6 +243,10 @@ pub enum ReasoningStyle {
     /// `"max"` (NOT clamped to "high" like the Effort style). No effort configured
     /// ⇒ nothing emitted (K3 still thinks — its server-side `max` default).
     EffortLowHighMax,
+    /// Top-level `reasoning_effort: "low"|"medium"|"high"|"max"` where reasoning
+    /// is always on and `"none"` is rejected — MiniMax M4. `Disabled` omits the
+    /// field rather than sending `"none"`.
+    EffortAlwaysOn,
     /// Binary `thinking: {"type": "enabled"}` toggle with NO `reasoning_effort` —
     /// GLM-4.5+/5.x (Zhipu / Z.ai), which control thinking via enable/disable and
     /// do not accept graded effort. Any configured effort level ENABLES thinking;
@@ -773,11 +782,13 @@ impl OpenAIProvider {
                             ReasoningStyle::ThinkingToggle
                             | ReasoningStyle::EffortAndThinkingToggle,
                         ) => (None, Some(disabled())),
-                        // Kimi K3 has no documented off value. Omitting the
-                        // control preserves the provider default.
+                        // Kimi K3 and MiniMax M4 have no off value (reject `"none"`).
+                        // Omitting the control preserves the provider default.
                         (
                             RE::Disabled,
-                            ReasoningStyle::EffortLowHighMax | ReasoningStyle::EffortMaxOnly,
+                            ReasoningStyle::EffortLowHighMax
+                            | ReasoningStyle::EffortAlwaysOn
+                            | ReasoningStyle::EffortMaxOnly,
                         ) => (None, None),
                         // Standard and generic OpenAI-compatible endpoints use
                         // reasoning_effort:"none" to disable reasoning.
@@ -793,6 +804,17 @@ impl OpenAIProvider {
                                 RE::Disabled => unreachable!(),
                                 RE::Low => "low",
                                 RE::Medium | RE::High => "high",
+                                RE::Max => "max",
+                            };
+                            (Some(e), None)
+                        }
+                        // MiniMax M4: low|medium|high|max (thinking always on).
+                        (_, ReasoningStyle::EffortAlwaysOn) => {
+                            let e = match effort {
+                                RE::Disabled => unreachable!(),
+                                RE::Low => "low",
+                                RE::Medium => "medium",
+                                RE::High => "high",
                                 RE::Max => "max",
                             };
                             (Some(e), None)
@@ -1956,6 +1978,50 @@ mod gpt6_model_hints_tests {
     }
 
     #[test]
+    fn minimax_m4_and_kimi_k3_1_pro_hints_protect_always_on_reasoning() {
+        let m4 = ModelHints::detect("MiniMax-M4");
+        assert!(m4.fixed_temperature);
+        assert_eq!(m4.reasoning_style, ReasoningStyle::EffortAlwaysOn);
+
+        let k31 = ModelHints::detect("kimi-k3.1-pro");
+        assert!(k31.fixed_temperature);
+        assert_eq!(k31.reasoning_style, ReasoningStyle::EffortLowHighMax);
+
+        let messages = [Message::user("hi")];
+        let disabled = ChatConfig {
+            reasoning_effort: Some(crate::config::ReasoningEffort::Disabled),
+            ..Default::default()
+        };
+        let medium = ChatConfig {
+            reasoning_effort: Some(crate::config::ReasoningEffort::Medium),
+            ..Default::default()
+        };
+
+        let m4_provider = OpenAIProvider::new("test", "MiniMax-M4").with_provider_label("minimax");
+        let m4_disabled =
+            serde_json::to_value(m4_provider.build_request(&messages, &[], &disabled, false))
+                .unwrap();
+        assert!(m4_disabled.get("reasoning_effort").is_none());
+        assert!(m4_disabled.get("temperature").is_none());
+        let m4_medium =
+            serde_json::to_value(m4_provider.build_request(&messages, &[], &medium, false))
+                .unwrap();
+        assert_eq!(m4_medium["reasoning_effort"], "medium");
+
+        let k31_provider =
+            OpenAIProvider::new("test", "kimi-k3.1-pro").with_provider_label("moonshot");
+        let k31_disabled =
+            serde_json::to_value(k31_provider.build_request(&messages, &[], &disabled, false))
+                .unwrap();
+        assert!(k31_disabled.get("reasoning_effort").is_none());
+        assert!(k31_disabled.get("temperature").is_none());
+        let k31_medium =
+            serde_json::to_value(k31_provider.build_request(&messages, &[], &medium, false))
+                .unwrap();
+        assert_eq!(k31_medium["reasoning_effort"], "high");
+    }
+
+    #[test]
     fn output_budget_uses_serving_model_on_the_wire() {
         let messages = [Message::user("hello")];
         for (family, model, field, limit) in [
@@ -1967,6 +2033,9 @@ mod gpt6_model_hints_tests {
                 393216,
             ),
             ("openai", "gpt-5", "max_completion_tokens", 128000),
+            ("minimax", "MiniMax-M4", "max_tokens", 131072),
+            ("moonshot", "kimi-k3.1-pro", "max_tokens", 131072),
+            ("orcarouter", "kimi/kimi-k3.1-pro", "max_tokens", 943718),
         ] {
             let provider = OpenAIProvider::new("test", model).with_provider_label(family);
             for (override_limit, expected) in

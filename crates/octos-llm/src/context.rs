@@ -155,6 +155,7 @@ pub fn context_window_tokens(model_id: &str) -> u32 {
     if m.contains("deepseek-v4")
         || is_deepseek_flash(&m)
         || m.contains("minimax-m3")
+        || m.contains("minimax-m4")
         || m.contains("kimi-k3")
         || m == "k3"
         || m.starts_with("kimi-for-coding")
@@ -181,9 +182,9 @@ pub fn max_output_tokens(model_id: &str) -> u32 {
         393_216
     } else if m.contains("deepseek-v4") {
         384_000
-    } else if m.contains("minimax-m3") || m.contains("kimi-k3") {
-        // kimi-k3 default max completion is 131072 (settable up to 1M);
-        // must win over the broader "kimi" branch below.
+    } else if m.contains("minimax-m4") || m.contains("minimax-m3") || m.contains("kimi-k3") {
+        // kimi-k3 / kimi-k3.1-pro and MiniMax M3/M4 default max completion is 131072;
+        // must win over the broader "kimi" / "minimax" branches below.
         131_072
     } else if m.contains("kimi") || m.contains("qwen") || m.contains("gemini") {
         65_535

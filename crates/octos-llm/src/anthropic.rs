@@ -698,6 +698,9 @@ fn model_uses_adaptive_thinking(model: &str) -> bool {
         .unwrap_or(model)
         .trim()
         .to_ascii_lowercase();
+    if leaf.starts_with("minimax-m4") {
+        return true;
+    }
     let Some(rest) = leaf.strip_prefix("claude-") else {
         return false;
     };
