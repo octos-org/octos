@@ -9,12 +9,17 @@ use super::{BLOCKED_ENV_VARS, DockerConfig, MountMode, Sandbox};
 /// Bind mount sources that could lead to container escape or host compromise.
 const BLOCKED_DOCKER_BIND_SOURCES: &[&str] = &[
     "/var/run/docker.sock",
+    "/var/run",
     "docker.sock",
     "/etc",
     "/proc",
     "/sys",
     "/dev",
 ];
+
+/// Default container resource limits applied when `DockerConfig` leaves them unset.
+const DEFAULT_DOCKER_MEMORY_LIMIT: &str = "2g";
+const DEFAULT_DOCKER_PIDS_LIMIT: u32 = 256;
 
 /// A UNC tail (`server\share[\…]`) with both components present.
 fn valid_unc(unc: &str) -> bool {
@@ -111,15 +116,78 @@ fn bind_dest<'a>(source: &'a str, suffix: &'a str) -> &'a str {
         .unwrap_or(source)
 }
 
-/// Check if a bind mount source is dangerous.
-pub(crate) fn is_blocked_bind_source(source: &str) -> bool {
-    let normalized = source.trim_end_matches('/');
+fn normalize_lexical_posix_path(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let is_abs = raw.starts_with('/');
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if is_abs {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else {
+        parts.join("/")
+    }
+}
+
+fn normalized_bind_is_blocked(normalized: &str) -> bool {
+    if normalized == "/" || normalized == "/run" {
+        return true;
+    }
     BLOCKED_DOCKER_BIND_SOURCES.iter().any(|blocked| {
         normalized == *blocked
             || normalized.ends_with("/docker.sock")
             || (normalized.starts_with(blocked)
                 && normalized.as_bytes().get(blocked.len()) == Some(&b'/'))
     })
+}
+
+/// Check if a bind mount source is dangerous (including `/`, `/var/run`,
+/// lexical `..` traversals, and existing host symlinks to blocked trees).
+pub(crate) fn is_blocked_bind_source(source: &str) -> bool {
+    let lexical = normalize_lexical_posix_path(source);
+    if normalized_bind_is_blocked(&lexical) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(source) {
+        let canon_str = normalize_lexical_posix_path(&canon.to_string_lossy());
+        if normalized_bind_is_blocked(&canon_str) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve a safe non-root `uid:gid` for `--user` on Unix (preferring the
+/// workspace owner when non-root so mounted workspace writes keep host
+/// ownership, falling back to `65534:65534` `nobody`).
+fn container_non_root_user(cwd: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(cwd) {
+            let uid = meta.uid();
+            let gid = meta.gid();
+            if uid != 0 {
+                return format!("{uid}:{gid}");
+            }
+        }
+    }
+    let _ = cwd;
+    "65534:65534".to_string()
 }
 
 /// Docker container sandbox.
@@ -299,23 +367,29 @@ impl DockerSandbox {
         let mut hidden_mounts: Vec<(std::path::PathBuf, String)> = Vec::new();
         cmd.arg("run").arg("--rm");
 
-        // Resource limits
+        // Resource limits (enforce sensible defaults when unset)
         if let Some(ref cpu) = self.config.cpu_limit {
             cmd.arg("--cpus").arg(cpu);
         }
-        if let Some(ref mem) = self.config.memory_limit {
-            cmd.arg("--memory").arg(mem);
-        }
-        if let Some(pids) = self.config.pids_limit {
-            cmd.arg("--pids-limit").arg(pids.to_string());
-        }
+        let mem = self
+            .config
+            .memory_limit
+            .as_deref()
+            .unwrap_or(DEFAULT_DOCKER_MEMORY_LIMIT);
+        cmd.arg("--memory").arg(mem);
+        let pids = self.config.pids_limit.unwrap_or(DEFAULT_DOCKER_PIDS_LIMIT);
+        cmd.arg("--pids-limit").arg(pids.to_string());
 
         // Network
         if !self.allow_network {
             cmd.arg("--network").arg("none");
         }
 
-        // Security hardening
+        // Security hardening: read-only rootfs (with writable /tmp tmpfs),
+        // non-root user, no-new-privileges, and all capabilities dropped.
+        cmd.arg("--read-only");
+        cmd.arg("--tmpfs").arg("/tmp:rw,nosuid,nodev");
+        cmd.arg("--user").arg(container_non_root_user(cwd));
         cmd.arg("--security-opt").arg("no-new-privileges");
         cmd.arg("--cap-drop").arg("ALL");
 
@@ -460,4 +534,66 @@ fn cache_mount_refusal() -> Command {
     cmd.arg("-c")
         .arg("echo 'sandbox error: build-cache target cannot be mounted' >&2; exit 1");
     cmd
+}
+
+#[cfg(test)]
+mod t13_docker_tests {
+    use super::*;
+
+    #[test]
+    fn t13_docker_blocks_root_var_run_traversal_and_sets_hardening_flags() {
+        assert!(is_blocked_bind_source("/"), "root '/' must be blocked");
+        assert!(is_blocked_bind_source("///"), "root '///' must be blocked");
+        assert!(
+            is_blocked_bind_source("/var/run"),
+            "'/var/run' must be blocked"
+        );
+        assert!(
+            is_blocked_bind_source("/tmp/.."),
+            "traversal '/tmp/..' resolving to '/' must be blocked"
+        );
+        assert!(
+            is_blocked_bind_source("/tmp/../etc"),
+            "traversal '/tmp/../etc' resolving to '/etc' must be blocked"
+        );
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join("etc-link");
+            std::os::unix::fs::symlink("/etc", &link).unwrap();
+            assert!(
+                is_blocked_bind_source(&link.to_string_lossy()),
+                "symlink pointing to /etc must be blocked"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sb = DockerSandbox {
+            config: DockerConfig::default(),
+            allow_network: false,
+            hidden_folders: None,
+        };
+        let cmd = sb.wrap_command("true", dir.path());
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|a| a == "--read-only"),
+            "missing --read-only: {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "--user"),
+            "missing --user: {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "--pids-limit"),
+            "missing default --pids-limit: {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "--memory"),
+            "missing default --memory: {args:?}"
+        );
+    }
 }

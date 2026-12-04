@@ -419,9 +419,32 @@ impl Sandbox for MacosSandbox {
             _ => None,
         };
 
-        // Build file-read rules: global if no read_allow_paths, restricted otherwise
+        // Build file-read rules: global if no read_allow_paths, restricted otherwise.
+        // In the legacy global-read profile, keep the `(allow file-read*)` line
+        // and layer explicit last-match-wins denies over sensitive credential
+        // directories under $HOME unless the workspace itself resides there.
         let read_rules = if self.read_allow_paths.is_empty() && !self.strict_read_paths {
-            "(allow file-read*)".to_string()
+            let mut rules = vec!["(allow file-read*)".to_string()];
+            if let Some(home) = dirs::home_dir() {
+                let real_cwd_path = Path::new(&real_cwd);
+                for rel in [".ssh", ".aws", ".octos", ".gnupg", ".kube"] {
+                    let sensitive = home.join(rel);
+                    let raw_str = sensitive.to_string_lossy().to_string();
+                    if !has_sbpl_metachars(&raw_str) && !real_cwd_path.starts_with(&sensitive) {
+                        rules.push(format!("(deny file-read* (subpath \"{raw_str}\"))"));
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(&sensitive) {
+                        let canon_str = canon.to_string_lossy().to_string();
+                        if canon_str != raw_str
+                            && !has_sbpl_metachars(&canon_str)
+                            && !real_cwd_path.starts_with(&canon)
+                        {
+                            rules.push(format!("(deny file-read* (subpath \"{canon_str}\"))"));
+                        }
+                    }
+                }
+            }
+            rules.join("\n")
         } else {
             let mut rules = Vec::new();
             // dyld needs to stat "/" during process startup (macOS Sequoia+).
@@ -703,7 +726,7 @@ impl Sandbox for MacosSandbox {
 (allow mach-lookup)
 (allow mach-register)
 (allow ipc-posix*)
-(allow signal)
+(allow signal (target self))
 (allow file-ioctl)
 {read_rules}
 (allow file-write* (literal "/dev/null"))
@@ -789,5 +812,30 @@ mod tests {
 
         let explicit = sbpl_profile(&["/usr"], false, cwd);
         assert!(!bare_global(&explicit));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn t13_macos_restricts_signal_and_denies_sensitive_home_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = sbpl_profile(&[], false, temp.path());
+        assert!(
+            legacy.contains("(allow signal (target self))"),
+            "expected scoped signal rule: {legacy}"
+        );
+        assert!(
+            !legacy.lines().any(|line| line.trim() == "(allow signal)"),
+            "unrestricted (allow signal) must not appear"
+        );
+        if let Some(home) = dirs::home_dir() {
+            for rel in [".ssh", ".aws", ".octos"] {
+                let target = home.join(rel);
+                let expected = format!("(deny file-read* (subpath \"{}\"))", target.display());
+                assert!(
+                    legacy.contains(&expected),
+                    "expected deny rule {expected} in legacy profile:\n{legacy}"
+                );
+            }
+        }
     }
 }

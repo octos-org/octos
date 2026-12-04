@@ -66,9 +66,16 @@ impl BrowserSession {
                 .arg("--disable-extensions")
                 .arg("--disable-background-networking")
         };
-        // Sanitize environment: set blocked vars to empty string
+        // Sanitize environment: clear injection vars and inherited secret env vars.
         for var in BLOCKED_ENV_VARS {
             builder = builder.env(*var, "");
+        }
+        for (name, _) in std::env::vars() {
+            if octos_core::is_secret_env_name(&name)
+                || octos_core::is_registered_secret_env_name(&name)
+            {
+                builder = builder.env(name, "");
+            }
         }
 
         let config = builder
@@ -694,11 +701,7 @@ impl BrowserTool {
                         let mut summaries = Vec::new();
                         for (i, el) in elements.iter().take(50).enumerate() {
                             let text = el.inner_text().await.ok().flatten().unwrap_or_default();
-                            let truncated = if text.len() > 200 {
-                                format!("{}...", &text[..200])
-                            } else {
-                                text
-                            };
+                            let truncated = truncate_browser_element_text(text);
                             summaries.push(format!("[{i}] {truncated}"));
                         }
                         let mut output = format!("Found {count} elements matching '{selector}':\n");
@@ -777,5 +780,25 @@ impl BrowserTool {
             // VALID_ACTIONS check above ensures we never reach here
             _ => unreachable!(),
         }
+    }
+}
+
+fn truncate_browser_element_text(mut text: String) -> String {
+    octos_core::truncate_utf8(&mut text, 200, "...");
+    text
+}
+
+#[cfg(test)]
+mod t13_browser_tests {
+    use super::*;
+
+    #[test]
+    fn t13_browser_element_text_truncation_handles_multibyte_cjk_without_panic() {
+        // 100 three-byte CJK chars = 300 bytes; byte offset 200 lands mid-char.
+        let cjk = "中".repeat(100);
+        let truncated = truncate_browser_element_text(cjk);
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.len() <= 203);
+        assert!(truncated.starts_with("中"));
     }
 }

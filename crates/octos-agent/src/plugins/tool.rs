@@ -2749,14 +2749,19 @@ impl Tool for PluginTool {
         let stderr_ctx = ctx.clone();
         let plugin_name_for_reader = self.plugin_name.clone();
         let stderr_task = tokio::spawn(async move {
-            // R-23: retained stderr is capped (progress lines are still
-            // dispatched live regardless); the cap only bounds what is kept
-            // for error reporting.
+            // R-23: retained stderr is capped AND each single line read is
+            // bounded to `MAX_PLUGIN_STDERR_LINE_BYTES` so a newline-free
+            // stderr flood cannot exhaust memory before hitting `\n`.
             let mut collected = String::new();
             let mut truncated = false;
             if let Some(stderr) = stderr_handle {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some((line, line_truncated))) =
+                    read_bounded_stderr_line(&mut reader, MAX_PLUGIN_STDERR_LINE_BYTES).await
+                {
+                    if line_truncated {
+                        truncated = true;
+                    }
                     Self::dispatch_stderr_line(
                         &plugin_name_for_reader,
                         &tool_name,
@@ -3103,4 +3108,84 @@ fn plugin_model_media(
         }
     }
     Ok((media, aliases))
+}
+
+/// Hard per-line memory ceiling for plugin stderr reads so a newline-free
+/// flood cannot exhaust RAM before hitting `\n`.
+const MAX_PLUGIN_STDERR_LINE_BYTES: usize = 64 * 1024;
+
+/// Read one `\n`-delimited line from `reader`, retaining at most `max_bytes`
+/// and draining any remaining bytes up to `\n` or EOF.
+async fn read_bounded_stderr_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut saw_any = false;
+    let mut truncated = false;
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let (take, found_newline) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        let payload_len = if found_newline { take - 1 } else { take };
+        if buf.len() < max_bytes {
+            let room = max_bytes - buf.len();
+            let copy_len = payload_len.min(room);
+            buf.extend_from_slice(&chunk[..copy_len]);
+            if payload_len > room {
+                truncated = true;
+            }
+        } else if payload_len > 0 {
+            truncated = true;
+        }
+        reader.consume(take);
+        if found_newline {
+            break;
+        }
+    }
+
+    if !saw_any {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some((
+        String::from_utf8_lossy(&buf).into_owned(),
+        truncated,
+    )))
+}
+
+#[cfg(test)]
+mod t13_plugin_stderr_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn t13_read_bounded_stderr_line_caps_newline_free_flood() {
+        let huge = vec![b'x'; MAX_PLUGIN_STDERR_LINE_BYTES * 4];
+        let mut reader = BufReader::new(std::io::Cursor::new(huge));
+        let (line, truncated) = read_bounded_stderr_line(&mut reader, MAX_PLUGIN_STDERR_LINE_BYTES)
+            .await
+            .unwrap()
+            .expect("should read one capped line");
+        assert!(truncated, "oversized line must report truncation");
+        assert_eq!(line.len(), MAX_PLUGIN_STDERR_LINE_BYTES);
+        assert!(
+            read_bounded_stderr_line(&mut reader, MAX_PLUGIN_STDERR_LINE_BYTES)
+                .await
+                .unwrap()
+                .is_none(),
+            "remainder of oversized line must be drained to EOF"
+        );
+    }
 }
