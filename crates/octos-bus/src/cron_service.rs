@@ -563,6 +563,7 @@ impl CronService {
                 },
                 state: crate::cron_types::CronJobState {
                     delivery_workspace: Some(event.workspace.clone()),
+                    delivery_from_mailbox: event.mailbox,
                     ..Default::default()
                 },
                 created_at_ms: now,
