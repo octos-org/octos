@@ -509,7 +509,6 @@ Plus M8-era top-level modules in `crates/octos-agent/src/`:
 - `profile/` — M8.3 profile system (per-profile prompts, models, tool policies)
 - `agents/` — M8.2 agent definition manifest, agent assembly
 - `prompts/` — Layered system-prompt assembly
-- `compaction_tiered.rs` — M8.5 three-tier compaction (working / cold / archived)
 - `task_supervisor.rs` — Bounded supervisor with orphan-task reaper (#609)
 - `subagent_output.rs`, `subagent_summary.rs` — M8.7 sub-agent output router + summary generator
 - `file_state_cache.rs` — M8.4 file state cache
@@ -580,7 +579,7 @@ Before feeding tool results back to the LLM, `sanitize_tool_output()` (in `sanit
 
 ### Context Compaction (three-tier — M8.5)
 
-`compaction_tiered.rs` introduces three tiers of history retention:
+History retention has three tiers:
 
 1. **Working** — most recent N messages kept verbatim (don't split tool pairs)
 2. **Cold** — older messages summarized to first line (200 chars), tool args stripped
@@ -956,7 +955,7 @@ pub struct PluginToolDef {
 pub struct PluginLoader;  // stateless, all methods are associated functions
 ```
 
-**`load_into(registry, dirs)`**:
+**`load_into_with_options(registry, dirs, extra_env, options)`**:
 1. Scan each directory for subdirectories
 2. For each subdirectory, look for `manifest.json`
 3. Parse manifest, find executable (try manifest name, dir name, `main`, or any executable in dir)
@@ -1426,7 +1425,7 @@ crates/
 │   └── lib.rs, episode.rs, store.rs, memory_store.rs, hybrid_search.rs
 ├── octos-agent/src/
 │   ├── lib.rs, behaviour.rs, bootstrap.rs, builtin_skills.rs,
-│   │  bundled_app_skills.rs, compaction.rs, compaction_tiered.rs,
+│   │  bundled_app_skills.rs, compaction.rs,
 │   │  cost_ledger.rs, file_state_cache.rs,
 │   │  harness_errors.rs, harness_events.rs, hooks.rs, loop_detect.rs,
 │   │  mcp.rs, mcp_server.rs, permissions.rs, policy.rs, progress.rs,

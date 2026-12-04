@@ -121,21 +121,15 @@ impl Tool for MessageTool {
         });
 
         if channel.is_empty() || chat_id.is_empty() {
-            return Ok(ToolResult {
-                output: "Error: No target channel/chat specified.".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("Error: No target channel/chat specified."));
         }
 
         // Suppress low-value "thinking/processing" acknowledgment messages
         let normalized = input.content.trim().to_lowercase();
         if is_thinking_filler(&normalized) {
-            return Ok(ToolResult {
-                output: "Skipped: don't send thinking/processing messages.".into(),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(
+                "Skipped: don't send thinking/processing messages.",
+            ));
         }
 
         let msg = OutboundMessage {
@@ -152,11 +146,9 @@ impl Tool for MessageTool {
             .await
             .map_err(|e| eyre::eyre!("failed to send message: {e}"))?;
 
-        Ok(ToolResult {
-            output: format!("Message sent to {channel}:{chat_id}"),
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(format!(
+            "Message sent to {channel}:{chat_id}"
+        )))
     }
 }
 

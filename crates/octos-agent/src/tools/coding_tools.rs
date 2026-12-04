@@ -1314,11 +1314,9 @@ async fn spawn_agent_without_delegate(
             ..Default::default()
         });
     }
-    Ok(ToolResult {
-        output: "spawn_agent requires a task supervisor and native spawn delegate".to_string(),
-        success: false,
-        ..Default::default()
-    })
+    Ok(ToolResult::fail(
+        "spawn_agent requires a task supervisor and native spawn delegate",
+    ))
 }
 
 #[async_trait]
@@ -1852,11 +1850,9 @@ async fn wait_agent_body(_: &dyn Tool, args: &Value, ctx: &ToolContext) -> Resul
         });
     }
     let Some(supervisor) = ctx.task_supervisor.as_ref() else {
-        return Ok(ToolResult {
-            output: "wait_agent requires a task supervisor in ToolContext".to_string(),
-            success: false,
-            ..Default::default()
-        });
+        return Ok(ToolResult::fail(
+            "wait_agent requires a task supervisor in ToolContext",
+        ));
     };
     let timeout_ms = input.timeout_ms.unwrap_or(30_000).min(3_600_000);
     let started = Instant::now();
@@ -1889,18 +1885,12 @@ async fn close_agent_body(_: &dyn Tool, args: &Value, ctx: &ToolContext) -> Resu
         .or(input.agent_id)
         .or_else(|| input.targets.into_iter().next());
     let Some(target) = target else {
-        return Ok(ToolResult {
-            output: "close_agent requires agent_id or target".to_string(),
-            success: false,
-            ..Default::default()
-        });
+        return Ok(ToolResult::fail("close_agent requires agent_id or target"));
     };
     let Some(supervisor) = ctx.task_supervisor.as_ref() else {
-        return Ok(ToolResult {
-            output: "close_agent requires a task supervisor in ToolContext".to_string(),
-            success: false,
-            ..Default::default()
-        });
+        return Ok(ToolResult::fail(
+            "close_agent requires a task supervisor in ToolContext",
+        ));
     };
     match crate::native_subagent::close(
         &target,
@@ -1909,18 +1899,12 @@ async fn close_agent_body(_: &dyn Tool, args: &Value, ctx: &ToolContext) -> Resu
     .await
     {
         Ok(true) => {
-            return Ok(ToolResult {
-                output: json!({"agent_id": target, "closed": true}).to_string(),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(
+                json!({"agent_id": target, "closed": true}).to_string(),
+            ));
         }
         Err(error) => {
-            return Ok(ToolResult {
-                output: error,
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(error));
         }
         Ok(false) => {}
     }
@@ -1931,31 +1915,20 @@ async fn close_agent_body(_: &dyn Tool, args: &Value, ctx: &ToolContext) -> Resu
                 TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
             ) =>
         {
-            Ok(ToolResult {
-                output: json!({"agent_id": target, "status": task.status.as_str(), "closed": true})
+            Ok(ToolResult::ok(
+                json!({"agent_id": target, "status": task.status.as_str(), "closed": true})
                     .to_string(),
-                success: true,
-                ..Default::default()
-            })
+            ))
         }
         Some(_) => match supervisor.cancel(&target) {
-            Ok(()) => Ok(ToolResult {
-                output: json!({"agent_id": target, "status": "cancelled", "closed": true})
-                    .to_string(),
-                success: true,
-                ..Default::default()
-            }),
-            Err(error) => Ok(ToolResult {
-                output: format!("failed to close agent {target}: {error}"),
-                success: false,
-                ..Default::default()
-            }),
+            Ok(()) => Ok(ToolResult::ok(
+                json!({"agent_id": target, "status": "cancelled", "closed": true}).to_string(),
+            )),
+            Err(error) => Ok(ToolResult::fail(format!(
+                "failed to close agent {target}: {error}"
+            ))),
         },
-        None => Ok(ToolResult {
-            output: format!("unknown agent: {target}"),
-            success: false,
-            ..Default::default()
-        }),
+        None => Ok(ToolResult::fail(format!("unknown agent: {target}"))),
     }
 }
 
@@ -2108,11 +2081,7 @@ impl Tool for BashTool {
         let input: BashInput =
             serde_json::from_value(args.clone()).wrap_err("invalid bash tool input")?;
         let Some(command) = input.cmd.or(input.command) else {
-            return Ok(ToolResult {
-                output: "bash requires `cmd`".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("bash requires `cmd`"));
         };
         let cwd = match resolve_optional_workdir(
             &self.0.base_dir,

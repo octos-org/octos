@@ -616,11 +616,7 @@ impl Tool for WebSearchTool {
         let controls = match FreeTierControls::parse(&input) {
             Ok(c) => c,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("Invalid web_search input: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("Invalid web_search input: {e}")));
             }
         };
 
@@ -1282,11 +1278,9 @@ impl WebSearchTool {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: format!("Tavily API error ({status}): {body}"),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Tavily API error ({status}): {body}"
+            )));
         }
 
         let tavily: TavilyResponse = response
@@ -1297,11 +1291,7 @@ impl WebSearchTool {
         let results = tavily.results.unwrap_or_default();
 
         if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!("No results found for: {query}")));
         }
 
         let mut output = format!("Results for: {query}\n\n");
@@ -1345,11 +1335,9 @@ impl WebSearchTool {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: format!("Exa API error ({status}): {body}"),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Exa API error ({status}): {body}"
+            )));
         }
 
         let exa: ExaResponse = response
@@ -1360,11 +1348,7 @@ impl WebSearchTool {
         let results = exa.results.unwrap_or_default();
 
         if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!("No results found for: {query}")));
         }
 
         let mut output = format!("Results for: {query}\n\n");
@@ -1416,11 +1400,9 @@ impl WebSearchTool {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: format!("Perplexity API error ({status}): {body}"),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Perplexity API error ({status}): {body}"
+            )));
         }
 
         let pplx: PerplexityResponse = response
@@ -1436,11 +1418,7 @@ impl WebSearchTool {
             .unwrap_or_default();
 
         if answer.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!("No results found for: {query}")));
         }
 
         let mut output = format!("Search: {query}\n\n{answer}");
@@ -1474,11 +1452,9 @@ impl WebSearchTool {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: format!("You.com API error ({status}): {body}"),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "You.com API error ({status}): {body}"
+            )));
         }
 
         let you: YouResponse = response
@@ -1489,11 +1465,7 @@ impl WebSearchTool {
         let results = you.results.and_then(|r| r.web).unwrap_or_default();
 
         if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!("No results found for: {query}")));
         }
 
         let mut output = format!("Results for: {query}\n\n");
@@ -1537,11 +1509,7 @@ impl WebSearchTool {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: keenable_error_output(status, &body),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(keenable_error_output(status, &body)));
         }
 
         let keenable: KeenableResponse = response
@@ -1567,11 +1535,9 @@ impl WebSearchTool {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: format!("Brave Search API error ({status}): {body}"),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Brave Search API error ({status}): {body}"
+            )));
         }
 
         let brave: BraveResponse = response
@@ -1582,11 +1548,7 @@ impl WebSearchTool {
         let results = brave.web.map(|w| w.results).unwrap_or_default();
 
         if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!("No results found for: {query}")));
         }
 
         let mut output = format!("Results for: {query}\n\n");
@@ -1655,20 +1617,12 @@ impl WebSearchTool {
         let results = match self.ddg_results(query, count).await {
             Ok(r) => r,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: e,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(e));
             }
         };
 
         if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!("No results found for: {query}")));
         }
 
         let mut output = format!("Results for: {query}\n\n");
@@ -1761,11 +1715,7 @@ impl WebSearchTool {
             }
         };
         if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!("No results found for: {query}")));
         }
         let mut output = format!("Results for: {query}\n\n");
         for (i, (title, url, snippet)) in results.iter().enumerate() {
@@ -2070,11 +2020,7 @@ fn format_keenable_results(query: &str, response: KeenableResponse) -> ToolResul
         .filter(|r| r.url.starts_with("http"))
         .collect();
     if results.is_empty() {
-        return ToolResult {
-            output: format!("No results found for: {query}"),
-            success: true,
-            ..Default::default()
-        };
+        return ToolResult::ok(format!("No results found for: {query}"));
     }
     let mut output = format!("Results for: {query}\n\n");
     for (i, r) in results.iter().enumerate() {

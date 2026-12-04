@@ -163,18 +163,14 @@ impl Tool for GlobTool {
         // gives the LLM a clear error message rather than silently
         // returning zero matches.
         if !filesystem_scope.is_host() && pattern.contains("..") {
-            return Ok(ToolResult {
-                output: "Absolute paths and '..' are not allowed in glob patterns".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Absolute paths and '..' are not allowed in glob patterns",
+            ));
         }
         if ctx.session_scope.is_none() && !filesystem_scope.is_host() && pattern.starts_with('/') {
-            return Ok(ToolResult {
-                output: "Absolute paths and '..' are not allowed in glob patterns".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Absolute paths and '..' are not allowed in glob patterns",
+            ));
         }
 
         // Interim mitigation (#1378, superseded by #1377): redirect upload-handle
@@ -190,11 +186,7 @@ impl Tool for GlobTool {
             .map(|s| s.workspace().to_path_buf())
             .unwrap_or_else(|| self.base_dir.clone());
         if let Some(guidance) = super::upload_namespace_redirect(&pattern, &ws_root) {
-            return Ok(ToolResult {
-                output: guidance.to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(guidance.to_string()));
         }
 
         let scope = ctx.session_scope.clone();
@@ -210,11 +202,10 @@ impl Tool for GlobTool {
         .await??;
 
         if result.is_empty() {
-            Ok(ToolResult {
-                output: format!("No files found matching pattern: {}", input.pattern),
-                success: true,
-                ..Default::default()
-            })
+            Ok(ToolResult::ok(format!(
+                "No files found matching pattern: {}",
+                input.pattern
+            )))
         } else {
             let count = result.len();
             let output = format!("Found {} file(s):\n{}", count, result.join("\n"));

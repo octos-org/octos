@@ -135,20 +135,15 @@ impl Tool for RecallTool {
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
         let input: Input = serde_json::from_value(args.clone())?;
         match self.ledger.fetch(&input.tool_call_id) {
-            Some(content) => Ok(ToolResult {
-                output: render_page(&content, input.page.unwrap_or(0)),
-                success: true,
-                ..Default::default()
-            }),
-            None => Ok(ToolResult {
-                output: format!(
-                    "recall: no recorded output for tool_call_id {:?}. It may have \
+            Some(content) => Ok(ToolResult::ok(render_page(
+                &content,
+                input.page.unwrap_or(0),
+            ))),
+            None => Ok(ToolResult::fail(format!(
+                "recall: no recorded output for tool_call_id {:?}. It may have \
                      been produced before the ledger existed, or never spilled.",
-                    input.tool_call_id
-                ),
-                success: false,
-                ..Default::default()
-            }),
+                input.tool_call_id
+            ))),
         }
     }
 }

@@ -73,10 +73,8 @@ impl Tool for RecordMemoryUseTool {
         let today = chrono::Local::now().date_naive();
         self.store.record_memory_use(&input.ids, today).await;
 
-        Ok(ToolResult {
-            output: format!("Recorded usage for {recorded} memory entr(y/ies)."),
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(format!(
+            "Recorded usage for {recorded} memory entr(y/ies)."
+        )))
     }
 }

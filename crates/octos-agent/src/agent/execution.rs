@@ -2235,11 +2235,7 @@ impl Agent {
                                 tool_id = %tc_id,
                                 "tool dropped after turn-cancel grace"
                             );
-                            Ok(crate::tools::ToolResult {
-                                output: turn_cancelled_message(&tc_name),
-                                success: false,
-                                ..Default::default()
-                            })
+                            Ok(crate::tools::ToolResult::fail(turn_cancelled_message(&tc_name)))
                         }
                     }
                 }

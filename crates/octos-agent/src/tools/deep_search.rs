@@ -406,11 +406,7 @@ impl Tool for DeepSearchTool {
 
         emit_deep_research_progress("completion", "Deep search complete", Some(1.0));
 
-        Ok(ToolResult {
-            output: if items_mode { items_json } else { output },
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(if items_mode { items_json } else { output }))
     }
 }
 
@@ -435,11 +431,7 @@ async fn persist_page_content(
 }
 
 fn invalid_input(msg: &str) -> ToolResult {
-    ToolResult {
-        output: format!("Invalid search input: {msg}"),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(format!("Invalid search input: {msg}"))
 }
 
 fn skip(url: &str, reason: &str) -> octos_research::SkippedUrl {

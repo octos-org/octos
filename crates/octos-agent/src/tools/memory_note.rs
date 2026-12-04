@@ -96,34 +96,22 @@ impl Tool for MemoryNoteTool {
             serde_json::from_value(args.clone()).wrap_err("invalid memory_note input")?;
 
         let Some(kind) = parse_kind(&input.kind) else {
-            return Ok(ToolResult {
-                output: format!(
-                    "Invalid kind '{}'. Use user_request, correction, or fact.",
-                    input.kind
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Invalid kind '{}'. Use user_request, correction, or fact.",
+                input.kind
+            )));
         };
 
         let content = input.content.trim();
         if content.is_empty() {
-            return Ok(ToolResult {
-                output: "Empty note content.".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("Empty note content."));
         }
         if content.len() > MAX_NOTE_BYTES {
-            return Ok(ToolResult {
-                output: format!(
-                    "Note too large ({} bytes > {MAX_NOTE_BYTES}). Notes are single \
+            return Ok(ToolResult::fail(format!(
+                "Note too large ({} bytes > {MAX_NOTE_BYTES}). Notes are single \
                      observations — summarize to the durable core.",
-                    content.len()
-                ),
-                success: false,
-                ..Default::default()
-            });
+                content.len()
+            )));
         }
 
         // Session identity when invoked from a session actor; best-effort.
@@ -148,14 +136,10 @@ impl Tool for MemoryNoteTool {
                 // consolidation prompt header).
                 Some(id) if octos_memory::is_valid_entry_id(id) => Some(id.to_string()),
                 Some(id) => {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "Invalid replaces_id '{id}': pass the entry's id token \
+                    return Ok(ToolResult::fail(format!(
+                        "Invalid replaces_id '{id}': pass the entry's id token \
                              exactly as shown (^m followed by 6 of a-z/2-7), or omit it."
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    )));
                 }
             },
         };
@@ -164,10 +148,6 @@ impl Tool for MemoryNoteTool {
             .await
             .wrap_err("failed to write memory note")?;
 
-        Ok(ToolResult {
-            output: "Noted for consolidation.".to_string(),
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok("Noted for consolidation."))
     }
 }
