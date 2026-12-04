@@ -45,6 +45,7 @@ pub fn create_provider_with_api_type(
                         origin.as_ref().map(|(_, session)| session.as_str()),
                         priced && text_only,
                     )
+                    .map(|call| call.map(|start| Box::new(start) as _))
                 },
             ),
         ));

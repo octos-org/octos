@@ -40,8 +40,9 @@ pub trait LlmMiddleware: Send + Sync {
     fn on_error(&self, _error: &eyre::Report) {}
 }
 
+type StartUnmetered = Box<dyn FnOnce() -> Result<std::fs::File> + Send>;
 type SpendPolicy =
-    dyn Fn(Option<(String, String)>, bool) -> Result<Option<std::fs::File>> + Send + Sync;
+    dyn Fn(Option<(String, String)>, bool) -> Result<Option<StartUnmetered>> + Send + Sync;
 
 /// An LLM provider wrapped with a middleware stack.
 pub struct MiddlewareStack {
@@ -70,7 +71,7 @@ impl MiddlewareStack {
 
     pub fn with_profile_billing(
         mut self,
-        policy: impl Fn(Option<(String, String)>, bool) -> Result<Option<std::fs::File>>
+        policy: impl Fn(Option<(String, String)>, bool) -> Result<Option<StartUnmetered>>
         + Send
         + Sync
         + 'static,
@@ -79,14 +80,18 @@ impl MiddlewareStack {
         self
     }
 
-    async fn check_billing(&self, messages: &[Message]) -> Result<Option<std::fs::File>> {
+    async fn check_billing(
+        &self,
+        messages: &[Message],
+        dispatch: bool,
+    ) -> Result<Option<std::fs::File>> {
         if let Some(policy) = self.spend_policy.clone() {
             let origin = crate::openai::billing_origin();
             let text_only = messages.iter().all(|message| message.media.is_empty());
-            if let Some(file) =
+            if let Some(start) =
                 tokio::task::spawn_blocking(move || policy(origin, text_only)).await??
             {
-                return Ok(Some(file));
+                return dispatch.then(start).transpose();
             }
         }
         if self.requires_billing || self.spend_policy.is_some() {
@@ -117,15 +122,16 @@ impl LlmProvider for MiddlewareStack {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        let unmetered = self.check_billing(messages).await?;
-        // Run before hooks — any can short-circuit
-        for layer in &self.layers {
-            if let Some(cached) = layer.before(messages, tools, config).await? {
-                return Ok(cached);
+        if !self.layers.is_empty() {
+            self.check_billing(messages, false).await?;
+            for layer in &self.layers {
+                if let Some(cached) = layer.before(messages, tools, config).await? {
+                    return Ok(cached);
+                }
             }
         }
 
-        // Call the actual provider
+        let unmetered = self.check_billing(messages, true).await?;
         let call = self.inner.chat(messages, tools, config);
         let result = if unmetered.is_some() {
             crate::openai::without_turn_billing(call).await
@@ -158,7 +164,7 @@ impl LlmProvider for MiddlewareStack {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
-        let unmetered = self.check_billing(messages).await?;
+        let unmetered = self.check_billing(messages, true).await?;
         if !self.layers.is_empty() {
             tracing::debug!(
                 layer_count = self.layers.len(),

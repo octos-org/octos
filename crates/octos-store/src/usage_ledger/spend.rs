@@ -40,6 +40,13 @@ struct Policy {
     deployment: Option<SpendLimits>,
 }
 
+fn deployment_limits(previous: Option<&Policy>) -> SpendLimits {
+    previous.map_or_else(
+        || ProfileSpendLimits::default().into(),
+        |p| p.deployment.unwrap_or(p.limits),
+    )
+}
+
 #[derive(Serialize, Deserialize)]
 struct Attempt {
     session: String,
@@ -268,19 +275,8 @@ impl PersistentUsageLedger {
         let revision = previous.as_ref().map_or(0, |p| p.revision);
         if let Some(expected) = expected {
             ensure!(revision == expected, "stale spend policy revision");
-        } else if previous
-            .as_ref()
-            .is_some_and(|p| p.deployment.unwrap_or(p.limits) == limits)
-        {
+        } else if deployment_limits(previous.as_ref()) == limits {
             return Ok(revision);
-        } else if previous.is_none()
-            && limits
-                == (SpendLimits::Profile {
-                    daily: None,
-                    per_session: None,
-                })
-        {
-            return Ok(0);
         }
         let _activity =
             self.apply_limits(&tx, profile, job, previous, limits, expected.is_none())?;
@@ -459,7 +455,7 @@ impl PersistentUsageLedger {
         profile: &str,
         session: Option<&str>,
         priced: bool,
-    ) -> Result<Option<File>> {
+    ) -> Result<Option<impl FnOnce() -> Result<File> + use<>>> {
         let activity = self.spend_activity()?;
         fs2::FileExt::lock_shared(&activity)?;
         let db = Self::open_database(&self.path)?;
@@ -468,7 +464,7 @@ impl PersistentUsageLedger {
         if profile_limits(policy.as_ref())? != ProfileSpendLimits::default() {
             return Ok(None);
         }
-        if tx.open_table(ACTIVATIONS)?.get(profile)?.is_some() {
+        let pending = if tx.open_table(ACTIVATIONS)?.get(profile)?.is_some() {
             if session.is_some() && priced {
                 return Ok(None);
             }
@@ -481,9 +477,18 @@ impl PersistentUsageLedger {
             unknown.insert(day.as_str(), ())?;
             unknown.insert(scope.as_str(), ())?;
             drop(unknown);
-            tx.commit()?;
-        }
-        Ok(Some(activity))
+            Some((tx, db))
+        } else {
+            None
+        };
+        // Only the caller about to invoke the provider commits. Dropping a
+        // cancelled policy result aborts the transaction before closing its DB.
+        Ok(Some(move || {
+            if let Some((tx, _db)) = pending {
+                tx.commit()?;
+            }
+            Ok(activity)
+        }))
     }
 
     fn apply_limits(
@@ -528,17 +533,11 @@ impl PersistentUsageLedger {
         }
         let next = Policy {
             revision: previous.as_ref().map_or(1, |p| p.revision + 1),
-            deployment: if from_deployment {
-                Some(limits)
+            deployment: Some(if from_deployment {
+                limits
             } else {
-                Some(
-                    previous
-                        .as_ref()
-                        .map_or(SpendLimits::from(ProfileSpendLimits::default()), |p| {
-                            p.deployment.unwrap_or(p.limits)
-                        }),
-                )
-            },
+                deployment_limits(previous.as_ref())
+            }),
             limits,
         };
         tx.open_table(POLICIES)?.insert(
