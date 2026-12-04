@@ -41,19 +41,17 @@
 
 #![deny(unsafe_code)]
 
-mod digest;
 mod fleet;
 mod grant;
 mod records;
 mod sqlite_ledger;
 mod store;
 
-pub use digest::{Digest, DigestFinding, DigestOptions, digest};
 pub use fleet::{Fleet, FleetSummary, FleetView, PlanEdit, TaskSpec, TaskView};
 pub use grant::{BASE_TOOLS, FsGrant, GrantError, NetworkGrant, WorkerGrant};
 pub use records::{
     AcceptanceCriterion, AcceptanceVerdict, Attempt, AttemptStatus, ChildResultSnapshot,
-    ChildStatus, DecisionEntry, DecisionKind, DurablePlan, EscalationRequest, EvidenceRef,
+    ChildStatus, DurablePlan, EscalationRequest, EvidenceRef,
     FailingTest, FleetBudget, FleetChildRecord, FleetEventKind, FleetRecord, FleetStatus, Lease,
     OutboxEvent, PlanTask, SCHEMA_VERSION, VerificationPhase, VerificationRecord,
     VerificationRequest, VerificationResult, Verifier, WorktreeBindRequest, WorktreeBinding,

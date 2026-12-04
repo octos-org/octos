@@ -33,7 +33,7 @@ use octos_core::task_inputs::DeclaredInput;
 
 use crate::grant::WorkerGrant;
 use crate::records::{
-    AcceptanceCriterion, AcceptanceVerdict, ChildResultSnapshot, ChildStatus, DecisionKind,
+    AcceptanceCriterion, AcceptanceVerdict, ChildResultSnapshot, ChildStatus,
     DurablePlan, EscalationRequest, EvidenceRef, FailingTest, FleetBudget, FleetChildRecord,
     FleetStatus, PlanTask, SCHEMA_VERSION, Verifier,
 };
@@ -211,46 +211,6 @@ pub struct Fleet {
 }
 
 impl Fleet {
-    /// Create a fleet + its durable plan + one child per task. The whole
-    /// task graph is **validated before any write** (P2-a: unique ids, no
-    /// self / dangling / cyclic deps) — a bad graph creates *nothing* — and
-    /// the fleet + plan + children are then written in **one** store
-    /// transaction ([`FleetKernelStore::create_fleet_with_plan`]), so there
-    /// is no half-created fleet on a mid-sequence failure. A task with no
-    /// `deps` starts `Ready`; one with `deps` starts `Planned` (promoted
-    /// once its deps `Succeed`).
-    ///
-    /// Only `budget.token_budget` + `budget.hard` are read here — a fresh
-    /// fleet always starts with `tokens_reserved == tokens_committed == 0`.
-    /// A duplicate `fleet_id` is rejected. The follow-on decision-log append
-    /// is advisory (a missing entry is benign).
-    #[allow(clippy::too_many_arguments)] // fleet identity + budget + plan inputs are irreducible here
-    pub async fn create(
-        store: Arc<FleetKernelStore>,
-        fleet_id: impl Into<String>,
-        controller_session_key: SessionKey,
-        controller_workspace_root: Option<String>,
-        profile_id: impl Into<String>,
-        budget: FleetBudget,
-        objective: impl Into<String>,
-        tasks: Vec<TaskSpec>,
-        now_ms: u64,
-    ) -> Result<Fleet> {
-        Self::create_with_workspace_provenance(
-            store,
-            fleet_id,
-            controller_session_key,
-            controller_workspace_root,
-            None,
-            profile_id,
-            budget,
-            objective,
-            tasks,
-            now_ms,
-        )
-        .await
-    }
-
     /// Create a fleet while preserving the provenance of its controller
     /// workspace across durable wake/restart boundaries. `None` provenance is
     /// the legacy/unknown case and must never be treated as a cwd hint.
@@ -270,7 +230,6 @@ impl Fleet {
         let fleet_id = fleet_id.into();
         let profile_id = profile_id.into();
         let tasks: Vec<PlanTask> = tasks.into_iter().map(PlanTask::from).collect();
-        let task_count = tasks.len();
 
         // P2-a: validate the WHOLE graph before any write, so a bad graph
         // (duplicate id, self / dangling / cyclic dep) creates NOTHING.
@@ -298,18 +257,7 @@ impl Fleet {
             )
             .await?;
 
-        // The fleet+plan+children are durable; the decision log is advisory,
-        // so append it best-effort (a log failure must NOT turn a committed
-        // create into an Err — see `note`).
-        let fleet = Fleet { store, fleet_id };
-        fleet
-            .note(
-                DecisionKind::Plan,
-                &format!("created fleet with {task_count} task(s)"),
-                now_ms,
-            )
-            .await;
-        Ok(fleet)
+        Ok(Fleet { store, fleet_id })
     }
 
     /// Attach a handle to an already-created fleet (e.g. after a reboot, or
@@ -457,14 +405,6 @@ impl Fleet {
                     now_ms,
                 )
                 .await?;
-            if matches!(outcome, PlanMutateOutcome::Mutated { .. }) {
-                self.note(
-                    DecisionKind::Note,
-                    &format!("retitle task {task_id}"),
-                    now_ms,
-                )
-                .await;
-            }
             return Ok(outcome);
         }
 
@@ -485,14 +425,6 @@ impl Fleet {
                     now_ms,
                 )
                 .await?;
-            if matches!(outcome, PlanMutateOutcome::Mutated { .. }) {
-                self.note(
-                    DecisionKind::Note,
-                    &format!("grant widen + resume task {task_id}"),
-                    now_ms,
-                )
-                .await;
-            }
             return Ok(outcome);
         }
 
@@ -511,7 +443,7 @@ impl Fleet {
 
         // Structural edit → build + validate the graph (P1-a) → replan.
         let mut tasks = plan.tasks.clone();
-        let note = apply_edit_to_tasks(&mut tasks, edit)?;
+        apply_edit_to_tasks(&mut tasks, edit)?;
         validate_graph(&tasks)?;
 
         let new_plan = DurablePlan {
@@ -534,59 +466,6 @@ impl Fleet {
         // window before `replan`'s CAS.
         if let PlanMutateOutcome::RejectedTerminalDepChange { task_id } = outcome {
             return Err(PlanGraphError::RetargetTerminalTask(task_id).into());
-        }
-        if matches!(outcome, PlanMutateOutcome::Mutated { .. }) {
-            self.note(DecisionKind::Replan, &note, now_ms).await;
-        }
-        Ok(outcome)
-    }
-
-    /// Record an executor result for one attempt: persist the
-    /// [`AcceptanceVerdict`] (which carries evidence) via the store's
-    /// four-part `complete_child` CAS, append a `Complete`
-    /// [`DecisionEntry`], and re-resolve dependents' readiness so a
-    /// newly-`Succeeded` task unblocks the tasks that depend on it.
-    ///
-    /// Returns the typed [`CompleteOutcome`]: `Superseded` (a stale / late
-    /// attempt failing the CAS predicate) changes nothing and appends no
-    /// decision.
-    ///
-    /// PR-2 has no executor, so the store's `result_snapshot` is synthesized
-    /// from the verdict + `actual_tokens`; PR 3's executor threads the real
-    /// `TaskResult` snapshot.
-    pub async fn record_outcome(
-        &self,
-        task_id: &str,
-        attempt_id: &str,
-        verdict: AcceptanceVerdict,
-        actual_tokens: u64,
-        owner_epoch: u64,
-        now_ms: u64,
-    ) -> Result<CompleteOutcome> {
-        let snapshot = snapshot_from_verdict(&verdict, actual_tokens);
-        let note = describe_verdict(task_id, &verdict);
-
-        let outcome = self
-            .store
-            .complete_child(
-                &self.fleet_id,
-                task_id,
-                attempt_id,
-                verdict,
-                snapshot,
-                actual_tokens,
-                owner_epoch,
-                now_ms,
-            )
-            .await?;
-
-        // The completion is durable. Both follow-ons are best-effort — the
-        // decision log is advisory, and the eager readiness promotion is only
-        // an optimization (ready_tasks self-heals a miss). Neither may turn a
-        // committed completion into an Err (round-2 P2).
-        if outcome == CompleteOutcome::Completed {
-            self.note(DecisionKind::Complete, &note, now_ms).await;
-            self.resolve_ready(now_ms).await;
         }
         Ok(outcome)
     }
@@ -646,56 +525,6 @@ impl Fleet {
     }
 
     // ---- internals --------------------------------------------------------
-
-    /// Best-effort advisory decision-log append (round-2 P2). The durable
-    /// state machine — not the audit log — is load-bearing, so a log-write
-    /// failure must never turn an already-committed state transition into an
-    /// `Err`. On failure it warns and continues; it returns nothing.
-    async fn note(&self, kind: DecisionKind, note: &str, now_ms: u64) {
-        if let Err(e) = self
-            .store
-            .append_decision(&self.fleet_id, "keeper", kind, note, now_ms)
-            .await
-        {
-            eprintln!(
-                "octos-fleet: decision-log append failed for fleet {} (non-fatal): {e}",
-                self.fleet_id
-            );
-        }
-    }
-
-    /// Eagerly re-resolve readiness after a completion: promote every
-    /// `Planned` child whose deps are now all `Succeeded` (via the store's
-    /// `mark_ready`, a no-op otherwise). Best-effort — a missed promotion is
-    /// self-healed by [`Fleet::ready_tasks`] (round-2 P1), so this is only an
-    /// optimization to show `Ready` promptly in `view`/`summary`; a failure
-    /// must not fail the committed completion (round-2 P2).
-    async fn resolve_ready(&self, now_ms: u64) {
-        let children = match self.store.list_children(&self.fleet_id).await {
-            Ok(children) => children,
-            Err(e) => {
-                eprintln!(
-                    "octos-fleet: eager readiness resolve skipped for fleet {} (non-fatal): {e}",
-                    self.fleet_id
-                );
-                return;
-            }
-        };
-        for c in &children {
-            if c.status == ChildStatus::Planned {
-                if let Err(e) = self
-                    .store
-                    .mark_ready(&self.fleet_id, &c.child_id, now_ms)
-                    .await
-                {
-                    eprintln!(
-                        "octos-fleet: eager mark_ready({}) failed (non-fatal): {e}",
-                        c.child_id
-                    );
-                }
-            }
-        }
-    }
 
     /// Load an internally-consistent snapshot (P1-c) — fleet + plan +
     /// children from ONE read transaction — keyed by child_id for the joins.
@@ -809,15 +638,14 @@ impl std::error::Error for PlanGraphError {}
 fn apply_edit_to_tasks(
     tasks: &mut Vec<PlanTask>,
     edit: PlanEdit,
-) -> std::result::Result<String, PlanGraphError> {
+) -> std::result::Result<(), PlanGraphError> {
     match edit {
         PlanEdit::AddTask(spec) => {
             if tasks.iter().any(|t| t.task_id == spec.task_id) {
                 return Err(PlanGraphError::DuplicateAdd(spec.task_id));
             }
-            let id = spec.task_id.clone();
             tasks.push(spec.into());
-            Ok(format!("add task {id}"))
+            Ok(())
         }
         PlanEdit::RemoveTask(id) => {
             let before = tasks.len();
@@ -825,7 +653,7 @@ fn apply_edit_to_tasks(
             if tasks.len() == before {
                 return Err(PlanGraphError::UnknownTask(id));
             }
-            Ok(format!("remove task {id}"))
+            Ok(())
         }
         PlanEdit::Retitle {
             task_id,
@@ -838,7 +666,7 @@ fn apply_edit_to_tasks(
                 .ok_or_else(|| PlanGraphError::UnknownTask(task_id.clone()))?;
             t.title = title;
             t.detail = detail;
-            Ok(format!("retitle task {task_id}"))
+            Ok(())
         }
         PlanEdit::RetargetDeps { task_id, deps } => {
             let t = tasks
@@ -846,7 +674,7 @@ fn apply_edit_to_tasks(
                 .find(|t| t.task_id == task_id)
                 .ok_or_else(|| PlanGraphError::UnknownTask(task_id.clone()))?;
             t.deps = deps;
-            Ok(format!("retarget deps of task {task_id}"))
+            Ok(())
         }
         // PR B: SetGrant is spec-only (like Retitle) and is early-returned by
         // `apply_edit` to `set_task_grant`, so it never reaches this structural
@@ -857,7 +685,7 @@ fn apply_edit_to_tasks(
                 .find(|t| t.task_id == task_id)
                 .ok_or_else(|| PlanGraphError::UnknownTask(task_id.clone()))?;
             t.grant = grant;
-            Ok(format!("set grant of task {task_id}"))
+            Ok(())
         }
         PlanEdit::SplitTask { task_id, into } => {
             if into.is_empty() {
@@ -881,7 +709,7 @@ fn apply_edit_to_tasks(
             for (i, spec) in into.into_iter().enumerate() {
                 tasks.insert(pos + i, spec.into());
             }
-            Ok(format!("split task {task_id}"))
+            Ok(())
         }
     }
 }
@@ -1040,40 +868,3 @@ fn verdict_evidence(verdict: Option<&AcceptanceVerdict>) -> Vec<EvidenceRef> {
         _ => Vec::new(),
     }
 }
-
-/// Synthesize the store's `result_snapshot` from a verdict (PR-2 stand-in;
-/// PR 3's executor supplies the real `TaskResult` snapshot).
-fn snapshot_from_verdict(verdict: &AcceptanceVerdict, tokens: u64) -> ChildResultSnapshot {
-    match verdict {
-        AcceptanceVerdict::Accepted { .. } => ChildResultSnapshot {
-            output: "accepted".into(),
-            success: true,
-            tokens_used: tokens,
-            files: Vec::new(),
-            error: None,
-        },
-        AcceptanceVerdict::Rejected { reason } | AcceptanceVerdict::Terminated { reason } => {
-            ChildResultSnapshot {
-                output: String::new(),
-                success: false,
-                tokens_used: tokens,
-                files: Vec::new(),
-                error: Some(reason.clone()),
-            }
-        }
-    }
-}
-
-fn describe_verdict(task_id: &str, verdict: &AcceptanceVerdict) -> String {
-    match verdict {
-        AcceptanceVerdict::Accepted { evidence } => {
-            format!("{task_id}: accepted ({} evidence)", evidence.len())
-        }
-        AcceptanceVerdict::Rejected { reason } => format!("{task_id}: rejected — {reason}"),
-        AcceptanceVerdict::Terminated { reason } => format!("{task_id}: terminated — {reason}"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
