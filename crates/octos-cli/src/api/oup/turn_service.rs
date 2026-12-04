@@ -2653,28 +2653,34 @@ pub(super) async fn run_standalone_turn(
         epoch.epoch_id
     };
 
-    let request_agent = Agent::new_shared(
-        AgentId::new(format!("ui-protocol-{}", uuid::Uuid::now_v7())),
-        llm_provider.clone(),
-        tool_registry.clone(),
-        memory_store.clone(),
-    )
-    .with_interactive_failure_budget(!internal_master_continuation)
-    .with_config(agent_config.clone())
-    .with_system_prompt(stable_system_prompt)
-    .with_prompt_cache_epoch_id(prompt_cache_epoch_id)
-    .with_session_usage_base(session_usage_base.clone())
-    // #1696 soak fix: thread the session key into every ToolContext this
-    // turn builds. Without it the goal tools (and anything else reading
-    // `ToolContext::parent_session_key`) see no session on AppUI turns —
-    // the live goal continuation failed with "no session context" while
-    // the gateway actor path carried it fine.
-    .with_parent_session_key(session_id.to_string())
-    .with_reporter(reporter)
-    // UPCR-2026-R4946304A (T-0241): tool workers built off this agent watch
-    // the token (shell kills its process group; batch records cancelled
-    // results; the loop ends the turn at the next iteration boundary).
-    .with_turn_cancel(turn_cancel.clone());
+    // T-20: construct the per-turn agent through SessionRuntime's shared
+    // `AgentRuntimeDeps` factory so OUP turns inherit every session subsystem
+    // (`file_state_cache`, `subagent_output_router`, `subagent_summary_generator`,
+    // `sandbox`, `workspace_root`, `embedder`, `recall`, `hooks`, `hook_context`,
+    // `snapshot_manager`, `session_scope`, `profile`, `agent_definitions`,
+    // `persistent_retry_state`), then layer per-turn OUP fields on top.
+    let mut request_agent = session_runtime
+        .build_turn_agent(
+            AgentId::new(format!("ui-protocol-{}", uuid::Uuid::now_v7())),
+            llm_provider.clone(),
+            tool_registry.clone(),
+            stable_system_prompt,
+            Some(reporter),
+            Some(agent_config.clone()),
+        )
+        .with_interactive_failure_budget(!internal_master_continuation)
+        .with_prompt_cache_epoch_id(prompt_cache_epoch_id)
+        .with_session_usage_base(session_usage_base.clone())
+        // #1696 soak fix: thread the session key into every ToolContext this
+        // turn builds. Without it the goal tools (and anything else reading
+        // `ToolContext::parent_session_key`) see no session on AppUI turns —
+        // the live goal continuation failed with "no session context" while
+        // the gateway actor path carried it fine.
+        .with_parent_session_key(session_id.to_string())
+        // UPCR-2026-R4946304A (T-0241): tool workers built off this agent watch
+        // the token (shell kills its process group; batch records cancelled
+        // results; the loop ends the turn at the next iteration boundary).
+        .with_turn_cancel(turn_cancel.clone());
     // Peer-agent-based goal: when THIS turn runs as a peer session (topic
     // `peer-<slug>`) AND the staged peer dir carries a `goal` file (written
     // by `stage_peer` from the master's `peer_handoff` request), rehydrate
@@ -2683,12 +2689,6 @@ pub(super) async fn run_standalone_turn(
     // under — without it the tools fall back to the peer's own (non-goal)
     // session and read an empty state. A missing/malformed file is silently
     // treated as goal-less (the peer still runs, just without goal context).
-    let mut request_agent = request_agent;
-    if let Some(profile) = session_runtime.agent.profile() {
-        request_agent = request_agent
-            .with_profile(profile)
-            .with_agent_definitions(session_runtime.agent.agent_definitions());
-    }
     if let Some((_profile_id, slug)) = peer_slug_and_profile(&session_id) {
         let peers_root = session_runtime.profile.data_dir.join("peers");
         if let Some(peer_dir) = staged_peer_dir(&peers_root, slug) {
@@ -2805,27 +2805,12 @@ pub(super) async fn run_standalone_turn(
     let prompt_context_bridge: Arc<dyn PromptContextManager> =
         Arc::new(prompt_context_bridge_inner);
     request_agent = request_agent.with_prompt_context_manager(prompt_context_bridge);
-    if let Some(hooks) = session_runtime.profile.hook_executor.clone() {
-        request_agent = request_agent.with_hooks(hooks);
-    }
-    // #2246 — the per-turn rebuild starts from `Agent::new_shared`, so the
-    // bootstrap agent's hook context does not carry over; re-apply it here
-    // (same ids the session's spawn tool receives above).
-    request_agent = request_agent.with_hook_context(octos_agent::HookContext {
-        session_id: Some(session_id.to_string()),
-        profile_id: Some(session_runtime.profile.profile_id.clone()),
-    });
-    // #1768 serve-path fix + T-0346 turn undo: the per-turn rebuild from
-    // `Agent::new_shared` used to drop the bootstrap agent's snapshot
-    // manager, so `snapshots.enabled` produced zero undo points on every
-    // WS turn (the #1768 wiring only reached the chat/gateway agents).
-    // Re-attach it so the per-batch pre-mutation hook fires here too, and
-    // record ONE turn-level undo point before the agent runs — a single
-    // `snapshot/restore` then reverts everything the round changed, no
-    // matter how many tool batches it contained. Snapshot failure (git
-    // missing, index contention) is logged and never blocks the turn.
+    // #1768 serve-path fix + T-0346 turn undo: the snapshot manager is already
+    // attached via `session_runtime.build_turn_agent`; record ONE turn-level
+    // undo point before the agent runs so a single `snapshot/restore` reverts
+    // everything the round changed. Snapshot failure is logged and never blocks
+    // the turn.
     if let Some(snapshot_manager) = session_runtime.agent.snapshot_manager() {
-        request_agent = request_agent.with_snapshot_manager(snapshot_manager.clone());
         if let Err(error) = snapshot_manager
             .take_snapshot_async(format!("pre-turn {}", turn_id.0))
             .await
@@ -2834,89 +2819,6 @@ pub(super) async fn run_standalone_turn(
                 "pre-turn workspace snapshot failed; turn runs without a round-level undo point");
         }
     }
-    // Phase 3-A plumbing follow-up (Phase 1 gap): propagate the
-    // `SessionScope` the cached `SessionRuntime` constructed at
-    // `runtime/session.rs::bootstrap` onto this per-turn rebuilt agent.
-    // Without this, every WS turn served by `Agent::new_shared` here
-    // would observe `session_scope: None` and the Phase-2-A/B/C/D
-    // consumers (run_pipeline working dir, plugin work_dir + path
-    // validation, file tools' base_dir + path classification, shell +
-    // spawn child CWD) would silently fall through to legacy paths —
-    // re-introducing the mini5 NEW-06 contamination class on the WS
-    // chat transport.
-    //
-    // Phase 3-A codex round-2 P1: when the cached scope's workspace
-    // does NOT match `session_runtime.workspace_root` (i.e. a
-    // coding-agent UI session opened with an explicit `cwd` hint via
-    // `SessionOpenParams.cwd` or `appui.default_session_cwd` —
-    // `resolve_workspace_root` honoured the hint while
-    // `SessionRuntime::bootstrap` still built the cached
-    // `SessionScope` from the canonical
-    // `<data>/users/<id>/workspace` layout), build a fresh
-    // **solo** scope rooted at the effective `workspace_root` and
-    // propagate THAT.
-    //
-    // Round-1 of this PR tried to fix the mismatch by SKIPPING
-    // propagation in this case, but codex correctly pointed out that
-    // leaves hint sessions on the legacy unread-scope path — which
-    // means `plugins::tool::PluginTool` falls back to its legacy
-    // absolute-path rewrite branch (no workspace-boundary validation),
-    // re-opening the path-escape class for hinted AppUI turns that
-    // invoke a plugin with `audio_path=/etc/passwd` and friends.
-    // A workspace-rooted solo scope keeps the Phase-2 consumers happy
-    // (they see a valid scope, file tools / shell / pipeline workers
-    // bind to the user-selected repo, and the plugin tool's
-    // scope-aware path validation kicks in) without depending on the
-    // pending bootstrap-side reconciliation.
-    if let Some(scope) = session_runtime.agent.session_scope() {
-        if scope.workspace() == session_runtime.workspace_root.as_path() {
-            request_agent = request_agent.with_session_scope(scope.clone());
-        } else {
-            // #1377 Phase-3-B: this branch is now a DEFENSIVE FALLBACK
-            // that should be unreachable. `SessionRuntime::bootstrap`
-            // now roots the scope at the session's REAL `workspace_root`
-            // for every shape — channel-prefixed (`:`) ids via the
-            // encoded-path workspace, and coding-agent `workspace_hint`
-            // sessions via a repo-rooted scope (root == workspace) — so
-            // `scope.workspace() == session_runtime.workspace_root`
-            // holds by construction and the `if` branch above fires.
-            //
-            // The earlier rounds deliberately skipped propagation for
-            // the workspace-mismatch (hint) case because the scoped
-            // resolver misclassified `up/...` handles and absolute
-            // upload-tmpdir paths as OutOfScope. That blocker is gone:
-            // uploads are now materialized into `<workspace>/uploads/`
-            // at turn start and read by their workspace-relative path,
-            // so there are no raw `up/` handles left for the scoped
-            // resolver to misclassify (a pasted foreign `up/` handle is
-            // instead REFUSED by the tenant-ownership gate — the goal).
-            //
-            // If we ever DO land here (a scope whose workspace does not
-            // match the turn's workspace_root), propagating it would
-            // misresolve relative paths against the wrong directory, so
-            // the safe action is still to skip and fall back to the
-            // legacy resolver. Log at warn so the unexpected mismatch is
-            // visible rather than silent.
-            tracing::warn!(
-                session = %session_id.0,
-                turn = %turn_id.0,
-                scope_workspace = %scope.workspace().display(),
-                runtime_workspace = %session_runtime.workspace_root.display(),
-                "SessionScope workspace does not match SessionRuntime.workspace_root; \
-                 NOT propagating (bootstrap should root every scope at workspace_root — \
-                 this branch is expected to be unreachable post-#1377 Phase-3-B)"
-            );
-        }
-    }
-    // M11-F regression fix REG-1 follow-up (codex review): wire the
-    // `activate_tools` back-reference on the per-turn rebuilt agent.
-    // `ProfileRuntime::bootstrap` defers non-core groups + registers
-    // the tool; without this wiring call, the LLM sees the tool in
-    // `specs()` but `activate_tools` is unable to reach the registry
-    // (its internal `Weak<ToolRegistry>` is empty). Gateway does the
-    // equivalent at `session_actor.rs:2500`.
-    // RFC-1: wire mofa_make.
-    request_agent.wire_mofa_make_dispatcher();
 
     let agent_session_id = session_id.clone();
 
@@ -6344,5 +6246,8 @@ pub(super) async fn run_standalone_turn(
     // `{interrupted: false, terminal_state: "completed"}` instead of
     // `unknown_turn`. The entry is reaped on connection close
     // (`abort_connection_turns`) or when a new `turn/start` replaces it.
+    // T-20: persist updated cross-turn retry buckets on turn completion,
+    // matching gateway SessionActor.
+    session_runtime.agent_deps.persist_retry_state();
     contracts.scopes.evict_turn(&session_id, &turn_id);
 }

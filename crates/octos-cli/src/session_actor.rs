@@ -12,6 +12,10 @@ use std::sync::{Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::runtime::session_permissions::{gateway_session_permissions, gateway_session_sandbox};
+use crate::runtime::turn_engine::{
+    AgentRuntimeDeps, load_retry_state, retry_state_sidecar_path, save_retry_state,
+    turn_ledger_sidecar_path, verifier_flag_enabled,
+};
 use metrics::counter;
 use octos_agent::compaction::CompactionRunner;
 use octos_agent::tools::spawn::{
@@ -270,122 +274,11 @@ struct PersistedSessionMessage {
 // Since #2987 the canonical writer resolves the committed seq BEFORE the
 // append and fails closed, so bus persist Err always means NOT committed;
 // the old committed-but-seq-unknown case no longer exists.
-
-/// Review A F-015: resolve the JSON sidecar path for a session's persistent
-/// retry-bucket state. Lives under `{data_dir}/sessions/retry_state_{id}.json`
-/// where `id` is a filesystem-safe hash of the session key. A collision-free
-/// URL-safe encoding would be more correct, but SHA-256 over the raw key is
-/// stable, short, and avoids any weird characters so we prefer it.
-fn retry_state_sidecar_path(
-    data_dir: &std::path::Path,
-    session_key: &SessionKey,
-) -> std::path::PathBuf {
-    hashed_session_sidecar_path(data_dir, session_key, "retry_state", "json")
-}
-
-fn turn_ledger_sidecar_path(
-    data_dir: &std::path::Path,
-    session_key: &SessionKey,
-) -> std::path::PathBuf {
-    hashed_session_sidecar_path(data_dir, session_key, "turn_ledger", "jsonl")
-}
-
-fn hashed_session_sidecar_path(
-    data_dir: &std::path::Path,
-    session_key: &SessionKey,
-    prefix: &str,
-    extension: &str,
-) -> std::path::PathBuf {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(session_key.0.as_bytes());
-    let digest = hasher.finalize();
-    let hex = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    // 16 hex chars = 64 bits: plenty for per-user collision resistance and
-    // keeps the filename short. Full digest is available via debug logs.
-    let short = &hex[..16];
-    data_dir
-        .join("sessions")
-        .join(format!("{prefix}_{short}.{extension}"))
-}
-
-fn verifier_flag_enabled() -> bool {
-    verifier_flag_value_enabled(std::env::var("OCTOS_AGENT_VERIFIER").ok().as_deref())
-}
-
-fn verifier_flag_value_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|value| matches!(value, "1" | "true" | "TRUE" | "on" | "ON"))
-}
-
-/// Review A F-015: read a session's persistent `LoopRetryState` from disk.
-/// Returns `LoopRetryState::default()` when the file is missing, empty,
-/// unreadable, or malformed — the schema is advisory (the state is safe to
-/// reset; the only downside is losing cross-turn accumulation for that
-/// session).
-fn load_retry_state(path: &std::path::Path) -> LoopRetryState {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return LoopRetryState::default();
-    };
-    match serde_json::from_str::<LoopRetryState>(&raw) {
-        Ok(state) => state,
-        Err(error) => {
-            warn!(
-                path = %path.display(),
-                error = %error,
-                "retry_state sidecar is malformed; starting fresh"
-            );
-            LoopRetryState::default()
-        }
-    }
-}
-
-/// Review A F-015: write the session's persistent retry state to disk via
-/// the atomic write-then-rename dance already used by session JSONL files.
-/// Silently logs failures — the sidecar is best-effort durability and must
-/// never block the agent loop.
-fn save_retry_state(path: &std::path::Path, state: &LoopRetryState) {
-    if let Some(parent) = path.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
-            warn!(
-                path = %parent.display(),
-                error = %error,
-                "failed to create retry_state sidecar directory"
-            );
-            return;
-        }
-    }
-    let serialized = match serde_json::to_string_pretty(state) {
-        Ok(value) => value,
-        Err(error) => {
-            warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to serialize retry_state sidecar"
-            );
-            return;
-        }
-    };
-    let tmp_path = path.with_extension("json.tmp");
-    if let Err(error) = std::fs::write(&tmp_path, serialized) {
-        warn!(
-            path = %tmp_path.display(),
-            error = %error,
-            "failed to write retry_state sidecar (tmp)"
-        );
-        return;
-    }
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
-        warn!(
-            tmp = %tmp_path.display(),
-            path = %path.display(),
-            error = %error,
-            "failed to rename retry_state sidecar into place"
-        );
-    }
-}
+//
+// Review A F-015: retry-state / turn-ledger sidecar helpers and verifier flag
+// resolution live in `crate::runtime::turn_engine` so `SessionActor`,
+// `SessionRuntime`, OUP `run_standalone_turn`, and `TurnEngine` share one
+// implementation.
 
 fn context_manager_from_history(session_key: &SessionKey, messages: &[Message]) -> ContextManager {
     ContextManager::from_session_history(session_key.to_string(), None, messages)
@@ -4373,23 +4266,97 @@ impl ActorFactory {
             &self.plugin_dirs,
         );
 
-        let mut agent = Agent::new(agent_id, session_llm, tools, self.memory.clone())
-            .with_config(self.agent_config.clone())
-            .with_reporter(Arc::new(octos_agent::SilentReporter))
-            .with_shutdown(cancelled.clone())
-            .with_prompt_context_manager(prompt_context_bridge)
-            .with_system_prompt(system_prompt)
-            // M8 fix-first item 8 (gap 1): wire the seeded per-actor
-            // FileStateCache so file tools see resumed-state claims.
-            .with_file_state_cache(file_state_cache.clone())
-            // M8 fix-first item 8 (gap 2): wire the M8.7 disk router and
-            // periodic summary generator so spawn_only background tasks
-            // surface output and status to dashboards.
-            .with_subagent_output_router(self.subagent_output_router.clone())
-            .with_subagent_summary_generator(subagent_summary_generator);
-        if let Some(scope) = session_scope_arc.clone() {
-            agent = agent.with_session_scope(scope);
-        }
+        // Harness M6.3/M6.4: wire the declarative compaction runner when the
+        // active workspace policy declares a compaction block. Selects the
+        // LLM-iterative summarizer when the policy asks for it (hands in the
+        // agent's LlmProvider); falls back to extractive otherwise.
+        let (compaction_runner, compaction_workspace) =
+            if let Some(ref workspace_policy) = active_workspace_policy {
+                if let Some(compaction_policy) = workspace_policy.compaction.clone() {
+                    let runner = match compaction_policy.summarizer {
+                        CompactionSummarizerKind::LlmIterative => {
+                            CompactionRunner::with_provider(compaction_policy, session_llm.clone())
+                        }
+                        CompactionSummarizerKind::Extractive => {
+                            CompactionRunner::new(compaction_policy)
+                        }
+                    }
+                    .with_workspace_policy(workspace_policy);
+                    (Some(Arc::new(runner)), Some(workspace_policy.clone()))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
+        // Review A F-015: attach a cross-turn persistent retry state handle
+        // so LoopRetryState buckets accumulate across consecutive
+        // `process_message` / `run_task` calls for this session. The sidecar
+        // is JSON so operators can inspect or purge it without opening redb;
+        // the handle is read-through / write-back owned by the agent loop.
+        let retry_state_path = retry_state_sidecar_path(&self.data_dir, &session_key);
+        let persistent_retry_state = Arc::new(StdMutex::new(load_retry_state(&retry_state_path)));
+
+        let verifier_config = verifier_flag_enabled().then(|| {
+            let model_label = std::env::var("OCTOS_AGENT_VERIFIER_MODEL")
+                .unwrap_or_else(|_| "session-cheap-verifier".to_string());
+            AgentVerifierConfig::with_provider(self.llm_for_compaction.clone(), model_label)
+                .with_ledger_path(turn_ledger_sidecar_path(&self.data_dir, &session_key))
+        });
+
+        // Session-cumulative usage base: the agent READS it when emitting
+        // `cost_update` progress (base + live turn); this actor seeds it
+        // from the usage ledger at run() start and folds every completed
+        // run back in. Without it the wire's `session_*` figures reset to
+        // zero each turn and past turns were re-priced at the latest model.
+        let session_usage = octos_agent::SharedSessionUsage::default();
+
+        // T-20: assemble the gateway SessionActor's Agent through the shared
+        // `AgentRuntimeDeps` factory (matching `SessionRuntime`, OUP
+        // `run_standalone_turn`, and in-process `TurnEngine`).
+        // - M8 fix-first item 8 (gap 1): wire the seeded per-actor
+        //   FileStateCache so file tools see resumed-state claims.
+        // - M8 fix-first item 8 (gap 2): wire the M8.7 disk router and
+        //   periodic summary generator so spawn_only background tasks
+        //   surface output and status to dashboards.
+        // - RFC-1 (issue #1290): `AgentRuntimeDeps::build_agent` wires the
+        //   mofa_make dispatcher's back-reference once tools are in Arc.
+        let agent_deps = AgentRuntimeDeps {
+            config: self.agent_config.clone(),
+            sandbox: None,
+            workspace_root: None,
+            parent_session_key: None,
+            file_state_cache: Some(file_state_cache.clone()),
+            subagent_output_router: Some(self.subagent_output_router.clone()),
+            subagent_summary_generator: Some(subagent_summary_generator),
+            embedder: self.embedder.clone(),
+            recall: self.recall.clone(),
+            hooks: self.hooks.clone(),
+            hook_context: session_hook_context.clone(),
+            snapshot_manager: None,
+            session_scope: session_scope_arc.clone(),
+            profile: None,
+            agent_definitions: None,
+            persistent_retry_state: Some(persistent_retry_state.clone()),
+            retry_state_path: Some(retry_state_path.clone()),
+            compaction_runner,
+            compaction_workspace,
+            verifier_config,
+            session_usage_base: Some(session_usage.clone()),
+            shutdown: Some(cancelled.clone()),
+        };
+
+        let agent = agent_deps
+            .build_agent(
+                agent_id,
+                session_llm,
+                Arc::new(tools),
+                self.memory.clone(),
+                system_prompt,
+                Some(Arc::new(octos_agent::SilentReporter)),
+            )
+            .with_prompt_context_manager(prompt_context_bridge);
 
         // Memory as a NAMED per-agent prompt segment (chat.rs pattern):
         // the factory's base prompt String no longer inlines it, so both
@@ -4431,70 +4398,6 @@ impl ActorFactory {
         if !post_memory_tail.is_empty() {
             agent.append_system_prompt(&post_memory_tail);
         }
-
-        if let Some(ref embedder) = self.embedder {
-            agent = agent.with_embedder(embedder.clone());
-        }
-        if let Some(recall) = &self.recall {
-            agent = agent.with_recall(recall.clone());
-        }
-        if let Some(ref hooks) = self.hooks {
-            agent = agent.with_hooks(hooks.clone());
-        }
-        if let Some(ref ctx) = session_hook_context {
-            agent = agent.with_hook_context(ctx.clone());
-        }
-
-        // Harness M6.3/M6.4: wire the declarative compaction runner when the
-        // active workspace policy declares a compaction block. Selects the
-        // LLM-iterative summarizer when the policy asks for it (hands in the
-        // agent's LlmProvider); falls back to extractive otherwise.
-        if let Some(ref workspace_policy) = active_workspace_policy {
-            if let Some(compaction_policy) = workspace_policy.compaction.clone() {
-                let runner = match compaction_policy.summarizer {
-                    CompactionSummarizerKind::LlmIterative => {
-                        CompactionRunner::with_provider(compaction_policy, agent.llm_provider())
-                    }
-                    CompactionSummarizerKind::Extractive => {
-                        CompactionRunner::new(compaction_policy)
-                    }
-                }
-                .with_workspace_policy(workspace_policy);
-                agent = agent
-                    .with_compaction_runner(Arc::new(runner))
-                    .with_compaction_workspace(workspace_policy.clone());
-            }
-        }
-
-        // Review A F-015: attach a cross-turn persistent retry state handle
-        // so LoopRetryState buckets accumulate across consecutive
-        // `process_message` / `run_task` calls for this session. The sidecar
-        // is JSON so operators can inspect or purge it without opening redb;
-        // the handle is read-through / write-back owned by the agent loop.
-        let retry_state_path = retry_state_sidecar_path(&self.data_dir, &session_key);
-        let persistent_retry_state = Arc::new(StdMutex::new(load_retry_state(&retry_state_path)));
-        agent = agent.with_persistent_retry_state(persistent_retry_state.clone());
-
-        if verifier_flag_enabled() {
-            let model_label = std::env::var("OCTOS_AGENT_VERIFIER_MODEL")
-                .unwrap_or_else(|_| "session-cheap-verifier".to_string());
-            agent = agent.with_verifier_config(
-                AgentVerifierConfig::with_provider(self.llm_for_compaction.clone(), model_label)
-                    .with_ledger_path(turn_ledger_sidecar_path(&self.data_dir, &session_key)),
-            );
-        }
-
-        // RFC-1 (issue #1290): wire the mofa_make dispatcher's
-        // back-reference now that tools are in Arc.
-        agent.wire_mofa_make_dispatcher();
-
-        // Session-cumulative usage base: the agent READS it when emitting
-        // `cost_update` progress (base + live turn); this actor seeds it
-        // from the usage ledger at run() start and folds every completed
-        // run back in. Without it the wire's `session_*` figures reset to
-        // zero each turn and past turns were re-priced at the latest model.
-        let session_usage = octos_agent::SharedSessionUsage::default();
-        let agent = agent.with_session_usage_base(session_usage.clone());
 
         // Load per-user status configuration
         let user_status_config = UserStatusConfig::load(&self.data_dir, session_key.base_key());

@@ -92,7 +92,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, SinkExt, StreamExt};
 use octos_agent::{
-    Agent, BackgroundResultKind, BackgroundResultPayload, PromptContextManager, PromptContextPhase,
+    BackgroundResultKind, BackgroundResultPayload, PromptContextManager, PromptContextPhase,
     PromptContextReport, PromptContextRequest, ToolApprovalDecision, ToolApprovalRequest,
     UserQuestionOutcome, UserQuestionRequest,
 };

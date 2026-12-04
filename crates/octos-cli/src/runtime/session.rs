@@ -129,6 +129,12 @@ pub struct SessionRuntime {
     /// `/api/chat` and UI Protocol v1 dispatchers invoke.
     pub agent: Arc<Agent>,
 
+    /// Shared session-scoped [`super::turn_engine::AgentRuntimeDeps`] factory
+    /// used both at session bootstrap and by per-turn rebuilds (OUP turns and
+    /// direct [`super::TurnEngine`] execution) so no transport path drops
+    /// subsystems wired at bootstrap.
+    pub agent_deps: super::turn_engine::AgentRuntimeDeps,
+
     /// The on-disk **root** the session transcript store is opened at
     /// (`SessionManager::open(sessions_root)` yields
     /// `sessions_root/sessions/` + `sessions_root/users/<base>/sessions/`).
@@ -987,56 +993,21 @@ impl SessionRuntime {
         // instead, via `apply_client_commands` (octoscode#664).
         let base_prompt =
             strip_slash_commands(&profile.prompt_parts.pre_memory_for_registry(&tools));
-        let mut agent = Agent::new_shared(
-            AgentId::new("api"),
-            profile.llm.clone(),
-            Arc::clone(&tools),
-            memory.episodes.clone(),
-        )
-        .with_config(
-            profile
-                .session_defaults
-                .clone()
-                .unwrap_or_else(|| configured_agent_defaults(profile)),
-        )
-        // M11-F regression fix (#891): propagate the pre-assembled
-        // profile-scope system prompt onto the per-session agent. The
-        // profile assembled it once during `ProfileRuntime::bootstrap`
-        // via `build_system_prompt` + the SKILL.md fragment-append
-        // loop, so every session for the profile inherits the same
-        // skill-aware guidance (the mofa-fm "call fm_tts directly"
-        // note, future skill-injected guidance, etc.). Without this
-        // line, the agent's prompt would fall back to the
-        // `Agent::new_shared` default and the LLM would lose its
-        // skill-aware routing.
-        .with_system_prompt(base_prompt)
-        .with_file_state_cache(file_state_cache)
-        .with_subagent_output_router(subagent_output_router)
-        .with_subagent_summary_generator(subagent_summary_generator)
-        .with_sandbox_config(sandbox.clone())
-        // #1696: session-scoped tools (goal_get/goal_update) resolve their
-        // session from ToolContext::parent_session_key — thread it on the
-        // runtime-held agent exactly like the per-turn AppUI rebuild does.
-        .with_parent_session_key(session_key.to_string())
-        .with_workspace_root(workspace_root.clone())
-        .with_recall(memory.recall.clone());
+        let agent_config = profile
+            .session_defaults
+            .clone()
+            .unwrap_or_else(|| configured_agent_defaults(profile));
 
-        if let Some(coding_profile) = profile.agent_profile.clone() {
-            let definitions = Arc::new(octos_agent::agents::AgentDefinitions::load_dir(
-                &workspace_root.join("agents"),
-            )?);
-            coding_profile.validate_against_registry(&definitions)?;
-            agent = agent
-                .with_profile(coding_profile)
-                .with_agent_definitions(definitions);
-        }
-
-        // Phase 1 of the SessionScope migration: attach the constructed
-        // scope to the per-session agent. `None` keeps pre-Phase-1
-        // behaviour byte-for-byte (no consumer reads the field yet).
-        if let Some(scope) = session_scope {
-            agent = agent.with_session_scope(scope);
-        }
+        let (coding_profile, agent_definitions) =
+            if let Some(coding_profile) = profile.agent_profile.clone() {
+                let definitions = Arc::new(octos_agent::agents::AgentDefinitions::load_dir(
+                    &workspace_root.join("agents"),
+                )?);
+                coding_profile.validate_against_registry(&definitions)?;
+                (Some(coding_profile), Some(definitions))
+            } else {
+                (None, None)
+            };
 
         // #1768: opt-in git-backed workspace snapshots before mutating tools
         // (chat.rs parity). Separate git dir under `<data_dir>/snapshots/` —
@@ -1047,19 +1018,71 @@ impl SessionRuntime {
         // OUTSIDE the chat-workspaces hidden root at process-umask modes
         // (0775/0444), surviving `session/delete`. `snapshot/list` for a
         // chat therefore honestly reports none.
-        if !is_chat && let Some(snapshot_cfg) = profile.snapshots.as_ref().filter(|cfg| cfg.enabled)
+        let snapshot_manager = if !is_chat
+            && let Some(snapshot_cfg) = profile.snapshots.as_ref().filter(|cfg| cfg.enabled)
         {
-            if let Some(manager) = octos_agent::SnapshotManager::new(
+            octos_agent::SnapshotManager::new(
                 profile.data_dir.join("snapshots"),
                 workspace_root.clone(),
                 snapshot_cfg.keep_last,
-            ) {
+            )
+            .map(|manager| {
                 // Snapshots and restores never reach a chat folder either.
                 let reserved = super::chat_workspace::reserved_folders();
-                let manager = manager.with_hidden_folders(reserved);
-                agent = agent.with_snapshot_manager(std::sync::Arc::new(manager));
-            }
-        }
+                std::sync::Arc::new(manager.with_hidden_folders(reserved))
+            })
+        } else {
+            None
+        };
+
+        // Review A F-015 / T-20 parity: attach cross-turn persistent retry state
+        // on SessionRuntime so both OUP turns and direct TurnEngine turns share
+        // the same retry-bucket accumulation as gateway SessionActor.
+        let retry_state_path =
+            super::turn_engine::retry_state_sidecar_path(&sessions_root, &session_key);
+        let persistent_retry_state = Arc::new(std::sync::Mutex::new(
+            super::turn_engine::load_retry_state(&retry_state_path),
+        ));
+
+        let agent_deps = super::turn_engine::AgentRuntimeDeps {
+            config: agent_config,
+            sandbox: Some(sandbox.clone()),
+            workspace_root: Some(workspace_root.clone()),
+            parent_session_key: Some(session_key.to_string()),
+            file_state_cache: Some(file_state_cache),
+            subagent_output_router: Some(subagent_output_router),
+            subagent_summary_generator: Some(subagent_summary_generator),
+            embedder: profile.embedder.clone(),
+            recall: Some(memory.recall.clone()),
+            hooks: profile.hook_executor.clone(),
+            hook_context: Some(octos_agent::HookContext {
+                session_id: Some(session_key.to_string()),
+                profile_id: Some(profile.profile_id.clone()),
+            }),
+            snapshot_manager,
+            session_scope,
+            profile: coding_profile,
+            agent_definitions,
+            persistent_retry_state: Some(persistent_retry_state),
+            retry_state_path: Some(retry_state_path),
+            compaction_runner: None,
+            compaction_workspace: None,
+            verifier_config: None,
+            session_usage_base: None,
+            shutdown: None,
+        };
+
+        // M11-F regression fix (#891), #1696, #1768, #2246, REG-3, RFC-1:
+        // assemble the session Agent through the single shared AgentRuntimeDeps
+        // factory so every per-turn rebuild inherits the exact same subsystems.
+        let agent = agent_deps.build_agent(
+            AgentId::new("api"),
+            profile.llm.clone(),
+            Arc::clone(&tools),
+            memory.episodes.clone(),
+            base_prompt,
+            None,
+        );
 
         // Memory rides the per-session agent as a NAMED prompt segment
         // (chat.rs pattern) instead of being frozen into the profile's
@@ -1099,33 +1122,6 @@ impl SessionRuntime {
         if !profile.prompt_parts.post_memory.is_empty() {
             agent.append_system_prompt(&profile.prompt_parts.post_memory);
         }
-
-        // M11-F regression fix REG-3: propagate the profile-scope
-        // [`octos_agent::HookExecutor`] onto the per-session agent.
-        // `ProfileRuntime::bootstrap` assembled it once from
-        // `config.hooks + plugin_result.hooks`; without this chain
-        // call, the api-mode agent would silently lose every
-        // `before_tool_call` / `after_tool_call` / `before_llm_call` /
-        // `after_llm_call` hook configured for the profile, breaking
-        // parity with `octos gateway`.
-        if let Some(hooks) = profile.hook_executor.clone() {
-            agent = agent.with_hooks(hooks);
-        }
-
-        // #2246 — populate the hook payload context at session construction,
-        // where both ids are known; before this, chat/serve-stdio turns fired
-        // `before_llm_call` / `after_llm_call` / `after_tool_call` payloads
-        // with no `session_id` / `profile_id` (gateway sessions were already
-        // covered via `ActorFactory::hook_context_template`).
-        agent = agent.with_hook_context(octos_agent::HookContext {
-            session_id: Some(session_key.to_string()),
-            profile_id: Some(profile.profile_id.clone()),
-        });
-
-        // RFC-1 (issue #1290): same pattern for the `mofa_make`
-        // dispatcher. The loader registered it but its `Weak<ToolRegistry>`
-        // back-reference needs the Arc-wrapped registry; we plant it here.
-        agent.wire_mofa_make_dispatcher();
 
         let agent = Arc::new(agent);
 
@@ -1170,6 +1166,7 @@ impl SessionRuntime {
             tools,
             execution_environment: ExecutionEnvironmentCache::default(),
             agent,
+            agent_deps,
             sessions_root,
             sessions,
             memory,
@@ -1179,6 +1176,47 @@ impl SessionRuntime {
             chat_records_dir,
             client_commands_owner: std::sync::Mutex::new(None),
         }))
+    }
+
+    /// Build a per-turn [`Agent`] inheriting every session-scoped subsystem
+    /// from [`Self::agent_deps`] (`file_state_cache`, `subagent_output_router`,
+    /// `subagent_summary_generator`, `sandbox`, `workspace_root`, `embedder`,
+    /// `recall`, `hooks`, `hook_context`, `snapshot_manager`, `session_scope`,
+    /// `profile`, `agent_definitions`, `persistent_retry_state`).
+    pub fn build_turn_agent(
+        &self,
+        agent_id: AgentId,
+        llm: Arc<dyn octos_llm::LlmProvider>,
+        tools: Arc<ToolRegistry>,
+        system_prompt: String,
+        reporter: Option<Arc<dyn octos_agent::ProgressReporter>>,
+        config_override: Option<AgentConfig>,
+    ) -> Agent {
+        let mut deps = self.agent_deps.clone();
+        if let Some(config) = config_override {
+            deps.config = config;
+        }
+        // Preserve the #1377 Phase-3-B invariant: never propagate a
+        // SessionScope whose workspace diverges from `self.workspace_root`.
+        if let Some(scope) = deps.session_scope.as_ref()
+            && scope.workspace() != self.workspace_root.as_path()
+        {
+            tracing::warn!(
+                session = %self.session_key.0,
+                scope_workspace = %scope.workspace().display(),
+                runtime_workspace = %self.workspace_root.display(),
+                "SessionScope workspace does not match SessionRuntime.workspace_root; omitting scope on turn agent"
+            );
+            deps.session_scope = None;
+        }
+        deps.build_agent(
+            agent_id,
+            llm,
+            tools,
+            self.memory.episodes.clone(),
+            system_prompt,
+            reporter,
+        )
     }
 }
 

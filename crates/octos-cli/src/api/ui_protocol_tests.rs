@@ -862,3 +862,135 @@ fn t19_oup_transport_decomposition_has_no_mutable_production_statics() {
         "expected decomposed api/oup/ modules, found {module_count}"
     );
 }
+
+#[tokio::test]
+async fn t20_turn_service_uses_shared_build_turn_agent_preserving_subsystems() {
+    use crate::runtime::SessionRuntime;
+    use crate::runtime::turn_engine::{
+        LocalProfileBootstrapOptions, bootstrap_local_profile_runtime, load_retry_state,
+        local_profile,
+    };
+    use octos_core::{AgentId, SessionKey};
+
+    // 1. Structural check: OUP turn_service must construct per-turn agents via
+    //    `session_runtime.build_turn_agent(` rather than bypassing `AgentRuntimeDeps`
+    //    with raw `Agent::new_shared(`.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let turn_service_src =
+        std::fs::read_to_string(manifest_dir.join("src/api/oup/turn_service.rs"))
+            .expect("read turn_service.rs");
+    assert!(
+        turn_service_src.contains("session_runtime\n        .build_turn_agent(")
+            || turn_service_src.contains("session_runtime.build_turn_agent("),
+        "turn_service.rs must build per-turn agents via session_runtime.build_turn_agent"
+    );
+    assert!(
+        !turn_service_src.contains("Agent::new_shared("),
+        "turn_service.rs must not bypass AgentRuntimeDeps via raw Agent::new_shared("
+    );
+
+    // 2. Runtime parity check: SessionRuntime::build_turn_agent preserves every
+    //    session-scoped subsystem and persists retry-state updates cleanly.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let workspace = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let data_dir = tmp.path().join("data");
+    let cfg = crate::config::Config {
+        provider: Some("test".to_string()),
+        model: Some("test-model".to_string()),
+        ..crate::config::Config::default()
+    };
+    let profile = local_profile("_main", &cfg);
+    let profile_runtime = bootstrap_local_profile_runtime(
+        LocalProfileBootstrapOptions {
+            config: cfg,
+            profile,
+            data_dir: data_dir.clone(),
+            config_home: data_dir.clone(),
+            no_retry: true,
+            provider: Some(Arc::new(NoopTestLlm)),
+            tool_profile: None,
+            save_episodes: false,
+        },
+        &data_dir,
+        false,
+    )
+    .await
+    .expect("bootstrap profile runtime");
+
+    let session = SessionRuntime::bootstrap(
+        &profile_runtime,
+        SessionKey::new("web", "t20-oup-parity"),
+        Some(workspace.clone()),
+    )
+    .await
+    .expect("bootstrap session runtime");
+
+    let turn_agent = session.build_turn_agent(
+        AgentId::new("ui-protocol-test"),
+        profile_runtime.llm.clone(),
+        Arc::clone(&session.tools),
+        "system".to_string(),
+        None,
+        None,
+    );
+
+    assert!(turn_agent.file_state_cache().is_some());
+    assert!(turn_agent.subagent_output_router().is_some());
+    assert!(turn_agent.subagent_summary_generator().is_some());
+    assert!(turn_agent.sandbox_config().is_some());
+    assert_eq!(turn_agent.workspace_root(), Some(workspace.as_path()));
+    assert!(turn_agent.persistent_retry_state().is_some());
+    assert_eq!(
+        turn_agent.hook_context().and_then(|c| c.profile_id),
+        Some("_main".to_string())
+    );
+
+    // Mutate retry state through the turn agent's handle, persist via
+    // `agent_deps.persist_retry_state()`, and confirm reload sees the update.
+    {
+        let retry_handle = turn_agent
+            .persistent_retry_state()
+            .expect("persistent retry state");
+        let mut guard = retry_handle.lock().unwrap();
+        guard.grace_calls_fired += 1;
+    }
+    session.agent_deps.persist_retry_state();
+    let retry_path = session
+        .agent_deps
+        .retry_state_path
+        .as_ref()
+        .expect("retry_state_path");
+    assert!(retry_path.exists(), "retry_state sidecar must be persisted");
+    let reloaded = load_retry_state(retry_path);
+    assert_eq!(reloaded.grace_calls_fired, 1);
+}
+
+struct NoopTestLlm;
+
+#[async_trait::async_trait]
+impl octos_llm::LlmProvider for NoopTestLlm {
+    async fn chat(
+        &self,
+        _messages: &[octos_core::Message],
+        _tools: &[octos_llm::ToolSpec],
+        _config: &octos_llm::ChatConfig,
+    ) -> eyre::Result<octos_llm::ChatResponse> {
+        Ok(octos_llm::ChatResponse {
+            content: Some("ok".to_string()),
+            tool_calls: vec![],
+            usage: octos_llm::TokenUsage::default(),
+            stop_reason: octos_llm::StopReason::EndTurn,
+            reasoning_content: None,
+            provider_index: None,
+        })
+    }
+
+    fn model_id(&self) -> &str {
+        "noop-test-model"
+    }
+
+    fn provider_name(&self) -> &str {
+        "noop"
+    }
+}

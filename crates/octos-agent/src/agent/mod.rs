@@ -1275,11 +1275,21 @@ impl Agent {
         self
     }
 
+    /// Returns the attached embedding provider, if any.
+    pub fn embedder(&self) -> Option<&Arc<dyn EmbeddingProvider>> {
+        self.embedder.as_ref()
+    }
+
     /// Attach the Recall/Knowledge index so saved episodes are mirrored
     /// into it (and memory prompt segments can rank bank pages).
     pub fn with_recall(mut self, recall: Arc<octos_memory::RecallStore>) -> Self {
         self.recall = Some(recall);
         self
+    }
+
+    /// Returns the attached Recall/Knowledge index, if any.
+    pub fn recall(&self) -> Option<&Arc<octos_memory::RecallStore>> {
+        self.recall.as_ref()
     }
 
     /// Set lifecycle hooks executor.
@@ -1616,6 +1626,11 @@ impl Agent {
             self.tools = Arc::new(copy);
         }
         self
+    }
+
+    /// Returns the workspace root anchored on the agent's tool registry, if any.
+    pub fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.tools.workspace_root()
     }
 
     /// Get a snapshot of the current system prompt.
