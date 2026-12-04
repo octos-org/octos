@@ -526,13 +526,6 @@ pub struct Agent {
     /// preferences. `None` means no profile was explicitly applied — the
     /// agent runs in legacy pre-M8.3 mode.
     pub(super) profile: Option<Arc<crate::profile::ProfileDefinition>>,
-    /// Three-tier compaction runner (harness M8.5). Optional — when wired,
-    /// the loop runs tier 1 (micro-compaction) at the top of each iteration
-    /// and decorates Anthropic requests with the tier-2
-    /// `context_management` payload. Tier 3 delegates to the existing
-    /// [`crate::compaction::CompactionRunner`] wrapped as a
-    /// [`crate::compaction_tiered::FullCompactor`].
-    pub(super) tiered_compaction: Option<Arc<crate::compaction_tiered::TieredCompactionRunner>>,
     /// M8.7 sub-agent output router. When configured, the spawn_only
     /// background branch in `execution.rs` calls
     /// [`crate::SubAgentOutputRouter::mark_terminal`] when a task ends so
@@ -722,7 +715,6 @@ impl Agent {
             file_state_cache: None,
             execution_lifetime_guard: None,
             profile: None,
-            tiered_compaction: None,
             subagent_output_router: None,
             subagent_summary_generator: None,
             session_usage_base: None,
@@ -809,7 +801,6 @@ impl Agent {
             file_state_cache: None,
             execution_lifetime_guard: None,
             profile: None,
-            tiered_compaction: None,
             subagent_output_router: None,
             subagent_summary_generator: None,
             session_usage_base: None,
