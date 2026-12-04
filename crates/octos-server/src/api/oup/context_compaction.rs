@@ -997,6 +997,7 @@ pub(super) fn appui_context_prompt_policy(
         include_reasoning: PromptBuildPolicy::reasoning_for_model(llm_provider.model_id()),
         supports_media: true,
         max_prompt_token_estimate: None,
+        context_pressure_budget: None,
         model_capability_id: format!(
             "{}/{}",
             llm_provider.provider_name(),
@@ -1859,6 +1860,7 @@ impl AppUiPromptContextBridge {
             include_reasoning: PromptBuildPolicy::reasoning_for_model(&request.model_id),
             supports_media: true,
             max_prompt_token_estimate: None,
+            context_pressure_budget: None,
             model_capability_id: format!("{}/{}", request.provider_name, request.model_id),
             redact_memory_events: false,
         }
@@ -2071,7 +2073,15 @@ impl PromptContextManager for AppUiPromptContextBridge {
         // `policy` above stays uncapped for the record/coverage/compaction
         // passes so the persisted transcript is never re-recorded from a
         // trimmed view.
-        let out_policy = self.outgoing_prompt_policy(&request);
+        let mut out_policy = self.outgoing_prompt_policy(&request);
+        // Compaction cannot summarize the pinned tail of a long tool loop;
+        // keep the outgoing request inside the provider window regardless.
+        out_policy.context_pressure_budget = Some(
+            (request.context_window as usize * APPUI_CONTEXT_PRESSURE_NUMERATOR
+                / APPUI_CONTEXT_PRESSURE_DENOMINATOR)
+                .saturating_sub(overhead)
+                .max(1),
+        );
         let frame = scratch.manager.for_prompt(&out_policy);
         // `context.state.v1`: push the live estimate so the client's gauge
         // follows the turn instead of freezing at the session-open value
