@@ -519,7 +519,6 @@ Plus M8-era top-level modules in `crates/octos-agent/src/`:
 - `validators.rs`, `permissions.rs`, `progress.rs`, `summarizer.rs` — Helpers
 - `workspace_contract.rs`, `workspace_git.rs`, `workspace_policy.rs` — Worktree integrity
 - `prompt_guard.rs` — Prompt-injection detection (`ThreatKind`)
-- `event_bus.rs` — In-process pub/sub for live events
 
 ### Agent Core
 
@@ -1040,38 +1039,9 @@ pub enum ProgressEvent {
 }
 ```
 
-#### Implementations (3)
+#### Implementations (2)
 
 **SilentReporter** — no-op, used as default when no reporter is configured.
-
-**ConsoleReporter** — CLI output with ANSI colors and streaming support:
-
-```rust
-pub struct ConsoleReporter {
-    use_colors: bool,
-    verbose: bool,
-    stdout: Mutex<BufWriter<Stdout>>,  // buffered for streaming chunks
-}
-```
-
-| Event | Output |
-|---|---|
-| Thinking | `\r⟳ Thinking... (iteration N)` (overwrites line, yellow) |
-| Response | `◆ first 3 lines...` (cyan, clears Thinking line) |
-| ToolStarted | `\r⚙ Running tool_name...` (overwrites line, yellow) |
-| ToolCompleted | `✓ tool_name (duration)` green or `✗ tool_name` red; verbose: 5 lines of output + `...` |
-| FileModified | `📝 Modified: path` (green) |
-| TokenUsage | `Tokens: N in, N out` (verbose only, dim) |
-| TaskCompleted | `✓ Completed N iterations, Xs` or `✗ Failed after N iterations` |
-| TaskInterrupted | `⚠ Interrupted after N iterations.` (yellow) |
-| MaxIterationsReached | `⚠ Reached max iterations limit (N).` (yellow) |
-| TokenBudgetExceeded | `⚠ Token budget exceeded (used, limit).` (yellow) |
-| StreamChunk | Write to buffered stdout; flush only on `\n` (reduces syscalls) |
-| StreamDone | Flush + newline |
-| CostUpdate | `Tokens: N in / N out \| Cost: $X.XXXX` |
-| TaskStarted | `▶ Task: id` (verbose only, dim) |
-
-**Duration formatting**: >1s → `{:.1}s`, ≤1s → `{N}ms`.
 
 **EventBroadcaster** (feature: `api`, `octos-cli/src/api/events.rs:32`) — process-wide broadcaster that converts progress events to JSON and publishes them on a `tokio::sync::broadcast` channel. No SSE wire path remains in the chat transport; the JSON frames feed the harness/admin `/api/events/harness` endpoint, the swarm event publishers, and the UI Protocol v1 WS bridge:
 
@@ -1093,21 +1063,9 @@ pub struct EventBroadcaster {
 
 Subscribers receive events via `EventBroadcaster::subscribe() -> broadcast::Receiver<String>`. Send errors (no subscribers) are silently ignored.
 
-### Execution Environments (`exec_env.rs`)
-
-`ExecEnvironment` trait with `exec(cmd, args, env)`, `read_file(path)`, `write_file(path, content)`, `file_exists(path)`, `list_dir(path)`. Two implementations: `LocalEnvironment` (tokio::process::Command) and `DockerEnvironment` (docker exec). Environment variables sanitized via shared `BLOCKED_ENV_VARS`. Docker paths validated against injection characters (`\0`, `\n`, `\r`, `:`). Docker env vars forwarded via `--env` flags.
-
-### Provider Toolsets (`provider_tools.rs`)
-
-`ToolAdjustment` (prefer, demote, aliases, extras) per LLM provider. `ProviderToolsets` registry with `with_defaults()` for openai/anthropic/google. Used to optimize tool presentation per provider (e.g., OpenAI prefers shell/read_file, demotes diff_edit).
-
 ### Typed Turns (`turn.rs`)
 
 `Turn` wraps `Message` with `TurnKind` (UserInput, AssistantResponse, ToolResult, SteeringFollowUp, SystemReminder, RetrievedContext) and iteration number. `turns_to_messages()` converts back to `Vec<Message>` for LLM calls. Enables semantic analysis of conversation history.
-
-### Event Bus (`event_bus.rs`)
-
-`EventBus` with typed `EventSubscriber` for pub/sub within the agent. Decouples event producers (tool execution, LLM calls) from consumers (logging, metrics, UI updates).
 
 ### Loop Detection (`loop_detect.rs`)
 
@@ -1119,11 +1077,7 @@ Detects repetitive agent behavior (e.g., calling the same tool with same args). 
 
 ### Steering (`steering.rs`)
 
-`SteeringMessage` with `SteeringSender`/`SteeringReceiver` (mpsc channel). Allows external control of agent behavior mid-conversation (e.g., injecting guidance, changing strategy).
-
-### Prompt Layers (`prompt_layer.rs`)
-
-`PromptLayerBuilder` for composing system prompts from multiple sources (base prompt, persona, user context, memory, skills). Layers are concatenated in order with configurable separators.
+`SteerBuffer` (shared as `SharedSteerBuffer`) queues user input that arrives mid-turn; the agent loop drains it FIFO at the top of each iteration and appends the items as plain user messages. Steering is not an interrupt.
 
 ---
 
@@ -1473,10 +1427,10 @@ crates/
 ├── octos-agent/src/
 │   ├── lib.rs, behaviour.rs, bootstrap.rs, builtin_skills.rs,
 │   │  bundled_app_skills.rs, compaction.rs, compaction_tiered.rs,
-│   │  cost_ledger.rs, event_bus.rs, exec_env.rs, file_state_cache.rs,
+│   │  cost_ledger.rs, file_state_cache.rs,
 │   │  harness_errors.rs, harness_events.rs, hooks.rs, loop_detect.rs,
 │   │  mcp.rs, mcp_server.rs, permissions.rs, policy.rs, progress.rs,
-│   │  prompt_guard.rs, prompt_layer.rs, provider_tools.rs, sanitize.rs,
+│   │  prompt_guard.rs, sanitize.rs,
 │   │  session.rs, skills.rs, steering.rs, subagent_output.rs,
 │   │  subagent_summary.rs, subprocess_env.rs, summarizer.rs,
 │   │  task_supervisor.rs, turn.rs, validators.rs,
