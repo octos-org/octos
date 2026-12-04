@@ -1,9 +1,6 @@
 //! Site project templates: build output directories and workspace policies.
-use octos_agent::workspace_policy::WorkspacePolicyWorkspace;
 use octos_agent::{
-    ValidationPolicy, WorkspaceArtifactsPolicy, WorkspacePolicy, WorkspacePolicyKind,
-    WorkspaceSnapshotTrigger, WorkspaceTrackingPolicy, WorkspaceVersionControlPolicy,
-    WorkspaceVersionControlProvider,
+    ValidationPolicy, WorkspaceArtifactsPolicy, WorkspacePolicy, WorkspaceProjectKind,
 };
 use std::collections::BTreeMap;
 
@@ -54,9 +51,8 @@ impl SiteTemplate {
 
     pub const fn output_dir(self) -> &'static str {
         match self {
-            Self::AstroSite => "dist",
+            Self::AstroSite | Self::ReactVite => "dist",
             Self::NextjsApp => "out",
-            Self::ReactVite => "dist",
             Self::Docs => "docs",
         }
     }
@@ -71,32 +67,8 @@ pub fn build_output_dir_for_template(template: &str) -> &'static str {
 }
 
 pub fn workspace_policy_for_template_kind(template: SiteTemplate) -> WorkspacePolicy {
-    let build_output_dir = build_output_dir_for_template_kind(template);
+    let entrypoint = format!("{}/index.html", template.output_dir());
     WorkspacePolicy {
-        schema_version: octos_agent::WORKSPACE_POLICY_SCHEMA_VERSION,
-        workspace: WorkspacePolicyWorkspace {
-            kind: WorkspacePolicyKind::Sites,
-        },
-        version_control: WorkspaceVersionControlPolicy {
-            provider: WorkspaceVersionControlProvider::Git,
-            auto_init: true,
-            trigger: WorkspaceSnapshotTrigger::TurnEnd,
-            fail_on_error: true,
-        },
-        tracking: WorkspaceTrackingPolicy {
-            ignore: vec![
-                "node_modules/**".into(),
-                "dist/**".into(),
-                "out/**".into(),
-                "docs/**".into(),
-                "build/**".into(),
-                ".astro/**".into(),
-                ".next/**".into(),
-                ".quarto/**".into(),
-                "*.log".into(),
-                ".DS_Store".into(),
-            ],
-        },
         validation: ValidationPolicy {
             on_turn_end: vec![
                 "file_exists:mofa-site-session.json".into(),
@@ -104,20 +76,16 @@ pub fn workspace_policy_for_template_kind(template: SiteTemplate) -> WorkspacePo
                 "file_exists:optimized-prompt.md".into(),
             ],
             on_source_change: Vec::new(),
-            on_completion: vec![format!("file_exists:{build_output_dir}/index.html")],
+            on_completion: vec![format!("file_exists:{entrypoint}")],
             validators: Vec::new(),
         },
         artifacts: WorkspaceArtifactsPolicy {
             entries: BTreeMap::from([
-                ("primary".into(), format!("{build_output_dir}/index.html")),
-                (
-                    "entrypoint".into(),
-                    format!("{build_output_dir}/index.html"),
-                ),
+                ("primary".into(), entrypoint.clone()),
+                ("entrypoint".into(), entrypoint),
             ]),
         },
-        spawn_tasks: BTreeMap::new(),
-        compaction: None,
+        ..WorkspacePolicy::for_kind(WorkspaceProjectKind::Sites)
     }
 }
 
