@@ -92,22 +92,7 @@ impl Agent {
         let original_count = messages.len();
         let dropped = split - 1;
         messages.drain(1..split);
-        messages.insert(
-            1,
-            Message {
-                role: MessageRole::System,
-                content: summary_text,
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: chrono::Utc::now(),
-                source: None,
-                participant: None,
-            },
-        );
+        messages.insert(1, Message::system(summary_text));
         self.invalidate_compacted_file_reads();
 
         info!(

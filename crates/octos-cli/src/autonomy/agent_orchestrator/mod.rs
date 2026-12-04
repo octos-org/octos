@@ -3190,17 +3190,10 @@ impl InProcessAgentOrchestrator {
     /// claim is persisted through the goal's own ledger, so it is recovered
     /// by any process that reopens the ledger after a restart.
     pub(crate) fn claim_main_tree_owner(&self, profile_data_dir: &std::path::Path, goal_id: &str) {
-        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        if let Err(error) = std::fs::create_dir_all(&ledger_dir) {
-            tracing::warn!(%error, "main-tree owner claim: ledger dir create failed (best-effort)");
-            return;
-        }
-        let ledger_path = Self::goal_ledger_path(profile_data_dir, goal_id);
-        let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
+        let ledger = match Self::create_goal_ledger(profile_data_dir, goal_id) {
             Ok(ledger) => ledger,
             Err(error) => {
-                tracing::warn!(%error, ledger = %ledger_path.display(),
-                    "main-tree owner claim: ledger open failed (best-effort)");
+                tracing::warn!(%error, "main-tree owner claim: ledger open failed (best-effort)");
                 return;
             }
         };
@@ -4813,12 +4806,7 @@ impl InProcessAgentOrchestrator {
         profile_data_dir: &std::path::Path,
         goal_id: &str,
     ) -> Vec<Value> {
-        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
-        if !ledger_path.is_file() {
-            return Vec::new();
-        }
-        let Ok(ledger) = octos_fleet::GoalLedger::open(&ledger_path) else {
+        let Some(ledger) = Self::open_existing_goal_ledger(profile_data_dir, goal_id) else {
             return Vec::new();
         };
         // Read all findings for this goal (no cursor — goal_get is called
@@ -4864,15 +4852,7 @@ impl InProcessAgentOrchestrator {
         profile_data_dir: &std::path::Path,
         goal_id: &str,
     ) -> Option<Value> {
-        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
-        if !ledger_path.is_file() {
-            return None;
-        }
-        // NOTE: `GoalLedger::open` is read-write + `CREATE TABLE IF NOT
-        // EXISTS` DDL (WAL) — inherited from every existing reader, incl. the
-        // findings dump above; there is no read-only open variant yet.
-        let ledger = octos_fleet::GoalLedger::open(&ledger_path).ok()?;
+        let ledger = Self::open_existing_goal_ledger(profile_data_dir, goal_id)?;
         // Tasks by status. HONEST-SEMANTICS caveat: production's only task
         // writer today is the `running` FK stub in
         // [`Self::model_goal_record_peer_finding`] and nothing ever updates a
@@ -5329,16 +5309,10 @@ impl InProcessAgentOrchestrator {
         snapshot: &AutonomyGoalRecord,
         decided_by: &SessionKey,
     ) {
-        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        if std::fs::create_dir_all(&ledger_dir).is_err() {
-            return;
-        }
-        let ledger_path = ledger_dir.join(ledger_file_name(&snapshot.goal_id));
-        let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
+        let ledger = match Self::create_goal_ledger(profile_data_dir, &snapshot.goal_id) {
             Ok(ledger) => ledger,
             Err(error) => {
-                tracing::warn!(%error, ledger = %ledger_path.display(),
-                    "goal-ledger open failed; clear stamp skipped (best-effort)");
+                tracing::warn!(%error, "goal-ledger open failed; clear stamp skipped (best-effort)");
                 return;
             }
         };
@@ -5687,16 +5661,7 @@ impl InProcessAgentOrchestrator {
         // The ledger is keyed by goal_id; open (creating on first use) the
         // per-profile goal ledger under the orchestrator's data dir. We use
         // a stable path so all peers of the same goal land in the same file.
-        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        std::fs::create_dir_all(&ledger_dir).map_err(|e| {
-            format!(
-                "failed to create goal ledger dir {}: {e}",
-                ledger_dir.display()
-            )
-        })?;
-        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
-        let ledger = octos_fleet::GoalLedger::open(&ledger_path)
-            .map_err(|e| format!("failed to open goal ledger {}: {e}", ledger_path.display()))?;
+        let ledger = Self::create_goal_ledger(profile_data_dir, goal_id)?;
         // FK constraint: findings reference goals(goal_id). Refresh metadata
         // through the base snapshot, then settle the peer cost exactly once
         // through the additive writer (never through that snapshot's totals).
@@ -5816,15 +5781,12 @@ impl InProcessAgentOrchestrator {
             return;
         };
         let goal_id = goal_row.goal_id.clone();
-        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        if let Err(e) = std::fs::create_dir_all(&ledger_dir) {
-            tracing::warn!(error = %e, "write-grant denial: cannot create ledger dir; dropping finding");
-            return;
-        }
-        let ledger_path = ledger_dir.join(ledger_file_name(&goal_id));
-        let Ok(ledger) = octos_fleet::GoalLedger::open(&ledger_path) else {
-            tracing::warn!(path = %ledger_path.display(), "write-grant denial: cannot open ledger; dropping finding");
-            return;
+        let ledger = match Self::create_goal_ledger(profile_data_dir, &goal_id) {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                tracing::warn!(%error, "write-grant denial: cannot open ledger; dropping finding");
+                return;
+            }
         };
         // FK: goals row before findings; task stub before a task-scoped finding.
         let _ = ledger.upsert_goal_counter_base(&goal_row);
@@ -5921,16 +5883,7 @@ impl InProcessAgentOrchestrator {
                  foreign goal's ledger"
             ));
         };
-        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        std::fs::create_dir_all(&ledger_dir).map_err(|e| {
-            format!(
-                "failed to create goal ledger dir {}: {e}",
-                ledger_dir.display()
-            )
-        })?;
-        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
-        let ledger = octos_fleet::GoalLedger::open(&ledger_path)
-            .map_err(|e| format!("failed to open goal ledger {}: {e}", ledger_path.display()))?;
+        let ledger = Self::create_goal_ledger(profile_data_dir, goal_id)?;
         // FK constraint: escalations reference goals(goal_id) — upsert the goal
         // row (with REAL fields, #1957) BEFORE appending an escalation.
         let _ = ledger.upsert_goal_counter_base(&goal_row);
@@ -6008,7 +5961,7 @@ impl InProcessAgentOrchestrator {
         resolution: &str,
         resolved_by: &str,
     ) -> Result<usize, String> {
-        let ledger_path = Self::goal_ledger_dir(profile_data_dir).join(ledger_file_name(goal_id));
+        let ledger_path = Self::goal_ledger_path(profile_data_dir, goal_id);
         if !ledger_path.exists() {
             return Ok(0);
         }
@@ -6035,12 +5988,7 @@ impl InProcessAgentOrchestrator {
         profile_data_dir: &std::path::Path,
         goal_id: &str,
     ) -> Vec<Value> {
-        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
-        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
-        if !ledger_path.is_file() {
-            return Vec::new();
-        }
-        let Ok(ledger) = octos_fleet::GoalLedger::open(&ledger_path) else {
+        let Some(ledger) = Self::open_existing_goal_ledger(profile_data_dir, goal_id) else {
             return Vec::new();
         };
         let now_ms = now_ms_u64();
@@ -6094,6 +6042,38 @@ impl InProcessAgentOrchestrator {
         goal_id: &str,
     ) -> std::path::PathBuf {
         Self::goal_ledger_dir(profile_data_dir).join(ledger_file_name(goal_id))
+    }
+
+    /// Open a goal's ledger only if its file already exists. `GoalLedger::open`
+    /// is read-write + `CREATE TABLE IF NOT EXISTS` (there is no read-only
+    /// variant), so readers must not create the file as a side effect.
+    fn open_existing_goal_ledger(
+        profile_data_dir: &std::path::Path,
+        goal_id: &str,
+    ) -> Option<octos_fleet::GoalLedger> {
+        let ledger_path = Self::goal_ledger_path(profile_data_dir, goal_id);
+        if !ledger_path.is_file() {
+            return None;
+        }
+        octos_fleet::GoalLedger::open(&ledger_path).ok()
+    }
+
+    /// Open (creating on first use) a goal's ledger under the profile's
+    /// ledger dir.
+    fn create_goal_ledger(
+        profile_data_dir: &std::path::Path,
+        goal_id: &str,
+    ) -> Result<octos_fleet::GoalLedger, String> {
+        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
+        std::fs::create_dir_all(&ledger_dir).map_err(|e| {
+            format!(
+                "failed to create goal ledger dir {}: {e}",
+                ledger_dir.display()
+            )
+        })?;
+        let ledger_path = ledger_dir.join(ledger_file_name(goal_id));
+        octos_fleet::GoalLedger::open(&ledger_path)
+            .map_err(|e| format!("failed to open goal ledger {}: {e}", ledger_path.display()))
     }
 
     /// #2055 — goal binding for ledger task-row creation on an autonomous
