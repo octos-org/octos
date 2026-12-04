@@ -336,7 +336,7 @@ fn unix_ms(time: Option<std::time::SystemTime>) -> u128 {
         .unwrap_or(0)
 }
 
-fn delivered_fingerprint(data_dir: &Path, key: &str) -> std::io::Result<(u64, u128)> {
+fn retained_file_metadata(data_dir: &Path, key: &str) -> std::io::Result<(u64, u128)> {
     let (parent, leaf) = open_artifact_parent(data_dir, key, false)?;
     let metadata = cap_primitives::fs::stat(
         &parent,
@@ -384,7 +384,11 @@ fn remove_delivered_file(data_dir: &Path, key: &str) -> std::io::Result<()> {
     cap_primitives::fs::remove_file(&parent, Path::new(&leaf))
 }
 
-fn copy_delivered_replacing(data_dir: &Path, key: &str, source: &Path) -> std::io::Result<()> {
+fn copy_delivered_replacing(
+    data_dir: &Path,
+    key: &str,
+    source: impl FnOnce() -> std::io::Result<std::fs::File>,
+) -> std::io::Result<()> {
     let (parent, leaf) = open_artifact_parent(data_dir, key, true)?;
     let pending = open_pending_directory(data_dir, true)?;
     let temporary = uuid::Uuid::now_v7().to_string();
@@ -392,7 +396,7 @@ fn copy_delivered_replacing(data_dir: &Path, key: &str, source: &Path) -> std::i
     options.write(true).create_new(true);
     let mut destination = cap_primitives::fs::open(&pending, Path::new(&temporary), &options)?;
     let result = (|| {
-        let mut source = std::fs::File::open(source)?;
+        let mut source = source()?;
         std::io::copy(&mut source, &mut destination)?;
         destination.sync_all()?;
         cap_primitives::fs::rename(&pending, Path::new(&temporary), &parent, Path::new(&leaf))
@@ -522,13 +526,13 @@ fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std:
     let mut changed = false;
     let keys: Vec<String> = manifest.entries.keys().cloned().collect();
     for key in keys {
-        let fingerprint = match delivered_fingerprint(data_dir, &key) {
-            Ok(fingerprint) => Some(fingerprint),
+        let file_metadata = match retained_file_metadata(data_dir, &key) {
+            Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         let state = manifest.entries[&key].state;
-        match (state, fingerprint) {
+        match (state, file_metadata) {
             (DeliveredState::Present, None) => {
                 let entry = manifest.entries.get_mut(&key).expect("entry exists");
                 entry.state = DeliveredState::Evicted;
@@ -572,7 +576,7 @@ fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std:
             if manifest.entries.contains_key(&key) {
                 continue;
             }
-            let (size_bytes, modified_unix_ms) = match delivered_fingerprint(data_dir, &key) {
+            let (size_bytes, modified_unix_ms) = match retained_file_metadata(data_dir, &key) {
                 Ok(fingerprint) => fingerprint,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
@@ -714,6 +718,46 @@ fn open_delivered(
     })
 }
 
+/// Retain a producer output, adopting bytes committed before its retention row.
+/// Retries never replace an existing copy or resurrect its tombstone.
+pub fn retain_background_output(
+    data_dir: &Path,
+    session: &SessionKey,
+    reference: &str,
+    source: impl FnOnce() -> std::io::Result<std::fs::File>,
+    policy: ArtifactRetentionPolicy,
+) -> std::io::Result<()> {
+    let dest = delivered_copy_path(data_dir, session, reference);
+    with_manifest(data_dir, policy, |manifest, root| {
+        let key = manifest_key(root, &dest)?;
+        if manifest.entries.contains_key(&key) {
+            return Ok(());
+        }
+        match open_delivered_file(root, &key) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                copy_delivered_replacing(root, &key, source)?;
+            }
+            Err(error) => return Err(error),
+        }
+        let (size_bytes, modified_unix_ms) = retained_file_metadata(root, &key)?;
+        let last_used_seq = next_seq(manifest)?;
+        manifest.entries.insert(
+            key,
+            DeliveredEntry {
+                state: DeliveredState::Present,
+                size_bytes,
+                last_used_seq,
+                message_id: None,
+                modified_unix_ms,
+                write_in_progress: false,
+            },
+        );
+        save_manifest(root, manifest)?;
+        enforce_limits(root, manifest, policy)
+    })
+}
+
 pub fn store_delivered_copies_with_policy(
     data_dir: &Path,
     key: &SessionKey,
@@ -775,8 +819,8 @@ pub fn store_delivered_copies_for_message(
             if persist_intent {
                 save_manifest(root, manifest)?;
             }
-            copy_delivered_replacing(root, &key_string, &source)?;
-            let (size_bytes, modified_unix_ms) = delivered_fingerprint(root, &key_string)?;
+            copy_delivered_replacing(root, &key_string, || std::fs::File::open(&source))?;
+            let (size_bytes, modified_unix_ms) = retained_file_metadata(root, &key_string)?;
             let last_used_seq = next_seq(manifest)?;
             manifest.entries.insert(
                 key_string,
