@@ -11,7 +11,6 @@ pub mod admin;
 pub mod admin_audit;
 pub mod admin_setup;
 pub mod auth_handlers;
-mod bilibili;
 pub(crate) mod coding_tool_contract;
 mod cron_panel;
 mod delivered_media;
@@ -25,6 +24,7 @@ pub(crate) mod host_managed;
 pub(crate) mod mcp_connectors;
 mod memory_panel;
 pub mod metrics;
+pub(crate) mod notification_events;
 pub(crate) mod ominix_runtime;
 pub(crate) mod pairing;
 pub mod preview;
@@ -39,9 +39,10 @@ pub(crate) mod skill_action_jobs;
 mod slide_edits;
 mod smart_home_bridge;
 mod smart_home_panel;
+pub(crate) mod snapshot_sharing;
 pub(crate) mod solo_auth;
 pub(crate) mod static_files;
-pub mod swarm;
+pub mod storage_accounting;
 mod ui_protocol_alpha2_bridge;
 mod ui_protocol_alpha9_bridge;
 pub(crate) mod workspace_protocol;
@@ -113,13 +114,6 @@ pub use handlers::{
 };
 #[doc(hidden)]
 pub use router::AuthIdentity as TestAuthIdentity;
-pub use swarm::{
-    BroadcasterSwarmEventSink, CostAttributionView, CostAttributionsResponse, DispatchIndexRow,
-    SubtaskView, SwarmBudgetSpec, SwarmContextSpec, SwarmDispatchDetail, SwarmDispatchRequest,
-    SwarmDispatchResponse, SwarmDispatchesResponse, SwarmReviewRequest, SwarmReviewResponse,
-    SwarmState, TestStubBackend, ValidatorView, build_swarm_state, build_test_swarm_state,
-    build_test_swarm_state_with_broadcaster, parallel_topology,
-};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -296,6 +290,8 @@ pub struct UiProtocolRuntimeResources {
     ledger: std::sync::OnceLock<Arc<ui_protocol_ledger::UiProtocolLedger>>,
     commit_observer: std::sync::OnceLock<octos_bus::MessageCommitObserver>,
     pub(crate) permission_profile_set_tasks: PermissionProfileSetTasks,
+    pub(crate) snapshot_sharing: std::sync::OnceLock<Arc<snapshot_sharing::Sharing>>,
+    background_runs: octos_store::background_runs::RunStores,
 }
 
 /// Shared application state for API handlers.
@@ -362,6 +358,7 @@ pub struct AppState {
     pub allowlist_store: Option<Arc<LoginAllowlistStore>>,
     /// Persistent audit log for state-changing admin actions.
     pub admin_audit_store: Option<Arc<AdminAuditStore>>,
+    pub storage_cleanup_plans: std::sync::Mutex<storage_accounting::StorageCleanupPlans>,
     /// Auth manager for email OTP and sessions.
     pub auth_manager: Option<Arc<AuthManager>>,
     /// Shared HTTP client for webhook proxying.
@@ -397,6 +394,8 @@ pub struct AppState {
     pub frps_port: Option<u16>,
     /// Deployment mode (local, tenant, or cloud).
     pub deployment_mode: crate::config::DeploymentMode,
+    /// Web origin for legacy administration bookmarks on the Core listener.
+    pub admin_web_origin: Option<String>,
     /// One-time pairing state (WEB-PAIRING-CONTRACT-5100): the single
     /// per-process pairing code, the API token it can be exchanged for, and
     /// the loopback origin to hand back. `Some` only for an HTTP `octos
@@ -458,10 +457,6 @@ pub struct AppState {
     pub allow_admin_shell: bool,
     /// Content catalog manager for per-profile file indexing.
     pub content_catalog_mgr: Option<Arc<ContentCatalogManager>>,
-    /// Shared swarm state for the M7.6 contract-authoring dashboard.
-    /// `None` when swarm wiring is not configured — handlers return
-    /// `503 Service Unavailable` in that case.
-    pub swarm_state: Option<Arc<swarm::SwarmState>>,
     /// Optional path to the JSONL harness-event sink. When `Some`,
     /// typed harness events (e.g. `SwarmReviewDecision`) are appended
     /// to the file in addition to being broadcast live to harness
@@ -578,6 +573,9 @@ impl AppState {
             user_store: None,
             allowlist_store: None,
             admin_audit_store: None,
+            storage_cleanup_plans: std::sync::Mutex::new(
+                storage_accounting::StorageCleanupPlans::new(),
+            ),
             auth_manager: None,
             http_client: reqwest::Client::new(),
             config_path: None,
@@ -592,6 +590,7 @@ impl AppState {
             frps_server: None,
             frps_port: None,
             deployment_mode: crate::config::DeploymentMode::Local,
+            admin_web_origin: None,
             pairing: None,
             solo_login_enabled: false,
             host_managed: None,
@@ -603,7 +602,6 @@ impl AppState {
             mcp_stdio_allowlist: Vec::new(),
             allow_admin_shell: false,
             content_catalog_mgr: None,
-            swarm_state: None,
             harness_event_sink_path: None,
             credential_pool: None,
             content_classifier: None,

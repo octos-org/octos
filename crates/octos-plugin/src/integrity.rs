@@ -38,7 +38,7 @@ pub struct RemoteBinaryProof<'a> {
 /// Canonical bytes a hub publisher signs for one downloadable artifact.
 /// The URL is intentionally excluded so a reviewed artifact may move to a
 /// mirror. Direct manifest downloads use `-` for the two registry-only fields.
-pub fn remote_binary_signing_message(
+pub(crate) fn remote_binary_signing_message(
     package: &str,
     platform: &str,
     sha256: &str,
@@ -69,7 +69,9 @@ pub fn verify_remote_binary(bytes: &[u8], proof: RemoteBinaryProof<'_>) -> Resul
         (Some(commit), Some(reviewed)) => {
             validate_registry_binary_provenance(Some(commit), Some(reviewed))?;
         }
-        _ => bail!("remote binary registry provenance is incomplete"),
+        _ => {
+            bail!("remote binary registry provenance is incomplete");
+        }
     }
     let signature = proof.signature.ok_or_else(|| {
         eyre::eyre!("remote binary has no Ed25519 signature; refusing unsigned download")

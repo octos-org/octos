@@ -7,9 +7,7 @@
 //! The JSON shape produced by [`event_to_json`] is now consumed by:
 //!
 //! * the harness/admin `/api/events/harness` endpoint (subscribes to
-//!   the broadcaster for M7.6 swarm-dashboard live frames),
-//! * the swarm dispatch / cost-attribution typed event publishers in
-//!   `crate::api::swarm`,
+//!   the broadcaster for live frames),
 //! * the UI Protocol v1 WS bridge in `crate::api::ui_protocol`, which
 //!   reuses `event_to_json` to encode forwarded progress frames.
 //!
@@ -25,8 +23,8 @@ pub(super) fn assistant_segment_id_for_iteration(thread_id: &str, iteration: u32
     format!("{thread_id}:assistant:iteration:{iteration}")
 }
 
-/// Process-wide broadcaster of progress events, used by the harness +
-/// swarm event surfaces. Publishes pre-serialized JSON frames so
+/// Process-wide broadcaster of progress events, used by the harness
+/// event surface. Publishes pre-serialized JSON frames so
 /// downstream subscribers (admin dashboard, M7.8 live gate) can forward
 /// them verbatim.
 pub struct EventBroadcaster {
@@ -42,16 +40,6 @@ impl EventBroadcaster {
     /// Subscribe to the event stream.
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
         self.tx.subscribe()
-    }
-
-    /// Send a raw pre-encoded JSON frame. Used by typed endpoints
-    /// (M7.6 swarm review decision) that construct the JSON body
-    /// directly instead of routing through a [`ProgressEvent`].
-    /// Returns the number of receivers the frame reached (0 when no
-    /// subscribers are connected — the send silently drops, matching
-    /// the `report` impl).
-    pub(crate) fn tx_send(&self, payload: String) -> usize {
-        self.tx.send(payload).unwrap_or(0)
     }
 }
 

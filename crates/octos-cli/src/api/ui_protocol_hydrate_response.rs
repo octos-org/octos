@@ -1,8 +1,14 @@
 use octos_core::ui_protocol::{HydrateMessageChunk, HydrateMessageCursor};
 
-async fn send_hydrate_result(ws: &WsConnection, id: String, result: SessionHydrateResult) {
+async fn send_hydrate_result(
+    ws: &WsConnection,
+    id: String,
+    result: SessionHydrateResult,
+    complete_messages: bool,
+) {
     let request_id = id.clone();
-    let frame = tokio::task::spawn_blocking(move || hydrate_frame(&request_id, result))
+    let frame =
+        tokio::task::spawn_blocking(move || hydrate_frame(&request_id, result, complete_messages))
         .await
         .unwrap_or_else(|error| {
             Err(RpcError::internal_error(format!(
@@ -110,9 +116,17 @@ fn message_range(rows: &[HydratedMessage], snapshot: &UiCursor) -> Option<Hydrat
     })
 }
 
-fn hydrate_frame(id: &str, mut result: SessionHydrateResult) -> Result<String, RpcError> {
+fn hydrate_frame(
+    id: &str,
+    mut result: SessionHydrateResult,
+    complete_messages: bool,
+) -> Result<String, RpcError> {
     if let Some(text) = bounded_hydrate_json(&RpcResponse::success(id, &result))? {
         return Ok(text);
+    }
+    // A complete export returns the whole history or FRAME_TOO_LARGE, never a preview.
+    if complete_messages {
+        return Err(app_ui_codec::frame_too_large_error());
     }
     #[derive(Serialize)]
     struct Preview<'a> {
@@ -292,4 +306,66 @@ fn deliver_message_chunk(
         }
     });
     deliver_hydrate_frame(ws, id, frame);
+}
+
+#[cfg(test)]
+mod hydrate_response_security_tests {
+    use super::*;
+    use octos_core::ui_protocol::{SessionHydrateResult, UiFileMutationNotice};
+
+    #[test]
+    fn bounded_hydrate_preserves_the_newest_turn_and_marks_whole_omitted_rows() {
+        let body = format!(
+            "| units | amount |\n{}\n```rs\nfn main() {{}}\n```",
+            "数".repeat(4_000)
+        );
+        let messages = (0..120)
+            .map(|seq| {
+                serde_json::json!({
+                    "seq": seq, "role": (["user", "tool", "assistant"][seq % 3]), "content": &body,
+                    "persisted_at": "2026-12-01T00:00:00Z",
+                })
+            })
+            .collect::<Vec<_>>();
+        let result = serde_json::from_value(serde_json::json!({
+            "session_id": "local:long", "cursor": {"stream":"local:long","seq":120},
+            "messages": messages, "file_mutations": [],
+        }))
+        .unwrap();
+        let text = hydrate_frame("read", result, false).unwrap();
+        assert!(text.len() <= MAX_TEXT_FRAME_BYTES);
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        let rows = frame["result"]["messages"].as_array().unwrap();
+        assert!(rows.ends_with(&messages[117..]));
+        let gap = rows
+            .iter()
+            .find_map(|r| r.get("__octos_preview_omitted__"))
+            .unwrap();
+        assert_eq!(
+            gap["count"].as_u64().unwrap() as usize + rows.len() - 1,
+            messages.len()
+        );
+        for row in rows.iter().filter(|r| r.get("seq").is_some()) {
+            assert_eq!(row, &messages[row["seq"].as_u64().unwrap() as usize]);
+        }
+    }
+
+    #[test]
+    fn hydrate_budget_unshrinkable_changes_fail_without_partial_result() {
+        let mut result: SessionHydrateResult = serde_json::from_value(serde_json::json!({
+            "session_id": "local:hydrate-oversized",
+            "cursor": {"stream": "local:hydrate-oversized", "seq": 0},
+        }))
+        .unwrap();
+        result.file_mutations = Some(vec![UiFileMutationNotice::new(
+            "\\".repeat(MAX_TEXT_FRAME_BYTES),
+            "modify",
+        )]);
+
+        let error = hydrate_frame("same-request-id", result, false)
+            .expect_err("an unshrinkable frame must fail instead of dropping data");
+        let data = error.data.as_ref().unwrap();
+        assert_eq!(data["kind"], "hydrate_references_unavailable");
+        assert_eq!(data["reason"], "response_bytes_limit");
+    }
 }

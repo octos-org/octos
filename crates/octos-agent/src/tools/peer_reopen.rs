@@ -30,7 +30,7 @@ use super::{Tool, ToolResult};
 /// Host callback that reopens a closed peer. The argument is the trimmed
 /// identifier (peer name or slug); the host authorizes (originator-only) and
 /// clears the durable close marker, returning a confirmation or an error.
-pub type PeerReopenCallback = Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>;
+pub(crate) type PeerReopenCallback = Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>;
 
 /// `peer_reopen` tool. See the module docs for the reopen semantics.
 pub struct PeerReopenTool {

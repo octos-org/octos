@@ -288,6 +288,8 @@ fn cmd_add(
         id: id.clone(),
         name: name.clone(),
         enabled: true,
+        revision: 0,
+        window: Default::default(),
         schedule,
         payload: CronPayload {
             message,
@@ -334,6 +336,13 @@ fn cmd_remove(store_path: &std::path::Path, job_id: &str) -> Result<()> {
         ),
     };
     store.jobs.remove(index);
+    if let Some(runs) = store
+        .extra
+        .get_mut("runs")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        runs.retain(|run| run["job_id"].as_str() != Some(job_id));
+    }
     save_store(store_path, &store)?;
     println!("{} Removed job {}", "OK".green(), job_id.cyan());
     Ok(())
@@ -344,12 +353,7 @@ fn cmd_enable(store_path: &std::path::Path, job_id: &str, enabled: bool) -> Resu
     let now_ms = Utc::now().timestamp_millis();
 
     if let Some(job) = store.jobs.iter_mut().find(|j| j.id == job_id) {
-        job.enabled = enabled;
-        if enabled {
-            job.compute_next_run(now_ms);
-        } else {
-            job.state.next_run_at_ms = None;
-        }
+        job.set_enabled(enabled, now_ms);
         let name = job.name.clone();
         save_store(store_path, &store)?;
 

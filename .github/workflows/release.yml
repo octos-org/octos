@@ -28,8 +28,8 @@ env:
   RUST_VERSION: "1.97.1"
   # embed-llama: the bundled in-process embedder (llama.cpp, needs cmake on
   # the runner). The macOS job adds Metal below.
-  FEATURES: "api,telegram,discord,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3,embed-llama"
-  SKILL_CRATES: "-p news_fetch -p deep-search -p deep-crawl -p send-email -p account-manager -p voice -p clock -p weather -p office -p smart-home -p skill-evolve"
+  FEATURES: "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3,embed-llama"
+  SKILL_CRATES: "-p deep-search -p deep-crawl -p voice -p weather -p office -p smart-home"
 
 jobs:
   check-version:
@@ -58,7 +58,7 @@ jobs:
     runs-on: macos-15
     env:
       # Apple Silicon: offload the bundled embedder to Metal.
-      FEATURES: "api,telegram,discord,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3,embed-llama-metal"
+      FEATURES: "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3,embed-llama-metal"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -81,19 +81,6 @@ jobs:
             home_dir=$(cygpath -w "$home_dir"); cargo_dir=$(cygpath -w "$cargo_dir"); ws_dir=$(cygpath -w "$ws_dir")
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
-
-      - name: Build dashboard
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin or /app SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
-          git submodule update --init octos-web
-          bash scripts/build-web-app.sh
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |
@@ -142,19 +129,6 @@ jobs:
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
-      - name: Build dashboard
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin or /app SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
-          git submodule update --init octos-web
-          bash scripts/build-web-app.sh
-          bash scripts/build-swarm-app.sh
-
       - name: Build
         run: |
           cargo build --release -p octos-cli --features ${{ env.FEATURES }}
@@ -201,19 +175,6 @@ jobs:
             home_dir=$(cygpath -w "$home_dir"); cargo_dir=$(cygpath -w "$cargo_dir"); ws_dir=$(cygpath -w "$ws_dir")
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
-
-      - name: Build dashboard
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin or /app SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
-          git submodule update --init octos-web
-          bash scripts/build-web-app.sh
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |
@@ -262,20 +223,6 @@ jobs:
             home_dir=$(cygpath -w "$home_dir"); cargo_dir=$(cygpath -w "$cargo_dir"); ws_dir=$(cygpath -w "$ws_dir")
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
-
-      - name: Build dashboard
-        shell: bash
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin or /app SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
-          git submodule update --init octos-web
-          bash scripts/build-web-app.sh
-          bash scripts/build-swarm-app.sh
 
       - name: Build
         run: |

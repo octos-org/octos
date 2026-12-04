@@ -97,7 +97,7 @@ async fn legacy_mutation(
 ) -> Response {
     let id = SessionKey("web-legacy".into());
     if deleting {
-        delete(state, &id, Some(identity)).await
+        delete_session(state, &HeaderMap::new(), Some(&identity), &id.0, None).await
     } else {
         rename(state, &id, Some(identity)).await
     }
@@ -121,38 +121,24 @@ async fn assert_local_mutation(dir: &tempfile::TempDir, present: bool, deleting:
 
 #[tokio::test]
 async fn session_mutation_unreachable_gateway_preserves_only_actual_local_success() {
-    // TCP port zero is never a connectable service, so no parallel test can
-    // occupy it between discovery and the request.
-    for present in [false, true] {
-        for deleting in [false, true] {
-            let (dir, state) = legacy_fixture(MAIN_PROFILE_ID, present).await;
-            register_gateway(&state, MAIN_PROFILE_ID, 0).await;
-            let response = legacy_mutation(&state, deleting, AuthIdentity::Admin).await;
-            assert_local_mutation(&dir, present, deleting).await;
-            assert_eq!(
-                response.status(),
-                if present {
-                    StatusCode::NO_CONTENT
-                } else {
-                    StatusCode::BAD_GATEWAY
-                }
-            );
-        }
-    }
-
-    // Real HTTP failures, including 404, must retain their exact mapping;
-    // local disk success still survives each failure and is verified above.
-    for status in [
-        StatusCode::UNAUTHORIZED,
-        StatusCode::NOT_FOUND,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        StatusCode::BAD_GATEWAY,
+    // Port zero is unreachable. A live stub returns the chosen status instead.
+    for upstream in [
+        None,
+        Some(StatusCode::UNAUTHORIZED),
+        Some(StatusCode::NOT_FOUND),
+        Some(StatusCode::INTERNAL_SERVER_ERROR),
+        Some(StatusCode::BAD_GATEWAY),
     ] {
-        let gateway = GatewayStub::start(status).await;
+        let gateway = match upstream {
+            Some(status) => Some(GatewayStub::start(status).await),
+            None => None,
+        };
+        let port = gateway.as_ref().map_or(0, |stub| stub.port);
+        let status = upstream.unwrap_or(StatusCode::BAD_GATEWAY);
         for present in [false, true] {
             for deleting in [false, true] {
                 let (dir, state) = legacy_fixture(MAIN_PROFILE_ID, present).await;
-                register_gateway(&state, MAIN_PROFILE_ID, gateway.port).await;
+                register_gateway(&state, MAIN_PROFILE_ID, port).await;
                 let response = legacy_mutation(&state, deleting, AuthIdentity::Admin).await;
                 assert_local_mutation(&dir, present, deleting).await;
                 assert_eq!(
@@ -183,16 +169,25 @@ async fn rename(
     }
 }
 
-async fn delete(
-    state: &Arc<AppState>,
-    key: &SessionKey,
-    identity: Option<AuthIdentity>,
-) -> Response {
-    delete_session(
-        State(state.clone()),
-        HeaderMap::new(),
-        identity.map(Extension),
-        axum::extract::Path(key.0.clone()),
-    )
-    .await
+#[tokio::test]
+async fn delete_retires_only_the_browser_for_the_selected_store() {
+    use octos_agent::tools::browser::managed::{BrowserBinding, SessionBrowsers};
+    let pool = SessionBrowsers::new(Default::default()).unwrap();
+    let binding = |root: &str| BrowserBinding {
+        profile: "owner".into(),
+        session: "owner:api:one".into(),
+        workspace: root.into(),
+        store: root.into(),
+    };
+    let first = binding("one");
+    let a = pool.for_store(first.clone());
+    let b = pool.for_store(binding("two"));
+    let (_, mut updates) = a.watch().unwrap();
+    pool.session_deleted(&first.profile, &first.session, &first.store)
+        .await;
+    updates.changed().await.unwrap();
+    assert_eq!(updates.borrow().reason, Some("session_deleted"));
+    assert!(a.watch().is_none());
+    assert!(b.state().reason.is_none());
+    assert!(Arc::ptr_eq(&b, &pool.for_store(binding("two"))));
 }

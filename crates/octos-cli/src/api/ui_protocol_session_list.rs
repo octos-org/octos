@@ -35,7 +35,15 @@ async fn handle_session_list(
         }
         return;
     }
-    if features.workspace_session_refs_v1 {
+    let catalog_query =
+        params.workspace_id.is_some() || params.cursor.is_some() || params.limit.is_some();
+    // A client can negotiate SessionRefs for browser watches and still request project history.
+    let project_query = features.session_workspace_cwd
+        && params
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| !cwd.trim().is_empty());
+    if features.workspace_session_refs_v1 && (catalog_query || !project_query) {
         return handle_session_ref_list(
             ws,
             state,
@@ -47,7 +55,7 @@ async fn handle_session_list(
         )
         .await;
     }
-    if params.workspace_id.is_some() || params.cursor.is_some() || params.limit.is_some() {
+    if catalog_query {
         let _ = send_rpc_error(
             ws,
             Some(id),

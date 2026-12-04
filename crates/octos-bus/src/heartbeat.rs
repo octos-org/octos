@@ -117,7 +117,7 @@ impl HeartbeatService {
 
 /// Check if HEARTBEAT.md content has no actionable items.
 /// Empty means: blank lines, markdown headers, HTML comments, empty checkboxes only.
-pub fn is_heartbeat_empty(content: &str) -> bool {
+pub(crate) fn is_heartbeat_empty(content: &str) -> bool {
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {

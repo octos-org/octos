@@ -10,28 +10,23 @@ use metrics::counter;
 use octos_core::{AgentId, InboundMessage, SessionScope, Task, TaskContext, TaskKind, TaskResult};
 use octos_llm::{ContextWindowOverride, LlmProvider, ProviderRouter};
 use octos_memory::EpisodeStore;
-use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tracing::{info, warn};
 
 use super::mcp_agent::{
-    DispatchContextContract, DispatchOutcome, DispatchRequest, DispatchResponse,
-    McpAgentBackendConfig, SessionDispatchPermissions, SharedBackend, build_backend_from_config,
+    DispatchContextContract, DispatchRequest, SessionDispatchPermissions, SharedBackend,
     build_dispatch_event_payload, dispatch_with_metrics, session_backend,
 };
 use super::{Tool, ToolPolicy, ToolRegistry, ToolResult};
 use crate::file_state_cache::FileStateCache;
-use crate::harness_events::{HarnessEvent, HarnessEventSink, write_event_to_sink};
+use crate::harness_events::{HarnessEvent, HarnessEventSink};
 use crate::prompt_context::PromptContextManager;
 use crate::role_template::RoleTemplate;
 use crate::sandbox::{SandboxConfig, create_sandbox};
 use crate::subagent_output::SubAgentOutputRouter;
 use crate::subagent_summary::AgentSummaryGenerator;
 use crate::task_supervisor::{TaskSupervisor, TaskTerminalGuard};
-use crate::workspace_git::{
-    WorkspaceContractStatus, WorkspaceProjectKind,
-    resolve_preferred_workspace_contract_artifact_path, resolve_workspace_contract_artifact_paths,
-};
+use crate::workspace_git::resolve_workspace_contract_artifact_paths;
 use crate::{Agent, AgentConfig, HookContext, HookExecutor, HookPayload, HookResult};
 
 /// Default MCP tool name dispatched on the remote agent. Chosen to match
@@ -39,7 +34,7 @@ use crate::{Agent, AgentConfig, HookContext, HookExecutor, HookPayload, HookResu
 /// `codex mcp serve` — configurable via
 /// [`SpawnTool::with_mcp_agent_backend`] for runtimes that expose a
 /// different entry point.
-pub const DEFAULT_MCP_AGENT_TOOL_NAME: &str = "run_task";
+pub(crate) const DEFAULT_MCP_AGENT_TOOL_NAME: &str = "run_task";
 
 /// Metadata passed to the parent runtime when a spawned child needs its own
 /// caller-owned prompt context manager.
@@ -66,7 +61,7 @@ pub type ChildPromptContextManagerFactory =
 /// `"spawn depth limit (4) exceeded; refusing further nesting"` error.
 /// Bound chosen empirically: the longest legitimate workflow chain we
 /// observed in production is parent → planner → coder → tts (depth 3).
-pub const MAX_SPAWN_DEPTH: u8 = 4;
+pub(crate) const MAX_SPAWN_DEPTH: u8 = 4;
 
 /// Callback for delivering background task results directly to the session actor.
 /// Returns `true` if the result was delivered, `false` if the actor is dead
@@ -74,11 +69,11 @@ pub const MAX_SPAWN_DEPTH: u8 = 4;
 pub type BackgroundResultSender =
     Arc<dyn Fn(BackgroundResultPayload) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
 
-pub type ChildSessionLifecycleSender = Arc<
+pub(crate) type ChildSessionLifecycleSender = Arc<
     dyn Fn(ChildSessionLifecyclePayload) -> futures::future::BoxFuture<'static, bool> + Send + Sync,
 >;
 
-pub type ChildToolFactory = Arc<dyn Fn() -> Arc<dyn Tool> + Send + Sync>;
+pub(crate) type ChildToolFactory = Arc<dyn Fn() -> Arc<dyn Tool> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -593,35 +588,6 @@ pub struct ChildSessionLifecyclePayload {
     pub output_files: Vec<String>,
     pub failure_action: Option<ChildSessionFailureAction>,
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct WorkflowTerminalOutputPolicy {
-    deliver_final_artifact_only: bool,
-    forbid_intermediate_files: bool,
-    required_artifact_kind: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct WorkflowMetadata {
-    workflow_kind: String,
-    current_phase: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    allowed_tools: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    terminal_output: Option<WorkflowTerminalOutputPolicy>,
-    /// Coarse progress fraction in [0.0, 1.0] for this phase. Populated
-    /// on every workflow_runtime-driven `mark_runtime_state` so the
-    /// dashboard `runtime_detail.progress` field is non-null even for
-    /// workflows whose internal tools (e.g. `run_pipeline`) do not emit
-    /// per-event `HarnessEvent::progress`. Increments roughly with phase
-    /// transitions: 0.05 at workflow start (`research`/initial phase),
-    /// 0.95 when the runtime advances to `deliver_result`. The
-    /// task_supervisor's [`mark_completed`] path lets the lifecycle
-    /// state speak for terminal completion; we do not synthesize a
-    /// 1.0 sentinel here to avoid stepping on real progress events.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    progress: Option<f64>,
 }
 
 fn is_retryable_child_failure(text: &str) -> bool {
@@ -1529,24 +1495,6 @@ impl SpawnTool {
         self
     }
 
-    /// Direct host-created deliverables outside the agent workspace. This is
-    /// used by read-only chat sessions so Octos bookkeeping cannot create a
-    /// `.octos` directory in the reviewed repository.
-    pub fn with_deliverable_root(mut self, root: PathBuf) -> Self {
-        self.deliverable_root = Some(root);
-        self
-    }
-
-    /// Control host-side workspace state such as git worktree allocation.
-    /// This must track the parent session's file-write capability; it is
-    /// separate from the child tool sandbox because allocation happens before
-    /// the child registry exists. When disabled, a spawn that requests a
-    /// deliverable must also use [`Self::with_deliverable_root`].
-    pub fn with_workspace_write_access(mut self, allowed: bool) -> Self {
-        self.workspace_write_access = allowed;
-        self
-    }
-
     /// Require cooperative output claims for shared writable native workers.
     /// This is admission coordination, not a filesystem/security permission.
     pub fn with_require_shared_write_claims(mut self, required: bool) -> Self {
@@ -1630,11 +1578,6 @@ impl SpawnTool {
         self
     }
 
-    /// Test-only visibility: whether an embedder was threaded through.
-    pub fn embedder_for_test(&self) -> Option<&Arc<dyn octos_llm::EmbeddingProvider>> {
-        self.embedder.as_ref()
-    }
-
     /// Like [`Self::with_embedder`] but tolerates `None` — call-site
     /// sugar for optional parent embedders.
     pub fn with_optional_embedder(
@@ -1691,18 +1634,6 @@ impl SpawnTool {
         self
     }
 
-    /// Convenience: build an MCP-backed sub-agent from typed config and
-    /// wire it up as the default backend. The tool's working directory
-    /// is forwarded to stdio backends as the child's cwd.
-    pub fn with_mcp_agent_backend_config(
-        self,
-        config: &McpAgentBackendConfig,
-        tool_name: Option<String>,
-    ) -> Result<Self> {
-        let backend = build_backend_from_config(config, Some(self.working_dir.as_path()))?;
-        Ok(self.with_mcp_agent_backend(backend, tool_name))
-    }
-
     /// #714: wire a pre-dispatch policy gate for the `agent_mcp` spawn
     /// branch. Mirrors
     /// [`octos_swarm::SwarmBuilder::with_dispatch_policy`] so both
@@ -1711,19 +1642,6 @@ impl SpawnTool {
     /// `require_sandboxed`). Session permissions apply independently.
     pub fn with_dispatch_policy(mut self, policy: crate::dispatch_policy::DispatchPolicy) -> Self {
         self.dispatch_policy = Some(policy);
-        self
-    }
-
-    /// Attach a cost / provenance accountant (M7.4). Every successful
-    /// MCP sub-agent dispatch routed through this tool records an
-    /// attribution on the accountant's ledger. If the accountant carries
-    /// a [`crate::cost_ledger::CostBudgetPolicy`], pre-spawn projections
-    /// reject dispatches that breach the configured ceiling.
-    pub fn with_cost_accountant(
-        mut self,
-        accountant: Arc<crate::cost_ledger::CostAccountant>,
-    ) -> Self {
-        self.cost_accountant = Some(accountant);
         self
     }
 
@@ -1786,23 +1704,6 @@ impl SpawnTool {
         self
     }
 
-    /// M8 Runtime Parity W2.B1 introspection helper — used by tests
-    /// and the parity audit harness to assert that a SpawnTool was
-    /// fully wired with parent caches.
-    pub fn parent_file_state_cache(&self) -> Option<&Arc<FileStateCache>> {
-        self.parent_file_state_cache.as_ref()
-    }
-
-    /// M8 Runtime Parity W2.B1 introspection helper.
-    pub fn parent_subagent_output_router(&self) -> Option<&Arc<SubAgentOutputRouter>> {
-        self.parent_subagent_output_router.as_ref()
-    }
-
-    /// M8 Runtime Parity W2.B1 introspection helper.
-    pub fn parent_subagent_summary_generator(&self) -> Option<&Arc<AgentSummaryGenerator>> {
-        self.parent_subagent_summary_generator.as_ref()
-    }
-
     async fn session_backend_for_task(
         &self,
         backend: &SharedBackend,
@@ -1846,126 +1747,6 @@ impl SpawnTool {
             disallowed_tools,
         };
         session_backend(backend, &permissions).map_err(|error| deny(error.to_string()))
-    }
-
-    /// Dispatch a task to the configured MCP-backed sub-agent. Public so
-    /// callers that want direct access (e.g. harness tests) can bypass
-    /// the full spawn lifecycle. Returns the raw [`DispatchResponse`]
-    /// alongside the typed harness payload the caller should emit.
-    pub async fn dispatch_to_mcp_agent(
-        &self,
-        task: serde_json::Value,
-        session_id: &str,
-        task_id: &str,
-        workflow: Option<&str>,
-        phase: Option<&str>,
-    ) -> Result<(DispatchResponse, HarnessEvent)> {
-        let backend = self
-            .mcp_agent_backend
-            .as_ref()
-            .ok_or_else(|| eyre::eyre!("no MCP agent backend configured on SpawnTool"))?;
-        let tool_name = self
-            .mcp_agent_tool_name
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MCP_AGENT_TOOL_NAME.to_string());
-
-        let ctx = super::ToolContext::standalone_worker(
-            self.sandbox.workspace_write && self.workspace_write_access,
-        );
-        let backend = match self
-            .session_backend_for_task(
-                backend,
-                crate::dispatch_policy::DispatchTarget {
-                    dispatch_id: task_id,
-                    tool_name: &tool_name,
-                    task: &task,
-                },
-                &ctx,
-                None,
-                Vec::new(),
-            )
-            .await
-        {
-            Ok(bound) => bound,
-            Err(denial) => {
-                warn!(
-                    task_id = %task_id,
-                    outcome = %denial.last_dispatch_outcome,
-                    reason = %denial.reason,
-                    "rejecting direct MCP dispatch by DispatchPolicy gate"
-                );
-                let denied_response = DispatchResponse {
-                    outcome: DispatchOutcome::RemoteError,
-                    output: String::new(),
-                    files_to_send: Vec::new(),
-                    error: Some(format!(
-                        "dispatch rejected by policy ({}): {}",
-                        denial.last_dispatch_outcome, denial.reason
-                    )),
-                    context_contract: None,
-                };
-                let payload = build_dispatch_event_payload(
-                    session_id,
-                    task_id,
-                    workflow,
-                    phase,
-                    backend.as_ref(),
-                    &denied_response,
-                );
-                let event = HarnessEvent {
-                    schema: crate::harness_events::HARNESS_EVENT_SCHEMA_V1.to_string(),
-                    payload,
-                };
-                event.validate().map_err(|error| {
-                    eyre::eyre!("policy-denied dispatch event failed validation: {error}")
-                })?;
-                return Ok((denied_response, event));
-            }
-        };
-
-        let request = DispatchRequest::new(tool_name, task).with_context_contract(
-            // #1021 / M17-C — populate backend_kind/agent_id/risk so the
-            // evidence ledger can identify this unmanaged dispatch
-            // without parsing free-form text. Direct MCP dispatch never
-            // forks the Octos prompt context manager, so we tag it
-            // `risk: medium` (external transport, no managed context).
-            DispatchContextContract::external_unmanaged(
-                "direct_mcp_dispatch_has_no_octos_context_manager_payload",
-            )
-            .with_parent_session_key(Some(session_id.to_string()))
-            .with_child_session_key(Some(task_id.to_string()))
-            .with_backend_kind("mcp")
-            .with_agent_id(task_id.to_string())
-            .with_risk("medium"),
-        );
-        let (response, _summary) = dispatch_with_metrics(backend.as_ref(), request).await;
-        let payload = build_dispatch_event_payload(
-            session_id,
-            task_id,
-            workflow,
-            phase,
-            backend.as_ref(),
-            &response,
-        );
-        let event = HarnessEvent {
-            schema: crate::harness_events::HARNESS_EVENT_SCHEMA_V1.to_string(),
-            payload,
-        };
-        event
-            .validate()
-            .map_err(|error| eyre::eyre!("dispatch event failed validation: {error}"))?;
-        Ok((response, event))
-    }
-
-    /// Emit a pre-built dispatch event to the given sink. Noop when
-    /// `sink_path` is `None` so callers without a supervisor still see
-    /// the metrics side-effect without emitting stray events.
-    pub fn emit_dispatch_event(sink_path: Option<&str>, event: &HarnessEvent) -> Result<()> {
-        let Some(sink) = sink_path else {
-            return Ok(());
-        };
-        write_event_to_sink(sink, event)
-            .map_err(|error| eyre::eyre!("failed to write dispatch event to sink: {error}"))
     }
 
     /// Resolve the LLM provider for a sub-agent based on optional model and context_window.
@@ -2106,9 +1887,6 @@ struct Input {
     /// Canonical M14-C backend role template to apply to this child.
     #[serde(default)]
     role: Option<String>,
-    /// Optional structured workflow metadata from the session runtime.
-    #[serde(default)]
-    workflow: Option<WorkflowMetadata>,
     /// Which sub-agent backend services this request. Defaults to
     /// `"builtin"` (in-process [`Agent`]). Set to `"agent_mcp"` to
     /// dispatch via the configured [`super::mcp_agent::McpAgentBackend`].
@@ -2265,210 +2043,6 @@ fn should_deliver_output_files(files: &[PathBuf]) -> bool {
             Some("md" | "txt" | "json" | "csv")
         )
     })
-}
-
-fn encode_workflow_detail(workflow: &WorkflowMetadata) -> Option<String> {
-    serde_json::to_string(workflow).ok()
-}
-
-/// Coarse progress fraction (0.0–1.0) the workflow_runtime path attaches
-/// to `runtime_detail.progress` for a given phase. The runtime owns only
-/// two phases per workflow family — the initial phase (`research` /
-/// `design` / `scaffold` / etc.) and `deliver_result` after artifacts
-/// pass validation — so the curve is deliberately coarse: the runtime
-/// stamps a small starting value at spawn and a near-terminal value at
-/// the deliver_result transition. Finer-grained values come from the
-/// inner tools (e.g. `deep_search` inside `run_pipeline`) emitting
-/// `HarnessEvent::progress`, which `task_supervisor::apply_harness_event`
-/// folds into the same `runtime_detail.progress` field.
-///
-/// Without this seed, `runtime_detail.progress` is `null` for the entire
-/// initial phase of any workflow whose internal tools do not emit per-event
-/// progress, which the e2e live-progress gate spec relies on being non-null.
-fn workflow_phase_progress(phase: &str) -> f64 {
-    match phase {
-        "deliver_result" => 0.95,
-        "verify_outputs" | "verify_contract" => 0.9,
-        // The initial workflow_runtime phase is family-specific
-        // (`research`, `design`, `scaffold`, ...) — treat any non-terminal
-        // phase as "just started" so the runtime advertises a non-null
-        // progress value rather than `null`.
-        _ => 0.05,
-    }
-}
-
-fn workflow_artifact_matches_kind(path: &Path, kind: &str) -> bool {
-    match kind {
-        "audio" => matches!(
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.to_ascii_lowercase())
-                .as_deref(),
-            Some("mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg")
-        ),
-        "presentation" => matches!(
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.to_ascii_lowercase())
-                .as_deref(),
-            Some("pptx" | "ppt" | "pdf")
-        ),
-        "site" => matches!(
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.to_ascii_lowercase())
-                .as_deref(),
-            Some("html" | "htm" | "xhtml")
-        ),
-        "report" => matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("md" | "txt" | "pdf" | "html")
-        ),
-        _ => true,
-    }
-}
-
-fn workflow_terminal_artifact_kind(workflow: Option<&WorkflowMetadata>) -> Option<&str> {
-    workflow?
-        .terminal_output
-        .as_ref()
-        .map(|policy| policy.required_artifact_kind.as_str())
-        .filter(|kind| !kind.is_empty())
-}
-
-fn task_result_has_terminal_artifact_candidate(
-    task_result: &TaskResult,
-    workflow: Option<&WorkflowMetadata>,
-) -> bool {
-    let Some(required_kind) = workflow_terminal_artifact_kind(workflow) else {
-        return true;
-    };
-
-    task_result
-        .files_to_send
-        .iter()
-        .chain(task_result.files_modified.iter())
-        .any(|path| workflow_artifact_matches_kind(path, required_kind))
-}
-
-fn select_preferred_terminal_output(
-    files: &[PathBuf],
-    required_artifact_kind: &str,
-) -> Option<PathBuf> {
-    files
-        .iter()
-        .enumerate()
-        .max_by_key(|(index, path)| {
-            let name = path
-                .file_name()
-                .and_then(|file| file.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let mut score = 0_i32;
-            if name.contains("final") || name.contains("full") {
-                score += 20;
-            }
-            if required_artifact_kind == "audio" {
-                if name.contains("podcast") {
-                    score += 10;
-                }
-                if name.ends_with(".mp3") {
-                    score += 5;
-                }
-            } else if required_artifact_kind == "presentation" {
-                if name.contains("deck") {
-                    score += 10;
-                }
-                if name.ends_with(".pptx") {
-                    score += 5;
-                }
-            } else if required_artifact_kind == "site" {
-                if name.ends_with("index.html") {
-                    score += 10;
-                }
-                if name.contains("site") {
-                    score += 5;
-                }
-            }
-            (score, *index as i32)
-        })
-        .map(|(_, path)| path.clone())
-}
-
-fn select_workflow_terminal_files(
-    files_to_send: &[PathBuf],
-    files_modified: &[PathBuf],
-    workflow: Option<&WorkflowMetadata>,
-) -> Option<Vec<PathBuf>> {
-    let policy = workflow?.terminal_output.as_ref()?;
-    let mut candidates = if policy.forbid_intermediate_files {
-        let explicit = files_to_send.to_vec();
-        if explicit.is_empty() {
-            files_modified.to_vec()
-        } else {
-            explicit
-        }
-    } else {
-        files_to_send
-            .iter()
-            .chain(files_modified.iter())
-            .cloned()
-            .collect()
-    };
-
-    candidates.retain(|path| workflow_artifact_matches_kind(path, &policy.required_artifact_kind));
-
-    if policy.deliver_final_artifact_only {
-        return Some(
-            select_preferred_terminal_output(&candidates, &policy.required_artifact_kind)
-                .into_iter()
-                .collect(),
-        );
-    }
-
-    Some(candidates)
-}
-
-fn workflow_uses_contract_terminal_delivery(workflow: &WorkflowMetadata) -> bool {
-    matches!(
-        workflow
-            .terminal_output
-            .as_ref()
-            .map(|policy| policy.required_artifact_kind.as_str()),
-        Some("presentation" | "site")
-    )
-}
-
-fn workflow_is_research_podcast(workflow: Option<&WorkflowMetadata>) -> bool {
-    workflow.is_some_and(|workflow| workflow.workflow_kind == "research_podcast")
-}
-
-fn extract_inline_podcast_script(task_desc: &str) -> Option<String> {
-    let header_re = Regex::new(r"\[[^\]\r\n]+?\s+-\s*[^\],\r\n]+,\s*[^\]\r\n]+\]").ok()?;
-    let matches = header_re.find_iter(task_desc).collect::<Vec<_>>();
-    if matches.len() < 2 {
-        return None;
-    }
-
-    let mut script_lines = Vec::new();
-    for (index, header_match) in matches.iter().enumerate() {
-        let text_start = header_match.end();
-        let text_end = matches
-            .get(index + 1)
-            .map(|next| next.start())
-            .unwrap_or(task_desc.len());
-        let dialogue = task_desc[text_start..text_end].trim();
-        if dialogue.is_empty() {
-            continue;
-        }
-        script_lines.push(format!(
-            "{} {}",
-            header_match.as_str().trim(),
-            dialogue.replace('\n', " ").trim()
-        ));
-    }
-
-    (script_lines.len() >= 2).then(|| script_lines.join("\n"))
 }
 
 /// M8 Runtime Parity W2.B2 — single-shot recovery wrapper around
@@ -2640,61 +2214,6 @@ fn build_spawn_recovery_prompt(task_desc: &str, error_message: &str) -> String {
     )
 }
 
-async fn maybe_generate_inline_research_podcast(
-    tools: &ToolRegistry,
-    workflow: Option<&WorkflowMetadata>,
-    task_desc: &str,
-    task_result: &mut TaskResult,
-) {
-    if !workflow_is_research_podcast(workflow)
-        || !task_result.success
-        || task_result_has_terminal_artifact_candidate(task_result, workflow)
-    {
-        return;
-    }
-
-    let Some(script) = extract_inline_podcast_script(task_desc) else {
-        return;
-    };
-
-    warn!(
-        workflow = "research_podcast",
-        "worker completed without audio; invoking podcast_generate directly from inline script"
-    );
-    match tools
-        .execute("podcast_generate", &serde_json::json!({ "script": script }))
-        .await
-    {
-        Ok(tool_result) if tool_result.success => {
-            if let Some(path) = tool_result.file_modified.clone() {
-                task_result.files_modified.push(path);
-            }
-            task_result
-                .files_to_send
-                .extend(tool_result.files_to_send.clone());
-            let existing = task_result.output.trim();
-            task_result.output = if existing.is_empty() {
-                tool_result.output
-            } else {
-                format!("{existing}\n\n{}", tool_result.output)
-            };
-        }
-        Ok(tool_result) => {
-            task_result.success = false;
-            task_result.output = format!(
-                "research_podcast completed without audio, and direct podcast_generate failed: {}",
-                tool_result.output
-            );
-        }
-        Err(error) => {
-            task_result.success = false;
-            task_result.output = format!(
-                "research_podcast completed without audio, and direct podcast_generate errored: {error}"
-            );
-        }
-    }
-}
-
 /// The EFFECTIVE allow-list for the two consumers that cannot apply the local
 /// [`ToolPolicy`] deny-list: `allowed_tools` with every manifest-`disallowed`
 /// tool removed.
@@ -2737,15 +2256,8 @@ fn effective_allowed_tools(allowed_tools: &[String], disallowed_tools: &[String]
 fn build_subagent_tool_policy(
     allowed_tools: Vec<String>,
     disallowed_tools: Vec<String>,
-    workflow: Option<&WorkflowMetadata>,
 ) -> ToolPolicy {
     let mut deny = vec!["spawn".to_string()];
-    if workflow.is_some_and(workflow_uses_contract_terminal_delivery) {
-        // Contract-owned workflow families must have exactly one runtime-owned
-        // terminal delivery path. Deny explicit send_file so child workers
-        // cannot double-deliver slides/site artifacts.
-        deny.push("send_file".to_string());
-    }
     // A manifest's `disallowed_tools` is enforced here as a DENY-list. Deny
     // wins over allow (see `ToolPolicy::evaluate`), so a forbidden tool is
     // blocked even if it appears in `allow` (inline/manifest) OR was added by
@@ -2807,112 +2319,6 @@ fn ensure_subagent_tools_available(
 }
 
 const PRIMARY_CONTRACT_ARTIFACT: &str = "primary";
-
-fn workflow_contract_kind_label(kind: WorkspaceProjectKind) -> &'static str {
-    match kind {
-        WorkspaceProjectKind::Slides => "slides",
-        WorkspaceProjectKind::Sites => "site",
-    }
-}
-
-fn workflow_contract_project_kind(workflow: &WorkflowMetadata) -> Option<WorkspaceProjectKind> {
-    match workflow
-        .terminal_output
-        .as_ref()
-        .map(|policy| policy.required_artifact_kind.as_str())
-    {
-        Some("presentation") => Some(WorkspaceProjectKind::Slides),
-        Some("site") => Some(WorkspaceProjectKind::Sites),
-        _ => None,
-    }
-}
-
-fn normalize_observed_path(base_dir: &std::path::Path, path: &std::path::Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base_dir.join(path)
-    }
-}
-
-fn is_matching_workspace_root(path: &std::path::Path, expected_kind: WorkspaceProjectKind) -> bool {
-    if !crate::workspace_policy_path(path).is_file() {
-        return false;
-    }
-
-    matches!(
-        (
-            expected_kind,
-            path.parent()
-                .and_then(|parent| parent.file_name())
-                .and_then(|name| name.to_str())
-        ),
-        (WorkspaceProjectKind::Slides, Some("slides"))
-            | (WorkspaceProjectKind::Sites, Some("sites"))
-    )
-}
-
-fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
-    if !paths.iter().any(|existing| existing == &path) {
-        paths.push(path);
-    }
-}
-
-fn resolve_contract_workspace_root(
-    working_dir: &std::path::Path,
-    files_to_send: &[PathBuf],
-    files_modified: &[PathBuf],
-    workflow: &WorkflowMetadata,
-) -> std::result::Result<PathBuf, String> {
-    let expected_kind = workflow_contract_project_kind(workflow).ok_or_else(|| {
-        "workflow contract root resolution requires a contract-owned artifact kind".to_string()
-    })?;
-    let kind_label = workflow_contract_kind_label(expected_kind);
-
-    let mut ancestry_candidates = Vec::new();
-    for path in files_to_send.iter().chain(files_modified.iter()) {
-        let observed = normalize_observed_path(working_dir, path);
-        for ancestor in observed.ancestors() {
-            if is_matching_workspace_root(ancestor, expected_kind) {
-                push_unique_path(&mut ancestry_candidates, ancestor.to_path_buf());
-                break;
-            }
-        }
-    }
-
-    match ancestry_candidates.as_slice() {
-        [single] => return Ok(single.clone()),
-        [] => {}
-        _ => {
-            return Err(format!(
-                "multiple {kind_label} workspace contracts matched observed output paths"
-            ));
-        }
-    }
-
-    if is_matching_workspace_root(working_dir, expected_kind) {
-        return Ok(working_dir.to_path_buf());
-    }
-
-    let matching_roots = crate::list_workspace_repos(working_dir)
-        .map_err(|error| format!("workspace contract discovery failed: {error}"))?
-        .into_iter()
-        .filter(|repo| repo.kind == expected_kind)
-        .map(|repo| repo.root)
-        .collect::<Vec<_>>();
-
-    match matching_roots.as_slice() {
-        [single] => Ok(single.clone()),
-        [] => Err(format!(
-            "no {kind_label} workspace contract found beneath {}",
-            working_dir.display()
-        )),
-        _ => Err(format!(
-            "multiple {kind_label} workspace contracts found beneath {}; unable to choose a terminal artifact root deterministically",
-            working_dir.display()
-        )),
-    }
-}
 
 /// Glob used when a spawn requests deliverable collection with an empty
 /// pattern: top-level files only (not `**/*`, which would also sweep up a
@@ -3046,167 +2452,16 @@ fn resolve_deliverable_terminal_files(output_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn resolve_background_terminal_files(
-    working_dir: &std::path::Path,
     files_to_send: &[PathBuf],
     files_modified: &[PathBuf],
-    workflow: Option<&WorkflowMetadata>,
-) -> std::result::Result<Vec<PathBuf>, String> {
-    if let Some(workflow) =
-        workflow.filter(|workflow| workflow_uses_contract_terminal_delivery(workflow))
-    {
-        let workspace_root =
-            resolve_contract_workspace_root(working_dir, files_to_send, files_modified, workflow)?;
-        return resolve_contract_terminal_files(&workspace_root, Some(workflow))?
-            .ok_or_else(|| "workspace contract returned no terminal files".to_string());
-    }
-
-    let terminal_files = select_workflow_terminal_files(files_to_send, files_modified, workflow)
-        .unwrap_or_else(|| {
-            files_to_send
-                .iter()
-                .chain(files_modified.iter())
-                .cloned()
-                .collect()
-        });
-
-    if terminal_files.is_empty() {
-        if let Some(required_kind) = workflow_terminal_artifact_kind(workflow) {
-            let workflow_kind = workflow
-                .map(|workflow| workflow.workflow_kind.as_str())
-                .unwrap_or("workflow");
-            return Err(format!(
-                "{workflow_kind} completed without required {required_kind} terminal artifact"
-            ));
-        }
-    }
-
-    Ok(terminal_files)
-}
-
-fn format_workspace_contract_failure(status: &WorkspaceContractStatus) -> String {
-    let mut failures = Vec::new();
-    if let Some(error) = status.error.as_deref() {
-        failures.push(error.to_string());
-    }
-    failures.extend(
-        status
-            .turn_end_checks
-            .iter()
-            .chain(status.completion_checks.iter())
-            .filter(|check| !check.passed)
-            .map(|check| match check.reason.as_deref() {
-                Some(reason) if !reason.is_empty() => format!("{}: {}", check.spec, reason),
-                _ => format!("{}: failed", check.spec),
-            }),
-    );
-    failures.extend(
-        status
-            .artifacts
-            .iter()
-            .filter(|artifact| !artifact.present)
-            .map(|artifact| {
-                format!(
-                    "missing artifact '{}' matching '{}'",
-                    artifact.name, artifact.pattern
-                )
-            }),
-    );
-
-    if failures.is_empty() {
-        format!("workspace contract for {} is not ready", status.repo_label)
-    } else {
-        format!(
-            "workspace contract for {} is not ready: {}",
-            status.repo_label,
-            failures.join("; ")
-        )
-    }
-}
-
-fn resolve_contract_terminal_files(
-    workspace_root: &std::path::Path,
-    workflow: Option<&WorkflowMetadata>,
-) -> std::result::Result<Option<Vec<PathBuf>>, String> {
-    let Some(workflow) = workflow else {
-        return Ok(None);
-    };
-    if !workflow_uses_contract_terminal_delivery(workflow) {
-        return Ok(None);
-    }
-
-    let status = crate::inspect_workspace_contract_at_root(workspace_root)
-        .map_err(|error| format!("workspace contract inspection failed: {error}"))?;
-    if !status.policy_managed {
-        return Err(format!(
-            "workspace contract missing for {}",
-            status.repo_label
-        ));
-    }
-    if !status.ready {
-        return Err(format_workspace_contract_failure(&status));
-    }
-
-    let terminal_output = workflow
-        .terminal_output
-        .as_ref()
-        .ok_or_else(|| "workflow terminal output policy missing".to_string())?;
-    let mut selected = Vec::new();
-    let primary_declared = status
-        .artifacts
+) -> Vec<PathBuf> {
+    files_to_send
         .iter()
-        .any(|artifact| artifact.name == PRIMARY_CONTRACT_ARTIFACT);
-    let primary_ready = status
-        .artifacts
-        .iter()
-        .any(|artifact| artifact.name == PRIMARY_CONTRACT_ARTIFACT && artifact.present);
-
-    if terminal_output.deliver_final_artifact_only {
-        if !primary_declared {
-            return Err(format!(
-                "workspace contract for {} is ready but does not declare a '{}' artifact",
-                status.repo_label, PRIMARY_CONTRACT_ARTIFACT
-            ));
-        }
-
-        if !primary_ready {
-            return Err(format!(
-                "workspace contract for {} is ready but its '{}' artifact is missing",
-                status.repo_label, PRIMARY_CONTRACT_ARTIFACT
-            ));
-        }
-
-        let path = resolve_preferred_workspace_contract_artifact_path(
-            workspace_root,
-            PRIMARY_CONTRACT_ARTIFACT,
-        )
-        .map_err(|error| format!("workspace contract resolution failed: {error}"))?;
-        return path.map(|path| Some(vec![path])).ok_or_else(|| {
-            format!(
-                "workspace contract for {} is ready but the '{}' artifact could not be resolved",
-                status.repo_label, PRIMARY_CONTRACT_ARTIFACT
-            )
-        });
-    }
-
-    for artifact in status.artifacts.iter().filter(|artifact| artifact.present) {
-        selected.extend(
-            resolve_workspace_contract_artifact_paths(workspace_root, &artifact.name)
-                .map_err(|error| format!("workspace contract resolution failed: {error}"))?,
-        );
-    }
-
-    selected.sort();
-    selected.dedup();
-
-    if !selected.is_empty() {
-        return Ok(Some(selected));
-    }
-
-    Err(format!(
-        "workspace contract for {} is ready but has no resolved artifact paths",
-        status.repo_label
-    ))
+        .chain(files_modified.iter())
+        .cloned()
+        .collect()
 }
+
 async fn deliver_background_result(
     sender: Option<BackgroundResultSender>,
     payload: BackgroundResultPayload,
@@ -3251,6 +2506,11 @@ impl Tool for SpawnTool {
         // as Exclusive so it never races a sibling tool that also
         // mutates task / session state.
         super::ConcurrencyClass::Exclusive
+    }
+
+    fn reports_token_usage(&self) -> bool {
+        // A sync spawn returns its sub-agent's usage when it finishes.
+        true
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -3361,35 +2621,6 @@ impl Tool for SpawnTool {
                 "additional_instructions": {
                     "type": "string",
                     "description": "Specialization instructions appended to, not replacing or overriding, the base system prompt."
-                },
-                "workflow": {
-                    "type": "object",
-                    "description": "Optional structured workflow metadata for runtime-owned background workflows.",
-                    "properties": {
-                        "workflow_kind": {
-                            "type": "string",
-                            "description": "Stable workflow family identifier."
-                        },
-                        "current_phase": {
-                            "type": "string",
-                            "description": "Current workflow phase."
-                        },
-                        "allowed_tools": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Workflow-owned tool allowlist snapshot."
-                        },
-                        "terminal_output": {
-                            "type": "object",
-                            "description": "Runtime-owned final output policy for workflow families.",
-                            "properties": {
-                                "deliver_final_artifact_only": { "type": "boolean" },
-                                "forbid_intermediate_files": { "type": "boolean" },
-                                "required_artifact_kind": { "type": "string" }
-                            }
-                        }
-                    },
-                    "required": ["workflow_kind", "current_phase"]
                 },
                 "backend": {
                     "type": "string",
@@ -3573,7 +2804,6 @@ impl Tool for SpawnTool {
                 _ => note,
             });
         }
-        let workflow = input.workflow.clone();
         let is_sync = input.mode == "sync";
         let is_agent_mcp = input.backend == "agent_mcp";
         let require_claims = match &self.require_shared_write_claims {
@@ -3661,8 +2891,6 @@ impl Tool for SpawnTool {
                 .clone()
                 .unwrap_or_else(|| "sub-agent:unknown-session".to_string());
             let task_id_for_event = worker_id.to_string();
-            let workflow_kind = workflow.as_ref().map(|w| w.workflow_kind.clone());
-            let workflow_phase = workflow.as_ref().map(|w| w.current_phase.clone());
 
             let dispatch_payload = serde_json::json!({
                 "task": task_desc,
@@ -3676,7 +2904,6 @@ impl Tool for SpawnTool {
                 // there re-expands the allow-list.
                 "allowed_tools": effective_allowed_tools,
                 "disallowed_tools": manifest_disallowed_tools,
-                "workflow": workflow.clone(),
                 "additional_instructions": input.additional_instructions,
             });
 
@@ -3729,9 +2956,7 @@ impl Tool for SpawnTool {
                 .model
                 .clone()
                 .unwrap_or_else(|| "unknown-model".to_string());
-            let contract_id_for_ledger = workflow_kind
-                .clone()
-                .unwrap_or_else(|| session_key_for_event.clone());
+            let contract_id_for_ledger = session_key_for_event.clone();
             let reservation = if let Some(accountant) = self.cost_accountant.as_ref() {
                 if accountant.policy().is_some_and(|p| p.is_enforced()) {
                     // Pre-spawn estimate: tokens_in ≈ UTF-8 length of
@@ -3796,8 +3021,6 @@ impl Tool for SpawnTool {
                 let payload = build_dispatch_event_payload(
                     session_key_for_event.clone(),
                     task_id_for_event.clone(),
-                    workflow_kind.as_deref(),
-                    workflow_phase.as_deref(),
                     backend.as_ref(),
                     &response,
                 );
@@ -3851,7 +3074,6 @@ impl Tool for SpawnTool {
                         tokens_out_est,
                         cost_usd,
                     )
-                    .with_workflow(workflow_kind.clone(), workflow_phase.clone())
                     .with_backend_outcome(
                         Some(backend.as_ref().backend_label().to_string()),
                         Some("success".to_string()),
@@ -3886,8 +3108,8 @@ impl Tool for SpawnTool {
                                 schema_version: crate::abi_schema::COST_ATTRIBUTION_SCHEMA_VERSION,
                                 session_id: session_key_for_event.clone(),
                                 task_id: task_id_for_event.clone(),
-                                workflow: workflow_kind.clone(),
-                                phase: workflow_phase.clone(),
+                                workflow: None,
+                                phase: None,
                                 attribution_id: attribution_id_for_event,
                                 contract_id: contract_id_for_ledger.clone(),
                                 model: model_for_ledger.clone(),
@@ -3933,23 +3155,6 @@ impl Tool for SpawnTool {
             // here, against the parent's workspace root, restores the
             // invariant: any required validator failure demotes the
             // response to a typed failure before it leaves the tool.
-            //
-            // octos #997 (round-4 fix): run both the session-scope and
-            // project-scope validator blocks BEFORE
-            // `resolve_contract_terminal_files`. With
-            // `terminal_output.required_artifact_kind = "presentation"`
-            // (real `slides_delivery` shape),
-            // `resolve_contract_terminal_files` calls
-            // `inspect_workspace_contract_at_root` which reads the project
-            // ledger at
-            // `<session>/<kind>/<slug>/.octos/validator_outcomes.jsonl`.
-            // If validators run AFTER that gate, the gate returns
-            // `ready = false` (empty ledger) and the agent_mcp branch
-            // early-returns at `Err(error) => return Ok(...)` before
-            // either validator block executes. Re-ordering ensures the
-            // project ledger is populated first, so the contract gate
-            // inside `resolve_contract_terminal_files` sees the real
-            // `Pass` rows.
             let mut mcp_success = success;
             let mut mcp_output_override: Option<String> = None;
             if mcp_success {
@@ -4009,7 +3214,6 @@ impl Tool for SpawnTool {
             // (`:2312`) and background (`:2680`) spawn fixes so the agent_mcp
             // branch closes the same bypass.
             if mcp_success {
-                let expected_kind = workflow.as_ref().and_then(workflow_contract_project_kind);
                 // #1607 (codex-review follow-up): same rationale as the
                 // session-scope block above — the project-root validator pass
                 // runs `Command` validators declared by an untrusted
@@ -4033,7 +3237,7 @@ impl Tool for SpawnTool {
                 let report = crate::workspace_contract::run_project_root_validators(
                     &registry_for_validators,
                     &self.working_dir,
-                    expected_kind,
+                    None,
                     &response.files_to_send,
                     validator_sandbox,
                 )
@@ -4043,37 +3247,6 @@ impl Tool for SpawnTool {
                     mcp_output_override = Some(format!(
                         "Status: FAILED\nremote_agent_mcp: project-scope validator rejected child artifact: {reason}"
                     ));
-                }
-            }
-
-            // Workflow contract families always gate outputs through the
-            // workspace contract. The dispatch response is advisory; the
-            // final delivery path remains owned by the runtime.
-            //
-            // Runs LAST so the validator blocks above have already written
-            // the session + project ledgers; `inspect_workspace_contract_at_root`
-            // (inside `resolve_contract_terminal_files`) reads those ledgers
-            // to decide `ready`. Skipped on validator failure — empty
-            // `files_to_send` is correct for a failed result.
-            let mut files_to_send = response.files_to_send.clone();
-            if mcp_success {
-                if let Some(workflow_meta) = workflow.as_ref() {
-                    if workflow_uses_contract_terminal_delivery(workflow_meta) {
-                        match resolve_contract_terminal_files(
-                            self.working_dir.as_path(),
-                            Some(workflow_meta),
-                        ) {
-                            Ok(Some(contract_files)) => files_to_send = contract_files,
-                            Ok(None) => {}
-                            Err(error) => {
-                                return Ok(ToolResult {
-                                    output: format!("Status: FAILED\n{error}"),
-                                    success: false,
-                                    ..Default::default()
-                                });
-                            }
-                        }
-                    }
                 }
             }
 
@@ -4093,7 +3266,7 @@ impl Tool for SpawnTool {
                 }),
                 success: mcp_success,
                 files_to_send: if mcp_success {
-                    files_to_send
+                    response.files_to_send
                 } else {
                     Vec::new()
                 },
@@ -4274,7 +3447,6 @@ impl Tool for SpawnTool {
                         work_dir: Some(&child_working_dir),
                         synthesis_config: None,
                         require_signed: self.plugin_require_signed,
-                        verified_cache_dir: None,
                     },
                 );
                 // SPEC-VENDOR-NODE-V1 HTTP tool discovery — hard-fail per
@@ -4354,11 +3526,7 @@ impl Tool for SpawnTool {
                 allow_list_is_caller_explicit,
             )
             .map_err(|error| eyre::eyre!(error))?;
-            let policy = build_subagent_tool_policy(
-                allowed_tools,
-                manifest_disallowed_tools,
-                workflow.as_ref(),
-            );
+            let policy = build_subagent_tool_policy(allowed_tools, manifest_disallowed_tools);
             tools.apply_permissions_to_plugin_tools(child_permissions);
             tools.apply_policy(&policy);
             if let Some(ref pp) = self.provider_policy {
@@ -4532,16 +3700,12 @@ impl Tool for SpawnTool {
                     // — so without this run a real valid deck whose project
                     // policy declares a hard-required validator (octos #997:
                     // `slides.mofa_slides.pptx_magic_bytes`) would surface as
-                    // `ready = false`. Scope the iteration to the workflow's
-                    // expected kind when available so a slides spawn does not
-                    // run the sites validator chain.
+                    // `ready = false`.
                     if success {
-                        let expected_kind =
-                            workflow.as_ref().and_then(workflow_contract_project_kind);
                         let report = crate::workspace_contract::run_project_root_validators(
                             child_tools_handle.as_ref(),
                             &child_working_dir,
-                            expected_kind,
+                            None,
                             &r.files_to_send,
                             std::sync::Arc::from(create_sandbox(&parent_sandbox)),
                         )
@@ -4745,7 +3909,6 @@ impl Tool for SpawnTool {
                 self.child_spawn_clone(child_working_dir.clone(), &worker_id);
             let task_supervisor = self.task_supervisor.clone();
             let worker_embedder = self.embedder.clone();
-            let workflow_metadata = workflow.clone();
             let parent_session_key = self.session_key.clone();
             let worker_hooks = self.hooks.clone();
             let hook_context_template = self.hook_context_template.clone();
@@ -4957,24 +4120,6 @@ impl Tool for SpawnTool {
                     (task_supervisor.as_ref(), tracked_task_id.as_ref())
                 {
                     supervisor.mark_running(task_id);
-                    if let Some(workflow) = workflow_metadata.as_ref() {
-                        // Seed `runtime_detail.progress` with a small non-null
-                        // value at workflow start. Without this, dashboards
-                        // (and the e2e live-progress gate) see
-                        // `runtime_detail.progress == null` for the entire
-                        // initial phase on workflows that drive a
-                        // `run_pipeline` graph rather than emitting their
-                        // own `HarnessEvent::progress`. The deep_search
-                        // built-in still overwrites this with finer values
-                        // (~0.1, 0.4, 0.8, 1.0) as the pipeline cycles.
-                        let mut start = workflow.clone();
-                        start.progress = Some(workflow_phase_progress(&start.current_phase));
-                        supervisor.mark_runtime_state(
-                            task_id,
-                            crate::task_supervisor::TaskRuntimeState::ExecutingTool,
-                            encode_workflow_detail(&start),
-                        );
-                    }
                 }
 
                 if let (Some(task_id), Some(parent_session_key), Some(child_session_key)) = (
@@ -4991,12 +4136,8 @@ impl Tool for SpawnTool {
                             instruction: task_desc.clone(),
                             parent_session_key: parent_session_key.clone(),
                             child_session_key: child_session_key.clone(),
-                            workflow_kind: workflow_metadata
-                                .as_ref()
-                                .map(|workflow| workflow.workflow_kind.clone()),
-                            current_phase: workflow_metadata
-                                .as_ref()
-                                .map(|workflow| workflow.current_phase.clone()),
+                            workflow_kind: None,
+                            current_phase: None,
                             output_files: Vec::new(),
                             failure_action: None,
                             error: None,
@@ -5060,7 +4201,6 @@ impl Tool for SpawnTool {
                             work_dir: Some(&working_dir),
                             synthesis_config: None,
                             require_signed: plugin_require_signed,
-                            verified_cache_dir: None,
                         },
                     );
                     // SPEC-VENDOR-NODE-V1 HTTP tool discovery — this is the
@@ -5128,11 +4268,7 @@ impl Tool for SpawnTool {
                     allow_list_is_caller_explicit,
                 )
                 .map_err(|error| eyre::eyre!(error));
-                let policy = build_subagent_tool_policy(
-                    allowed_tools,
-                    manifest_disallowed_tools,
-                    workflow_metadata.as_ref(),
-                );
+                let policy = build_subagent_tool_policy(allowed_tools, manifest_disallowed_tools);
                 tools.apply_permissions_to_plugin_tools(child_permissions);
                 tools.apply_policy(&policy);
                 if let Some(pp) = provider_policy {
@@ -5275,7 +4411,7 @@ impl Tool for SpawnTool {
 
                 // M8 Runtime Parity W2.B2: wrap `run_task` with single-shot
                 // M8.9 recovery for the detached background path too.
-                let mut result = match availability_check {
+                let result = match availability_check {
                     Ok(()) => {
                         let run = run_task_with_recovery_boundary(
                             &worker,
@@ -5299,15 +4435,6 @@ impl Tool for SpawnTool {
                     }
                     Err(error) => Err(error),
                 };
-                if let Ok(task_result) = result.as_mut() {
-                    maybe_generate_inline_research_podcast(
-                        worker.tool_registry(),
-                        workflow_metadata.as_ref(),
-                        &task_desc,
-                        task_result,
-                    )
-                    .await;
-                }
 
                 // Review A F-004: actively run declared completion-phase
                 // validators before the existing ledger-read checks. The
@@ -5350,9 +4477,6 @@ impl Tool for SpawnTool {
                 if contract_failure.is_none()
                     && matches!(&result, Ok(task_result) if task_result.success)
                 {
-                    let expected_kind = workflow_metadata
-                        .as_ref()
-                        .and_then(workflow_contract_project_kind);
                     let bg_files_to_send: &[PathBuf] = match &result {
                         Ok(task_result) => &task_result.files_to_send,
                         Err(_) => &[],
@@ -5360,7 +4484,7 @@ impl Tool for SpawnTool {
                     let report = crate::workspace_contract::run_project_root_validators(
                         child_tools_handle.as_ref(),
                         &working_dir,
-                        expected_kind,
+                        None,
                         bg_files_to_send,
                         child_tools_handle.sandbox(),
                     )
@@ -5372,29 +4496,12 @@ impl Tool for SpawnTool {
                     }
                 }
 
-                if contract_failure.is_none() {
-                    contract_failure = match &result {
-                        Ok(task_result) if task_result.success => {
-                            resolve_background_terminal_files(
-                                &working_dir,
-                                &task_result.files_to_send,
-                                &task_result.files_modified,
-                                workflow_metadata.as_ref(),
-                            )
-                            .err()
-                        }
-                        _ => None,
-                    };
-                }
                 let mut terminal_files = match (&result, contract_failure.as_ref()) {
                     (Ok(task_result), None) if task_result.success => {
                         resolve_background_terminal_files(
-                            &working_dir,
                             &task_result.files_to_send,
                             &task_result.files_modified,
-                            workflow_metadata.as_ref(),
                         )
-                        .unwrap_or_default()
                     }
                     _ => Vec::new(),
                 };
@@ -5448,15 +4555,7 @@ impl Tool for SpawnTool {
                         }
                     }
                 }
-                let workflow_kind = workflow_metadata
-                    .as_ref()
-                    .map(|workflow| workflow.workflow_kind.clone());
-                let workflow_phase = workflow_metadata
-                    .as_ref()
-                    .map(|workflow| workflow.current_phase.clone());
-                let verify_phase = workflow_phase
-                    .clone()
-                    .or_else(|| Some("verify_outputs".to_string()));
+                let verify_phase = Some("verify_outputs".to_string());
 
                 if matches!((&result, contract_failure.as_ref()), (Ok(task_result), None) if task_result.success)
                 {
@@ -5470,7 +4569,7 @@ impl Tool for SpawnTool {
                             task_label.clone(),
                             parent_session_key.clone(),
                             child_session_key.clone(),
-                            workflow_kind.clone(),
+                            None::<String>,
                             verify_phase.clone(),
                             Some("candidate terminal outputs resolved"),
                             terminal_files
@@ -5516,7 +4615,7 @@ impl Tool for SpawnTool {
                                 task_label.clone(),
                                 parent_session_key.clone(),
                                 child_session_key.clone(),
-                                workflow_kind.clone(),
+                                None::<String>,
                                 verify_phase.clone(),
                                 Some("terminal outputs resolved"),
                                 tracked_output_files.clone(),
@@ -5524,23 +4623,6 @@ impl Tool for SpawnTool {
                             ),
                         )
                         .await;
-                    }
-                }
-
-                if matches!(&result, Ok(task_result) if task_result.success) {
-                    if let (Some(supervisor), Some(task_id), Some(workflow)) = (
-                        task_supervisor.as_ref(),
-                        tracked_task_id.as_ref(),
-                        workflow_metadata.as_ref(),
-                    ) {
-                        let mut deliver = workflow.clone();
-                        deliver.current_phase = "deliver_result".to_string();
-                        deliver.progress = Some(workflow_phase_progress("deliver_result"));
-                        supervisor.mark_runtime_state(
-                            task_id,
-                            crate::task_supervisor::TaskRuntimeState::DeliveringOutputs,
-                            encode_workflow_detail(&deliver),
-                        );
                     }
                 }
 
@@ -5609,9 +4691,7 @@ impl Tool for SpawnTool {
                                 instruction: task_desc.clone(),
                                 parent_session_key: parent_session_key.clone(),
                                 child_session_key: child_session_key.clone(),
-                                workflow_kind: workflow_metadata
-                                    .as_ref()
-                                    .map(|workflow| workflow.workflow_kind.clone()),
+                                workflow_kind: None,
                                 current_phase: Some("deliver_result".to_string()),
                                 output_files: tracked_output_files.clone(),
                                 failure_action: child_session_failure_action(terminal_kind),
@@ -5625,9 +4705,7 @@ impl Tool for SpawnTool {
                             instruction: task_desc.clone(),
                             parent_session_key: parent_session_key.clone(),
                             child_session_key: child_session_key.clone(),
-                            workflow_kind: workflow_metadata
-                                .as_ref()
-                                .map(|workflow| workflow.workflow_kind.clone()),
+                            workflow_kind: None,
                             current_phase: Some("deliver_result".to_string()),
                             output_files: tracked_output_files.clone(),
                             failure_action: child_session_failure_action(terminal_kind),
@@ -5640,12 +4718,8 @@ impl Tool for SpawnTool {
                             instruction: task_desc.clone(),
                             parent_session_key: parent_session_key.clone(),
                             child_session_key: child_session_key.clone(),
-                            workflow_kind: workflow_metadata
-                                .as_ref()
-                                .map(|workflow| workflow.workflow_kind.clone()),
-                            current_phase: workflow_metadata
-                                .as_ref()
-                                .map(|workflow| workflow.current_phase.clone()),
+                            workflow_kind: None,
+                            current_phase: None,
                             output_files: tracked_output_files.clone(),
                             failure_action: child_session_failure_action(terminal_kind),
                             error: Some(task_result.output.clone()),
@@ -5657,12 +4731,8 @@ impl Tool for SpawnTool {
                             instruction: task_desc.clone(),
                             parent_session_key: parent_session_key.clone(),
                             child_session_key: child_session_key.clone(),
-                            workflow_kind: workflow_metadata
-                                .as_ref()
-                                .map(|workflow| workflow.workflow_kind.clone()),
-                            current_phase: workflow_metadata
-                                .as_ref()
-                                .map(|workflow| workflow.current_phase.clone()),
+                            workflow_kind: None,
+                            current_phase: None,
                             output_files: tracked_output_files.clone(),
                             failure_action: child_session_failure_action(terminal_kind),
                             error: Some(error.to_string()),
@@ -5720,7 +4790,7 @@ impl Tool for SpawnTool {
                                     task_label.clone(),
                                     parent_session_key.clone(),
                                     child_session_key.clone(),
-                                    workflow_kind.clone(),
+                                    None::<String>,
                                     Some("deliver_result".to_string()),
                                     Some(terminal_result_text.clone()),
                                     tracked_output_files.clone(),
@@ -5741,8 +4811,8 @@ impl Tool for SpawnTool {
                                     task_label.clone(),
                                     parent_session_key.clone(),
                                     child_session_key.clone(),
-                                    workflow_kind.clone(),
-                                    workflow_phase.clone(),
+                                    None::<String>,
+                                    None::<String>,
                                     terminal_result_text.clone(),
                                     tracked_output_files.clone(),
                                     failure_action,

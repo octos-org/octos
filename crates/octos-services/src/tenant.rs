@@ -11,8 +11,8 @@ use eyre::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 /// SSH port pool range for tunnel tenants.
-pub const SSH_PORT_START: u16 = 6001;
-pub const SSH_PORT_END: u16 = 6999;
+pub(crate) const SSH_PORT_START: u16 = 6001;
+pub(crate) const SSH_PORT_END: u16 = 6999;
 
 /// A tunnel tenant — a remote machine accessible via frp tunnel.
 ///
@@ -192,25 +192,11 @@ impl TenantStore {
         }
         bail!("SSH port pool exhausted ({SSH_PORT_START}–{SSH_PORT_END})")
     }
-
-    /// Find a tenant by its tunnel auth token.
-    pub fn find_by_tunnel_token(&self, token: &str) -> Result<Option<TenantConfig>> {
-        let all = self.list()?;
-        Ok(all.into_iter().find(|t| t.tunnel_token == token))
-    }
-
     /// Find a tenant by assigned subdomain.
     pub fn find_by_subdomain(&self, subdomain: &str) -> Result<Option<TenantConfig>> {
         let all = self.list()?;
         Ok(all.into_iter().find(|t| t.subdomain == subdomain))
     }
-
-    /// Find a tenant by allocated SSH remote port.
-    pub fn find_by_ssh_port(&self, port: u16) -> Result<Option<TenantConfig>> {
-        let all = self.list()?;
-        Ok(all.into_iter().find(|t| t.ssh_port == port))
-    }
-
     /// Find tenant(s) belonging to a user.
     ///
     /// Checks the `owner` field against all provided identifiers (user ID,

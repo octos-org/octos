@@ -293,16 +293,9 @@ impl RecallStore {
         let now = Utc::now();
         let (records, vectors, stored_embedder, generation) = {
             let txn = self.db.begin_read()?;
-            let rt = txn.open_table(RECORDS_TABLE)?;
+            let records = Self::records_from_snapshot(&txn)?;
             let vt = txn.open_table(VECTORS_TABLE)?;
             let mt = txn.open_table(META_TABLE)?;
-            let mut records: Vec<Record> = Vec::new();
-            for entry in rt.iter()? {
-                let (_, v) = entry?;
-                if let Ok(r) = serde_json::from_str::<Record>(v.value()) {
-                    records.push(r);
-                }
-            }
             let mut vectors: HashMap<String, QuantizedVector> = HashMap::new();
             for entry in vt.iter()? {
                 let (k, v) = entry?;
@@ -790,19 +783,6 @@ impl RecallStore {
         *generation += 1;
         *persisted = false;
         Ok(removed.len())
-    }
-
-    /// Delete every record of a source (e.g. an account that was removed).
-    pub fn delete_source(&self, source: &str) -> Result<usize> {
-        let ids: Vec<String> = self
-            .meta
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|(_, m)| m.source == source)
-            .map(|(id, _)| id.clone())
-            .collect();
-        self.delete(&ids)
     }
 
     /// Count a load: visits + 1, last_visit = now, and make the vector
@@ -1380,7 +1360,7 @@ pub fn record_from_bank_page(
 }
 
 /// Cheap stable content hash (FNV-1a 64) for fingerprints.
-pub fn md5_like(s: &str) -> u64 {
+pub(crate) fn md5_like(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
         h ^= *b as u64;

@@ -59,7 +59,7 @@ use super::{Tool, ToolResult};
 
 /// Hard cap on a single free-text answer payload (bytes) — an answer is a short
 /// human reply, not a document.
-pub const PEER_RESPOND_ANSWER_MAX_BYTES: usize = 8 * 1024;
+pub(crate) const PEER_RESPOND_ANSWER_MAX_BYTES: usize = 8 * 1024;
 
 /// One structured answer to ONE of the peer's pending questions — mirrors the
 /// server's `UserQuestionAnswer` so a multi-question prompt (1–4 questions) can

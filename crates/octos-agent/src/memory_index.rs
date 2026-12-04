@@ -196,7 +196,7 @@ pub async fn backfill_vectors(
 
 /// Bank page slugs ordered by relevance to `query` (best first), at most
 /// `limit`. Empty when the index holds no pages or the query is blank.
-pub async fn rank_bank_pages(
+pub(crate) async fn rank_bank_pages(
     recall: &Arc<RecallStore>,
     embedder: Option<&dyn EmbeddingProvider>,
     query: &str,

@@ -27,12 +27,13 @@ use tracing::{info, warn};
 use super::build_system_prompt;
 use super::message_preprocessing;
 use super::profile_factory::{
-    ProfileActorFactoryBuilder, build_plugin_env, build_research_synthesis_config,
-    profile_plugin_env, profile_search_provider_keys,
+    ProfileActorFactoryBuilder, apply_config_tool_filters, build_plugin_env,
+    build_research_synthesis_config, profile_plugin_env, profile_search_provider_keys,
+    register_fallback_sub_providers,
 };
 use super::{account_handler, adapters, skills_handler};
 use super::{build_profiled_session_key, resolve_dispatch_profile_id};
-use crate::commands::chat::{self, create_embedder_async, resolve_provider_policy};
+use crate::commands::chat::{self, create_embedder_async};
 use crate::commands::load_prompt;
 use crate::config::{Config, detect_provider};
 use crate::config_watcher::{ConfigChange, ConfigWatcher};
@@ -307,11 +308,7 @@ impl GatewayRuntime {
             profile.config.normalize_llm_contract();
             resolved_profile = Some(profile.clone());
 
-            crate::profiles::config_from_profile(
-                &profile,
-                cmd.bridge_url.as_deref(),
-                cmd.feishu_port,
-            )
+            crate::profiles::config_from_profile(&profile, cmd.feishu_port)
         } else if let Some(config_path) = &cmd.config {
             Config::from_file(config_path)?
         } else {
@@ -324,6 +321,13 @@ impl GatewayRuntime {
         // `OCTOS_PLUGINS_REQUIRE_SIGNED=1` (set by `ProcessManager`).
         crate::config::merge_env_plugin_policy_pub(&mut config);
 
+        config.spend_profile = Some((
+            profile_id
+                .as_deref()
+                .unwrap_or(octos_core::MAIN_PROFILE_ID)
+                .to_owned(),
+            data_dir.clone(),
+        ));
         // Track whether any CLI override (`--model`, `--provider`,
         // `--base-url`) was supplied; `ProfileRuntime::bootstrap` is
         // profile-driven and resolves these from `profile.config`
@@ -928,7 +932,6 @@ impl GatewayRuntime {
                             // is `false` (backward compatible — unsigned plugins
                             // still load with a warning).
                             require_signed: config.plugins.require_signed,
-                            verified_cache_dir: None,
                         },
                         skill_filter.as_ref(),
                     ) {
@@ -955,19 +958,7 @@ impl GatewayRuntime {
             // already ran this on the profile path; re-applying here
             // catches new tools registered by gateway-only branches
             // above e.g. the browser timeout override).
-            if let Some(ref policy) = config.tool_policy {
-                tools.apply_policy(policy);
-            }
-
-            // Apply context-based tag filter
-            if !config.context_filter.is_empty() {
-                tools.set_context_filter(config.context_filter.clone());
-            }
-
-            // Apply provider-specific tool policy
-            if let Some(policy) = resolve_provider_policy(&config, &provider_name, &model_id) {
-                tools.set_provider_policy(policy);
-            }
+            apply_config_tool_filters(&mut tools, &config, &provider_name, &model_id);
 
             // Session-specific tools (cron, message, send_file, spawn, pipeline)
             // are created per-session by the ActorFactory — not in base registry.
@@ -1029,46 +1020,8 @@ impl GatewayRuntime {
                     registered += 1;
 
                     // Register each fallback — use model name as key.
-                    let mut key_counts: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-                    for fb in &config.fallback_models {
-                        match crate::qos_catalog::create_fallback_provider(
-                            &config,
-                            &provider_name,
-                            fb,
-                        ) {
-                            Ok(p) => {
-                                // Build a unique key from model name
-                                let base_key =
-                                    fb.model.as_deref().unwrap_or(&fb.provider).to_string();
-                                let count = key_counts.entry(base_key.clone()).or_insert(0);
-                                let key = if *count == 0 {
-                                    base_key.clone()
-                                } else {
-                                    format!("{base_key}-{count}")
-                                };
-                                *count += 1;
-
-                                router.register_with_full_meta(
-                                    &key,
-                                    Arc::new(RetryProvider::new(p)),
-                                    None,
-                                    None,
-                                    None,
-                                );
-                                println!(
-                                    "  {}: {}/{}",
-                                    "Auto sub-provider".cyan(),
-                                    key,
-                                    fb.model.as_deref().unwrap_or("default")
-                                );
-                                registered += 1;
-                            }
-                            Err(e) => {
-                                warn!(provider = %fb.provider, error = %e, "skipping fallback as sub-provider");
-                            }
-                        }
-                    }
+                    registered +=
+                        register_fallback_sub_providers(&router, &config, &provider_name, None);
                 }
 
                 if registered > 0 { Some(router) } else { None }
@@ -1332,8 +1285,15 @@ impl GatewayRuntime {
             hooks,
             hook_context_template,
             data_dir: data_dir.clone(),
+            spend: crate::session_actor::GatewaySpend::from_config(
+                &config,
+                profile_id.as_deref().unwrap_or(octos_core::MAIN_PROFILE_ID),
+                &usage_ledger,
+                &effective_octos_home,
+                out_tx.clone(),
+            )
+            .await?,
             usage_ledger: Some(usage_ledger.clone()),
-            session_mgr: session_mgr.clone(),
             out_tx: out_tx.clone(),
             spawn_inbound_tx,
             cron_service: Some(cron_service.clone()),
@@ -1417,7 +1377,6 @@ impl GatewayRuntime {
                     memory_store: memory_store.clone(),
                     recall: recall.clone(),
                     agent_config: actor_factory.agent_config.clone(),
-                    session_mgr: session_mgr.clone(),
                     out_tx: out_tx.clone(),
                     spawn_inbound_tx: actor_factory.spawn_inbound_tx.clone(),
                     cron_service: cron_service.clone(),
@@ -1505,11 +1464,11 @@ impl GatewayRuntime {
         let mut channel_mgr = ChannelManager::new();
         // T-0654: the bots this gateway's channels consume stay locked to it
         // until it exits.
-        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let mut bot_owners = Vec::new();
-        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let bot_owner_dir = crate::bot_owner::default_dir();
-        #[cfg(any(feature = "telegram", feature = "feishu"))]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let bot_holder = format!(
             "octos gateway, profile {}",
             profile_id.as_deref().unwrap_or("(none)")
@@ -1570,14 +1529,13 @@ impl GatewayRuntime {
                 metrics_handle,
                 gateway_profile_id: profile_id.as_deref(),
                 api_port_override: cmd.api_port,
-                wechat_bridge_url: cmd.wechat_bridge_url.as_deref(),
                 shutdown_notify: &shutdown_notify,
                 on_session_deleted: Some(Arc::new(move |id: &str| {
                     let _ = delete_tx.send(id.to_string());
                 })),
                 #[cfg(feature = "matrix")]
                 matrix_channel: &mut matrix_channel,
-                #[cfg(any(feature = "telegram", feature = "feishu"))]
+                #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
                 bot_owners: adapters::BotOwners {
                     dir: bot_owner_dir.as_deref(),
                     holder: &bot_holder,
@@ -2102,51 +2060,38 @@ impl GatewayRuntime {
                 continue;
             }
 
-            // Handle /config command inline
-            if cmd == "/config" || cmd.starts_with("/config ") {
-                let args = cmd.strip_prefix("/config").unwrap_or("").trim();
-                let response = self.tool_config.handle_config_command(args).await;
-                let _ = self
-                    .agent_handle
-                    .send_outbound(message_preprocessing::make_reply(
-                        &reply_channel,
-                        &reply_chat_id,
-                        response,
-                    ))
-                    .await;
-                continue;
-            }
-
-            // Handle /account command inline — sub-account management
-            if cmd == "/account" || cmd.starts_with("/account ") {
-                let args = cmd.strip_prefix("/account").unwrap_or("").trim();
-                let response = account_handler::handle_account_command(
-                    args,
-                    self.profile_id.as_deref(),
-                    &self.profile_store,
+            // Handle /config command inline; /account — sub-account management;
+            // /skills — skill management.
+            let command_args = |name: &str| {
+                cmd.strip_prefix(name)
+                    .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+                    .map(str::trim)
+            };
+            let response = if let Some(args) = command_args("/config") {
+                Some(self.tool_config.handle_config_command(args).await)
+            } else if let Some(args) = command_args("/account") {
+                Some(
+                    account_handler::handle_account_command(
+                        args,
+                        self.profile_id.as_deref(),
+                        &self.profile_store,
+                    )
+                    .await,
                 )
-                .await;
-                let _ = self
-                    .agent_handle
-                    .send_outbound(message_preprocessing::make_reply(
-                        &reply_channel,
-                        &reply_chat_id,
-                        response,
-                    ))
-                    .await;
-                continue;
-            }
-
-            // Handle /skills command inline — skill management
-            if cmd == "/skills" || cmd.starts_with("/skills ") {
-                let args = cmd.strip_prefix("/skills").unwrap_or("").trim();
-                let response = skills_handler::handle_skills_command(
-                    args,
-                    self.profile_id.as_deref(),
-                    &self.data_dir,
-                    &self.profile_store,
+            } else if let Some(args) = command_args("/skills") {
+                Some(
+                    skills_handler::handle_skills_command(
+                        args,
+                        self.profile_id.as_deref(),
+                        &self.data_dir,
+                        &self.profile_store,
+                    )
+                    .await,
                 )
-                .await;
+            } else {
+                None
+            };
+            if let Some(response) = response {
                 let _ = self
                     .agent_handle
                     .send_outbound(message_preprocessing::make_reply(

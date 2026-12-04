@@ -2,14 +2,10 @@
 use anyhow::Context as _;
 pub mod artwork_contact;
 pub mod authoring;
-pub mod check_feedback;
 pub mod comparison_review;
 pub mod composite_ink;
 pub mod deck;
-pub mod evidence;
 pub mod feedback;
-pub mod fidelity;
-pub mod finding_guard;
 pub mod fit;
 pub mod fs;
 pub mod geometry;
@@ -25,8 +21,6 @@ pub mod raster_overlap;
 pub mod region_layout;
 pub mod relations;
 pub mod review;
-pub mod review_reuse;
-pub mod review_routes;
 mod source_lines;
 pub mod spec;
 pub mod typography;
@@ -40,16 +34,12 @@ use std::path::{Path, PathBuf};
 pub const ENGINE_REV: &str = "581ffb43217be6aa9850b23eea38473ded6043fd";
 pub struct Context {
     pub root: PathBuf,
-    pub continuation_owner: Option<String>,
 }
 impl Context {
     pub fn new(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
         anyhow::ensure!(root.is_dir(), "workspace must be a directory");
-        Ok(Self {
-            root,
-            continuation_owner: None,
-        })
+        Ok(Self { root })
     }
     pub fn execute(&self, request: Value) -> Result<Value> {
         anyhow::ensure!(request.is_object(), "request must be a JSON object");
@@ -59,22 +49,17 @@ impl Context {
             .unwrap_or("help")
         {
             "help" if request["topic"].as_str().is_some() => match request["topic"].as_str().context("lib::execute: missing required value")? {
-                "evidence_record" => Ok(json!({"action":"evidence_record","required":["cycle"],"optional":["review","comparisons","scope_change_reason"],
-                    "example":{"action":"evidence_record","cycle":"attempt/cycle.json","review":"review/bound.json"},
-                    "requirements":["Maker owns the frozen policy; delivery files must match the reviewed candidate.","Use independent review_submit output; omit review only to record genuinely incomplete machine-only evidence.","Rust increments a checked attempt; never invent or edit the counter.","Before the first completed check attempt=0 pending is expected, not a defect.","On the next tool turn, evidence_status confirms host consumption."],"quality_approved":false})),
-                "review" | "finding_register" | "review_pack" | "review_submit" => Ok(json!({"topic":request["topic"],"documentation":include_str!("../references/review-lifecycle.md"),"quality_approved":false})),
-                _=>bail!("Unknown help topic. Use evidence_record or review (finding_register/review_pack/review_submit). Omit topic for the full operation list."),
+                "review" | "review_pack" | "review_submit" => Ok(json!({"topic":request["topic"],"documentation":include_str!("../references/review-lifecycle.md"),"quality_approved":false})),
+                _=>bail!("Unknown help topic. Use review (review_pack/review_submit). Omit topic for the full operation list."),
             },
             "help" => Ok(
                 json!({"version":env!("CARGO_PKG_VERSION"),"engine_revision":ENGINE_REV,
-                "actions":["source_lines","operations","review_view","finding_register","doctor","build","cycle","render","inspect","review_pack","review_submit","qa_check","qa_help","fit","layout_search","layout_region","patch","split_text","represent_symbol","batch","commands","image_info","ocr","raster_overlap","compare","compare_cycle","crop","geometry","evidence_init","evidence_retarget","evidence_record","evidence_status"],
+                "actions":["source_lines","operations","review_view","doctor","build","cycle","render","inspect","review_pack","review_submit","qa_check","qa_help","fit","layout_search","layout_region","patch","split_text","represent_symbol","batch","commands","image_info","ocr","raster_overlap","compare","compare_cycle","crop","geometry"],
                 "units":"spec geometry: canvas pixels; font: points; DeckCraft commands: points",
                 "quality_approved":false,"fit":fit::usage(),"layout_search":placement::usage(),"layout_region":region_layout::usage(),"instructions":"Read the bundled pptx skill and rust-runtime reference for schemas."}),
             ),
             "doctor" => Ok(
-                json!({"version":env!("CARGO_PKG_VERSION"),"engine_revision":ENGINE_REV,"runtime":"rust","ocr":ocr::capabilities(),"bundled_fonts":env!("OCTOS_PPTX_BUNDLED_FONTS")=="true","python_required":false,"libreoffice_required":false,"node_required":false,
-                "continuation":{"host_identity_present":self.continuation_owner.is_some(),"host_identity":self.continuation_owner,"observer_consumption_verified":false,
-                    "next":"Under Octos, require host_identity_present before evidence_init; omit owner_agent. After a checked cycle, require evidence_status.runtime_consumed_current_evidence on a subsequent tool turn. Identity injection alone does not verify the observer."},"quality_approved":false}),
+                json!({"version":env!("CARGO_PKG_VERSION"),"engine_revision":ENGINE_REV,"runtime":"rust","ocr":ocr::capabilities(),"bundled_fonts":env!("OCTOS_PPTX_BUNDLED_FONTS")=="true","python_required":false,"libreoffice_required":false,"node_required":false,"quality_approved":false}),
             ),
             "source_lines" => source_lines::intake(self,&request),
             "build" | "cycle" => deck::build(self, &request),
@@ -84,7 +69,6 @@ impl Context {
             "review_view" => operations::review_view(self, &request),
             "operations" => operations::run(self, &request),
             "review_submit" => object_review::submit(self, &request),
-            "finding_register" => finding_guard::register(self, &request),
             "qa_check" => qa::check(self, &request),
             "qa_help" => Ok(json!({"algorithm":qa::ALGORITHM,
                 "documentation":include_str!("../references/qa-gates.md"),"quality_approved":false})),
@@ -142,10 +126,6 @@ impl Context {
                 result["proposal_scope"] = json!("geometry of supplied coordinates; actual border and semantic ownership require verification");
                 Ok(result)
             })().map_err(|e: anyhow::Error| anyhow::anyhow!("{e:#}\nUsage: {}", geometry::usage())),
-            "evidence_init" => evidence::init(self, &request),
-            "evidence_retarget" => evidence::retarget(self, &request),
-            "evidence_record" => evidence::record(self, &request),
-            "evidence_status" => evidence::status(self, &request),
             other => bail!("unknown action {other}"),
         }
     }

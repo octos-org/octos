@@ -14,13 +14,10 @@
 //!      failure.
 //!    - [`Pipeline`]: chain outputs into the next contract at key
 //!      `pipeline_input`.
-//! 4. Records every dispatch attempt with the [`CostLedger`] (stubbed
-//!    until M7.4).
+//! 4. Records attempts with the configured [`CostLedger`].
 //! 5. Re-dispatches any retryable failures up to
 //!    [`MAX_RETRY_ROUNDS`].
-//! 6. After all sub-contracts reach terminal state, runs the aggregate
-//!    M4.3 validator (if one is configured).
-//! 7. Emits the typed
+//! 6. Emits the typed
 //!    [`HarnessEventPayload::SwarmDispatch`](octos_agent::harness_events::HarnessEventPayload::SwarmDispatch)
 //!    event and increments
 //!    `octos_swarm_dispatch_total{topology,outcome}`.
@@ -35,10 +32,6 @@ use octos_agent::harness_events::{HarnessEvent, HarnessSwarmDispatchEvent};
 use octos_agent::tools::mcp_agent::{
     DispatchContextContract, DispatchOutcome, DispatchRequest, McpAgentBackend, record_dispatch,
 };
-use octos_agent::validators::{
-    ValidatorInvocation, ValidatorOutcome, ValidatorPhase, ValidatorRunner,
-};
-use octos_agent::workspace_policy::Validator;
 use octos_agent::{HarnessEventPayload, SWARM_DISPATCH_SCHEMA_VERSION};
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
@@ -46,11 +39,9 @@ use tracing::{debug, warn};
 use octos_agent::cost_ledger::{CostAccountant, CostAttributionEvent, project_cost_usd};
 
 use crate::gate::enforce_or_outcome;
-use crate::ledger::{CostLedger, NoopCostLedger, SwarmCostAttribution};
+use crate::ledger::{CostLedger, SwarmCostAttribution};
 use crate::persistence::{DispatchRecord, DispatchStore};
-use crate::result::{
-    AggregateArtifact, SubtaskOutcome, SubtaskStatus, SwarmOutcomeKind, SwarmResult,
-};
+use crate::result::{SubtaskOutcome, SubtaskStatus, SwarmOutcomeKind, SwarmResult};
 use crate::topology::{ContractSpec, MAX_CONTRACTS_PER_DISPATCH, SwarmTopology};
 use octos_agent::DispatchPolicy;
 
@@ -82,25 +73,6 @@ impl SwarmBudget {
         self.max_retry_rounds
             .unwrap_or(MAX_RETRY_ROUNDS)
             .min(MAX_RETRY_ROUNDS)
-    }
-}
-
-/// Aggregate validator configuration. The primitive runs this after
-/// all sub-contracts reach terminal state, using the M4.3
-/// [`ValidatorRunner`] against the aggregate artifact.
-#[derive(Clone)]
-pub struct AggregateValidator {
-    pub runner: ValidatorRunner,
-    pub invocation: ValidatorInvocation,
-    pub validators: Vec<Validator>,
-}
-
-impl std::fmt::Debug for AggregateValidator {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AggregateValidator")
-            .field("invocation", &self.invocation)
-            .field("validator_count", &self.validators.len())
-            .finish()
     }
 }
 
@@ -161,12 +133,11 @@ impl std::fmt::Debug for SwarmCostBudget {
 
 /// The swarm orchestration primitive. Construct via
 /// [`Swarm::builder`] and inject the shared backend, cost ledger,
-/// persistence dir, and optional aggregate validator.
+/// and persistence directory.
 pub struct Swarm {
     backend: Arc<dyn McpAgentBackend>,
-    ledger: Arc<dyn CostLedger>,
+    ledger: Option<Arc<dyn CostLedger>>,
     store: DispatchStore,
-    validator: Option<AggregateValidator>,
     event_sink: Arc<dyn SwarmEventSink>,
     /// Review A F-004: optional cost-accountant reservation gate. When
     /// wired, the primitive calls
@@ -202,7 +173,7 @@ pub struct Swarm {
 impl Swarm {
     /// Start building a [`Swarm`]. Required inputs are the MCP backend
     /// and the persistence directory; optional inputs (cost ledger,
-    /// aggregate validator, event sink) default to their no-op variants.
+    /// event sink) can be omitted.
     pub fn builder(
         backend: Arc<dyn McpAgentBackend>,
         persistence_dir: impl Into<PathBuf>,
@@ -241,8 +212,6 @@ impl Swarm {
     ///   contract; a round ends at the first non-completed stage so a
     ///   downstream stage never dispatches without its upstream input.
     /// - Retry budget honours [`SwarmBudget::effective_max_retry_rounds`].
-    /// - The aggregate validator runs once, after every sub-contract
-    ///   reaches terminal state.
     pub async fn dispatch(
         &self,
         dispatch_id: impl Into<String>,
@@ -281,7 +250,7 @@ impl Swarm {
                 // recomputing from subtask state.
                 return Ok(match existing.final_result {
                     Some(result) => result,
-                    None => self.result_from_record(&existing, Vec::new(), None).await,
+                    None => Self::result_from_record(&existing, None),
                 });
             }
             Some(mut existing) => {
@@ -393,23 +362,12 @@ impl Swarm {
             self.store.store(&record).await?;
         }
 
-        // Aggregate validator (M4.3) runs AFTER every sub-contract
-        // reached a terminal state. We snapshot a preliminary
-        // [`SwarmResult`] so the validator can see the aggregate
-        // artifact exactly as the supervisor will see it.
-        let validator_results = self.run_aggregate_validator(&record).await;
+        let total_cost_usd = match &self.ledger {
+            Some(ledger) => ledger.summarize(&record.dispatch_id).await,
+            None => None,
+        };
 
-        // Summarize roll-up from the wired ledger adapter.
-        let total_cost_usd = self.ledger.summarize(&record.dispatch_id).await;
-
-        let result = SwarmResult::from_parts(
-            record.dispatch_id.clone(),
-            &topology,
-            record.subtasks.clone(),
-            validator_results,
-            total_cost_usd,
-            record.retry_rounds_used,
-        );
+        let result = Self::result_from_record(&record, total_cost_usd);
 
         // Mark the record finalized so a future restart short-circuits.
         // #1718: snapshot the computed result verbatim so the replay
@@ -445,22 +403,15 @@ impl Swarm {
         }
 
         while let Some(join) = active.join_next().await {
-            let (idx, mut outcome) = match join {
+            let (idx, outcome) = match join {
                 Ok(result) => result,
                 Err(error) => {
                     warn!(error = %error, "swarm subtask join failed");
                     continue;
                 }
             };
-            // Review A F-004: gate the subtask on the same completion-phase
-            // validator rail the aggregate artifact is gated on. Runs only
-            // when the subtask itself completed — failed subtasks keep
-            // their upstream dispatch status intact.
-            self.gate_subtask_validators(&mut outcome, &contracts[idx])
+            self.record_outcome(record, &contracts[idx], idx, outcome)
                 .await;
-            // Forward attribution to the wired ledger adapter.
-            self.attribute_cost(record, contracts, idx, &outcome).await;
-            record.subtasks[idx] = outcome;
 
             if let Some(next_idx) = iter.next() {
                 self.spawn_subtask(
@@ -494,7 +445,7 @@ impl Swarm {
             }
             let contract = &contracts[*idx];
             let attempts = record.subtasks[*idx].attempts;
-            let mut outcome = dispatch_with_budget(
+            let outcome = dispatch_with_budget(
                 self.backend.as_ref(),
                 contract,
                 attempts,
@@ -502,13 +453,8 @@ impl Swarm {
                 self.dispatch_policy.as_ref(),
             )
             .await;
-            // Review A F-004: run per-subtask completion validators.
-            self.gate_subtask_validators(&mut outcome, contract).await;
-            // Forward attribution to the wired ledger adapter.
-            self.attribute_cost(record, contracts, *idx, &outcome).await;
-            let is_terminal = outcome.status == SubtaskStatus::TerminalFailed;
-            record.subtasks[*idx] = outcome;
-            if is_terminal {
+            self.record_outcome(record, contract, *idx, outcome).await;
+            if record.subtasks[*idx].status == SubtaskStatus::TerminalFailed {
                 return Ok(true);
             }
         }
@@ -558,7 +504,7 @@ impl Swarm {
                 }
             }
             let attempts = record.subtasks[*idx].attempts;
-            let mut outcome = dispatch_with_budget(
+            let outcome = dispatch_with_budget(
                 self.backend.as_ref(),
                 &contract,
                 attempts,
@@ -566,81 +512,14 @@ impl Swarm {
                 self.dispatch_policy.as_ref(),
             )
             .await;
-            // Review A F-004: run per-subtask completion validators. Pipeline
-            // is especially sensitive: a silently-unvalidated upstream
-            // artifact poisons every downstream step's `pipeline_input`.
-            self.gate_subtask_validators(&mut outcome, &contract).await;
-            // Forward attribution to the wired ledger adapter.
-            self.attribute_cost(record, contracts, *idx, &outcome).await;
-            let is_terminal = outcome.status == SubtaskStatus::TerminalFailed;
-            record.subtasks[*idx] = outcome;
-            if is_terminal {
+            self.record_outcome(record, &contract, *idx, outcome).await;
+            if record.subtasks[*idx].status == SubtaskStatus::TerminalFailed {
                 return Ok(true);
             }
             // A retryable failure ends the round via the predecessor
             // precondition on the next iteration (or the loop end).
         }
         Ok(false)
-    }
-
-    /// Review A F-004: run the configured completion-phase validators
-    /// against a single subtask's artifact before its terminal status
-    /// propagates. A required-validator failure demotes a `Completed`
-    /// subtask to `TerminalFailed` and records the first failure reason
-    /// in [`SubtaskOutcome::error`]. Subtasks that did not reach
-    /// `Completed` are left untouched — we do not double-punish an
-    /// already-failed dispatch.
-    async fn gate_subtask_validators(&self, outcome: &mut SubtaskOutcome, contract: &ContractSpec) {
-        if outcome.status != SubtaskStatus::Completed {
-            return;
-        }
-        let Some(validator) = self.validator.as_ref() else {
-            return;
-        };
-        let scoped: Vec<Validator> = validator
-            .validators
-            .iter()
-            .filter(|v| ValidatorPhase::from(v.phase) == ValidatorPhase::Completion)
-            .cloned()
-            .collect();
-        if scoped.is_empty() {
-            return;
-        }
-
-        // Per-subtask invocation: reuses the aggregate workspace_root but
-        // tags the repo_label with the subtask's contract id so ledger
-        // rows can be sorted per-subtask in downstream tooling.
-        let invocation = ValidatorInvocation {
-            phase: ValidatorPhase::Completion,
-            workspace_root: validator.invocation.workspace_root.clone(),
-            repo_label: format!(
-                "{}/subtask/{}",
-                validator.invocation.repo_label, contract.contract_id
-            ),
-            input_args: None,
-            tool_output: None,
-            // Swarm subtask invocations run AFTER their per-subtask
-            // workspace contract; the dispatcher has no spawn_only file
-            // list of its own to forward. Subtask-level validators that
-            // need a file source should stay on the glob path.
-            spawn_only_files: Vec::new(),
-        };
-
-        let outcomes = validator.runner.run_all(&invocation, &scoped).await;
-        let failed_required: Option<&ValidatorOutcome> = outcomes
-            .iter()
-            .find(|o| o.required && o.status != octos_agent::validators::ValidatorStatus::Pass);
-        if let Some(failure) = failed_required {
-            outcome.status = SubtaskStatus::TerminalFailed;
-            let reason = format!(
-                "required completion-phase validator `{}` failed: {}",
-                failure.validator_id, failure.reason
-            );
-            outcome.error = Some(match outcome.error.take() {
-                Some(existing) => format!("{existing}; {reason}"),
-                None => reason,
-            });
-        }
     }
 
     fn spawn_subtask(
@@ -667,87 +546,44 @@ impl Swarm {
         });
     }
 
-    async fn attribute_cost(
+    async fn record_outcome(
         &self,
-        record: &DispatchRecord,
-        contracts: &[ContractSpec],
+        record: &mut DispatchRecord,
+        contract: &ContractSpec,
         idx: usize,
-        outcome: &SubtaskOutcome,
+        outcome: SubtaskOutcome,
     ) {
-        // Forward attribution to the wired ledger adapter — writes through
-        // the [`NoopCostLedger`] unless an integration test injects a
-        // spy. When M7.4 lands, replace `SwarmCostAttribution` with the
-        // shared `CostAttributionEvent` and include token counts.
-        self.ledger
-            .attribute(&SwarmCostAttribution {
-                dispatch_id: record.dispatch_id.clone(),
-                contract_id: contracts[idx].contract_id.clone(),
-                backend: self.backend.backend_label().to_string(),
-                endpoint: self.backend.endpoint_label(),
-                outcome: outcome.last_dispatch_outcome.clone(),
-                attempt: Some(outcome.attempts),
-            })
-            .await;
+        if let Some(ledger) = &self.ledger {
+            ledger
+                .attribute(&SwarmCostAttribution {
+                    dispatch_id: record.dispatch_id.clone(),
+                    contract_id: contract.contract_id.clone(),
+                    backend: self.backend.backend_label().to_string(),
+                    endpoint: self.backend.endpoint_label(),
+                    outcome: outcome.last_dispatch_outcome.clone(),
+                    attempt: Some(outcome.attempts),
+                })
+                .await;
+        }
+        record.subtasks[idx] = outcome;
     }
 
-    async fn run_aggregate_validator(&self, record: &DispatchRecord) -> Vec<ValidatorOutcome> {
-        let Some(ref validator) = self.validator else {
-            return Vec::new();
-        };
-        if completed_count(record) == 0 {
-            debug!(
-                dispatch_id = %record.dispatch_id,
-                "skipping aggregate validator because no subtask completed"
-            );
-            return Vec::new();
-        }
-        // Surface the combined aggregate text to the validator by
-        // running against the real validator list. The
-        // [`ValidatorRunner`] itself inspects the workspace (M4.3
-        // validators are workspace-scoped); the invocation's
-        // `repo_label` carries the aggregate identity.
-        let filtered: Vec<Validator> = validator
-            .validators
-            .iter()
-            .filter(|v| ValidatorPhase::from(v.phase) == ValidatorPhase::Completion)
-            .cloned()
-            .collect();
-
-        if filtered.is_empty() {
-            debug!(dispatch_id = %record.dispatch_id, "no completion-phase validators configured");
-            return Vec::new();
-        }
-
-        validator
-            .runner
-            .run_all(&validator.invocation, &filtered)
-            .await
-    }
-
-    async fn result_from_record(
-        &self,
-        record: &DispatchRecord,
-        validator_results: Vec<ValidatorOutcome>,
-        cost: Option<f64>,
-    ) -> SwarmResult {
+    fn result_from_record(record: &DispatchRecord, cost: Option<f64>) -> SwarmResult {
         SwarmResult::from_parts(
             record.dispatch_id.clone(),
             &record.topology,
             record.subtasks.clone(),
-            validator_results,
             cost,
             record.retry_rounds_used,
         )
     }
 }
 
-/// Builder for [`Swarm`]. Wires the optional ledger / validator /
-/// event sink + async-opens the redb ledger.
+/// Builder for [`Swarm`] with optional cost attribution and an event sink.
 pub struct SwarmBuilder {
     backend: Arc<dyn McpAgentBackend>,
     persistence_dir: PathBuf,
-    ledger: Arc<dyn CostLedger>,
-    validator: Option<AggregateValidator>,
+    ledger: Option<Arc<dyn CostLedger>>,
     event_sink: Arc<dyn SwarmEventSink>,
     cost_budget: Option<SwarmCostBudget>,
     dispatch_policy: Arc<DispatchPolicy>,
@@ -758,45 +594,22 @@ impl SwarmBuilder {
         Self {
             backend,
             persistence_dir,
-            ledger: Arc::new(NoopCostLedger),
-            validator: None,
+            ledger: None,
             event_sink: Arc::new(NoopSwarmEventSink),
             cost_budget: None,
             dispatch_policy: Arc::new(DispatchPolicy::default()),
         }
     }
 
-    /// Override the cost ledger. Without this the primitive uses
-    /// [`NoopCostLedger`] and `SwarmResult::total_cost_usd` stays
-    /// `None`.
+    /// Record dispatch attempts and include the configured ledger’s cost summary in the result.
     pub fn with_ledger(mut self, ledger: Arc<dyn CostLedger>) -> Self {
-        self.ledger = ledger;
-        self
-    }
-
-    /// Configure the aggregate M4.3 validator that runs after every
-    /// sub-contract reaches terminal state.
-    pub fn with_validator(mut self, validator: AggregateValidator) -> Self {
-        self.validator = Some(validator);
+        self.ledger = Some(ledger);
         self
     }
 
     /// Route emitted events through `sink`.
     pub fn with_event_sink(mut self, sink: Arc<dyn SwarmEventSink>) -> Self {
         self.event_sink = sink;
-        self
-    }
-
-    /// Review A F-004: wire a shared [`CostAccountant`] budget gate.
-    /// Every subtask's pre-dispatch projection goes through
-    /// [`CostAccountant::reserve`] — concurrent swarm fan-outs observe
-    /// each other's outstanding reservations and reject breaching
-    /// dispatches before they touch the backend. On `Completed`
-    /// subtasks the primitive commits the projected cost through the
-    /// reservation handle; on failure or validator rejection the
-    /// handle is dropped and the reservation is auto-refunded.
-    pub fn with_cost_budget(mut self, budget: SwarmCostBudget) -> Self {
-        self.cost_budget = Some(budget);
         self
     }
 
@@ -825,7 +638,6 @@ impl SwarmBuilder {
             backend: self.backend,
             ledger: self.ledger,
             store,
-            validator: self.validator,
             event_sink: self.event_sink,
             cost_budget: self.cost_budget,
             dispatch_policy: self.dispatch_policy,
@@ -1173,11 +985,4 @@ fn record_dispatch_gate_metric(backend: &str, outcome: &str) {
         "outcome" => outcome.to_string()
     )
     .increment(1);
-}
-
-/// Emit a rolled-up aggregate artifact view for supervisors that want
-/// to stream the combined output without walking the full result.
-#[must_use]
-pub fn flatten_aggregate(result: &SwarmResult) -> AggregateArtifact {
-    result.aggregate_artifact.clone()
 }

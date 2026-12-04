@@ -734,6 +734,10 @@ impl LlmProvider for LocalContextProbe {
     // OpenAIProvider overrides the metadata methods to split its
     // "label@endpoint" tag — falling back to the trait defaults here would
     // ship the mangled label into usage events and the UI footer.
+    fn api_style(&self) -> Option<crate::provider::ApiStyle> {
+        self.inner.api_style()
+    }
+
     fn provider_metadata(&self) -> ProviderMetadata {
         self.inner.provider_metadata()
     }
