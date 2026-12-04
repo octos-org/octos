@@ -11,6 +11,7 @@ pub mod admin;
 pub mod admin_audit;
 pub mod admin_setup;
 pub mod auth_handlers;
+mod automation_webhook_auth;
 pub(crate) mod coding_tool_contract;
 mod cron_panel;
 mod delivered_media;

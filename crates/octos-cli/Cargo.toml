@@ -66,6 +66,7 @@ rustyline = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
 sha2 = { workspace = true }
+hmac = "0.12"
 semver = { workspace = true }
 fs2 = { workspace = true }
 cap-primitives = "4.0.3"
