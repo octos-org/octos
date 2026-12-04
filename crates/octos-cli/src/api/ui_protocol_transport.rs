@@ -689,6 +689,7 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_PROFILE_SUB_PROVIDERS_REMOVE,
     APPUI_METHOD_SNAPSHOT_LIST,
     APPUI_METHOD_SNAPSHOT_RESTORE,
+    SAMPLE_PREPARE,
     APPUI_METHOD_STORAGE_USAGE,
     APPUI_METHOD_STORAGE_CLEANUP_PREVIEW,
     APPUI_METHOD_STORAGE_CLEANUP_APPLY,
@@ -2691,6 +2692,9 @@ impl ConnectionUiFeatures {
         }
         background_run_rpc::advertise(self, &mut capabilities);
         for method in APPUI_EXTRA_METHODS {
+            if *method == SAMPLE_PREPARE && !sample_prepare_available(state, self) {
+                continue;
+            }
             if UNIX_WS_METHODS.contains(method)
                 && (!cfg!(unix)
                     || self.stdio_transport
@@ -21948,6 +21952,16 @@ async fn handle_raw_appui_rpc_with_identity(
     }
 
     let result = match request.method.as_str() {
+        SAMPLE_PREPARE => {
+            if !sample_prepare_available(state, features) || ws.is_external() || ws.session_ingress
+            {
+                Err(RpcError::method_not_supported(SAMPLE_PREPARE))
+            } else if connection_identity.is_none() {
+                Err(auth_unavailable_error(SAMPLE_PREPARE))
+            } else {
+                prepare_sample_workspace(state, request, connection_profile_id).await
+            }
+        }
         method if super::snapshot_sharing::METHODS.contains(&method) => {
             super::snapshot_sharing::rpc(state, ws.snapshot_owner.as_deref(), request).await
         }
@@ -22832,7 +22846,7 @@ fn string_session_with_optional_topic(session_id: &str, topic: Option<&str>) -> 
 /// adding it here without a matching arm panics the `unreachable!`. Both point
 /// back to this one function.
 fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
-    if matches!(method, spend_rpc::GET | spend_rpc::SET)
+    if matches!(method, spend_rpc::GET | spend_rpc::SET | SAMPLE_PREPARE)
         || notification_rpc::METHODS.contains(&method)
         || super::snapshot_sharing::METHODS.contains(&method)
         || octos_core::im_group_bindings::METHODS.contains(&method)
@@ -24766,6 +24780,11 @@ async fn open_session_result_with_mode(
         None
     };
     normalize_session_open_params_topic(&mut params);
+    let _sample_lock = if chat_workspace::sample_mode(&params.session_id).is_some() {
+        Some(chat_workspace::lock_samples().await)
+    } else {
+        None
+    };
     let topic_scope = params.topic.clone();
     let active_profile_id = validate_session_scope(
         &params.session_id,

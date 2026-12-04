@@ -291,6 +291,28 @@ pub struct ValidatedOps {
 }
 
 impl<'a> ValidationCtx<'a> {
+    /// Resolve the entry op `i` targets, refusing unknown ids, a second op
+    /// on the same entry, and entries frozen by a pending forget note.
+    fn claim(
+        &self,
+        targeted: &mut HashSet<&'a str>,
+        i: usize,
+        id: &str,
+    ) -> Result<&'a Entry, String> {
+        let entry = self
+            .entry(id)
+            .ok_or_else(|| format!("ops[{i}]: unknown entry id '{id}'"))?;
+        if !targeted.insert(&entry.id) {
+            return Err(format!("ops[{i}]: duplicate op targeting '{id}'"));
+        }
+        if self.frozen.contains(id) {
+            return Err(format!(
+                "ops[{i}]: entry '{id}' is frozen by an unresolved pending forget note"
+            ));
+        }
+        Ok(entry)
+    }
+
     fn entry(&self, id: &str) -> Option<&'a Entry> {
         self.entries.iter().find(|e| e.id == id)
     }
@@ -464,17 +486,7 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                 new_text,
                 sources,
             } => {
-                let entry = ctx
-                    .entry(id)
-                    .ok_or_else(|| format!("ops[{i}]: unknown entry id '{id}'"))?;
-                if !targeted.insert(&entry.id) {
-                    return Err(format!("ops[{i}]: duplicate op targeting '{id}'"));
-                }
-                if ctx.frozen.contains(id) {
-                    return Err(format!(
-                        "ops[{i}]: entry '{id}' is frozen by an unresolved pending forget note"
-                    ));
-                }
+                ctx.claim(&mut targeted, i, id)?;
                 if !sources.iter().any(|s| ctx.source_qualifies(s)) {
                     return Err(format!(
                         "ops[{i}]: update of '{id}' lacks validated authority (needs a host \
@@ -493,17 +505,7 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                 reason,
                 sources,
             } => {
-                let entry = ctx
-                    .entry(id)
-                    .ok_or_else(|| format!("ops[{i}]: unknown entry id '{id}'"))?;
-                if !targeted.insert(&entry.id) {
-                    return Err(format!("ops[{i}]: duplicate op targeting '{id}'"));
-                }
-                if ctx.frozen.contains(id) {
-                    return Err(format!(
-                        "ops[{i}]: entry '{id}' is frozen by an unresolved pending forget note"
-                    ));
-                }
+                ctx.claim(&mut targeted, i, id)?;
                 if !sources.iter().any(|s| ctx.source_qualifies(s)) {
                     return Err(format!(
                         "ops[{i}]: supersede of '{id}' lacks validated authority (needs a host \
@@ -528,17 +530,7 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                 reason,
                 sources,
             } => {
-                let entry = ctx
-                    .entry(id)
-                    .ok_or_else(|| format!("ops[{i}]: unknown entry id '{id}'"))?;
-                if !targeted.insert(&entry.id) {
-                    return Err(format!("ops[{i}]: duplicate op targeting '{id}'"));
-                }
-                if ctx.frozen.contains(id) {
-                    return Err(format!(
-                        "ops[{i}]: entry '{id}' is frozen by an unresolved pending forget note"
-                    ));
-                }
+                let entry = ctx.claim(&mut targeted, i, id)?;
                 let source_ok = sources.iter().any(|s| ctx.source_qualifies(s));
                 if !source_ok && !ctx.age_qualifies(entry) {
                     return Err(format!(
