@@ -486,6 +486,17 @@ Session, turn, and approval core:
 - `session/rollback` (conversation-only rewind; drops the last N user turns and
   re-projects the trimmed thread exactly like `session/hydrate`; #1516)
 - `session/fork` (branch a session into a new one with copied history; #1613)
+  An attested workspace- and profile-scoped `session/list` row for an explicit
+  fork may include `fork_origin: {parent_session_id, copied_messages, after_turn?}`.
+  The count is the number of messages copied at creation. The optional ordinal
+  counts user-rooted turns in the original parent at the fork boundary, even
+  when only a suffix was copied. Zero is a known boundary before any user turn.
+  The child's meta line records the parent's creation timestamp with this origin.
+  Return the origin only while the same parent incarnation is visible in that
+  listing. Global listings and historical rows lacking this record omit it.
+  A scoped result sets `fork_origins_complete: true` when this check has run,
+  even when no visible edges remain. Clients can then discard stale local fork
+  receipts without losing same-client fallback on an older server.
 - `session/btw` (quick aside question answered while the current turn runs; #1609)
 - `session/append_message` (record-only history write: appends one row without starting
   a turn, accepted `UPCR-2026-042`)
@@ -2591,6 +2602,22 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
 - Deleting the session deletes the folder, the transcript and the record, in
   that order. If one cannot be removed, the delete fails and the session stays
   a chat, so deleting it again retries. `/clear` keeps them.
+
+#### `session/sample/prepare` (UPCR-2026-REF2A0107)
+
+- An authenticated local solo WebSocket advertises this method alongside
+  `session/delete` when Chat workspaces and session work modes are available.
+- Params are `{ profile_id?, work_mode, files }`. The profile follows the
+  connection's scope. `files` contains exactly `invoice.txt`, `expenses.csv`,
+  `meeting.md`, `ledger/README.md`, `ledger/ledger.py`, and `ledger/report.py`,
+  each a UTF-8 string of at most 8 KiB.
+- Result is `{ session_id, profile_id, work_mode, workspace_root }` for an
+  ordinary `session/open`. A profile has one sample per mode. Repeat calls
+  keep the same directory and files. No model turn starts on prepare.
+- Both sample modes use the owned-workspace isolation and read-only default.
+  `session/delete` removes the sample workspace and record after any running
+  turn ends. The next prepare allocates a new session. See
+  [the change request](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_REF2A0107_MANAGED_SAMPLE_WORKSPACES.md).
 
 #### Workspace and SessionRef catalog (UPCR-2026-060)
 

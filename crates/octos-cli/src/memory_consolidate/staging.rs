@@ -453,7 +453,7 @@ fn raw_is_protected(content: &str) -> bool {
 
 /// List `.md` files in a directory, sorted by filename (uuidv7 stems sort in
 /// creation order). Missing directory = empty.
-fn list_md_files(dir: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn list_md_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
