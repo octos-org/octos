@@ -195,7 +195,7 @@ fn view(
         updated_at: row.updated_at,
         error_code: error_code.map(str::to_string),
         expires_at: row.event.expires_at,
-        open_url: events.link(row.event_id),
+        open_url: events.link("notification", &row.event_id.to_string()),
     }
 }
 
@@ -306,7 +306,11 @@ pub(super) async fn rpc(
             let available = targets
                 .iter()
                 .any(|d| d.info.id == s.destination_id && d.recipient.available());
-            if !available || events.link(uuid::Uuid::nil()).is_none() {
+            if !available
+                || events
+                    .link("notification", &uuid::Uuid::nil().to_string())
+                    .is_none()
+            {
                 return Err(issue(
                     rpc_error_codes::INVALID_PARAMS,
                     "notification_destination_unavailable",
@@ -355,15 +359,9 @@ async fn resolve(
         let Some(row) = store.get(id).map_err(storage)? else {
             continue;
         };
-        if let Some(group) = &row.group {
+        if row.group.is_some() {
             check_owner_generation(state, identity, scope, &profile)?;
-            if !super::super::notification_events::group_delivery_current(
-                state,
-                ledger,
-                Some(group),
-                row.event.approval_id.as_deref(),
-            )
-            .await
+            if !super::super::notification_events::group_delivery_current(state, ledger, &row).await
             {
                 return Err(not_found());
             }

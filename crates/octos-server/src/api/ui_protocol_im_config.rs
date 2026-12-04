@@ -185,14 +185,17 @@ pub(crate) async fn assemble(
     feishu_api: &str,
 ) -> Result<ServeIm, String> {
     let ledger = event_ledger(state).await;
+    let external_turns = || {
+        ExternalTurns::new(
+            state.clone(),
+            ledger.clone(),
+            state.server_runtime().contracts.clone(),
+        )
+    };
     let mut im = ServeIm {
         wecom: Vec::new(),
         bridges: Vec::new(),
-        group_turns: Arc::new(ExternalTurns::new(
-            state.clone(),
-            ledger.clone(),
-            contract_stores(),
-        )),
+        group_turns: Arc::new(external_turns()),
         callbacks: Vec::new(),
         pollers: Vec::new(),
         shutdown: Default::default(),
@@ -207,8 +210,7 @@ pub(crate) async fn assemble(
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| refuse(format!("{name} is not set")))
         };
-        let contracts = state.server_runtime().contracts.clone();
-        let turns = ExternalTurns::new(state.clone(), ledger.clone(), contracts);
+        let turns = external_turns();
         match entry {
             ServeImChannel::Telegram {
                 token_env,

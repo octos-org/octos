@@ -930,6 +930,7 @@ impl UiProtocolLedger {
                 config,
                 notifications: Default::default(),
                 groups: Default::default(),
+                group_admission: Default::default(),
                 inner: Mutex::new(LedgerInner::new()),
                 subscribers: Mutex::new(HashMap::new()),
                 cold_io_locks: Mutex::new(HashMap::new()),
@@ -938,17 +939,6 @@ impl UiProtocolLedger {
                 index_scan_failed: std::sync::atomic::AtomicBool::new(false),
                 recovered_session_ids: Mutex::new(std::collections::HashSet::new()),
             }),
-            config,
-            notifications: Default::default(),
-            groups: Default::default(),
-            group_admission: Default::default(),
-            inner: Mutex::new(LedgerInner::new()),
-            scopes: Mutex::new(HashMap::new()),
-            index: Mutex::new(HashMap::new()),
-            index_scan_failed: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            lazy_replays: std::sync::atomic::AtomicUsize::new(0),
-            recovered_session_ids: Mutex::new(std::collections::HashSet::new()),
         }
     }
 

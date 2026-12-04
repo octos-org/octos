@@ -21,6 +21,7 @@
 //! elsewhere does not approve for them, and this entry can interrupt and
 //! answer only its own turns and approvals, never recording a scope.
 
+use super::constants::SharedLiveForwarders;
 use super::session_turn_service::{
     Refused, SessionTurnService, TurnCaller, TurnRun, TurnRunner, run_admitted_turn,
 };
@@ -171,6 +172,10 @@ pub(crate) struct ExternalTurns {
     state: Arc<AppState>,
     ledger: Arc<UiProtocolLedger>,
     contracts: Arc<UiProtocolContractStores>,
+    /// Group turns open sessions through a ledger connection with no live
+    /// client; one shared registry keeps repeated opens consistent with the
+    /// per-connection pattern.
+    live_forwarders: SharedLiveForwarders,
     connection: Arc<LedgerConnection>,
     connection_turns: SharedConnectionTurns,
     /// Held from a start's check to its admission, so two starts of one id
@@ -204,6 +209,7 @@ impl ExternalTurns {
             state,
             ledger,
             contracts,
+            live_forwarders: SharedLiveForwarders::default(),
             connection: Arc::new(LedgerConnection::new(server_runtime)),
             connection_turns: Arc::default(),
             starting: TokioMutex::new(()),
@@ -463,9 +469,9 @@ mod group {
     use super::*;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use octos_bus::im_group_message::GroupMessage;
-    use octos_ui_protocol::ui_protocol::ImGroupSender;
     use octos_store::im_group_bindings as store;
     use octos_store::notification_outbox::GroupApproval;
+    use octos_ui_protocol::ui_protocol::ImGroupSender;
 
     use crate::api::{notification_events::owner_key, workspace_registry};
 
@@ -599,14 +605,13 @@ mod group {
     }
 
     impl ExternalTurns {
-        pub(in super::super) async fn receive_group<R, F>(
+        pub(in super::super) async fn receive_group<F>(
             &self,
             installation: store::Installation,
             message: GroupMessage,
-            reply: R,
+            reply: impl FnOnce(String) -> F + Send + 'static,
         ) -> eyre::Result<()>
         where
-            R: FnOnce(String) -> F + Send + 'static,
             F: Future<Output = eyre::Result<()>> + Send + 'static,
         {
             if self.state.host_managed.is_some() {
@@ -625,18 +630,17 @@ mod group {
                 id: message.group_id,
             };
             let bindings = self.ledger.group_bindings().await?;
-            let decision = bindings.claim(&store::Message {
+            let claim = match bindings.claim(&store::Message {
                 group: &group,
                 id: &message.message_id,
                 sender_id: &message.sender_id,
                 sent_at: message.sent_at,
-            })?;
-            let claim = match decision {
-                store::Decision::Ignore | store::Decision::Replay(_) => return Ok(()),
+            })? {
+                store::Decision::Ignore => return Ok(()),
                 store::Decision::Deny => {
                     return reply("You cannot start work in this group.".into()).await;
                 }
-                store::Decision::Admit(claim) => claim,
+                store::Decision::Admit(claim) | store::Decision::Replay(claim) => claim,
             };
             let Some(binding) = bindings.current(&group, &claim)? else {
                 return Ok(());
@@ -648,20 +652,17 @@ mod group {
             let cwd = root
                 .to_str()
                 .ok_or_else(|| eyre::eyre!("IM workspace path is not UTF-8"))?;
-            let owner = self
-                .state
-                .user_store
-                .as_ref()
-                .map(|store| store.get(profile))
-                .transpose()?
-                .flatten()
-                .map_or(AuthIdentity::Admin, |user| AuthIdentity::User {
-                    id: user.id,
-                    role: user.role,
-                    account_created_at: Some(user.created_at),
-                });
-            let mut connection = LedgerConnection::new();
-            connection.group = Some(AdmittedGroup {
+            let owner = match &self.state.user_store {
+                Some(users) => users.get(profile)?,
+                None => None,
+            }
+            .map_or(AuthIdentity::Admin, |user| AuthIdentity::User {
+                id: user.id,
+                role: user.role,
+                account_created_at: Some(user.created_at),
+            });
+            let mut connection = LedgerConnection::new(self.state.server_runtime().clone());
+            let group = AdmittedGroup {
                 approval: GroupApproval {
                     group,
                     claim,
@@ -671,9 +672,7 @@ mod group {
                 root: root.clone(),
                 private_sender: binding.destination.sender_id,
                 owner,
-            });
-            let connection = Arc::new(connection);
-            let caller = ExternalCaller(connection.clone());
+            };
             let features = ConnectionUiFeatures {
                 session_workspace_cwd: true,
                 session_work_mode_v1: true,
@@ -683,6 +682,7 @@ mod group {
             let opened = open_session_result_with_mode(
                 &self.state,
                 &self.ledger,
+                &self.live_forwarders,
                 &self.contracts.approvals,
                 &self.contracts.user_questions,
                 connection.connection_id(),
@@ -703,21 +703,30 @@ mod group {
                 .result
                 .session_ref
                 .as_deref()
-                .and_then(|reference| self.ledger.notifications.session_link(reference));
+                .and_then(|reference| self.ledger.notifications.link("session_ref", reference));
 
-            let group = connection
-                .group()
-                .expect("the group connection carries its admission");
+            let active = self.state.server_runtime().active_turns.clone();
             let guard = self.ledger.group_admission.lock().await;
-            if !group.current(&self.state, &self.ledger).await {
+            if !group.current(&self.state, &self.ledger).await
+                || active
+                    .lock()
+                    .await
+                    .get(&session)
+                    .is_some_and(|entry| entry.turn_id == turn)
+                || ledger_record(&self.ledger, &session, &turn)
+                    .map_err(|e| eyre::eyre!(e.message))?
+                    != TurnRecord::NotStarted
+            {
                 return Ok(());
             }
+            connection.group = Some(group);
+            let connection = Arc::new(connection);
             let mut events = self.ledger.subscribe(&session);
             let start = SessionTurnService::new(&self.state, &self.ledger)
                 .start_turn(
-                    &caller,
+                    &ExternalCaller(connection.clone()),
                     &self.contracts,
-                    &active_turns_registry(),
+                    &active,
                     &self.connection_turns,
                     Some(profile),
                     Some(profile),

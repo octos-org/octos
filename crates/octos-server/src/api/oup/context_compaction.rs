@@ -3617,7 +3617,7 @@ impl UiProtocolApprovalRequester {
             resource,
             self.ws
                 .group()
-                .map(crate::api::ui_protocol_external_turns::AdmittedGroup::approval),
+                .map(super::external_turns::AdmittedGroup::approval),
         );
         if let Some(route) = host_route {
             crate::peers::host_tools::register_host_approval(&approval_id.0.to_string(), route);
