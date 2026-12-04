@@ -1894,10 +1894,9 @@ async fn send_provider<T: serde::de::DeserializeOwned>(
             "{label} API error ({status}): {body}"
         ))));
     }
-    Ok(Ok(response
-        .json()
-        .await
-        .wrap_err_with(|| format!("failed to parse {label} response"))?))
+    Ok(Ok(response.json().await.wrap_err_with(|| {
+        format!("failed to parse {label} response")
+    })?))
 }
 
 /// `Results for: {query}` followed by numbered entries, or the

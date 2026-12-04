@@ -2569,7 +2569,6 @@ pub async fn kill_child_process(pid: u32) {
 
 /// [`kill_child_process`] with a caller-chosen SIGTERM→SIGKILL grace period.
 pub(crate) async fn kill_process_tree(pid: u32, grace: Duration) {
-
     #[cfg(unix)]
     {
         let has_own_process_group = process_group_id(pid).is_some_and(|pgid| pgid == pid);
