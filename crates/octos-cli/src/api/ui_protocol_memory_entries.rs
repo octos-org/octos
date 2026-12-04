@@ -102,14 +102,18 @@ fn direct_outcome_to_rpc<T>(
 }
 
 pub(super) async fn handle_memory_entries(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: MemoryEntriesParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_ENTRIES;
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
@@ -174,15 +178,15 @@ pub(super) async fn handle_memory_entries(
     );
 }
 
-pub(super) async fn handle_memory_edit(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemoryEditParams,
-) {
+pub(super) async fn handle_memory_edit(cx: &UiCommandCx<'_>, id: String, params: MemoryEditParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_EDIT;
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
@@ -253,14 +257,18 @@ pub(super) async fn handle_memory_edit(
 }
 
 pub(super) async fn handle_memory_delete(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: MemoryDeleteParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_DELETE;
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;

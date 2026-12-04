@@ -33,7 +33,7 @@ mod memory_entries;
 mod memory_profile;
 #[path = "ui_protocol_memory_records.rs"]
 mod memory_records;
-use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
+use memory_profile::{auth_or_error, resolve_memory_profile_id, resolve_memory_profile_runtime};
 #[path = "ui_protocol_background_runs.rs"]
 pub(super) mod background_run_rpc;
 #[path = "ui_protocol_group_bindings.rs"]
@@ -1892,528 +1892,145 @@ struct ActiveTurn {
     owner: Option<ConnectionId>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ConnectionUiFeatures {
-    notification_access: bool,
-    spend_access: bool,
-    snapshot_sharing: bool,
-    background_runs: bool,
-    typed_approvals: bool,
-    pane_snapshots: bool,
-    session_workspace_cwd: bool,
-    session_sandbox: bool,
-    harness_task_control: bool,
-    harness_task_artifacts: bool,
-    /// UPCR-2026-009 `state.session_hydrate.v1` negotiated.
-    session_hydrate: bool,
-    /// UPCR-2026-010 `state.thread_graph.v1` negotiated.
-    thread_graph: bool,
-    /// UPCR-2026-011 `state.turn_state_get.v1` negotiated.
-    turn_state_get: bool,
-    /// M10 Phase 1 `event.spawn_complete.v1` negotiated. Retained solely for
-    /// historic durable-record compatibility; new background completions use
-    /// unconditional canonical v2 child envelopes.
-    spawn_complete: bool,
-    /// UPCR-2026-014 M9-α-9 `event.file_attached.v1` negotiated. When
-    /// set, the connection receives one `file/attached` envelope per
-    /// artefact delivered by a `spawn_only` background tool — a
-    /// dedicated wire signal that runs alongside the canonical v2 child
-    /// payload's media.
-    /// Defensive against the slides soak (2026-05-24) failure mode
-    /// where the richer envelopes' placement logic dropped PPTX
-    /// deliveries on the SPA's chat thread.
-    file_attached: bool,
-    /// `event.voice_audio.v1` negotiated. When set, the voice turn streams
-    /// reply audio as `voice/audio_chunk` notifications (base64 frames) for
-    /// progressive MSE playback; otherwise it falls back to whole-file
-    /// `file/attached` audio.
-    voice_audio: bool,
-    /// Two-phase ASR admission. Strictly opt-in so older clients keep using
-    /// the legacy `turn/start` voice path unchanged.
-    voice_asr_admission_v1: bool,
-    /// `plan.todos.v1` negotiated. When set, the server streams the
-    /// `update_plan` tool's checklist as `plan/updated` notifications and
-    /// replays the latest snapshot on `session/open`. Otherwise the plan rides
-    /// out only on the legacy `tool/completed` `structured_metadata` path.
-    plan_todos: bool,
-    /// #2019 `event.background_activity.v1`: the HUMAN sink over background
-    /// events that today only wake the model (monitor event lines, claimed
-    /// fleet outbox events). Not negotiated → the connection never receives
-    /// `background/activity`, so a client that cannot render it never sees an
-    /// "unknown notification" (the ui-protocol v2 migration trap).
-    background_activity: bool,
-    /// Stage 1 `projection.envelope.v2` negotiated. This is deliberately
-    /// independent from the v1 flag and defaults to false on every transport.
-    /// When set, the connection receives the cursor-stamped v2 projection
-    /// wire shape and neither legacy nor v1 projection frames.
-    projection_envelope_v2: bool,
-    /// M12 Phase D-1 `auxiliary.rest_to_ws.v1` negotiated. Unlocks the
-    /// thirteen auxiliary JSON-RPC methods (`session/list`,
-    /// `session/snapshot`, `session/messages_page`, `session/status.get`,
-    /// `session/files.list`, `session/tasks.list`,
-    /// `session/workspace.get`, `session/title.set`, `session/delete`,
-    /// `system/status.get`, `content/list`, `content/delete`,
-    /// `content/bulk_delete`) on the existing WS connection.
-    /// Capability-gated per ADR
-    /// `docs/adr/m12-phase-d-auxiliary-rest-to-ws.md`. REST endpoints
-    /// remain available for clients that do not negotiate this feature.
-    /// **Strict opt-in (codex review):** the gate fires for these methods
-    /// regardless of whether `header_present` is true, so a client that
-    /// sends no feature header at all still receives
-    /// `method_not_supported` and falls back to REST. This is what makes
-    /// Phase D-1 truly additive — pre-existing clients cannot trip into
-    /// the new methods without explicit negotiation.
-    auxiliary_rest_to_ws_v1: bool,
-    cron_management: bool,
-    memory_session_scope_v1: bool,
-    /// UPCR-2026-021 M15 autonomy capability root. Optional agent, goal,
-    /// and loop groups are honoured only when this base capability is
-    /// negotiated too.
-    coding_autonomy_v1: bool,
-    /// UPCR-2026-021 M15 agent lifecycle inspection/control group.
-    coding_agent_control_v1: bool,
-    /// UPCR-2026-021 M15 persisted goal runtime group.
-    coding_goal_runtime_v1: bool,
-    /// UPCR-2026-021 M15 recurring loop runtime group.
-    coding_loop_runtime_v1: bool,
-    /// #1977 zero-token monitor runtime group.
-    coding_monitor_runtime_v1: bool,
-    /// UPCR-2026-019 typed backend-owned product review workflow.
-    review_start_v1: bool,
-    /// M16 backend-owned context generation/checkpoint/compaction lifecycle.
-    context_lifecycle_v1: bool,
-    /// UPCR-2026-029 additive semantic-context/provider-cache diagnostics.
-    /// Meaningful only alongside the parent context lifecycle capability.
-    context_semantic_cache_v1: bool,
-    /// `context.state.v1`: push `context/state_reported` with the live token
-    /// estimate as a turn's prompt grows. Meaningful only alongside the
-    /// parent context lifecycle capability; strictly opt-in because it adds
-    /// a notification kind older clients cannot decode.
-    context_state_v1: bool,
-    /// UPCR-2026-023 `user_question.v1` negotiated. When set, the connection's
-    /// turn task installs a [`SessionUserQuestionRequester`] so the agent's
-    /// `ask_user_question` tool blocks on `user_question/respond`. When unset,
-    /// the requester is not installed and the tool degrades to its
-    /// structured-metadata fallback.
-    user_question_v1: bool,
-    /// Generic UI-callable skill action discovery and invocation.
-    skill_actions_v1: bool,
-    /// Persisted background skill action jobs and their update events.
-    skill_action_jobs_v1: bool,
-    /// UPCR-2026-R48CB467B `profile.skills.reviewed_install.v1` negotiated.
-    /// Strictly opt-in (unlike the legacy header-absent allowances): the
-    /// reviewed-install method did not exist before this feature, so no
-    /// legacy client can be relying on header-absent access.
-    skill_reviewed_install_v1: bool,
-    /// task-return-unconsumed-steer-inputs: client asked for the
-    /// dropped-before-terminal steer settlement guarantee.
-    turn_steer_dropped_v1: bool,
-    /// Opt-in active-turn-only steer precondition.
-    turn_steer_active_only_v1: bool,
-    /// Explicit acknowledgement of complete-live-history append retries.
-    session_append_full_history_retry_v1: bool,
-    /// UPCR-2026-053: client asked whether `participant` is persisted.
-    session_append_participant_v1: bool,
-    /// UPCR-2026-RF506E103: client renders the record of a delivered
-    /// workspace peer message. Strictly opt-in on every transport: without
-    /// it the connection gets neither `peer/team/message_received` nor the
-    /// hydrated row.
-    peer_team_message_record_v1: bool,
-    /// UPCR-2026-R6982BEFC: durable Chat / Code `work_mode` on sessions.
-    session_work_mode_v1: bool,
-    /// UPCR-2026-R1EFC56A3: `session/chat/create` and chat listings.
-    session_chat_workspace_v1: bool,
-    session_turn_commit_v1: bool,
-    /// UPCR-2026-057: bounded read-only chunks from a session workspace.
-    session_files_read_v1: bool,
-    delivered_text_edit: bool,
-    delivered_html: bool,
-    /// UPCR-2026-067: actual backend/image/tool facts from one session runtime.
-    session_execution_environment_v1: bool,
-    /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
-    workspace_session_refs_v1: bool,
-    browser_view: bool,
-    /// UPCR-2026-R9631FCFB: bounded authenticated catalog bootstrap.
-    catalog_bootstrap_v1: bool,
-    /// UPCR-2026-062: profile-scoped MCP connector management.
-    mcp_connector_manage_v1: bool,
-    chat_connector_consent: bool,
-    /// UPCR-2026-062: OAuth authorization for MCP connectors.
-    mcp_oauth_v1: bool,
-    /// `true` when the client sent at least one feature token via the
-    /// `X-Octos-Ui-Features` header or the `ui_feature` / `ui_features`
-    /// query parameter (UPCR-2026-007). Distinguishes "no header at all"
-    /// (where the server falls back to advertising the full first-slice in
-    /// `SessionOpened.capabilities`) from "header sent with all-unknown
-    /// tokens" (where the negotiated `supported_features` is empty).
-    header_present: bool,
-    /// True for `octos serve --stdio`. Stdio shares AppUI where possible,
-    /// but WebSocket-routed methods must be removed from advertised
-    /// capabilities and rejected with typed transport reasons if called.
-    stdio_transport: bool,
+/// One row per negotiable feature: the struct field, the wire token, the value
+/// a stdio connection assumes before `client_hello`, whether the token echoes
+/// back in `negotiated_capabilities`, and the parent feature it echoes under.
+macro_rules! connection_ui_features {
+    ($($field:ident: $token:expr, stdio $stdio:literal, echo $echo:literal $(, under $parent:ident)?;)*) => {
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub(crate) struct ConnectionUiFeatures {
+            $($field: bool,)*
+            /// Set after the handshake for an authenticated owner connection;
+            /// never negotiated by a feature token.
+            notification_access: bool,
+            spend_access: bool,
+            snapshot_sharing: bool,
+            header_present: bool,
+            stdio_transport: bool,
+        }
+
+        impl ConnectionUiFeatures {
+            fn from_headers_and_query(headers: &HeaderMap, query: Option<&str>) -> Self {
+                Self {
+                    $($field: has_ui_feature(headers, query, $token),)*
+                    notification_access: false,
+                    spend_access: false,
+                    snapshot_sharing: false,
+                    header_present: has_any_ui_feature_token(headers, query),
+                    stdio_transport: false,
+                }
+            }
+
+            fn stdio_defaults() -> Self {
+                Self {
+                    $($field: $stdio,)*
+                    notification_access: false,
+                    spend_access: false,
+                    snapshot_sharing: false,
+                    header_present: true,
+                    stdio_transport: true,
+                }
+            }
+
+            fn from_requested_feature_tokens<I, S>(features: I, stdio_transport: bool) -> Self
+            where
+                I: IntoIterator<Item = S>,
+                S: AsRef<str>,
+            {
+                let requested: HashSet<String> = features
+                    .into_iter()
+                    .map(|feature| feature.as_ref().trim().to_owned())
+                    .filter(|feature| !feature.is_empty())
+                    .collect();
+                let mut features = Self {
+                    $($field: requested.contains($token),)*
+                    notification_access: false,
+                    spend_access: false,
+                    snapshot_sharing: false,
+                    header_present: true,
+                    stdio_transport,
+                };
+                // These are never negotiated over stdio.
+                features.chat_connector_consent &= !stdio_transport;
+                features.browser_view &= !stdio_transport;
+                features.background_runs &= !stdio_transport;
+                // Cron management is only honored from the HTTP feature header.
+                features.cron_management = false;
+                features
+            }
+
+            /// Features this connection negotiated, as wire tokens.
+            fn requested_feature_tokens(self) -> Vec<&'static str> {
+                let mut requested = Vec::new();
+                $(
+                    if $echo && self.$field $(&& self.$parent)?
+                    {
+                        requested.push($token);
+                    }
+                )*
+                requested
+            }
+        }
+    };
+}
+
+use octos_core::ui_protocol as core_ui;
+
+connection_ui_features! {
+    typed_approvals: UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1, stdio true, echo true;
+    pane_snapshots: UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1, stdio true, echo true;
+    session_workspace_cwd: UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1, stdio true, echo true;
+    session_sandbox: UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1, stdio true, echo true;
+    harness_task_control: UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1, stdio true, echo true;
+    harness_task_artifacts: UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1, stdio true, echo true;
+    session_hydrate: UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1, stdio true, echo true;
+    thread_graph: UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1, stdio true, echo true;
+    turn_state_get: UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1, stdio true, echo true;
+    spawn_complete: UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1, stdio true, echo true;
+    file_attached: UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1, stdio true, echo true;
+    voice_audio: UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1, stdio true, echo true;
+    voice_asr_admission_v1: APPUI_FEATURE_VOICE_ASR_ADMISSION_V1, stdio true, echo true;
+    plan_todos: UI_PROTOCOL_FEATURE_PLAN_TODOS_V1, stdio true, echo true;
+    background_activity: UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1, stdio true, echo true;
+    projection_envelope_v2: UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2, stdio false, echo true;
+    cron_management: CRON_MANAGEMENT_FEATURE, stdio false, echo true;
+    auxiliary_rest_to_ws_v1: UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1, stdio true, echo true;
+    memory_session_scope_v1: UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1, stdio true, echo true, under auxiliary_rest_to_ws_v1;
+    coding_autonomy_v1: UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1, stdio true, echo true;
+    coding_agent_control_v1: UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1, stdio true, echo true, under coding_autonomy_v1;
+    coding_goal_runtime_v1: UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1, stdio true, echo true, under coding_autonomy_v1;
+    coding_loop_runtime_v1: UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1, stdio true, echo true, under coding_autonomy_v1;
+    coding_monitor_runtime_v1: UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1, stdio true, echo true, under coding_autonomy_v1;
+    review_start_v1: UI_PROTOCOL_FEATURE_REVIEW_START_V1, stdio true, echo true;
+    context_lifecycle_v1: UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1, stdio true, echo true;
+    context_semantic_cache_v1: UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1, stdio false, echo true, under context_lifecycle_v1;
+    context_state_v1: core_ui::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1, stdio false, echo true, under context_lifecycle_v1;
+    user_question_v1: UI_PROTOCOL_FEATURE_USER_QUESTION_V1, stdio true, echo true;
+    skill_actions_v1: APPUI_FEATURE_SKILL_ACTIONS_V1, stdio true, echo true;
+    skill_action_jobs_v1: APPUI_FEATURE_SKILL_ACTION_JOBS_V1, stdio true, echo true;
+    skill_reviewed_install_v1: APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1, stdio true, echo true;
+    turn_steer_dropped_v1: UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1, stdio true, echo true;
+    turn_steer_active_only_v1: UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1, stdio false, echo true;
+    session_append_full_history_retry_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1, stdio false, echo true;
+    session_append_participant_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1, stdio false, echo true;
+    peer_team_message_record_v1: core_ui::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1, stdio false, echo true;
+    session_work_mode_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1, stdio false, echo true;
+    session_chat_workspace_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1, stdio false, echo true;
+    session_turn_commit_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1, stdio false, echo true;
+    session_files_read_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1, stdio true, echo true;
+    delivered_text_edit: EDIT_FEATURE, stdio false, echo false;
+    delivered_html: HTML_FEATURE, stdio false, echo false;
+    session_execution_environment_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1, stdio true, echo true;
+    browser_view: browser_view::FEATURE, stdio false, echo false;
+    workspace_session_refs_v1: core_ui::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1, stdio false, echo true;
+    catalog_bootstrap_v1: UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1, stdio false, echo true;
+    chat_connector_consent: chat_connector::FEATURE, stdio false, echo false;
+    mcp_connector_manage_v1: core_ui::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1, stdio true, echo false;
+    mcp_oauth_v1: core_ui::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1, stdio true, echo false;
+    background_runs: background_run_rpc::FEATURE, stdio false, echo false;
 }
 
 impl ConnectionUiFeatures {
-    fn from_headers_and_query(headers: &HeaderMap, query: Option<&str>) -> Self {
-        Self {
-            typed_approvals: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1),
-            pane_snapshots: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1),
-            session_workspace_cwd: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
-            ),
-            session_sandbox: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1),
-            harness_task_control: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1,
-            ),
-            harness_task_artifacts: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
-            ),
-            session_hydrate: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1),
-            thread_graph: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1),
-            turn_state_get: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1),
-            spawn_complete: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1),
-            file_attached: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1),
-            voice_audio: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1),
-            voice_asr_admission_v1: has_ui_feature(
-                headers,
-                query,
-                APPUI_FEATURE_VOICE_ASR_ADMISSION_V1,
-            ),
-            plan_todos: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_PLAN_TODOS_V1),
-            background_activity: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1,
-            ),
-            projection_envelope_v2: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
-            ),
-            memory_session_scope_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
-            ),
-            cron_management: has_ui_feature(headers, query, CRON_MANAGEMENT_FEATURE),
-            auxiliary_rest_to_ws_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
-            ),
-            coding_autonomy_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
-            ),
-            coding_agent_control_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
-            ),
-            coding_goal_runtime_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1,
-            ),
-            coding_loop_runtime_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1,
-            ),
-            coding_monitor_runtime_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1,
-            ),
-            review_start_v1: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_REVIEW_START_V1),
-            context_lifecycle_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1,
-            ),
-            context_semantic_cache_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1,
-            ),
-            context_state_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
-            ),
-            user_question_v1: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_USER_QUESTION_V1),
-            skill_actions_v1: has_ui_feature(headers, query, APPUI_FEATURE_SKILL_ACTIONS_V1),
-            skill_action_jobs_v1: has_ui_feature(
-                headers,
-                query,
-                APPUI_FEATURE_SKILL_ACTION_JOBS_V1,
-            ),
-            skill_reviewed_install_v1: has_ui_feature(
-                headers,
-                query,
-                APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1,
-            ),
-            turn_steer_dropped_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1,
-            ),
-            turn_steer_active_only_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1,
-            ),
-            session_append_full_history_retry_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
-            ),
-            session_append_participant_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
-            ),
-            peer_team_message_record_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
-            ),
-            session_work_mode_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
-            ),
-            session_chat_workspace_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
-            ),
-            delivered_text_edit: has_ui_feature(headers, query, EDIT_FEATURE),
-            delivered_html: has_ui_feature(headers, query, HTML_FEATURE),
-            session_turn_commit_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
-            ),
-            session_files_read_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
-            ),
-            session_execution_environment_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
-            ),
-            browser_view: has_ui_feature(headers, query, browser_view::FEATURE),
-            workspace_session_refs_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
-            ),
-            catalog_bootstrap_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1,
-            ),
-            chat_connector_consent: has_ui_feature(headers, query, chat_connector::FEATURE),
-            mcp_connector_manage_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
-            ),
-            mcp_oauth_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
-            ),
-            notification_access: false,
-            spend_access: false,
-            snapshot_sharing: false,
-            background_runs: has_ui_feature(headers, query, background_run_rpc::FEATURE),
-            header_present: has_any_ui_feature_token(headers, query),
-            stdio_transport: false,
-        }
-    }
-
-    fn stdio_defaults() -> Self {
-        Self {
-            typed_approvals: true,
-            pane_snapshots: true,
-            session_workspace_cwd: true,
-            session_sandbox: true,
-            harness_task_control: true,
-            harness_task_artifacts: true,
-            session_hydrate: true,
-            thread_graph: true,
-            turn_state_get: true,
-            spawn_complete: true,
-            file_attached: true,
-            voice_audio: true,
-            voice_asr_admission_v1: true,
-            plan_todos: true,
-            background_activity: true,
-            projection_envelope_v2: false,
-            auxiliary_rest_to_ws_v1: true,
-            cron_management: false,
-            memory_session_scope_v1: true,
-            coding_autonomy_v1: true,
-            coding_agent_control_v1: true,
-            coding_goal_runtime_v1: true,
-            coding_loop_runtime_v1: true,
-            coding_monitor_runtime_v1: true,
-            review_start_v1: true,
-            context_lifecycle_v1: true,
-            // Cache diagnostics are strictly opt-in. Stdio sends a server
-            // capability slice before `client_hello`, so enabling this by
-            // default would advertise fields the client never negotiated.
-            context_semantic_cache_v1: false,
-            // Same rule: a client that never sent `client_hello` features
-            // cannot be assumed to decode `context/state_reported`.
-            context_state_v1: false,
-            user_question_v1: true,
-            skill_actions_v1: true,
-            skill_action_jobs_v1: true,
-            skill_reviewed_install_v1: true,
-            turn_steer_dropped_v1: true,
-            turn_steer_active_only_v1: false,
-            session_append_full_history_retry_v1: false,
-            session_append_participant_v1: false,
-            // A client that never negotiated cannot be assumed to render the
-            // record, so stdio defaults keep it off like every other opt-in.
-            peer_team_message_record_v1: false,
-            // Adds `work_mode` to replies; a stdio client must ask for it.
-            session_work_mode_v1: false,
-            session_chat_workspace_v1: false,
-            delivered_text_edit: false,
-            delivered_html: false,
-            session_turn_commit_v1: false,
-            session_files_read_v1: true,
-            session_execution_environment_v1: true,
-            // The negotiated session/list result shape is opt-in; legacy stdio
-            // clients without a feature list must keep the legacy listing.
-            browser_view: false,
-            workspace_session_refs_v1: false,
-            catalog_bootstrap_v1: false,
-            chat_connector_consent: false,
-            mcp_connector_manage_v1: true,
-            mcp_oauth_v1: true,
-            notification_access: false,
-            spend_access: false,
-            snapshot_sharing: false,
-            background_runs: false,
-            header_present: true,
-            stdio_transport: true,
-        }
-    }
-
-    fn from_requested_feature_tokens<I, S>(features: I, stdio_transport: bool) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let requested: HashSet<String> = features
-            .into_iter()
-            .map(|feature| feature.as_ref().trim().to_owned())
-            .filter(|feature| !feature.is_empty())
-            .collect();
-        let has = |feature: &str| requested.contains(feature);
-        Self {
-            typed_approvals: has(UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1),
-            pane_snapshots: has(UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1),
-            session_workspace_cwd: has(UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1),
-            session_sandbox: has(UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1),
-            harness_task_control: has(UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1),
-            harness_task_artifacts: has(UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1),
-            session_hydrate: has(UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1),
-            thread_graph: has(UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1),
-            turn_state_get: has(UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1),
-            spawn_complete: has(UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1),
-            file_attached: has(UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1),
-            voice_audio: has(UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1),
-            voice_asr_admission_v1: has(APPUI_FEATURE_VOICE_ASR_ADMISSION_V1),
-            plan_todos: has(UI_PROTOCOL_FEATURE_PLAN_TODOS_V1),
-            background_activity: has(UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1),
-            projection_envelope_v2: has(UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2),
-            auxiliary_rest_to_ws_v1: has(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1),
-            cron_management: false,
-            memory_session_scope_v1: has(UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1),
-            coding_autonomy_v1: has(UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1),
-            coding_agent_control_v1: has(UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1),
-            coding_goal_runtime_v1: has(UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1),
-            coding_loop_runtime_v1: has(UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1),
-            coding_monitor_runtime_v1: has(UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1),
-            review_start_v1: has(UI_PROTOCOL_FEATURE_REVIEW_START_V1),
-            context_lifecycle_v1: has(UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1),
-            context_semantic_cache_v1: has(UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1),
-            context_state_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1),
-            user_question_v1: has(UI_PROTOCOL_FEATURE_USER_QUESTION_V1),
-            skill_actions_v1: has(APPUI_FEATURE_SKILL_ACTIONS_V1),
-            skill_action_jobs_v1: has(APPUI_FEATURE_SKILL_ACTION_JOBS_V1),
-            skill_reviewed_install_v1: has(APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1),
-            turn_steer_dropped_v1: has(UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1),
-            turn_steer_active_only_v1: has(UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1),
-            session_append_full_history_retry_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
-            ),
-            session_append_participant_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
-            ),
-            peer_team_message_record_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
-            ),
-            session_work_mode_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
-            ),
-            session_chat_workspace_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
-            ),
-            delivered_text_edit: has(EDIT_FEATURE),
-            delivered_html: has(HTML_FEATURE),
-            session_turn_commit_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
-            ),
-            session_files_read_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
-            ),
-            session_execution_environment_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
-            ),
-            browser_view: !stdio_transport && has(browser_view::FEATURE),
-            workspace_session_refs_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
-            ),
-            catalog_bootstrap_v1: has(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
-            chat_connector_consent: !stdio_transport && has(chat_connector::FEATURE),
-            mcp_connector_manage_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
-            ),
-            mcp_oauth_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
-            notification_access: false,
-            spend_access: false,
-            snapshot_sharing: false,
-            background_runs: !stdio_transport && has(background_run_rpc::FEATURE),
-            header_present: true,
-            stdio_transport,
-        }
-    }
-
-    /// Build the `UiProtocolCapabilities` payload to advertise on
-    /// `SessionOpened` per UPCR-2026-007 § 4 capability negotiation. When
-    /// the client sent no feature header at all, the server returns the
-    /// `first_server_slice` default so clients can still discover the
-    /// surface in-band. When the client sent at least one feature token,
-    /// the server returns the intersection of requested features with the
-    /// known feature registry — clients see exactly which of their
-    /// requests were honoured and never receive a flag they did not ask
-    /// for.
     fn negotiated_capabilities(self) -> UiProtocolCapabilities {
         if !self.header_present {
             let mut capabilities = UiProtocolCapabilities::first_server_slice();
@@ -2426,146 +2043,7 @@ impl ConnectionUiFeatures {
             });
             return capabilities;
         }
-        let mut requested: Vec<&str> = Vec::with_capacity(8);
-        if self.typed_approvals {
-            requested.push(UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1);
-        }
-        if self.pane_snapshots {
-            requested.push(UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1);
-        }
-        if self.session_workspace_cwd {
-            requested.push(UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1);
-        }
-        if self.session_sandbox {
-            requested.push(UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1);
-        }
-        if self.harness_task_control {
-            requested.push(UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1);
-        }
-        if self.harness_task_artifacts {
-            requested.push(UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1);
-        }
-        if self.session_hydrate {
-            requested.push(UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1);
-        }
-        if self.thread_graph {
-            requested.push(UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1);
-        }
-        if self.turn_state_get {
-            requested.push(UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1);
-        }
-        if self.spawn_complete {
-            requested.push(UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1);
-        }
-        if self.file_attached {
-            requested.push(UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1);
-        }
-        if self.voice_audio {
-            requested.push(UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1);
-        }
-        if self.voice_asr_admission_v1 {
-            requested.push(APPUI_FEATURE_VOICE_ASR_ADMISSION_V1);
-        }
-        if self.plan_todos {
-            requested.push(UI_PROTOCOL_FEATURE_PLAN_TODOS_V1);
-        }
-        if self.background_activity {
-            requested.push(UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1);
-        }
-        if self.projection_envelope_v2 {
-            requested.push(UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2);
-        }
-        if self.cron_management {
-            requested.push(CRON_MANAGEMENT_FEATURE);
-        }
-        if self.auxiliary_rest_to_ws_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1);
-            if self.memory_session_scope_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1);
-            }
-        }
-        if self.coding_autonomy_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1);
-            if self.coding_agent_control_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1);
-            }
-            if self.coding_goal_runtime_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1);
-            }
-            if self.coding_loop_runtime_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1);
-            }
-            if self.coding_monitor_runtime_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1);
-            }
-        }
-        if self.context_lifecycle_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1);
-            if self.context_semantic_cache_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1);
-            }
-            if self.context_state_v1 {
-                requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1);
-            }
-        }
-        if self.review_start_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_REVIEW_START_V1);
-        }
-        if self.user_question_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_USER_QUESTION_V1);
-        }
-        if self.skill_actions_v1 {
-            requested.push(APPUI_FEATURE_SKILL_ACTIONS_V1);
-        }
-        if self.skill_action_jobs_v1 {
-            requested.push(APPUI_FEATURE_SKILL_ACTION_JOBS_V1);
-        }
-        if self.skill_reviewed_install_v1 {
-            requested.push(APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1);
-        }
-        if self.turn_steer_dropped_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1);
-        }
-        if self.turn_steer_active_only_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1);
-        }
-        if self.session_append_full_history_retry_v1 {
-            requested.push(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
-            );
-        }
-        if self.session_append_participant_v1 {
-            requested
-                .push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1);
-        }
-        if self.peer_team_message_record_v1 {
-            requested
-                .push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1);
-        }
-        if self.session_work_mode_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1);
-        }
-        if self.session_chat_workspace_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1);
-        }
-        if self.session_turn_commit_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1);
-        }
-        if self.session_files_read_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1);
-        }
-        if self.session_execution_environment_v1 {
-            requested.push(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
-            );
-        }
-        if self.workspace_session_refs_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1);
-        }
-        if self.catalog_bootstrap_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1);
-        }
-        UiProtocolCapabilities::for_negotiated_features(requested)
+        UiProtocolCapabilities::for_negotiated_features(self.requested_feature_tokens())
     }
 
     fn coding_autonomy_available(self) -> bool {
@@ -2636,51 +2114,36 @@ impl ConnectionUiFeatures {
         if self.browser_view && self.workspace_session_refs_v1 && !self.stdio_transport {
             browser_view::advertise(&mut capabilities);
         }
-        if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
-            push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
+        let edit = cfg!(unix) && self.delivered_text_edit && !self.stdio_transport;
+        let solo = supports_local_solo_profile_create(state);
+        let skills = state.profile_store.is_some();
+        let mut features: Vec<&str> = Vec::new();
+        if edit {
+            features.push(EDIT_FEATURE);
             if self.delivered_html {
-                push_capability_feature(&mut capabilities.supported_features, HTML_FEATURE);
+                features.push(HTML_FEATURE);
             }
         }
         if self.stdio_transport || state.host_managed.is_some() || !cfg!(unix) {
             turn_commit::hide_capability(&mut capabilities);
         }
         if crate::runtime::host_scope::active() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
+            features.extend([
                 "runtime.host_scoped_profile.v1",
-            );
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 "runtime.host_scoped_workspace_io.v1",
-            );
-            #[cfg(unix)]
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                "runtime.host_scoped_search.v1",
-            );
-            #[cfg(unix)]
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                "runtime.host_scoped_vision.v1",
-            );
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                "runtime.host_patch_worker.v1",
-            );
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                "runtime.host_scoped_web.v1",
-            );
+            ]);
+            if cfg!(unix) {
+                features.extend([
+                    "runtime.host_scoped_search.v1",
+                    "runtime.host_scoped_vision.v1",
+                ]);
+            }
+            features.extend(["runtime.host_patch_worker.v1", "runtime.host_scoped_web.v1"]);
         }
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            workspace_team::FEATURE,
-        );
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            APPUI_FEATURE_PEER_PREPARE_INPUTS,
-        );
+        features.extend([workspace_team::FEATURE, APPUI_FEATURE_PEER_PREPARE_INPUTS]);
+        for feature in features.drain(..) {
+            push_capability_feature(&mut capabilities.supported_features, feature);
+        }
         if self.snapshot_sharing {
             super::snapshot_sharing::advertise(&mut capabilities);
         }
@@ -2756,156 +2219,59 @@ impl ConnectionUiFeatures {
                 capabilities.supported_methods.push((*method).into());
             }
         }
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            APPUI_FEATURE_PERMISSION_PROFILE_V1,
-        );
+        features.push(APPUI_FEATURE_PERMISSION_PROFILE_V1);
         if self.voice_asr_admission_v1 {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                APPUI_FEATURE_VOICE_ASR_ADMISSION_V1,
-            );
+            features.push(APPUI_FEATURE_VOICE_ASR_ADMISSION_V1);
         }
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            APPUI_FEATURE_RUNTIME_POLICY_STAMP_V1,
-        );
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_TOOL_CONTRACT_FEATURE_V1,
-        );
-        // #972 / M14-B P1: advertise the optional Codex-parity capabilities
-        // now that the underlying tools (`view_image`, `tool_search`,
-        // `tool_suggest`) are wired through the profile runtime. UPCR-2026-020
-        // §3 lets capability-gated fields ride alongside the canonical
-        // contract; we omit `image_generation` because no native or skill
-        // backend is bound to it.
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_IMAGE_VIEW_CAPABILITY_V1,
-        );
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_DYNAMIC_TOOL_SEARCH_CAPABILITY_V1,
-        );
-        // #1172 — Codex naming-parity aliases. The underlying capabilities
-        // ride on `shell` / `exec_command` (for `bash`), `spawn_agent` +
-        // `wait_agent` (for `delegate`), and the compile-time browser tool
-        // (for `browser`). Advertising them lets a Codex-trained client
-        // skip the `tool not found` -> `tool_search` round trip on first
-        // call.
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_BASH_CAPABILITY_V1,
-        );
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_DELEGATE_CAPABILITY_V1,
-        );
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_BROWSER_CAPABILITY_V1,
-        );
+        {
+            use super::coding_tool_contract as tc;
+            features.extend([
+                APPUI_FEATURE_RUNTIME_POLICY_STAMP_V1,
+                tc::CODING_TOOL_CONTRACT_FEATURE_V1,
+                tc::CODING_IMAGE_VIEW_CAPABILITY_V1,
+                tc::CODING_DYNAMIC_TOOL_SEARCH_CAPABILITY_V1,
+                tc::CODING_BASH_CAPABILITY_V1,
+                tc::CODING_DELEGATE_CAPABILITY_V1,
+                tc::CODING_BROWSER_CAPABILITY_V1,
+            ]);
+        }
         if self.context_lifecycle_available() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                APPUI_FEATURE_CONTEXT_LIFECYCLE_V1,
-            );
+            features.push(APPUI_FEATURE_CONTEXT_LIFECYCLE_V1);
             if self.context_semantic_cache_available() {
-                push_capability_feature(
-                    &mut capabilities.supported_features,
-                    UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1,
-                );
+                features.push(UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1);
             }
             if self.context_state_available() {
-                push_capability_feature(
-                    &mut capabilities.supported_features,
-                    octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
-                );
+                features.push(core_ui::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1);
             }
         }
-        if state.profile_store.is_some() && self.skill_actions_available() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                APPUI_FEATURE_SKILL_ACTIONS_V1,
-            );
+        if skills && self.skill_actions_available() {
+            features.push(APPUI_FEATURE_SKILL_ACTIONS_V1);
         }
-        if state.profile_store.is_some() && self.skill_action_jobs_available() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                APPUI_FEATURE_SKILL_ACTION_JOBS_V1,
-            );
+        if skills && self.skill_action_jobs_available() {
+            features.push(APPUI_FEATURE_SKILL_ACTION_JOBS_V1);
         }
-        // UPCR-2026-R48CB467B: ANNOUNCED wherever the skills surface exists
-        // so clients can discover it; CALLING the method still requires the
-        // strict per-connection negotiation below.
-        if state.profile_store.is_some() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1,
-            );
+        if skills {
+            features.push(APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1);
         }
-        // #965 / UPCR-2026-019 — advertise the M13-A canonical capability
-        // names alongside the consolidated `coding.agent_control.v1` so
-        // clients that look for the spec strings find them. The methods
-        // themselves still gate on `coding.agent_control.v1`, so older
-        // clients negotiating only that flag keep working unchanged.
         if self.agent_control_available() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_HARNESS_TASK_SUPERVISION_INSPECTION_V1,
-            );
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
-            );
+            features.extend([
+                core_ui::UI_PROTOCOL_FEATURE_HARNESS_TASK_SUPERVISION_INSPECTION_V1,
+                core_ui::UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
+            ]);
         }
-        if supports_local_solo_profile_create(state) {
-            push_capability_feature(
-                &mut capabilities.supported_features,
+        if solo {
+            features.extend([
                 APPUI_FEATURE_PROFILE_LOCAL_CREATE_V1,
-            );
-            // Nameable profiles: advertise that this server honors the optional
-            // `requested_id` field (and optional username/email). Additive on
-            // top of the v1 flag, so older clients that negotiate only v1 keep
-            // working with the legacy `{name, username, email}` shape.
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_PROFILE_LOCAL_CREATE_REQUESTED_ID_V1,
-            );
-            // Nameable profiles: advertise that this server honors the optional
-            // `make_default` field, recording the created profile as the global
-            // default. Additive; gates the onboarding make-default prompt.
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_PROFILE_LOCAL_CREATE_DEFAULT_V1,
-            );
-            // #1057: workspace probe ships next to local-solo onboarding so
-            // the TUI can advertise the recovery UX only when the backend
-            // can answer canonical-path / workspace-policy questions.
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1,
-            );
-            // WEB-WORKSPACE-BROWSER-CONTRACT-5000: the folder browser ships
-            // beside the probe so the web onboarding form only shows Browse /
-            // New folder when the backend can actually answer for the
-            // server's filesystem.
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1,
-            );
-            // UPCR-2026-R9F618644: storage accounting and plan-bound
-            // cleanup are advertised independently — a server can ship
-            // reads without mutation by withholding the cleanup flag.
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_STORAGE_USAGE_V1,
-            );
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_STORAGE_CLEANUP_V1,
-            );
+            ]);
+        }
+        for feature in features {
+            push_capability_feature(&mut capabilities.supported_features, feature);
         }
         if self.stdio_transport {
             apply_stdio_auth_bound_capability_policy(&mut capabilities);
@@ -2949,19 +2315,10 @@ fn ui_protocol_delivery_metric(event: &UiProtocolLedgerEvent) -> Option<UiProtoc
     }
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static UI_PROTOCOL_DELIVERY_METRICS_FOR_TEST: std::cell::RefCell<Vec<UiProtocolDeliveryMetric>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
 fn record_ui_protocol_delivery_metric(metric: Option<UiProtocolDeliveryMetric>) {
     let Some(metric) = metric else {
         return;
     };
-
-    #[cfg(test)]
-    UI_PROTOCOL_DELIVERY_METRICS_FOR_TEST.with(|metrics| metrics.borrow_mut().push(metric));
 
     match metric {
         UiProtocolDeliveryMetric::V2Envelope => {
@@ -8103,90 +7460,6 @@ async fn ui_protocol_connection(
         }
 
         match command {
-            UiCommand::ProfileLocalCreate(params) => {
-                match create_or_get_local_solo_profile(&state, params) {
-                    Ok(result) => {
-                        let _ =
-                            send_ui_rpc_result(&ws, id, UiRpcResult::ProfileLocalCreate(result));
-                    }
-                    Err(error) => {
-                        let _ = send_rpc_error(&ws, Some(id), error);
-                    }
-                }
-            }
-            UiCommand::SessionExecutionEnvironmentRead(params) => {
-                handle_session_execution_environment_read(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::WorkspaceList(_) => {
-                super::workspace_protocol::handle_workspace_list(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    id,
-                )
-                .await;
-            }
-            UiCommand::WorkspaceRegister(params) => {
-                super::workspace_protocol::handle_workspace_register(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::WorkspaceGet(params) => {
-                super::workspace_protocol::handle_workspace_get(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::CatalogBootstrap(params) => {
-                let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
-                super::workspace_protocol::handle_catalog_bootstrap(
-                    &ws,
-                    &state,
-                    connection_identity.as_ref(),
-                    connection_profile_id,
-                    routed_profile_id,
-                    connection_is_external,
-                    id,
-                    busy_sessions,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionCreate(params) => {
-                handle_session_create(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &contracts.approvals,
-                    &contracts.user_questions,
-                    &live_forwarders,
-                    connection_profile_id,
-                    connection_profile_id,
-                    features,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionChatCreate(params) => {
-                handle_session_chat_create(&ws, &state, connection_profile_id, id, params).await;
-            }
             UiCommand::LaunchResolve(params) => {
                 handle_ws_launch_resolve(
                     &ws,
@@ -8295,278 +7568,6 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
-            UiCommand::TurnInterrupt(params) => {
-                handle_turn_interrupt(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &active_turns,
-                    &contracts,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ApprovalRespond(params) => {
-                SessionTurnService::new(&state, &ledger)
-                    .handle_approval_respond(
-                        &ws,
-                        &contracts,
-                        connection_profile_id,
-                        routed_profile_id,
-                        id,
-                        params,
-                    )
-                    .await;
-            }
-            UiCommand::ApprovalScopesList(params) => {
-                handle_approval_scopes_list(
-                    &ws,
-                    &contracts.scopes,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ApprovalScopesRevoke(params) => {
-                handle_approval_scopes_revoke(
-                    &ws,
-                    &contracts.scopes,
-                    connection_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::UserQuestionRespond(params) => {
-                handle_user_question_respond(
-                    &ws,
-                    &state,
-                    &contracts,
-                    connection_profile_id,
-                    connection_is_external.then(|| ws.connection_id()),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::DiffPreviewGet(params) => {
-                let store = diff_preview_store(&state, contracts.as_ref()).await;
-                handle_diff_preview_get(&ws, store.as_ref(), connection_profile_id, id, params)
-                    .await;
-            }
-            UiCommand::TaskOutputRead(params) => {
-                handle_task_output_read(&ws, &state, connection_profile_id, id, params).await;
-            }
-            UiCommand::TaskArtifactList(params) => {
-                handle_task_artifact_list(&ws, &state, connection_profile_id, features, id, params)
-                    .await;
-            }
-            UiCommand::TaskArtifactRead(params) => {
-                handle_task_artifact_read(&ws, &state, connection_profile_id, features, id, params)
-                    .await;
-            }
-            UiCommand::TaskList(params) => {
-                handle_task_list(&ws, &state, connection_profile_id, id, params).await;
-            }
-            UiCommand::TaskCancel(params) => {
-                handle_task_cancel(&ws, &state, connection_profile_id, id, params).await;
-            }
-            UiCommand::TaskRestartFromNode(params) => {
-                handle_task_restart_from_node(&ws, &state, connection_profile_id, id, params).await;
-            }
-            UiCommand::SessionHydrate(params) => {
-                handle_session_hydrate(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &contracts.approvals,
-                    &contracts.user_questions,
-                    &active_turns,
-                    connection_profile_id,
-                    routed_profile_id,
-                    features,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionRollback(params) => {
-                handle_session_rollback(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &active_turns,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionAppendMessage(params) => {
-                handle_session_append_message(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionFork(params) => {
-                handle_session_fork(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ThreadGraphGet(params) => {
-                handle_thread_graph_get(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &active_turns,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::TurnStateGet(params) => {
-                handle_turn_state_get(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &active_turns,
-                    connection_profile_id,
-                    routed_profile_id,
-                    features,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionBtw(params) => {
-                let aside = handle_session_btw(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &active_turns,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-                if let Some(task) = aside {
-                    btw_aside_tasks.retain(|task| !task.is_finished());
-                    btw_aside_tasks.push(task);
-                }
-            }
-            UiCommand::PermissionProfileList(params) => {
-                match permission_profile_list_result(
-                    &state,
-                    params,
-                    connection_profile_id,
-                    routed_profile_id,
-                )
-                .await
-                {
-                    Ok(result) => {
-                        let _ =
-                            send_ui_rpc_result(&ws, id, UiRpcResult::PermissionProfileList(result));
-                    }
-                    Err(error) => {
-                        let _ = send_rpc_error(&ws, Some(id), error);
-                    }
-                }
-            }
-            UiCommand::PermissionProfileSet(params) => {
-                match permission_profile_set_result(
-                    &state,
-                    params,
-                    connection_profile_id,
-                    routed_profile_id,
-                )
-                .await
-                {
-                    Ok(result) => {
-                        let _ =
-                            send_ui_rpc_result(&ws, id, UiRpcResult::PermissionProfileSet(result));
-                    }
-                    Err(error) => {
-                        let _ = send_rpc_error(&ws, Some(id), error);
-                    }
-                }
-            }
-            // -------- M12 Phase D-1 auxiliary REST → WS dispatchers --------
-            //
-            // Each arm below delegates to the same REST handler in
-            // `crates/octos-cli/src/api/handlers.rs` (or
-            // `auth_handlers.rs`) that the REST route uses. We rebuild
-            // the axum extractor tuple from the snapshotted connection
-            // headers + identity, await the handler, and forward the
-            // JSON body as the WS RPC result. No business logic is
-            // duplicated; the REST endpoints stay unchanged.
-            UiCommand::SessionList(params) => {
-                handle_session_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    connection_profile_id,
-                    connection_is_external,
-                    features,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionSnapshot(params) => {
-                handle_session_snapshot(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionMessagesPage(params) => {
-                handle_session_messages_page(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionStatusGet(params) => {
-                handle_session_status_get(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    connection_profile_id,
-                    routed_profile_id,
-                    features,
-                    id,
-                    params,
-                )
-                .await;
-            }
             UiCommand::TurnCommitPrepare(params) => {
                 turn_commit::respond(
                     &ws,
@@ -8599,392 +7600,26 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
-            UiCommand::SessionFilesList(params) => {
-                handle_session_files_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionFilesRead(params) => {
-                if connection_is_external
-                    && let Err(error) = super::host_managed::external_session_file_read_permitted(
-                        &external_opened_sessions,
-                        &params.session_id,
-                    )
-                {
-                    let _ = send_rpc_error(&ws, Some(id), error);
-                } else {
-                    handle_session_files_read(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        connection_identity.as_ref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-            }
-            UiCommand::SessionTasksList(params) => {
-                handle_session_tasks_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionWorkspaceGet(params) => {
-                handle_session_workspace_get(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionTitleSet(params) => {
-                handle_session_title_set(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SessionDelete(params) => {
-                handle_session_delete(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    &live_forwarders,
-                    &ledger,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SystemStatusGet(params) => {
-                handle_system_status_get(&ws, &state, id, params).await;
-            }
-            UiCommand::ImStatusGet(params) => {
-                im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
-                    .await;
-            }
-            UiCommand::ContentList(params) => {
-                handle_content_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ContentDelete(params) => {
-                handle_content_delete(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::ContentBulkDelete(params) => {
-                handle_content_bulk_delete(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryOverview(params) => {
-                handle_memory_overview(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryEntity(params) => {
-                handle_memory_entity(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemorySearch(params) => {
-                handle_memory_search(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryLoad(params) => {
-                handle_memory_load(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryRequest(params) => {
-                handle_memory_request(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryPromote(params) => {
-                handle_memory_promote(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryEntries(params) => {
-                handle_memory_entries(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryEdit(params) => {
-                handle_memory_edit(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            command @ (UiCommand::MemoryRecords(_)
-            | UiCommand::MemoryRecordSources(_)
-            | UiCommand::MemoryRecordDelete(_)) => {
-                memory_records::handle(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    id,
-                    command,
-                )
-                .await;
-            }
-            UiCommand::MemoryDelete(params) => {
-                handle_memory_delete(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::MemoryIngest(params) => {
-                handle_memory_ingest(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            command @ (UiCommand::CronCreate(_)
-            | UiCommand::CronUpdate(_)
-            | UiCommand::CronRunNow(_)
-            | UiCommand::CronRuns(_)) => {
-                handle_cron_configuration(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    command,
-                    features.cron_management,
-                )
-                .await;
-            }
-            UiCommand::CronDelete(params) => {
-                handle_cron_delete(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::CronList(params) => {
-                handle_cron_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::CronToggle(params) => {
-                handle_cron_toggle(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::RouterSetMode(params) => {
-                handle_router_set_mode(
-                    &ws,
-                    &state,
-                    connection_profile_id,
+            command => {
+                let cx = UiCommandCx {
+                    ws: &ws,
+                    state: &state,
+                    ledger: &ledger,
+                    contracts: &contracts,
+                    active_turns: &active_turns,
+                    live_forwarders: &live_forwarders,
+                    features,
+                    headers: &connection_headers,
+                    identity: connection_identity.as_ref(),
+                    profile_id: connection_profile_id,
                     routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::RouterGetMetrics(params) => {
-                handle_router_get_metrics(
-                    &ws,
-                    &state,
-                    connection_profile_id,
-                    routed_profile_id,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SmartHomeStatusGet(params) => {
-                handle_smart_home_status_get(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SmartHomeDeviceList(params) => {
-                handle_smart_home_device_list(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SmartHomeDeviceCommand(params) => {
-                handle_smart_home_device_command(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SmartHomeCameraStreamStart(params) => {
-                handle_smart_home_camera_stream_start(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
-            }
-            UiCommand::SmartHomeCameraStreamStop(params) => {
-                handle_smart_home_camera_stream_stop(
-                    &ws,
-                    &state,
-                    &connection_headers,
-                    connection_identity.as_ref(),
-                    true,
-                    id,
-                    params,
-                )
-                .await;
+                    pinned_profile_id: connection_profile_id,
+                    fallback_profile_id: routed_profile_id,
+                    external_opened_sessions: connection_is_external
+                        .then_some(&external_opened_sessions),
+                    close_on_auth_unavailable: true,
+                };
+                dispatch_ui_command(&cx, &mut btw_aside_tasks, id, command).await;
             }
         }
     }
@@ -9041,6 +7676,424 @@ async fn ui_protocol_connection(
 /// Cap on how long stdio shutdown waits for in-flight turns to finalize.
 const STDIO_SHUTDOWN_TURN_DRAIN_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// What a connection hands [`dispatch_ui_command`]. The WS and stdio
+/// transports differ only in these values.
+struct UiCommandCx<'a> {
+    ws: &'a WsConnection,
+    state: &'a Arc<AppState>,
+    ledger: &'a Arc<UiProtocolLedger>,
+    contracts: &'a Arc<UiProtocolContractStores>,
+    active_turns: &'a SharedActiveTurns,
+    live_forwarders: &'a SharedLiveForwarders,
+    features: ConnectionUiFeatures,
+    headers: &'a HeaderMap,
+    identity: Option<&'a AuthIdentity>,
+    /// Profile the connection acts as: the WS upgrade's profile, or stdio's last opened one.
+    profile_id: Option<&'a str>,
+    /// WS resolution fallback for raw session ids; `None` on stdio.
+    routed_profile_id: Option<&'a str>,
+    /// Authenticated tenant scope pinned at WS upgrade; `None` on stdio.
+    pinned_profile_id: Option<&'a str>,
+    /// Profile-settings fallback: the WS routed profile, or stdio's connection profile.
+    fallback_profile_id: Option<&'a str>,
+    /// Sessions an external (host-managed) client opened; `None` for trusted connections.
+    external_opened_sessions: Option<&'a HashSet<String>>,
+    /// WS closes with 1008 when auth is missing so the SPA re-authenticates.
+    close_on_auth_unavailable: bool,
+}
+
+impl UiCommandCx<'_> {
+    fn external_owner(&self) -> Option<ConnectionId> {
+        self.external_opened_sessions
+            .is_some()
+            .then(|| self.ws.connection_id())
+    }
+}
+
+/// Dispatch a typed command shared by both transports. `session/open`,
+/// `turn/start`, `turn/commit/*` and `launch/resolve` carry per-transport
+/// connection state and are handled by the caller.
+async fn dispatch_ui_command(
+    cx: &UiCommandCx<'_>,
+    btw_aside_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    id: String,
+    command: UiCommand,
+) {
+    match command {
+        UiCommand::ProfileLocalCreate(params) => {
+            match create_or_get_local_solo_profile(cx.state, params) {
+                Ok(result) => {
+                    let _ = send_ui_rpc_result(cx.ws, id, UiRpcResult::ProfileLocalCreate(result));
+                }
+                Err(error) => {
+                    let _ = send_rpc_error(cx.ws, Some(id), error);
+                }
+            }
+        }
+        UiCommand::SessionExecutionEnvironmentRead(params) => {
+            handle_session_execution_environment_read(cx, id, params).await;
+        }
+        UiCommand::WorkspaceList(_) => {
+            super::workspace_protocol::handle_workspace_list(cx.ws, cx.state, cx.profile_id, id)
+                .await;
+        }
+        UiCommand::WorkspaceRegister(params) => {
+            super::workspace_protocol::handle_workspace_register(
+                cx.ws,
+                cx.state,
+                cx.profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::WorkspaceGet(params) => {
+            super::workspace_protocol::handle_workspace_get(
+                cx.ws,
+                cx.state,
+                cx.profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::CatalogBootstrap(params) => {
+            let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
+            super::workspace_protocol::handle_catalog_bootstrap(
+                cx.ws,
+                cx.state,
+                cx.identity,
+                cx.profile_id,
+                cx.routed_profile_id,
+                cx.external_opened_sessions.is_some(),
+                id,
+                busy_sessions,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionCreate(params) => {
+            handle_session_create(
+                cx,
+                &cx.contracts.approvals,
+                &cx.contracts.user_questions,
+                cx.live_forwarders,
+                cx.profile_id,
+                cx.pinned_profile_id,
+                cx.features,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionChatCreate(params) => {
+            handle_session_chat_create(cx, id, params).await;
+        }
+        UiCommand::TurnInterrupt(params) => {
+            handle_turn_interrupt(
+                cx.ws,
+                cx.state,
+                cx.ledger,
+                cx.active_turns,
+                cx.contracts,
+                cx.profile_id,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::ApprovalRespond(params) => {
+            SessionTurnService::new(cx.state, cx.ledger)
+                .handle_approval_respond(
+                    cx.ws,
+                    cx.contracts,
+                    cx.profile_id,
+                    cx.routed_profile_id,
+                    id,
+                    params,
+                )
+                .await;
+        }
+        UiCommand::ApprovalScopesList(params) => {
+            handle_approval_scopes_list(cx.ws, &cx.contracts.scopes, cx.profile_id, id, params)
+                .await;
+        }
+        UiCommand::ApprovalScopesRevoke(params) => {
+            handle_approval_scopes_revoke(cx.ws, &cx.contracts.scopes, cx.profile_id, id, params)
+                .await;
+        }
+        UiCommand::UserQuestionRespond(params) => {
+            handle_user_question_respond(cx, cx.external_owner(), id, params).await;
+        }
+        UiCommand::DiffPreviewGet(params) => {
+            let store = diff_preview_store(cx.state, cx.contracts.as_ref()).await;
+            handle_diff_preview_get(cx.ws, store.as_ref(), cx.profile_id, id, params).await;
+        }
+        UiCommand::TaskOutputRead(params) => {
+            handle_task_output_read(cx, id, params).await;
+        }
+        UiCommand::TaskArtifactList(params) => {
+            handle_task_artifact_list(cx, id, params).await;
+        }
+        UiCommand::TaskArtifactRead(params) => {
+            handle_task_artifact_read(cx, id, params).await;
+        }
+        UiCommand::TaskList(params) => {
+            handle_task_list(cx, id, params).await;
+        }
+        UiCommand::TaskCancel(params) => {
+            handle_task_cancel(cx, id, params).await;
+        }
+        UiCommand::TaskRestartFromNode(params) => {
+            handle_task_restart_from_node(cx, id, params).await;
+        }
+        UiCommand::SessionHydrate(params) => {
+            handle_session_hydrate(
+                cx,
+                &cx.contracts.approvals,
+                &cx.contracts.user_questions,
+                cx.active_turns,
+                cx.profile_id,
+                cx.routed_profile_id,
+                cx.features,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionRollback(params) => {
+            handle_session_rollback(cx, id, params).await;
+        }
+        UiCommand::SessionAppendMessage(params) => {
+            handle_session_append_message(cx, id, params).await;
+        }
+        UiCommand::SessionFork(params) => {
+            handle_session_fork(cx, id, params).await;
+        }
+        UiCommand::ThreadGraphGet(params) => {
+            handle_thread_graph_get(cx, id, params).await;
+        }
+        UiCommand::TurnStateGet(params) => {
+            handle_turn_state_get(cx, id, params).await;
+        }
+        UiCommand::SessionBtw(params) => {
+            let aside = handle_session_btw(cx, id, params).await;
+            if let Some(task) = aside {
+                btw_aside_tasks.retain(|task| !task.is_finished());
+                btw_aside_tasks.push(task);
+            }
+        }
+        UiCommand::PermissionProfileList(params) => {
+            match permission_profile_list_result(
+                cx.state,
+                params,
+                cx.pinned_profile_id,
+                cx.fallback_profile_id,
+            )
+            .await
+            {
+                Ok(result) => {
+                    let _ =
+                        send_ui_rpc_result(cx.ws, id, UiRpcResult::PermissionProfileList(result));
+                }
+                Err(error) => {
+                    let _ = send_rpc_error(cx.ws, Some(id), error);
+                }
+            }
+        }
+        UiCommand::PermissionProfileSet(params) => {
+            match permission_profile_set_result(
+                cx.state,
+                params,
+                cx.pinned_profile_id,
+                cx.fallback_profile_id,
+            )
+            .await
+            {
+                Ok(result) => {
+                    let _ =
+                        send_ui_rpc_result(cx.ws, id, UiRpcResult::PermissionProfileSet(result));
+                }
+                Err(error) => {
+                    let _ = send_rpc_error(cx.ws, Some(id), error);
+                }
+            }
+        }
+        // -------- M12 Phase D-1 auxiliary REST → WS dispatchers -------- Each arm below
+        // delegates to the same REST handler in `crates/octos-cli/src/api/handlers.rs` (or
+        // `auth_handlers.rs`) that the REST route uses.
+        UiCommand::SessionList(params) => {
+            handle_session_list(
+                cx,
+                cx.external_opened_sessions.is_some(),
+                cx.features,
+                id,
+                params,
+            )
+            .await;
+        }
+        UiCommand::SessionSnapshot(params) => {
+            handle_session_snapshot(cx, id, params).await;
+        }
+        UiCommand::SessionMessagesPage(params) => {
+            handle_session_messages_page(cx, id, params).await;
+        }
+        UiCommand::SessionStatusGet(params) => {
+            handle_session_status_get(cx, id, params).await;
+        }
+        UiCommand::SessionFilesList(params) => {
+            handle_session_files_list(cx, id, params).await;
+        }
+        UiCommand::SessionFilesRead(params) => {
+            if let Some(opened) = cx.external_opened_sessions
+                && let Err(error) = super::host_managed::external_session_file_read_permitted(
+                    opened,
+                    &params.session_id,
+                )
+            {
+                let _ = send_rpc_error(cx.ws, Some(id), error);
+            } else {
+                handle_session_files_read(cx, id, params).await;
+            }
+        }
+        UiCommand::SessionTasksList(params) => {
+            handle_session_tasks_list(cx, id, params).await;
+        }
+        UiCommand::SessionWorkspaceGet(params) => {
+            handle_session_workspace_get(cx, id, params).await;
+        }
+        UiCommand::SessionTitleSet(params) => {
+            handle_session_title_set(cx.ws, cx.state, cx.headers, cx.identity, id, params).await;
+        }
+        UiCommand::SessionDelete(params) => {
+            handle_session_delete(cx, id, params).await;
+        }
+        UiCommand::SystemStatusGet(params) => {
+            handle_system_status_get(cx, id, params).await;
+        }
+        UiCommand::ImStatusGet(params) => {
+            im_status::handle_im_status_get(cx.ws, cx.state, cx.profile_id, id, params).await;
+        }
+        UiCommand::ContentList(params) => {
+            handle_content_list(cx, id, params).await;
+        }
+        UiCommand::ContentDelete(params) => {
+            handle_content_delete(cx, id, params).await;
+        }
+        UiCommand::ContentBulkDelete(params) => {
+            handle_content_bulk_delete(cx, id, params).await;
+        }
+        UiCommand::MemoryOverview(params) => {
+            handle_memory_overview(cx, id, params).await;
+        }
+        UiCommand::MemoryEntity(params) => {
+            handle_memory_entity(cx, id, params).await;
+        }
+        UiCommand::MemorySearch(params) => {
+            handle_memory_search(cx, id, params).await;
+        }
+        UiCommand::MemoryLoad(params) => {
+            handle_memory_load(cx, id, params).await;
+        }
+        UiCommand::MemoryRequest(params) => {
+            handle_memory_request(cx, id, params).await;
+        }
+        UiCommand::MemoryPromote(params) => {
+            handle_memory_promote(cx, id, params).await;
+        }
+        UiCommand::MemoryEntries(params) => {
+            handle_memory_entries(cx, id, params).await;
+        }
+        UiCommand::MemoryEdit(params) => {
+            handle_memory_edit(cx, id, params).await;
+        }
+        command @ (UiCommand::MemoryRecords(_)
+        | UiCommand::MemoryRecordSources(_)
+        | UiCommand::MemoryRecordDelete(_)) => {
+            memory_records::handle(
+                cx.ws,
+                cx.state,
+                cx.headers,
+                cx.identity,
+                cx.close_on_auth_unavailable,
+                id,
+                command,
+            )
+            .await;
+        }
+        UiCommand::MemoryDelete(params) => {
+            handle_memory_delete(cx, id, params).await;
+        }
+        UiCommand::MemoryIngest(params) => {
+            handle_memory_ingest(cx, id, params).await;
+        }
+        command @ (UiCommand::CronCreate(_)
+        | UiCommand::CronUpdate(_)
+        | UiCommand::CronRunNow(_)
+        | UiCommand::CronRuns(_)) => {
+            if cx.features.stdio_transport {
+                let _ = send_rpc_error(cx.ws, Some(id), auth_unavailable_error(command.method()));
+            } else {
+                handle_cron_configuration(
+                    cx.ws,
+                    cx.state,
+                    cx.headers,
+                    cx.identity,
+                    cx.close_on_auth_unavailable,
+                    id,
+                    command,
+                    cx.features.cron_management,
+                )
+                .await;
+            }
+        }
+        UiCommand::CronDelete(params) => {
+            handle_cron_delete(cx, id, params).await;
+        }
+        UiCommand::CronList(params) => {
+            handle_cron_list(cx, id, params).await;
+        }
+        UiCommand::CronToggle(params) => {
+            handle_cron_toggle(cx, id, params).await;
+        }
+        UiCommand::RouterSetMode(params) => {
+            handle_router_set_mode(cx, id, params).await;
+        }
+        UiCommand::RouterGetMetrics(params) => {
+            handle_router_get_metrics(cx, id, params).await;
+        }
+        UiCommand::SmartHomeStatusGet(params) => {
+            handle_smart_home_status_get(cx, id, params).await;
+        }
+        UiCommand::SmartHomeDeviceList(params) => {
+            handle_smart_home_device_list(cx, id, params).await;
+        }
+        UiCommand::SmartHomeDeviceCommand(params) => {
+            handle_smart_home_device_command(cx, id, params).await;
+        }
+        UiCommand::SmartHomeCameraStreamStart(params) => {
+            handle_smart_home_camera_stream_start(cx, id, params).await;
+        }
+        UiCommand::SmartHomeCameraStreamStop(params) => {
+            handle_smart_home_camera_stream_stop(cx, id, params).await;
+        }
+        command @ (UiCommand::SessionOpen(_)
+        | UiCommand::TurnStart(_)
+        | UiCommand::TurnCommitPrepare(_)
+        | UiCommand::TurnCommitApply(_)
+        | UiCommand::LaunchResolve(_)) => {
+            let _ = send_rpc_error(
+                cx.ws,
+                Some(id),
+                RpcError::internal_error(format!(
+                    "{} is dispatched by the transport",
+                    command.method()
+                )),
+            );
+        }
+    }
+}
+
 /// Wait (bounded by `max`) until none of THIS connection's turns is still
 /// live in the process-global `active_turns` registry.
 ///
@@ -9095,16 +8148,7 @@ async fn drain_connection_turns_for_shutdown(
 }
 
 pub(crate) async fn stdio_connection(state: Arc<AppState>) -> eyre::Result<()> {
-    stdio_connection_with_io(
-        state,
-        tokio::io::stdin(),
-        tokio::io::stdout(),
-        #[cfg(test)]
-        new_stdio_dispatch_count_for_test(),
-        #[cfg(test)]
-        None,
-    )
-    .await
+    stdio_connection_with_io_policy(state, tokio::io::stdin(), tokio::io::stdout(), None).await
 }
 
 /// Lifecycle owned by a local frontend, not a second execution policy.
@@ -9126,41 +8170,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    stdio_connection_with_io_policy(
-        state,
-        stdin_reader,
-        stdout_writer,
-        Some(control),
-        #[cfg(test)]
-        new_stdio_dispatch_count_for_test(),
-        #[cfg(test)]
-        None,
-    )
-    .await
-}
-
-pub(crate) async fn stdio_connection_with_io<R, W>(
-    state: Arc<AppState>,
-    stdin_reader: R,
-    stdout_writer: W,
-    #[cfg(test)] dispatch_count: StdioDispatchCountForTest,
-    #[cfg(test)] writer_exit: Option<StdioWriterExitNotifyForTest>,
-) -> eyre::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    stdio_connection_with_io_policy(
-        state,
-        stdin_reader,
-        stdout_writer,
-        None,
-        #[cfg(test)]
-        dispatch_count,
-        #[cfg(test)]
-        writer_exit,
-    )
-    .await
+    stdio_connection_with_io_policy(state, stdin_reader, stdout_writer, Some(control)).await
 }
 
 async fn stdio_connection_with_io_policy<R, W>(
@@ -9168,8 +8178,6 @@ async fn stdio_connection_with_io_policy<R, W>(
     stdin_reader: R,
     stdout_writer: W,
     embedded: Option<EmbeddedStdioControl>,
-    #[cfg(test)] dispatch_count: StdioDispatchCountForTest,
-    #[cfg(test)] writer_exit: Option<StdioWriterExitNotifyForTest>,
 ) -> eyre::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -9185,14 +8193,6 @@ where
         .spawn(move || {
             let result = stdio_writer_loop_sync_to(writer_rx, stdout_writer, writer_failure_signal);
             let _ = writer_done_tx.send(result);
-            // Tests observe the failure latch through this notify, so fire it
-            // only once the loop has fully finished: `mark_failed` (which the
-            // dispatch loop's `is_failed` checks read) has run by then, while
-            // at the failing write itself it has not.
-            #[cfg(test)]
-            if let Some(writer_exit) = writer_exit {
-                writer_exit.notify_waiters();
-            }
         })
         .map_err(|error| eyre::eyre!("failed to spawn AppUI stdio writer: {error}"))?;
     let active_turns = active_turns_registry();
@@ -9312,10 +8312,7 @@ where
                     continue;
                 }
             };
-            #[cfg(test)]
-            record_stdio_dispatch_for_test(&dispatch_count);
             let id = request.id.clone();
-            // stdio transport is never a session-ingress socket.
             if handle_client_hello_rpc(
                 &ws,
                 &state,
@@ -9370,30 +8367,6 @@ where
             };
 
             match command {
-                UiCommand::ProfileLocalCreate(params) => {
-                    match create_or_get_local_solo_profile(&state, params) {
-                        Ok(result) => {
-                            let _ = send_ui_rpc_result(
-                                &ws,
-                                id,
-                                UiRpcResult::ProfileLocalCreate(result),
-                            );
-                        }
-                        Err(error) => {
-                            let _ = send_rpc_error(&ws, Some(id), error);
-                        }
-                    }
-                }
-                UiCommand::SessionExecutionEnvironmentRead(params) => {
-                    handle_session_execution_environment_read(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
                 UiCommand::LaunchResolve(params) => {
                     // Stdio has no authenticated identity. A prior session/open
                     // must not narrow this probe or apply admin-owned sticky rules.
@@ -9401,70 +8374,6 @@ where
                         &ws,
                         &state,
                         connection_profile_id_owned.as_deref(),
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::WorkspaceList(_) => {
-                    super::workspace_protocol::handle_workspace_list(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                    )
-                    .await;
-                }
-                UiCommand::WorkspaceRegister(params) => {
-                    super::workspace_protocol::handle_workspace_register(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::WorkspaceGet(params) => {
-                    super::workspace_protocol::handle_workspace_get(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionChatCreate(params) => {
-                    let profile_id = connection_profile_id_owned.as_deref();
-                    handle_session_chat_create(&ws, &state, profile_id, id, params).await;
-                }
-                UiCommand::CatalogBootstrap(params) => {
-                    let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
-                    super::workspace_protocol::handle_catalog_bootstrap(
-                        &ws,
-                        &state,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        false,
-                        id,
-                        busy_sessions,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionCreate(params) => {
-                    handle_session_create(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &contracts.approvals,
-                        &contracts.user_questions,
-                        &live_forwarders,
-                        connection_profile_id_owned.as_deref(),
-                        None,
                         features,
                         id,
                         params,
@@ -9521,317 +8430,6 @@ where
                     )
                     .await;
                 }
-                UiCommand::TurnInterrupt(params) => {
-                    handle_turn_interrupt(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &active_turns,
-                        &contracts,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::ApprovalRespond(params) => {
-                    // The stdio peer is the process owner, never external.
-                    SessionTurnService::new(&state, &ledger)
-                        .handle_approval_respond(
-                            &ws,
-                            &contracts,
-                            connection_profile_id_owned.as_deref(),
-                            None,
-                            id,
-                            params,
-                        )
-                        .await;
-                }
-                UiCommand::ApprovalScopesList(params) => {
-                    handle_approval_scopes_list(
-                        &ws,
-                        &contracts.scopes,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::ApprovalScopesRevoke(params) => {
-                    handle_approval_scopes_revoke(
-                        &ws,
-                        &contracts.scopes,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::UserQuestionRespond(params) => {
-                    handle_user_question_respond(
-                        &ws,
-                        &state,
-                        &contracts,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::DiffPreviewGet(params) => {
-                    let store = diff_preview_store(&state, contracts.as_ref()).await;
-                    handle_diff_preview_get(
-                        &ws,
-                        store.as_ref(),
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskOutputRead(params) => {
-                    handle_task_output_read(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskArtifactList(params) => {
-                    handle_task_artifact_list(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskArtifactRead(params) => {
-                    handle_task_artifact_read(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskList(params) => {
-                    handle_task_list(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskCancel(params) => {
-                    handle_task_cancel(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TaskRestartFromNode(params) => {
-                    handle_task_restart_from_node(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionHydrate(params) => {
-                    handle_session_hydrate(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &contracts.approvals,
-                        &contracts.user_questions,
-                        &active_turns,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionRollback(params) => {
-                    handle_session_rollback(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &active_turns,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionAppendMessage(params) => {
-                    handle_session_append_message(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionFork(params) => {
-                    handle_session_fork(
-                        &ws,
-                        &state,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::ThreadGraphGet(params) => {
-                    handle_thread_graph_get(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &active_turns,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::TurnStateGet(params) => {
-                    handle_turn_state_get(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &active_turns,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionBtw(params) => {
-                    let aside = handle_session_btw(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &active_turns,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                    if let Some(task) = aside {
-                        btw_aside_tasks.retain(|task| !task.is_finished());
-                        btw_aside_tasks.push(task);
-                    }
-                }
-                UiCommand::PermissionProfileList(params) => {
-                    match permission_profile_list_result(
-                        &state,
-                        params,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(result) => {
-                            let _ = send_ui_rpc_result(
-                                &ws,
-                                id,
-                                UiRpcResult::PermissionProfileList(result),
-                            );
-                        }
-                        Err(error) => {
-                            let _ = send_rpc_error(&ws, Some(id), error);
-                        }
-                    }
-                }
-                UiCommand::PermissionProfileSet(params) => {
-                    match permission_profile_set_result(
-                        &state,
-                        params,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(result) => {
-                            let _ = send_ui_rpc_result(
-                                &ws,
-                                id,
-                                UiRpcResult::PermissionProfileSet(result),
-                            );
-                        }
-                        Err(error) => {
-                            let _ = send_rpc_error(&ws, Some(id), error);
-                        }
-                    }
-                }
-                UiCommand::SessionList(params) => {
-                    handle_session_list(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                        false,
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionSnapshot(params) => {
-                    handle_session_snapshot(&ws, &state, &connection_headers, None, id, params)
-                        .await;
-                }
-                UiCommand::SessionMessagesPage(params) => {
-                    handle_session_messages_page(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionStatusGet(params) => {
-                    handle_session_status_get(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        features,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
                 UiCommand::TurnCommitPrepare(params) => {
                     turn_commit::respond(
                         &ws,
@@ -9856,263 +8454,25 @@ where
                     )
                     .await;
                 }
-                UiCommand::SessionFilesList(params) => {
-                    handle_session_files_list(&ws, &state, &connection_headers, None, id, params)
-                        .await;
-                }
-                UiCommand::SessionFilesRead(params) => {
-                    handle_session_files_read(&ws, &state, &connection_headers, None, id, params)
-                        .await;
-                }
-                UiCommand::SessionTasksList(params) => {
-                    handle_session_tasks_list(&ws, &state, &connection_headers, None, id, params)
-                        .await;
-                }
-                UiCommand::SessionWorkspaceGet(params) => {
-                    handle_session_workspace_get(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SessionTitleSet(params) => {
-                    handle_session_title_set(&ws, &state, &connection_headers, None, id, params)
-                        .await;
-                }
-                UiCommand::SessionDelete(params) => {
-                    handle_session_delete(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        &live_forwarders,
-                        &ledger,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SystemStatusGet(params) => {
-                    handle_system_status_get(&ws, &state, id, params).await;
-                }
-                UiCommand::ImStatusGet(params) => {
-                    im_status::handle_im_status_get(&ws, &state, connection_profile_id, id, params)
-                        .await;
-                }
-                UiCommand::ContentList(params) => {
-                    handle_content_list(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::ContentDelete(params) => {
-                    handle_content_delete(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::ContentBulkDelete(params) => {
-                    handle_content_bulk_delete(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::MemoryOverview(params) => {
-                    handle_memory_overview(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::MemoryEntity(params) => {
-                    handle_memory_entity(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::MemorySearch(params) => {
-                    handle_memory_search(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::MemoryLoad(params) => {
-                    handle_memory_load(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::MemoryRequest(params) => {
-                    handle_memory_request(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::MemoryPromote(params) => {
-                    handle_memory_promote(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::MemoryEntries(params) => {
-                    handle_memory_entries(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::MemoryEdit(params) => {
-                    handle_memory_edit(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                command @ (UiCommand::MemoryRecords(_)
-                | UiCommand::MemoryRecordSources(_)
-                | UiCommand::MemoryRecordDelete(_)) => {
-                    let _ = send_rpc_error(&ws, Some(id), auth_unavailable_error(command.method()));
-                }
-                UiCommand::MemoryDelete(params) => {
-                    handle_memory_delete(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::MemoryIngest(params) => {
-                    handle_memory_ingest(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                command @ (UiCommand::CronCreate(_)
-                | UiCommand::CronUpdate(_)
-                | UiCommand::CronRunNow(_)
-                | UiCommand::CronRuns(_)) => {
-                    let _ = send_rpc_error(&ws, Some(id), auth_unavailable_error(command.method()));
-                }
-                UiCommand::CronDelete(params) => {
-                    handle_cron_delete(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::CronList(params) => {
-                    handle_cron_list(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::CronToggle(params) => {
-                    handle_cron_toggle(&ws, &state, &connection_headers, None, false, id, params)
-                        .await;
-                }
-                UiCommand::RouterSetMode(params) => {
-                    // stdio is a local single-user transport with no authenticated
-                    // tenant scope, so `connection_profile_id` is `None` (no
-                    // cross-tenant enforcement); `connection_profile_id_owned`
-                    // remains the resolution fallback. Only the hosted WS path,
-                    // which carries an authenticated `connection_profile_id`,
-                    // enforces the tenant gate.
-                    handle_router_set_mode(
-                        &ws,
-                        &state,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::RouterGetMetrics(params) => {
-                    handle_router_get_metrics(
-                        &ws,
-                        &state,
-                        None,
-                        connection_profile_id_owned.as_deref(),
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SmartHomeStatusGet(params) => {
-                    handle_smart_home_status_get(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SmartHomeDeviceList(params) => {
-                    handle_smart_home_device_list(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SmartHomeDeviceCommand(params) => {
-                    handle_smart_home_device_command(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SmartHomeCameraStreamStart(params) => {
-                    handle_smart_home_camera_stream_start(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
-                }
-                UiCommand::SmartHomeCameraStreamStop(params) => {
-                    handle_smart_home_camera_stream_stop(
-                        &ws,
-                        &state,
-                        &connection_headers,
-                        None,
-                        false,
-                        id,
-                        params,
-                    )
-                    .await;
+                command => {
+                    let cx = UiCommandCx {
+                        ws: &ws,
+                        state: &state,
+                        ledger: &ledger,
+                        contracts: &contracts,
+                        active_turns: &active_turns,
+                        live_forwarders: &live_forwarders,
+                        features,
+                        headers: &connection_headers,
+                        identity: None,
+                        profile_id: connection_profile_id_owned.as_deref(),
+                        routed_profile_id: None,
+                        pinned_profile_id: None,
+                        fallback_profile_id: connection_profile_id_owned.as_deref(),
+                        external_opened_sessions: None,
+                        close_on_auth_unavailable: false,
+                    };
+                    dispatch_ui_command(&cx, &mut btw_aside_tasks, id, command).await;
                 }
             }
         }
@@ -10178,29 +8538,6 @@ where
         Err(error) => return Err(eyre::eyre!("AppUI stdio writer thread failed: {error}")),
     }
     dispatch_result
-}
-
-// Per-connection dispatch count: every stdio connection counts its own
-// requests, so tests running in parallel cannot observe each other's
-// traffic through a process-global counter (#2336).
-#[cfg(test)]
-type StdioDispatchCountForTest = Arc<std::sync::atomic::AtomicUsize>;
-
-#[cfg(test)]
-fn new_stdio_dispatch_count_for_test() -> StdioDispatchCountForTest {
-    Arc::new(std::sync::atomic::AtomicUsize::new(0))
-}
-
-// Writer-thread exit signal: fired only after the stdio writer loop has
-// finished, so a test waiting on it knows the failure latch is visible to
-// the connection loop. The failing write itself carries no such guarantee —
-// `mark_failed` runs after the writer helper's error returns.
-#[cfg(test)]
-type StdioWriterExitNotifyForTest = Arc<tokio::sync::Notify>;
-
-#[cfg(test)]
-fn record_stdio_dispatch_for_test(count: &StdioDispatchCountForTest) {
-    count.fetch_add(1, Ordering::SeqCst);
 }
 
 enum StdioFrameRead {
@@ -14267,12 +12604,16 @@ async fn session_execution_environment_result(
 }
 
 async fn handle_session_execution_environment_read(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::SessionExecutionEnvironmentReadParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     match session_execution_environment_result(state, &params, connection_profile_id).await {
         Ok(result) => {
             let _ = send_ui_rpc_result(
@@ -30122,14 +28463,18 @@ fn resolve_sharing_context_turn_origin(
 /// question's oneshot (typed `user_question_unknown` / `user_question_stale`
 /// on miss), and return the ack result.
 async fn handle_user_question_respond(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    contracts: &Arc<UiProtocolContractStores>,
-    connection_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     external_owner: Option<ConnectionId>,
     id: String,
     params: UserQuestionRespondParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        contracts,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -30333,12 +28678,16 @@ async fn handle_diff_preview_get(
 }
 
 async fn handle_task_output_read(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::TaskOutputReadParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -30377,13 +28726,17 @@ async fn handle_task_output_read(
 }
 
 async fn handle_task_artifact_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: TaskArtifactListParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        features,
+        ..
+    } = *cx;
     if !features.task_artifacts_available() {
         let _ = send_rpc_error(
             ws,
@@ -30411,13 +28764,17 @@ async fn handle_task_artifact_list(
 }
 
 async fn handle_task_artifact_read(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: TaskArtifactReadParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        features,
+        ..
+    } = *cx;
     if !features.task_artifacts_available() {
         let _ = send_rpc_error(
             ws,
@@ -30449,13 +28806,13 @@ async fn handle_task_artifact_read(
     }
 }
 
-async fn handle_task_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    id: String,
-    params: TaskListParams,
-) {
+async fn handle_task_list(cx: &UiCommandCx<'_>, id: String, params: TaskListParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     let query_session_id =
         session_key_with_optional_topic(&params.session_id, params.topic.as_deref());
     if let Err(error) = validate_session_scope(&query_session_id, None, connection_profile_id) {
@@ -30514,13 +28871,13 @@ async fn handle_task_list(
     }
 }
 
-async fn handle_task_cancel(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    id: String,
-    params: TaskCancelParams,
-) {
+async fn handle_task_cancel(cx: &UiCommandCx<'_>, id: String, params: TaskCancelParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     let Some(session_id) = params.session_id.as_ref() else {
         let _ = send_rpc_error(
             ws,
@@ -30809,12 +29166,16 @@ async fn proxied_task_restart_outcome(
 }
 
 async fn handle_task_restart_from_node(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: TaskRestartFromNodeParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        ..
+    } = *cx;
     let Some(session_id) = params.session_id.as_ref() else {
         let _ = send_rpc_error(
             ws,
@@ -31175,16 +29536,16 @@ fn hydrate_replays_tool_payload(envelope: &EnvelopeV2) -> bool {
 /// race the writer). NOTHING outside the conversation transcript is touched —
 /// no git, worktree, or workspace file state.
 #[allow(clippy::too_many_arguments)]
-async fn handle_session_rollback(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    active_turns: &SharedActiveTurns,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    id: String,
-    params: SessionRollbackParams,
-) {
+async fn handle_session_rollback(cx: &UiCommandCx<'_>, id: String, params: SessionRollbackParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        ledger,
+        active_turns,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SESSION_ROLLBACK;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -31466,13 +29827,17 @@ fn session_is_app_peer_bound(
 }
 
 async fn handle_session_fork(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::SessionForkParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SESSION_FORK;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -31758,13 +30123,17 @@ async fn handle_session_fork(
 /// session has no user row; user rows root their own thread; system rows are
 /// not thread-scoped).
 async fn handle_session_append_message(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionAppendMessageParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SESSION_APPEND_MESSAGE;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -32072,16 +30441,16 @@ async fn handle_session_append_message(
 // Connection state, ledger, turn registry, and the caller's profile scope
 // arrive as separate per-request pieces — a flat dependency list.
 #[allow(clippy::too_many_arguments)]
-async fn handle_thread_graph_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    _active_turns: &SharedActiveTurns,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    id: String,
-    params: ThreadGraphGetParams,
-) {
+async fn handle_thread_graph_get(cx: &UiCommandCx<'_>, id: String, params: ThreadGraphGetParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        ledger,
+        active_turns: _active_turns,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        ..
+    } = *cx;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -32165,17 +30534,17 @@ async fn handle_thread_graph_get(
 // caller's profile scope and negotiated features — a flat per-request
 // dependency list, not a missing struct.
 #[allow(clippy::too_many_arguments)]
-async fn handle_turn_state_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    active_turns: &SharedActiveTurns,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: TurnStateGetParams,
-) {
+async fn handle_turn_state_get(cx: &UiCommandCx<'_>, id: String, params: TurnStateGetParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        ledger,
+        active_turns,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        features,
+        ..
+    } = *cx;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -32359,24 +30728,6 @@ impl Drop for BtwInFlightGuard {
             in_flight.remove(&self.0);
         }
     }
-}
-
-/// Test-only provider override so handler tests can exercise the full
-/// `session/btw` flow without constructing a `ProfileRuntime`.
-#[cfg(test)]
-fn btw_test_provider_slot() -> &'static StdMutex<Option<Arc<dyn octos_llm::LlmProvider>>> {
-    static SLOT: OnceLock<StdMutex<Option<Arc<dyn octos_llm::LlmProvider>>>> = OnceLock::new();
-    SLOT.get_or_init(|| StdMutex::new(None))
-}
-
-fn btw_test_provider() -> Option<Arc<dyn octos_llm::LlmProvider>> {
-    #[cfg(test)]
-    if let Ok(slot) = btw_test_provider_slot().lock() {
-        if let Some(llm) = slot.as_ref() {
-            return Some(llm.clone());
-        }
-    }
-    None
 }
 
 /// Live in-flight assistant draft per TURN, fed at the ephemeral send choke
@@ -32593,19 +30944,22 @@ fn btw_activity_line(notification: &UiNotification) -> Option<String> {
 // as separate per-request pieces — a flat dependency list.
 #[allow(clippy::too_many_arguments)]
 async fn handle_session_btw(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    active_turns: &SharedActiveTurns,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionBtwParams,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    // Fold the topic into the canonical session key FIRST (codex round-1 P1):
-    // the ingress gate scopes `session#topic`, so every lookup/guard below
-    // must use the same folded key or a topic-scoped credential could read a
-    // differently-scoped session's transcript.
+    let UiCommandCx {
+        ws,
+        state,
+        ledger,
+        active_turns,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        ..
+    } = *cx;
+    // Fold the topic into the canonical session key FIRST (codex round-1 P1): the ingress gate
+    // scopes `session#topic`, so every lookup/guard below must use the same folded key or a
+    // topic-scoped credential could read a differently-scoped session's transcript.
     let session_id = session_key_with_optional_topic(&params.session_id, params.topic.as_deref());
     if let Err(error) = validate_session_scope(&session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -32776,33 +31130,23 @@ async fn handle_session_btw(
             .unwrap_or_default();
 
         // The profile's shared provider chain — same profile the transcript
-        // came from. `profile_runtime` also carries the data dir for the
-        // usage ledger; the test override provides a bare provider only.
-        let (llm, profile_runtime): (
-            Arc<dyn octos_llm::LlmProvider>,
-            Option<Arc<crate::runtime::ProfileRuntime>>,
-        ) = match btw_test_provider() {
-            Some(llm) => (llm, None),
-            None => {
-                match ensure_session_profile_runtime(&state, active_profile_id.as_deref()).await {
-                    Ok(Some(runtime)) => (runtime.llm.clone(), Some(runtime)),
-                    Ok(None) => {
-                        let _ = send_rpc_error(
-                            &ws,
-                            Some(id),
-                            RpcError::runtime_not_ready(
-                                "no LLM provider available for this session",
-                            ),
-                        );
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = send_rpc_error(&ws, Some(id), error);
-                        return;
-                    }
+        // came from; `profile_runtime` also carries the usage-ledger data dir.
+        let (llm, profile_runtime) =
+            match ensure_session_profile_runtime(&state, active_profile_id.as_deref()).await {
+                Ok(Some(runtime)) => (runtime.llm.clone(), Some(runtime)),
+                Ok(None) => {
+                    let _ = send_rpc_error(
+                        &ws,
+                        Some(id),
+                        RpcError::runtime_not_ready("no LLM provider available for this session"),
+                    );
+                    return;
                 }
-            }
-        };
+                Err(error) => {
+                    let _ = send_rpc_error(&ws, Some(id), error);
+                    return;
+                }
+            };
 
         let messages = build_btw_messages(
             &transcript_tail,
@@ -33247,6 +31591,26 @@ fn send_aux_rpc_result(ws: &WsConnection, id: String, method: &str, body: Value)
     }
 }
 
+/// Send an aux REST→WS reply: the result body, or the mapped error.
+fn send_aux_reply(ws: &WsConnection, id: String, method: &str, reply: Result<Value, RpcError>) {
+    match reply {
+        Ok(body) => send_aux_rpc_result(ws, id, method, body),
+        Err(error) => {
+            let _ = send_rpc_error(ws, Some(id), error);
+        }
+    }
+}
+
+/// Map a REST service failure (status + typed reason) onto the RPC error envelope.
+fn rest_error(
+    method: &str,
+    status: axum::http::StatusCode,
+    reason: &str,
+    context: RestResourceContext,
+) -> RpcError {
+    rest_status_to_rpc_error(method, status, Some(reason.to_owned()), &context)
+}
+
 /// Build a synthetic `Path<String>` extractor from the session id in
 /// the WS params. Axum's `Path` is a tuple wrapper so we construct it
 /// directly via `Path(...)` — the REST handler treats it like an
@@ -33276,16 +31640,20 @@ include!("ui_protocol_launch_resolve.rs");
 // features — a flat dependency list, not a missing struct.
 #[allow(clippy::too_many_arguments)]
 async fn handle_session_status_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionStatusGetParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        profile_id: connection_profile_id,
+        routed_profile_id,
+        features,
+        ..
+    } = *cx;
     let session_id_str = params.session_id.clone();
     let session_key = status_params_session_key(&params);
     let result = super::handlers::SessionQueryService::new(state.clone())
@@ -33350,13 +31718,17 @@ fn status_params_session_key(params: &SessionStatusGetParams) -> SessionKey {
 }
 
 async fn handle_session_files_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionFilesListParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     let session_id_str = params.session_id.clone();
     let result = super::handlers::SessionQueryService::new(state.clone())
         .files(headers, identity, &params)
@@ -33385,13 +31757,17 @@ async fn handle_session_files_list(
 }
 
 async fn handle_session_files_read(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionFilesReadParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     match super::handlers::session_file_read(state, headers, identity, params).await {
         Ok(result) => {
             let _ = send_rpc_result(ws, id, serde_json::to_value(result).unwrap_or_default());
@@ -33403,13 +31779,17 @@ async fn handle_session_files_read(
 }
 
 async fn handle_session_tasks_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionTasksListParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     let session_id_str = params.session_id.clone();
     let result = super::handlers::SessionQueryService::new(state.clone())
         .tasks(headers, identity, &params.session_id, params.topic.clone())
@@ -33431,13 +31811,17 @@ async fn handle_session_tasks_list(
 }
 
 async fn handle_session_workspace_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionWorkspaceGetParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     let session_id_str = params.session_id.clone();
     let result = super::handlers::SessionQueryService::new(state.clone())
         .workspace(headers, identity, &params.session_id)
@@ -33458,17 +31842,16 @@ async fn handle_session_workspace_get(
     }
 }
 
-async fn handle_session_snapshot(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    id: String,
-    params: SessionSnapshotParams,
-) {
-    // Snapshot is a single round trip that collapses the three REST
-    // bootstrap calls (status, files, tasks). Run them concurrently
-    // and surface the first error.
+async fn handle_session_snapshot(cx: &UiCommandCx<'_>, id: String, params: SessionSnapshotParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
+    // Snapshot is a single round trip that collapses the three REST bootstrap calls (status, files,
+    // tasks). Run them concurrently and surface the first error.
     let method = octos_core::ui_protocol::methods::SESSION_SNAPSHOT;
     let session_id_str = params.session_id.clone();
     let service = super::handlers::SessionQueryService::new(state.clone());
@@ -33533,13 +31916,17 @@ async fn handle_session_snapshot(
 }
 
 async fn handle_session_messages_page(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: SessionMessagesPageParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SESSION_MESSAGES_PAGE;
     let limit = params
         .limit
@@ -33599,11 +31986,11 @@ async fn handle_session_messages_page(
 include!("ui_protocol_session_mutations.rs");
 
 async fn handle_system_status_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
+    cx: &UiCommandCx<'_>,
     id: String,
     _params: SystemStatusGetParams,
 ) {
+    let UiCommandCx { ws, state, .. } = *cx;
     let method = octos_core::ui_protocol::methods::SYSTEM_STATUS_GET;
     let axum::Json(status) = super::handlers::status(State(state.clone())).await;
     match serde_json::to_value(&status) {
@@ -33618,26 +32005,17 @@ async fn handle_system_status_get(
     }
 }
 
-async fn handle_content_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: ContentListParams,
-) {
+async fn handle_content_list(cx: &UiCommandCx<'_>, id: String, params: ContentListParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CONTENT_LIST;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: SPA bridge listens for close-code 1008 to
-        // trigger `crew:auth_expired` (clears token, routes to /login). The
-        // RPC envelope alone leaves a stale-token client retrying forever.
-        // Codex BLOCK (2026-05-13): close must precede the error envelope so
-        // it survives backpressure when only one writer slot is free.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     // `ContentQuery` deserializes from the same JSON the REST query
@@ -33709,24 +32087,17 @@ async fn handle_content_list(
     }
 }
 
-async fn handle_content_delete(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: ContentDeleteParams,
-) {
+async fn handle_content_delete(cx: &UiCommandCx<'_>, id: String, params: ContentDeleteParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CONTENT_DELETE;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let content_id = params.id.clone();
@@ -33764,23 +32135,20 @@ async fn handle_content_delete(
 }
 
 async fn handle_content_bulk_delete(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: ContentBulkDeleteParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CONTENT_BULK_DELETE;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     // Codex review 2026-05-12: reject over-cap bulk-delete requests
@@ -33930,24 +32298,17 @@ fn apply_memory_overview_budgets(overview: &mut Value) {
     }
 }
 
-async fn handle_memory_overview(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemoryOverviewParams,
-) {
+async fn handle_memory_overview(cx: &UiCommandCx<'_>, id: String, params: MemoryOverviewParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_OVERVIEW;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let profile_id = match resolve_memory_profile_id(
@@ -34001,24 +32362,17 @@ async fn handle_memory_overview(
     }
 }
 
-async fn handle_memory_entity(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemoryEntityParams,
-) {
+async fn handle_memory_entity(cx: &UiCommandCx<'_>, id: String, params: MemoryEntityParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_ENTITY;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let entity_name = params.name.clone();
@@ -34195,23 +32549,17 @@ fn memory_search_filter(
 /// (hybrid BM25 + vector); without one, or when embedding fails, the
 /// search degrades to BM25-only rather than refusing — the ADR's
 /// "never disabled for lack of an embedder" rule.
-async fn handle_memory_search(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemorySearchParams,
-) {
+async fn handle_memory_search(cx: &UiCommandCx<'_>, id: String, params: MemorySearchParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_SEARCH;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment —
-        // close before error so it survives writer backpressure.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let filter = match memory_search_filter(&params) {
@@ -34288,21 +32636,17 @@ async fn handle_memory_search(
 /// visit (heat). Knowledge records (`bank:<slug>`) also carry the bank
 /// page text, capped at the `memory/entity` budget with an explicit
 /// `page_truncated` flag (clean UTF-8 prefix, no in-band marker).
-async fn handle_memory_load(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemoryLoadParams,
-) {
+async fn handle_memory_load(cx: &UiCommandCx<'_>, id: String, params: MemoryLoadParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_LOAD;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let record_id = params.id.trim().to_owned();
@@ -34557,21 +32901,17 @@ fn validate_memory_ingest(params: MemoryIngestParams) -> Result<ValidatedMemoryI
 /// actually produced. Identity is
 /// required exactly as for `memory/overview`; session-ingress
 /// credentials are refused upstream by the scope guard.
-async fn handle_memory_ingest(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: MemoryIngestParams,
-) {
+async fn handle_memory_ingest(cx: &UiCommandCx<'_>, id: String, params: MemoryIngestParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::MEMORY_INGEST;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let session_id = params.session_id.clone();
@@ -34741,24 +33081,17 @@ async fn handle_memory_ingest(
     );
 }
 
-async fn handle_cron_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: CronListParams,
-) {
+async fn handle_cron_list(cx: &UiCommandCx<'_>, id: String, params: CronListParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CRON_LIST;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::cron_panel::CronApplicationService::new(state.clone())
@@ -34847,60 +33180,50 @@ async fn handle_cron_configuration(
 }
 
 async fn handle_cron_delete(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::CronDeleteParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CRON_DELETE;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let job_id = params.job_id.clone();
     let result = super::cron_panel::CronApplicationService::new(state.clone())
         .delete(&identity, headers, &job_id, params)
         .await;
-    match result {
-        Ok(()) => {
-            send_aux_rpc_result(ws, id, method, json!({ "deleted": true }));
-        }
-        Err(error) => {
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("cron_job", "delete");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result
+        .map(|()| json!({ "deleted": true }))
+        .map_err(|error| {
+            rest_error(
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("cron_job", "delete"),
+            )
+        });
+    send_aux_reply(ws, id, method, reply);
 }
 
-async fn handle_cron_toggle(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
-    id: String,
-    params: CronToggleParams,
-) {
+async fn handle_cron_toggle(cx: &UiCommandCx<'_>, id: String, params: CronToggleParams) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::CRON_TOGGLE;
-    let Some(identity) = identity.cloned() else {
-        // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
-        // BLOCK (2026-05-13): close before error so it survives writer
-        // backpressure when the channel has just one free slot.
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let job_id = params.job_id.clone();
@@ -34913,25 +33236,17 @@ async fn handle_cron_toggle(
             params.session_id.as_ref(),
         )
         .await;
-    match result {
-        Ok(result) => {
-            // Forward the job (rendered exactly as a `cron/list` entry) per
-            // `CronToggleResult`.
-            send_aux_rpc_result(ws, id, method, json!({ "job": result.job }));
-        }
-        Err(error) => {
-            // Forward the typed reason as the error detail so clients can tell
-            // the gateway-owns-the-store refusal (`detail: "gateway_running"`,
-            // `rest_status: 409`) from a plain miss without matching messages.
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("cron_job", job_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result
+        .map(|result| json!({ "job": result.job }))
+        .map_err(|error| {
+            rest_error(
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("cron_job", job_id),
+            )
+        });
+    send_aux_reply(ws, id, method, reply);
 }
 
 fn task_query_store_or_error(
@@ -35555,13 +33870,17 @@ fn authorize_router_session_scope(
 /// `runtime_unavailable` data tag when the session has no router (so
 /// the client can disable its mode-switcher UI).
 async fn handle_router_set_mode(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::RouterSetModeParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        pinned_profile_id: connection_profile_id,
+        fallback_profile_id: routed_profile_id,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::ROUTER_SET_MODE;
     let mode = match params.mode.as_str() {
         "off" => octos_llm::AdaptiveMode::Off,
@@ -35623,13 +33942,17 @@ async fn handle_router_set_mode(
 /// shape as the `router/status` notification (lane scores, breaker
 /// states, mode, current provider).
 async fn handle_router_get_metrics(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::RouterGetMetricsParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        pinned_profile_id: connection_profile_id,
+        fallback_profile_id: routed_profile_id,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::ROUTER_GET_METRICS;
     let router = match resolve_router_for_session(
         state,
@@ -35681,88 +34004,84 @@ async fn handle_router_get_metrics(
 /// Thin WS wrapper over `smart_home_panel::my_smart_home_status`, mirroring
 /// `handle_memory_overview`/`handle_cron_list`.
 async fn handle_smart_home_status_get(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     _params: octos_core::ui_protocol::SmartHomeStatusGetParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SMART_HOME_STATUS_GET;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::smart_home_panel::SmartHomeQueryService::new(state.as_ref())
         .status(&identity, headers)
         .await;
-    match result {
-        Ok(body) => send_aux_rpc_result(ws, id, method, body),
-        Err(error) => {
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home", "");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result.map(|body| body).map_err(|error| {
+        rest_error(
+            method,
+            error.status(),
+            error.reason(),
+            RestResourceContext::resource("smart_home", ""),
+        )
+    });
+    send_aux_reply(ws, id, method, reply);
 }
 
 async fn handle_smart_home_device_list(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     _params: octos_core::ui_protocol::SmartHomeDeviceListParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SMART_HOME_DEVICE_LIST;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::smart_home_panel::SmartHomeQueryService::new(state.as_ref())
         .devices(&identity, headers)
         .await;
-    match result {
-        Ok(devices) => send_aux_rpc_result(ws, id, method, json!({ "devices": devices })),
-        Err(error) => {
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_device", "");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result
+        .map(|devices| json!({ "devices": devices }))
+        .map_err(|error| {
+            rest_error(
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("smart_home_device", ""),
+            )
+        });
+    send_aux_reply(ws, id, method, reply);
 }
 
 async fn handle_smart_home_device_command(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::SmartHomeDeviceCommandParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SMART_HOME_DEVICE_COMMAND;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let Some(command_params) = params.params.as_object().cloned() else {
@@ -35776,89 +34095,82 @@ async fn handle_smart_home_device_command(
     let result = super::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
         .execute(&identity, headers, &params.device_id, &command_params)
         .await;
-    match result {
-        Ok(_) => send_aux_rpc_result(ws, id, method, json!({})),
-        Err(error) => {
-            super::smart_home_panel::log_smart_home_command_error(&error, method);
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_device", params.device_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result.map(|_| json!({})).map_err(|error| {
+        super::smart_home_panel::log_smart_home_command_error(&error, method);
+        rest_error(
+            method,
+            error.status(),
+            error.reason(),
+            RestResourceContext::resource("smart_home_device", params.device_id),
+        )
+    });
+    send_aux_reply(ws, id, method, reply);
 }
 
 async fn handle_smart_home_camera_stream_start(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::SmartHomeCameraStreamStartParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
         .camera_start(&identity, headers, &params.device_id, params.quality)
         .await;
-    match result {
-        Ok(stream) => send_aux_rpc_result(ws, id, method, json!({ "stream": stream })),
-        Err(error) => {
+    let reply = result
+        .map(|stream| json!({ "stream": stream }))
+        .map_err(|error| {
             super::smart_home_panel::log_smart_home_command_error(&error, method);
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_camera", params.device_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+            rest_error(
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("smart_home_camera", params.device_id),
+            )
+        });
+    send_aux_reply(ws, id, method, reply);
 }
 
 async fn handle_smart_home_camera_stream_stop(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    headers: &HeaderMap,
-    identity: Option<&AuthIdentity>,
-    close_on_auth_unavailable: bool,
+    cx: &UiCommandCx<'_>,
     id: String,
     params: octos_core::ui_protocol::SmartHomeCameraStreamStopParams,
 ) {
+    let UiCommandCx {
+        ws,
+        state,
+        headers,
+        identity,
+        close_on_auth_unavailable,
+        ..
+    } = *cx;
     let method = octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP;
-    let Some(identity) = identity.cloned() else {
-        if close_on_auth_unavailable {
-            let _ = close_ws_with_code(ws, 1008, "auth_expired");
-        }
-        let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
+    let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
     let result = super::smart_home_panel::SmartHomeCommandService::new(state.as_ref())
         .camera_stop(&identity, headers, &params.device_id)
         .await;
-    match result {
-        Ok(_) => send_aux_rpc_result(ws, id, method, json!({})),
-        Err(error) => {
-            super::smart_home_panel::log_smart_home_command_error(&error, method);
-            let detail = error.reason().to_owned();
-            let context = RestResourceContext::resource("smart_home_camera", params.device_id);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
-        }
-    }
+    let reply = result.map(|_| json!({})).map_err(|error| {
+        super::smart_home_panel::log_smart_home_command_error(&error, method);
+        rest_error(
+            method,
+            error.status(),
+            error.reason(),
+            RestResourceContext::resource("smart_home_camera", params.device_id),
+        )
+    });
+    send_aux_reply(ws, id, method, reply);
 }
 
 fn task_relaunch_rpc_error(task_id: &TaskId, error: octos_agent::TaskRelaunchError) -> RpcError {

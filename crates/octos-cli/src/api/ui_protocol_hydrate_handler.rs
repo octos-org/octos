@@ -21,19 +21,8 @@ fn hydrate_shows_row(row: &Message, features: ConnectionUiFeatures) -> bool {
 // and the caller's profile scope plus negotiated features as one flat
 // per-request dependency list.
 #[allow(clippy::too_many_arguments)]
-async fn handle_session_hydrate(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    active_turns: &SharedActiveTurns,
-    connection_profile_id: Option<&str>,
-    routed_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: SessionHydrateParams,
-) {
+async fn handle_session_hydrate(cx: &UiCommandCx<'_>, approvals: &PendingApprovalStore, questions: &PendingQuestionStore, active_turns: &SharedActiveTurns, connection_profile_id: Option<&str>, routed_profile_id: Option<&str>, features: ConnectionUiFeatures, id: String, params: SessionHydrateParams) {
+    let UiCommandCx { ws, state, ledger, .. } = *cx;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
