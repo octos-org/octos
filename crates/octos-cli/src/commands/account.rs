@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 use eyre::{Result, bail};
 
 use super::Executable;
-use crate::profiles::{ChannelCredentials, GatewaySettings, ProfileStore};
+use crate::profiles::{ChannelCredentials, GatewaySettings, ProfileStore, UserProfile};
 
 /// Manage sub-accounts under profiles.
 #[derive(Debug, Args)]
@@ -208,13 +208,8 @@ impl Executable for AccountCommand {
                 system_prompt,
                 enabled,
             } => {
-                let mut profile = store
-                    .get(&id)?
-                    .ok_or_else(|| eyre::eyre!("sub-account '{id}' not found"))?;
-
-                if profile.parent_id.is_none() {
-                    bail!("'{id}' is a top-level profile. Use the dashboard to update it.");
-                }
+                let mut profile =
+                    load_sub_account(&store, &id, ". Use the dashboard to update it.")?;
 
                 let mut changed = Vec::new();
 
@@ -376,13 +371,7 @@ impl Executable for AccountCommand {
             }
 
             AccountAction::Start { id } => {
-                let mut profile = store
-                    .get(&id)?
-                    .ok_or_else(|| eyre::eyre!("sub-account '{id}' not found"))?;
-
-                if profile.parent_id.is_none() {
-                    bail!("'{id}' is a top-level profile. Manage it via the dashboard.");
-                }
+                let mut profile = load_sub_account(&store, &id, ". Manage it via the dashboard.")?;
 
                 if profile.enabled {
                     println!("Sub-account '{id}' is already enabled.");
@@ -397,13 +386,7 @@ impl Executable for AccountCommand {
             }
 
             AccountAction::Stop { id } => {
-                let mut profile = store
-                    .get(&id)?
-                    .ok_or_else(|| eyre::eyre!("sub-account '{id}' not found"))?;
-
-                if profile.parent_id.is_none() {
-                    bail!("'{id}' is a top-level profile. Manage it via the dashboard.");
-                }
+                let mut profile = load_sub_account(&store, &id, ". Manage it via the dashboard.")?;
 
                 if !profile.enabled {
                     println!("Sub-account '{id}' is already disabled.");
@@ -418,13 +401,7 @@ impl Executable for AccountCommand {
             }
 
             AccountAction::Restart { id } => {
-                let mut profile = store
-                    .get(&id)?
-                    .ok_or_else(|| eyre::eyre!("sub-account '{id}' not found"))?;
-
-                if profile.parent_id.is_none() {
-                    bail!("'{id}' is a top-level profile. Manage it via the dashboard.");
-                }
+                let mut profile = load_sub_account(&store, &id, ". Manage it via the dashboard.")?;
 
                 if !profile.enabled {
                     bail!("Sub-account '{id}' is disabled. Use `octos account start {id}` first.");
@@ -442,14 +419,24 @@ impl Executable for AccountCommand {
     }
 }
 
-fn delete_sub_account(store: &ProfileStore, id: &str) -> Result<()> {
+/// Load sub-account `id`; a top-level profile is refused with
+/// "'{id}' is a top-level profile{top_level_hint}".
+fn load_sub_account(store: &ProfileStore, id: &str, top_level_hint: &str) -> Result<UserProfile> {
     let profile = store
         .get(id)?
         .ok_or_else(|| eyre::eyre!("sub-account '{id}' not found"))?;
-
     if profile.parent_id.is_none() {
-        bail!("'{id}' is a top-level profile, not a sub-account. Use the dashboard to delete it.");
+        bail!("'{id}' is a top-level profile{top_level_hint}");
     }
+    Ok(profile)
+}
+
+fn delete_sub_account(store: &ProfileStore, id: &str) -> Result<()> {
+    let profile = load_sub_account(
+        store,
+        id,
+        ", not a sub-account. Use the dashboard to delete it.",
+    )?;
 
     store.delete(id)?;
     crate::profiles::release_deleted_profiles_keychain_items(store, std::iter::once(&profile));

@@ -769,7 +769,7 @@ fn collect_pool_status(pool_root: &Path, config: &BuildCacheConfig) -> Vec<RepoS
                 path: dir.clone(),
                 holder: pool::read_holder(&dir),
                 last_used: pool::read_last_used(&dir),
-                target_bytes: dir_size_best_effort(&dir.join("target")),
+                target_bytes: pool::dir_size(&dir.join("target")),
             })
             .collect();
         repos.push(RepoStatus {
@@ -785,30 +785,6 @@ fn collect_pool_status(pool_root: &Path, config: &BuildCacheConfig) -> Vec<RepoS
 /// repo-key dirs) — drives the human "no pools yet" line.
 fn pool_root_status_empty(pool_root: &Path) -> bool {
     collect_pool_status(pool_root, &BuildCacheConfig::default()).is_empty()
-}
-
-/// Directory-tree byte size, best-effort (unreadable entries skipped,
-/// symlinks not followed). Command-local: the pool core's `dir_size` is
-/// private to the reclaim path; `status` only ever reports this number.
-fn dir_size_best_effort(path: &Path) -> u64 {
-    let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                stack.push(entry.path());
-            } else if file_type.is_file() {
-                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            }
-        }
-    }
-    total
 }
 
 /// Human holder line: `slug (goal goal-id, pid N)`, or the verify note.
