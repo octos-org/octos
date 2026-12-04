@@ -3736,6 +3736,11 @@ impl InProcessAgentOrchestrator {
             late,
         )
         .with_metadata("cron_run_id", run_id.to_owned());
+        let request = if job.state.delivery_from_mailbox {
+            request.with_metadata("cron_mailbox", "true".to_owned())
+        } else {
+            request
+        };
         let request = match scheduled {
             Some(ms) => request
                 .with_metadata(CRON_FIRE_META_SCHEDULED_MS, ms.to_string())

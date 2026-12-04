@@ -57,7 +57,6 @@ octos serve (control plane + dashboard, ~140 REST endpoints)
        │     Full enabled tool set sent each turn; spawn_only auto-routes to background
        ├── Sandbox (bwrap / sandbox-exec / Docker / Windows AppContainer)
        ├── Pipeline Engine (DOT graphs, per-node model, bounded fan-out)
-       ├── Swarm Dispatcher (/api/swarm/dispatch — fan-out to N sub-agents)
        ├── Sub-agent Output Router (M8.7 — summarize + persist transcript)
        ├── Task Supervisor (bounded fan-out, orphan-task reaper, runtime recovery)
        ├── Session Store (JSONL, sticky thread_id, committed_seq, three-tier compaction)
@@ -1145,7 +1144,6 @@ There are three sub-agent surfaces:
 | `spawn` (`mode: "sync"`) | One child, parent blocks | Inline in same turn |
 | `spawn` (`mode: "background"`) | One child, parent continues | New inbound message via gateway |
 | `delegate` | One scoped child, parent blocks | Summary inline + transcript file (M8.7 sub-agent output router) |
-| `/api/swarm/dispatch` | N parallel sub-agents | Aggregated artifacts, validator-gated, per-dispatch ledger |
 
 ```
 User: Research this topic in depth using a sub-agent
@@ -1170,8 +1168,6 @@ Sub-agents can use different LLM models via `sub_providers`:
 ```
 
 **Sub-agent output router (M8.7)**: long sub-agent transcripts are summarized by `AgentSummaryGenerator` and the compact summary is surfaced in parent context, while the full transcript is persisted to disk for later inspection. This keeps parent context small even when delegating large research tasks.
-
-**Swarm dispatch**: for fan-out workloads use the swarm API instead of multiple spawns. A swarm dispatch fans a contract to N sub-agents, aggregates artifacts, runs them through a validator, and rolls cost up to the parent. State persisted at `crates/octos-swarm/src/persistence.rs`; ledger at `crates/octos-swarm/src/ledger.rs`.
 
 **`spawn_only` skill tools auto-route to background**: any plugin tool whose manifest declares `spawn_only: true` is intercepted at the execution layer (`crates/octos-agent/src/agent/execution.rs`) and forced into background mode regardless of caller intent. The agent gets an immediate "task started" acknowledgement, and the result is delivered later as a new inbound message. Sub-agents cannot spawn further sub-agents (deny-wins via `group:delegated`).
 

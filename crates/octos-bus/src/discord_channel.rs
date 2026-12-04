@@ -229,12 +229,7 @@ impl Channel for DiscordChannel {
     }
 
     async fn send_with_id(&self, msg: &OutboundMessage) -> Result<Option<String>> {
-        let channel_id: u64 = msg
-            .chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {}", msg.chat_id))?;
-
-        let channel = serenity::model::id::ChannelId::new(channel_id);
+        let channel = parse_channel(&msg.chat_id)?;
 
         let sent = if !msg.media.is_empty() {
             let mut attachments = Vec::new();
@@ -260,20 +255,10 @@ impl Channel for DiscordChannel {
     }
 
     async fn edit_message(&self, chat_id: &str, message_id: &str, new_content: &str) -> Result<()> {
-        let channel_id: u64 = chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
-        let msg_id: u64 = message_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord message_id: {message_id}"))?;
+        let (channel, msg_id) = parse_ids(chat_id, message_id)?;
 
-        let channel = serenity::model::id::ChannelId::new(channel_id);
         channel
-            .edit_message(
-                &*self.http,
-                MessageId::new(msg_id),
-                EditMessage::new().content(new_content),
-            )
+            .edit_message(&*self.http, msg_id, EditMessage::new().content(new_content))
             .await
             .wrap_err("failed to edit Discord message")?;
 
@@ -281,16 +266,10 @@ impl Channel for DiscordChannel {
     }
 
     async fn delete_message(&self, chat_id: &str, message_id: &str) -> Result<()> {
-        let channel_id: u64 = chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
-        let msg_id: u64 = message_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord message_id: {message_id}"))?;
+        let (channel, msg_id) = parse_ids(chat_id, message_id)?;
 
-        let channel = serenity::model::id::ChannelId::new(channel_id);
         channel
-            .delete_message(&*self.http, MessageId::new(msg_id))
+            .delete_message(&*self.http, msg_id)
             .await
             .wrap_err("failed to delete Discord message")?;
 
@@ -298,40 +277,22 @@ impl Channel for DiscordChannel {
     }
 
     async fn react_to_message(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<()> {
-        let channel_id: u64 = chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
-        let msg_id: u64 = message_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord message_id: {message_id}"))?;
+        let (channel, msg_id) = parse_ids(chat_id, message_id)?;
 
         let reaction = Self::parse_emoji(emoji)?;
         self.http
-            .create_reaction(
-                serenity::model::id::ChannelId::new(channel_id),
-                MessageId::new(msg_id),
-                &reaction,
-            )
+            .create_reaction(channel, msg_id, &reaction)
             .await
             .wrap_err("failed to add Discord reaction")?;
         Ok(())
     }
 
     async fn remove_reaction(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<()> {
-        let channel_id: u64 = chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
-        let msg_id: u64 = message_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord message_id: {message_id}"))?;
+        let (channel, msg_id) = parse_ids(chat_id, message_id)?;
 
         let reaction = Self::parse_emoji(emoji)?;
         self.http
-            .delete_reaction_me(
-                serenity::model::id::ChannelId::new(channel_id),
-                MessageId::new(msg_id),
-                &reaction,
-            )
+            .delete_reaction_me(channel, msg_id, &reaction)
             .await
             .wrap_err("failed to remove Discord reaction")?;
         Ok(())
@@ -345,11 +306,7 @@ impl Channel for DiscordChannel {
         fields: &[(String, String, bool)],
         color: Option<u32>,
     ) -> Result<Option<String>> {
-        let channel_id: u64 = chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
-
-        let channel = serenity::model::id::ChannelId::new(channel_id);
+        let channel = parse_channel(chat_id)?;
 
         let mut embed = CreateEmbed::new().title(title).description(description);
 
@@ -474,6 +431,24 @@ impl Handler {
 /// an ordinary unmapped text channel must NOT inherit its category's
 /// mapping. Pure helper so the distinction is unit-testable without a
 /// serenity socket.
+fn parse_channel(chat_id: &str) -> Result<serenity::model::id::ChannelId> {
+    let id: u64 = chat_id
+        .parse()
+        .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
+    Ok(serenity::model::id::ChannelId::new(id))
+}
+
+fn parse_ids(
+    chat_id: &str,
+    message_id: &str,
+) -> Result<(serenity::model::id::ChannelId, MessageId)> {
+    let channel = parse_channel(chat_id)?;
+    let id: u64 = message_id
+        .parse()
+        .wrap_err_with(|| format!("invalid Discord message_id: {message_id}"))?;
+    Ok((channel, MessageId::new(id)))
+}
+
 fn routing_parent_id(
     kind: serenity::all::ChannelType,
     parent_id: Option<serenity::all::ChannelId>,
