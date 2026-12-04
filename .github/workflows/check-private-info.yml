@@ -74,7 +74,7 @@ jobs:
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "${TARBALL}"
           echo "${GITLEAKS_SHA256}  ${TARBALL}" | sha256sum -c -
           tar -xzf "${TARBALL}" -C /tmp gitleaks
-          /tmp/gitleaks detect --source . --log-opts="${RANGE}" --no-banner --redact
+          /tmp/gitleaks detect --source . --log-opts="${RANGE}" --no-banner --redact --verbose
 
       - name: Screen custom private content patterns (vars.BLOCKED_CONTENT_PATTERNS)
         shell: python3 {0}
