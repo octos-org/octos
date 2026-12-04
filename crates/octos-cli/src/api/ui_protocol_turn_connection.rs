@@ -16,6 +16,10 @@ pub(crate) type PendingSend<'a> =
 /// Whoever a turn's events are delivered to: who it is, what it may do, and
 /// how a frame reaches it.
 pub(crate) trait TurnConnection: Send + Sync {
+    fn mcp_text(&self) -> Option<Arc<mcp_text::Connection>> {
+        None
+    }
+
     fn spend_identity(&self) -> Option<&AuthIdentity> {
         None
     }
@@ -64,6 +68,10 @@ pub(crate) trait TurnConnection: Send + Sync {
 }
 
 impl TurnConnection for WsConnection {
+    fn mcp_text(&self) -> Option<Arc<mcp_text::Connection>> {
+        self.server_owns_turns().then(|| self.mcp_text.clone())
+    }
+
     fn spend_identity(&self) -> Option<&AuthIdentity> {
         self.notification_identity.as_ref()
     }
