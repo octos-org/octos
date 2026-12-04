@@ -450,6 +450,11 @@ impl<'a> SessionTurnService<'a> {
         mut params: TurnStartParams,
         pre_admitted_voice: Option<PreAdmittedVoice>,
     ) -> TurnStart {
+        let _sample_lock = if chat_workspace::sample_mode(&params.session_id).is_some() {
+            Some(chat_workspace::lock_samples().await)
+        } else {
+            None
+        };
         // UPCR-2026-031: while this start is being admitted (it is not in the
         // registry yet), `turn/state/get` must not report the turn as certainly
         // not running. Keyed by the ids exactly as the client sent them, which is
