@@ -237,6 +237,7 @@ impl OpenAIResponsesProvider {
                 return Ok((response, pending));
             }
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let text = response.text().await.unwrap_or_default();
             if let Some(id) = body["previous_response_id"].as_str()
                 && missing_response(status.as_u16(), &text, id)
@@ -252,6 +253,7 @@ impl OpenAIResponsesProvider {
                 &crate::provider::truncate_error_body(&text),
                 format!("{}/{}", self.provider_name(), self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::OpenAiResponses)
             .into());
         }

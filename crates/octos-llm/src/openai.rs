@@ -957,6 +957,7 @@ impl LlmProvider for OpenAIProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let body = response.text().await.unwrap_or_default();
             // Route through LlmError so the loop-boundary classifier
             // (`HarnessError::classify_report`) can downcast and pick the
@@ -977,6 +978,7 @@ impl LlmProvider for OpenAIProvider {
                 &body,
                 format!("{}/{}", self.provider_label, self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::OpenAiChatCompletions)
             .into());
         }
@@ -1153,6 +1155,7 @@ impl LlmProvider for OpenAIProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let text = response.text().await.unwrap_or_default();
             let body = crate::provider::truncate_error_body(&text);
             // Codex round-2 MINOR: see chat() — thread provider_label so
@@ -1162,6 +1165,7 @@ impl LlmProvider for OpenAIProvider {
                 &body,
                 format!("{}/{}", self.provider_label, self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::OpenAiChatCompletions)
             .into());
         }

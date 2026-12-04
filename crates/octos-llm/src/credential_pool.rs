@@ -65,12 +65,21 @@ const CURSOR_TABLE: TableDefinition<&str, u64> = TableDefinition::new("credentia
 /// The opaque `secret` is kept as a `String` so integrations can store any
 /// shape they want (API key, bearer token, composite cookie, etc). The pool
 /// never inspects the secret — it only round-robins / cools down by `id`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Credential {
     /// Stable identifier for this credential within its pool.
     pub id: String,
     /// The opaque secret to hand to the provider (e.g. API key).
     pub secret: String,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("id", &self.id)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Credential {
@@ -79,6 +88,23 @@ impl Credential {
             id: id.into(),
             secret: secret.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod t12_credential_debug_tests {
+    use super::*;
+
+    #[test]
+    fn t12_credential_debug_never_leaks_secret() {
+        let cred = Credential::new("prod-key-1", "sk-super-secret-value-987654321");
+        let dbg = format!("{cred:?}");
+        assert!(dbg.contains("prod-key-1"));
+        assert!(
+            !dbg.contains("sk-super-secret-value-987654321"),
+            "Credential Debug leaked secret: {dbg}"
+        );
+        assert!(dbg.contains("REDACTED"));
     }
 }
 

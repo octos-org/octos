@@ -96,6 +96,46 @@ impl LlmError {
         self
     }
 
+    /// Builder: attach a parsed `Retry-After` delay (seconds) when this error
+    /// represents a rate-limited response.
+    pub fn with_retry_after(mut self, retry_after_secs: Option<u64>) -> Self {
+        if let LlmErrorKind::RateLimited {
+            retry_after_secs: slot,
+        } = &mut self.kind
+        {
+            if retry_after_secs.is_some() {
+                *slot = retry_after_secs;
+            }
+        }
+        self
+    }
+
+    /// Parse an HTTP `Retry-After` header (delta-seconds or RFC 2822 HTTP-date)
+    /// into a non-negative delay in whole seconds.
+    pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+        let raw = headers
+            .get(reqwest::header::RETRY_AFTER)?
+            .to_str()
+            .ok()?
+            .trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(secs) = raw.parse::<u64>() {
+            return Some(secs);
+        }
+        if let Ok(secs_f) = raw.parse::<f64>() {
+            if secs_f.is_finite() && secs_f >= 0.0 {
+                return Some(secs_f.ceil() as u64);
+            }
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+            let delta = dt.with_timezone(&chrono::Utc) - chrono::Utc::now();
+            return Some(delta.num_seconds().max(0) as u64);
+        }
+        None
+    }
+
     pub fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
         self.source = Some(Box::new(source));
         self
@@ -460,5 +500,37 @@ impl From<StreamError> for LlmError {
             StreamError::Transport { .. } => LlmErrorKind::Network,
         };
         LlmError::new(kind, message).with_source(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t12_parse_retry_after_secs_handles_integer_float_and_http_date() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "12".parse().unwrap());
+        assert_eq!(LlmError::parse_retry_after_secs(&headers), Some(12));
+
+        headers.insert(reqwest::header::RETRY_AFTER, "1.2".parse().unwrap());
+        assert_eq!(LlmError::parse_retry_after_secs(&headers), Some(2));
+
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(15)).to_rfc2822();
+        headers.insert(reqwest::header::RETRY_AFTER, future.parse().unwrap());
+        let parsed = LlmError::parse_retry_after_secs(&headers).unwrap();
+        assert!(
+            (10..=20).contains(&parsed),
+            "unexpected date delta: {parsed}"
+        );
+
+        let err = LlmError::from_status_with_label(429, "rate limited", "openai/gpt-4o")
+            .with_retry_after(Some(9));
+        assert_eq!(
+            err.kind,
+            LlmErrorKind::RateLimited {
+                retry_after_secs: Some(9)
+            }
+        );
     }
 }
