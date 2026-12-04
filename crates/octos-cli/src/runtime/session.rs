@@ -3,7 +3,7 @@
 //! See the crate-level [`super`] module docs and
 //! `docs/M11-PROFILE-SESSION-RUNTIME-ADR.md` for the two-scope model.
 //! This file owns the [`SessionRuntime`] type and the M11-C
-//! implementation of [`SessionRuntime::bootstrap`].
+//! implementation of [`SessionRuntime::bootstrap_for_store`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,7 +77,7 @@ use crate::cron_tool::CronTool;
 /// # Lifecycle
 ///
 /// Constructed lazily by
-/// [`super::SessionRuntimeCache::get_or_init`] on first dispatch.
+/// [`super::SessionRuntimeCache::get_or_init_with_permissions`] on first dispatch.
 /// Cached with TTL/LRU; evicted on idle or capacity pressure.
 /// Reconstructible at any time from the profile + on-disk session
 /// metadata — the cache is a performance optimization, not the
@@ -255,6 +255,38 @@ impl SessionRuntime {
         }
     }
 
+    /// Tell the agent which slash commands the client on connection `owner`
+    /// declared on `session/open` (octoscode#664); an empty list clears them.
+    /// Per-turn agents inherit it via the snapshot. Returns the names that
+    /// were accepted, for the `session/open` result to echo.
+    pub fn apply_client_commands(&self, owner: u64, commands: &[String]) -> Vec<String> {
+        let mut current = self
+            .client_commands_owner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let accepted = accepted_client_commands(commands);
+        *current = (!accepted.is_empty()).then_some(owner);
+        self.agent.set_prompt_segment(
+            SLASH_COMMANDS_SEGMENT_NAME,
+            render_client_commands(&accepted),
+        );
+        accepted
+    }
+
+    /// Clear the declared commands when connection `owner` closes, unless a
+    /// later `session/open` from another connection has replaced them.
+    pub fn release_client_commands(&self, owner: u64) {
+        let mut current = self
+            .client_commands_owner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *current == Some(owner) {
+            *current = None;
+            self.agent
+                .set_prompt_segment(SLASH_COMMANDS_SEGMENT_NAME, String::new());
+        }
+    }
+
     /// Construct a [`SessionRuntime`] for the given session key.
     ///
     /// See the M11-C contract in `workstreams/M11-runtime-unification.md`
@@ -308,6 +340,14 @@ impl SessionRuntime {
     ///   root. `Some` for coding-agent UIs that point at a
     ///   specific repo; `None` for the default "data-dir-relative"
     ///   layout used by web chat and gateway sessions.
+    /// - `permissions` — effective permission profile, resolved and gated
+    ///   by the caller.
+    /// - `sandbox_override` — optional, already-validated sandbox override,
+    ///   derived from and no wider than the profile-level sandbox policy.
+    /// - `sessions_in_cwd` — when `true` AND a `workspace_hint` (cwd) is
+    ///   present, the transcript store relocates from `profile.data_dir` to
+    ///   `<cwd>/.octos` (`appui.sessions_in_cwd`, threaded from the
+    ///   `SessionRuntimeCache`). No hint → `profile.data_dir` regardless.
     ///
     /// # Errors
     ///
@@ -316,125 +356,6 @@ impl SessionRuntime {
     /// agent construction fails, or session-manager load fails.
     /// A partially constructed [`SessionRuntime`] is never
     /// returned.
-    pub async fn bootstrap(
-        profile: &Arc<ProfileRuntime>,
-        session_key: SessionKey,
-        workspace_hint: Option<PathBuf>,
-    ) -> Result<Arc<Self>> {
-        Self::bootstrap_with_permissions(
-            profile,
-            session_key,
-            workspace_hint,
-            EffectivePermissions::workspace_write(),
-        )
-        .await
-    }
-
-    /// Tell the agent which slash commands the client on connection `owner`
-    /// declared on `session/open` (octoscode#664); an empty list clears them.
-    /// Per-turn agents inherit it via the snapshot. Returns the names that
-    /// were accepted, for the `session/open` result to echo.
-    pub fn apply_client_commands(&self, owner: u64, commands: &[String]) -> Vec<String> {
-        let mut current = self
-            .client_commands_owner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let accepted = accepted_client_commands(commands);
-        *current = (!accepted.is_empty()).then_some(owner);
-        self.agent.set_prompt_segment(
-            SLASH_COMMANDS_SEGMENT_NAME,
-            render_client_commands(&accepted),
-        );
-        accepted
-    }
-
-    /// Clear the declared commands when connection `owner` closes, unless a
-    /// later `session/open` from another connection has replaced them.
-    pub fn release_client_commands(&self, owner: u64) {
-        let mut current = self
-            .client_commands_owner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *current == Some(owner) {
-            *current = None;
-            self.agent
-                .set_prompt_segment(SLASH_COMMANDS_SEGMENT_NAME, String::new());
-        }
-    }
-
-    /// [`Self::bootstrap`] with an explicit `sessions_in_cwd` flag. The
-    /// convenience [`Self::bootstrap`] hard-codes `false` (legacy per-profile
-    /// storage); this variant lets the AppUi path (and tests) request the
-    /// per-project relocation when a cwd hint is present.
-    pub async fn bootstrap_in_cwd(
-        profile: &Arc<ProfileRuntime>,
-        session_key: SessionKey,
-        workspace_hint: Option<PathBuf>,
-        sessions_in_cwd: bool,
-    ) -> Result<Arc<Self>> {
-        Self::bootstrap_with_permissions_and_sandbox(
-            profile,
-            session_key,
-            workspace_hint,
-            EffectivePermissions::workspace_write(),
-            None,
-            sessions_in_cwd,
-        )
-        .await
-    }
-
-    /// Construct a [`SessionRuntime`] with an explicit effective permission
-    /// profile. AppUI integration should resolve and gate requested permission
-    /// profiles before calling this hook.
-    pub async fn bootstrap_with_permissions(
-        profile: &Arc<ProfileRuntime>,
-        session_key: SessionKey,
-        workspace_hint: Option<PathBuf>,
-        permissions: EffectivePermissions,
-    ) -> Result<Arc<Self>> {
-        Self::bootstrap_with_permissions_and_sandbox(
-            profile,
-            session_key,
-            workspace_hint,
-            permissions,
-            None,
-            // Legacy per-profile storage. The AppUi path opts into per-cwd
-            // storage via the `sessions_in_cwd` param on
-            // `bootstrap_with_permissions_and_sandbox`, threaded by the
-            // session-runtime cache from `appui.sessions_in_cwd`.
-            false,
-        )
-        .await
-    }
-
-    /// Construct a [`SessionRuntime`] with explicit effective permissions and
-    /// an optional, already-validated sandbox override. The override must be
-    /// derived from and no wider than the profile-level sandbox policy.
-    pub async fn bootstrap_with_permissions_and_sandbox(
-        profile: &Arc<ProfileRuntime>,
-        session_key: SessionKey,
-        workspace_hint: Option<PathBuf>,
-        permissions: EffectivePermissions,
-        sandbox_override: Option<SandboxConfig>,
-        // When `true` AND a `workspace_hint` (cwd) is present, the session
-        // transcript store is relocated from `profile.data_dir` to
-        // `<cwd>/.octos` (per-project storage, `appui.sessions_in_cwd`). No
-        // hint → `profile.data_dir` regardless, so gateway/web-chat are inert.
-        // Threaded from the `SessionRuntimeCache`'s process-global flag.
-        sessions_in_cwd: bool,
-    ) -> Result<Arc<Self>> {
-        Self::bootstrap_for_store(
-            profile,
-            session_key,
-            workspace_hint,
-            permissions,
-            sandbox_override,
-            sessions_in_cwd,
-            None,
-        )
-        .await
-    }
-
     pub(super) async fn bootstrap_for_store(
         profile: &Arc<ProfileRuntime>,
         session_key: SessionKey,

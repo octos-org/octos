@@ -99,7 +99,7 @@ type InflightStorage = Arc<std::sync::Mutex<HashMap<CacheKey, Arc<Semaphore>>>>;
 ///
 /// Because every [`SessionRuntime`] is reconstructible from disk,
 /// eviction is always safe: a subsequent
-/// [`Self::get_or_init`] call rebuilds the runtime from the parent
+/// [`Self::get_or_init_with_permissions`] call rebuilds the runtime from the parent
 /// [`ProfileRuntime`] + the on-disk session metadata. Callers must
 /// not rely on cache residency for correctness.
 ///
@@ -107,8 +107,8 @@ type InflightStorage = Arc<std::sync::Mutex<HashMap<CacheKey, Arc<Semaphore>>>>;
 ///
 /// The cache wraps the inner map in a [`tokio::sync::RwLock`] so
 /// multiple readers can fetch concurrently while a single writer
-/// inserts. The lock is async because [`Self::get_or_init`] may need
-/// to await [`SessionRuntime::bootstrap`] under contention; using
+/// inserts. The lock is async because [`Self::get_or_init_with_permissions`] may need
+/// to await [`SessionRuntime::bootstrap_for_store`] under contention; using
 /// the async lock keeps the runtime futures `Send`.
 pub struct SessionRuntimeCache {
     inner: CacheStorage,
@@ -138,7 +138,7 @@ pub struct SessionRuntimeCache {
     idle_ttl: Duration,
     byte_budget: u64,
     /// Process-global `appui.sessions_in_cwd` flag, threaded verbatim into
-    /// every [`SessionRuntime::bootstrap_with_permissions_and_sandbox`] this
+    /// every [`SessionRuntime::bootstrap_for_store`] this
     /// cache performs. Held on the cache (constructed once per `octos serve`)
     /// so the flag has a single source of truth and `get_or_init*` needs no
     /// per-call parameter. When set, a cwd-hinted session's transcript store
@@ -166,7 +166,7 @@ struct CacheEntry {
     runtime: Arc<SessionRuntime>,
     peer_permissions: Option<EffectivePermissions>,
     /// Monotonic timestamp of the most recent
-    /// [`SessionRuntimeCache::get_or_init`] hit. Used by the
+    /// [`SessionRuntimeCache::get_or_init_with_permissions`] hit. Used by the
     /// eviction logic to identify idle entries.
     last_used: Instant,
     /// Coarse cache-admission weight: runtime base + current cached transcript.
@@ -183,10 +183,6 @@ struct CacheState {
 impl CacheState {
     fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     fn get(&self, key: &CacheKey) -> Option<&CacheEntry> {
@@ -412,11 +408,6 @@ impl SessionRuntimeCache {
         self
     }
 
-    /// Configured total heuristic weight budget (not an RSS limit).
-    pub fn byte_budget(&self) -> u64 {
-        self.byte_budget
-    }
-
     /// Whether this cache relocates cwd-hinted sessions to `<cwd>/.octos`.
     /// Read by the `session/list` handler to decide whether an incoming
     /// `cwd` param scopes the listing (single source of truth with the
@@ -425,51 +416,10 @@ impl SessionRuntimeCache {
         self.sessions_in_cwd
     }
 
-    /// The LRU capacity this cache was constructed with. Exposed
-    /// primarily so tests and metrics endpoints can introspect the
-    /// configured limit.
-    pub fn max_size(&self) -> usize {
-        self.max_size
-    }
-
     /// The idle TTL this cache was constructed with. Exposed for
-    /// the same reasons as [`Self::max_size`].
+    /// tests and the AppUI keepalive interval.
     pub fn idle_ttl(&self) -> Duration {
         self.idle_ttl
-    }
-
-    /// Look up a [`SessionRuntime`] by `(profile_id, session_key)`;
-    /// construct one via [`SessionRuntime::bootstrap`] on miss.
-    ///
-    /// On hit, the entry's `last_used` is bumped before the
-    /// `Arc<SessionRuntime>` is returned.
-    ///
-    /// On miss, the call drops the read lock, takes the write lock,
-    /// and re-checks under the write lock so two concurrent misses
-    /// for the same key only run `bootstrap` once. Without the
-    /// check-twice ordering we would build two `Agent`s, two
-    /// `SessionManager`s, etc.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error from [`SessionRuntime::bootstrap`].
-    pub async fn get_or_init(
-        &self,
-        profile: &Arc<ProfileRuntime>,
-        session_key: SessionKey,
-        workspace_hint: Option<PathBuf>,
-    ) -> Result<Arc<SessionRuntime>> {
-        // Fixed workspace-write default (no mutable-store resolution to race
-        // against): sampling the epoch here is correct.
-        let permissions_epoch = self.session_generation(&session_key);
-        self.get_or_init_with_permissions(
-            profile,
-            session_key,
-            workspace_hint,
-            EffectivePermissions::workspace_write(),
-            permissions_epoch,
-        )
-        .await
     }
 
     /// Return a cached runtime without building one. A miss means the caller
@@ -1022,22 +972,6 @@ impl SessionRuntimeCache {
         for entry in guard.values() {
             entry.runtime.release_client_commands(owner);
         }
-    }
-
-    /// Current total heuristic weight. This is deliberately NOT a precise
-    /// heap/RSS measurement; it is the cache's eviction accounting unit.
-    pub async fn estimated_bytes(&self) -> u64 {
-        self.inner.read().await.estimated_bytes
-    }
-
-    /// Number of cached entries. Exposed for tests and metrics.
-    pub async fn len(&self) -> usize {
-        self.inner.read().await.len()
-    }
-
-    /// Whether the cache is empty. Exposed for tests and metrics.
-    pub async fn is_empty(&self) -> bool {
-        self.inner.read().await.is_empty()
     }
 }
 
