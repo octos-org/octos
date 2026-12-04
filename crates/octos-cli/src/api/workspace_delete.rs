@@ -128,6 +128,15 @@ pub(crate) async fn delete_session(
     // same store. The legacy code locked only `state.sessions`, which
     // did not contain profile-scoped runtime sessions.
     for key in candidates {
+        let _sample_lock = if crate::runtime::chat_workspace::sample_mode(&key).is_some() {
+            let lock = crate::runtime::chat_workspace::lock_samples().await;
+            if ui_protocol_transport::session_has_active_turn(&key).await {
+                return (StatusCode::CONFLICT, "sample session has a running turn").into_response();
+            }
+            Some(lock)
+        } else {
+            None
+        };
         // Preserve the lookup precedence and invalidate only this profile/key.
         // Other profiles may have an independently cached copy of the same key.
         let candidate_profile_id = key
