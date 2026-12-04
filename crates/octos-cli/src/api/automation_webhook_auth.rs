@@ -19,6 +19,10 @@ const WINDOW_SECONDS: u64 = 300;
 const MIN_INTERVAL_MS: i64 = 10_000;
 static WEBHOOK_ADMISSION: Semaphore = Semaphore::const_new(4);
 
+fn timestamp_is_fresh(time: i64) -> bool {
+    chrono::Utc::now().timestamp().abs_diff(time) <= WINDOW_SECONDS
+}
+
 pub(super) fn valid_key_env(alias: &str) -> bool {
     !alias.is_empty()
         && alias.len() <= 48
@@ -52,7 +56,7 @@ pub(super) async fn receive(
         .to_owned();
     let time = header("x-octos-event-time")
         .and_then(|value| value.parse::<i64>().ok())
-        .filter(|time| chrono::Utc::now().timestamp().abs_diff(*time) <= WINDOW_SECONDS)
+        .filter(|time| timestamp_is_fresh(*time))
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let signature = header("x-octos-signature")
         .filter(|value| value.len() == 43)
@@ -92,6 +96,9 @@ pub(super) async fn receive(
                 return Ok(Err(StatusCode::BAD_REQUEST));
             };
             let event = target.webhook_event(&profile, event_id, &payload);
+            if !timestamp_is_fresh(time) {
+                return Ok(Err(StatusCode::UNAUTHORIZED));
+            }
             let admission = service
                 .run_event(event, MIN_INTERVAL_MS)
                 .map_err(|_| cron_panel::CronApplicationError::CronStoreIo)?;
