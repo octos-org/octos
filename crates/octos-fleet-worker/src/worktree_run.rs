@@ -101,8 +101,8 @@ use octos_agent::policy::{CommandPolicy, Decision, SafePolicy};
 use octos_agent::sandbox::Sandbox;
 use octos_fleet::{
     AcceptanceVerdict, BeginVerification, BindWorktreeOutcome, CompleteOutcome, EvidenceRef,
-    FailingTest, FleetKernelStore, TaskView, VerificationPhase, VerificationRecord,
-    VerificationRequest, Verifier, WorktreeBindRequest, WorktreeBinding,
+    FleetKernelStore, TaskView, VerificationPhase, VerificationRecord, VerificationRequest,
+    Verifier, WorktreeBindRequest, WorktreeBinding,
 };
 use sha2::{Digest, Sha256};
 
@@ -122,81 +122,6 @@ const MAX_VERIFICATION_RUNS: usize = 2;
 /// is not the same thing as a failing test.
 const EXIT_CANNOT_EXECUTE: i32 = 126;
 const EXIT_NOT_FOUND: i32 = 127;
-
-/// A point at which a test can stop an attempt dead, as if the host had been
-/// killed there: nothing after the point runs, and only what was already
-/// committed to the store or the repository survives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum KillPoint {
-    /// The admitted test has exited on the base revision; its outcome is not
-    /// committed yet.
-    AdmissionCommandExited,
-    /// An acceptance command has exited on the candidate commit; its outcome
-    /// is not committed yet.
-    AcceptanceCommandExited,
-    /// The attempt's verdict is computed; the completion is not committed yet.
-    BeforeCompletion,
-    /// Recovered work is committed and this attempt's directory is recorded as
-    /// holding it; the interrupted attempt's directory is not retired yet.
-    BeforeRetiringDead,
-}
-
-/// Stop here forever if a test armed `point` for `store`. Compiles to nothing
-/// outside tests.
-#[cfg(not(test))]
-pub(crate) async fn kill_point(_store: &Arc<FleetKernelStore>, _point: KillPoint) {}
-
-#[cfg(test)]
-pub(crate) use kill_points::hit as kill_point;
-
-#[cfg(test)]
-pub(crate) mod kill_points {
-    use std::collections::HashMap;
-    use std::sync::{Arc, LazyLock, Mutex};
-
-    use octos_fleet::FleetKernelStore;
-    use tokio::sync::oneshot;
-
-    use super::KillPoint;
-
-    /// A store instance and a point in an attempt running against it.
-    type Key = (usize, KillPoint);
-
-    /// An armed point: how many more arrivals go through before one is stopped,
-    /// and whom to tell when it is.
-    struct Armed {
-        passes: usize,
-        reached: oneshot::Sender<()>,
-    }
-
-    /// Armed kill points, keyed by the store INSTANCE so concurrently running
-    /// tests (each with its own store) never trip one another's.
-    static ARMED: LazyLock<Mutex<HashMap<Key, Armed>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-
-    fn key(store: &Arc<FleetKernelStore>, point: KillPoint) -> Key {
-        (Arc::as_ptr(store) as usize, point)
-    }
-
-    pub(crate) async fn hit(store: &Arc<FleetKernelStore>, point: KillPoint) {
-        let reached = {
-            let mut armed = ARMED.lock().unwrap();
-            let key = key(store, point);
-            match armed.get_mut(&key) {
-                Some(point) if point.passes > 0 => {
-                    point.passes -= 1;
-                    None
-                }
-                Some(_) => armed.remove(&key).map(|point| point.reached),
-                None => None,
-            }
-        };
-        if let Some(reached) = reached {
-            let _ = reached.send(());
-            std::future::pending::<()>().await;
-        }
-    }
-}
 
 /// The attempt cannot continue and its outcome is already decided: a store
 /// fence was lost (the attempt is not ours any more) or the store itself failed.
@@ -274,8 +199,6 @@ pub(crate) struct WorktreeRun<'a, C: Fn() -> u64> {
     pub(crate) attempt_id: &'a str,
     pub(crate) owner_epoch: u64,
     pub(crate) task_view: &'a TaskView,
-    /// The failing test the task was admitted on, when it names one.
-    pub(crate) admitted_test: Option<&'a FailingTest>,
     pub(crate) worktree: &'a WorktreeContext,
     /// The sandbox confined to the attempt's own checkout: populate and commit
     /// run here. No check does.
@@ -370,7 +293,6 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
         if let Some(dead) = dead {
             // The record names this attempt's directory now, so the dead one
             // is no longer where the work is: it can go.
-            kill_point(self.store, KillPoint::BeforeRetiringDead).await;
             self.retire(dead).await;
         }
 
@@ -396,7 +318,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             )
         };
 
-        if self.admitted_test.is_none() {
+        if self.task_view.failing_test.is_none() {
             // Without an admitted failing test the acceptance criteria do not
             // by themselves say the work is FINISHED (a task may have none at
             // all), and the interrupted attempt never said so either. Recovered
@@ -480,7 +402,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             Ok(command) => command,
             Err(err) => return failed(format!("{err:#}")),
         };
-        match run_sandboxed_git(&sandbox, dead, &command, budget, true).await {
+        match run_sandboxed_git(&sandbox, dead, &command, budget).await {
             Ok(()) => None,
             Err(err) => failed(err),
         }
@@ -650,8 +572,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
                 return Ok(terminated("acceptance deadline exceeded".to_string()));
             }
             let started = Instant::now();
-            let committed =
-                run_sandboxed_git(self.sandbox, self.checkout, &snapshot, budget, true).await;
+            let committed = run_sandboxed_git(self.sandbox, self.checkout, &snapshot, budget).await;
             budget = budget.saturating_sub(started.elapsed());
             if let Err(err) = committed {
                 return Ok(terminated(format!(
@@ -878,12 +799,6 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             Err(CommandFailure::CannotRun(reason)) => return Ok(Checked::CannotRun(reason)),
         };
 
-        let exited = match request.phase {
-            VerificationPhase::Admission => KillPoint::AdmissionCommandExited,
-            VerificationPhase::Acceptance => KillPoint::AcceptanceCommandExited,
-        };
-        kill_point(self.store, exited).await;
-
         match self
             .store
             .commit_verification(
@@ -963,7 +878,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             }
         };
         let started = Instant::now();
-        let filled = run_sandboxed_git(&sandbox, &dir, &fill, *budget, true).await;
+        let filled = run_sandboxed_git(&sandbox, &dir, &fill, *budget).await;
         *budget = budget.saturating_sub(started.elapsed());
         if let Err(reason) = filled {
             self.remove_clean(dir).await;
@@ -1005,7 +920,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
     /// runnable `CommandExit(0)` (plan validation refuses such a plan, so this
     /// is a stored plan that predates or bypassed it).
     fn admitted_test_command(&self) -> Result<Option<(&str, &str)>, String> {
-        let Some(named) = self.admitted_test else {
+        let Some(named) = &self.task_view.failing_test else {
             return Ok(None);
         };
         self.task_view
