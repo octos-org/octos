@@ -402,7 +402,7 @@ async fn execute_peer_purge(
     if was_open && staged_peer_dir(&peers_root, &slug).is_some() {
         let closed_ws = ws.clone();
         let closed_ledger = ledger.clone();
-        close_authorized_peer(
+        close_authorized_peer_for_purge(
             state.server_runtime(),
             &peers_root,
             &peer_dir,

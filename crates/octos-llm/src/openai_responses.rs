@@ -975,5 +975,37 @@ mod gpt6_responses_routing_tests {
             "official OpenAI gpt-6* must route to OpenAIResponsesProvider (/v1/responses)"
         );
         assert_eq!(direct.model_id(), "gpt-6.2-astra");
+
+        for official_url in ["https://api.openai.com/v1", "https://api.openai.com/v1/"] {
+            let explicit = (entry.create)(CreateParams {
+                api_key: Some("sk-test-key".to_string()),
+                model: Some("gpt-6.2-astra".to_string()),
+                base_url: Some(official_url.to_string()),
+                model_hints: None,
+                llm_timeout_secs: None,
+                llm_connect_timeout_secs: None,
+            })
+            .expect("create explicit official openai provider for gpt-6.2-astra");
+            assert_eq!(
+                explicit.api_style(),
+                Some(ApiStyle::OpenAiResponses),
+                "explicit official OpenAI base_url ({official_url}) must still route gpt-6* to /v1/responses"
+            );
+        }
+
+        let proxy = (entry.create)(CreateParams {
+            api_key: Some("sk-test-key".to_string()),
+            model: Some("gpt-6.2-astra".to_string()),
+            base_url: Some("https://proxy.example.com/v1".to_string()),
+            model_hints: None,
+            llm_timeout_secs: None,
+            llm_connect_timeout_secs: None,
+        })
+        .expect("create custom proxy provider for gpt-6.2-astra");
+        assert_ne!(
+            proxy.api_style(),
+            Some(ApiStyle::OpenAiResponses),
+            "custom proxy base_url must stay on OpenAI-compatible Chat Completions"
+        );
     }
 }

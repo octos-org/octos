@@ -4247,6 +4247,40 @@ pub(super) async fn close_authorized_peer(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Purge-mode close: writes the durable close marker, cancels queued
+/// `peer_send_input` continuations, resolves open goal escalations, resets
+/// fleet synthesis, evicts the live wire, releases the build-cache slot, and
+/// emits `peer/closed` — while leaving host-call failure (`peer_purged`),
+/// root-turn stop/wait (`interrupted`), and directory removal to `peer/purge`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn close_authorized_peer_for_purge(
+    server_runtime: &ServerRuntime,
+    peers_root: &Path,
+    peer_dir: &Path,
+    slug: &str,
+    origin_session: &str,
+    profile_id: &str,
+    contracts: &UiProtocolContractStores,
+    emit_closed: &(dyn Fn(PeerClosedEvent) + Sync),
+    emit_cancelled: &(dyn Fn(UiNotification) + Sync),
+) -> Result<(), String> {
+    close_authorized_peer_inner(
+        server_runtime,
+        peers_root,
+        peer_dir,
+        slug,
+        origin_session,
+        profile_id,
+        contracts,
+        emit_closed,
+        emit_cancelled,
+        PEER_CLOSE_ABORT_TIMEOUT,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn close_authorized_peer_with_abort_timeout(
     server_runtime: &ServerRuntime,
     peers_root: &Path,
@@ -4258,6 +4292,36 @@ pub(super) async fn close_authorized_peer_with_abort_timeout(
     emit_closed: &(dyn Fn(PeerClosedEvent) + Sync),
     emit_cancelled: &(dyn Fn(UiNotification) + Sync),
     abort_timeout: Duration,
+) -> Result<(), String> {
+    close_authorized_peer_inner(
+        server_runtime,
+        peers_root,
+        peer_dir,
+        slug,
+        origin_session,
+        profile_id,
+        contracts,
+        emit_closed,
+        emit_cancelled,
+        abort_timeout,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn close_authorized_peer_inner(
+    server_runtime: &ServerRuntime,
+    peers_root: &Path,
+    peer_dir: &Path,
+    slug: &str,
+    origin_session: &str,
+    profile_id: &str,
+    contracts: &UiProtocolContractStores,
+    emit_closed: &(dyn Fn(PeerClosedEvent) + Sync),
+    emit_cancelled: &(dyn Fn(UiNotification) + Sync),
+    abort_timeout: Duration,
+    stop_turn_and_reclaim: bool,
 ) -> Result<(), String> {
     // Durable close marker FIRST, written atomically (same helper as the
     // brief / originator / result files). The body records the closing
@@ -4298,45 +4362,47 @@ pub(super) async fn close_authorized_peer_with_abort_timeout(
     // the durable marker (which already refuses any new park, #1842(b), and any
     // new autonomous kickoff admission) and before the wire eviction (which
     // removes the slug→session mapping both resolve through).
-    let turn_stopped = interrupt_closed_peer_turn(
-        &server_runtime.active_turns,
-        profile_id,
-        slug,
-        abort_timeout,
-        || {
-            cancel_peer_pending_on_close(contracts, profile_id, slug, emit_cancelled);
-        },
-    )
-    .await;
-    // The fence branch lives in the peer's own clone, so pull it into the
-    // workspace repo now that the peer is stopped — otherwise its work is
-    // invisible from the workspace and looks like it never happened.
-    // Reclaim the peer's standalone `wt/` clone ONLY when the peer turn has
-    // stopped, collection succeeded, and the worktree is clean so uncommitted
-    // or unfetched commits are never permanently destroyed and a wedged live
-    // turn never loses its working directory out from under it.
-    if turn_stopped {
-        let peer_dir_for_reclaim = peer_dir.to_path_buf();
-        let slug_for_reclaim = slug.to_owned();
-        if let Err(err) = tokio::task::spawn_blocking(move || {
-            if collect_peer_branch(&peer_dir_for_reclaim, &slug_for_reclaim) {
-                crate::peers::remove_peer_clone_checkout(&peer_dir_for_reclaim);
+    if stop_turn_and_reclaim {
+        let turn_stopped = interrupt_closed_peer_turn(
+            &server_runtime.active_turns,
+            profile_id,
+            slug,
+            abort_timeout,
+            || {
+                cancel_peer_pending_on_close(contracts, profile_id, slug, emit_cancelled);
+            },
+        )
+        .await;
+        // The fence branch lives in the peer's own clone, so pull it into the
+        // workspace repo now that the peer is stopped — otherwise its work is
+        // invisible from the workspace and looks like it never happened.
+        // Reclaim the peer's standalone `wt/` clone ONLY when the peer turn has
+        // stopped, collection succeeded, and the worktree is clean so uncommitted
+        // or unfetched commits are never permanently destroyed and a wedged live
+        // turn never loses its working directory out from under it.
+        if turn_stopped {
+            let peer_dir_for_reclaim = peer_dir.to_path_buf();
+            let slug_for_reclaim = slug.to_owned();
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                if collect_peer_branch(&peer_dir_for_reclaim, &slug_for_reclaim) {
+                    crate::peers::remove_peer_clone_checkout(&peer_dir_for_reclaim);
+                }
+            })
+            .await
+            {
+                tracing::warn!(
+                    slug = %slug,
+                    error = %err,
+                    "peer_close join error while collecting/reclaiming peer wt/ clone"
+                );
             }
-        })
-        .await
-        {
+        } else {
             tracing::warn!(
                 slug = %slug,
-                error = %err,
-                "peer_close join error while collecting/reclaiming peer wt/ clone"
+                timeout_ms = abort_timeout.as_millis() as u64,
+                "peer_close timed out waiting for peer turn abort; retaining wt/ clone"
             );
         }
-    } else {
-        tracing::warn!(
-            slug = %slug,
-            timeout_ms = abort_timeout.as_millis() as u64,
-            "peer_close timed out waiting for peer turn abort; retaining wt/ clone"
-        );
     }
     // #1967 — the cancel above released the live oneshot, but the
     // escalation row written at park time

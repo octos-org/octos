@@ -1344,3 +1344,81 @@ async fn polish_autonomous_peer_kickoff_refuses_admission_after_close_marker() {
     assert_eq!(open_outcome, AutonomousPeerAdmission::Admitted);
     assert!(active_turns.lock().await.contains_key(&peer_session));
 }
+
+#[tokio::test]
+async fn polish_peer_purge_close_leaves_active_turn_for_purge_to_stop_and_report() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let peers_root = tmp.path().join("data").join("peers");
+    let profile_id = "polish-peer-purge-order-profile";
+    let slug = "polish-purge-order";
+    let peer_dir = peers_root.join(slug);
+    std::fs::create_dir_all(&peer_dir).expect("mkdir peer");
+    std::fs::write(peer_dir.join("brief.md"), "brief").expect("write brief");
+
+    let peer_session =
+        SessionKey::with_profile_topic(profile_id, "api", "origin-purge", &format!("peer-{slug}"));
+    peer_wire_registry().register(peer_wire_key(profile_id, slug), peer_session.clone());
+
+    let runtime = ServerRuntime::new();
+    let (interrupt_tx, mut interrupt_rx) = mpsc::channel::<()>(1);
+    let turn_cancel = tokio_util::sync::CancellationToken::new();
+    let dummy = tokio::spawn(std::future::pending::<()>());
+    runtime.active_turns.lock().await.insert(
+        peer_session.clone(),
+        ActiveTurn {
+            dispatched_prompt: None,
+            turn_id: TurnId::new(),
+            profile_id: profile_id.to_string(),
+            state: Arc::new(TokioMutex::new(TurnState::Active)),
+            interrupt_tx: Arc::new(TokioMutex::new(Some(interrupt_tx))),
+            steer: None,
+            abort: dummy.abort_handle(),
+            turn_cancel: turn_cancel.clone(),
+            owner: None,
+        },
+    );
+
+    let closed_emitted = AtomicBool::new(false);
+    close_authorized_peer_for_purge(
+        &runtime,
+        &peers_root,
+        &peer_dir,
+        slug,
+        "origin-purge",
+        profile_id,
+        &runtime.contracts,
+        &|_| {
+            closed_emitted.store(true, Ordering::SeqCst);
+        },
+        &|_| {},
+    )
+    .await
+    .expect("close_authorized_peer_for_purge succeeds");
+
+    assert!(
+        peer_dir.join("closed").exists(),
+        "durable close marker written"
+    );
+    assert!(closed_emitted.load(Ordering::SeqCst), "peer/closed emitted");
+    assert!(
+        peer_wire_registry()
+            .resolve(&peer_wire_key(profile_id, slug))
+            .is_none(),
+        "live wire evicted"
+    );
+    assert!(
+        !turn_cancel.is_cancelled() && interrupt_rx.try_recv().is_err(),
+        "purge-mode close must NOT prematurely interrupt the active root turn before host tool calls fail with peer_purged"
+    );
+    assert!(
+        runtime
+            .active_turns
+            .lock()
+            .await
+            .contains_key(&peer_session),
+        "active root turn stays registered so peer/purge step 3 stops it and records it in interrupted"
+    );
+    dummy.abort();
+}
