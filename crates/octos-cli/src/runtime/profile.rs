@@ -1709,15 +1709,7 @@ impl ProfileRuntime {
                     chrono::Utc::now().timestamp_millis() > scheduled.saturating_add(60_000)
                 });
                 crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                    .enqueue_cron_fire_continuation(
-                        &session,
-                        &self.profile_id,
-                        &job.id,
-                        scheduled_fire_at_ms,
-                        run_id,
-                        &job.payload.message,
-                        late,
-                    )
+                    .enqueue_cron_fire_continuation(&session, &self.profile_id, job, run_id, late)
                     .map_err(|error| {
                         tracing::warn!(%error, job_id = %job.id, "cron queue write failed");
                         "continuation_store_unavailable".to_owned()
