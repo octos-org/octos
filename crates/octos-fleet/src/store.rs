@@ -559,73 +559,77 @@ impl FleetKernelStore {
     ) -> Result<Vec<String>> {
         ensure_key_safe(&[fleet_id])?;
         let fleet_id = fleet_id.to_string();
-        self.with_db("resolve_and_collect_ready", move |db| -> Result<Vec<String>> {
-            let wtx = db.begin_write()?;
-            let mut ready = Vec::new();
-            {
-                let fleets = wtx.open_table(FLEETS)?;
-                let mut children = wtx.open_table(FLEET_CHILDREN)?;
-
-                // #1973 fix-round — terminal-fleet fence: a cancelled fleet has
-                // no launchable set — no promotions, empty result. Missing/
-                // newer-schema/mismatched fleet rows count as not-live; a real
-                // decode error still propagates.
-                let fleet_live = match fleets
-                    .get(fleet_id.as_str())?
-                    .map(|g| g.value().to_string())
+        self.with_db(
+            "resolve_and_collect_ready",
+            move |db| -> Result<Vec<String>> {
+                let wtx = db.begin_write()?;
+                let mut ready = Vec::new();
                 {
-                    Some(fj) => decode_row::<FleetRecord>(&fj)?
-                        .is_some_and(|fleet| fleet.fleet_id == fleet_id && fleet_is_live(&fleet)),
-                    None => false,
-                };
-                if !fleet_live {
-                    return Ok(Vec::new());
-                }
+                    let fleets = wtx.open_table(FLEETS)?;
+                    let mut children = wtx.open_table(FLEET_CHILDREN)?;
 
-                // Collect this fleet's children (owned, identity-checked) so
-                // the iterator's borrow is released before we mutate.
-                let recs: Vec<FleetChildRecord> = {
-                    let mut out = Vec::new();
-                    for item in children.iter()? {
-                        let (k, v) = item?;
-                        if let Some(rec) = decode_row::<FleetChildRecord>(v.value())? {
-                            if rec.fleet_id == fleet_id
-                                && child_key(&rec.fleet_id, &rec.child_id) == k.value()
-                            {
-                                out.push(rec);
+                    // #1973 fix-round — terminal-fleet fence: a cancelled fleet has
+                    // no launchable set — no promotions, empty result. Missing/
+                    // newer-schema/mismatched fleet rows count as not-live; a real
+                    // decode error still propagates.
+                    let fleet_live = match fleets
+                        .get(fleet_id.as_str())?
+                        .map(|g| g.value().to_string())
+                    {
+                        Some(fj) => decode_row::<FleetRecord>(&fj)?.is_some_and(|fleet| {
+                            fleet.fleet_id == fleet_id && fleet_is_live(&fleet)
+                        }),
+                        None => false,
+                    };
+                    if !fleet_live {
+                        return Ok(Vec::new());
+                    }
+
+                    // Collect this fleet's children (owned, identity-checked) so
+                    // the iterator's borrow is released before we mutate.
+                    let recs: Vec<FleetChildRecord> = {
+                        let mut out = Vec::new();
+                        for item in children.iter()? {
+                            let (k, v) = item?;
+                            if let Some(rec) = decode_row::<FleetChildRecord>(v.value())? {
+                                if rec.fleet_id == fleet_id
+                                    && child_key(&rec.fleet_id, &rec.child_id) == k.value()
+                                {
+                                    out.push(rec);
+                                }
                             }
                         }
-                    }
-                    out
-                };
+                        out
+                    };
 
-                // Succeeded set from this single consistent read (promotion
-                // to `Ready` never adds to it, so one pass suffices).
-                let succeeded: HashSet<String> = recs
-                    .iter()
-                    .filter(|c| c.status == ChildStatus::Succeeded)
-                    .map(|c| c.child_id.clone())
-                    .collect();
+                    // Succeeded set from this single consistent read (promotion
+                    // to `Ready` never adds to it, so one pass suffices).
+                    let succeeded: HashSet<String> = recs
+                        .iter()
+                        .filter(|c| c.status == ChildStatus::Succeeded)
+                        .map(|c| c.child_id.clone())
+                        .collect();
 
-                for mut c in recs {
-                    if c.status == ChildStatus::Planned
-                        && c.current_attempt_id.is_none()
-                        && c.deps.iter().all(|d| succeeded.contains(d))
-                    {
-                        c.status = ChildStatus::Ready;
-                        c.updated_at_ms = now_ms;
-                        let ckey = child_key(&fleet_id, &c.child_id);
-                        children.insert(ckey.as_str(), serde_json::to_string(&c)?.as_str())?;
-                    }
-                    if c.status == ChildStatus::Ready && c.current_attempt_id.is_none() {
-                        ready.push(c.child_id.clone());
+                    for mut c in recs {
+                        if c.status == ChildStatus::Planned
+                            && c.current_attempt_id.is_none()
+                            && c.deps.iter().all(|d| succeeded.contains(d))
+                        {
+                            c.status = ChildStatus::Ready;
+                            c.updated_at_ms = now_ms;
+                            let ckey = child_key(&fleet_id, &c.child_id);
+                            children.insert(ckey.as_str(), serde_json::to_string(&c)?.as_str())?;
+                        }
+                        if c.status == ChildStatus::Ready && c.current_attempt_id.is_none() {
+                            ready.push(c.child_id.clone());
+                        }
                     }
                 }
-            }
-            wtx.commit()?;
-            ready.sort();
-            Ok(ready)
-        })
+                wtx.commit()?;
+                ready.sort();
+                Ok(ready)
+            },
+        )
         .await
     }
 
@@ -651,23 +655,26 @@ impl FleetKernelStore {
     pub async fn fleets_with_ready_children(&self, now_ms: u64) -> Result<Vec<FleetRecord>> {
         // Phase 1 (one io_gate acquisition): snapshot the live fleet records.
         let candidates: Vec<FleetRecord> = {
-            self.with_db("fleets_with_ready_children", move |db| -> Result<Vec<FleetRecord>> {
-                let rtx = db.begin_read()?;
-                let table = rtx.open_table(FLEETS)?;
-                let mut out = Vec::new();
-                for item in table.iter()? {
-                    let (k, v) = item?;
-                    if let Some(rec) = decode_row::<FleetRecord>(v.value())? {
-                        // Identity check (defense in depth, mirrors get_fleet):
-                        // the row must own the key it lives under. Filter to the
-                        // two live states — terminal fleets never re-dispatch.
-                        if rec.fleet_id == k.value() && fleet_is_live(&rec) {
-                            out.push(rec);
+            self.with_db(
+                "fleets_with_ready_children",
+                move |db| -> Result<Vec<FleetRecord>> {
+                    let rtx = db.begin_read()?;
+                    let table = rtx.open_table(FLEETS)?;
+                    let mut out = Vec::new();
+                    for item in table.iter()? {
+                        let (k, v) = item?;
+                        if let Some(rec) = decode_row::<FleetRecord>(v.value())? {
+                            // Identity check (defense in depth, mirrors get_fleet):
+                            // the row must own the key it lives under. Filter to the
+                            // two live states — terminal fleets never re-dispatch.
+                            if rec.fleet_id == k.value() && fleet_is_live(&rec) {
+                                out.push(rec);
+                            }
                         }
                     }
-                }
-                Ok(out)
-            })
+                    Ok(out)
+                },
+            )
             .await?
         };
 
@@ -1790,143 +1797,150 @@ impl FleetKernelStore {
         let fleet_id = fleet_id.to_string();
         let child_id = child_id.to_string();
         let reason = reason.to_string();
-        self.with_db("deny_escalation", move |db| -> Result<DenyEscalationOutcome> {
-            // A no-op deny changed nothing, so the fleet's completability is
-            // untouched (`false`).
-            let superseded = DenyEscalationOutcome {
-                settled: CompleteOutcome::Superseded,
-                fleet_un_completable: false,
-            };
-            let wtx = db.begin_write()?;
-            let outcome = {
-                let fleets = wtx.open_table(FLEETS)?;
-                let mut children = wtx.open_table(FLEET_CHILDREN)?;
-                let mut plans = wtx.open_table(PLANS)?;
-                let mut outbox = wtx.open_table(OUTBOX)?;
-
-                // #1973 fix-round — terminal-fleet fence: a deny on a fleet
-                // `goal_clear` cancelled must not flip its Blocked child to
-                // Failed, bump the plan, or append a ChildDone wake. Same
-                // no-op shape as a not-Blocked deny.
-                let fleet_live = match fleets
-                    .get(fleet_id.as_str())?
-                    .map(|g| g.value().to_string())
-                {
-                    Some(fj) => decode_row::<FleetRecord>(&fj)?
-                        .is_some_and(|fleet| fleet.fleet_id == fleet_id && fleet_is_live(&fleet)),
-                    None => false,
+        self.with_db(
+            "deny_escalation",
+            move |db| -> Result<DenyEscalationOutcome> {
+                // A no-op deny changed nothing, so the fleet's completability is
+                // untouched (`false`).
+                let superseded = DenyEscalationOutcome {
+                    settled: CompleteOutcome::Superseded,
+                    fleet_un_completable: false,
                 };
-                if !fleet_live {
-                    return Ok(superseded);
-                }
+                let wtx = db.begin_write()?;
+                let outcome = {
+                    let fleets = wtx.open_table(FLEETS)?;
+                    let mut children = wtx.open_table(FLEET_CHILDREN)?;
+                    let mut plans = wtx.open_table(PLANS)?;
+                    let mut outbox = wtx.open_table(OUTBOX)?;
 
-                let ckey = child_key(&fleet_id, &child_id);
-                let Some(cj) = children.get(ckey.as_str())?.map(|g| g.value().to_string()) else {
-                    return Ok(superseded);
-                };
-                let Some(mut child) = decode_row::<FleetChildRecord>(&cj)? else {
-                    return Ok(superseded);
-                };
-                // Only a Blocked child can be denied (identity-checked, P1-4).
-                if child.fleet_id != fleet_id
-                    || child.child_id != child_id
-                    || child.status != ChildStatus::Blocked
-                {
-                    return Ok(superseded);
-                }
-                child.status = ChildStatus::Failed;
-                child.outcome = Some(AcceptanceVerdict::Rejected {
-                    reason: format!("escalation denied: {reason}"),
-                });
-                child.pending_escalation = None;
-                child.current_attempt_id = None;
-                child.updated_at_ms = now_ms;
-                children.insert(ckey.as_str(), serde_json::to_string(&child)?.as_str())?;
+                    // #1973 fix-round — terminal-fleet fence: a deny on a fleet
+                    // `goal_clear` cancelled must not flip its Blocked child to
+                    // Failed, bump the plan, or append a ChildDone wake. Same
+                    // no-op shape as a not-Blocked deny.
+                    let fleet_live = match fleets
+                        .get(fleet_id.as_str())?
+                        .map(|g| g.value().to_string())
+                    {
+                        Some(fj) => decode_row::<FleetRecord>(&fj)?.is_some_and(|fleet| {
+                            fleet.fleet_id == fleet_id && fleet_is_live(&fleet)
+                        }),
+                        None => false,
+                    };
+                    if !fleet_live {
+                        return Ok(superseded);
+                    }
 
-                // PR B (codex round-2) — BUMP the plan revision so a concurrent
-                // `set_task_grant` that read this child `Blocked` at revision N
-                // fails its revision CAS: the grant and the deny cannot both
-                // commit, so a denied capability can never be applied. (The
-                // grant's in-txn `Blocked` CAS is the belt; this bump is the
-                // suspenders — whichever commits first, the other is refused.)
-                // A missing plan row is a corruption we do not silently create.
-                // Materialize the read into an owned String FIRST so no access
-                // guard borrows `plans` across the later `insert`.
-                //
-                // PR B (codex round-4, defect 2) — the SAME plan drives the
-                // completability computation below (its task list is the ground
-                // truth for "can this fleet still reach all-Succeeded?").
-                let pj = plans.get(fleet_id.as_str())?.map(|g| g.value().to_string());
-                let mut fleet_un_completable = false;
-                if let Some(pj) = pj {
-                    if let Some(mut plan) = decode_row::<DurablePlan>(&pj)? {
-                        if plan.fleet_id == fleet_id {
-                            plan.revision = plan.revision.checked_add(1).ok_or_else(|| {
-                                eyre::eyre!("revision overflow denying escalation for {fleet_id}")
-                            })?;
-                            plan.schema_version = SCHEMA_VERSION;
-                            plans.insert(
-                                fleet_id.as_str(),
-                                serde_json::to_string(&plan)?.as_str(),
-                            )?;
+                    let ckey = child_key(&fleet_id, &child_id);
+                    let Some(cj) = children.get(ckey.as_str())?.map(|g| g.value().to_string())
+                    else {
+                        return Ok(superseded);
+                    };
+                    let Some(mut child) = decode_row::<FleetChildRecord>(&cj)? else {
+                        return Ok(superseded);
+                    };
+                    // Only a Blocked child can be denied (identity-checked, P1-4).
+                    if child.fleet_id != fleet_id
+                        || child.child_id != child_id
+                        || child.status != ChildStatus::Blocked
+                    {
+                        return Ok(superseded);
+                    }
+                    child.status = ChildStatus::Failed;
+                    child.outcome = Some(AcceptanceVerdict::Rejected {
+                        reason: format!("escalation denied: {reason}"),
+                    });
+                    child.pending_escalation = None;
+                    child.current_attempt_id = None;
+                    child.updated_at_ms = now_ms;
+                    children.insert(ckey.as_str(), serde_json::to_string(&child)?.as_str())?;
 
-                            // Completability, computed on the durable POST-deny
-                            // child states — mirrors the goal snapshot's rule
-                            // (`!all-Succeeded && any-Failed`). The just-denied
-                            // child is `Failed` (already written), so this is
-                            // always `true` here; computing it over the real plan
-                            // (rather than assuming) keeps it faithful if the plan
-                            // shape changes. The denied child is read from the
-                            // local `child` (avoids a redundant re-decode); the
-                            // rest are read back (owned String first, so no access
-                            // guard borrows `children` across iterations).
-                            let mut all_succeeded = true;
-                            let mut any_failed = false;
-                            for task in &plan.tasks {
-                                let status = if task.task_id == child_id {
-                                    child.status
-                                } else {
-                                    let tkey = child_key(&fleet_id, &task.task_id);
-                                    match children
-                                        .get(tkey.as_str())?
-                                        .map(|g| g.value().to_string())
-                                    {
-                                        Some(j) => decode_row::<FleetChildRecord>(&j)?
-                                            .map(|c| c.status)
-                                            .unwrap_or(ChildStatus::Planned),
-                                        None => ChildStatus::Planned,
+                    // PR B (codex round-2) — BUMP the plan revision so a concurrent
+                    // `set_task_grant` that read this child `Blocked` at revision N
+                    // fails its revision CAS: the grant and the deny cannot both
+                    // commit, so a denied capability can never be applied. (The
+                    // grant's in-txn `Blocked` CAS is the belt; this bump is the
+                    // suspenders — whichever commits first, the other is refused.)
+                    // A missing plan row is a corruption we do not silently create.
+                    // Materialize the read into an owned String FIRST so no access
+                    // guard borrows `plans` across the later `insert`.
+                    //
+                    // PR B (codex round-4, defect 2) — the SAME plan drives the
+                    // completability computation below (its task list is the ground
+                    // truth for "can this fleet still reach all-Succeeded?").
+                    let pj = plans.get(fleet_id.as_str())?.map(|g| g.value().to_string());
+                    let mut fleet_un_completable = false;
+                    if let Some(pj) = pj {
+                        if let Some(mut plan) = decode_row::<DurablePlan>(&pj)? {
+                            if plan.fleet_id == fleet_id {
+                                plan.revision = plan.revision.checked_add(1).ok_or_else(|| {
+                                    eyre::eyre!(
+                                        "revision overflow denying escalation for {fleet_id}"
+                                    )
+                                })?;
+                                plan.schema_version = SCHEMA_VERSION;
+                                plans.insert(
+                                    fleet_id.as_str(),
+                                    serde_json::to_string(&plan)?.as_str(),
+                                )?;
+
+                                // Completability, computed on the durable POST-deny
+                                // child states — mirrors the goal snapshot's rule
+                                // (`!all-Succeeded && any-Failed`). The just-denied
+                                // child is `Failed` (already written), so this is
+                                // always `true` here; computing it over the real plan
+                                // (rather than assuming) keeps it faithful if the plan
+                                // shape changes. The denied child is read from the
+                                // local `child` (avoids a redundant re-decode); the
+                                // rest are read back (owned String first, so no access
+                                // guard borrows `children` across iterations).
+                                let mut all_succeeded = true;
+                                let mut any_failed = false;
+                                for task in &plan.tasks {
+                                    let status = if task.task_id == child_id {
+                                        child.status
+                                    } else {
+                                        let tkey = child_key(&fleet_id, &task.task_id);
+                                        match children
+                                            .get(tkey.as_str())?
+                                            .map(|g| g.value().to_string())
+                                        {
+                                            Some(j) => decode_row::<FleetChildRecord>(&j)?
+                                                .map(|c| c.status)
+                                                .unwrap_or(ChildStatus::Planned),
+                                            None => ChildStatus::Planned,
+                                        }
+                                    };
+                                    if status != ChildStatus::Succeeded {
+                                        all_succeeded = false;
                                     }
-                                };
-                                if status != ChildStatus::Succeeded {
-                                    all_succeeded = false;
+                                    if status == ChildStatus::Failed {
+                                        any_failed = true;
+                                    }
                                 }
-                                if status == ChildStatus::Failed {
-                                    any_failed = true;
-                                }
+                                fleet_un_completable = !all_succeeded && any_failed;
                             }
-                            fleet_un_completable = !all_succeeded && any_failed;
                         }
                     }
-                }
 
-                // PR B (codex round-2) — EMIT the same ChildDone wake the
-                // completion/escalation paths do, so the keeper is woken to
-                // re-evaluate a denied task (its goal reaches a terminal state
-                // instead of staying perpetually active on the now-Failed child).
-                append_outbox(
-                    &mut outbox,
-                    outbox_event(FleetEventKind::ChildDone, &fleet_id, Some(&child_id), None),
-                )?;
-                DenyEscalationOutcome {
-                    settled: CompleteOutcome::Completed,
-                    fleet_un_completable,
+                    // PR B (codex round-2) — EMIT the same ChildDone wake the
+                    // completion/escalation paths do, so the keeper is woken to
+                    // re-evaluate a denied task (its goal reaches a terminal state
+                    // instead of staying perpetually active on the now-Failed child).
+                    append_outbox(
+                        &mut outbox,
+                        outbox_event(FleetEventKind::ChildDone, &fleet_id, Some(&child_id), None),
+                    )?;
+                    DenyEscalationOutcome {
+                        settled: CompleteOutcome::Completed,
+                        fleet_un_completable,
+                    }
+                };
+                if matches!(outcome.settled, CompleteOutcome::Completed) {
+                    wtx.commit()?;
                 }
-            };
-            if matches!(outcome.settled, CompleteOutcome::Completed) {
-                wtx.commit()?;
-            }
-            Ok(outcome)
-        })
+                Ok(outcome)
+            },
+        )
         .await
     }
 
@@ -2092,55 +2106,59 @@ impl FleetKernelStore {
     pub async fn load_snapshot(&self, fleet_id: &str) -> Result<Option<FleetSnapshot>> {
         ensure_key_safe(&[fleet_id])?;
         let fleet_id = fleet_id.to_string();
-        self.with_db("load_snapshot", move |db| -> Result<Option<FleetSnapshot>> {
-            let rtx = db.begin_read()?;
+        self.with_db(
+            "load_snapshot",
+            move |db| -> Result<Option<FleetSnapshot>> {
+                let rtx = db.begin_read()?;
 
-            // Fleet — the anchor. Absent → no snapshot.
-            let fj = {
-                let fleets = rtx.open_table(FLEETS)?;
-                fleets
-                    .get(fleet_id.as_str())?
-                    .map(|g| g.value().to_string())
-            };
-            let Some(fj) = fj else {
-                return Ok(None);
-            };
-            let Some(fleet) = decode_row::<FleetRecord>(&fj)?.filter(|r| r.fleet_id == fleet_id)
-            else {
-                return Ok(None);
-            };
+                // Fleet — the anchor. Absent → no snapshot.
+                let fj = {
+                    let fleets = rtx.open_table(FLEETS)?;
+                    fleets
+                        .get(fleet_id.as_str())?
+                        .map(|g| g.value().to_string())
+                };
+                let Some(fj) = fj else {
+                    return Ok(None);
+                };
+                let Some(fleet) =
+                    decode_row::<FleetRecord>(&fj)?.filter(|r| r.fleet_id == fleet_id)
+                else {
+                    return Ok(None);
+                };
 
-            // Plan (optional) — same read txn.
-            let pj = {
-                let plans = rtx.open_table(PLANS)?;
-                plans.get(fleet_id.as_str())?.map(|g| g.value().to_string())
-            };
-            let plan = match pj {
-                Some(pj) => decode_row::<DurablePlan>(&pj)?.filter(|p| p.fleet_id == fleet_id),
-                None => None,
-            };
+                // Plan (optional) — same read txn.
+                let pj = {
+                    let plans = rtx.open_table(PLANS)?;
+                    plans.get(fleet_id.as_str())?.map(|g| g.value().to_string())
+                };
+                let plan = match pj {
+                    Some(pj) => decode_row::<DurablePlan>(&pj)?.filter(|p| p.fleet_id == fleet_id),
+                    None => None,
+                };
 
-            // Children — same read txn.
-            let mut children = Vec::new();
-            {
-                let table = rtx.open_table(FLEET_CHILDREN)?;
-                for item in table.iter()? {
-                    let (_, v) = item?;
-                    if let Some(rec) = decode_row::<FleetChildRecord>(v.value())? {
-                        if rec.fleet_id == fleet_id {
-                            children.push(rec);
+                // Children — same read txn.
+                let mut children = Vec::new();
+                {
+                    let table = rtx.open_table(FLEET_CHILDREN)?;
+                    for item in table.iter()? {
+                        let (_, v) = item?;
+                        if let Some(rec) = decode_row::<FleetChildRecord>(v.value())? {
+                            if rec.fleet_id == fleet_id {
+                                children.push(rec);
+                            }
                         }
                     }
                 }
-            }
-            children.sort_by(|a, b| a.child_id.cmp(&b.child_id));
+                children.sort_by(|a, b| a.child_id.cmp(&b.child_id));
 
-            Ok(Some(FleetSnapshot {
-                fleet,
-                plan,
-                children,
-            }))
-        })
+                Ok(Some(FleetSnapshot {
+                    fleet,
+                    plan,
+                    children,
+                }))
+            },
+        )
         .await
     }
 
@@ -2185,21 +2203,24 @@ impl FleetKernelStore {
     pub(crate) async fn list_children(&self, fleet_id: &str) -> Result<Vec<FleetChildRecord>> {
         ensure_key_safe(&[fleet_id])?;
         let fleet_id = fleet_id.to_string();
-        self.with_db("list_children", move |db| -> Result<Vec<FleetChildRecord>> {
-            let rtx = db.begin_read()?;
-            let table = rtx.open_table(FLEET_CHILDREN)?;
-            let mut out = Vec::new();
-            for item in table.iter()? {
-                let (_, v) = item?;
-                if let Some(rec) = decode_row::<FleetChildRecord>(v.value())? {
-                    if rec.fleet_id == fleet_id {
-                        out.push(rec);
+        self.with_db(
+            "list_children",
+            move |db| -> Result<Vec<FleetChildRecord>> {
+                let rtx = db.begin_read()?;
+                let table = rtx.open_table(FLEET_CHILDREN)?;
+                let mut out = Vec::new();
+                for item in table.iter()? {
+                    let (_, v) = item?;
+                    if let Some(rec) = decode_row::<FleetChildRecord>(v.value())? {
+                        if rec.fleet_id == fleet_id {
+                            out.push(rec);
+                        }
                     }
                 }
-            }
-            out.sort_by(|a, b| a.child_id.cmp(&b.child_id));
-            Ok(out)
-        })
+                out.sort_by(|a, b| a.child_id.cmp(&b.child_id));
+                Ok(out)
+            },
+        )
         .await
     }
 
