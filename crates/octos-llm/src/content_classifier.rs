@@ -42,14 +42,6 @@ impl ModelTier {
             ModelTier::Strong => "strong",
         }
     }
-
-    /// Map the tier to the adaptive router's [`ModelType`] capability label.
-    pub fn to_model_type(self) -> ModelType {
-        match self {
-            ModelTier::Cheap => ModelType::Fast,
-            ModelTier::Strong => ModelType::Strong,
-        }
-    }
 }
 
 impl std::fmt::Display for ModelTier {
@@ -116,17 +108,7 @@ pub struct ClassificationDecision {
     pub input_chars: usize,
 }
 
-impl ClassificationDecision {
-    /// Build the stable `routing.decision` harness event payload.
-    pub fn harness_event_payload(&self) -> HarnessRoutingDecisionPayload {
-        HarnessRoutingDecisionPayload {
-            kind: "routing.decision",
-            tier: self.tier.as_str(),
-            reasons: self.reasons.clone(),
-            input_chars: self.input_chars,
-        }
-    }
-}
+impl ClassificationDecision {}
 
 /// Stable serialization shape for the harness `routing.decision` event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

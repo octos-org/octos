@@ -440,13 +440,6 @@ pub fn page(ctx: &Context, cycle: &Value, spec: &Spec, qa: &Value, i: usize) -> 
 }
 
 pub fn validate_responses(signals: &[Value], observations: &Value) -> Result<()> {
-    validate_responses_with_route(signals, observations, false)
-}
-pub fn validate_responses_with_route(
-    signals: &[Value],
-    observations: &Value,
-    independent: bool,
-) -> Result<()> {
     let replies = observations["relation_reviews"].as_array();
     let mut issues = Vec::new();
     for s in signals {
@@ -466,7 +459,7 @@ pub fn validate_responses_with_route(
         let r = matching[0];
         if !matches!(
             r["status"].as_str(),
-            Some("defect" | "intentional" | "unknown" | "visual_acceptance")
+            Some("defect" | "intentional" | "unknown")
         ) || !r["basis"].as_str().is_some_and(|x| !x.trim().is_empty())
         {
             issues.push(format!(
@@ -476,9 +469,6 @@ pub fn validate_responses_with_route(
         }
         if r["status"] == "intentional" && !crate::intent_evidence::supports(s, r) {
             issues.push(format!("{name}: intentional requires a support_id from this signal's intentional_options; current selection is unsupported. If no measured option applies, keep unknown or defect; another anchor/axis or prose alone does not explain this relation."));
-        }
-        if r["status"] == "visual_acceptance" && !independent {
-            issues.push(format!("{name}: visual_acceptance requires the frozen independent reviewer; it is not measured intentional support"));
         }
         if r["status"] == "defect" || r["status"] == "unknown" {
             let check_name = s["check"]

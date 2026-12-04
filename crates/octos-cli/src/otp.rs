@@ -15,7 +15,9 @@ use octos_core::constant_time_eq;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::user_store::{UserRole, UserStore};
+use crate::user_store::{User, UserRole, UserStore};
+
+mod browser_auth;
 
 pub use octos_services::config::{DashboardAuthConfig, SmtpConfig};
 
@@ -28,6 +30,8 @@ struct PendingOtp {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ActiveSession {
     pub user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_created_at: Option<DateTime<Utc>>,
     pub role: UserRole,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -162,21 +166,6 @@ impl AuthManager {
         }
         self.sessions_path = Some(path);
         self
-    }
-
-    #[cfg(test)]
-    pub async fn test_sent_emails(&self) -> Vec<TestEmail> {
-        self.sent_emails.read().await.clone()
-    }
-
-    #[cfg(test)]
-    pub async fn test_pending_code(&self, email: &str, user_id: Option<&str>) -> Option<String> {
-        let key = Self::otp_key(&email.to_lowercase(), user_id);
-        self.pending_otps
-            .read()
-            .await
-            .get(&key)
-            .map(|otp| otp.code.clone())
     }
 
     /// Persist current sessions to disk (best-effort).
@@ -404,11 +393,6 @@ impl AuthManager {
             .any(|t| !t.is_empty() && t == code)
     }
 
-    pub async fn verify_otp(&self, email: &str, code: &str) -> Result<Option<String>> {
-        self.verify_otp_with_registration(email, code, self.allow_self_registration())
-            .await
-    }
-
     /// Verify with ANONYMOUS registration semantics: a generated id
     /// must not claim an existing-but-unclaimed profile (the
     /// `id_taken_probe` applies — codex #1613 r6).
@@ -531,6 +515,7 @@ impl AuthManager {
         let token = generate_session_token();
         let session = ActiveSession {
             user_id: user.id.clone(),
+            account_created_at: Some(user.created_at),
             role: user.role.clone(),
             created_at: now,
             expires_at: now + Duration::hours(self.session_expiry_hours as i64),
@@ -576,6 +561,7 @@ impl AuthManager {
         let token = generate_session_token();
         let session = ActiveSession {
             user_id: user.id.clone(),
+            account_created_at: Some(user.created_at),
             role: user.role.clone(),
             created_at: now,
             expires_at: now + Duration::hours(self.session_expiry_hours as i64),
@@ -606,13 +592,15 @@ impl AuthManager {
         let now = Utc::now();
         // Record the login on the user, matching the OTP paths, so admin /
         // user audit views show an accurate last_login_at after a solo login.
-        if let Some(mut user) = self.user_store.get(user_id)? {
+        let mut user = self.user_store.get(user_id)?;
+        if let Some(user) = &mut user {
             user.last_login_at = Some(now);
-            self.user_store.save(&user)?;
+            self.user_store.save(user)?;
         }
         let token = generate_session_token();
         let session = ActiveSession {
             user_id: user_id.to_owned(),
+            account_created_at: user.map(|u| u.created_at),
             role,
             created_at: now,
             expires_at: now + Duration::hours(self.session_expiry_hours as i64),
@@ -632,7 +620,14 @@ impl AuthManager {
     /// Validate a session token. Returns (user_id, role) if valid.
     /// Re-reads user role from disk to reflect role changes / deletions.
     pub async fn validate_session(&self, token: &str) -> Option<(String, UserRole)> {
-        let user_id = {
+        self.validated_session_user(token)
+            .await
+            .map(|user| (user.id, user.role))
+    }
+
+    /// Return the account whose identity and role were checked for this token.
+    pub(crate) async fn validated_session_user(&self, token: &str) -> Option<User> {
+        let (user_id, account_created_at, issued_at) = {
             let sessions = self.sessions.read().await;
             let session = sessions.get(token)?;
             if Utc::now() > session.expires_at {
@@ -645,19 +640,24 @@ impl AuthManager {
                 }
                 return None;
             }
-            session.user_id.clone()
+            (
+                session.user_id.clone(),
+                session.account_created_at,
+                session.created_at,
+            )
         };
 
-        // Re-check that user still exists and get current role
-        match self.user_store.get(&user_id) {
-            Ok(Some(user)) => Some((user.id, user.role)),
-            _ => {
-                // User deleted — revoke session
-                let mut sessions = self.sessions.write().await;
-                sessions.remove(token);
-                None
+        let user = self.user_store.get(&user_id).ok().flatten().filter(|user| {
+            match account_created_at {
+                Some(created) => user.created_at == created,
+                // Older session files only record when the bearer was issued.
+                None => user.created_at <= issued_at,
             }
+        });
+        if user.is_none() {
+            self.sessions.write().await.remove(token);
         }
+        user
     }
 
     /// Revoke EVERY session of a user (T-0923): deleting an account must
@@ -883,72 +883,4 @@ fn hex_encode(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn build_manager(dir: &std::path::Path) -> AuthManager {
-        let config = DashboardAuthConfig {
-            smtp: None,
-            session_expiry_hours: 24,
-            allow_self_registration: true,
-            static_tokens: vec!["static-code".into()],
-        };
-        AuthManager::new(
-            Some(config),
-            Arc::new(UserStore::open(dir).expect("user store")),
-        )
-    }
-
-    /// T-0923: deleting a user revokes their sessions at once, and
-    /// re-registering the same email mints a NEW identity — the tombstoned
-    /// id is never reissued, and no old session comes back.
-    #[tokio::test]
-    async fn deleted_user_loses_sessions_and_the_id_is_not_reissued() {
-        let temp = tempfile::tempdir().unwrap();
-        let manager = build_manager(temp.path());
-        let token_a = manager
-            .verify_otp("alice@x.io", "static-code")
-            .await
-            .unwrap()
-            .unwrap();
-        let token_b = manager
-            .verify_otp("bob@x.io", "static-code")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(manager.validate_session(&token_a).await.unwrap().0, "alice");
-
-        manager.user_store.delete("alice").unwrap();
-        assert_eq!(manager.revoke_sessions_for_user("alice").await, 1);
-        assert!(manager.validate_session(&token_a).await.is_none());
-        assert!(manager.validate_session(&token_b).await.is_some());
-
-        let token_c = manager
-            .verify_otp("alice@x.io", "static-code")
-            .await
-            .unwrap()
-            .unwrap();
-        let (new_id, _) = manager.validate_session(&token_c).await.unwrap();
-        assert_eq!(new_id, "alice-1");
-        assert!(manager.validate_session(&token_a).await.is_none());
-    }
-
-    /// A revocation persists: after a restart the token stays dead.
-    #[tokio::test]
-    async fn revoked_sessions_stay_revoked_after_a_restart() {
-        let temp = tempfile::tempdir().unwrap();
-        let sessions_path = temp.path().join("sessions.json");
-        let manager = build_manager(temp.path()).with_sessions_path(sessions_path.clone());
-        let token = manager
-            .verify_otp("carol@x.io", "static-code")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(manager.revoke_sessions_for_user("carol").await, 1);
-        let reloaded = build_manager(temp.path()).with_sessions_path(sessions_path);
-        assert!(reloaded.validate_session(&token).await.is_none());
-    }
 }

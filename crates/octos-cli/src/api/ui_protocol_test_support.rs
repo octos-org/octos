@@ -80,7 +80,6 @@ pub(crate) async fn make_m11e_profile_with_llm_and_sandbox(
                 work_dir: data_dir.to_path_buf(),
                 synthesis_config: None,
                 require_signed: false,
-                verified_cache_dir: data_dir.join("verified-cache"),
                 tool_policy: None,
                 context_filter: Vec::new(),
                 host_hooks: Vec::new(),
@@ -160,14 +159,15 @@ pub(crate) async fn delete_session_as_admin(
     state: &Arc<AppState>,
     id: &SessionKey,
 ) -> axum::http::StatusCode {
-    let response = crate::api::handlers::delete_session(
-        State(Arc::clone(state)),
-        HeaderMap::new(),
-        Some(axum::Extension(crate::api::router::AuthIdentity::Admin)),
-        axum::extract::Path(id.to_string()),
+    crate::api::handlers::delete_session(
+        state,
+        &HeaderMap::new(),
+        Some(&AuthIdentity::Admin),
+        &id.0,
+        None,
     )
-    .await;
-    response.status()
+    .await
+    .status()
 }
 
 /// Bootstrapping a profile runtime registers its chats root in the

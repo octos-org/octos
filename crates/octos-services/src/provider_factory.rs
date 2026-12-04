@@ -21,6 +21,54 @@ pub fn create_provider_with_api_type(
     base_url: Option<String>,
     api_type: Option<&str>,
 ) -> Result<Arc<dyn LlmProvider>> {
+    let provider = build_provider(name, config, model, base_url, api_type)?;
+    if let Some((profile, dir)) = config.spend_profile.clone() {
+        let db = octos_store::usage_ledger::PersistentUsageLedger::open_sync(dir)?;
+        let priced = provider.api_style() == Some(octos_llm::ApiStyle::OpenAiChatCompletions)
+            && config
+                .spend_limits
+                .as_ref()
+                .and_then(|limits| limits.model_pricing.get(provider.model_id()))
+                .and_then(|price| price.rates())
+                .is_some();
+        return Ok(Arc::new(
+            octos_llm::middleware::MiddlewareStack::new(provider).with_profile_billing(
+                move |origin, text_only| {
+                    if let Some((id, _)) = &origin {
+                        eyre::ensure!(
+                            id == &profile,
+                            "Model provider belongs to another spend profile"
+                        );
+                    }
+                    db.unmetered_model_call(
+                        &profile,
+                        origin.as_ref().map(|(_, session)| session.as_str()),
+                        priced && text_only,
+                    )
+                    .map(|call| call.map(|start| Box::new(start) as _))
+                },
+            ),
+        ));
+    }
+    if config
+        .spend_limits
+        .as_ref()
+        .is_some_and(|limits| limits.capped())
+    {
+        return Ok(Arc::new(
+            octos_llm::middleware::MiddlewareStack::new(provider).require_turn_billing(),
+        ));
+    }
+    Ok(provider)
+}
+
+fn build_provider(
+    name: &str,
+    config: &Config,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_type: Option<&str>,
+) -> Result<Arc<dyn LlmProvider>> {
     if name == "custom" {
         return create_custom_provider(config, model, base_url, api_type);
     }

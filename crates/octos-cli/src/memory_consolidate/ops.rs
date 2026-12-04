@@ -163,10 +163,9 @@ pub fn parse_model_output(raw: &str) -> Result<ModelOutput, String> {
 
     let mut ops = Vec::with_capacity(parsed.ops.len());
     for (i, value) in parsed.ops.into_iter().enumerate() {
-        let Some(obj) = value.as_object() else {
+        let serde_json::Value::Object(mut obj) = value else {
             return Err(format!("ops[{i}] must be a JSON object"));
         };
-        let mut obj = obj.clone();
         let tag = match obj.remove("op") {
             Some(serde_json::Value::String(s)) => s,
             _ => return Err(format!("ops[{i}] is missing the string 'op' tag")),

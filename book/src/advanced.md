@@ -21,12 +21,6 @@ Tools can be configured at runtime using the `/config` slash command. Settings p
 
 | Tool | Setting | Type | Default | Description |
 |------|---------|------|---------|-------------|
-| `news_digest` | `language` | `"zh"` / `"en"` | `"zh"` | Output language for news digests |
-| `news_digest` | `hn_top_stories` | 5-100 | 30 | Hacker News stories to fetch |
-| `news_digest` | `max_rss_items` | 5-100 | 30 | Items per RSS feed |
-| `news_digest` | `max_deep_fetch_total` | 1-50 | 20 | Total articles to deep-fetch |
-| `news_digest` | `max_source_chars` | 1000-50000 | 12000 | Per-source HTML char limit |
-| `news_digest` | `max_article_chars` | 1000-50000 | 8000 | Per-article content limit |
 | `deep_crawl` | `page_settle_ms` | 500-10000 | 3000 | JS render wait time (ms) |
 | `deep_crawl` | `max_output_chars` | 10000-200000 | 50000 | Output truncation limit |
 | `web_search` | `count` | 1-10 | 5 | Default number of search results |
@@ -41,7 +35,6 @@ Tools can be configured at runtime using the `/config` slash command. Settings p
 /config                              # Show all tool settings
 /config web_search                   # Show web_search settings
 /config set web_search.count 10      # Set default result count to 10
-/config set news_digest.language en  # Switch news digests to English
 /config reset web_search.count       # Reset to default
 ```
 
@@ -488,7 +481,6 @@ Long responses are automatically split into channel-safe chunks before sending:
 |---------|-----------------------|
 | Telegram | 4000 |
 | Discord | 1900 |
-| Slack | 3900 |
 
 Split preference: paragraph boundary > newline > sentence end > space > hard cut. Messages exceeding 50 chunks are truncated with a marker.
 

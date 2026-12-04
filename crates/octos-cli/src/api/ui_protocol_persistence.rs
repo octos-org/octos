@@ -84,6 +84,8 @@ pub(super) async fn persist_send_file_delivery(
     session_id: &SessionKey,
     default_thread_id: &str,
     retention: octos_bus::session_artifacts::ArtifactRetentionPolicy,
+    cron: Option<&octos_bus::CronService>,
+    workspace: Option<&Path>,
     msg: octos_core::OutboundMessage,
 ) -> Option<(Message, usize)> {
     let thread_id = msg
@@ -104,9 +106,6 @@ pub(super) async fn persist_send_file_delivery(
     // admitted folder, and a folder replaced in between would hand over
     // another file's bytes, so a chat, even an unusable one, gets no copies.
     let chat = crate::runtime::chat_workspace::lookup(download_root, session_id);
-    if matches!(chat, Ok(None)) {
-        store_delivered_media_copies(download_root, session_id, &msg.media, retention).await;
-    }
     // Main's send_file path persists through the ACTIVE transcript manager
     // (not the canonical data_dir helper) so reload preserves
     // prompt/delivery/response order; a failure is soft — no wire artifact
@@ -115,6 +114,9 @@ pub(super) async fn persist_send_file_delivery(
         let mut message =
             Message::assistant_with_thread(msg.content, octos_core::ThreadId::new(thread_id));
         message.media = msg.media;
+        if matches!(chat, Ok(None)) {
+            store_delivered_media_copies(download_root, session_id, &mut message, retention).await;
+        }
         let committed_message = message.clone();
         let mut sessions = sessions.lock().await;
         #[cfg(unix)]
@@ -147,13 +149,28 @@ pub(super) async fn persist_send_file_delivery(
             .ok()?;
         Some((committed_message, committed_seq))
     };
-    if is_spawn_complete_companion {
+    let delivered = if is_spawn_complete_companion {
         MESSAGE_PROJECTION_OVERRIDE
             .scope(Some(MessageProjectionOverride::Suppress), persist)
             .await
     } else {
         persist.await
+    };
+    if let Some(cron) = cron
+        && let Some((message, _)) = &delivered
+        && let Some(turn_id) = message.thread_id.as_deref()
+        && let Err(error) = cron.add_run_artifacts(
+            session_id.0.as_str(),
+            turn_id,
+            message
+                .media
+                .iter()
+                .filter_map(|path| cron_artifact_path(workspace, path)),
+        )
+    {
+        warn!(%error, "cannot record delivered cron files");
     }
+    delivered
 }
 
 /// Downloadable files may also come from profile resources, uploads or
@@ -165,14 +182,7 @@ fn editable_delivery_media(root: &Path, media: &[String]) -> bool {
             let path = Path::new(reference);
             path.starts_with(root)
                 && octos_agent::tools::refuse_git_internal_path(path).is_ok()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| {
-                        ["md", "markdown", "csv"]
-                            .iter()
-                            .any(|format| ext.eq_ignore_ascii_case(format))
-                    })
+                && octos_bus::session::delivery::edit_format(path, true).is_some()
         })
 }
 
@@ -240,4 +250,26 @@ pub(super) fn record_appui_context_manager_external_record(
         persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)?;
     }
     Ok(())
+}
+
+fn cron_artifact_path(workspace: Option<&Path>, path: &str) -> Option<String> {
+    let path = Path::new(path);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(workspace?).ok()?
+    } else {
+        path
+    };
+    let segments = relative
+        .components()
+        .map(|part| match part {
+            std::path::Component::Normal(segment) => segment.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let text = segments.join("/");
+    (!text.is_empty()
+        && text.len() <= 256
+        && !text.contains(['\\', ':'])
+        && text.chars().all(|ch| !ch.is_control()))
+    .then_some(text)
 }

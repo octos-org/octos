@@ -6,10 +6,7 @@
 # Usage:
 #   ./scripts/build-local-bundle.sh                    # build + bundle only
 #   ./scripts/build-local-bundle.sh --install          # + run installer
-#   ./scripts/build-local-bundle.sh --skip-dashboard   # skip npm/vite build
-#   ./scripts/build-local-bundle.sh --install-deps     # auto-install Node.js
-#                                                       # for the dashboard build
-#                                                       # (forwarded to install.sh too)
+#   ./scripts/build-local-bundle.sh --install --install-deps  # install missing build/runtime dependencies
 #   ./scripts/build-local-bundle.sh --install --tunnel --tenant-name alice ...
 #
 # Environment (defaults mirror .github/workflows/ci.yml):
@@ -20,12 +17,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-SKIP_DASHBOARD=false
 INSTALL_DEPS=false
 PASSTHRU=()
 for arg in "$@"; do
     case "$arg" in
-        --skip-dashboard) SKIP_DASHBOARD=true ;;
+        --skip-dashboard) ;; # Older callers can still pass this now-obsolete flag.
         --install-deps)   INSTALL_DEPS=true; PASSTHRU+=("$arg") ;;
         *)                PASSTHRU+=("$arg") ;;
     esac
@@ -56,7 +52,7 @@ echo "==> Target: $TRIPLE"
 # only covers runtime deps for release-binary installs; for the
 # build-from-source path we install rustup here when the operator opted
 # in via --install-deps. Otherwise, fail fast with a clear hint instead
-# of letting milestone-ci.sh die on `cargo: command not found`.
+# of letting the build die on `cargo: command not found`.
 ensure_cargo() {
     # rustup installs to ~/.cargo/bin which may not be on PATH yet for
     # this shell (e.g. fresh install). Try to source the env script too.
@@ -86,28 +82,13 @@ ensure_cargo() {
 }
 ensure_cargo || exit 1
 
-# ── Dashboard (embedded SPA — must be built before cargo, since ─────
-#    rust_embed bakes crates/octos-cli/static/admin/ into the binary) ─
-if [ "$SKIP_DASHBOARD" = true ]; then
-    echo "==> Skipping dashboard build (--skip-dashboard)"
-else
-    DASHBOARD_ARGS=()
-    [ "$INSTALL_DEPS" = true ] && DASHBOARD_ARGS+=(--install-deps)
-    ./scripts/build-dashboard.sh "${DASHBOARD_ARGS[@]}"
-
-    # octos-web SPA (embedded same-origin at /app — also baked in by rust_embed,
-    # so it must be built before cargo). Best-effort: skip with a warning if the
-    # submodule isn't checked out, so a bundle still builds (the binary serves a
-    # 503 "web_bundle_missing" at /app until octos-web is built).
-    if [ -f octos-web/package.json ] || git submodule update --init octos-web 2>/dev/null; then
-        bash scripts/build-web-app.sh
-    else
-        echo "==> Skipping octos-web build (submodule not available); /app will 503 until built"
-    fi
-fi
-
-# ── Build (delegates to milestone-ci.sh release-bundle) ──────────────
-./scripts/milestone-ci.sh release-bundle
+# ── Build ─────────────────────────────────────────────────────────────
+FEATURES="${FEATURES:-api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3}"
+SKILL_CRATES="${SKILL_CRATES:--p deep-search -p deep-crawl -p voice -p weather -p office -p smart-home}"
+cargo build --release -p octos-cli --features "$FEATURES"
+cargo build --release -p octos-sandbox
+# shellcheck disable=SC2086
+cargo build --release ${SKILL_CRATES}
 
 # ── Bundle (same binary list as .github/workflows/ci.yml:179-182) ────
 TARBALL="octos-bundle-${TRIPLE}.tar.gz"

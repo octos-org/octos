@@ -58,11 +58,8 @@ pub use adaptive::{
     with_router_context,
 };
 pub use cache_manifest::{
-    PromptCacheInputComparison, PromptCacheInputManifest, PromptCacheInputSegment,
-    PromptCacheObservation, PromptCacheObservedUsage, PromptCacheObserver, SharedToolSpecs,
-    ToolSpecCacheArtifacts, ToolSpecCacheSegment, cached_tool_spec_artifacts,
-    canonical_object_keys, record_prompt_cache_usage, register_tool_spec_cache,
-    with_prompt_cache_observation_context,
+    SharedToolSpecs, ToolSpecCacheArtifacts, ToolSpecCacheSegment, cached_tool_spec_artifacts,
+    canonical_object_keys, register_tool_spec_cache,
 };
 pub use call_policy::{LlmCallPolicy, current_llm_call_policy, with_llm_call_policy};
 pub use catalog::{ModelCapabilities, ModelCatalog, ModelCost, ModelInfo};
@@ -80,7 +77,7 @@ pub use credential_pool::{
     CredentialState, DEFAULT_COOLDOWN_US, DEFAULT_CREDENTIAL_POOL_DB_FILENAME, ErrorId,
     InMemoryRotationEventSink, NullOAuthRefresher, NullRotationEventSink, OAuthRefresher,
     PersistentCredentialPool, PersistentCredentialPoolOptions, RotationEventSink, RotationStrategy,
-    default_credential_pool_path, rotation_reason,
+    rotation_reason,
 };
 pub use embedding::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider, OpenAIEmbedder};
 pub use error::{LlmError, LlmErrorKind, StreamError};

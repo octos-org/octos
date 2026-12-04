@@ -47,23 +47,8 @@ pub trait CostLedger: Send + Sync {
 
     /// Summarize the total cost attributed to a dispatch. The primitive
     /// rolls this into [`SwarmResult::total_cost_usd`]. Default returns
-    /// `None` so the [`NoopCostLedger`] and any M7.4-unaware
-    /// implementation stay compatible.
+    /// `None` so M7.4-unaware implementations stay compatible.
     async fn summarize(&self, _dispatch_id: &str) -> Option<f64> {
         None
-    }
-}
-
-/// No-op ledger used when no cost attribution is wired. Records
-/// nothing, summarizes to `None`.
-#[derive(Debug, Default, Clone)]
-pub struct NoopCostLedger;
-
-#[async_trait]
-impl CostLedger for NoopCostLedger {
-    async fn attribute(&self, _record: &SwarmCostAttribution) {
-        // No-op adapter. Callers that want durable persistence should
-        // supply their own adapter that forwards to
-        // `octos_agent::cost_ledger::PersistentCostLedger::record`.
     }
 }

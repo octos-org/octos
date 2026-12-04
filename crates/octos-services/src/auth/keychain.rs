@@ -434,8 +434,6 @@ pub(crate) mod linux_file {
 /// Explicit, thread-local test backend on EVERY host; never a no-op that falls
 /// through to the login Keychain. Keep the tempdir alive until the guard drops.
 #[cfg(any(test, feature = "test-util"))]
-pub use test_store::override_root as test_override_secrets_root;
-
 #[cfg(any(test, feature = "test-util"))]
 mod test_store {
     use std::path::PathBuf;
@@ -447,15 +445,6 @@ mod test_store {
     pub(super) fn root() -> Option<PathBuf> {
         ROOT.with(|slot| slot.borrow().clone())
     }
-
-    pub fn override_root(dir: PathBuf) -> RootGuard {
-        RootGuard {
-            previous: ROOT.with(|slot| slot.replace(Some(dir))),
-            // Restoring a thread-local override on another thread is invalid.
-            _not_send: std::marker::PhantomData,
-        }
-    }
-
     pub struct RootGuard {
         previous: Option<PathBuf>,
         _not_send: std::marker::PhantomData<std::rc::Rc<()>>,

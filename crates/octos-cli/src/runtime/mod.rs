@@ -71,4 +71,5 @@ pub(crate) mod workspace_history;
 
 pub use cache::SessionRuntimeCache;
 pub use profile::{BootstrapRole, ProfileRuntime};
+pub mod model_spend;
 pub use session::SessionRuntime;

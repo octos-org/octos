@@ -27,16 +27,3 @@ pub enum AgentMessage {
         context: Vec<Message>,
     },
 }
-
-impl AgentMessage {
-    /// Get the task ID this message relates to (if any).
-    pub fn task_id(&self) -> Option<&TaskId> {
-        match self {
-            Self::TaskAssign { task } => Some(&task.id),
-            Self::TaskUpdate { task_id, .. } => Some(task_id),
-            Self::TaskComplete { task_id, .. } => Some(task_id),
-            Self::ContextRequest { task_id, .. } => Some(task_id),
-            Self::ContextResponse { task_id, .. } => Some(task_id),
-        }
-    }
-}

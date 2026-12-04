@@ -16,9 +16,7 @@ use serde::Deserialize;
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::cache_manifest::{
-    PromptCacheInputManifest, prompt_cache_features_enabled, without_cache_markers,
-};
+use crate::cache_manifest::prompt_cache_features_enabled;
 use crate::config::ChatConfig;
 use crate::provider::{LlmProvider, endpoint_label_from_base_url};
 use crate::types::ProviderMetadata;
@@ -195,69 +193,12 @@ impl OpenAIResponsesProvider {
         body
     }
 
-    fn prompt_cache_input_manifest(
-        &self,
-        request: &serde_json::Value,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let normalized = without_cache_markers(request.clone());
-        let mut stable = Vec::new();
-        let mut conversation = Vec::new();
-        if let Some(input) = normalized
-            .get("input")
-            .and_then(serde_json::Value::as_array)
-        {
-            for (index, item) in input.iter().enumerate() {
-                let kind = item
-                    .get("role")
-                    .or_else(|| item.get("type"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                let segment = (format!("input:{index}:{kind}"), item.clone());
-                if kind == "system" || kind == "developer" {
-                    stable.push(segment);
-                } else {
-                    conversation.push(segment);
-                }
-            }
-        }
-        if let Some(tools) = normalized
-            .get("tools")
-            .and_then(serde_json::Value::as_array)
-        {
-            stable.extend(
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tool)| (format!("tool:{index}"), tool.clone())),
-            );
-        }
-        let metadata = self.provider_metadata();
-        PromptCacheInputManifest::from_normalized_segments(
-            metadata.provider,
-            metadata.model,
-            config
-                .prompt_cache_context
-                .as_ref()
-                .map(|context| context.epoch_id.as_str()),
-            stable,
-            conversation,
-        )
-    }
-
-    fn trace_prompt_cache_input(&self, request: &serde_json::Value, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest(request, config).trace();
-        }
-    }
-
     async fn send_request(
         &self,
         full: &serde_json::Value,
         config: &ChatConfig,
         streaming: bool,
     ) -> Result<(reqwest::Response, Option<Pending>)> {
-        self.trace_prompt_cache_input(full, config);
         let mut body = full.clone();
         let pending = if self.response_continuation
             && prompt_cache_features_enabled()
@@ -998,7 +939,7 @@ const RESPONSES_PREFIXES: &[&str] = &[
 const RESPONSES_EXACT: &[&str] = &["gpt-4o"];
 
 /// Returns true if a model name is known to benefit from the Responses API.
-pub fn is_responses_capable(model: &str) -> bool {
+pub(crate) fn is_responses_capable(model: &str) -> bool {
     let m = model.to_lowercase();
     RESPONSES_EXACT.iter().any(|&e| m == e) || RESPONSES_PREFIXES.iter().any(|&p| m.starts_with(p))
 }
