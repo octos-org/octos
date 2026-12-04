@@ -55,8 +55,6 @@ pub(crate) struct SpecialistArtifactSpec {
 #[derive(Clone)]
 pub(crate) enum CliSpecialistAuthority {
     Session(Arc<SessionDispatchPermissions>),
-    #[cfg(any(test, feature = "transport-test-fixtures"))]
-    ProtocolFixture,
 }
 
 #[derive(Clone)]

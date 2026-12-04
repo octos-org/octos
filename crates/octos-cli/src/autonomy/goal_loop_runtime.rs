@@ -133,16 +133,6 @@ impl RuntimeIdleState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RuntimeSchedulePriority {
-    /// Goal continuations precede loop fires in the scheduler contract.
-    #[allow(dead_code)]
-    GoalContinuation,
-    LoopFire,
-}
-
-impl RuntimeSchedulePriority {}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenyReason {
     MissingPolicy,
@@ -171,33 +161,15 @@ impl fmt::Display for DenyReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GoalCadence {
-    FixedInterval(Duration),
-    /// Signal-driven goals are part of the runtime policy contract; the
-    /// scheduler wiring constructs this variant outside this module.
-    #[allow(dead_code)]
-    SelfPaced,
-}
-
-impl GoalCadence {
-    pub fn is_valid(&self) -> bool {
-        match self {
-            Self::FixedInterval(interval) => !interval.is_zero(),
-            Self::SelfPaced => true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalRuntimePolicy {
-    pub cadence: GoalCadence,
-    pub max_continuations: u32,
+    interval: Duration,
+    max_continuations: u32,
 }
 
 impl GoalRuntimePolicy {
     pub fn fixed_interval(interval: Duration, max_continuations: u32) -> Self {
         Self {
-            cadence: GoalCadence::FixedInterval(interval),
+            interval,
             max_continuations,
         }
     }
@@ -454,11 +426,10 @@ pub fn classify_verifier_reply(
 pub struct GoalRuntime {
     pub goal_id: GoalId,
     pub objective: String,
-    pub policy: Option<GoalRuntimePolicy>,
+    policy: GoalRuntimePolicy,
     pub next_due: NextDueState,
     pub state: GoalRuntimeState,
     pub continuations_used: u32,
-    pub runtime_busy: bool,
 }
 
 impl GoalRuntime {
@@ -470,11 +441,10 @@ impl GoalRuntime {
         Self {
             goal_id: GoalId::new(goal_id),
             objective: objective.into(),
-            policy: Some(policy),
+            policy,
             next_due: NextDueState::Ready,
             state: GoalRuntimeState::Active,
             continuations_used: 0,
-            runtime_busy: false,
         }
     }
 
@@ -485,40 +455,26 @@ impl GoalRuntime {
             GoalRuntimeState::Active => {}
         }
 
-        if self.runtime_busy {
-            return GoalPolicyDecision::Denied(DenyReason::RuntimeBusy);
-        }
-
-        let Some(policy) = &self.policy else {
-            return GoalPolicyDecision::Denied(DenyReason::MissingPolicy);
-        };
-
-        if !policy.cadence.is_valid() {
+        if self.policy.interval.is_zero() {
             return GoalPolicyDecision::Denied(DenyReason::InvalidInterval);
         }
 
-        let budget = policy.budget(self.continuations_used);
+        let budget = self.policy.budget(self.continuations_used);
         if budget.is_exhausted() {
             return GoalPolicyDecision::Denied(DenyReason::ExhaustedBudget);
         }
 
-        match &self.next_due {
-            NextDueState::Ready => GoalPolicyDecision::ContinueNow {
-                goal_id: self.goal_id.clone(),
-                remaining_budget: budget.remaining(),
-            },
-            NextDueState::ScheduledAt(due_at) if *due_at <= now => {
-                GoalPolicyDecision::ContinueNow {
-                    goal_id: self.goal_id.clone(),
-                    remaining_budget: budget.remaining(),
-                }
-            }
-            NextDueState::ScheduledAt(due_at) => {
-                GoalPolicyDecision::WaitUntil(WaitUntil::At(*due_at))
+        match self.next_due {
+            NextDueState::ScheduledAt(due_at) if due_at > now => {
+                GoalPolicyDecision::WaitUntil(WaitUntil::At(due_at))
             }
             NextDueState::WaitingForSelfPacedSignal => {
                 GoalPolicyDecision::WaitUntil(WaitUntil::SelfPacedSignal)
             }
+            NextDueState::Ready | NextDueState::ScheduledAt(_) => GoalPolicyDecision::ContinueNow {
+                goal_id: self.goal_id.clone(),
+                remaining_budget: budget.remaining(),
+            },
         }
     }
 
@@ -527,22 +483,13 @@ impl GoalRuntime {
         now: SystemTime,
         runtime_state: RuntimeIdleState,
     ) -> GoalPolicyDecision {
-        match self.decide(now) {
-            GoalPolicyDecision::ContinueNow {
-                goal_id,
-                remaining_budget,
-            } => {
-                if let Some(blocker) = runtime_state.idle_blocker() {
-                    GoalPolicyDecision::WaitUntil(WaitUntil::RuntimeIdle(blocker))
-                } else {
-                    GoalPolicyDecision::ContinueNow {
-                        goal_id,
-                        remaining_budget,
-                    }
-                }
-            }
-            decision => decision,
+        let decision = self.decide(now);
+        if matches!(decision, GoalPolicyDecision::ContinueNow { .. })
+            && let Some(blocker) = runtime_state.idle_blocker()
+        {
+            return GoalPolicyDecision::WaitUntil(WaitUntil::RuntimeIdle(blocker));
         }
+        decision
     }
 }
 
@@ -598,13 +545,6 @@ impl LoopInvocation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopRuntimeMode {
-    FixedInterval,
-    SelfPaced,
-    Maintenance,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopSlashCommandPolicy {
     pub allow_slash_commands: bool,
     pub reauthorize_each_fire: bool,
@@ -629,7 +569,6 @@ impl Default for LoopSlashCommandPolicy {
 pub struct LoopRuntimePolicy {
     pub cadence: LoopCadence,
     pub max_fires: u32,
-    pub mode: LoopRuntimeMode,
     pub slash_command_policy: LoopSlashCommandPolicy,
 }
 
@@ -638,7 +577,6 @@ impl LoopRuntimePolicy {
         Self {
             cadence: LoopCadence::FixedInterval(interval),
             max_fires,
-            mode: LoopRuntimeMode::FixedInterval,
             slash_command_policy: LoopSlashCommandPolicy::default(),
         }
     }
@@ -647,18 +585,12 @@ impl LoopRuntimePolicy {
         Self {
             cadence: LoopCadence::SelfPaced,
             max_fires,
-            mode: LoopRuntimeMode::SelfPaced,
             slash_command_policy: LoopSlashCommandPolicy::default(),
         }
     }
 
     pub fn maintenance(max_fires: u32) -> Self {
-        Self {
-            cadence: LoopCadence::SelfPaced,
-            max_fires,
-            mode: LoopRuntimeMode::Maintenance,
-            slash_command_policy: LoopSlashCommandPolicy::default(),
-        }
+        Self::self_paced(max_fires)
     }
 
     fn budget(&self, used: u32) -> RuntimeBudget {
@@ -675,10 +607,6 @@ pub enum LoopRuntimeState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopFireTrigger {
-    /// Immediate creation fire, distinct from a later scheduled fire in the
-    /// runtime audit trail; construction belongs to the scheduler adapter.
-    #[allow(dead_code)]
-    CreationImmediate,
     ScheduledDue,
     FireNow,
 }
@@ -747,7 +675,6 @@ pub struct LoopFirePlan {
     pub loop_id: LoopId,
     pub invocation: LoopInvocation,
     pub trigger: LoopFireTrigger,
-    pub priority: RuntimeSchedulePriority,
     pub remaining_budget: u32,
     pub slash_authorization: LoopSlashAuthorization,
 }
@@ -819,7 +746,6 @@ pub struct LoopRuntime {
     pub next_due: NextDueState,
     pub state: LoopRuntimeState,
     pub fires_used: u32,
-    pub runtime_busy: bool,
 }
 
 impl LoopRuntime {
@@ -835,7 +761,6 @@ impl LoopRuntime {
             next_due: NextDueState::Ready,
             state: LoopRuntimeState::Active,
             fires_used: 0,
-            runtime_busy: false,
         }
     }
 
@@ -865,10 +790,6 @@ impl LoopRuntime {
             LoopRuntimeState::Deleted => return LoopFireDecision::Denied(DenyReason::Deleted),
             LoopRuntimeState::Paused => return LoopFireDecision::Denied(DenyReason::Paused),
             LoopRuntimeState::Active => {}
-        }
-
-        if self.runtime_busy {
-            return LoopFireDecision::Denied(DenyReason::RuntimeBusy);
         }
 
         let Some(policy) = &self.policy else {
@@ -902,7 +823,7 @@ impl LoopRuntime {
         if let Some(blocker) = context.runtime_state.idle_blocker() {
             return match trigger {
                 LoopFireTrigger::FireNow => LoopFireDecision::Denied(DenyReason::RuntimeBusy),
-                LoopFireTrigger::CreationImmediate | LoopFireTrigger::ScheduledDue => {
+                LoopFireTrigger::ScheduledDue => {
                     LoopFireDecision::WaitUntil(WaitUntil::RuntimeIdle(blocker))
                 }
             };
@@ -918,14 +839,9 @@ impl LoopRuntime {
             loop_id: self.loop_id.clone(),
             invocation: self.invocation.clone(),
             trigger,
-            priority: self.fire_priority(),
             remaining_budget: budget.remaining(),
             slash_authorization,
         })
-    }
-
-    pub fn fire_priority(&self) -> RuntimeSchedulePriority {
-        RuntimeSchedulePriority::LoopFire
     }
 
     pub fn authorize_invocation_for_fire(
