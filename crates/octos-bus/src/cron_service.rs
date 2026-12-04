@@ -12,7 +12,8 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::cron_types::{
-    CronJob, CronMode, CronOrigin, CronPayload, CronRun, CronRunStatus, CronSchedule, CronStore,
+    CronEvent, CronJob, CronMode, CronOrigin, CronPayload, CronRun, CronRunStatus, CronSchedule,
+    CronStore,
 };
 
 /// Serve-only delivery adapter. Returning `Ok(())` means the exact session's
@@ -109,9 +110,10 @@ impl CronService {
 
         {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let store = &mut *store;
             let mut changed = false;
             let mut pending_jobs = std::collections::HashSet::new();
-            for run in &mut store.runs {
+            for run in store.runs.iter_mut().chain(&mut store.events) {
                 if run.status == CronRunStatus::Running {
                     run.status = CronRunStatus::Unknown;
                     run.pending = None;
@@ -132,7 +134,7 @@ impl CronService {
                 }
                 changed |= job.disable_invalid_timestamps() || (was_enabled && !job.enabled);
             }
-            if changed && let Err(error) = persist_store_locked(&self.store_path, &store) {
+            if changed && let Err(error) = persist_store_locked(&self.store_path, store) {
                 warn!(%error, "failed to persist cron recovery state");
             }
         }
@@ -477,18 +479,118 @@ impl CronService {
         Ok(run_id)
     }
 
-    pub fn start_run(&self, id: &str, turn_id: &str) -> Result<bool> {
+    pub fn start_run(&self, id: &str, turn_id: &str, workspace: Option<&Path>) -> Result<bool> {
         self.change_runs(|store| {
             let Some(run) = store
                 .runs
                 .iter_mut()
+                .chain(&mut store.events)
                 .find(|run| run.run_id == id && run.status == CronRunStatus::Queued)
             else {
                 return (false, false);
             };
+            if run
+                .event_workspace
+                .as_deref()
+                .is_some_and(|expected| workspace != Some(expected))
+            {
+                run.status = CronRunStatus::Failed;
+                run.pending = None;
+                run.ended_at_ms = Some(Utc::now().timestamp_millis());
+                run.error = Some("cron_event_workspace_changed".into());
+                return (false, true);
+            }
             run.status = CronRunStatus::Running;
             run.turn_id = Some(turn_id.to_owned());
+            // Admission can be persisted before the delivery callback returns.
+            // A restart in that interval must consume this occurrence.
+            if run.request.is_none()
+                && run.pending.is_some()
+                && let Some(job) = store
+                    .jobs
+                    .iter_mut()
+                    .find(|job| job.id == run.job_id && job.revision == run.revision)
+            {
+                job.state.last_run_at_ms = Some(Utc::now().timestamp_millis());
+            }
             (true, true)
+        })
+    }
+
+    /// Reserve one event per source identity. The pending snapshot uses the
+    /// ordinary delivery path, without adding a timer to the job store.
+    pub fn run_event(
+        self: &std::sync::Arc<Self>,
+        event: CronEvent,
+        min_interval_ms: i64,
+    ) -> Result<Option<String>> {
+        eyre::ensure!(
+            self.is_running() && self.delivery.is_some(),
+            "event delivery unavailable"
+        );
+        let now = Utc::now().timestamp_millis();
+        let admission = self.change_runs(|store| {
+            let recent = store.events.iter().filter(|run| run.job_id == event.job_id);
+            if let Some(run) = recent
+                .clone()
+                .find(|run| run.event_id.as_ref() == Some(&event.id))
+            {
+                return (Some(run.run_id.clone()), false);
+            }
+            if recent
+                .clone()
+                .any(|run| now.saturating_sub(run.at_ms) < min_interval_ms)
+                || recent
+                    .filter(|run| !run.status.settled() || run.pending.is_some())
+                    .count()
+                    >= 10
+            {
+                return (None, false);
+            }
+            let job = CronJob {
+                id: event.job_id,
+                name: String::new(),
+                enabled: true,
+                revision: 0,
+                window: Default::default(),
+                schedule: CronSchedule::At { at_ms: now },
+                payload: CronPayload {
+                    message: event.message,
+                    deliver: false,
+                    channel: None,
+                    chat_id: None,
+                    mode: CronMode::Agent,
+                },
+                state: crate::cron_types::CronJobState {
+                    delivery_workspace: Some(event.workspace.clone()),
+                    ..Default::default()
+                },
+                created_at_ms: now,
+                delete_after_run: false,
+                timezone: None,
+                origin: CronOrigin {
+                    session_id: Some(event.session_id.clone()),
+                    profile_id: Some(event.profile_id),
+                    loop_id: None,
+                },
+            };
+            let mut run = CronRun::new(job, now, None);
+            run.event_id = Some(event.id);
+            run.event_session = Some(event.session_id);
+            run.event_workspace = Some(event.workspace);
+            let id = run.run_id.clone();
+            store.events.push(run);
+            (Some(id), true)
+        })?;
+        self.arm_timer();
+        Ok(admission)
+    }
+
+    pub fn remove_event_runs(&self, job_id: &str) -> Result<()> {
+        self.change_runs(|store| {
+            let before = store.events.len();
+            store.events.retain(|run| run.job_id != job_id);
+            ((), before != store.events.len())
         })
     }
 
@@ -500,11 +602,13 @@ impl CronService {
     ) -> Result<()> {
         self.change_runs(|store| {
             let jobs = &store.jobs;
-            let Some(run) = store.runs.iter_mut().find(|run| {
+            let Some(run) = store.runs.iter_mut().chain(&mut store.events).find(|run| {
                 run.turn_id.as_deref() == Some(turn_id)
-                    && jobs.iter().any(|job| {
-                        job.id == run.job_id && job.origin.session_id.as_deref() == Some(session)
-                    })
+                    && (run.event_session.as_deref() == Some(session)
+                        || jobs.iter().any(|job| {
+                            job.id == run.job_id
+                                && job.origin.session_id.as_deref() == Some(session)
+                        }))
             }) else {
                 return ((), false);
             };
@@ -529,7 +633,7 @@ impl CronService {
         error: Option<String>,
     ) -> Result<()> {
         self.change_runs(|store| {
-            let Some(run) = store.runs.iter_mut().find(|run| {
+            let Some(run) = store.runs.iter_mut().chain(&mut store.events).find(|run| {
                 run.run_id == id
                     && run.status == CronRunStatus::Running
                     && run.turn_id.as_deref() == Some(turn_id)
@@ -560,7 +664,12 @@ impl CronService {
                     _ => {}
                 }
             }
-            keep_recent_runs(store, &job_id);
+            let history = if run.event_id.is_some() {
+                &mut store.events
+            } else {
+                &mut store.runs
+            };
+            keep_recent_runs(history, &job_id);
             ((), true)
         })
     }
@@ -694,6 +803,7 @@ impl CronService {
                     store
                         .runs
                         .iter()
+                        .chain(&store.events)
                         .filter(|run| {
                             self.delivery.is_some()
                                 && run.pending.is_some()
@@ -997,18 +1107,16 @@ impl CronService {
                     if !job.is_due(now) {
                         continue;
                     }
-                    let mut snapshot = job.clone();
-                    if snapshot.state.delivery_fire_at_ms.is_none() {
-                        snapshot.state.delivery_fire_at_ms = job.state.next_run_at_ms;
-                    }
-                    store.runs.push(CronRun::new(snapshot, now, None));
+                    job.state.delivery_fire_at_ms =
+                        job.state.delivery_fire_at_ms.or(job.state.next_run_at_ms);
+                    store.runs.push(CronRun::new(job.clone(), now, None));
                     job.state.next_run_at_ms = None;
-                    job.state.last_run_at_ms = Some(now);
                     changed = true;
                 }
                 let due = store
                     .runs
                     .iter()
+                    .chain(&store.events)
                     .filter(|run| run.pending.is_some() && run.attempt_at_ms <= now)
                     .map(|run| run.run_id.clone())
                     .collect::<Vec<_>>();
@@ -1025,6 +1133,7 @@ impl CronService {
                 let Some(run) = store
                     .runs
                     .iter()
+                    .chain(&store.events)
                     .find(|run| run.run_id == id && run.attempt_at_ms <= now)
                 else {
                     continue;
@@ -1070,7 +1179,12 @@ fn finish_attempt(
     outcome: Result<(), String>,
 ) -> bool {
     let now = Utc::now().timestamp_millis();
-    let Some(run) = store.runs.iter_mut().find(|run| run.run_id == id) else {
+    let Some(run) = store
+        .runs
+        .iter_mut()
+        .chain(&mut store.events)
+        .find(|run| run.run_id == id)
+    else {
         return false;
     };
     let attempts = job.state.delivery_attempts.saturating_add(1);
@@ -1111,29 +1225,35 @@ fn finish_attempt(
                 .into(),
             );
         }
-        stored.state.delivery_attempts = attempts;
-        stored.state.delivery_fire_at_ms = None;
-        if !retry {
-            stored.state.last_run_at_ms = Some(now);
-            stored.state.delivery_attempts = 0;
-            if job.delete_after_run || error.is_some() {
+        if error.is_some() {
+            // Older stores stamped the job at reservation, before it was accepted.
+            stored.state.last_run_at_ms = job.state.last_run_at_ms;
+            stored.state.delivery_fire_at_ms = job.state.delivery_fire_at_ms;
+            stored.state.delivery_attempts = attempts;
+            if !retry {
                 stored.enabled = false;
             }
-            if stored.enabled {
-                stored.compute_next_run(now);
+        } else {
+            stored.state.last_run_at_ms = Some(now);
+            if job.delete_after_run {
+                stored.enabled = false;
             }
+            stored.compute_next_run(now);
         }
     }
-    keep_recent_runs(store, &job.id);
+    let history = if run.event_id.is_some() {
+        &mut store.events
+    } else {
+        &mut store.runs
+    };
+    keep_recent_runs(history, &job.id);
     true
 }
 
-fn keep_recent_runs(store: &mut CronStore, job_id: &str) {
-    store
-        .runs
-        .sort_unstable_by(|a, b| (b.at_ms, &b.run_id).cmp(&(a.at_ms, &a.run_id)));
+fn keep_recent_runs(runs: &mut Vec<CronRun>, job_id: &str) {
+    runs.sort_unstable_by(|a, b| (b.at_ms, &b.run_id).cmp(&(a.at_ms, &a.run_id)));
     let mut count = 0;
-    store.runs.retain(|run| {
+    runs.retain(|run| {
         if run.job_id != job_id || !run.status.settled() || run.pending.is_some() {
             return true;
         }
