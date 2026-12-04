@@ -21,7 +21,6 @@ pub mod bridge;
 pub mod builtin_skills;
 pub mod bundled_app_skills;
 pub mod compaction;
-pub mod compaction_tiered;
 pub mod cost_ledger;
 pub mod dispatch_policy;
 pub mod event_bus;
@@ -109,10 +108,6 @@ pub use approval::{
     ApprovalRiskLevel, ApprovalRule, ApprovalRuleAction, ApprovalTimeoutBehavior,
     ApprovalValidationError, HumanApprovalRules, PendingApproval, PendingApprovalDraft,
     PendingApprovalStore as HumanPendingApprovalStore,
-};
-pub use compaction_tiered::{
-    ApiMicroCompactionConfig, DEFAULT_TIER1_MAX_AGE_TURNS, DEFAULT_TIER1_MAX_SIZE_BYTES_PER_RESULT,
-    FullCompactor, MicroCompactionPolicy, Tier1Report, TieredCompactionRunner,
 };
 pub use cost_ledger::{
     BudgetProjection, BudgetRejectionReason, ContractCostRollup, CostAccountant,
