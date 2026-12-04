@@ -96,9 +96,8 @@ impl<R: AsyncRead> AsyncRead for BoundedLineRead<R> {
 /// ownership of the child handle so `kill_on_drop` still terminates the
 /// server when the transport drops.
 struct BoundedChildStdout {
-    /// Kept only for ownership: dropping the child (kill_on_drop) terminates
-    /// the server when the transport is retired.
-    _child: tokio::process::Child,
+    /// Dropping the child (kill_on_drop) terminates the server.
+    child: tokio::process::Child,
     inner: BoundedLineRead<tokio::process::ChildStdout>,
 }
 
@@ -114,6 +113,8 @@ impl AsyncRead for BoundedChildStdout {
 
 #[path = "mcp_content.rs"]
 mod content;
+#[path = "mcp_text.rs"]
+pub mod text;
 
 /// A live rmcp client session (any transport). Kept alive behind an `Arc`; when
 /// the last reference drops, rmcp closes the transport and (stdio) reaps the
@@ -177,6 +178,8 @@ pub struct McpServerConfig {
     /// downgrade enforcement).
     #[serde(default)]
     pub concurrency_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_elicitation: Option<text::Policy>,
 }
 
 fn default_mcp_enabled() -> bool {
@@ -196,6 +199,7 @@ impl McpServerConfig {
             && self.headers == other.headers
             && self.oauth == other.oauth
             && self.scopes == other.scopes
+            && self.text_elicitation == other.text_elicitation
             && self.resolved_concurrency_class() == other.resolved_concurrency_class()
     }
     /// Stable id for management/status APIs. Legacy entries fall back to the
@@ -478,6 +482,7 @@ struct McpServerRuntimeStatus {
 /// A discovered MCP tool bound to its live session.
 #[derive(Clone)]
 struct McpToolSpec {
+    text_config: Option<Arc<McpServerConfig>>,
     connector_id: Option<String>,
     name: String,
     description: String,
@@ -649,6 +654,7 @@ impl McpClient {
                             continue;
                         }
                         tools.push(McpToolSpec {
+                            text_config: text::config_for_tool(config, &tool.name, &service),
                             connector_id: config
                                 .id
                                 .as_ref()
@@ -738,7 +744,9 @@ impl McpClient {
     /// Spawn a stdio MCP server as a child process. Environment is sanitized
     /// (BLOCKED_ENV_VARS stripped, only explicitly-configured names forwarded)
     /// exactly as for every other octos subprocess.
-    async fn connect_stdio(config: &McpServerConfig) -> Result<McpService> {
+    fn spawn_stdio(
+        config: &McpServerConfig,
+    ) -> Result<(BoundedChildStdout, tokio::process::ChildStdin)> {
         let command = config
             .command
             .as_deref()
@@ -783,13 +791,18 @@ impl McpClient {
             .take()
             .ok_or_else(|| eyre::eyre!("MCP server '{command}' stdout was not piped"))?;
         let bounded_stdout = BoundedChildStdout {
-            _child: child,
+            child,
             inner: BoundedLineRead::new(stdout),
         };
 
+        Ok((bounded_stdout, stdin))
+    }
+
+    async fn connect_stdio(config: &McpServerConfig) -> Result<McpService> {
+        let transport = Self::spawn_stdio(config)?;
         let service = timeout(
             HANDSHAKE_TIMEOUT,
-            serve_client(octos_client_info(), (bounded_stdout, stdin)),
+            serve_client(octos_client_info(), transport),
         )
         .await
         .map_err(|_| eyre::eyre!("MCP handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
@@ -905,6 +918,7 @@ impl McpToolSpec {
     fn register(self, registry: &mut ToolRegistry, approval: Option<Arc<dyn McpChatApproval>>) {
         registry.register_with_origin(
             McpTool {
+                text_config: self.text_config,
                 name: self.name,
                 description: self.description,
                 input_schema: self.input_schema,
@@ -939,6 +953,7 @@ pub struct McpChatPermit {
 
 /// A tool backed by an MCP server session.
 struct McpTool {
+    text_config: Option<Arc<McpServerConfig>>,
     approval: Option<Arc<dyn McpChatApproval>>,
     name: String,
     description: String,
@@ -951,7 +966,7 @@ struct McpTool {
 #[async_trait]
 impl Tool for McpTool {
     fn blocks_on_human_input(&self) -> bool {
-        self.approval.is_some()
+        self.approval.is_some() || (self.text_config.is_some() && text::ui().is_some())
     }
 
     fn name(&self) -> &str {
@@ -1012,6 +1027,12 @@ impl Tool for McpTool {
             },
             None => None,
         };
+        if let (Some(config), Some(ui), Some(cancel)) =
+            (&self.text_config, text::ui(), &ctx.turn_cancel)
+        {
+            let result = text::call(config.clone(), ui, cancel.clone(), request, permit).await?;
+            return self.render(result, ctx);
+        }
         // Approval may complete as the user stops the turn. Keep cancellation
         // ahead of dispatch, including while the transport queue is full.
         let send = self
@@ -1089,6 +1110,16 @@ impl Tool for McpTool {
             }
         };
 
+        self.render(result, ctx)
+    }
+}
+
+impl McpTool {
+    fn render(
+        &self,
+        result: rmcp::model::CallToolResult,
+        ctx: &crate::tools::ToolContext,
+    ) -> Result<ToolResult> {
         let current = std::env::current_dir()?;
         let workspace = ctx
             .session_scope

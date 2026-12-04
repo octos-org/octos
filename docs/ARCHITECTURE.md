@@ -8,9 +8,9 @@ For the background-task delivery model used by web chat, see [SESSION_EVENT_ARCH
 For the next hardening/generalization round after the runtime refactor, see [OCTOS_RUNTIME_PHASE2.md](OCTOS_RUNTIME_PHASE2.md).
 
 **Workspace members**:
-- **21 octos-* crates**:
+- **20 octos-* crates**:
   - Foundation and integrations: `octos-core`, `octos-diagnostics`, `octos-research`, `octos-plugin`, `octos-sandbox`
-  - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`, `octos-swarm`
+  - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`
   - Host and execution: `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
   - Bindings: `octos-ffi` (C ABI)
 - **5 app-skill workspace crates**, all auto-bootstrapped at gateway startup (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`): deep-search, deep-crawl, weather, office, smart-home
@@ -28,7 +28,7 @@ octos-cli ──→ octos-agent ──→ octos-bus ──→ octos-core
     │             └──────→ octos-memory ────────┤
     ├─→ octos-services / octos-store ───────────┤
     ├─→ octos-fleet / octos-fleet-worker        │
-    └─→ octos-workflows / octos-swarm           │
+    └─→ octos-workflows                         │
 ```
 
 `octos-agent → octos-bus` and `octos-ffi → octos-cli` are present in the current graph, not desired target-state dependencies.
@@ -1342,24 +1342,6 @@ The unused `octos-pipeline` crate was removed in #3044; see git history.
 
 ---
 
-## octos-swarm — Swarm / PM Dispatcher
-
-Fan-out / sequence / pipeline orchestrator over MCP-backed sub-agents.
-
-```
-crates/octos-swarm/src/
-├── lib.rs
-├── dispatcher.rs   # Fan-out a contract to N sub-agents, gather artifacts
-├── ledger.rs       # Per-dispatch ledger of inputs / outputs / cost
-├── topology.rs     # Sequence vs. fan-out vs. pipeline shapes
-├── persistence.rs  # Resume support
-└── result.rs       # SwarmResult — artifacts, cost, validator verdict
-```
-
-Wired into REST under `/api/swarm/dispatch` and `/api/swarm/dispatches/*`.
-
----
-
 ## octos-sandbox — Windows AppContainer Helper
 
 Standalone helper binary (`crates/octos-sandbox/src/main.rs`) that wraps a child process inside a Windows AppContainer using the `rappct` library. The agent invokes this binary on Windows when `SandboxMode::AppContainer` is selected (or via `Auto` on Windows). The bwrap / sandbox-exec / Docker code paths still live in `octos-agent/src/sandbox/` — `octos-sandbox` is specifically the Windows complement.
@@ -1495,9 +1477,6 @@ crates/
 │   │  protocol_v2.rs, types.rs
 ├── octos-sandbox/src/
 │   └── main.rs    (Windows AppContainer helper binary)
-├── octos-swarm/src/
-│   └── lib.rs, dispatcher.rs, ledger.rs, topology.rs,
-│       persistence.rs, result.rs
 ├── app-skills/    (5 workspace crates, all auto-bootstrapped via
 │                    BUNDLED_APP_SKILLS:
 │                      deep-search, deep-crawl,
@@ -1607,15 +1586,15 @@ LLM response: [web_search, read_file, send_email]
                     Next LLM call
 ```
 
-### Sub-Agent Modes (spawn / delegate / swarm)
+### Sub-Agent Modes (spawn / delegate)
 
-| Aspect | Sync `spawn` | Background `spawn` | `delegate` | Swarm dispatch |
-|--------|------|------------|------------|------|
-| Parent blocks? | Yes | No (`tokio::spawn()`) | Yes (one child) | No (fan-out) |
-| Result delivery | Same turn | New inbound message via gateway | Same turn, summarized | `/api/swarm/dispatch` poll |
-| Token accounting | Parent budget | Independent | Parent budget | Per-dispatch ledger |
-| Output handling | Inline | Inline summary + transcript file | M8.7 sub-agent output router | Aggregated artifacts |
-| Use case | Sequential delegation | Fire-and-forget | One scoped child | N parallel sub-agents |
+| Aspect | Sync `spawn` | Background `spawn` | `delegate` |
+|--------|------|------------|------------|
+| Parent blocks? | Yes | No (`tokio::spawn()`) | Yes (one child) |
+| Result delivery | Same turn | New inbound message via gateway | Same turn, summarized |
+| Token accounting | Parent budget | Independent | Parent budget |
+| Output handling | Inline | Inline summary + transcript file | M8.7 sub-agent output router |
+| Use case | Sequential delegation | Fire-and-forget | One scoped child |
 
 `spawn_only` skill tools are intercepted at the execution layer and forced into background mode regardless of caller intent (`agent/execution.rs`). Sub-agents cannot spawn further sub-agents (spawn tool is always denied in sub-agent policy via `group:delegated`).
 
@@ -1662,7 +1641,6 @@ Highlights of the current suite:
 - **M8 runtime invariants**: `e2e/tests/m8-runtime-invariants-live.spec.ts` — worktree-missing resume refusal
 - **Live recovery and deliverables**: `e2e/tests/session-recovery.spec.ts`, `e2e/tests/live-browser.spec.ts`, `e2e/tests/live-slides-site.spec.ts` — reload recovery and user-facing artifacts
 - **Plugin contract**: `crates/octos-plugin/tests/lifecycle_sandbox.rs` — protocol v2 events
-- **Swarm contract**: `crates/octos-swarm/tests/{subtask_contracts,swarm_dispatch}.rs`
 - **Integration**: CLI commands, file tools, cron jobs, session forking, plugin loading
 - **Security**: sandbox path injection, env sanitization, SSRF blocking, symlink rejection (O_NOFOLLOW), private IP detection, dedup overflow, tool argument size limits, session segment rolling and load budget, circuit breaker threshold edge cases, MCP schema validation, prompt-injection corpus (67 cases)
 - **Channel**: allowed_senders, message parsing, dedup logic, email address extraction, Matrix MSC4357 finish_stream
