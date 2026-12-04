@@ -38,6 +38,8 @@ use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
 pub(super) mod background_run_rpc;
 #[path = "ui_protocol_group_bindings.rs"]
 mod group_bindings;
+#[path = "ui_protocol_mcp_text.rs"]
+mod mcp_text;
 #[path = "ui_protocol_memory_requests.rs"]
 mod memory_requests;
 #[path = "ui_protocol_notifications.rs"]
@@ -953,6 +955,7 @@ pub(crate) struct WsConnection {
     /// whether an untagged ledger append will reach this connection.
     live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, ForwardedSession>>>,
     search_cursors: Arc<StdMutex<session_history_search::Cursors>>,
+    mcp_text: Arc<mcp_text::Connection>,
 }
 
 impl WsConnection {
@@ -974,6 +977,7 @@ impl WsConnection {
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
             search_cursors: Arc::default(),
+            mcp_text: Arc::default(),
         }
     }
 
@@ -1009,6 +1013,7 @@ impl WsConnection {
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
             search_cursors: Arc::default(),
+            mcp_text: Arc::default(),
         }
     }
 
@@ -1077,10 +1082,6 @@ impl WsConnection {
             failed: self.failed.clone(),
             failed_notify: self.failed_notify.clone(),
         }
-    }
-
-    fn mark_failed(&self) {
-        self.failure_signal().mark_failed();
     }
 
     pub(crate) fn connection_id(&self) -> ConnectionId {
@@ -2039,6 +2040,7 @@ pub(crate) struct ConnectionUiFeatures {
     /// UPCR-2026-062: profile-scoped MCP connector management.
     mcp_connector_manage_v1: bool,
     chat_connector_consent: bool,
+    mcp_text: bool,
     /// UPCR-2026-062: OAuth authorization for MCP connectors.
     mcp_oauth_v1: bool,
     /// `true` when the client sent at least one feature token via the
@@ -2057,6 +2059,7 @@ pub(crate) struct ConnectionUiFeatures {
 impl ConnectionUiFeatures {
     fn from_headers_and_query(headers: &HeaderMap, query: Option<&str>) -> Self {
         Self {
+            mcp_text: has_ui_feature(headers, query, mcp_text::FEATURE),
             typed_approvals: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1),
             pane_snapshots: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1),
             session_workspace_cwd: has_ui_feature(
@@ -2246,6 +2249,7 @@ impl ConnectionUiFeatures {
 
     fn stdio_defaults() -> Self {
         Self {
+            mcp_text: false,
             typed_approvals: true,
             pane_snapshots: true,
             session_workspace_cwd: true,
@@ -2393,6 +2397,7 @@ impl ConnectionUiFeatures {
             ),
             catalog_bootstrap_v1: has(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
             chat_connector_consent: !stdio_transport && has(chat_connector::FEATURE),
+            mcp_text: !stdio_transport && has(mcp_text::FEATURE),
             mcp_connector_manage_v1: has(
                 octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
             ),
@@ -2622,6 +2627,9 @@ impl ConnectionUiFeatures {
 
     fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
+        if self.mcp_text {
+            mcp_text::advertise(&mut capabilities);
+        }
         if self.spend_access {
             spend_rpc::advertise(&mut capabilities);
         }
@@ -6498,10 +6506,15 @@ struct UiProtocolApprovalRequester {
     session_id: SessionKey,
     turn_id: TurnId,
     features: ConnectionUiFeatures,
+    mcp_text: Option<Arc<dyn octos_agent::mcp::text::Ui>>,
 }
 
 #[async_trait::async_trait]
 impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
+    fn mcp_text(&self) -> Option<Arc<dyn octos_agent::mcp::text::Ui>> {
+        self.mcp_text.clone()
+    }
+
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApprovalDecision {
         let approval_id = ApprovalId::new();
         // UPCR-2026-035: a once-only approval (a host-routed app tool's exact
@@ -7732,6 +7745,7 @@ async fn ui_protocol_connection(
     ws.set_external(connection_is_external);
     if !ws.server_owns_turns() {
         features.chat_connector_consent = false;
+        features.mcp_text = false;
     }
     if connection_is_external {
         features.session_workspace_cwd = false;
@@ -8059,6 +8073,10 @@ async fn ui_protocol_connection(
             refuse_foreign_host_peer_session_call(&state, &ws, &request.method, &request.params)
         {
             let _ = send_rpc_error(&ws, Some(id), error);
+            continue;
+        }
+        if request.method == mcp_text::RESPOND {
+            mcp_text::dispatch(&ws, &request, features.mcp_text);
             continue;
         }
         if browser_view::METHODS.contains(&request.method.as_str()) {
@@ -14406,6 +14424,7 @@ async fn raw_skill_action_invoke(
             session_id: params.session_id.clone(),
             turn_id: TurnId::new(),
             features: ui_context.features,
+            mcp_text: None,
         }) as Arc<dyn octos_agent::ToolApprovalRequester>
     });
     let execution_context = SkillActionExecutionContext {
@@ -22640,6 +22659,7 @@ fn handle_client_hello_rpc(
     // workspace; its sessions stay in the workspace octos bound them to.
     if !ws.server_owns_turns() {
         features.chat_connector_consent = false;
+        features.mcp_text = false;
     }
     if ws.is_external() {
         features.session_workspace_cwd = false;
@@ -39951,6 +39971,13 @@ async fn run_standalone_turn(
         super::host_managed::confine_external_turn_tools(&mut tool_registry);
     }
     let approval_requester = Arc::new(UiProtocolApprovalRequester {
+        mcp_text: mcp_text::for_turn(
+            &ws,
+            features.mcp_text && !internal_master_continuation,
+            &session_runtime.profile.profile_id,
+            &session_id,
+            &turn_id,
+        ),
         ws: ws.clone(),
         ledger: ledger.clone(),
         contracts: contracts.clone(),
