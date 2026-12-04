@@ -1666,3 +1666,12 @@ impl Agent {
         self.loop_detected_recently.store(true, Ordering::Release);
     }
 }
+
+/// A tool-result message answering `tool_call_id`.
+pub(crate) fn tool_message(tool_call_id: String, content: impl Into<String>) -> Message {
+    Message {
+        role: octos_core::MessageRole::Tool,
+        tool_call_id: Some(tool_call_id),
+        ..Message::system(content)
+    }
+}

@@ -53,6 +53,7 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value", "preserve_order"] }
 colored = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
 iana-time-zone = { workspace = true }
 tokio = { workspace = true }
 eyre = { workspace = true }
