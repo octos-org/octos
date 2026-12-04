@@ -192,6 +192,11 @@ Rules:
 - clients should treat unknown fields as ignorable
 - clients must not assume unknown enum variants are impossible forever
 
+Opt-in `mcp.elicitation.form_text.v1` enables `mcp/elicitation/respond` and
+connection-local `mcp/elicitation/requested` / `mcp/elicitation/closed` events for
+one reviewed public text field. See
+[UPCR-2026-R8E794D1E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R8E794D1E_MCP_TEXT_ELICITATION.md).
+
 ### 4.1 Change Control
 
 `UI Protocol v1` is a client/runtime contract. No sprint worker, runtime
