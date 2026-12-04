@@ -116,7 +116,7 @@ impl Tool for EscalateTool {
             return Ok(ToolResult::fail(
                 "escalate: `reason` is required — describe what you tried and exactly \
                          which capability you need."
-                    .to_string(),
+                    ,
             ));
         }
         let requested_grant = parse_requested_grant(args.get("requested_grant"));
@@ -131,7 +131,7 @@ impl Tool for EscalateTool {
             "escalation recorded. Your attempt will yield to the master (operator) for a \
                      grant decision; if approved, this task re-runs with the widened capability. \
                      You do not need to do anything else."
-                .to_string(),
+                ,
         ))
     }
 }

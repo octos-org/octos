@@ -445,7 +445,7 @@ fn do_install(
         Some(r) => r,
         None => {
             return Ok(ToolResult::fail(
-                "repo is required for install (e.g. user/repo or user/repo/skill-name)".into(),
+                "repo is required for install (e.g. user/repo or user/repo/skill-name)",
             ));
         }
     };

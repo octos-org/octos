@@ -305,7 +305,7 @@ impl Tool for SendAppCardTool {
             .filter(|s| !s.is_empty());
         if input.r#type == MISSION_ROOM_TYPE && (scope != Some("room") || app_id.is_none()) {
             return Ok(ToolResult::fail(
-                "Error: mission_room app cards require scope='room' and a stable app_id.".into(),
+                "Error: mission_room app cards require scope='room' and a stable app_id.",
             ));
         }
         if let Some(actions) = &input.actions

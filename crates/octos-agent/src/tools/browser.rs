@@ -553,7 +553,7 @@ impl BrowserTool {
                     Some(s) => s,
                     None => {
                         return Ok(ToolResult::fail(
-                            "'selector' parameter is required for find_elements".to_string(),
+                            "'selector' parameter is required for find_elements",
                         ));
                     }
                 };
