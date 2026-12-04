@@ -10,13 +10,13 @@ use tracing::debug;
 /// Default cap on a single inbound media download (50 MiB). A malicious or
 /// misbehaving homeserver could otherwise stream an unbounded body and
 /// exhaust memory/disk. Overridable via `OCTOS_MAX_MEDIA_BYTES`.
-pub const DEFAULT_MAX_MEDIA_BYTES: u64 = 50 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_MEDIA_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Whole-download deadline: fits the default cap on a link of about 1 Mbit/s.
 const MEDIA_DOWNLOAD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Resolve the inbound-media download cap, honoring `OCTOS_MAX_MEDIA_BYTES`.
-pub fn max_media_bytes() -> u64 {
+pub(crate) fn max_media_bytes() -> u64 {
     std::env::var("OCTOS_MAX_MEDIA_BYTES")
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
@@ -100,7 +100,7 @@ fn check_private_dir_owner(path: &Path, meta: &std::fs::Metadata, euid: u32) -> 
 }
 
 /// [`download_media`] with an explicit byte cap (for deterministic testing).
-pub async fn download_media_with_cap(
+pub(crate) async fn download_media_with_cap(
     client: &Client,
     url: &str,
     headers: &[(&str, &str)],

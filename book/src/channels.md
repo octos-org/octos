@@ -1,6 +1,6 @@
 # Gateway & Channels
 
-Octos runs as a **gateway** that bridges messaging platforms to your LLM agent. Each platform connection is called a **channel**. You can run multiple channels simultaneously -- for example, Telegram and Slack in the same gateway process.
+Octos runs as a **gateway** that bridges messaging platforms to your LLM agent. Each platform connection is called a **channel**. You can run multiple channels simultaneously -- for example, Telegram and Feishu in the same gateway process.
 
 ## Channel Overview
 
@@ -38,27 +38,6 @@ Telegram supports bot commands, inline keyboards, voice messages, images, and fi
 
 ---
 
-## Slack
-
-Requires a Socket Mode app with both a bot token and an app-level token.
-
-```bash
-export SLACK_BOT_TOKEN="xoxb-..."
-export SLACK_APP_TOKEN="xapp-..."
-```
-
-```json
-{
-  "type": "slack",
-  "settings": {
-    "bot_token_env": "SLACK_BOT_TOKEN",
-    "app_token_env": "SLACK_APP_TOKEN"
-  }
-}
-```
-
----
-
 ## Discord
 
 Requires a bot token from the [Discord Developer Portal](https://discord.com/developers/applications).
@@ -72,59 +51,6 @@ export DISCORD_BOT_TOKEN="..."
   "type": "discord",
   "settings": {
     "token_env": "DISCORD_BOT_TOKEN"
-  }
-}
-```
-
----
-
-## DingTalk
-
-DingTalk supports outbound custom-robot sends and incoming outgoing-robot callbacks.
-
-```bash
-export DINGTALK_BOT_WEBHOOK="https://oapi.dingtalk.com/robot/send?access_token=..."
-export DINGTALK_BOT_SECRET="SEC..."
-```
-
-```json
-{
-  "type": "dingtalk",
-  "allowed_senders": ["staff-id-1"],
-  "settings": {
-    "webhook_url_env": "DINGTALK_BOT_WEBHOOK",
-    "secret_env": "DINGTALK_BOT_SECRET",
-    "webhook_port": 8650
-  }
-}
-```
-
-For inbound events, configure the DingTalk outgoing robot callback URL. Behind `octos serve`, use the proxy route; in standalone `octos gateway` mode, point at the channel's own webhook server on `webhook_port`:
-
-```text
-# behind octos serve (proxy)
-https://YOUR_OCTOS_HOST/webhook/dingtalk/<profile_id>
-# standalone octos gateway
-http://YOUR_OCTOS_HOST:<webhook_port>/dingtalk/webhook
-```
-
-Build with the `dingtalk` feature flag:
-
-```bash
-cargo build --release -p octos-cli --features dingtalk
-```
-
----
-
-## WhatsApp
-
-Requires a Node.js bridge (Baileys) running at a WebSocket URL.
-
-```json
-{
-  "type": "whatsapp",
-  "settings": {
-    "bridge_url": "ws://localhost:3001"
   }
 }
 ```
@@ -423,57 +349,6 @@ Build with the `matrix` feature flag. In **appservice / management-bot** rooms, 
 
 ---
 
-## LINE
-
-Inbound webhook + outbound Messaging API. Feature-gated behind `line`.
-
-```bash
-export LINE_CHANNEL_SECRET="..."
-export LINE_CHANNEL_ACCESS_TOKEN="..."
-```
-
-```json
-{
-  "type": "line",
-  "settings": {
-    "channel_secret_env": "LINE_CHANNEL_SECRET",
-    "channel_access_token_env": "LINE_CHANNEL_ACCESS_TOKEN",
-    "webhook_port": 9323,
-    "bot_user_id": "U...",
-    "require_mention": false
-  }
-}
-```
-
-In standalone `octos gateway` mode, LINE pushes events to the channel's own webhook server at `http://YOUR_OCTOS_HOST:<webhook_port>/line/webhook`; behind `octos serve`, use the proxy route `https://YOUR_OCTOS_HOST/webhook/line/<profile_id>` instead. Inbound signatures are verified over the request **body** with the channel secret (HMAC-SHA256), so either URL works. Build with the `line` feature flag.
-
----
-
-## Twilio (SMS)
-
-Two-way SMS via Twilio's Programmable Messaging webhook. Feature-gated behind `twilio`.
-
-```bash
-export TWILIO_ACCOUNT_SID="AC..."
-export TWILIO_AUTH_TOKEN="..."
-```
-
-```json
-{
-  "type": "twilio",
-  "settings": {
-    "account_sid_env": "TWILIO_ACCOUNT_SID",
-    "auth_token_env": "TWILIO_AUTH_TOKEN",
-    "from_number": "+15551234567",
-    "webhook_port": 9324
-  }
-}
-```
-
-Point your Twilio number's inbound webhook at the channel's own webhook server: `http://YOUR_OCTOS_HOST:<webhook_port>/twilio/webhook`. Twilio's `X-Twilio-Signature` is verified against the full reconstructed URL, which the channel builds from the request's `Host` and `X-Forwarded-Proto` headers (scheme defaults to `http`). Behind an HTTPS reverse proxy, the proxy must preserve the `/twilio/webhook` path and forward both the public host and `X-Forwarded-Proto: https` — otherwise the reconstructed URL is `http://…` and signature verification fails (403). Build with the `twilio` feature flag.
-
----
-
 ## Session Control Commands
 
 In any gateway channel, the following commands manage conversation sessions:
@@ -581,8 +456,6 @@ Long responses are automatically split into channel-safe chunks:
 |---------|-----------------------|
 | Telegram | 4000 |
 | Discord | 1900 |
-| DingTalk | 3600 |
-| Slack | 3900 |
 
 Split preference: paragraph boundary > newline > sentence end > space > hard cut.
 

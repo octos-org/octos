@@ -7,8 +7,16 @@
 //! task-control requests so clients can target a stable AppUI contract while
 //! backend support lands behind capabilities.
 
+pub mod background_runs;
 /// Negotiated local WebSocket extension for server-bound editable deliveries.
 pub mod delivered_text;
+mod git;
+
+pub use git::{
+    TurnCommitApplyParams, TurnCommitApplyResult, TurnCommitFile, TurnCommitPrepareParams,
+    TurnCommitPrepareResult, TurnCommitReview, UiGitHistoryItem, UiGitPaneSnapshot,
+    UiGitStatusItem,
+};
 
 use crate::{SessionKey, TaskId, ThreadId};
 use chrono::{DateTime, Utc};
@@ -26,7 +34,7 @@ pub const UI_PROTOCOL_V1: &str = "octos-ui/v1alpha1";
 pub const UI_PROTOCOL_SCHEMA_VERSION: u32 = 1;
 
 /// Durable schema version for the advertised capability payload.
-pub const UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION: u32 = 2;
+pub(crate) const UI_PROTOCOL_CAPABILITIES_SCHEMA_VERSION: u32 = 2;
 
 /// JSON-RPC version used by UI protocol v1 wire envelopes.
 pub const JSON_RPC_VERSION: &str = "2.0";
@@ -187,10 +195,17 @@ pub const UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2: &str = "projection.envelop
 /// REST endpoints stay live for clients that do not negotiate this
 /// feature; D-1 is additive only. Phase D-5 retires the REST routes
 /// once `octos-web` has migrated (tracked separately).
+mod cron_runs;
+pub use cron_runs::{CronRunNowParams, CronRunsParams};
+
+pub const CRON_MANAGEMENT_FEATURE: &str = "cron.management.v1";
 pub const UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1: &str = "auxiliary.rest_to_ws.v1";
 
 /// Optional session-bound profile selection for all seven memory RPCs.
 pub const UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1: &str = "memory.session_scope.v1";
+
+/// Review and publish one completed Code turn as a local Git commit.
+pub const UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1: &str = "session.turn_commit.v1";
 
 /// Feature flag for reading session file contents through `session/files/read`.
 pub const UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1: &str = "session.files.read.v1";
@@ -209,10 +224,11 @@ pub const UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1: &str = "catalog.bootstrap.v1
 
 /// Feature flag for UPCR-2026-061: bounded redacted write paths in v2 tool
 /// replay. Optional fields are omitted for clients that do not support them.
-pub const UI_PROTOCOL_FEATURE_PROJECTION_WRITE_PATH_V1: &str = "projection.write_path.v1";
+pub(crate) const UI_PROTOCOL_FEATURE_PROJECTION_WRITE_PATH_V1: &str = "projection.write_path.v1";
 
 /// UPCR-2026-066: retained file mutations and their preview IDs in hydrate.
-pub const UI_PROTOCOL_FEATURE_SESSION_FILE_MUTATIONS_V1: &str = "state.session_file_mutations.v1";
+pub(crate) const UI_PROTOCOL_FEATURE_SESSION_FILE_MUTATIONS_V1: &str =
+    "state.session_file_mutations.v1";
 
 /// UPCR-2026-062: profile-scoped MCP connector management.
 pub const UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1: &str = "mcp.connector.manage.v1";
@@ -338,7 +354,7 @@ pub const UI_PROTOCOL_FEATURE_PLAN_TODOS_V1: &str = "plan.todos.v1";
 /// so the profile's bridge credentials never reach the browser; camera video
 /// itself still streams directly browser-to-bridge (these methods only
 /// return the playback URL).
-pub const UI_PROTOCOL_FEATURE_SMART_HOME_V1: &str = "smart_home.v1";
+pub(crate) const UI_PROTOCOL_FEATURE_SMART_HOME_V1: &str = "smart_home.v1";
 
 /// Record-only retries check the full live transcript, including sealed
 /// history outside the resident window, and echo the original thread binding.
@@ -352,6 +368,20 @@ pub const UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1: &str =
 /// acknowledged.
 pub const UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1: &str =
     "session.append_message.participant.v1";
+
+/// UPCR-2026-RF506E103: the client renders a delivered workspace peer message
+/// as an attributed record. When negotiated, the connection receives
+/// `peer/team/message_received` and `session/hydrate` rows carry
+/// [`HydratedMessage::peer_message`]. Not negotiated → the connection sees
+/// neither the notification nor the hydrated row, exactly as before the
+/// record existed.
+pub const UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1: &str = "peer.team_message_record.v1";
+
+/// UPCR-2026-RF506E103: [`crate::Message::source`] of the history row that
+/// records a delivered workspace peer message. Its `participant` is the
+/// sending agent. The row is agent-generated input and is never something
+/// the session's user typed.
+pub const WORKSPACE_PEER_MESSAGE_SOURCE: &str = "workspace_peer_message";
 
 /// UPCR-2026-R6982BEFC: a session's durable Chat / Code [`WorkMode`]. Gates
 /// `work_mode` on `session/open` and `session/create` and its echo on
@@ -379,8 +409,10 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
     UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1,
     UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
+    CRON_MANAGEMENT_FEATURE,
     UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
     UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
+    UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
     UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
     UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
     UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
@@ -409,53 +441,9 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_SMART_HOME_V1,
     UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
     UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
+    UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
     UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
     UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
-];
-
-/// The features an `octos serve --stdio` connection has without negotiating.
-///
-/// A host that moves a native client from the stdio pipe to the WebSocket of
-/// `octos serve --host-managed` sends exactly these in `X-Octos-Ui-Features`
-/// to keep that client's contract. `voice.asr_admission.v1`,
-/// `skill.actions.v1` and `skill.action_jobs.v1` are server-local AppUI
-/// features without an entry in [`UI_PROTOCOL_KNOWN_FEATURES`]. octos-cli
-/// tests that this list and its stdio defaults stay equal.
-pub const UI_PROTOCOL_STDIO_DEFAULT_FEATURES: &[&str] = &[
-    UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
-    UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1,
-    UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
-    UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1,
-    UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1,
-    UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
-    UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1,
-    UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1,
-    UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1,
-    UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
-    UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1,
-    UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1,
-    "voice.asr_admission.v1",
-    UI_PROTOCOL_FEATURE_PLAN_TODOS_V1,
-    UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1,
-    UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
-    UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
-    UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
-    UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
-    UI_PROTOCOL_FEATURE_PROJECTION_WRITE_PATH_V1,
-    UI_PROTOCOL_FEATURE_SESSION_FILE_MUTATIONS_V1,
-    UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
-    UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
-    UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
-    UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
-    UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1,
-    UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1,
-    UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1,
-    UI_PROTOCOL_FEATURE_REVIEW_START_V1,
-    UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1,
-    UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
-    "skill.actions.v1",
-    "skill.action_jobs.v1",
-    UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1,
 ];
 
 /// Returns the feature flag that gates `method` per spec § 7 capability
@@ -480,6 +468,8 @@ fn method_capability_gate(method: &str) -> Option<&'static str> {
         methods::THREAD_GRAPH_GET => Some(UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1),
         methods::TURN_STATE_GET => Some(UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1),
         methods::LAUNCH_RESOLVE => Some(UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1),
+        methods::SESSION_TURN_COMMIT_PREPARE => Some(UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1),
+        methods::SESSION_TURN_COMMIT_APPLY => Some(UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1),
         methods::SESSION_FILES_READ => Some(UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1),
         methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
             Some(UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1)
@@ -520,6 +510,9 @@ fn method_capability_gate(method: &str) -> Option<&'static str> {
         | methods::CRON_DELETE
         | methods::CRON_LIST
         | methods::CRON_TOGGLE => Some(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1),
+        methods::CRON_UPDATE | methods::CRON_RUN_NOW | methods::CRON_RUNS => {
+            Some(CRON_MANAGEMENT_FEATURE)
+        }
         methods::AGENT_LIST
         | methods::AGENT_STATUS_READ
         | methods::AGENT_OUTPUT_READ
@@ -564,6 +557,7 @@ pub mod approval_kinds {
     /// UPCR-2026-035: a host-routed app tool's call. The host renders the
     /// sheet from `typed_details.host_tool`.
     pub const HOST_TOOL: &str = "host_tool";
+    pub const SPEND: &str = "spend";
 }
 
 pub mod approval_scopes {
@@ -583,7 +577,7 @@ pub mod approval_scopes {
 ///
 /// `unspecified` is intentionally distinct from `low`: the server does not
 /// silently downgrade unknown tool risk.
-pub const RISK_UNSPECIFIED: &str = "unspecified";
+pub(crate) const RISK_UNSPECIFIED: &str = "unspecified";
 
 /// Normalize a manifest-declared tool risk.
 ///
@@ -623,14 +617,6 @@ pub fn tool_approval_risk(tool_name: &str) -> String {
 fn tool_approval_risk_registry() -> &'static RwLock<HashMap<String, String>> {
     static REGISTRY: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-#[doc(hidden)]
-pub fn clear_tool_approval_risks_for_test() {
-    tool_approval_risk_registry()
-        .write()
-        .expect("tool approval risk registry poisoned")
-        .clear();
 }
 
 /// JSON-RPC and Octos-application error codes (spec §10 "Error Model").
@@ -862,10 +848,6 @@ impl<T> RpcRequest<T> {
             params,
         }
     }
-
-    pub fn is_jsonrpc_v2(&self) -> bool {
-        self.jsonrpc == JSON_RPC_VERSION
-    }
 }
 
 /// Generic JSON-RPC success envelope.
@@ -884,10 +866,6 @@ impl<T> RpcResponse<T> {
             result,
         }
     }
-
-    pub fn is_jsonrpc_v2(&self) -> bool {
-        self.jsonrpc == JSON_RPC_VERSION
-    }
 }
 
 /// Generic JSON-RPC notification envelope.
@@ -905,10 +883,6 @@ impl<T> RpcNotification<T> {
             method: method.into(),
             params,
         }
-    }
-
-    pub fn is_jsonrpc_v2(&self) -> bool {
-        self.jsonrpc == JSON_RPC_VERSION
     }
 }
 
@@ -971,46 +945,6 @@ impl RpcError {
             "session_id": session_id,
         }))
     }
-
-    /// Spec §10 `unknown_turn`.
-    pub fn unknown_turn(turn_id: &TurnId) -> Self {
-        let turn_id_str = turn_id.0.to_string();
-        Self::new(
-            rpc_error_codes::UNKNOWN_TURN,
-            format!("unknown turn: {turn_id_str}"),
-        )
-        .with_data(serde_json::json!({
-            "kind": "unknown_turn",
-            "turn_id": turn_id_str,
-        }))
-    }
-
-    /// Spec §10 `unknown_approval`.
-    pub fn unknown_approval_id(approval_id: &ApprovalId) -> Self {
-        let approval_id_str = approval_id.0.to_string();
-        Self::new(
-            rpc_error_codes::UNKNOWN_APPROVAL_ID,
-            format!("unknown approval id: {approval_id_str}"),
-        )
-        .with_data(serde_json::json!({
-            "kind": "unknown_approval",
-            "approval_id": approval_id_str,
-        }))
-    }
-
-    /// Spec §10 `unknown_preview`.
-    pub fn unknown_preview_id(preview_id: &PreviewId) -> Self {
-        let preview_id_str = preview_id.0.to_string();
-        Self::new(
-            rpc_error_codes::UNKNOWN_PREVIEW_ID,
-            format!("unknown preview id: {preview_id_str}"),
-        )
-        .with_data(serde_json::json!({
-            "kind": "unknown_preview",
-            "preview_id": preview_id_str,
-        }))
-    }
-
     /// Spec §10 `unknown_task`.
     pub fn unknown_task_id(task_id: &TaskId) -> Self {
         let task_id_str = task_id.to_string();
@@ -1050,41 +984,6 @@ impl RpcError {
     pub fn permission_denied(message: impl Into<String>) -> Self {
         Self::new(rpc_error_codes::PERMISSION_DENIED, message)
     }
-
-    /// Spec §10 `approval_not_pending` (`-32011`). Carries the recorded
-    /// decision in `data.recorded_decision` (snake-case form).
-    pub fn approval_not_pending(decision: ApprovalDecision) -> Self {
-        let recorded =
-            serde_json::to_value(decision).expect("ApprovalDecision serializes to a JSON string");
-        Self::new(
-            rpc_error_codes::APPROVAL_NOT_PENDING,
-            "approval is no longer pending",
-        )
-        .with_data(serde_json::json!({ "recorded_decision": recorded }))
-    }
-
-    /// Read back the recorded decision attached to an
-    /// `APPROVAL_NOT_PENDING` (`-32011`) error, if present and well-formed.
-    pub fn recorded_decision(&self) -> Option<ApprovalDecision> {
-        if self.code != rpc_error_codes::APPROVAL_NOT_PENDING {
-            return None;
-        }
-        let data = self.data.as_ref()?;
-        let recorded = data.get("recorded_decision")?.clone();
-        serde_json::from_value(recorded).ok()
-    }
-
-    /// Spec §10 capability-mismatch error. Carries a typed
-    /// `UnsupportedCapabilityReport` in `data` for uniform client handling.
-    pub fn unsupported_capability(method: impl Into<String>, reason: impl Into<String>) -> Self {
-        let report = UnsupportedCapabilityReport::method(method, reason);
-        Self::new(
-            rpc_error_codes::UNSUPPORTED_CAPABILITY,
-            format!("unsupported capability: {}", report.method),
-        )
-        .with_data(report.to_error_data())
-    }
-
     /// Spec §10 `runtime_unavailable` / `runtime_not_ready`.
     pub fn runtime_not_ready(message: impl Into<String>) -> Self {
         Self::new(rpc_error_codes::RUNTIME_NOT_READY, message)
@@ -1172,14 +1071,6 @@ impl RpcErrorResponse {
             error,
         }
     }
-
-    pub fn for_request<T>(request: &RpcRequest<T>, error: RpcError) -> Self {
-        Self::new(Some(request.id.clone()), error)
-    }
-
-    pub fn is_jsonrpc_v2(&self) -> bool {
-        self.jsonrpc == JSON_RPC_VERSION
-    }
 }
 
 fn validate_jsonrpc_version(jsonrpc: &str) -> Result<(), RpcError> {
@@ -1217,6 +1108,11 @@ pub mod methods {
     pub const PEER_TEAM_LIST: &str = "peer/team/list";
     pub const PEER_TEAM_LEADER_SET: &str = "peer/team/leader/set";
     pub const PEER_TEAM_MESSAGE: &str = "peer/team/message";
+    /// UPCR-2026-RF506E103 `peer/team/message_received` — a workspace peer
+    /// message was delivered to this session and recorded in its history.
+    /// Durable; gated by
+    /// [`super::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1`].
+    pub const PEER_TEAM_MESSAGE_RECEIVED: &str = "peer/team/message_received";
     pub const CONFIG_CAPABILITIES_LIST: &str = "config/capabilities/list";
     pub const SESSION_STATUS_READ: &str = "session/status/read";
     /// UPCR-2026-067 actual backend/image/tool facts for one session runtime.
@@ -1437,9 +1333,15 @@ pub mod methods {
     /// Replaces `GET /api/sessions/{id}/files` — files panel listing.
     pub const SESSION_FILES_LIST: &str = "session/files.list";
     /// Reads a byte range from one session file as base64 content.
+    pub const SESSION_INSTRUCTIONS_READ: &str = "session/instructions/read";
+    pub const SESSION_INSTRUCTIONS_UPDATE: &str = "session/instructions/update";
     pub const SESSION_DELIVERED_TEXT_OPEN: &str = "session/delivered_text/open";
     pub const SESSION_DELIVERED_TEXT_SAVE: &str = "session/delivered_text/save";
     pub const SESSION_FILES_READ: &str = "session/files/read";
+    /// Review one turn's local Git changes.
+    pub const SESSION_TURN_COMMIT_PREPARE: &str = "session/turn_commit/prepare";
+    /// Publish the reviewed local Git commit.
+    pub const SESSION_TURN_COMMIT_APPLY: &str = "session/turn_commit/apply";
     /// Replaces `GET /api/sessions/{id}/tasks` — background tasks panel.
     pub const SESSION_TASKS_LIST: &str = "session/tasks.list";
     /// Replaces `GET /api/sessions/{id}/workspace-contract` — workspace
@@ -1452,6 +1354,9 @@ pub mod methods {
     /// Replaces `GET /api/status` — agent/server status (distinct from
     /// `/api/auth/status` which stays REST).
     pub const SYSTEM_STATUS_GET: &str = "system/status.get";
+    pub const NOTIFICATION_GET: &str = "notification/get";
+    pub const NOTIFICATION_SET: &str = "notification/set";
+    pub const NOTIFICATION_RESOLVE: &str = "notification/resolve";
     /// UPCR-2026-R0181A057: authenticated, redacted, read-only IM status.
     pub const IM_STATUS_GET: &str = "im/status/get";
     /// Replaces `GET /api/my/content` — content gallery listing.
@@ -1501,6 +1406,9 @@ pub mod methods {
     pub const MEMORY_RECORD_DELETE: &str = "memory/record_delete";
     /// Replaces `GET /api/my/cron` — cron panel job listing.
     pub const CRON_CREATE: &str = "cron/create";
+    pub const CRON_UPDATE: &str = "cron/update";
+    pub const CRON_RUN_NOW: &str = "cron/run_now";
+    pub const CRON_RUNS: &str = "cron/runs";
     pub const CRON_DELETE: &str = "cron/delete";
     pub const CRON_LIST: &str = "cron/list";
     /// Replaces `PUT /api/my/cron/{job_id}/enabled` — cron job toggle.
@@ -1687,6 +1595,8 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::SESSION_MESSAGES_PAGE,
     methods::SESSION_STATUS_GET,
     methods::SESSION_FILES_LIST,
+    methods::SESSION_TURN_COMMIT_PREPARE,
+    methods::SESSION_TURN_COMMIT_APPLY,
     methods::SESSION_FILES_READ,
     methods::SESSION_EXECUTION_ENVIRONMENT_READ,
     methods::SESSION_TASKS_LIST,
@@ -1712,6 +1622,9 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::MEMORY_RECORD_SOURCES,
     methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
+    methods::CRON_UPDATE,
+    methods::CRON_RUN_NOW,
+    methods::CRON_RUNS,
     methods::CRON_DELETE,
     methods::CRON_LIST,
     methods::CRON_TOGGLE,
@@ -1780,6 +1693,7 @@ pub const UI_PROTOCOL_NOTIFICATION_METHODS: &[&str] = &[
     methods::PEER_STAGED,
     methods::PEER_CLOSED,
     methods::BACKGROUND_ACTIVITY,
+    methods::PEER_TEAM_MESSAGE_RECEIVED,
     methods::PEER_TOOL_CALL,
     methods::PEER_TOOL_CANCEL,
     methods::PEER_INPUT,
@@ -1844,6 +1758,8 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::SESSION_MESSAGES_PAGE,
     methods::SESSION_STATUS_GET,
     methods::SESSION_FILES_LIST,
+    methods::SESSION_TURN_COMMIT_PREPARE,
+    methods::SESSION_TURN_COMMIT_APPLY,
     methods::SESSION_FILES_READ,
     methods::SESSION_EXECUTION_ENVIRONMENT_READ,
     methods::SESSION_TASKS_LIST,
@@ -1869,6 +1785,9 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::MEMORY_RECORD_SOURCES,
     methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
+    methods::CRON_UPDATE,
+    methods::CRON_RUN_NOW,
+    methods::CRON_RUNS,
     methods::CRON_DELETE,
     methods::CRON_LIST,
     methods::CRON_TOGGLE,
@@ -1901,12 +1820,6 @@ impl UiProtocolVersion {
             jsonrpc: JSON_RPC_VERSION.to_owned(),
         }
     }
-
-    pub fn is_supported_by_current_runtime(&self) -> bool {
-        self.protocol == UI_PROTOCOL_V1
-            && self.schema_version <= UI_PROTOCOL_SCHEMA_VERSION
-            && self.jsonrpc == JSON_RPC_VERSION
-    }
 }
 
 /// Capability payload suitable for a client/server handshake.
@@ -1933,44 +1846,6 @@ impl UiProtocolCapabilities {
             unsupported: Vec::new(),
         }
     }
-
-    pub fn full_protocol() -> Self {
-        Self::new(
-            UI_PROTOCOL_COMMAND_METHODS,
-            UI_PROTOCOL_NOTIFICATION_METHODS,
-        )
-        .with_supported_features([
-            UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
-            UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1,
-            UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
-            UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1,
-            UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1,
-            UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
-            UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1,
-            UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1,
-            UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1,
-            UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
-            UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
-            UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
-            UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
-            UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
-            UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
-            UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1,
-            UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1,
-            UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1,
-            UI_PROTOCOL_FEATURE_REVIEW_START_V1,
-            UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1,
-            UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1,
-            UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
-            UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
-            UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1,
-            UI_PROTOCOL_FEATURE_PLAN_TODOS_V1,
-            UI_PROTOCOL_FEATURE_SMART_HOME_V1,
-            UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
-            UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
-        ])
-    }
-
     pub fn first_server_slice() -> Self {
         let mut capabilities = Self::new(
             UI_PROTOCOL_FIRST_SERVER_METHODS,
@@ -2001,6 +1876,9 @@ impl UiProtocolCapabilities {
                     *feature != UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1
                 })
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1)
+                // UPCR-2026-RF506E103 adds a notification kind and a hydrated
+                // row a legacy client cannot render; never claimed unrequested.
+                .filter(|feature| *feature != UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1)
                 // Adds `work_mode` to open/hydrate/list replies; opt-in only.
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1)
                 .filter(|feature| *feature != UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1)
@@ -2081,13 +1959,6 @@ impl UiProtocolCapabilities {
             .collect();
         self
     }
-
-    pub fn supports_method(&self, method: &str) -> bool {
-        self.supported_methods
-            .iter()
-            .any(|candidate| candidate == method)
-    }
-
     pub fn supports_feature(&self, feature: &str) -> bool {
         self.supported_features
             .iter()
@@ -2135,12 +2006,7 @@ pub enum ProtocolCompat {
     SchemaIncompatible { server: u32, client: u32 },
 }
 
-impl ProtocolCompat {
-    /// Whether the comparison found no problems at all.
-    pub fn is_compatible(&self) -> bool {
-        matches!(self, ProtocolCompat::Compatible)
-    }
-}
+impl ProtocolCompat {}
 
 /// Pure protocol-compatibility comparator (no new deps; reasons only over the
 /// existing protocol consts + the advertised capability payload).
@@ -2266,45 +2132,13 @@ pub enum UiResultKind {
     ThreadGraphGet,
     TurnStateGet,
     SessionBtw,
+    TurnCommitPrepare,
+    TurnCommitApply,
     SessionFilesRead,
     SessionExecutionEnvironmentRead,
     SessionAppendMessage,
     UnsupportedCapability,
 }
-
-pub fn first_server_result_kind_for_method(method: &str) -> Option<UiResultKind> {
-    match method {
-        methods::PROFILE_LOCAL_CREATE => Some(UiResultKind::ProfileLocalCreate),
-        methods::SESSION_OPEN => Some(UiResultKind::SessionOpen),
-        methods::TURN_START => Some(UiResultKind::TurnStart),
-        methods::TURN_INTERRUPT => Some(UiResultKind::TurnInterrupt),
-        methods::APPROVAL_RESPOND => Some(UiResultKind::ApprovalRespond),
-        methods::APPROVAL_SCOPES_LIST => Some(UiResultKind::ApprovalScopesList),
-        methods::APPROVAL_SCOPES_REVOKE => Some(UiResultKind::ApprovalScopesRevoke),
-        methods::PERMISSION_PROFILE_LIST => Some(UiResultKind::PermissionProfileList),
-        methods::PERMISSION_PROFILE_SET => Some(UiResultKind::PermissionProfileSet),
-        methods::DIFF_PREVIEW_GET => Some(UiResultKind::DiffPreviewGet),
-        methods::TASK_LIST => Some(UiResultKind::TaskList),
-        methods::TASK_CANCEL => Some(UiResultKind::TaskCancel),
-        methods::TASK_RESTART_FROM_NODE => Some(UiResultKind::TaskRestartFromNode),
-        methods::TASK_OUTPUT_READ => Some(UiResultKind::TaskOutputRead),
-        methods::TASK_ARTIFACT_LIST => Some(UiResultKind::TaskArtifactList),
-        methods::TASK_ARTIFACT_READ => Some(UiResultKind::TaskArtifactRead),
-        methods::SESSION_HYDRATE => Some(UiResultKind::SessionHydrate),
-        methods::SESSION_ROLLBACK => Some(UiResultKind::SessionRollback),
-        methods::SESSION_FORK => Some(UiResultKind::SessionFork),
-        methods::THREAD_GRAPH_GET => Some(UiResultKind::ThreadGraphGet),
-        methods::TURN_STATE_GET => Some(UiResultKind::TurnStateGet),
-        methods::SESSION_BTW => Some(UiResultKind::SessionBtw),
-        methods::SESSION_FILES_READ => Some(UiResultKind::SessionFilesRead),
-        methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
-            Some(UiResultKind::SessionExecutionEnvironmentRead)
-        }
-        methods::SESSION_APPEND_MESSAGE => Some(UiResultKind::SessionAppendMessage),
-        _ => None,
-    }
-}
-
 /// Minimal input item for a started turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2569,6 +2403,9 @@ pub struct ApprovalRespondParams {
     pub approval_scope: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_note: Option<String>,
+    /// An approval opened through a notification retains that notification's deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_event_id: Option<Uuid>,
 }
 
 impl ApprovalRespondParams {
@@ -2583,6 +2420,7 @@ impl ApprovalRespondParams {
             decision,
             approval_scope: None,
             client_note: None,
+            notification_event_id: None,
         }
     }
 }
@@ -3281,6 +3119,7 @@ pub struct TaskOutputReadResult {
 /// `include` filter. Unknown tokens are silently dropped per UPCR-2026-009.
 pub mod hydrate_sections {
     pub const MESSAGES: &str = "messages";
+    pub const COMPLETE_MESSAGES: &str = "complete_messages";
     pub const THREADS: &str = "threads";
     pub const TURNS: &str = "turns";
     pub const PENDING_APPROVALS: &str = "pending_approvals";
@@ -3396,6 +3235,27 @@ pub struct HydratedMessage {
     /// every non-tool row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_error: Option<bool>,
+    /// UPCR-2026-RF506E103: present on the row that records a delivered
+    /// workspace peer message, for connections that negotiated
+    /// `peer.team_message_record.v1` (others do not receive the row). The
+    /// row's `content` is the attributed prompt the model was given; clients
+    /// render this record instead and never show the row as typed input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_message: Option<PeerMessageRecord>,
+}
+
+/// UPCR-2026-RF506E103: who sent a workspace peer message and what it said.
+/// Carried by `peer/team/message_received` and by
+/// [`HydratedMessage::peer_message`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerMessageRecord {
+    /// Team agent id of the sending session (`workspace-2`).
+    pub from_agent: String,
+    /// The message body as the sender wrote it.
+    pub text: String,
+    /// `true` when the coordinator admitted this message as an assignment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assignment: bool,
 }
 
 /// One tool call made by an assistant row, in `HydratedMessage.tool_calls`
@@ -4307,8 +4167,28 @@ pub const SESSION_TITLE_SET_MAX_CHARS: usize = 200;
 
 /// Params for `session/delete`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionDeleteParams {
-    pub session_id: String,
+#[serde(rename_all = "snake_case", try_from = "DeleteSelector")]
+pub enum SessionDeleteParams {
+    SessionId(String),
+    SessionRef(String),
+}
+
+#[derive(Deserialize)]
+struct DeleteSelector {
+    session_id: Option<String>,
+    session_ref: Option<String>,
+}
+
+impl TryFrom<DeleteSelector> for SessionDeleteParams {
+    type Error = &'static str;
+
+    fn try_from(value: DeleteSelector) -> Result<Self, Self::Error> {
+        match (value.session_id, value.session_ref) {
+            (Some(id), None) if !id.is_empty() => Ok(Self::SessionId(id)),
+            (None, Some(reference)) if !reference.is_empty() => Ok(Self::SessionRef(reference)),
+            _ => Err("session/delete requires one session_id or session_ref"),
+        }
+    }
 }
 
 /// Result for `session/delete`. Empty (the REST `DELETE` returns
@@ -4906,6 +4786,18 @@ pub struct CronCreateParams {
     pub mode: CronCreateMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CronUpdateParams {
+    pub session_id: SessionKey,
+    pub job_id: String,
+    pub expected_revision: String,
+    pub patch: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5368,6 +5260,8 @@ pub enum UiCommand {
     SessionMessagesPage(SessionMessagesPageParams),
     SessionStatusGet(SessionStatusGetParams),
     SessionFilesList(SessionFilesListParams),
+    TurnCommitPrepare(TurnCommitPrepareParams),
+    TurnCommitApply(TurnCommitApplyParams),
     SessionFilesRead(SessionFilesReadParams),
     SessionExecutionEnvironmentRead(SessionExecutionEnvironmentReadParams),
     SessionTasksList(SessionTasksListParams),
@@ -5393,6 +5287,9 @@ pub enum UiCommand {
     MemoryRecordSources(MemoryRecordSourcesParams),
     MemoryRecordDelete(MemoryRecordDeleteParams),
     CronCreate(CronCreateParams),
+    CronUpdate(CronUpdateParams),
+    CronRunNow(CronRunNowParams),
+    CronRuns(CronRunsParams),
     CronDelete(CronDeleteParams),
     CronList(CronListParams),
     CronToggle(CronToggleParams),
@@ -5447,6 +5344,8 @@ impl UiCommand {
             Self::SessionMessagesPage(_) => methods::SESSION_MESSAGES_PAGE,
             Self::SessionStatusGet(_) => methods::SESSION_STATUS_GET,
             Self::SessionFilesList(_) => methods::SESSION_FILES_LIST,
+            Self::TurnCommitPrepare(_) => methods::SESSION_TURN_COMMIT_PREPARE,
+            Self::TurnCommitApply(_) => methods::SESSION_TURN_COMMIT_APPLY,
             Self::SessionFilesRead(_) => methods::SESSION_FILES_READ,
             Self::SessionExecutionEnvironmentRead(_) => methods::SESSION_EXECUTION_ENVIRONMENT_READ,
             Self::SessionTasksList(_) => methods::SESSION_TASKS_LIST,
@@ -5472,6 +5371,9 @@ impl UiCommand {
             Self::MemoryRecordSources(_) => methods::MEMORY_RECORD_SOURCES,
             Self::MemoryRecordDelete(_) => methods::MEMORY_RECORD_DELETE,
             Self::CronCreate(_) => methods::CRON_CREATE,
+            Self::CronUpdate(_) => methods::CRON_UPDATE,
+            Self::CronRunNow(_) => methods::CRON_RUN_NOW,
+            Self::CronRuns(_) => methods::CRON_RUNS,
             Self::CronDelete(_) => methods::CRON_DELETE,
             Self::CronList(_) => methods::CRON_LIST,
             Self::CronToggle(_) => methods::CRON_TOGGLE,
@@ -5527,6 +5429,8 @@ impl UiCommand {
             Self::SessionMessagesPage(params) => serde_json::to_value(params),
             Self::SessionStatusGet(params) => serde_json::to_value(params),
             Self::SessionFilesList(params) => serde_json::to_value(params),
+            Self::TurnCommitPrepare(params) => serde_json::to_value(params),
+            Self::TurnCommitApply(params) => serde_json::to_value(params),
             Self::SessionFilesRead(params) => serde_json::to_value(params),
             Self::SessionExecutionEnvironmentRead(params) => serde_json::to_value(params),
             Self::SessionTasksList(params) => serde_json::to_value(params),
@@ -5552,6 +5456,9 @@ impl UiCommand {
             Self::MemoryRecordSources(params) => serde_json::to_value(params),
             Self::MemoryRecordDelete(params) => serde_json::to_value(params),
             Self::CronCreate(params) => serde_json::to_value(params),
+            Self::CronUpdate(params) => serde_json::to_value(params),
+            Self::CronRunNow(params) => serde_json::to_value(params),
+            Self::CronRuns(params) => serde_json::to_value(params),
             Self::CronDelete(params) => serde_json::to_value(params),
             Self::CronList(params) => serde_json::to_value(params),
             Self::CronToggle(params) => serde_json::to_value(params),
@@ -5652,6 +5559,12 @@ impl UiCommand {
             methods::SESSION_FILES_LIST => {
                 Ok(Self::SessionFilesList(decode_params(method, params)?))
             }
+            methods::SESSION_TURN_COMMIT_PREPARE => {
+                Ok(Self::TurnCommitPrepare(decode_params(method, params)?))
+            }
+            methods::SESSION_TURN_COMMIT_APPLY => {
+                Ok(Self::TurnCommitApply(decode_params(method, params)?))
+            }
             methods::SESSION_FILES_READ => {
                 Ok(Self::SessionFilesRead(decode_params(method, params)?))
             }
@@ -5701,6 +5614,9 @@ impl UiCommand {
                 Ok(Self::MemoryRecordDelete(decode_params(method, params)?))
             }
             methods::CRON_CREATE => Ok(Self::CronCreate(decode_params(method, params)?)),
+            methods::CRON_UPDATE => Ok(Self::CronUpdate(decode_params(method, params)?)),
+            methods::CRON_RUN_NOW => Ok(Self::CronRunNow(decode_params(method, params)?)),
+            methods::CRON_RUNS => Ok(Self::CronRuns(decode_params(method, params)?)),
             methods::CRON_DELETE => Ok(Self::CronDelete(decode_params(method, params)?)),
             methods::CRON_LIST => Ok(Self::CronList(decode_optional_params(method, params)?)),
             methods::CRON_TOGGLE => Ok(Self::CronToggle(decode_params(method, params)?)),
@@ -5815,36 +5731,6 @@ pub struct UiArtifactPaneItem {
     pub size_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiGitPaneSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head: Option<String>,
-    pub clean: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub status: Vec<UiGitStatusItem>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub history: Vec<UiGitHistoryItem>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub limitations: Vec<UiPaneSnapshotLimitation>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiGitStatusItem {
-    pub code: String,
-    pub path: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UiGitHistoryItem {
-    pub commit: String,
-    pub summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6064,6 +5950,8 @@ pub enum UiRpcResult {
     ThreadGraphGet(ThreadGraphGetResult),
     TurnStateGet(TurnStateGetResult),
     SessionBtw(SessionBtwResult),
+    TurnCommitPrepare(TurnCommitPrepareResult),
+    TurnCommitApply(TurnCommitApplyResult),
     SessionFilesRead(SessionFilesReadResult),
     SessionExecutionEnvironmentRead(SessionExecutionEnvironmentReadResult),
     UnsupportedCapability(UnsupportedCapabilityResult),
@@ -6094,6 +5982,8 @@ impl UiRpcResult {
             Self::ThreadGraphGet(_) => UiResultKind::ThreadGraphGet,
             Self::TurnStateGet(_) => UiResultKind::TurnStateGet,
             Self::SessionBtw(_) => UiResultKind::SessionBtw,
+            Self::TurnCommitPrepare(_) => UiResultKind::TurnCommitPrepare,
+            Self::TurnCommitApply(_) => UiResultKind::TurnCommitApply,
             Self::SessionFilesRead(_) => UiResultKind::SessionFilesRead,
             Self::SessionExecutionEnvironmentRead(_) => {
                 UiResultKind::SessionExecutionEnvironmentRead
@@ -6126,6 +6016,8 @@ impl UiRpcResult {
             Self::ThreadGraphGet(_) => Some(methods::THREAD_GRAPH_GET),
             Self::TurnStateGet(_) => Some(methods::TURN_STATE_GET),
             Self::SessionBtw(_) => Some(methods::SESSION_BTW),
+            Self::TurnCommitPrepare(_) => Some(methods::SESSION_TURN_COMMIT_PREPARE),
+            Self::TurnCommitApply(_) => Some(methods::SESSION_TURN_COMMIT_APPLY),
             Self::SessionFilesRead(_) => Some(methods::SESSION_FILES_READ),
             Self::SessionExecutionEnvironmentRead(_) => {
                 Some(methods::SESSION_EXECUTION_ENVIRONMENT_READ)
@@ -6158,76 +6050,11 @@ impl UiRpcResult {
             Self::ThreadGraphGet(result) => serde_json::to_value(result),
             Self::TurnStateGet(result) => serde_json::to_value(result),
             Self::SessionBtw(result) => serde_json::to_value(result),
+            Self::TurnCommitPrepare(result) => serde_json::to_value(result),
+            Self::TurnCommitApply(result) => serde_json::to_value(result),
             Self::SessionFilesRead(result) => serde_json::to_value(result),
             Self::SessionExecutionEnvironmentRead(result) => serde_json::to_value(result),
             Self::UnsupportedCapability(result) => serde_json::to_value(result),
-        }
-    }
-
-    pub fn into_rpc_response(
-        self,
-        id: impl Into<String>,
-    ) -> Result<RpcResponse<Value>, serde_json::Error> {
-        let result = self.into_result_value()?;
-        Ok(RpcResponse::success(id, result))
-    }
-
-    pub fn from_method_and_result(method: &str, result: Value) -> Result<Self, RpcError> {
-        // A server may answer any command method with an
-        // `UnsupportedCapabilityResult` payload (per spec §3 capability
-        // negotiation). The wire shape — an object with a single
-        // `"unsupported"` key — is unambiguous, so peek at it before
-        // committing to the method-specific decode path.
-        if is_unsupported_capability_result(&result) {
-            let parsed: UnsupportedCapabilityResult = decode_result(method, result)?;
-            return Ok(Self::UnsupportedCapability(parsed));
-        }
-        match method {
-            methods::PROFILE_LOCAL_CREATE => {
-                Ok(Self::ProfileLocalCreate(decode_result(method, result)?))
-            }
-            methods::SESSION_OPEN => Ok(Self::SessionOpen(decode_result(method, result)?)),
-            methods::TURN_START => Ok(Self::TurnStart(decode_result(method, result)?)),
-            methods::TURN_INTERRUPT => Ok(Self::TurnInterrupt(decode_result(method, result)?)),
-            methods::APPROVAL_RESPOND => Ok(Self::ApprovalRespond(decode_result(method, result)?)),
-            methods::APPROVAL_SCOPES_LIST => {
-                Ok(Self::ApprovalScopesList(decode_result(method, result)?))
-            }
-            methods::APPROVAL_SCOPES_REVOKE => {
-                Ok(Self::ApprovalScopesRevoke(decode_result(method, result)?))
-            }
-            methods::PERMISSION_PROFILE_LIST => {
-                Ok(Self::PermissionProfileList(decode_result(method, result)?))
-            }
-            methods::PERMISSION_PROFILE_SET => {
-                Ok(Self::PermissionProfileSet(decode_result(method, result)?))
-            }
-            methods::DIFF_PREVIEW_GET => Ok(Self::DiffPreviewGet(decode_result(method, result)?)),
-            methods::TASK_LIST => Ok(Self::TaskList(decode_result(method, result)?)),
-            methods::TASK_CANCEL => Ok(Self::TaskCancel(decode_result(method, result)?)),
-            methods::TASK_RESTART_FROM_NODE => {
-                Ok(Self::TaskRestartFromNode(decode_result(method, result)?))
-            }
-            methods::TASK_OUTPUT_READ => Ok(Self::TaskOutputRead(decode_result(method, result)?)),
-            methods::TASK_ARTIFACT_LIST => {
-                Ok(Self::TaskArtifactList(decode_result(method, result)?))
-            }
-            methods::TASK_ARTIFACT_READ => {
-                Ok(Self::TaskArtifactRead(decode_result(method, result)?))
-            }
-            methods::SESSION_HYDRATE => Ok(Self::SessionHydrate(decode_result(method, result)?)),
-            methods::SESSION_ROLLBACK => Ok(Self::SessionRollback(decode_result(method, result)?)),
-            methods::SESSION_FORK => Ok(Self::SessionFork(decode_result(method, result)?)),
-            methods::THREAD_GRAPH_GET => Ok(Self::ThreadGraphGet(decode_result(method, result)?)),
-            methods::TURN_STATE_GET => Ok(Self::TurnStateGet(decode_result(method, result)?)),
-            methods::SESSION_BTW => Ok(Self::SessionBtw(decode_result(method, result)?)),
-            methods::SESSION_FILES_READ => {
-                Ok(Self::SessionFilesRead(decode_result(method, result)?))
-            }
-            methods::SESSION_EXECUTION_ENVIRONMENT_READ => Ok(
-                Self::SessionExecutionEnvironmentRead(decode_result(method, result)?),
-            ),
-            _ => Err(RpcError::method_not_found(method)),
         }
     }
 }
@@ -6477,11 +6304,6 @@ impl UiProgressMetadata {
 
     pub fn with_message(mut self, message: impl Into<String>) -> Self {
         self.message = Some(message.into());
-        self
-    }
-
-    pub fn with_iteration(mut self, iteration: u32) -> Self {
-        self.iteration = Some(iteration);
         self
     }
 }
@@ -6830,9 +6652,11 @@ pub struct ApprovalHostToolDetails {
 
 /// UPCR-2026-001 typed approval payload. `kind` is intentionally a string
 /// registry so unknown future values can fall back to generic approval text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalTypedDetails {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend: Option<crate::spend::ApprovalSpendDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<ApprovalCommandDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6848,6 +6672,15 @@ pub struct ApprovalTypedDetails {
     /// UPCR-2026-035 `kind: "host_tool"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_tool: Option<ApprovalHostToolDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tool: Option<ApprovalMcpToolDetails>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalMcpToolDetails {
+    pub connector_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ApprovalTypedDetails {
@@ -6859,11 +6692,7 @@ impl ApprovalTypedDetails {
             kind: approval_kinds::COMMAND.to_owned(),
             command: Some(command),
             sandbox,
-            diff: None,
-            filesystem: None,
-            network: None,
-            sandbox_escalation: None,
-            host_tool: None,
+            ..Self::default()
         }
     }
 
@@ -6871,13 +6700,15 @@ impl ApprovalTypedDetails {
     pub fn host_tool(details: ApprovalHostToolDetails) -> Self {
         Self {
             kind: approval_kinds::HOST_TOOL.to_owned(),
-            command: None,
-            sandbox: None,
-            diff: None,
-            filesystem: None,
-            network: None,
-            sandbox_escalation: None,
             host_tool: Some(details),
+            ..Self::default()
+        }
+    }
+    pub fn mcp_tool(details: ApprovalMcpToolDetails) -> Self {
+        Self {
+            kind: "mcp_tool".into(),
+            mcp_tool: Some(details),
+            ..Self::default()
         }
     }
 }
@@ -8035,6 +7866,31 @@ pub struct PeerClosedEvent {
     pub profile_id: String,
 }
 
+/// UPCR-2026-RF506E103 `peer/team/message_received` — a workspace peer
+/// message was delivered to `session_id` and recorded in its history.
+///
+/// Emitted once, when the record commits, before the recipient's reply
+/// streams. Durable (ledger-appended), so reconnect replay redelivers it;
+/// `thread_id` and `message_id` equal the hydrated row's, so a client that
+/// also hydrates the row shows the record once. Sent only to connections
+/// that negotiated `peer.team_message_record.v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTeamMessageReceivedEvent {
+    /// The RECIPIENT session.
+    pub session_id: SessionKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Thread of the recipient turn this message starts.
+    pub thread_id: String,
+    /// Identity of the recorded row (`HydratedMessage.message_id`).
+    pub message_id: String,
+    /// Index of the recorded row in the session history
+    /// (`HydratedMessage.seq`).
+    pub seq: u64,
+    pub persisted_at: DateTime<Utc>,
+    pub peer_message: PeerMessageRecord,
+}
+
 /// #2019 — one background event surfaced to the HUMAN.
 ///
 /// Background events (a monitor's filtered stdout line, a claimed fleet outbox
@@ -8198,6 +8054,9 @@ pub enum UiNotification {
     /// #2019: a background event that woke the model, surfaced to the HUMAN.
     /// See [`BackgroundActivityEvent`].
     BackgroundActivity(BackgroundActivityEvent),
+    /// UPCR-2026-RF506E103: a workspace peer message was delivered to the
+    /// session and recorded. See [`PeerTeamMessageReceivedEvent`].
+    PeerTeamMessageReceived(PeerTeamMessageReceivedEvent),
     /// Canonical projection envelope (`projection/envelope`). The sole
     /// projection lane: every streamed/persisted assistant, reasoning, tool,
     /// file, terminal, and background-child row is carried here. Delivered to
@@ -8272,6 +8131,7 @@ impl UiNotification {
             Self::PeerStaged(_) => methods::PEER_STAGED,
             Self::PeerClosed(_) => methods::PEER_CLOSED,
             Self::BackgroundActivity(_) => methods::BACKGROUND_ACTIVITY,
+            Self::PeerTeamMessageReceived(_) => methods::PEER_TEAM_MESSAGE_RECEIVED,
             Self::EnvelopeV2(_) => methods::PROJECTION_ENVELOPE,
         }
     }
@@ -8330,6 +8190,7 @@ impl UiNotification {
             Self::PeerStaged(event) => &event.session_id,
             Self::PeerClosed(event) => &event.session_id,
             Self::BackgroundActivity(event) => &event.session_id,
+            Self::PeerTeamMessageReceived(event) => &event.session_id,
             Self::EnvelopeV2(event) => &event.session_id,
         }
     }
@@ -8403,6 +8264,9 @@ impl UiNotification {
                 event.topic.as_deref().or_else(|| event.session_id.topic())
             }
             Self::EnvelopeV2(event) => event.topic.as_deref().or_else(|| event.session_id.topic()),
+            Self::PeerTeamMessageReceived(event) => {
+                event.topic.as_deref().or_else(|| event.session_id.topic())
+            }
             _ => self.session_id().topic(),
         }
     }
@@ -8439,6 +8303,7 @@ impl UiNotification {
             Self::VoiceAudioChunk(event) => set_topic_if_absent(&mut event.topic, &topic),
             Self::SessionEventBridged(event) => set_topic_if_absent(&mut event.topic, &topic),
             Self::EnvelopeV2(event) => set_topic_if_absent(&mut event.topic, &topic),
+            Self::PeerTeamMessageReceived(event) => set_topic_if_absent(&mut event.topic, &topic),
             _ => {}
         }
     }
@@ -8505,6 +8370,7 @@ impl UiNotification {
             // #2019: routing keys off `session_id` like every other
             // session-scoped notification; the origin fields are payload.
             Self::BackgroundActivity(params) => serde_json::to_value(params),
+            Self::PeerTeamMessageReceived(params) => serde_json::to_value(params),
             // UPCR-2026-014 (M9-γ) + feat(envelope-wire-routing): the wire
             // shape per spec § 14.1 is the bare `Envelope` fields FLATTENED
             // with the routing keys `session_id` (the bare base key) +
@@ -8659,6 +8525,9 @@ impl UiNotification {
             methods::BACKGROUND_ACTIVITY => {
                 Ok(Self::BackgroundActivity(decode_params(method, params)?))
             }
+            methods::PEER_TEAM_MESSAGE_RECEIVED => Ok(Self::PeerTeamMessageReceived(
+                decode_params(method, params)?,
+            )),
             // UPCR-2026-014 (M9-γ) + feat(envelope-wire-routing): decode
             // the FLATTENED wire frame — bare Envelope keys plus the
             // routing keys `session_id` + `topic`. Backward-compatible:

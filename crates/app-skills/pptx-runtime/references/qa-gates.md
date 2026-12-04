@@ -13,13 +13,8 @@ No page numbers, domain phrases or known defect coordinates belong in this imple
 - The standalone command exits 0 for a mechanical pass, 2 for fail/unknown, and
   1 for an operation error. A successful tool invocation is not a QA pass:
   consume `status`, `failed`, `unknown`, and the report.
-- `evidence_record` **always** reruns this check and combines its results with
-  the existing package/copy/artwork/readability checks. Omitting `qa_check`,
-  supplying `review.qa.status = "pass"`, dismissing a machine ID, or modifying
+- Supplying `review.qa.status = "pass"`, dismissing a machine ID, or modifying
   an inspection JSON cannot clear measured findings.
-- `evidence_status.native_qa` exposes the recorded machine result. Tool-generated
-  QA records are bound into the existing continuation evidence artifact list.
-  No separate task scheduler or kernel-specific PPTX policy is introduced.
 
 The report contains stable finding IDs, object IDs, measurements, context
 viewports and repair guidance. Open the matching actual rendered crop; native
@@ -61,7 +56,7 @@ No clean mechanical result sets `quality_approved` to true.
 
 ## Diagnose before another repair cycle
 
-`cycle`, `qa_check`, `review_pack`, `evidence_record` and `evidence_status`
+`cycle`, `qa_check` and `review_pack`
 return `diagnosis` alongside the native result (under `finding_summary` for a
 review pack). The categories are computed by Rust, not supplied by a model:
 
@@ -80,7 +75,7 @@ Counts are check occurrences, not independent defects. The same object can have
 several findings. The compact `by_code` groups show at most three example object
 references; the complete findings stay in the bound native report. `next_step`
 routes diagnosis; it grants no permission to override failures or unknowns and
-does not replace the host's continuation/exit policy. A reduced unknown count
+does not replace the host's exit policy. A reduced unknown count
 after reclassification is not evidence that a persistent visual defect improved.
 The current tool still cannot automatically approve unsupported geometry.
 
@@ -128,7 +123,7 @@ score. Full-resolution difference views remain unchanged. Incompatible or
 insufficient evidence keeps comparison coverage unknown even if the model
 accepts every difference region. Restore a correct design/blank pair; do not
 classify a different composition as a font change. Old v2 comparisons need
-regeneration. `evidence_record` recomputes this measurement from bound inputs.
+regeneration.
 
 Record each actual visual defect with a stable ID, source page ID and local
 viewport in **render pixels**, before repairing it:
@@ -139,25 +134,10 @@ viewport in **render pixels**, before repairing it:
  "evidence":"attempt-a/rendered/slide-001.png"}
 ```
 
-The tool retains the initial local pixel digest. Submitting `resolved` needs
-the same viewport and changed actual local pixels. No change, a moved viewport,
-a stale baseline, or missing before evidence leaves it open/unknown with a
-specific `closure_check` reason. An unrelated page edit does not suffice.
-Unchanged accepted repair evidence can be reused. Later changes in that local
-area reopen a retained closure for review. Legacy prose-only closures are not
-silently carried forward as verified repairs.
-
-This requirement covers **copy, artwork and readability**, including legacy
-closures. Calling an alignment problem a copy problem does not bypass it.
-If `page_number` is supplied, it is the 1-based display position in the checked
-cycle, and must agree with `page` (the source ID). The evidence PNG must belong
-to that same page. IDs and filenames are not ordinal page numbers.
-
-Changed pixels are **not** proof that a defect disappeared. The independent
-reviewer must still inspect the before/after crop and surrounding context.
-`dismissed` remains a model judgment for false positives/intentional design,
-not a claim of repair, and cannot clear deterministic QA failures. This guard
-does not make a one-pixel change or a false subjective dismissal trustworthy.
+Changed pixels are **not** proof that a defect disappeared; inspect the
+before/after crop and surrounding context. `dismissed` remains a model judgment
+for false positives/intentional design, not a claim of repair, and cannot clear
+deterministic QA failures.
 Final full-page and whole-deck review remains required; a list of inspected
 page IDs does not prove the model actually judged every relevant relation.
 
@@ -189,24 +169,11 @@ Exclusions count actual native glyph pixels, rather than intersecting empty
 text-frame rectangles. Centring uses a fixed physical-unit tolerance; the
 request cannot supply a relaxed threshold or an ignore list.
 
-At the first `evidence_record`, the tool retains the source copy, references,
-declared owners and constraints. Moving text, changing its fit and re-rendering
-is a repair. Deleting source text, changing an existing owner/constraint, removing
-a reference, or changing artwork yields a constraint-change result, not a pass.
-Previously unspecified ownership/reference data may be added; existing targets
-cannot be relaxed. The retained contract survives subsequent attempts.
 An unverified legacy panel may be refined into independent local child owners:
-retain the original panel unchanged; add a new local quad with `parent` equal
-to the old region ID, `scope: "label"` and an artwork-based `basis`; bind the
-relevant text to that child. The child must be entirely inside the original
-envelope and preserve its explicit semantic constraints. Separate slanted
-labels need separate owners; the candidate text's own bounds are not an
-independent measurement. A successfully recorded child becomes the frozen
-target; it cannot be renamed/replaced to escape its constraints. This is a
-constrained refinement, not a reset or authorization to alter the old panel.
-Legitimate content/design revisions need a separately authorized task-contract
-revision; this version deliberately provides no model-callable reset/accept-all
-operation. Preserve history rather than deleting it to proceed.
+add a new local quad with `parent` equal to the panel region ID, `scope: "label"`
+and an artwork-based `basis`; bind the relevant text to that child. The child must
+be entirely inside the panel envelope. Separate slanted labels need separate
+owners; the candidate text's own bounds are not an independent measurement.
 
 ## Enforcement boundary
 
@@ -283,8 +250,7 @@ No page IDs, copy or coordinates from a production deck are built into this tool
 `finding_changes` distinguishes persistent/new/no-longer-detected measurements.
 Changed criteria, engine, constraints or measurement coverage make the reports
 incomparable; they do not create repair credit. A local image change is not a
-visual verdict. The tool does not call a model, mark pictures inspected or alter
-the existing continuation state. Supply these images to the existing producer
+visual verdict. The tool does not call a model or mark pictures inspected. Supply these images to the existing producer
 and independent peer through the host's image-capable tools.
 
 The earlier Python scripts had these additional mechanisms; native-qa-v3.5 adds
@@ -339,4 +305,4 @@ original owner and canvas. `frame_height_adjustment` records the change. This
 does not establish semantic ownership or approve the composite slide.
 
 
-See [review lifecycle](review-lifecycle.md) for immediate finding registration, a separately frozen independent visual route (native failures stay blocking), and verified local observation reuse.
+See [review lifecycle](review-lifecycle.md) for the review pack/submit flow.

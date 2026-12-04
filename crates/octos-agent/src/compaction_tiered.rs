@@ -95,7 +95,7 @@ pub struct MicroCompactionPolicy {
 }
 
 /// Default number of recently-touched files to pin (#2131).
-pub const DEFAULT_TIER1_PIN_RECENT_FILES: u32 = 5;
+pub(crate) const DEFAULT_TIER1_PIN_RECENT_FILES: u32 = 5;
 
 fn default_pin_recent_files() -> u32 {
     DEFAULT_TIER1_PIN_RECENT_FILES
@@ -117,18 +117,6 @@ impl Default for MicroCompactionPolicy {
 }
 
 impl MicroCompactionPolicy {
-    /// Convenience builder matching the parent module's fluent style.
-    pub fn with_max_age_turns(mut self, max_age_turns: u32) -> Self {
-        self.max_age_turns = max_age_turns;
-        self
-    }
-
-    /// Convenience builder for the size threshold.
-    pub fn with_max_size_bytes_per_result(mut self, max_size_bytes_per_result: u32) -> Self {
-        self.max_size_bytes_per_result = max_size_bytes_per_result;
-        self
-    }
-
     /// Prune stale/oversized tool results in-place.
     ///
     /// `protected_tool_call_ids` receives tool_call IDs that must survive the
@@ -432,7 +420,7 @@ impl Tier1Report {
 // ─── Tier 2: ApiMicroCompactionConfig ────────────────────────────────────────
 
 /// Default turns to keep when the tier-2 header is enabled.
-pub const DEFAULT_TIER2_KEEP_LAST_N_TURNS: u32 = 10;
+pub(crate) const DEFAULT_TIER2_KEEP_LAST_N_TURNS: u32 = 10;
 
 /// Anthropic server-side tool-use clearing request BUILDER (tier 2).
 ///
@@ -443,7 +431,7 @@ pub const DEFAULT_TIER2_KEEP_LAST_N_TURNS: u32 = 10;
 /// prune stale tool uses on its side.  We emit exactly that payload; we do
 /// not try to replicate Anthropic's server-side clearing logic ourselves.
 ///
-/// When [`Self::enabled`] is `false` (the default), [`Self::into_context_management_json`]
+/// When [`Self::enabled`] is `false` (the default), [`Self::payload_for_provider`]
 /// returns `None` and the agent loop sends no additional payload.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiMicroCompactionConfig {
@@ -479,22 +467,12 @@ impl ApiMicroCompactionConfig {
         }
     }
 
-    pub fn with_keep_last_n_turns(mut self, keep: u32) -> Self {
-        self.keep_last_n_turns = keep;
-        self
-    }
-
-    pub fn with_emit_clear_tool_uses_header(mut self, emit: bool) -> Self {
-        self.emit_clear_tool_uses_header = emit;
-        self
-    }
-
-    /// Build the opaque `context_management` payload.  Returns `None` when
-    /// tier 2 is disabled (or the header has been explicitly suppressed) so
-    /// the caller can safely merge it into `ChatConfig.context_management`
-    /// without introducing noise.
-    pub fn into_context_management_json(&self) -> Option<serde_json::Value> {
-        if !self.enabled || !self.emit_clear_tool_uses_header {
+    /// Build the provider's tool-use clearing payload when tier 2 and its header are enabled.
+    pub(crate) fn payload_for_provider(&self, provider_name: &str) -> Option<serde_json::Value> {
+        if !is_anthropic_provider(provider_name)
+            || !self.enabled
+            || !self.emit_clear_tool_uses_header
+        {
             return None;
         }
         Some(serde_json::json!({
@@ -509,22 +487,12 @@ impl ApiMicroCompactionConfig {
             ]
         }))
     }
-
-    /// Build a `(provider_name, payload)` pair that a call-site can feed into
-    /// `build_tier2_payload_for`.  Separate helper so tests can assert the
-    /// provider gating without instantiating a full agent.
-    pub fn payload_for_provider(&self, provider_name: &str) -> Option<serde_json::Value> {
-        if !is_anthropic_provider(provider_name) {
-            return None;
-        }
-        self.into_context_management_json()
-    }
 }
 
 /// Classifier used by [`ApiMicroCompactionConfig::payload_for_provider`] and
 /// [`TieredCompactionRunner::build_tier2_payload_for`].  Exposed so tests can
 /// exercise it directly.
-pub fn is_anthropic_provider(provider_name: &str) -> bool {
+pub(crate) fn is_anthropic_provider(provider_name: &str) -> bool {
     // Registry labels sometimes include upstream aliases (`zai`, `r9s`,
     // `glm`, `any`, `bedrock-anthropic`, etc.) that still speak the
     // Anthropic wire format.  Rather than hard-coding every alias we treat
@@ -562,31 +530,6 @@ impl FullCompactor for FullCompactionRunner {
     }
 }
 
-/// Outcome of a tier-3 pass, exposed so callers can record metrics without
-/// reaching into the inner [`CompactionOutcome`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Tier3Report {
-    pub performed: bool,
-    pub messages_dropped: usize,
-    pub tool_results_replaced: usize,
-    pub tokens_before: u32,
-    pub tokens_after: u32,
-    pub summarizer_kind: &'static str,
-}
-
-impl From<CompactionOutcome> for Tier3Report {
-    fn from(o: CompactionOutcome) -> Self {
-        Self {
-            performed: o.performed,
-            messages_dropped: o.messages_dropped,
-            tool_results_replaced: o.tool_results_replaced,
-            tokens_before: o.tokens_before,
-            tokens_after: o.tokens_after,
-            summarizer_kind: o.summarizer_kind,
-        }
-    }
-}
-
 // ─── Three-tier runner ───────────────────────────────────────────────────────
 
 /// Unified three-tier compaction runner.
@@ -605,7 +548,6 @@ impl From<CompactionOutcome> for Tier3Report {
 pub struct TieredCompactionRunner {
     tier1: MicroCompactionPolicy,
     tier2: ApiMicroCompactionConfig,
-    tier3: Box<dyn FullCompactor>,
 }
 
 impl std::fmt::Debug for TieredCompactionRunner {
@@ -613,33 +555,14 @@ impl std::fmt::Debug for TieredCompactionRunner {
         f.debug_struct("TieredCompactionRunner")
             .field("tier1", &self.tier1)
             .field("tier2", &self.tier2)
-            .field("tier3", &"<dyn FullCompactor>")
             .finish()
     }
 }
 
 impl TieredCompactionRunner {
     /// Build a runner from explicit tier configuration.
-    pub fn new(
-        tier1: MicroCompactionPolicy,
-        tier2: ApiMicroCompactionConfig,
-        tier3: Box<dyn FullCompactor>,
-    ) -> Self {
-        Self {
-            tier1,
-            tier2,
-            tier3,
-        }
-    }
-
-    /// Access the tier 1 policy.
-    pub fn tier1(&self) -> &MicroCompactionPolicy {
-        &self.tier1
-    }
-
-    /// Access the tier 2 config.
-    pub fn tier2(&self) -> &ApiMicroCompactionConfig {
-        &self.tier2
+    pub fn new(tier1: MicroCompactionPolicy, tier2: ApiMicroCompactionConfig) -> Self {
+        Self { tier1, tier2 }
     }
 
     /// Run tier 1 in-place over `messages`, skipping any tool results whose
@@ -654,59 +577,9 @@ impl TieredCompactionRunner {
             .prune_with_pass(messages, protected_tool_call_ids, pass)
     }
 
-    /// Build the opaque tier 2 payload without considering provider gating.
-    /// Call-sites that know the provider is Anthropic can use this; every
-    /// other caller should prefer [`Self::build_tier2_payload_for`].
-    pub fn build_tier2_payload(&self) -> Option<serde_json::Value> {
-        self.tier2.into_context_management_json()
-    }
-
     /// Build the tier 2 payload only if `provider_name` is Anthropic-flavoured.
-    pub fn build_tier2_payload_for(&self, provider_name: &str) -> Option<serde_json::Value> {
+    pub(crate) fn build_tier2_payload_for(&self, provider_name: &str) -> Option<serde_json::Value> {
         self.tier2.payload_for_provider(provider_name)
-    }
-
-    /// Run tier 3 when the underlying [`FullCompactor`] reports the
-    /// conversation exceeds its threshold. Returns `None` when tier 3 does
-    /// not fire so the caller can emit a `no-op` metric.
-    pub fn maybe_run_tier3(
-        &self,
-        messages: &mut Vec<Message>,
-        phase: CompactionPhase,
-    ) -> Option<Tier3Report> {
-        self.tier3.needs_compaction(messages)?;
-        let outcome = self.tier3.compact(messages, phase);
-        Some(outcome.into())
-    }
-
-    /// M8.4/M8.5 fix-first item 7: tier-3 compaction boundary hook.
-    ///
-    /// When tier 3 fires, the old tool-result messages containing
-    /// `[FILE_UNCHANGED]` stubs are pruned/summarised. The matching
-    /// entries in the [`crate::file_state_cache::FileStateCache`] must
-    /// be cleared so a subsequent `read_file` does not short-circuit
-    /// against stale identity. The M8.4 docs promised this; the fix-
-    /// first checklist pins it.
-    ///
-    /// Callers that attach both the tiered runner and a file-state
-    /// cache should follow a tier-3 run with a
-    /// `cache.clear()` call — this helper performs the conditional
-    /// clear inline so the contract is easier to adopt.
-    pub fn run_tier3_and_invalidate_cache(
-        &self,
-        messages: &mut Vec<Message>,
-        phase: CompactionPhase,
-        file_state_cache: Option<&std::sync::Arc<crate::file_state_cache::FileStateCache>>,
-    ) -> Option<Tier3Report> {
-        let report = self.maybe_run_tier3(messages, phase)?;
-        // Tier 3 fired — clear the cache unconditionally. Partial
-        // invalidation would require tracking which files the pruned
-        // messages referenced; until that arrives, dropping the whole
-        // cache is the correctness-first policy.
-        if let Some(cache) = file_state_cache {
-            cache.clear();
-        }
-        Some(report)
     }
 }
 

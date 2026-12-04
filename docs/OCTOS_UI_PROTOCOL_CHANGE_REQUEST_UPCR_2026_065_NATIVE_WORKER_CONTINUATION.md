@@ -43,7 +43,6 @@ claim that an artifact passed visual review.
 ## References
 
 - [UI protocol specification](../api/OCTOS_UI_PROTOCOL_V1_SPEC_2026-04-24.md)
-- [Evidence continuation behavior](evidence-continuation.md)
 - [OUP transport implementation](../crates/octos-cli/src/api/ui_protocol_transport.rs)
 - [Child stream projection](../crates/octos-cli/src/api/ui_protocol_progress.rs)
 

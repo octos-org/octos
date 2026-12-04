@@ -45,7 +45,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 /// carries — the `[denied]` class from issue #1976. Violations must never be
 /// silent: the model sees this in the tool error, the host can sink it into
 /// the goal ledger.
-pub const DENIED_MARKER: &str = "[denied]";
+pub(crate) const DENIED_MARKER: &str = "[denied]";
 
 /// One recorded write-grant violation, as handed to a
 /// [`WriteGrantViolationSink`].
@@ -164,7 +164,7 @@ impl WritePathGrant {
     /// symlink safety is enforced at OPEN time by the component-wise
     /// `O_NOFOLLOW` walk, not by a check-time canonicalize that a later open
     /// could contradict.
-    pub fn check_write(
+    pub(crate) fn check_write(
         &self,
         workspace_root: &Path,
         resolved: &Path,
@@ -197,7 +197,7 @@ impl WritePathGrant {
     /// allowlisted or not (issue #1976: created, never modified); otherwise
     /// the allowlist applies exactly as for writes, returning the
     /// workspace-relative path the caller opens via [`confined_open_rdwr`].
-    pub fn check_edit(
+    pub(crate) fn check_edit(
         &self,
         workspace_root: &Path,
         resolved: &Path,
@@ -221,7 +221,12 @@ impl WritePathGrant {
 
     /// The typed refusal for a create-only overwrite (`O_CREAT|O_EXCL` came
     /// back `AlreadyExists`), recorded to the sink like every violation.
-    pub fn deny_overwrite(&self, workspace_root: &Path, display_path: &str, tool: &str) -> String {
+    pub(crate) fn deny_overwrite(
+        &self,
+        workspace_root: &Path,
+        display_path: &str,
+        tool: &str,
+    ) -> String {
         self.record(
             workspace_root,
             tool,
@@ -237,7 +242,7 @@ impl WritePathGrant {
     /// `ELOOP` / `ENOTDIR` from the `O_NOFOLLOW` walk means a symlinked
     /// ancestor (the ancestor-swap TOCTOU) — refuse loudly. `AlreadyExists`
     /// under `create_only` is the overwrite refusal.
-    pub fn map_confined_error(
+    pub(crate) fn map_confined_error(
         &self,
         e: &std::io::Error,
         workspace_root: &Path,
@@ -326,15 +331,21 @@ fn workspace_relative(workspace_root: &Path, resolved: &Path) -> Option<PathBuf>
 
 /// The leaf open discipline for the confined walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfinedLeaf {
+pub(crate) enum ConfinedLeaf {
     /// Open an existing file read-only through the same ancestor fence.
     OpenExistingRead,
+    /// Read-only plus nonblocking mode for callers that reject non-regular
+    /// files via descriptor metadata before reading (inert for regular files).
+    OpenExistingReadNonblocking,
     /// `O_CREAT|O_EXCL` — create, refuse if it already exists (`create_only`).
     CreateNew,
     /// `O_CREAT|O_TRUNC` — create or overwrite (fenced write, not create_only).
     CreateOrTruncate,
     /// `O_RDWR`, no create — the leaf must already exist (fenced edit).
     OpenExistingRw,
+    /// Read-write plus nonblocking mode for cargo's descriptor-revalidated
+    /// recovery of a known empty partial artifact.
+    OpenExistingRwNonblocking,
 }
 
 /// #1976 security round — open `workspace_root`/`rel` for writing via a
@@ -347,11 +358,46 @@ pub enum ConfinedLeaf {
 /// `openat`/`mkdirat` syscalls in a safe API (no `unsafe` under the
 /// workspace-wide `deny(unsafe_code)`).
 #[cfg(unix)]
-pub fn open_confined(
+pub(crate) fn open_confined(
     workspace_root: &Path,
     rel: &Path,
     leaf_mode: ConfinedLeaf,
 ) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, RawMode, openat};
+
+    let create_parents = matches!(
+        leaf_mode,
+        ConfinedLeaf::CreateNew | ConfinedLeaf::CreateOrTruncate
+    );
+    let (dir, leaf) = confined_parent(workspace_root, rel, create_parents)?;
+    let leaf_flags = OFlags::NOFOLLOW
+        | OFlags::CLOEXEC
+        | match leaf_mode {
+            ConfinedLeaf::OpenExistingRead => OFlags::RDONLY,
+            // Inert for regular files; prevents a swapped FIFO/device from
+            // trapping callers before descriptor metadata can reject it.
+            ConfinedLeaf::OpenExistingReadNonblocking => OFlags::RDONLY | OFlags::NONBLOCK,
+            ConfinedLeaf::CreateNew => OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            ConfinedLeaf::CreateOrTruncate => OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+            ConfinedLeaf::OpenExistingRw => OFlags::RDWR,
+            ConfinedLeaf::OpenExistingRwNonblocking => OFlags::RDWR | OFlags::NONBLOCK,
+        };
+    let leaf_fd = openat(
+        &dir,
+        leaf,
+        leaf_flags,
+        Mode::from_raw_mode(0o644 as RawMode),
+    )?;
+    Ok(std::fs::File::from(leaf_fd))
+}
+
+/// Open the parent directory once. Subsequent leaf opens and removals use this descriptor.
+#[cfg(unix)]
+pub(super) fn confined_parent<'a>(
+    workspace_root: &Path,
+    rel: &'a Path,
+    create_parents: bool,
+) -> std::io::Result<(std::os::fd::OwnedFd, &'a std::ffi::OsStr)> {
     use rustix::fs::{Mode, OFlags, RawMode, mkdirat, openat};
     use std::ffi::OsStr;
     use std::io;
@@ -391,10 +437,6 @@ pub fn open_confined(
         Mode::empty(),
     )?;
 
-    let create_parents = matches!(
-        leaf_mode,
-        ConfinedLeaf::CreateNew | ConfinedLeaf::CreateOrTruncate
-    );
     let dir_mode = Mode::from_raw_mode(0o755 as RawMode);
     for name in ancestors {
         dir = match openat(&dir, *name, dir_flags, Mode::empty()) {
@@ -409,21 +451,7 @@ pub fn open_confined(
         };
     }
 
-    let leaf_flags = OFlags::NOFOLLOW
-        | OFlags::CLOEXEC
-        | match leaf_mode {
-            ConfinedLeaf::OpenExistingRead => OFlags::RDONLY,
-            ConfinedLeaf::CreateNew => OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-            ConfinedLeaf::CreateOrTruncate => OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
-            ConfinedLeaf::OpenExistingRw => OFlags::RDWR,
-        };
-    let leaf_fd = openat(
-        &dir,
-        *leaf,
-        leaf_flags,
-        Mode::from_raw_mode(0o644 as RawMode),
-    )?;
-    Ok(std::fs::File::from(leaf_fd))
+    Ok((dir, *leaf))
 }
 
 /// Non-Unix fallback for [`open_confined`].
@@ -444,7 +472,7 @@ pub fn open_confined(
 /// still applies on every platform; only the OS-level ancestor-swap defense is
 /// weaker here.
 #[cfg(not(unix))]
-pub fn open_confined(
+pub(crate) fn open_confined(
     workspace_root: &Path,
     rel: &Path,
     leaf_mode: ConfinedLeaf,
@@ -478,7 +506,7 @@ pub fn open_confined(
     }
     let mut opts = std::fs::OpenOptions::new();
     match leaf_mode {
-        ConfinedLeaf::OpenExistingRead => {
+        ConfinedLeaf::OpenExistingRead | ConfinedLeaf::OpenExistingReadNonblocking => {
             opts.read(true);
         }
         // `create_new` == O_CREAT|O_EXCL: atomically refuses an existing file
@@ -490,7 +518,7 @@ pub fn open_confined(
         ConfinedLeaf::CreateOrTruncate => {
             opts.write(true).create(true).truncate(true);
         }
-        ConfinedLeaf::OpenExistingRw => {
+        ConfinedLeaf::OpenExistingRw | ConfinedLeaf::OpenExistingRwNonblocking => {
             opts.read(true).write(true);
         }
     }
@@ -508,7 +536,7 @@ pub fn open_confined(
 /// `content` to it, off the reactor (`spawn_blocking`). Returns the raw
 /// `io::Error` for the caller to map through
 /// [`WritePathGrant::map_confined_error`].
-pub async fn confined_write(
+pub(crate) async fn confined_write(
     workspace_root: PathBuf,
     rel: PathBuf,
     content: Vec<u8>,
@@ -569,7 +597,7 @@ pub(crate) async fn confined_write_checked(
 /// the bytes. The SAME handle is handed to [`confined_rewrite`] for the
 /// write-back, so read and write bind to one walked object (no re-open, no
 /// ancestor-swap window between them).
-pub async fn confined_open_rdwr(
+pub(crate) async fn confined_open_rdwr(
     workspace_root: PathBuf,
     rel: PathBuf,
 ) -> std::io::Result<(std::fs::File, String)> {
@@ -588,7 +616,7 @@ pub async fn confined_open_rdwr(
 /// with `new_content` (truncate + write from offset 0), off the reactor. The
 /// handle is the same object phase 1 opened, so the edit never re-resolves the
 /// path (closing the read-vs-write TOCTOU an ancestor swap would exploit).
-pub async fn confined_rewrite(
+pub(crate) async fn confined_rewrite(
     mut file: std::fs::File,
     new_content: Vec<u8>,
 ) -> std::io::Result<()> {

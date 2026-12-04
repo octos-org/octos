@@ -76,7 +76,7 @@ finding separately from the full-page verdict.
    not automatically an unintended collision: textured photographs and deliberate
    overlays can need further evidence. Do not erase artwork simply to silence a
    candidate. Unresolved intent remains unknown under the existing exit policy.
-   Final `evidence_record` remeasures `ARTWORK_CONTACT_UNVERIFIED` even without an
+   Native QA remeasures `ARTWORK_CONTACT_UNVERIFIED` even without an
    attached relation report; a prose pass or editing a saved inspection cannot
    clear it. A repaired placement needs a new actual render and fresh measurement.
 4. Use existing `geometry`, `fit`, `layout_search` and native QA for measurements
@@ -90,10 +90,9 @@ finding separately from the full-page verdict.
    paired with a contradictory object pass. It returns all issues in one response.
    It does not decide whether an intentional exception is aesthetically justified.
    Missing checks remain unknown; submission is not quality approval.
-6. After an edit, render a fresh cycle and review the final bytes. `evidence_record`
-   recomputes the required inventory, accepts only matching `evidence_hash`, and
-   keeps absent/stale/unknown observations incomplete. Unchanged page evidence can
-   be reused; a changed page or neighbor invalidates its object observations.
+6. After an edit, render a fresh cycle and review the final bytes. `review_submit`
+   accepts only observations matching the current pack's `evidence_hash`; absent or
+   unknown observations stay incomplete.
    `object_coverage` names precisely which objects/checks remain unreviewed.
 
 The tool checks coverage, provenance and existing geometry constraints. It cannot
@@ -102,4 +101,4 @@ Whole-page visual review and independent review, when selected, remain necessary
 Use the existing stopping policy: passing means no unresolved required defects;
 stagnation exits with an explicit incomplete result, never an invented pass.
 
-See [review lifecycle](review-lifecycle.md) for immediate finding registration, a separately frozen independent visual route (native failures stay blocking), and verified local observation reuse.
+See [review lifecycle](review-lifecycle.md) for the review pack/submit flow.

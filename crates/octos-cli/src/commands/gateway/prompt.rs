@@ -69,9 +69,7 @@ impl GatewayPromptParts {
             "deep_crawl",
             "web_search",
             "web_fetch",
-            "news_fetch",
             "get_weather",
-            "get_time",
             "podcast_generate",
             "podcast_voices",
             "voice_synthesize",
@@ -277,18 +275,11 @@ pub async fn build_system_prompt(
 #[cfg(any(
     feature = "telegram",
     feature = "discord",
-    feature = "dingtalk",
-    feature = "slack",
-    feature = "whatsapp",
     feature = "email",
     feature = "feishu",
-    feature = "twilio",
     feature = "wecom",
     feature = "wecom-bot",
-    feature = "line",
-    feature = "matrix",
-    feature = "qq-bot",
-    feature = "wechat"
+    feature = "matrix"
 ))]
 pub fn settings_str(settings: &serde_json::Value, key: &str, default: &str) -> String {
     settings

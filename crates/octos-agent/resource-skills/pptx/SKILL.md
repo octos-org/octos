@@ -19,8 +19,6 @@ description: "制作或修改可编辑 PPTX，尤其适用于沿用既有插画�
 
 制作 peer 独占改稿；评审者查看实际 PPTX 渲染，按证据把缺陷交回同一个 peer。先约定必修项、可选微调、停滞窗口和用户已有预算。必修项关闭且整稿复核通过就交付；连续无实质改善就退出当前修法；真实阻塞或预算耗尽时交回未完成结果。偏好性微调不能无限重开返修。
 
-Octos 制作 peer 同时按 [continuation evidence](references/continuation-evidence.md) 初始化并核验现有退出策略。**技能已安装、policy 文件存在、peer 已启动，都不证明内核已消费检查证据。** 首个完整修复检查周期后必须确认运行时状态与该证据一致；缺口要明确报告并处理，不能继续声称阈值已启用。保留已运行任务的历史，不静默改写冻结实验。
-
 ## 先确定设计路径
 
 - **从文稿新建或重做图文丰富的稿件**：先读 [视觉设计与验收](references/visual-review.md)，把论点转成整页的图形、关系与标签布局，再进入构建。采用 image-first 设计时，有字参考图决定版式，图片层使用上游交付的底图。缺少底图时登记缺失页并继续准备文案和处理已有素材的页面。若用户已授权制作美术素材，由任务指定的生图工具或服务生成并交付底图，按项目要求完成美术验收后再重建该页。按[底图与原生文字](references/paired-workflow.md)放置可编辑内容。生成几个局部插画再塞入固定栏位，不等于完成整页设计。
@@ -71,7 +69,6 @@ Maker 首次发布前只核对构建成功、文件存在与页数，不制作�
 | PPTX 打开失败或跨应用差异 | [PowerPoint compatibility](references/powerpoint-compatibility.md)、[PPTX-first audit](references/pptx-first-audit.md) |
 | 错字、漏标签、重复值、归属或布局错误 | [reconstruction repair](references/reconstruction-repair.md)、[text-region audit](references/text-region-audit.md)、[标签级图差与间距](references/label-comparison.md)、[text reinspection](references/text-layout-reinspection.md) |
 | 图标/连线上出现疑似 OCR 字符 | [OCR artifact sweep](references/ocr-artifact-sweep.md) |
-| Octos peer 制作/返修：退出策略初始化、证据及生效核验 | [continuation evidence](references/continuation-evidence.md) |
 | 需要可选结构检查或第二意见 | [host checks](references/host-checks.md) |
 
 无需加载所有参考、为每个对象写长报告或重新编写测量框架。技能和脚本不得包含固定稿件的页码、文案、坐标或已知答案；页面数据可以包含当前任务实际确定的内容与坐标。

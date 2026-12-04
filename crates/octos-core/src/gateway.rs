@@ -96,13 +96,6 @@ impl InboundMessage {
     pub fn session_key(&self) -> SessionKey {
         SessionKey::new(&self.channel, &self.chat_id)
     }
-
-    /// True when this message came from outside the runtime (channel user
-    /// traffic). Content-triggered automation must check this before acting
-    /// on message text (#1455).
-    pub fn is_external_user(&self) -> bool {
-        self.origin == MessageOrigin::ExternalUser
-    }
 }
 
 /// Metadata key for the Matrix sender user ID (appservice identity assertion).

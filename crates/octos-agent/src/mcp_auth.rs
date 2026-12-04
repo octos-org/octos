@@ -35,7 +35,7 @@ use tokio::time::timeout;
 use crate::mcp::{McpServerConfig, McpService};
 
 /// OS keyring service name under which octos stores MCP OAuth tokens.
-pub const KEYRING_SERVICE: &str = "octos MCP Credentials";
+pub(crate) const KEYRING_SERVICE: &str = "octos MCP Credentials";
 
 /// How long to wait for the OAuth `initialize` handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -61,7 +61,7 @@ pub struct StoredTokens {
 /// Normalizes only the case-insensitive parts (scheme + host) via `url::Url`
 /// while preserving path/query case — `https://h/MCP` and `https://h/mcp` are
 /// *different* endpoints and must not share (or clobber) a token entry.
-pub fn keyring_key(url: &str) -> String {
+pub(crate) fn keyring_key(url: &str) -> String {
     let normalized = url::Url::parse(url)
         .map(|u| u.as_str().trim_end_matches('/').to_string())
         .unwrap_or_else(|_| url.trim_end_matches('/').to_string());
@@ -71,7 +71,7 @@ pub fn keyring_key(url: &str) -> String {
 }
 
 /// Persist tokens for a server into the OS keyring.
-pub fn save_tokens(url: &str, tokens: &StoredTokens) -> Result<()> {
+pub(crate) fn save_tokens(url: &str, tokens: &StoredTokens) -> Result<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, &keyring_key(url))
         .map_err(|e| eyre::eyre!("open keyring entry: {e}"))?;
     let json = serde_json::to_string(tokens).map_err(|e| eyre::eyre!("serialize tokens: {e}"))?;
@@ -82,7 +82,7 @@ pub fn save_tokens(url: &str, tokens: &StoredTokens) -> Result<()> {
 }
 
 /// Load tokens for a server from the OS keyring, if present.
-pub fn load_tokens(url: &str) -> Result<Option<StoredTokens>> {
+pub(crate) fn load_tokens(url: &str) -> Result<Option<StoredTokens>> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, &keyring_key(url))
         .map_err(|e| eyre::eyre!("open keyring entry: {e}"))?;
     match entry.get_password() {
@@ -249,7 +249,7 @@ pub fn save_tokens_scoped(
 
 /// Load tokens for one profile. A missing keyring entry also checks the
 /// encrypted fallback; no other profile's keyring entry is consulted.
-pub fn load_tokens_scoped(
+pub(crate) fn load_tokens_scoped(
     profile_id: &str,
     data_dir: &Path,
     url: &str,
@@ -293,7 +293,7 @@ pub fn delete_tokens_scoped(
 
 /// Connect to an OAuth-gated streamable-HTTP MCP server using keyring-stored
 /// tokens. rmcp's `AuthClient` refreshes the access token as needed.
-pub async fn connect_oauth(
+pub(crate) async fn connect_oauth(
     config: &McpServerConfig,
     url: &str,
     client_info: ClientInfo,
@@ -303,7 +303,7 @@ pub async fn connect_oauth(
 
 /// Profile-scoped OAuth connection used by ProfileRuntime. Token reads and
 /// refreshes are isolated by profile and can use the encrypted fallback.
-pub async fn connect_oauth_scoped(
+pub(crate) async fn connect_oauth_scoped(
     config: &McpServerConfig,
     url: &str,
     client_info: ClientInfo,
@@ -533,7 +533,7 @@ fn token_expired(expires_at_ms: Option<u64>) -> bool {
 /// Observable persistence result for a token refresh. Contains no credential
 /// material: callers can distinguish a durable refresh from a process-only one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefreshPersistenceStatus {
+pub(crate) struct RefreshPersistenceStatus {
     pub attempt_id: u64,
     pub server: String,
     pub profile_id: Option<String>,
@@ -548,19 +548,6 @@ type RefreshPersistenceStatuses =
 fn refresh_persistence_statuses() -> &'static RefreshPersistenceStatuses {
     static STATUSES: OnceLock<RefreshPersistenceStatuses> = OnceLock::new();
     STATUSES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
-
-/// Read the latest refresh persistence result for one profile/server without
-/// exposing the token or credential store contents.
-pub fn refresh_persistence_status(
-    profile_id: Option<&str>,
-    url: &str,
-) -> Option<RefreshPersistenceStatus> {
-    refresh_persistence_statuses()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&(profile_id.map(str::to_owned), url.to_owned()))
-        .cloned()
 }
 
 fn next_refresh_attempt_id() -> u64 {

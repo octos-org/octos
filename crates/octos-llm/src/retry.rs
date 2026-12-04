@@ -338,6 +338,63 @@ impl RetryProvider {
         // Fallback: wait 30s for TPM to reset (still clamped to max_delay).
         Some(Duration::from_secs(30).min(self.config.max_delay))
     }
+    /// Shared retry driver for the unary and streaming entry points.
+    ///
+    /// Both callers run the identical control flow — attempt, fail-fast
+    /// gate, exhausted marker, retryable classification, delay selection,
+    /// backoff log fields, sleep, and `finish_attempt` — and differ only in
+    /// the invoked future and the log wording (`success_what` /
+    /// `retryable_what`). The `loop` always returns: a successful attempt
+    /// returns `Ok`, and the final or non-retryable failure returns `Err`
+    /// via `finish_attempt`, so there is no fall-through tail (this
+    /// replaces the old per-entry `for` loops plus their structurally
+    /// unreachable `bail!` fallback).
+    async fn retry_call<T, F, Fut>(
+        &self,
+        success_what: &'static str,
+        retryable_what: &'static str,
+        mut call: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mut attempt = 0;
+        loop {
+            match call().await {
+                Ok(ok) => {
+                    if attempt > 0 {
+                        debug!(attempt, "{success_what} succeeded after retry");
+                    }
+                    return Ok(ok);
+                }
+                Err(e) => {
+                    let fail_fast =
+                        crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
+                    if !fail_fast
+                        && !LlmError::rate_limit_retries_exhausted(&e)
+                        && attempt < self.config.max_retries
+                        && Self::is_retryable_error(&e)
+                    {
+                        let delay = self
+                            .rate_limit_delay(&e)
+                            .unwrap_or_else(|| self.calculate_delay(attempt));
+                        warn!(
+                            attempt = attempt + 1,
+                            max_retries = self.config.max_retries,
+                            delay_secs = delay.as_secs_f64(),
+                            error = %e,
+                            "retryable {retryable_what}error, backing off"
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                    } else {
+                        return Err(self.finish_attempt(e, attempt));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -348,43 +405,8 @@ impl LlmProvider for RetryProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        for attempt in 0..=self.config.max_retries {
-            match self.inner.chat(messages, tools, config).await {
-                Ok(response) => {
-                    if attempt > 0 {
-                        debug!(attempt, "request succeeded after retry");
-                    }
-                    return Ok(response);
-                }
-                Err(e) => {
-                    let fail_fast =
-                        crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-                    if !fail_fast
-                        && !LlmError::rate_limit_retries_exhausted(&e)
-                        && attempt < self.config.max_retries
-                        && Self::is_retryable_error(&e)
-                    {
-                        let delay = self
-                            .rate_limit_delay(&e)
-                            .unwrap_or_else(|| self.calculate_delay(attempt));
-                        warn!(
-                            attempt = attempt + 1,
-                            max_retries = self.config.max_retries,
-                            delay_secs = delay.as_secs_f64(),
-                            error = %e,
-                            "retryable error, backing off"
-                        );
-                        tokio::time::sleep(delay).await;
-                    } else {
-                        return Err(self.finish_attempt(e, attempt));
-                    }
-                }
-            }
-        }
-
-        // Structurally unreachable: every iteration returns Ok or the final
-        // attempt returns Err directly. Kept as a defensive fallback.
-        eyre::bail!("retry loop exited unexpectedly")
+        self.retry_call("request", "", || self.inner.chat(messages, tools, config))
+            .await
     }
 
     async fn chat_stream(
@@ -393,42 +415,10 @@ impl LlmProvider for RetryProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
-        for attempt in 0..=self.config.max_retries {
-            match self.inner.chat_stream(messages, tools, config).await {
-                Ok(stream) => {
-                    if attempt > 0 {
-                        debug!(attempt, "stream request succeeded after retry");
-                    }
-                    return Ok(stream);
-                }
-                Err(e) => {
-                    let fail_fast =
-                        crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-                    if !fail_fast
-                        && !LlmError::rate_limit_retries_exhausted(&e)
-                        && attempt < self.config.max_retries
-                        && Self::is_retryable_error(&e)
-                    {
-                        let delay = self
-                            .rate_limit_delay(&e)
-                            .unwrap_or_else(|| self.calculate_delay(attempt));
-                        warn!(
-                            attempt = attempt + 1,
-                            max_retries = self.config.max_retries,
-                            delay_secs = delay.as_secs_f64(),
-                            error = %e,
-                            "retryable stream error, backing off"
-                        );
-                        tokio::time::sleep(delay).await;
-                    } else {
-                        return Err(self.finish_attempt(e, attempt));
-                    }
-                }
-            }
-        }
-
-        // Structurally unreachable: see chat() above.
-        eyre::bail!("retry loop exited unexpectedly")
+        self.retry_call("stream request", "stream ", || {
+            self.inner.chat_stream(messages, tools, config)
+        })
+        .await
     }
 
     // #2135 review P1: without these delegations the trait defaults re-read

@@ -15,7 +15,7 @@
 
 | 依赖 | 用途 | 安装方式 |
 |------|------|----------|
-| Node.js | WhatsApp 桥接、PPTX 创建技能 | `brew install node` / `apt install nodejs` |
+| Node.js | PPTX 创建技能 | `brew install node` / `apt install nodejs` |
 | ffmpeg | 媒体/视频技能 | `brew install ffmpeg` / `apt install ffmpeg` |
 | Chrome/Chromium | 浏览器自动化工具 | `brew install --cask chromium` |
 | LibreOffice | Office 文档转换 | `brew install --cask libreoffice` |
@@ -67,13 +67,13 @@ tar xzf "octos-bundle-${TARGET}.tar.gz" -C ~/.octos/bin
 git clone https://github.com/octos-org/octos
 cd octos
 
-# 推荐：规范特性集（与 scripts/milestone-ci.sh 一致）。
+# 推荐：规范特性集。
 # 包含 REST API + 仪表板（`octos serve`）以及常用的消息渠道适配器——
 # 这是 CI 所构建的集合。（发布工作流使用相近的集合；确切的发布特性
-# 请查看 .github/workflows。）如需其他渠道（slack、email、matrix、
-# line、qq-bot、wechat），从下方列表按需添加。
+# 请查看 .github/workflows。）如需其他渠道（email、matrix），
+# 从下方列表按需添加。
 cargo install --path crates/octos-cli \
-    --features "api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3"
+    --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
 
 # 最小：仅 CLI + chat + gateway（仅 CLI 渠道）。
 # 该二进制不含 `octos serve`（是 api 特性注册了该子命令），
@@ -81,13 +81,12 @@ cargo install --path crates/octos-cli \
 cargo install --path crates/octos-cli
 
 # 按需裁剪特性列表。可用的渠道特性：
-#   telegram、discord、dingtalk、slack、whatsapp、feishu、email、wecom、wecom-bot、
-#   matrix、line、qq-bot、twilio、wechat
+#   telegram、discord、feishu、email、wecom、wecom-bot、matrix
 # `octos serve` 必需：api
 # 其他特性：git（gitoxide）、ast（tree-sitter）、
 #   audio_mp3（用于音频工作区契约校验的 MP3 解码）
 # 注意：浏览器工具（通过 CDP 的无头 Chrome）始终编译在内——没有 `browser` 特性。
-cargo install --path crates/octos-cli --features "api,telegram,slack"
+cargo install --path crates/octos-cli --features "api,telegram"
 
 # 验证安装
 octos --version
@@ -231,7 +230,7 @@ rustup-init.exe
 git clone https://github.com/octos-org/octos.git
 cd octos
 cargo install --path crates/octos-cli `
-    --features "api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3"
+    --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
 
 # 3. 设置 API 密钥并运行
 $env:ANTHROPIC_API_KEY = "sk-ant-..."
@@ -271,7 +270,7 @@ docker compose --profile gateway up -d
 Options:
   --minimal          仅 CLI + 对话（不含渠道和仪表板）
   --full             所有渠道 + 仪表板 + 应用技能
-  --channels LIST    逗号分隔的渠道列表：telegram,discord,slack,whatsapp,feishu,email,twilio,wecom
+  --channels LIST    逗号分隔的渠道列表：telegram,discord,feishu,email,wecom
   --no-skills        跳过编译应用技能
   --no-service       跳过 launchd/systemd 服务配置
   --uninstall        移除二进制文件和服务文件

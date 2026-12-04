@@ -357,7 +357,7 @@ impl HookPayload {
     }
 
     /// Payload for a before-LLM-call hook.
-    pub fn before_llm(
+    pub(crate) fn before_llm(
         model: &str,
         message_count: usize,
         iteration: u32,
@@ -376,7 +376,7 @@ impl HookPayload {
 
     /// Payload for an after-LLM-call hook.
     #[allow(clippy::too_many_arguments)]
-    pub fn after_llm(
+    pub(crate) fn after_llm(
         model: &str,
         iteration: u32,
         stop_reason: &str,
@@ -415,7 +415,7 @@ impl HookPayload {
     ///
     /// Arguments are sanitized: sensitive tools are redacted, others truncated
     /// to 1 KB to prevent secrets from leaking to hook processes.
-    pub fn before_tool(
+    pub(crate) fn before_tool(
         name: &str,
         arguments: serde_json::Value,
         tool_id: &str,
@@ -698,7 +698,7 @@ pub trait HookPayloadEnricher: Send + Sync {
 /// the permission-denial message, and the FailFast hook-deny exclusion in
 /// `loop_runner.rs` prefix-matches it.
 #[derive(Debug)]
-pub struct HookDeniedError {
+pub(crate) struct HookDeniedError {
     /// Deny reason reported by the hook (empty when the hook gave none).
     pub reason: String,
 }
@@ -899,31 +899,6 @@ impl HookExecutor {
             true
         } else {
             false
-        }
-    }
-
-    /// Explicitly reset circuit-breaker failure counters — the recovery path
-    /// for a tripped guard (#2329): since #2329 a guard-class event surfaces
-    /// `HookResult::GuardUnavailable` (fail closed) instead of silently
-    /// running without its deny gate, so recovery must be deliberate. Pass
-    /// `Some(key)` to re-arm one session (the key is the same session scope
-    /// the breaker uses: session id, else cwd, else `""`) or `None` to
-    /// re-arm every session sharing this executor. Debounce windows are left
-    /// untouched — re-arming a security breaker must not also lift the
-    /// advisory run-rate limiter.
-    pub fn re_arm(&self, session_key: Option<&str>) {
-        // Poison-tolerant lock (no unwrap — the quality ratchet counts
-        // prod-side unwraps): a panic elsewhere while holding the map must
-        // not turn the recovery path itself into an unwrap.
-        let mut map = self
-            .session_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match session_key {
-            Some(key) => {
-                map.remove(key);
-            }
-            None => map.clear(),
         }
     }
 

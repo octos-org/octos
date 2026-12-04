@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::cache_manifest::{PromptCacheInputManifest, without_cache_markers};
 use crate::vision;
 
 use crate::config::ChatConfig;
@@ -82,76 +81,6 @@ impl OpenRouterProvider {
             crate::provider::ApiStyle::OpenRouterChatCompletions,
         )
     }
-
-    fn prompt_cache_input_manifest_from_value(
-        &self,
-        request: &serde_json::Value,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let normalized = without_cache_markers(request.clone());
-        let mut stable = Vec::new();
-        let mut conversation = Vec::new();
-        if let Some(messages) = normalized
-            .get("messages")
-            .and_then(serde_json::Value::as_array)
-        {
-            for (index, message) in messages.iter().enumerate() {
-                let role = message
-                    .get("role")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                let segment = (format!("message:{index}:{role}"), message.clone());
-                if role == "system" || role == "developer" {
-                    stable.push(segment);
-                } else {
-                    conversation.push(segment);
-                }
-            }
-        }
-        if let Some(tools) = normalized
-            .get("tools")
-            .and_then(serde_json::Value::as_array)
-        {
-            stable.extend(
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tool)| (format!("tool:{index}"), tool.clone())),
-            );
-        }
-        PromptCacheInputManifest::from_normalized_segments(
-            self.provider_name(),
-            self.model.clone(),
-            config
-                .prompt_cache_context
-                .as_ref()
-                .map(|context| context.epoch_id.as_str()),
-            stable,
-            conversation,
-        )
-    }
-
-    fn prompt_cache_input_manifest(
-        &self,
-        request: &ApiRequest<'_>,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let request = serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({}));
-        self.prompt_cache_input_manifest_from_value(&request, config)
-    }
-
-    fn trace_prompt_cache_input_value(&self, request: &serde_json::Value, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest_from_value(request, config)
-                .trace();
-        }
-    }
-
-    fn trace_prompt_cache_input(&self, request: &ApiRequest<'_>, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest(request, config).trace();
-        }
-    }
 }
 
 #[async_trait]
@@ -194,7 +123,6 @@ impl LlmProvider for OpenRouterProvider {
             tool_choice: config.tool_choice.openai_chat_wire(api_tools.is_some()),
             tools: api_tools,
         };
-        self.trace_prompt_cache_input(&request, config);
 
         let response = self
             .client
@@ -292,7 +220,6 @@ impl LlmProvider for OpenRouterProvider {
             "stream_options".into(),
             serde_json::json!({"include_usage": true}),
         );
-        self.trace_prompt_cache_input_value(&body, config);
 
         // Stream client: no total timeout, so a long healthy generation is not
         // cut off. Stalls are bounded by the client's per-read timeout and the

@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 
 /// Marker file of a dev skill, inside its folder in the skills directory.
-pub const DEV_MARKER_FILE: &str = ".octos-dev.json";
+pub(crate) const DEV_MARKER_FILE: &str = ".octos-dev.json";
 
 /// Folder in a skills directory with one registration per dev skill: a file
 /// named after the skill that holds the SHA-256 of its marker. Only
@@ -57,10 +57,10 @@ const MAX_PINNED_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Operator opt-in, in the style of `OCTOS_SKILLS_CARGO_BUILD`: `relax` runs
 /// an installed source skill that has no built executable through the JIT.
-pub const SOURCE_RUNTIME_ENV: &str = "OCTOS_SKILLS_SOURCE_RUNTIME";
+pub(crate) const SOURCE_RUNTIME_ENV: &str = "OCTOS_SKILLS_SOURCE_RUNTIME";
 
 /// Least timeout of a skill that runs from source: its first call compiles.
-pub const MIN_SOURCE_TIMEOUT_SECS: u64 = 180;
+pub(crate) const MIN_SOURCE_TIMEOUT_SECS: u64 = 180;
 
 /// Second line of a generated Relax launcher.
 const RELAX_LAUNCHER_MARK: &str =
@@ -222,7 +222,7 @@ impl DevSkill {
 
     /// A `relax <subcommand>` command for this crate, with the environment the
     /// launcher would set. The caller adds the options and the package.
-    pub fn relax_command(&self, subcommand: &str) -> Command {
+    pub(crate) fn relax_command(&self, subcommand: &str) -> Command {
         let mut command = Command::new(&self.relax);
         command.arg(subcommand);
         command.env("RELAX_WORKSPACE", &self.workspace);
@@ -337,7 +337,7 @@ pub fn installed_source_skills_use_relax() -> bool {
 }
 
 /// `[package] name` of the crate in `crate_dir`.
-pub fn cargo_package_name(crate_dir: &Path) -> Option<String> {
+pub(crate) fn cargo_package_name(crate_dir: &Path) -> Option<String> {
     let cargo_toml = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
     let parsed: toml::Value = toml::from_str(&cargo_toml).ok()?;
     parsed
@@ -431,7 +431,7 @@ fn relax_launcher_script(launch: &RelaxLaunch<'_>) -> String {
 }
 
 /// True for a `main` that this module generated.
-pub fn is_generated_relax_launcher(path: &Path) -> bool {
+pub(crate) fn is_generated_relax_launcher(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .is_ok_and(|content| content.lines().nth(1) == Some(RELAX_LAUNCHER_MARK))
 }
@@ -439,7 +439,7 @@ pub fn is_generated_relax_launcher(path: &Path) -> bool {
 /// The launcher of an installed source skill: the crate in `plugin_dir`, run
 /// with the toolchain this process sees. `None` when there is no Relax, no
 /// cargo, or no package to run.
-pub fn installed_relax_launcher(plugin_dir: &Path) -> Option<String> {
+pub(crate) fn installed_relax_launcher(plugin_dir: &Path) -> Option<String> {
     if !cfg!(unix) {
         return None;
     }
@@ -763,7 +763,7 @@ pub fn move_dev_registration(from: &Path, to: &Path) -> Result<()> {
 /// `SKILL.md`, and the launcher. Called by `octos skills dev` and by the
 /// loader before it reads the manifest, so a manifest edit is picked up by
 /// the next load without a second `dev`.
-pub fn sync_dev_skill(plugin_dir: &Path, dev: &DevSkill) -> Result<()> {
+pub(crate) fn sync_dev_skill(plugin_dir: &Path, dev: &DevSkill) -> Result<()> {
     let name = plugin_dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

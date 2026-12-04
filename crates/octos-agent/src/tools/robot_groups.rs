@@ -20,15 +20,10 @@ use std::sync::{OnceLock, RwLock};
 use crate::permissions::SafetyTier;
 
 /// Group name prefix — every robot-tier group is `group:robot:<tier>`.
-pub const ROBOT_GROUP_PREFIX: &str = "group:robot:";
-
-/// Build the canonical group name for a tier.
-pub fn group_name(tier: SafetyTier) -> String {
-    format!("{ROBOT_GROUP_PREFIX}{}", tier.label())
-}
+pub(crate) const ROBOT_GROUP_PREFIX: &str = "group:robot:";
 
 /// Parse a group name and return the embedded tier, if any.
-pub fn parse_group_name(group: &str) -> Option<SafetyTier> {
+pub(crate) fn parse_group_name(group: &str) -> Option<SafetyTier> {
     let tier = group.strip_prefix(ROBOT_GROUP_PREFIX)?;
     tier.parse::<SafetyTier>().ok()
 }
@@ -67,7 +62,7 @@ impl RobotToolRegistry {
     }
 
     /// Tier a tool is registered at, if any.
-    pub fn tier_of(&self, tool_name: &str) -> Option<SafetyTier> {
+    pub(crate) fn tier_of(&self, tool_name: &str) -> Option<SafetyTier> {
         for (tier, set) in &self.by_tier {
             if set.contains(tool_name) {
                 return Some(*tier);
@@ -81,19 +76,8 @@ impl RobotToolRegistry {
         self.by_tier.values().all(|set| set.is_empty())
     }
 
-    /// All tools permitted at `tier` (includes all lower tiers — subset semantics).
-    pub fn tools_for_tier(&self, tier: SafetyTier) -> Vec<String> {
-        let mut out: BTreeSet<String> = BTreeSet::new();
-        for (t, set) in &self.by_tier {
-            if *t <= tier {
-                out.extend(set.iter().cloned());
-            }
-        }
-        out.into_iter().collect()
-    }
-
     /// True if `tool_name` is at `tier` or lower (i.e. permitted at `tier`).
-    pub fn matches_group(&self, group: &str, tool_name: &str) -> bool {
+    pub(crate) fn matches_group(&self, group: &str, tool_name: &str) -> bool {
         match parse_group_name(group) {
             Some(tier) => self.tier_of(tool_name).is_some_and(|actual| actual <= tier),
             None => false,
@@ -121,7 +105,7 @@ pub fn snapshot() -> RobotToolRegistry {
 }
 
 /// Mutate the global registry in place.
-pub fn with_registry_mut<F, R>(f: F) -> R
+pub(crate) fn with_registry_mut<F, R>(f: F) -> R
 where
     F: FnOnce(&mut RobotToolRegistry) -> R,
 {
@@ -142,7 +126,7 @@ pub fn group_covers_tool(group: &str, tool_name: &str) -> bool {
 }
 
 /// True if any robot group references `tool_name` (i.e. the tool has a tier).
-pub fn tool_has_tier(tool_name: &str) -> bool {
+pub(crate) fn tool_has_tier(tool_name: &str) -> bool {
     cell()
         .read()
         .unwrap_or_else(|e| e.into_inner())

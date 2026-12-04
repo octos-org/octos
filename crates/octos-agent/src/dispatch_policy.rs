@@ -109,7 +109,7 @@ impl DispatchBackendMetadata {
 
     /// Record the env keys the backend will set on the spawned child so
     /// the env gates can inspect them.
-    pub fn with_env_keys(mut self, env_keys: Vec<String>) -> Self {
+    pub(crate) fn with_env_keys(mut self, env_keys: Vec<String>) -> Self {
         self.env_keys = env_keys;
         self
     }
@@ -122,7 +122,7 @@ impl DispatchBackendMetadata {
         &self.endpoint_label
     }
 
-    pub fn is_sandboxed(&self) -> bool {
+    pub(crate) fn is_sandboxed(&self) -> bool {
         self.sandboxed
     }
 

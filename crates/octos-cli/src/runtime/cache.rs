@@ -145,6 +145,8 @@ pub struct SessionRuntimeCache {
     /// relocates to `<cwd>/.octos`; no-hint sessions are unaffected. Default
     /// `false` (legacy per-profile storage).
     sessions_in_cwd: bool,
+    /// The server-wide process quotas and exact per-store browser bindings.
+    pub browser_views: Option<Arc<octos_agent::tools::browser::managed::SessionBrowsers>>,
     /// Cancellation signal for the background sweep task. Notified
     /// when the cache is dropped so the task can shut down cleanly
     /// instead of leaking onto the runtime.
@@ -162,6 +164,7 @@ pub struct SessionRuntimeCache {
 struct CacheEntry {
     /// The cached per-session runtime.
     runtime: Arc<SessionRuntime>,
+    peer_permissions: Option<EffectivePermissions>,
     /// Monotonic timestamp of the most recent
     /// [`SessionRuntimeCache::get_or_init`] hit. Used by the
     /// eviction logic to identify idle entries.
@@ -374,6 +377,7 @@ impl SessionRuntimeCache {
             byte_budget: DEFAULT_BYTE_BUDGET_BYTES,
             // Default OFF: legacy per-profile storage. `octos serve` opts in
             // via `with_sessions_in_cwd(config.appui.sessions_in_cwd)`.
+            browser_views: None,
             sessions_in_cwd: false,
             shutdown,
             sweep_task: std::sync::Mutex::new(sweep_task),
@@ -387,6 +391,18 @@ impl SessionRuntimeCache {
     pub fn with_sessions_in_cwd(mut self, sessions_in_cwd: bool) -> Self {
         self.sessions_in_cwd = sessions_in_cwd;
         self
+    }
+
+    pub fn with_browser_view(
+        mut self,
+        config: &octos_agent::tools::browser::view::BrowserViewConfig,
+    ) -> Result<Self> {
+        if config.enabled {
+            self.browser_views = Some(Arc::new(
+                octos_agent::tools::browser::managed::SessionBrowsers::new(config.clone())?,
+            ));
+        }
+        Ok(self)
     }
 
     /// Override the total heuristic weight budget. A zero budget is valid for
@@ -464,8 +480,7 @@ impl SessionRuntimeCache {
         profile: &Arc<ProfileRuntime>,
         session_key: &SessionKey,
     ) -> Option<Arc<SessionRuntime>> {
-        let key_root =
-            super::session::resolve_sessions_root_from_hint(profile, None, self.sessions_in_cwd);
+        let key_root = self.sessions_root_for_hint(profile, None);
         let key = (profile.profile_id.clone(), session_key.clone(), key_root);
         self.inner
             .try_read()
@@ -483,11 +498,7 @@ impl SessionRuntimeCache {
         session_key: SessionKey,
         workspace_hint: Option<PathBuf>,
     ) -> Option<Arc<SessionRuntime>> {
-        let key_root = super::session::resolve_sessions_root_from_hint(
-            profile,
-            workspace_hint.as_deref(),
-            self.sessions_in_cwd,
-        );
+        let key_root = self.sessions_root_for_hint(profile, workspace_hint.as_deref());
         let key = (profile.profile_id.clone(), session_key, key_root);
         let mut guard = self.inner.write().await;
         let entry = guard.get_mut(&key)?;
@@ -515,7 +526,7 @@ impl SessionRuntimeCache {
     /// Look up or build a session runtime using explicit effective
     /// permissions. Callers should invalidate a cached session before changing
     /// permission policy; cache hits intentionally keep the first bootstrapped
-    /// runtime for a session key.
+    /// runtime for a session key unless its peer binding supplies a new policy.
     pub async fn get_or_init_with_permissions(
         &self,
         profile: &Arc<ProfileRuntime>,
@@ -544,7 +555,7 @@ impl SessionRuntimeCache {
     /// Look up or build a session runtime using explicit effective
     /// permissions plus an optional, already-validated sandbox override.
     /// Cache hits intentionally keep the first bootstrapped runtime for a
-    /// session key, including its sandbox policy.
+    /// session key, subject to current peer permissions and workspace bindings.
     pub async fn get_or_init_with_permissions_and_sandbox(
         &self,
         profile: &Arc<ProfileRuntime>,
@@ -565,11 +576,11 @@ impl SessionRuntimeCache {
         // identity separates the same key opened against different project
         // cwds (flag on) while staying constant — `profile.data_dir` — for
         // every session when the flag is off (byte-identical legacy keying).
-        let key_root = super::session::resolve_sessions_root_from_hint(
-            profile,
-            workspace_hint.as_deref(),
-            self.sessions_in_cwd,
-        );
+        // Ordinary peer topics can be opened before staging. A new binding
+        // supplies a selection even when no explicit SET invalidated the cache.
+        let peer_permissions = super::session_permissions::is_peer_permission_topic(&session_key)
+            .then_some(permissions);
+        let key_root = self.sessions_root_for_hint(profile, workspace_hint.as_deref());
         let key = (profile.profile_id.clone(), session_key.clone(), key_root);
 
         loop {
@@ -595,7 +606,9 @@ impl SessionRuntimeCache {
                         // permissions. Drop it and rebuild.
                         // UPCR-2026-R1EFC56A3: likewise a chat whose folder
                         // was removed or replaced since it was cached.
-                        if entry.runtime.app_binding_is_current()
+                        if (entry.peer_permissions == peer_permissions
+                            || self.session_generation(&session_key) != permissions_epoch)
+                            && entry.runtime.app_binding_is_current()
                             && entry.runtime.chat_binding_is_current()
                         {
                             entry.last_used = Instant::now();
@@ -681,7 +694,7 @@ impl SessionRuntimeCache {
                     // Boxed: the session bootstrap future is large, and every
                     // request that opens a session awaits it inside its own
                     // future, on worker-thread (and 2 MiB test-thread) stacks.
-                    let result = Box::pin(SessionRuntime::bootstrap_with_permissions_and_sandbox(
+                    let result = Box::pin(SessionRuntime::bootstrap_for_store(
                         profile,
                         session_key.clone(),
                         workspace_hint,
@@ -691,6 +704,7 @@ impl SessionRuntimeCache {
                         // session relocates its store to `<cwd>/.octos` only
                         // when this is on; no-hint sessions ignore it.
                         self.sessions_in_cwd,
+                        self.browser_views.as_deref(),
                     ))
                     .await;
                     match result {
@@ -713,6 +727,7 @@ impl SessionRuntimeCache {
                                 .insert_with_eviction(
                                     key.clone(),
                                     runtime,
+                                    peer_permissions,
                                     generation_at_start,
                                     session_generation_at_start,
                                 )
@@ -769,6 +784,7 @@ impl SessionRuntimeCache {
         &self,
         key: CacheKey,
         runtime: Arc<SessionRuntime>,
+        peer_permissions: Option<EffectivePermissions>,
         generation_at_start: u64,
         session_generation_at_start: u64,
     ) -> Arc<SessionRuntime> {
@@ -799,7 +815,9 @@ impl SessionRuntimeCache {
         // `Arc` — the caller will hand THAT Arc back, not the
         // redundant one we built.
         let existing = guard.get_mut(&key).and_then(|entry| {
-            if Arc::ptr_eq(&entry.runtime.profile, &runtime.profile) {
+            if Arc::ptr_eq(&entry.runtime.profile, &runtime.profile)
+                && entry.peer_permissions == peer_permissions
+            {
                 entry.last_used = Instant::now();
                 Some(Arc::clone(&entry.runtime))
             } else {
@@ -830,12 +848,23 @@ impl SessionRuntimeCache {
             key,
             CacheEntry {
                 runtime,
+                peer_permissions,
                 last_used: Instant::now(),
                 estimated_bytes: SESSION_RUNTIME_BASE_BYTES,
             },
         );
         guard.evict_lru_until_within_budget(self.byte_budget);
         canonical
+    }
+
+    pub(crate) async fn invalidate_store(&self, profile: &str, key: &SessionKey, store: &Path) {
+        self.inner
+            .write()
+            .await
+            .remove(&(profile.to_owned(), key.clone(), store.to_owned()));
+        if let Some(pool) = &self.browser_views {
+            pool.session_deleted(profile, &key.0, store).await;
+        }
     }
 
     /// Drop every cached entry for `(profile_id, session_key)` regardless of
@@ -993,34 +1022,6 @@ impl SessionRuntimeCache {
         for entry in guard.values() {
             entry.runtime.release_client_commands(owner);
         }
-    }
-
-    /// Drop every entry whose `last_used` is older than
-    /// [`Self::idle_ttl`]. Exposed so tests can verify the eviction
-    /// invariant without waiting for the 60 s background sweep.
-    /// Production callers should rely on the background task.
-    pub async fn invalidate_idle(&self) {
-        let now = Instant::now();
-        let ttl = self.idle_ttl;
-        let mut guard = self.inner.write().await;
-        guard.retain(|_, entry| now.duration_since(entry.last_used) < ttl);
-        drop(guard);
-
-        // Keep generations for queued jobs and older bootstraps that can
-        // still attempt insertion. Hold the inflight map while pruning so
-        // no new bootstrap can slip into the snapshot; active bootstraps keep
-        // their session generation and the stale-insert guard remains intact.
-        let inflight = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
-        let mut generations = self
-            .session_generations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        generations.retain(|session, generation| {
-            generation.receiver_count() > 0
-                || inflight
-                    .keys()
-                    .any(|(_, inflight_session, _)| inflight_session == session)
-        });
     }
 
     /// Current total heuristic weight. This is deliberately NOT a precise

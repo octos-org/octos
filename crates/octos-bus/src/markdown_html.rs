@@ -183,7 +183,7 @@ pub fn markdown_to_telegram_html(input: &str) -> String {
 ///
 /// Matrix HTML requires `<br>` for line breaks (plain `\n` is ignored in
 /// `formatted_body`). This reuses the Telegram converter and swaps newlines.
-pub fn markdown_to_matrix_html(input: &str) -> String {
+pub(crate) fn markdown_to_matrix_html(input: &str) -> String {
     markdown_to_telegram_html(input).replace('\n', "<br>")
 }
 

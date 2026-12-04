@@ -64,8 +64,8 @@ wide sentence into independently placed labels uses `split_text`, documented in
 
 Batch edits by cause, create a fresh candidate directory and compare actual
 before/after images. Keep prior artifacts and unresolved findings. Return the
-new PPTX, bound cycle and explicit review to the same peer coordinator; use
-[continuation evidence](continuation-evidence.md) and the existing exit rules.
+new PPTX, bound cycle and explicit review to the same peer coordinator; follow
+the existing exit rules.
 
 For several labels with known local owners, `layout_region` reuses this exact
 fit engine to propose whole-group layouts and actual PPTX previews at explicitly

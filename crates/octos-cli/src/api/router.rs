@@ -17,7 +17,6 @@ use super::admin;
 use super::admin_audit;
 use super::admin_setup;
 use super::auth_handlers;
-use super::bilibili;
 use super::events_harness;
 use super::frps_plugin;
 use super::handlers;
@@ -29,20 +28,28 @@ use super::purge;
 use super::session_ingress;
 use super::solo_auth;
 use super::static_files;
-use super::swarm as swarm_api;
 use super::ui_protocol_transport;
 use super::usage;
 use super::user_admin;
 use super::webhook_proxy;
 use crate::user_store::UserRole;
 
+/// Original bearer for a browser watch that must survive repeated authorization.
+#[derive(Clone)]
+pub struct BrowserCredential(pub(crate) String);
+
 /// Authentication identity extracted by the auth middleware.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthIdentity {
     /// Admin token — full access to all endpoints.
     Admin,
     /// Authenticated user session.
-    User { id: String, role: UserRole },
+    User {
+        id: String,
+        role: UserRole,
+        /// Captured at authentication. Profile-only credentials have no account generation.
+        account_created_at: Option<chrono::DateTime<chrono::Utc>>,
+    },
 }
 
 /// Backward-compatible default when the operator has not configured a
@@ -335,10 +342,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(ui_protocol_transport::ws_handler),
         )
         .route(
-            "/api/integrations/bilibili/first-video",
-            get(bilibili::first_video),
-        )
-        .route(
             "/api/upload",
             post(handlers::upload).layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
         )
@@ -474,18 +477,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/my/profile/logs", get(auth_handlers::my_gateway_logs))
         .route(
-            "/api/my/profile/whatsapp/qr",
-            get(auth_handlers::my_whatsapp_qr),
-        )
-        .route(
-            "/api/my/profile/wechat/qr-start",
-            get(auth_handlers::my_wechat_qr_start),
-        )
-        .route(
-            "/api/my/profile/wechat/qr-poll",
-            post(auth_handlers::my_wechat_qr_poll),
-        )
-        .route(
             "/api/my/profile/metrics",
             get(auth_handlers::my_provider_metrics),
         )
@@ -511,8 +502,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             delete(auth_handlers::remove_my_profile_skill),
         )
         .route("/api/auth/me", get(auth_handlers::me))
-        // Admin/config plane (kept REST): consumed by the admin dashboard SPA
-        // (dashboard/src/api.ts), not the AppUI WS client. These functionally
+        // Admin/config plane (kept REST): the web administration settings
+        // use these endpoints. They functionally
         // overlap `profile/llm/*` but serve the REST-based admin surface, which
         // is intentionally outside the M12 WS migration scope. See octos#1371.
         .route("/api/my/test-provider", post(admin::test_provider))
@@ -600,18 +591,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/admin/profiles/{id}/usage/sessions/{session_id}",
             get(usage::admin_profile_session_usage),
-        )
-        .route(
-            "/api/admin/profiles/{id}/whatsapp/qr",
-            get(admin::whatsapp_qr),
-        )
-        .route(
-            "/api/admin/profiles/{id}/wechat/qr-start",
-            get(admin::wechat_qr_start),
-        )
-        .route(
-            "/api/admin/profiles/{id}/wechat/qr-poll",
-            post(admin::wechat_qr_poll),
         )
         .route("/api/admin/test-provider", post(admin::test_provider))
         // `octos serve --host-managed`: the host enables a one-time pairing
@@ -827,21 +806,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/admin/tenants/{id}/setup-script",
             get(admin::tenant_setup_script),
-        )
-        // M7.6 — contract-authoring + swarm dispatch dashboard
-        .route("/api/swarm/dispatch", post(swarm_api::dispatch_swarm))
-        .route("/api/swarm/dispatches", get(swarm_api::list_dispatches))
-        .route(
-            "/api/swarm/dispatches/{id}",
-            get(swarm_api::dispatch_detail),
-        )
-        .route(
-            "/api/swarm/dispatches/{id}/review",
-            post(swarm_api::submit_review),
-        )
-        .route(
-            "/api/cost/attributions/{dispatch_id}",
-            get(swarm_api::cost_attributions),
         );
 
     // Conditionally enable admin shell endpoint (disabled by default).
@@ -878,24 +842,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         my_api.merge(chat_api).merge(admin_api)
     };
 
-    // Webhook proxy routes (unauthenticated — Feishu/Twilio servers can't authenticate)
-    let webhook_routes = Router::new()
-        .route(
-            "/webhook/feishu/{profile_id}",
-            post(webhook_proxy::feishu_webhook_proxy),
-        )
-        .route(
-            "/webhook/line/{profile_id}",
-            post(webhook_proxy::line_webhook_proxy),
-        )
-        .route(
-            "/webhook/dingtalk/{profile_id}",
-            post(webhook_proxy::dingtalk_webhook_proxy),
-        )
-        .route(
-            "/webhook/twilio/{profile_id}",
-            post(webhook_proxy::twilio_webhook_proxy),
-        );
+    // Webhook proxy routes (unauthenticated — Feishu servers can't authenticate)
+    let webhook_routes = Router::new().route(
+        "/webhook/feishu/{profile_id}",
+        post(webhook_proxy::feishu_webhook_proxy),
+    );
 
     // Metrics route — protected when auth is configured, public otherwise
     let metrics_route = Router::new().route("/metrics", get(metrics::metrics_handler));
@@ -1186,9 +1137,12 @@ pub(crate) use octos_core::constant_time_eq;
 /// accept the same token format. `application/x-www-form-urlencoded`
 /// (`+` → space) would break tokens containing `+`.
 fn extract_token(req: &axum::http::Request<axum::body::Body>) -> String {
+    extract_token_parts(req.headers(), req.uri().query())
+}
+
+pub(super) fn extract_token_parts(headers: &axum::http::HeaderMap, query: Option<&str>) -> String {
     // Try Authorization header first
-    let header_token = req
-        .headers()
+    let header_token = headers
         .get("authorization")
         .and_then(|v: &HeaderValue| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "))
@@ -1199,14 +1153,12 @@ fn extract_token(req: &axum::http::Request<axum::body::Body>) -> String {
 
     // Then a browser WebSocket's bearer subprotocol, which keeps the token
     // out of the URL (see [`bearer_subprotocol_token`]).
-    if let Some(token) = bearer_subprotocol_token(req.headers()) {
+    if let Some(token) = bearer_subprotocol_token(headers) {
         return token.to_string();
     }
 
     // Fall back to ?token= or ?_token= query param (for SSE / EventSource / img tags)
-    let query_token = req
-        .uri()
-        .query()
+    let query_token = query
         .and_then(|q| {
             q.split('&').find_map(|pair| {
                 pair.strip_prefix("token=")
@@ -1313,6 +1265,7 @@ async fn resolve_identity(state: &AppState, token: &str) -> Option<AuthIdentity>
         if !test_token.is_empty() && constant_time_eq(token.as_bytes(), test_token.as_bytes()) {
             return Some(AuthIdentity::User {
                 id: "e2e-test".into(),
+                account_created_at: None,
                 role: UserRole::User,
             });
         }
@@ -1320,8 +1273,12 @@ async fn resolve_identity(state: &AppState, token: &str) -> Option<AuthIdentity>
 
     // 2. Check user session
     if let Some(ref auth_mgr) = state.auth_manager {
-        if let Some((user_id, role)) = auth_mgr.validate_session(token).await {
-            return Some(AuthIdentity::User { id: user_id, role });
+        if let Some(user) = auth_mgr.validated_session_user(token).await {
+            return Some(AuthIdentity::User {
+                id: user.id,
+                role: user.role,
+                account_created_at: Some(user.created_at),
+            });
         }
     }
 
@@ -1381,6 +1338,9 @@ async fn user_auth_middleware(
             log_user_auth_rejection(&method, request_log_path(&req), &token);
             return Err(StatusCode::FORBIDDEN);
         }
+        if uri.path() == "/api/ui-protocol/ws" {
+            req.extensions_mut().insert(BrowserCredential(token));
+        }
         req.extensions_mut().insert(identity);
         return Ok(next.run(req).await);
     }
@@ -1430,8 +1390,14 @@ async fn user_auth_middleware(
             || uri_str.starts_with("/api/files")
             || uri_str.starts_with("/api/tasks")
         {
+            let account_created_at = state
+                .user_store
+                .as_ref()
+                .and_then(|users| users.get(&profile_id).ok().flatten())
+                .map(|user| user.created_at);
             req.extensions_mut().insert(AuthIdentity::User {
                 id: profile_id,
+                account_created_at,
                 role: UserRole::User,
             });
             return Ok(next.run(req).await);
@@ -1459,18 +1425,14 @@ async fn admin_auth_middleware(
     let method = req.method().clone();
 
     match resolve_identity(&state, &token).await {
-        Some(AuthIdentity::Admin) => {
-            req.extensions_mut().insert(AuthIdentity::Admin);
-            Ok(next.run(req).await)
-        }
-        Some(AuthIdentity::User {
-            role: UserRole::Admin,
-            id,
-        }) => {
-            req.extensions_mut().insert(AuthIdentity::User {
-                id,
+        Some(
+            identity @ (AuthIdentity::Admin
+            | AuthIdentity::User {
                 role: UserRole::Admin,
-            });
+                ..
+            }),
+        ) => {
+            req.extensions_mut().insert(identity);
             Ok(next.run(req).await)
         }
         _ => {
