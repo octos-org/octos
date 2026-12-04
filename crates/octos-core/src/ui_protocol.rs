@@ -2006,8 +2006,6 @@ pub enum ProtocolCompat {
     SchemaIncompatible { server: u32, client: u32 },
 }
 
-impl ProtocolCompat {}
-
 /// Pure protocol-compatibility comparator (no new deps; reasons only over the
 /// existing protocol consts + the advertised capability payload).
 ///
