@@ -94,14 +94,6 @@ impl Error {
             message: message.into(),
         })
     }
-
-    /// Channel error.
-    pub fn channel_error(channel: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::ChannelError {
-            channel: channel.into(),
-            message: message.into(),
-        })
-    }
 }
 
 impl fmt::Display for Error {
