@@ -94,5 +94,4 @@ impl SessionUsage {
     pub fn record_tool_call(&mut self, tool_name: &str) {
         *self.tool_calls.entry(tool_name.to_string()).or_insert(0) += 1;
     }
-
 }
