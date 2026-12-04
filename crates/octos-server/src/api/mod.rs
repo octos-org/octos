@@ -11,6 +11,8 @@ pub mod admin;
 pub mod admin_audit;
 pub mod admin_setup;
 pub mod auth_handlers;
+pub(crate) mod automation_mailbox;
+mod automation_webhook_auth;
 pub(crate) mod coding_tool_contract;
 mod cron_panel;
 mod delivered_media;
@@ -21,6 +23,7 @@ pub(crate) mod folder_jobs;
 mod frps_plugin;
 pub mod handlers;
 pub mod host_managed;
+mod local_model_inventory;
 pub(crate) mod mcp_connectors;
 mod memory_panel;
 pub mod metrics;
@@ -39,6 +42,7 @@ pub(crate) mod skill_action_jobs;
 mod slide_edits;
 mod smart_home_bridge;
 mod smart_home_panel;
+pub mod snapshot_sharing;
 pub(crate) mod solo_auth;
 pub mod static_files;
 pub mod storage_accounting;
@@ -290,6 +294,8 @@ pub struct UiProtocolRuntimeResources {
     commit_observer: std::sync::OnceLock<octos_bus::MessageCommitObserver>,
     pub(crate) permission_profile_set_tasks: PermissionProfileSetTasks,
     pub(crate) server_runtime: Arc<ui_protocol_transport::ServerRuntime>,
+    pub(crate) snapshot_sharing: std::sync::OnceLock<Arc<snapshot_sharing::Sharing>>,
+    background_runs: octos_store::background_runs::RunStores,
 }
 
 /// Shared application state for API handlers.
@@ -390,6 +396,8 @@ pub struct AppState {
     pub frps_port: Option<u16>,
     /// Deployment mode (local, tenant, or cloud).
     pub deployment_mode: crate::config::DeploymentMode,
+    /// Web origin for legacy administration bookmarks on the Core listener.
+    pub admin_web_origin: Option<String>,
     /// One-time pairing state (WEB-PAIRING-CONTRACT-5100): the single
     /// per-process pairing code, the API token it can be exchanged for, and
     /// the loopback origin to hand back. `Some` only for an HTTP `octos
@@ -615,6 +623,7 @@ impl AppState {
             frps_server: None,
             frps_port: None,
             deployment_mode: crate::config::DeploymentMode::Local,
+            admin_web_origin: None,
             pairing: None,
             solo_login_enabled: false,
             host_managed: None,

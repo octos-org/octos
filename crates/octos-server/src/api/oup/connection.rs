@@ -100,7 +100,9 @@ pub(crate) trait FrameSink: Send + Sync {
 
 #[derive(Clone)]
 pub(crate) struct WsConnection {
+    pub(super) browser_authenticated: bool,
     pub(super) notification_identity: Option<AuthIdentity>,
+    pub(super) snapshot_owner: Option<Arc<crate::api::snapshot_sharing::Owner>>,
     pub(super) writer: mpsc::Sender<WsMessage>,
     pub(super) stdio_writer: Option<std::sync::mpsc::SyncSender<WsMessage>>,
     pub(super) metrics: Arc<ConnectionMetrics>,
@@ -147,32 +149,10 @@ pub(crate) struct WsConnection {
     /// counted per session. Held by [`LiveForwarderRegistration`] for the
     /// forwarder task's lifetime, so the synchronous send helpers can tell
     /// whether an untagged ledger append will reach this connection.
-    pub(super) live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, usize>>>,
+    pub(super) live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, ForwardedSession>>>,
     pub(super) search_cursors: Arc<StdMutex<session_history_search::Cursors>>,
+    pub(super) mcp_text: Arc<mcp_text::Connection>,
     pub(super) server_runtime: Arc<ServerRuntime>,
-}
-
-/// A live forwarder's entry in [`WsConnection::live_forwarder_sessions`],
-/// released when the forwarder task ends — including on abort, which drops
-/// the task's future.
-pub(super) struct LiveForwarderRegistration {
-    pub(super) sessions: Arc<StdMutex<HashMap<SessionKey, usize>>>,
-    pub(super) session_id: SessionKey,
-}
-
-impl Drop for LiveForwarderRegistration {
-    fn drop(&mut self) {
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(count) = sessions.get_mut(&self.session_id) {
-            *count -= 1;
-            if *count == 0 {
-                sessions.remove(&self.session_id);
-            }
-        }
-    }
 }
 
 impl WsConnection {
@@ -182,6 +162,7 @@ impl WsConnection {
     ) -> Self {
         Self {
             writer,
+            browser_authenticated: false,
             stdio_writer: None,
             metrics: Arc::new(ConnectionMetrics::default()),
             connection_id: ConnectionId::next(),
@@ -191,10 +172,12 @@ impl WsConnection {
             external: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_ingress: false,
             notification_identity: None,
+            snapshot_owner: None,
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
             search_cursors: Arc::default(),
+            mcp_text: Arc::default(),
             server_runtime,
         }
     }
@@ -218,6 +201,7 @@ impl WsConnection {
         Self {
             writer: unused_writer,
             stdio_writer: Some(writer),
+            browser_authenticated: false,
             metrics: Arc::new(ConnectionMetrics::default()),
             connection_id: ConnectionId::next(),
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -228,29 +212,13 @@ impl WsConnection {
             external: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_ingress: false,
             notification_identity: None,
+            snapshot_owner: None,
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
             search_cursors: Arc::default(),
+            mcp_text: Arc::default(),
             server_runtime,
-        }
-    }
-
-    /// Record a live forwarder for `session_id` until the returned
-    /// registration drops (see [`spawn_live_forwarder`]).
-    pub(super) fn register_live_forwarder(
-        &self,
-        session_id: &SessionKey,
-    ) -> LiveForwarderRegistration {
-        *self
-            .live_forwarder_sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(session_id.clone())
-            .or_default() += 1;
-        LiveForwarderRegistration {
-            sessions: self.live_forwarder_sessions.clone(),
-            session_id: session_id.clone(),
         }
     }
 
@@ -323,6 +291,7 @@ impl WsConnection {
 
     pub(super) fn mark_failed(&self) {
         self.failure_signal().mark_failed();
+        self.mcp_text.cancel_disconnected();
     }
 
     pub(crate) fn connection_id(&self) -> ConnectionId {
@@ -615,71 +584,6 @@ impl WsConnection {
                 }
             }
         }
-    }
-
-    /// Dedicated writer-task loop: drains the channel into the actual sink.
-    ///
-    /// Exits on the first sink error (peer gone) or once all senders drop.
-    /// We deliberately do not hold a lock across `sink.send().await` — the
-    /// channel is the lock-free coordination point.
-    pub(crate) async fn writer_loop(mut sink: WsSink, mut rx: mpsc::Receiver<WsMessage>) {
-        let mut ping_interval = tokio::time::interval(ws_liveness_ping_interval());
-        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // First tick fires immediately; skip it so we don't ship a heartbeat
-        // before any real frame.
-        ping_interval.tick().await;
-        loop {
-            tokio::select! {
-                maybe_msg = rx.recv() => {
-                    match maybe_msg {
-                        Some(msg) => {
-                            let closing = matches!(&msg, WsMessage::Close(_));
-                            if sink.send(msg).await.is_err() || closing {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                _ = ping_interval.tick() => {
-                    // Send a JSON-RPC notification as the keepalive instead of
-                    // a binary `Ping`. Codex review on the mini5 intermittent
-                    // disconnect (2026-05-13): browsers auto-Pong control
-                    // frames at the WebSocket layer — they never reach
-                    // JS-land `onmessage`. The SPA bridge tracks its own
-                    // 60 s idle timeout (`ui-protocol-bridge.ts:195`) that
-                    // only refreshes on text frames observed by the JS
-                    // handler. Binary Ping kept the TCP connection alive
-                    // for proxies but left the bridge timer starving, so
-                    // it tore the socket down after every minute of idle.
-                    // A text-frame heartbeat ticks both meters at once.
-                    //
-                    // The binary Ping rides along anyway (#2447): it is the
-                    // inbound evidence the read loop's liveness deadline
-                    // needs, since a text heartbeat can never be answered by
-                    // an idle client. It stays invisible to JS `onmessage`,
-                    // so the bridge timer above still runs on the text frame.
-                    if sink
-                        .send(WsMessage::Ping(Vec::new().into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    let payload =
-                        "{\"jsonrpc\":\"2.0\",\"method\":\"server/heartbeat\",\"params\":{}}";
-                    if sink
-                        .send(WsMessage::Text(payload.into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-        }
-        // Best-effort close — ignore errors; peer may already be gone.
-        let _ = sink.close().await;
     }
 }
 
@@ -1223,6 +1127,9 @@ pub(crate) struct ActiveTurn {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ConnectionUiFeatures {
     pub(super) notification_access: bool,
+    pub(super) spend_access: bool,
+    pub(super) snapshot_sharing: bool,
+    pub(super) background_runs: bool,
     pub(super) typed_approvals: bool,
     pub(super) pane_snapshots: bool,
     pub(super) session_workspace_cwd: bool,
@@ -1289,6 +1196,7 @@ pub(crate) struct ConnectionUiFeatures {
     /// Phase D-1 truly additive — pre-existing clients cannot trip into
     /// the new methods without explicit negotiation.
     pub(super) auxiliary_rest_to_ws_v1: bool,
+    pub(super) cron_management: bool,
     pub(super) memory_session_scope_v1: bool,
     /// UPCR-2026-021 M15 autonomy capability root. Optional agent, goal,
     /// and loop groups are honoured only when this base capability is
@@ -1356,11 +1264,13 @@ pub(crate) struct ConnectionUiFeatures {
     pub(super) session_execution_environment_v1: bool,
     /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
     pub(super) workspace_session_refs_v1: bool,
+    pub(super) browser_view: bool,
     /// UPCR-2026-R9631FCFB: bounded authenticated catalog bootstrap.
     pub(super) catalog_bootstrap_v1: bool,
     /// UPCR-2026-062: profile-scoped MCP connector management.
     pub(super) mcp_connector_manage_v1: bool,
     pub(super) chat_connector_consent: bool,
+    pub(super) mcp_text: bool,
     /// UPCR-2026-062: OAuth authorization for MCP connectors.
     pub(super) mcp_oauth_v1: bool,
     /// `true` when the client sent at least one feature token via the
@@ -1374,11 +1284,14 @@ pub(crate) struct ConnectionUiFeatures {
     /// but WebSocket-routed methods must be removed from advertised
     /// capabilities and rejected with typed transport reasons if called.
     pub(super) stdio_transport: bool,
+    /// Set from the authenticated server-side connection only, never from feature tokens.
+    pub(super) local_model_operator: bool,
 }
 
 impl ConnectionUiFeatures {
     pub(super) fn from_headers_and_query(headers: &HeaderMap, query: Option<&str>) -> Self {
         Self {
+            mcp_text: has_ui_feature(headers, query, mcp_text::FEATURE),
             typed_approvals: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1),
             pane_snapshots: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1),
             session_workspace_cwd: has_ui_feature(
@@ -1424,6 +1337,7 @@ impl ConnectionUiFeatures {
                 query,
                 UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
             ),
+            cron_management: has_ui_feature(headers, query, CRON_MANAGEMENT_FEATURE),
             auxiliary_rest_to_ws_v1: has_ui_feature(
                 headers,
                 query,
@@ -1534,6 +1448,7 @@ impl ConnectionUiFeatures {
                 query,
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
             ),
+            browser_view: has_ui_feature(headers, query, browser_view::FEATURE),
             workspace_session_refs_v1: has_ui_feature(
                 headers,
                 query,
@@ -1556,13 +1471,18 @@ impl ConnectionUiFeatures {
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
             ),
             notification_access: false,
+            spend_access: false,
+            snapshot_sharing: false,
+            background_runs: has_ui_feature(headers, query, background_run_rpc::FEATURE),
             header_present: has_any_ui_feature_token(headers, query),
             stdio_transport: false,
+            local_model_operator: false,
         }
     }
 
     pub(super) fn stdio_defaults() -> Self {
         Self {
+            mcp_text: false,
             typed_approvals: true,
             pane_snapshots: true,
             session_workspace_cwd: true,
@@ -1580,6 +1500,7 @@ impl ConnectionUiFeatures {
             background_activity: true,
             projection_envelope_v2: false,
             auxiliary_rest_to_ws_v1: true,
+            cron_management: false,
             memory_session_scope_v1: true,
             coding_autonomy_v1: true,
             coding_agent_control_v1: true,
@@ -1616,14 +1537,19 @@ impl ConnectionUiFeatures {
             session_execution_environment_v1: true,
             // The negotiated session/list result shape is opt-in; legacy stdio
             // clients without a feature list must keep the legacy listing.
+            browser_view: false,
             workspace_session_refs_v1: false,
             catalog_bootstrap_v1: false,
             chat_connector_consent: false,
             mcp_connector_manage_v1: true,
             mcp_oauth_v1: true,
             notification_access: false,
+            spend_access: false,
+            snapshot_sharing: false,
+            background_runs: false,
             header_present: true,
             stdio_transport: true,
+            local_model_operator: false,
         }
     }
 
@@ -1656,6 +1582,7 @@ impl ConnectionUiFeatures {
             background_activity: has(UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1),
             projection_envelope_v2: has(UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2),
             auxiliary_rest_to_ws_v1: has(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1),
+            cron_management: has(CRON_MANAGEMENT_FEATURE),
             memory_session_scope_v1: has(UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1),
             coding_autonomy_v1: has(UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1),
             coding_agent_control_v1: has(UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1),
@@ -1698,18 +1625,24 @@ impl ConnectionUiFeatures {
             session_execution_environment_v1: has(
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
             ),
+            browser_view: !stdio_transport && has(browser_view::FEATURE),
             workspace_session_refs_v1: has(
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             ),
             catalog_bootstrap_v1: has(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
             chat_connector_consent: !stdio_transport && has(chat_connector::FEATURE),
+            mcp_text: !stdio_transport && has(mcp_text::FEATURE),
             mcp_connector_manage_v1: has(
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
             ),
             mcp_oauth_v1: has(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
             notification_access: false,
+            spend_access: false,
+            snapshot_sharing: false,
+            background_runs: !stdio_transport && has(background_run_rpc::FEATURE),
             header_present: true,
             stdio_transport,
+            local_model_operator: false,
         }
     }
 
@@ -1782,6 +1715,9 @@ impl ConnectionUiFeatures {
         }
         if self.projection_envelope_v2 {
             requested.push(UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2);
+        }
+        if self.cron_management {
+            requested.push(CRON_MANAGEMENT_FEATURE);
         }
         if self.auxiliary_rest_to_ws_v1 {
             requested.push(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1);
@@ -1934,8 +1870,20 @@ impl ConnectionUiFeatures {
         !self.header_present || self.skill_action_jobs_v1
     }
 
+    pub(super) fn can_list_local_models(self, state: &AppState) -> bool {
+        self.local_model_operator
+            && state.host_managed.is_none()
+            && supports_local_solo_profile_create(state)
+    }
+
     pub(super) fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
+        if self.mcp_text {
+            mcp_text::advertise(&mut capabilities);
+        }
+        if self.spend_access {
+            spend_rpc::advertise(&mut capabilities);
+        }
         if chat_connector::available(state, self) {
             push_capability_feature(
                 &mut capabilities.supported_features,
@@ -1944,6 +1892,9 @@ impl ConnectionUiFeatures {
             for method in [chat_connector::SET_ACCESS, chat_connector::FORGET_TOOL] {
                 capabilities.supported_methods.push(method.to_owned());
             }
+        }
+        if self.browser_view && self.workspace_session_refs_v1 && !self.stdio_transport {
+            browser_view::advertise(&mut capabilities);
         }
         if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
             push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
@@ -2000,12 +1951,28 @@ impl ConnectionUiFeatures {
                 APPUI_FEATURE_PROFILE_MANAGE_V1,
             );
         }
+        if self.snapshot_sharing {
+            crate::api::snapshot_sharing::advertise(&mut capabilities);
+        }
+        if self.notification_access {
+            let methods = &mut capabilities.supported_methods;
+            methods.extend(notification_rpc::METHODS.map(str::to_owned));
+            methods.extend(octos_ui_protocol::im_group_bindings::METHODS.map(str::to_owned));
+        }
+        background_run_rpc::advertise(self, &mut capabilities);
         for method in APPUI_EXTRA_METHODS {
-            if notification_rpc::METHODS.contains(method) && !self.notification_access {
+            if *method == crate::api::local_model_inventory::METHOD
+                && !self.can_list_local_models(state)
+            {
                 continue;
             }
-            if matches!(*method, EDIT_OPEN | EDIT_SAVE)
-                && !(cfg!(unix) && self.delivered_text_edit && !self.stdio_transport)
+            if *method == SAMPLE_PREPARE && !sample_prepare_available(state, self) {
+                continue;
+            }
+            if UNIX_WS_METHODS.contains(method)
+                && (!cfg!(unix)
+                    || self.stdio_transport
+                    || (matches!(*method, EDIT_OPEN | EDIT_SAVE) && !self.delivered_text_edit))
             {
                 continue;
             }
@@ -2364,8 +2331,12 @@ pub(super) fn skill_action_execution_available(
     action: &octos_agent::plugins::SkillActionDef,
     features: ConnectionUiFeatures,
 ) -> bool {
-    action.execution != octos_agent::plugins::SkillActionExecution::Background
-        || features.skill_action_jobs_available()
+    if action.checkpoint_version.is_some() {
+        background_run_rpc::enabled(features)
+    } else {
+        action.execution != octos_agent::plugins::SkillActionExecution::Background
+            || features.skill_action_jobs_available()
+    }
 }
 
 pub(super) fn push_capability_feature(features: &mut Vec<String>, feature: &str) {

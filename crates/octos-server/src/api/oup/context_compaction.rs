@@ -2413,7 +2413,7 @@ pub(super) fn combine_typed_prompt_with_transcript(typed_prompt: &str, transcrip
     }
 }
 
-/// Register the per-project ledger storage scope for a just-materialized
+/// Identify the per-project ledger storage scope for a
 /// [`SessionRuntime`] — the UI-protocol half of `appui.sessions_in_cwd`
 /// isolation (#1666).
 ///
@@ -2426,50 +2426,19 @@ pub(super) fn combine_typed_prompt_with_transcript(typed_prompt: &str, transcrip
 /// hint) resolves `sessions_root == profile.data_dir` → scope `None` →
 /// byte-identical legacy behavior (and clears a stale registration if the
 /// flag was toggled off).
-///
-/// MUST be called before the flow replays the session (`session/open` calls
-/// it right after the runtime cache materializes, before
-/// `replay_after_with_head`) so replay and subsequent appends agree.
-pub(super) fn register_session_ledger_scope(
-    state: &AppState,
-    ledger: &UiProtocolLedger,
-    runtime: &crate::runtime::SessionRuntime,
-) {
-    if let Some(observer) = state.ui_protocol.commit_observer.get() {
-        octos_bus::set_scoped_message_commit_observer(&runtime.sessions_root, observer);
-    }
-    let scope = (runtime.sessions_root != runtime.profile.data_dir).then(|| {
+pub(super) fn session_storage_scope(
+    root: &std::path::Path,
+    profile_dir: &std::path::Path,
+) -> Option<String> {
+    (root != profile_dir).then(|| {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(runtime.sessions_root.as_os_str().as_encoded_bytes());
+        hasher.update(root.as_os_str().as_encoded_bytes());
         hasher.finalize()[..8]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
-    });
-    ledger.set_session_scope(&runtime.session_key, scope.clone());
-    // #1666 residue — mirror the SAME cwd scope into the goal/autonomy store so
-    // a goal set in one folder does not leak into a fresh session that reuses
-    // this wire key in another folder. The goal store was keyed by the bare
-    // wire key while #1666 only cwd-scoped the ledger, so the goal chip leaked
-    // across folders (same profile). Keeping the two scope maps in lock-step
-    // (registered at the same site, cleared together when the flag is off) is
-    // what makes the goal store isolate cwds exactly as the transcript already
-    // does. The goal continuation dispatch strips this scope back to the wire
-    // key when it reaches the session runtime / actor.
-    let _ = default_agent_orchestrator().set_goal_scope(&runtime.session_key, scope.clone());
-    // Topic-suffixed sessions also emit ledger events under their BASE key:
-    // the alpha-9 file/visual bridges deliberately strip the `#topic` before
-    // appending so base-bucket subscribers see them (see
-    // `ui_protocol_alpha9_bridge.rs`). Register the base alias with the same
-    // scope so those appends land in the same per-project dir instead of the
-    // unscoped legacy one (codex v2 P2). Same cwd → same scope, so this can
-    // never mis-route a different project's base-key session.
-    let base = runtime.session_key.base_key();
-    if base != runtime.session_key.0 {
-        ledger.set_session_scope(&SessionKey(base.to_owned()), scope.clone());
-        let _ = default_agent_orchestrator().set_goal_scope(&SessionKey(base.to_owned()), scope);
-    }
+    })
 }
 
 /// A multiplexed reconnect may have reopened a peer but not its master. A
@@ -3430,10 +3399,15 @@ pub(super) struct UiProtocolApprovalRequester {
     pub(super) session_id: SessionKey,
     pub(super) turn_id: TurnId,
     pub(super) features: ConnectionUiFeatures,
+    pub(super) mcp_text: Option<Arc<dyn octos_agent::mcp::text::Ui>>,
 }
 
 #[async_trait::async_trait]
 impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
+    fn mcp_text(&self) -> Option<Arc<dyn octos_agent::mcp::text::Ui>> {
+        self.mcp_text.clone()
+    }
+
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApprovalDecision {
         let approval_id = ApprovalId::new();
         // UPCR-2026-035: a once-only approval (a host-routed app tool's exact

@@ -27,6 +27,7 @@ pub(super) async fn run_standalone_turn(
     // This prevents the committed turn from running ASR twice.
     pre_admitted_voice: Option<PreAdmittedVoice>,
     routed_profile_id: Option<String>,
+    opened_workspace: Option<SessionWorkspaceBinding>,
     turn_state: Arc<TokioMutex<TurnState>>,
     mut interrupt_rx: mpsc::Receiver<()>,
     // `turn/steer` pending-input buffer for THIS turn (codex
@@ -102,6 +103,7 @@ pub(super) async fn run_standalone_turn(
     // message this turn delivers (`peers::first_inputs::check_for_message`).
     // `None` for every other turn.
     message_inputs: Option<String>,
+    mailbox_turn: bool,
 ) {
     let session_id = params.session_id.clone();
     let turn_id = params.turn_id.clone();
@@ -209,10 +211,12 @@ pub(super) async fn run_standalone_turn(
     // workspace root for tools/goals/UI, but only a Tier-1 client cwd or Tier-2
     // operator default is a runtime hint that may relocate transcript storage.
     // A derived Tier-3 workspace therefore yields `hint == None`.
-    let workspace_binding = state
-        .server_runtime()
-        .session_workspaces
-        .snapshot(&workspace_profile_id, &session_id);
+    let workspace_binding = opened_workspace.or_else(|| {
+        state
+            .server_runtime()
+            .session_workspaces
+            .snapshot(&workspace_profile_id, &session_id)
+    });
     let hint = workspace_binding
         .as_ref()
         .and_then(|binding| binding.runtime_hint.clone());
@@ -2238,6 +2242,8 @@ pub(super) async fn run_standalone_turn(
         let consumer_server_runtime = state.server_runtime().clone();
         let consumer_download_root = session_runtime.profile.data_dir.clone();
         let consumer_retention = session_runtime.profile.artifact_retention;
+        let consumer_cron = session_runtime.profile.cron_service.clone();
+        let consumer_cwd = workspace_root.clone();
         tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
                 let persisted = persist_send_file_delivery(
@@ -2246,6 +2252,8 @@ pub(super) async fn run_standalone_turn(
                     &consumer_session_id,
                     &consumer_thread_id,
                     consumer_retention,
+                    consumer_cron.as_deref(),
+                    consumer_cwd.as_deref(),
                     msg,
                 )
                 .await;
@@ -2313,6 +2321,13 @@ pub(super) async fn run_standalone_turn(
         crate::api::host_managed::confine_external_turn_tools(&mut tool_registry);
     }
     let approval_requester = Arc::new(UiProtocolApprovalRequester {
+        mcp_text: mcp_text::for_turn(
+            &ws,
+            features.mcp_text && !internal_master_continuation,
+            &session_runtime.profile.profile_id,
+            &session_id,
+            &turn_id,
+        ),
         ws: ws.clone(),
         ledger: ledger.clone(),
         contracts: contracts.clone(),
@@ -2344,6 +2359,9 @@ pub(super) async fn run_standalone_turn(
         }
     }
     let approval_requester: Arc<dyn octos_agent::ToolApprovalRequester> = approval_requester;
+    if mailbox_turn {
+        crate::api::automation_mailbox::restrict_tools(&mut tool_registry);
+    }
     let tool_registry = Arc::new(tool_registry);
 
     // C1 fix: `progress_tx` / `progress_dropped` are now created earlier
@@ -2448,6 +2466,10 @@ pub(super) async fn run_standalone_turn(
             |name| tool_registry.is_tool_model_reachable(name),
         );
         append_chat_delivery_guidance(&mut stable_system_prompt, can_deliver_docx);
+    }
+    #[cfg(unix)]
+    if app_context_allowed {
+        session_instructions::append_to_prompt(&mut stable_system_prompt, &state, &session_runtime);
     }
     stable_system_prompt.push_str("\n\n");
     stable_system_prompt.push_str(OUP_GOAL_LIFECYCLE_INSTRUCTION);
@@ -3408,6 +3430,21 @@ pub(super) async fn run_standalone_turn(
     };
     let run_provider_task = run_provider.clone();
     let run_model_task = run_model.clone();
+    let billing = spend_rpc::accounting(
+        &session_runtime.profile,
+        &state,
+        &ws,
+        &ledger,
+        &session_id,
+        &turn_id,
+    );
+    let connect_timeout = session_runtime
+        .profile
+        .config
+        .gateway
+        .as_ref()
+        .and_then(|g| g.llm_connect_timeout_secs)
+        .unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS);
     // Publish the prompt and child-task handles atomically with dispatch.
     // Connection cleanup holds this registry lock while aborting the turn.
     let agent_server_runtime = state.server_runtime().clone();
@@ -3502,8 +3539,14 @@ pub(super) async fn run_standalone_turn(
                 router_ctx,
                 octos_llm::with_lane_context(
                     lane_ctx,
-                    octos_agent::tools::TOOL_APPROVAL_CTX
-                        .scope(approval_requester, scoped_message_future),
+                    octos_agent::tools::TOOL_APPROVAL_CTX.scope(
+                        approval_requester,
+                        octos_llm::openai::with_turn_billing(
+                            Some(billing),
+                            connect_timeout,
+                            scoped_message_future,
+                        ),
+                    ),
                 ),
             ),
         )

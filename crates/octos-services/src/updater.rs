@@ -54,9 +54,6 @@ pub struct UpdateResult {
 
 pub struct Updater {
     bin_dir: PathBuf,
-    /// Overridden by tests (`with_skills_root`); always `None` in production
-    /// builds, where the skill root derives from the user's home directory.
-    skills_root: Option<PathBuf>,
     http: reqwest::Client,
     github_token: Option<String>,
 }
@@ -80,7 +77,6 @@ impl Updater {
 
         Ok(Self {
             bin_dir,
-            skills_root: None,
             http,
             github_token,
         })
@@ -449,12 +445,7 @@ impl Updater {
 
     /// Clean skill dirs so bootstrap recreates them on next start.
     fn clean_skills(&self) {
-        let octos_dir = match &self.skills_root {
-            Some(root) => Some(root.clone()),
-            None => dirs::home_dir().map(|h| h.join(".octos").join("skills")),
-        };
-
-        if let Some(skills_dir) = octos_dir {
+        if let Some(skills_dir) = dirs::home_dir().map(|h| h.join(".octos").join("skills")) {
             if skills_dir.exists() {
                 let skills = [
                     "deep-search",

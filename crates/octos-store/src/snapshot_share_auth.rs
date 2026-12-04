@@ -314,17 +314,6 @@ impl Store {
                 .optional()?)
         })
     }
-
-    pub fn retire_source(&self, owner: &str, session: Option<&str>) -> Result<()> {
-        self.transaction(|tx| {
-            tx.execute(
-                "UPDATE shares SET revoked_at=MIN(expiry, ?), digest=NULL, body=NULL
-                 WHERE revoked_at IS NULL AND owner=? AND (? IS NULL OR session=?)",
-                params![Utc::now().timestamp_millis(), owner, session, session],
-            )?;
-            Ok(())
-        })
-    }
 }
 
 struct BoundedBytes {

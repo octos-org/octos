@@ -321,6 +321,13 @@ impl GatewayRuntime {
         // `OCTOS_PLUGINS_REQUIRE_SIGNED=1` (set by `ProcessManager`).
         crate::config::merge_env_plugin_policy_pub(&mut config);
 
+        config.spend_profile = Some((
+            profile_id
+                .as_deref()
+                .unwrap_or(octos_core::MAIN_PROFILE_ID)
+                .to_owned(),
+            data_dir.clone(),
+        ));
         // Track whether any CLI override (`--model`, `--provider`,
         // `--base-url`) was supplied; `ProfileRuntime::bootstrap` is
         // profile-driven and resolves these from `profile.config`
@@ -1272,6 +1279,14 @@ impl GatewayRuntime {
             hooks,
             hook_context_template,
             data_dir: data_dir.clone(),
+            spend: crate::session_actor::GatewaySpend::from_config(
+                &config,
+                profile_id.as_deref().unwrap_or(octos_core::MAIN_PROFILE_ID),
+                &usage_ledger,
+                &effective_octos_home,
+                out_tx.clone(),
+            )
+            .await?,
             usage_ledger: Some(usage_ledger.clone()),
             out_tx: out_tx.clone(),
             spawn_inbound_tx,

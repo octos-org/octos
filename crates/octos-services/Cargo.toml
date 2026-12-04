@@ -12,6 +12,7 @@ octos-runtime-support = { workspace = true }
 octos-agent = { workspace = true }
 octos-plugin = { workspace = true }
 octos-memory = { workspace = true }
+octos-store = { workspace = true }
 octos-llm = { workspace = true }
 octos-bus = { workspace = true }
 cap-primitives = "4.0.3"
@@ -47,7 +48,7 @@ api = []
 test-util = []
 
 [dev-dependencies]
-octos-core = { workspace = true, features = ["test-tracing"] }
+octos-core = { workspace = true }
 async-trait = { workspace = true }
 tempfile = { workspace = true }
 wiremock = { workspace = true }

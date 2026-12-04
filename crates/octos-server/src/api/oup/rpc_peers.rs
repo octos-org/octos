@@ -417,6 +417,7 @@ pub(super) fn spawn_autonomous_peer_session(
                 brief,
                 None,
                 routed_profile_for_task,
+                None,
                 turn_state_for_task.clone(),
                 interrupt_rx,
                 Some(steer_for_task),
@@ -431,6 +432,7 @@ pub(super) fn spawn_autonomous_peer_session(
                 None,
                 cancel_for_task,
                 None,
+                false,
             )
             .await;
             let final_status = match &*turn_state_for_task.lock().await {

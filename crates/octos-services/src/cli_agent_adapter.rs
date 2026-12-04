@@ -316,17 +316,15 @@ struct PipeCapture {
 fn spawn_cli_agent_command(command: &mut Command) -> std::io::Result<Child> {
     const TEXT_FILE_BUSY: i32 = 26;
 
-    for attempt in 0..5 {
+    for _ in 0..4 {
         match command.spawn() {
-            Ok(child) => return Ok(child),
-            Err(err) if err.raw_os_error() == Some(TEXT_FILE_BUSY) && attempt < 4 => {
+            Err(err) if err.raw_os_error() == Some(TEXT_FILE_BUSY) => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(err) => return Err(err),
+            result => return result,
         }
     }
-
-    unreachable!("retry loop either returns a child or the last spawn error")
+    command.spawn()
 }
 
 async fn read_pipe<R>(mut reader: R) -> PipeCapture

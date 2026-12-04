@@ -1242,7 +1242,6 @@ impl EpisodeStore {
         }
         Ok(permit)
     }
-
     /// Look up one episode by its durable id. The Conversation handoff uses
     /// this for restart/idempotency assertions; degraded handles return
     /// `Ok(None)` because they have no readable database.
@@ -1253,7 +1252,6 @@ impl EpisodeStore {
         let ep_id = episode_id.to_string();
         tokio::task::spawn_blocking(move || read_episode(&db, &ep_id)).await?
     }
-
     /// Find episodes relevant to a query in the given directory.
     ///
     /// Delegates to `find_relevant_hybrid` (BM25-only, no embedding) and
@@ -1673,7 +1671,6 @@ impl EpisodeStore {
             }
         }
     }
-
     /// Delete an episode by its ID. Removes from all DB tables and the in-memory index.
     ///
     /// Returns `true` if the episode existed and was deleted.
@@ -1803,7 +1800,6 @@ impl EpisodeStore {
 
         Ok(found)
     }
-
     /// Hybrid search across all episodes (not cwd-scoped).
     ///
     /// Backward-compatible wrapper around [`Self::find_relevant_hybrid_scored`]

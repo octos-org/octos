@@ -156,6 +156,8 @@ pub struct ProfileRuntimeLifecycle {
     #[cfg(feature = "api")]
     folder_server_runtime:
         Arc<std::sync::RwLock<Option<Arc<crate::api::ui_protocol_transport::ServerRuntime>>>>,
+    #[cfg(feature = "api")]
+    mailbox_watcher: Option<tokio::task::JoinHandle<()>>,
     cron_service: Option<Arc<CronService>>,
 }
 
@@ -176,6 +178,10 @@ impl Drop for ProfileRuntimeLifecycle {
     fn drop(&mut self) {
         #[cfg(feature = "api")]
         if let Some(handle) = &self.folder_watcher {
+            handle.abort();
+        }
+        #[cfg(feature = "api")]
+        if let Some(handle) = &self.mailbox_watcher {
             handle.abort();
         }
         if let Some(ref cron) = self.cron_service {
@@ -1339,6 +1345,18 @@ impl ProfileRuntime {
             )
         })?;
 
+        config.spend_profile = Some((profile.id.clone(), data_dir.to_owned()));
+        {
+            let limits = config.spend_limits.clone().unwrap_or_default();
+            let (daily, per_session) = (limits.daily_microusd, limits.per_session_microusd);
+            let db = octos_store::usage_ledger::PersistentUsageLedger::open(data_dir).await?;
+            let id = profile.id.clone();
+            tokio::task::spawn_blocking(move || {
+                db.configure_profile_spend(&id, daily, per_session)
+            })
+            .await??;
+        }
+
         // Step 2: resolve the provider name. `config_from_profile`
         // populates `provider`/`model` from `llm.primary` when set,
         // else falls back to `detect_provider(model)`.
@@ -1722,40 +1740,35 @@ impl ProfileRuntime {
                     .clone();
                 // A newly opened session has no transcript file yet; its
                 // rehydrated workspace is the authoritative live-session check.
-                let has_open_workspace = server_runtime.as_deref().is_some_and(|runtime| {
+                let Some(root) = server_runtime.as_deref().and_then(|runtime| {
                     crate::api::ui_protocol_transport::session_workspace_root_for_profile(
                         runtime,
                         Some(&self.profile_id),
                         &session,
                     )
-                    .is_some()
-                });
-                if !has_open_workspace {
+                }) else {
                     return Err("session_open_required".to_owned());
-                }
-                let scheduled_fire_at_ms = job
-                    .state
-                    .delivery_fire_at_ms
-                    .or(job.state.next_run_at_ms)
-                    .unwrap_or(job.created_at_ms);
-                // Ordinary timer delivery is not "late" merely because the
-                // scheduled instant has arrived. Only startup catch-up or a
-                // delayed retry beyond the grace window is marked late.
-                let late = chrono::Utc::now().timestamp_millis()
-                    > scheduled_fire_at_ms.saturating_add(60_000);
-                match crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                    .enqueue_cron_fire_continuation(
-                        &session,
-                        &self.profile_id,
-                        &job.id,
-                        scheduled_fire_at_ms,
-                        &job.payload.message,
-                        late,
-                    )
+                };
+                if let Some(workspace) = &job.state.delivery_workspace
+                    && root.canonicalize().ok().as_ref() != Some(workspace)
                 {
-                    crate::autonomy::master_continuation_scheduler::MasterContinuationEnqueueOutcome::Queued(_)
-                    | crate::autonomy::master_continuation_scheduler::MasterContinuationEnqueueOutcome::Duplicate { .. } => Ok(()),
+                    return Err("cron_event_workspace_changed".to_owned());
                 }
+                let scheduled_fire_at_ms = job.state.delivery_fire_at_ms;
+                let run_id = job
+                    .state
+                    .delivery_run_id
+                    .as_deref()
+                    .ok_or("cron_run_missing")?;
+                let late = scheduled_fire_at_ms.is_some_and(|scheduled| {
+                    chrono::Utc::now().timestamp_millis() > scheduled.saturating_add(60_000)
+                });
+                crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                    .enqueue_cron_fire_continuation(&session, &self.profile_id, job, run_id, late)
+                    .map_err(|error| {
+                        tracing::warn!(%error, job_id = %job.id, "cron queue write failed");
+                        "continuation_store_unavailable".to_owned()
+                    })
             }
 
             #[cfg(not(feature = "api"))]
@@ -1825,6 +1838,14 @@ impl ProfileRuntime {
                     }),
                     #[cfg(feature = "api")]
                     folder_server_runtime,
+                    #[cfg(feature = "api")]
+                    mailbox_watcher: cron_service.is_running().then(|| {
+                        crate::api::automation_mailbox::start(
+                            data_dir.to_owned(),
+                            profile.id.clone(),
+                            cron_service.clone(),
+                        )
+                    }),
                     cron_service: Some(cron_service.clone()),
                 });
                 (cron_service, Some(lifecycle))

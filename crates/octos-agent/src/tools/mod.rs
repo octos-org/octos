@@ -611,6 +611,26 @@ pub struct ToolResult {
     pub model_media: Vec<PathBuf>,
 }
 
+impl ToolResult {
+    /// A successful result carrying only model-visible output.
+    pub fn ok(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            success: true,
+            ..Default::default()
+        }
+    }
+
+    /// A failed result carrying only model-visible output.
+    pub fn fail(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            success: false,
+            ..Default::default()
+        }
+    }
+}
+
 /// Trait for implementing tools.
 ///
 /// # Context threading
@@ -1488,11 +1508,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// This function is still useful for directory operations (e.g. list_dir).
 pub async fn reject_symlink(path: &Path) -> Option<ToolResult> {
     match tokio::fs::symlink_metadata(path).await {
-        Ok(meta) if meta.is_symlink() => Some(ToolResult {
-            output: "Symlinks are not allowed".to_string(),
-            success: false,
-            ..Default::default()
-        }),
+        Ok(meta) if meta.is_symlink() => Some(ToolResult::fail("Symlinks are not allowed")),
         _ => None,
     }
 }
@@ -1830,23 +1846,11 @@ pub(crate) async fn write_no_follow_checked(
 /// Convert a file I/O error to a ToolResult, handling symlink and not-found cases.
 pub(crate) fn file_io_error(e: std::io::Error, display_path: &str) -> ToolResult {
     if is_symlink_error(&e) {
-        ToolResult {
-            output: "Symlinks are not allowed".to_string(),
-            success: false,
-            ..Default::default()
-        }
+        ToolResult::fail("Symlinks are not allowed")
     } else if e.kind() == std::io::ErrorKind::NotFound {
-        ToolResult {
-            output: format!("File not found: {display_path}"),
-            success: false,
-            ..Default::default()
-        }
+        ToolResult::fail(format!("File not found: {display_path}"))
     } else {
-        ToolResult {
-            output: format!("Failed to access {display_path}: {e}"),
-            success: false,
-            ..Default::default()
-        }
+        ToolResult::fail(format!("Failed to access {display_path}: {e}"))
     }
 }
 

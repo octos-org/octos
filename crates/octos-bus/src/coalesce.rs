@@ -12,12 +12,6 @@ impl ChunkConfig {
     pub fn telegram() -> Self {
         Self { max_chars: 4000 }
     }
-    pub fn discord() -> Self {
-        Self { max_chars: 1900 }
-    }
-    pub fn default_limit() -> Self {
-        Self { max_chars: 4000 }
-    }
 }
 
 /// Maximum number of chunks to prevent DoS from massive messages.
@@ -29,14 +23,6 @@ const MAX_CHUNKS: usize = 50;
 /// then sentence endings (`. `), then spaces, and finally hard-cuts as a last resort.
 /// Produces at most [`MAX_CHUNKS`] chunks; remaining text is truncated with a marker.
 pub fn split_message(text: &str, config: &ChunkConfig) -> Vec<String> {
-    if text.len() <= config.max_chars {
-        return if text.is_empty() {
-            vec![]
-        } else {
-            vec![text.to_string()]
-        };
-    }
-
     let mut chunks = Vec::new();
     let mut remaining = text;
 
@@ -106,12 +92,5 @@ fn find_break_point(text: &str) -> usize {
             return pos;
         }
     }
-    // Hard cut at char boundary
-    let mut end = text.len();
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    // Safety: if somehow end == 0 (shouldn't happen since text.len() > 0 and
-    // we're called with text = remaining[..max_chars]), fall back to full text.
-    if end == 0 { text.len() } else { end }
+    text.len()
 }

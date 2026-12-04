@@ -28,6 +28,15 @@ pub(super) trait TurnCaller {
         None
     }
 
+    fn opened_workspace(
+        &self,
+        _state: &AppState,
+        _profile: &str,
+        _key: &SessionKey,
+    ) -> Result<Option<SessionWorkspaceBinding>, RpcError> {
+        Ok(None)
+    }
+
     /// Runs this caller's admitted turns and delivers their events.
     type Runner: TurnRunner;
 
@@ -73,6 +82,7 @@ pub(super) struct TurnRun {
     pub(super) prompt: String,
     pub(super) pre_admitted_voice: Option<PreAdmittedVoice>,
     pub(super) resolved_profile_id: Option<String>,
+    opened_workspace: Option<SessionWorkspaceBinding>,
     pub(super) turn_state: Arc<TokioMutex<TurnState>>,
     pub(super) interrupt_rx: mpsc::Receiver<()>,
     pub(super) steer_buffer: Option<octos_agent::SharedSteerBuffer>,
@@ -84,6 +94,43 @@ impl TurnCaller for WsConnection {
     fn notification_identity(&self) -> Option<&AuthIdentity> {
         self.notification_identity.as_ref()
     }
+    fn opened_workspace(
+        &self,
+        state: &AppState,
+        profile: &str,
+        key: &SessionKey,
+    ) -> Result<Option<SessionWorkspaceBinding>, RpcError> {
+        let selected = self
+            .live_forwarder_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .and_then(|opened| Some((opened.reference.clone()?, opened.workspace.clone()?)));
+        let Some((reference, workspace)) = selected else {
+            return Ok(None);
+        };
+        let row = super::super::workspace_registry::resolve_session_ref(
+            state,
+            Some(profile),
+            &reference,
+        )?;
+        if row.session_id != key.0
+            || row.workspace_id.is_some()
+                && !row.workspace.as_ref().is_some_and(|w| {
+                    !w.archived
+                        && w.available
+                        && Path::new(&w.canonical_path) == workspace.root
+                        && super::super::workspace_registry::workspace_allowed(
+                            state,
+                            &workspace.root,
+                        )
+                })
+        {
+            return Err(RpcError::unknown_session(key.0.clone()));
+        }
+        Ok(Some(workspace))
+    }
+
     type Runner = WsConnection;
 
     fn connection_id(&self) -> ConnectionId {
@@ -136,6 +183,7 @@ pub(super) async fn run_admitted_turn(connection: Arc<dyn TurnConnection>, run: 
         run.prompt,
         run.pre_admitted_voice,
         run.resolved_profile_id,
+        run.opened_workspace,
         run.turn_state,
         run.interrupt_rx,
         run.steer_buffer,
@@ -162,6 +210,7 @@ pub(super) async fn run_admitted_turn(connection: Arc<dyn TurnConnection>, run: 
         run.turn_cancel,
         // An interactive turn delivers no `peer_send_input` message.
         None,
+        false,
     )
     .await;
 }
@@ -402,6 +451,11 @@ impl<'a> SessionTurnService<'a> {
         mut params: TurnStartParams,
         pre_admitted_voice: Option<PreAdmittedVoice>,
     ) -> TurnStart {
+        let _sample_lock = if chat_workspace::sample_mode(&params.session_id).is_some() {
+            Some(chat_workspace::lock_samples().await)
+        } else {
+            None
+        };
         // UPCR-2026-031: while this start is being admitted (it is not in the
         // registry yet), `turn/state/get` must not report the turn as certainly
         // not running. Keyed by the ids exactly as the client sent them, which is
@@ -582,6 +636,9 @@ impl<'a> SessionTurnService<'a> {
                 ),
             )));
         };
+        let opened_workspace = caller
+            .opened_workspace(state, &profile_runtime.profile_id, &params.session_id)
+            .map_err(Refused::Error)?;
         let background_profile = Some(profile_runtime.profile_id.clone());
         let notification_profile = (state.host_managed.is_none()
             && caller.ingress_generation().is_none()
@@ -715,6 +772,7 @@ impl<'a> SessionTurnService<'a> {
                     prompt: prompt_for_turn,
                     pre_admitted_voice,
                     resolved_profile_id,
+                    opened_workspace,
                     turn_state: turn_state_for_task,
                     interrupt_rx,
                     steer_buffer: steer_buffer_for_turn,
@@ -976,6 +1034,45 @@ impl<'a> SessionTurnService<'a> {
                 };
                 Ok(payload)
             }
+        }
+    }
+
+    pub(super) async fn handle_approval_respond(
+        &self,
+        ws: &WsConnection,
+        contracts: &Arc<UiProtocolContractStores>,
+        connection_profile_id: Option<&str>,
+        routed_profile: Option<&str>,
+        id: String,
+        params: octos_ui_protocol::ui_protocol::ApprovalRespondParams,
+    ) {
+        if contracts
+            .approvals
+            .pending_owner(&params.session_id, &params.approval_id)
+            .is_none()
+        {
+            match spend_rpc::respond(ws, self.state, self.ledger, routed_profile, &params).await {
+                Ok(Some(answer)) => {
+                    let _ = send_rpc_result(ws, id, json!(answer));
+                    return;
+                }
+                Err(error) => {
+                    let _ = send_rpc_error(ws, Some(id), error);
+                    return;
+                }
+                Ok(None) => {}
+            }
+        }
+        let external_owner = ws.is_external().then(|| ws.connection_id());
+        match self
+            .respond_approval(ws, contracts, connection_profile_id, external_owner, params)
+            .await
+        {
+            Ok(mut responded) => {
+                let _ = send_rpc_result(ws, id, std::mem::take(&mut responded.result));
+                responded.audit(self.state, contracts).await;
+            }
+            Err(refused) => refused.send(ws, id),
         }
     }
 

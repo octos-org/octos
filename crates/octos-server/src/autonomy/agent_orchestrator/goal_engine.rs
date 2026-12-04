@@ -3127,7 +3127,7 @@ impl InProcessAgentOrchestrator {
     /// #2056 — the one place the per-goal ledger FILE path is derived, shared
     /// by the task-row binding, the boot reconciliation sweep and the tests
     /// that assert on the file the production paths actually wrote.
-    pub(crate) fn goal_ledger_path(
+    pub fn goal_ledger_path(
         profile_data_dir: &std::path::Path,
         goal_id: &str,
     ) -> std::path::PathBuf {

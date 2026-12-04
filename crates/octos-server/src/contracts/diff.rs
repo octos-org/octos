@@ -40,9 +40,6 @@
 //! - Active sessions: capped at `active_session_cap` (default 1024).
 //!   Exceeding the cap evicts the LRU session from RAM (its disk file
 //!   stays for replay-after-restart).
-//! - Idle TTL is configured but enforced lazily — the v1 cut does not
-//!   spawn a background sweep (diff previews are fewer per session than
-//!   ledger events, so this is acceptable). Filed as a v2 follow-up.
 //!
 //! Counters (snapshotted via [`PendingDiffPreviewStore::metrics`]):
 //!
@@ -57,7 +54,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use octos_core::SessionKey;
 use octos_ui_protocol::ui_protocol::{
@@ -126,11 +123,6 @@ pub(crate) struct DiffPreviewConfig {
     /// Maximum active sessions held in RAM. Exceeding this cap evicts
     /// the LRU session.
     pub active_session_cap: usize,
-    /// Idle TTL — sessions untouched for this long are eligible for
-    /// eviction. v1 does not run an automatic sweep; configured for
-    /// observability and v2 use.
-    #[allow(dead_code)]
-    pub idle_ttl: Duration,
     /// `None` ⇒ RAM-only (legacy behaviour, used by tests and
     /// connections without a sessions manager).
     pub data_dir: Option<PathBuf>,
@@ -141,17 +133,14 @@ impl DiffPreviewConfig {
         Self {
             entries_per_session: 4096,
             active_session_cap: 1024,
-            idle_ttl: Duration::from_secs(60 * 60),
             data_dir: None,
         }
     }
 
     pub(crate) fn durable(data_dir: PathBuf) -> Self {
         Self {
-            entries_per_session: 4096,
-            active_session_cap: 1024,
-            idle_ttl: Duration::from_secs(60 * 60),
             data_dir: Some(data_dir),
+            ..Self::ephemeral()
         }
     }
 }

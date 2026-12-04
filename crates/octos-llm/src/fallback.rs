@@ -35,7 +35,6 @@ impl FallbackProvider {
             router: None,
         }
     }
-
     /// Attach a router for cooldown tracking.
     pub fn with_router(mut self, router: Arc<ProviderRouter>) -> Self {
         self.router = Some(router);

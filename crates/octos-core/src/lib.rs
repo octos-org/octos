@@ -13,10 +13,9 @@ pub mod media;
 mod message;
 pub mod resume;
 pub mod secret_redaction;
+pub mod spend;
 mod task;
 pub mod task_inputs;
-#[cfg(feature = "test-tracing")]
-pub mod test_tracing;
 mod types;
 mod utils;
 

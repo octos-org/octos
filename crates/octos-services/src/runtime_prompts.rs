@@ -295,12 +295,14 @@ pub fn load_prompt(name: &str, compiled_default: &str) -> String {
     compiled_default.to_string()
 }
 
+pub const BOOTSTRAP_FILES: [&str; 5] =
+    ["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md"];
+
 /// Load optional bootstrap/personality files from the .octos/ directory.
 /// Used by both chat and gateway to build the system prompt from AGENTS.md, SOUL.md, etc.
 pub fn load_bootstrap_files(data_dir: &Path) -> String {
-    const FILES: &[&str] = &["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md"];
     let mut parts = Vec::new();
-    for filename in FILES {
+    for filename in BOOTSTRAP_FILES {
         let path = data_dir.join(filename);
         if let Ok(content) = std::fs::read_to_string(&path) {
             let trimmed = content.trim();

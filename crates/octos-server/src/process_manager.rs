@@ -352,7 +352,9 @@ impl ProcessManager {
         // Auto-assign Feishu webhook port if needed
         let feishu_port = match crate::profiles::profile_webhook_port(profile) {
             Some(Some(port)) => Some(port),
-            Some(None) => Some(self.allocate_webhook_port(&procs)),
+            Some(None) => Some(Self::allocate_port(&procs, WEBHOOK_BASE_PORT, |p| {
+                p.webhook_port
+            })),
             None => None,
         };
 
@@ -361,7 +363,7 @@ impl ProcessManager {
         // chat/session requests to the child gateway.
         let api_port = crate::profiles::api_channel_port(profile).or_else(|| {
             if self.serve_port.is_some() {
-                let port = self.allocate_api_port(&procs);
+                let port = Self::allocate_port(&procs, API_BASE_PORT, |p| p.api_port);
                 tracing::info!(
                     profile = %profile.id,
                     port,
@@ -1061,22 +1063,15 @@ impl ProcessManager {
         serde_json::from_str(&content).ok()
     }
 
-    /// Allocate the next available webhook port.
-    fn allocate_webhook_port(&self, procs: &HashMap<String, GatewayProcess>) -> u16 {
-        let used: std::collections::HashSet<u16> =
-            procs.values().filter_map(|p| p.webhook_port).collect();
-        let mut port = WEBHOOK_BASE_PORT;
-        while used.contains(&port) || !port_available(port) {
-            port += 1;
-        }
-        port
-    }
-
-    /// Allocate the next available API channel port (for serve mode auto-injection).
-    fn allocate_api_port(&self, procs: &HashMap<String, GatewayProcess>) -> u16 {
-        let used: std::collections::HashSet<u16> =
-            procs.values().filter_map(|p| p.api_port).collect();
-        let mut port = API_BASE_PORT;
+    /// Allocate the next free port at or above `base` that no running
+    /// gateway holds in the slot `port_of` selects (webhook or API port).
+    fn allocate_port(
+        procs: &HashMap<String, GatewayProcess>,
+        base: u16,
+        port_of: fn(&GatewayProcess) -> Option<u16>,
+    ) -> u16 {
+        let used: std::collections::HashSet<u16> = procs.values().filter_map(port_of).collect();
+        let mut port = base;
         while used.contains(&port) || !port_available(port) {
             port += 1;
         }

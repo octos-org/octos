@@ -450,12 +450,19 @@ pub(super) const EDIT_OPEN: &str =
 pub(super) const EDIT_SAVE: &str =
     octos_ui_protocol::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
 
+pub(super) use octos_ui_protocol::ui_protocol::methods::{
+    SESSION_INSTRUCTIONS_READ as INSTRUCTIONS_READ,
+    SESSION_INSTRUCTIONS_UPDATE as INSTRUCTIONS_UPDATE,
+};
+
+pub(super) const UNIX_WS_METHODS: &[&str] =
+    &[EDIT_OPEN, EDIT_SAVE, INSTRUCTIONS_READ, INSTRUCTIONS_UPDATE];
+
 pub(super) const APPUI_EXTRA_METHODS: &[&str] = &[
     EDIT_OPEN,
     EDIT_SAVE,
-    octos_ui_protocol::ui_protocol::methods::NOTIFICATION_GET,
-    octos_ui_protocol::ui_protocol::methods::NOTIFICATION_SET,
-    octos_ui_protocol::ui_protocol::methods::NOTIFICATION_RESOLVE,
+    INSTRUCTIONS_READ,
+    INSTRUCTIONS_UPDATE,
     APPUI_METHOD_CLIENT_HELLO,
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,
@@ -492,6 +499,7 @@ pub(super) const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_PROFILE_SUB_PROVIDERS_REMOVE,
     APPUI_METHOD_SNAPSHOT_LIST,
     APPUI_METHOD_SNAPSHOT_RESTORE,
+    SAMPLE_PREPARE,
     APPUI_METHOD_STORAGE_USAGE,
     APPUI_METHOD_STORAGE_CLEANUP_PREVIEW,
     APPUI_METHOD_STORAGE_CLEANUP_APPLY,
@@ -524,6 +532,7 @@ pub(super) const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_SKILL_ACTION_JOB_LIST,
     APPUI_METHOD_SKILL_ACTION_JOB_READ,
     APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE,
+    crate::api::local_model_inventory::METHOD,
     APPUI_METHOD_ONBOARDING_WORKSPACE_LIST,
     APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE,
     octos_ui_protocol::ui_protocol::methods::SESSION_BTW,

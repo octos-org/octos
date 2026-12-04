@@ -76,7 +76,6 @@ pub use octos_server::turn_trace;
 #[cfg(feature = "api")]
 pub use octos_server::updater;
 pub use octos_server::usage_ledger;
-#[cfg(feature = "api")]
 pub use octos_server::user_store;
 pub use octos_server::workflows;
 

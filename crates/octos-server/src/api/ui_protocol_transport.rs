@@ -37,18 +37,33 @@ mod memory_profile;
 #[path = "ui_protocol_memory_records.rs"]
 mod memory_records;
 use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
+#[path = "ui_protocol_background_runs.rs"]
+pub(super) mod background_run_rpc;
+#[path = "ui_protocol_browser.rs"]
+mod browser_view;
+#[path = "ui_protocol_group_bindings.rs"]
+mod group_bindings;
+#[path = "ui_protocol_mcp_text.rs"]
+mod mcp_text;
 #[path = "ui_protocol_memory_requests.rs"]
 mod memory_requests;
 #[path = "ui_protocol_notifications.rs"]
 mod notification_rpc;
+#[cfg(unix)]
+#[path = "ui_protocol_session_instructions.rs"]
+mod session_instructions;
 #[path = "ui_protocol_session_turn_service.rs"]
 mod session_turn_service;
+#[path = "ui_protocol_spend.rs"]
+mod spend_rpc;
 #[path = "ui_protocol_turn_connection.rs"]
 mod turn_connection;
 #[path = "ui_protocol_persistence.rs"]
 mod ui_protocol_persistence;
 #[path = "ui_protocol_workspace_team.rs"]
 mod workspace_team_rpc;
+#[path = "ui_protocol_transport/writer.rs"]
+mod writer;
 use super::delivered_media::store_delivered_media_copies;
 pub(crate) use dto::*;
 pub use im_config::start_serve_im;
@@ -90,7 +105,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use futures::{FutureExt, SinkExt, StreamExt};
+use futures::{FutureExt, StreamExt};
 use octos_agent::{
     BackgroundResultKind, BackgroundResultPayload, PromptContextManager, PromptContextPhase,
     PromptContextReport, PromptContextRequest, ToolApprovalDecision, ToolApprovalRequest,
@@ -106,7 +121,7 @@ use octos_ui_protocol::ui_protocol::{
     AgentOutputDeltaEvent, AgentUpdatedEvent, ApprovalAutoResolvedEvent, ApprovalCancelledEvent,
     ApprovalCommandDetails, ApprovalDecidedEvent, ApprovalDecision, ApprovalId,
     ApprovalRenderHints, ApprovalRequestedEvent, ApprovalTypedDetails, AttachmentOwnerV2,
-    ContentBulkDeleteParams, ContentDeleteParams, ContentListParams,
+    CRON_MANAGEMENT_FEATURE, ContentBulkDeleteParams, ContentDeleteParams, ContentListParams,
     ContextCompactionCompletedEvent, ContextCompactionStartedEvent,
     ContextNormalizationReportedEvent, CronListParams, CronToggleParams, EnvelopeTokenUsage,
     EnvelopeV2, EnvelopeV2Notification, FileRef, HydratedMessage, HydratedTurn, InputItem,

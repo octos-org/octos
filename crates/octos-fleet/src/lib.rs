@@ -56,11 +56,10 @@ pub use records::{
     ChildStatus, DecisionEntry, DecisionKind, DurablePlan, EscalationRequest, EvidenceRef,
     FailingTest, FleetBudget, FleetChildRecord, FleetEventKind, FleetRecord, FleetStatus, Lease,
     OutboxEvent, PlanTask, SCHEMA_VERSION, VerificationPhase, VerificationRecord,
-    VerificationRequest, VerificationResult, Verifier, WorkerKind, WorktreeBindRequest,
-    WorktreeBinding,
+    VerificationRequest, VerificationResult, Verifier, WorktreeBindRequest, WorktreeBinding,
 };
 pub use sqlite_ledger::{
-    Decision, Escalation, Finding, Goal, GoalLedger, Task, TaskSettleAuthority, digest_from_ledger,
+    Decision, Escalation, Finding, Goal, GoalLedger, Task, TaskSettleAuthority,
 };
 pub use store::{
     AckOutcome, BeginVerification, BindWorktreeOutcome, CompleteOutcome, DenyEscalationOutcome,

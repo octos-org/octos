@@ -490,6 +490,7 @@ impl ProfileActorFactoryBuilder {
             self.host_memory.as_ref(),
         );
         let profile_data_dir = self.profile_store.resolve_data_dir(&effective_profile);
+        profile_config.spend_profile = Some((profile_id.to_owned(), profile_data_dir.clone()));
         let (llm, provider_name, adaptive_router, llm_strong) =
             build_llm_stack(&profile_config, self.no_retry, &profile_data_dir)?;
         let llm_for_compaction = llm.clone();
@@ -782,6 +783,14 @@ impl ProfileActorFactoryBuilder {
                 profile_id: Some(profile_id.to_string()),
             }),
             data_dir: profile_data_dir,
+            spend: crate::session_actor::GatewaySpend::from_config(
+                &profile_config,
+                profile_id,
+                &usage_ledger,
+                self.profile_store.octos_home_dir(),
+                self.out_tx.clone(),
+            )
+            .await?,
             usage_ledger: Some(usage_ledger),
             out_tx: self.out_tx.clone(),
             spawn_inbound_tx: self.spawn_inbound_tx.clone(),

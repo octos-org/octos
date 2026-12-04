@@ -46,9 +46,6 @@ pub(super) fn strippable_entry_text(entry: &Entry) -> String {
 fn lcs_substring_len(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    if a.is_empty() || b.is_empty() {
-        return 0;
-    }
     let (short, long) = if a.len() <= b.len() {
         (&a, &b)
     } else {

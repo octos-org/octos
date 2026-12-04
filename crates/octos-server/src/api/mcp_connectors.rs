@@ -37,12 +37,7 @@ fn reconnect_times() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
 }
 
 fn required_string(value: &Value, key: &str) -> Result<String, RpcError> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
+    optional_string(value, key)
         .ok_or_else(|| RpcError::invalid_params(format!("{key} is required")))
 }
 
@@ -141,16 +136,15 @@ fn audit_result(
     identity: Option<&AuthIdentity>,
     action: &str,
     target_id: String,
-    before: Option<Value>,
     result: Result<Value, RpcError>,
 ) -> Result<Value, RpcError> {
     let after = match &result {
-        Ok(value) => Some(value.clone()),
-        Err(error) => Some(failure_summary(error)),
+        Ok(value) => value.clone(),
+        Err(error) => failure_summary(error),
     };
-    record_admin_action(state, identity, action, target_id, before, after).map_err(|error| {
-        RpcError::internal_error(format!("failed to record MCP audit: {error}"))
-    })?;
+    record_admin_action(state, identity, action, target_id, None, Some(after)).map_err(
+        |error| RpcError::internal_error(format!("failed to record MCP audit: {error}")),
+    )?;
     result
 }
 
@@ -319,6 +313,7 @@ fn stdio_config(
         oauth: false,
         scopes,
         concurrency_class: Some(concurrency.unwrap_or_else(|| "exclusive".into())),
+        text_elicitation: None,
     })
 }
 
@@ -347,6 +342,7 @@ fn http_config(
         oauth,
         scopes,
         concurrency_class: concurrency,
+        text_elicitation: None,
     })
 }
 
@@ -450,14 +446,7 @@ pub async fn create(
         .await
     }
     .await;
-    audit_result(
-        state,
-        identity,
-        "mcp.connector.create",
-        target,
-        None,
-        result,
-    )
+    audit_result(state, identity, "mcp.connector.create", target, result)
 }
 
 pub async fn update(
@@ -525,14 +514,7 @@ pub async fn update(
         .await
     }
     .await;
-    audit_result(
-        state,
-        identity,
-        "mcp.connector.update",
-        target,
-        None,
-        result,
-    )
+    audit_result(state, identity, "mcp.connector.update", target, result)
 }
 
 pub async fn delete(
@@ -549,29 +531,21 @@ pub async fn delete(
         let _guard = mutation_lock().lock().await;
         let mut profile = context.profile.clone();
         assign_legacy_ids(&mut profile);
-        let before = profile
+        let connector = profile
             .config
             .mcp_servers
             .iter()
-            .find(|config| config.connector_id() == id)
-            .map(connector_summary);
-        let token_storage = if params.get("revoke_oauth").and_then(Value::as_bool) == Some(true) {
-            if let Some(url) = profile
-                .config
-                .mcp_servers
-                .iter()
-                .find(|config| config.connector_id() == id)
-                .and_then(|config| config.url.as_deref())
-            {
-                let data_dir = context.store.resolve_data_dir(&context.profile);
-                Some(
-                    delete_tokens_scoped(&context.profile_id, &data_dir, url).map_err(|error| {
-                        RpcError::internal_error(format!("OAuth token revoke: {error}"))
-                    })?,
-                )
-            } else {
-                None
-            }
+            .find(|config| config.connector_id() == id);
+        let before = connector.map(connector_summary);
+        let token_storage = if params.get("revoke_oauth").and_then(Value::as_bool) == Some(true)
+            && let Some(url) = connector.and_then(|config| config.url.as_deref())
+        {
+            let data_dir = context.store.resolve_data_dir(&context.profile);
+            Some(
+                delete_tokens_scoped(&context.profile_id, &data_dir, url).map_err(|error| {
+                    RpcError::internal_error(format!("OAuth token revoke: {error}"))
+                })?,
+            )
         } else {
             None
         };
@@ -595,14 +569,7 @@ pub async fn delete(
         .await
     }
     .await;
-    audit_result(
-        state,
-        identity,
-        "mcp.connector.delete",
-        target,
-        None,
-        result,
-    )
+    audit_result(state, identity, "mcp.connector.delete", target, result)
 }
 
 pub async fn set_enabled(
@@ -635,14 +602,7 @@ pub async fn set_enabled(
         .await
     }
     .await;
-    audit_result(
-        state,
-        identity,
-        "mcp.connector.set_enabled",
-        target,
-        None,
-        result,
-    )
+    audit_result(state, identity, "mcp.connector.set_enabled", target, result)
 }
 
 pub async fn reconnect(
@@ -678,14 +638,7 @@ pub async fn reconnect(
         finish_mutation(state, &context, profile, &session_id, Some(summary), json!({"reconnected": true})).await
     }
     .await;
-    audit_result(
-        state,
-        identity,
-        "mcp.connector.reconnect",
-        target,
-        None,
-        result,
-    )
+    audit_result(state, identity, "mcp.connector.reconnect", target, result)
 }
 
 struct OAuthFlow {
@@ -864,7 +817,7 @@ pub async fn oauth_start(
         }))
     }
     .await;
-    audit_result(state, identity, "mcp.oauth.start", target, None, result)
+    audit_result(state, identity, "mcp.oauth.start", target, result)
 }
 
 pub async fn oauth_complete(
@@ -939,7 +892,7 @@ pub async fn oauth_complete(
         .await
     }
     .await;
-    audit_result(state, identity, "mcp.oauth.complete", target, None, result)
+    audit_result(state, identity, "mcp.oauth.complete", target, result)
 }
 
 pub async fn oauth_cancel(
@@ -965,7 +918,6 @@ pub async fn oauth_cancel(
         identity,
         "mcp.oauth.cancel",
         target,
-        None,
         Ok(json!({"cancelled": true})),
     )
 }
@@ -1004,5 +956,5 @@ pub async fn oauth_revoke(
         .await
     }
     .await;
-    audit_result(state, identity, "mcp.oauth.revoke", target, None, result)
+    audit_result(state, identity, "mcp.oauth.revoke", target, result)
 }

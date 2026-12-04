@@ -241,9 +241,36 @@ impl<I: PlatformId> crate::api::notification_events::PrivateRecipient for BoundR
                             .verified_private
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .contains(&binding.chat))
+                            .contains_key(&binding.chat))
             })
         })
+    }
+    fn group_installation(&self) -> Option<(octos_store::im_group_bindings::Installation, String)> {
+        use octos_store::im_group_bindings::{Installation, Platform};
+
+        let bridge = self.bridge.upgrade()?;
+        let binding = bridge.binding(self.chat.clone())?;
+        if !binding.target.is_current().ok()? {
+            return None;
+        }
+        let (platform, tenant) = match binding.channel.platform.as_str() {
+            "telegram" if binding.chat.identifies_private_chat(&binding.sender) => {
+                (Platform::Telegram, None)
+            }
+            "feishu" => {
+                let scope = bridge.verified_private.lock().ok()?;
+                (Platform::Feishu, Some(scope.get(&binding.chat)?.clone()?))
+            }
+            _ => return None,
+        };
+        Some((
+            Installation {
+                platform,
+                bot: binding.channel.bot.to_string(),
+                tenant,
+            },
+            binding.sender.to_string(),
+        ))
     }
     async fn send(&self, text: &str) -> octos_store::notification_outbox::SendResult {
         match self.bridge.upgrade() {
@@ -325,7 +352,7 @@ pub(crate) struct ServeImBridge<I = i64> {
     /// The chats, neither bound nor direct, already told they are not
     /// linked: each is told once while the bridge runs (T-0665).
     told_unlinked: StdMutex<HashSet<I>>,
-    verified_private: StdMutex<HashSet<I>>,
+    verified_private: StdMutex<HashMap<I, Option<String>>>,
     /// Projected approvals by their one-time callback nonce (T-0690).
     buttons: StdMutex<HashMap<String, PendingButton<I>>>,
 }
@@ -411,6 +438,14 @@ impl<I: PlatformId> ServeImBridge<I> {
     }
 
     pub(crate) async fn handle(self: &Arc<Self>, message: ImMessage<I>) -> Handled {
+        self.handle_with_tenant(message, None).await
+    }
+
+    pub(super) async fn handle_with_tenant(
+        self: &Arc<Self>,
+        message: ImMessage<I>,
+        tenant: Option<String>,
+    ) -> Handled {
         // UPCR-2026-R0181A057: an inbound business message reached the bridge.
         self.status.received(&self.channel.id());
         let refusal = 'checks: {
@@ -448,7 +483,13 @@ impl<I: PlatformId> ServeImBridge<I> {
             self.verified_private
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(message.chat.clone());
+                .entry(message.chat.clone())
+                .and_modify(|verified| {
+                    if verified.is_none() {
+                        verified.clone_from(&tenant);
+                    }
+                })
+                .or_insert(tenant);
             if message.attachments > 0 {
                 break 'checks Refusal::Attachment;
             }

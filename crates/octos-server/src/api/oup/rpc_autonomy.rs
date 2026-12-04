@@ -468,6 +468,7 @@ pub(super) async fn handle_raw_appui_rpc(
         &HeaderMap::new(),
         None,
         connection_profile_id,
+        None,
         id,
         request,
     )
@@ -486,6 +487,7 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
     connection_headers: &HeaderMap,
     connection_identity: Option<&AuthIdentity>,
     connection_profile_id: Option<&str>,
+    opened_profile: Option<&str>,
     id: String,
     request: &RpcRequest<Value>,
 ) -> bool {
@@ -584,6 +586,32 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
     }
 
     let result = match request.method.as_str() {
+        SAMPLE_PREPARE => {
+            if !sample_prepare_available(state, features) || ws.is_external() || ws.session_ingress
+            {
+                Err(RpcError::method_not_supported(SAMPLE_PREPARE))
+            } else if connection_identity.is_none() {
+                Err(auth_unavailable_error(SAMPLE_PREPARE))
+            } else {
+                prepare_sample_workspace(state, request, connection_profile_id).await
+            }
+        }
+        method if crate::api::snapshot_sharing::METHODS.contains(&method) => {
+            crate::api::snapshot_sharing::rpc(state, ws.snapshot_owner.as_deref(), request).await
+        }
+        method if octos_ui_protocol::im_group_bindings::METHODS.contains(&method) => {
+            group_bindings::dispatch(ws, state, ledger, connection_profile_id, request).await
+        }
+        method if background_run_rpc::METHODS.contains(&method) => {
+            background_run_rpc::dispatch(
+                state,
+                features,
+                connection_identity,
+                connection_profile_id,
+                request,
+            )
+            .await
+        }
         method if notification_rpc::METHODS.contains(&method) => {
             notification_rpc::dispatch(
                 ws,
@@ -634,6 +662,21 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
                 )
                 .await
             }
+        }
+        spend_rpc::GET | spend_rpc::SET => {
+            spend_rpc::settings(ws, state, connection_headers, opened_profile, request).await
+        }
+        #[cfg(unix)]
+        INSTRUCTIONS_READ | INSTRUCTIONS_UPDATE => {
+            session_instructions::rpc(
+                ws,
+                state,
+                request,
+                connection_headers,
+                connection_identity,
+                connection_profile_id,
+            )
+            .await
         }
         workspace_team::LIST | workspace_team::LEADER | workspace_team::MESSAGE => {
             workspace_team_rpc::rpc(ws, state, request, connection_profile_id).await
@@ -919,7 +962,7 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
                 "role": "admin",
                 "profile_id": connection_profile_id.unwrap_or(MAIN_PROFILE_ID),
             })),
-            Some(AuthIdentity::User { id, role }) => {
+            Some(AuthIdentity::User { id, role, .. }) => {
                 let email = state
                     .user_store
                     .as_ref()
@@ -1156,6 +1199,13 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
                 }
             }
         }
+        crate::api::local_model_inventory::METHOD => {
+            crate::api::local_model_inventory::handle(
+                &request.params,
+                features.can_list_local_models(state),
+            )
+            .await
+        }
         APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE => {
             let params: OnboardingWorkspaceProbeParams = match parse_raw_params(request) {
                 Ok(params) => params,
@@ -1269,7 +1319,7 @@ pub(super) fn handle_client_hello_rpc(
     id: String,
     request: &RpcRequest<Value>,
     features: &mut ConnectionUiFeatures,
-    session_ingress: bool,
+    connection_headers: &HeaderMap,
 ) -> bool {
     if request.method != APPUI_METHOD_CLIENT_HELLO {
         return false;
@@ -1282,10 +1332,12 @@ pub(super) fn handle_client_hello_rpc(
         }
     };
     if !params.supported_features.is_empty() {
+        let local_model_operator = features.local_model_operator;
         *features = ConnectionUiFeatures::from_requested_feature_tokens(
             params.supported_features.iter().map(String::as_str),
             features.stdio_transport,
         );
+        features.local_model_operator = local_model_operator;
     }
     // Codex #1336 round-2 BLOCKER 1: keep the per-connection feature
     // snapshot on WsConnection in lockstep with the local `features`
@@ -1300,11 +1352,15 @@ pub(super) fn handle_client_hello_rpc(
     // workspace; its sessions stay in the workspace octos bound them to.
     if !ws.server_owns_turns() {
         features.chat_connector_consent = false;
+        features.mcp_text = false;
     }
     if ws.is_external() {
         features.session_workspace_cwd = false;
     }
     features.notification_access = ws.notification_identity.is_some();
+    features.spend_access = spend_rpc::settings_owner(ws, state, connection_headers, None).is_ok();
+    features.snapshot_sharing = ws.snapshot_owner.is_some();
+    features.browser_view &= ws.browser_authenticated;
     ws.update_live_features(*features);
     let transport = if features.stdio_transport {
         "stdio"
@@ -1315,7 +1371,7 @@ pub(super) fn handle_client_hello_rpc(
     // #1594 follow-up: a session-ingress credential can only call the
     // session-scoped surface, so don't advertise the raw/global methods it
     // would be denied — keep advertised == callable.
-    if session_ingress {
+    if ws.session_ingress {
         filter_capabilities_for_session_ingress(&mut capabilities);
     }
     if ws.is_external() {
@@ -1427,6 +1483,9 @@ pub(super) fn route_rpc_command(
         | octos_ui_protocol::ui_protocol::methods::CRON_TOGGLE => {
             Some(features.auxiliary_rest_to_ws_v1)
         }
+        octos_ui_protocol::ui_protocol::methods::CRON_UPDATE
+        | octos_ui_protocol::ui_protocol::methods::CRON_RUN_NOW
+        | octos_ui_protocol::ui_protocol::methods::CRON_RUNS => Some(features.cron_management),
         APPUI_METHOD_MCP_CONNECTOR_CREATE
         | APPUI_METHOD_MCP_CONNECTOR_UPDATE
         | APPUI_METHOD_MCP_CONNECTOR_DELETE
@@ -1515,10 +1574,13 @@ pub(super) fn string_session_with_optional_topic(
 /// adding it here without a matching arm panics the `unreachable!`. Both point
 /// back to this one function.
 pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
-    if notification_rpc::METHODS.contains(&method) {
-        return !stdio_transport;
-    }
-    if cfg!(unix) && matches!(method, EDIT_OPEN | EDIT_SAVE) {
+    if matches!(method, spend_rpc::GET | spend_rpc::SET | SAMPLE_PREPARE)
+        || notification_rpc::METHODS.contains(&method)
+        || crate::api::snapshot_sharing::METHODS.contains(&method)
+        || octos_ui_protocol::im_group_bindings::METHODS.contains(&method)
+        || background_run_rpc::METHODS.contains(&method)
+        || (cfg!(unix) && UNIX_WS_METHODS.contains(&method))
+    {
         return !stdio_transport;
     }
     if method == APPUI_METHOD_REVIEW_START
@@ -1595,6 +1657,7 @@ pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> b
             | APPUI_METHOD_MCP_OAUTH_CANCEL
             | APPUI_METHOD_MCP_OAUTH_REVOKE
             | APPUI_METHOD_TOOL_STATUS_LIST
+            | crate::api::local_model_inventory::METHOD
             | APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE
             | APPUI_METHOD_ONBOARDING_WORKSPACE_LIST
             | APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE
@@ -1657,6 +1720,9 @@ pub(super) fn session_ingress_callable_method(method: &str) -> bool {
             | octos_ui_protocol::ui_protocol::methods::MEMORY_RECORDS
             | octos_ui_protocol::ui_protocol::methods::MEMORY_RECORD_SOURCES
             | octos_ui_protocol::ui_protocol::methods::MEMORY_RECORD_DELETE
+            | octos_ui_protocol::ui_protocol::methods::CRON_UPDATE
+            | octos_ui_protocol::ui_protocol::methods::CRON_RUN_NOW
+            | octos_ui_protocol::ui_protocol::methods::CRON_RUNS
             | octos_ui_protocol::ui_protocol::methods::CRON_LIST
             | octos_ui_protocol::ui_protocol::methods::CRON_TOGGLE
             | octos_ui_protocol::ui_protocol::methods::SESSION_FORK
@@ -1765,6 +1831,9 @@ pub(super) fn validate_session_ingress_command_scope(
         | UiCommand::MemoryRecordSources(_)
         | UiCommand::MemoryRecordDelete(_)
         | UiCommand::CronCreate(_)
+        | UiCommand::CronUpdate(_)
+        | UiCommand::CronRunNow(_)
+        | UiCommand::CronRuns(_)
         | UiCommand::CronDelete(_)
         | UiCommand::CronList(_)
         | UiCommand::CronToggle(_)
@@ -1842,7 +1911,12 @@ pub(super) fn validate_session_ingress_command_scope(
         }
         UiCommand::SessionWorkspaceGet(params) => SessionKey(params.session_id.clone()),
         UiCommand::SessionTitleSet(params) => SessionKey(params.session_id.clone()),
-        UiCommand::SessionDelete(params) => SessionKey(params.session_id.clone()),
+        UiCommand::SessionDelete(SessionDeleteParams::SessionId(id)) => SessionKey(id.clone()),
+        UiCommand::SessionDelete(SessionDeleteParams::SessionRef(_)) => {
+            return Err(RpcError::permission_denied(
+                "session ingress cannot select a workspace reference",
+            ));
+        }
         UiCommand::RouterSetMode(params) => params.session_id.clone(),
         UiCommand::RouterGetMetrics(params) => params.session_id.clone(),
     };
@@ -1859,5 +1933,7 @@ pub(super) fn validate_session_ingress_command_scope(
 pub(crate) fn ui_protocol_server_supported_methods() -> Vec<&'static str> {
     let mut methods = octos_ui_protocol::ui_protocol::UI_PROTOCOL_FIRST_SERVER_METHODS.to_vec();
     methods.extend(APPUI_EXTRA_METHODS.iter().copied());
+    methods.extend(notification_rpc::METHODS);
+    methods.extend(octos_ui_protocol::im_group_bindings::METHODS);
     methods
 }

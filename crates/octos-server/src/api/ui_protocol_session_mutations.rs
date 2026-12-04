@@ -65,12 +65,37 @@ async fn handle_session_delete(
     params: SessionDeleteParams,
 ) {
     let method = octos_ui_protocol::ui_protocol::methods::SESSION_DELETE;
-    let session_id_str = params.session_id.clone();
+    let (session_id_str, reference) = match params {
+        SessionDeleteParams::SessionId(key) => (key, None),
+        SessionDeleteParams::SessionRef(reference) => {
+            if !ws.snapshot_live_features().workspace_session_refs_v1
+                || ws.is_external()
+                || ws.session_ingress
+                || identity.is_none()
+            {
+                let _ = send_rpc_error(
+                    ws,
+                    Some(id),
+                    RpcError::permission_denied("workspace session reference unavailable"),
+                );
+                return;
+            }
+            let scope = identity.and_then(authenticated_profile_id);
+            match super::workspace_registry::resolve_session_ref(state, scope, &reference) {
+                Ok(row) => (row.session_id, Some(reference)),
+                Err(error) => {
+                    let _ = send_rpc_error(ws, Some(id), error);
+                    return;
+                }
+            }
+        }
+    };
     let response = super::handlers::delete_session(
-        State(state.clone()),
-        headers.clone(),
-        identity.cloned().map(axum::Extension),
-        axum_path(params.session_id),
+        state,
+        headers,
+        identity,
+        &session_id_str,
+        reference.as_deref(),
     )
     .await;
     let status = response.status();
@@ -93,7 +118,11 @@ async fn handle_session_delete(
                     .cloned()
                     .unwrap_or(bare)
             };
-            (map.remove(&key), key)
+            let same_store = reference.as_ref().is_none_or(|requested| {
+                ws.live_forwarder_sessions.lock().unwrap_or_else(|e| e.into_inner())
+                    .get(&key).and_then(|opened| opened.reference.as_ref()) == Some(requested)
+            });
+            (if same_store { map.remove(&key) } else { None }, key)
         };
         if let Some(forwarder) = forwarder {
             forwarder.abort();

@@ -101,11 +101,7 @@ impl Tool for GitTool {
         // Validate user-provided path against traversal attacks
         if let Some(ref path) = args.path {
             if let Err(e) = super::resolve_path(&self.working_dir, path) {
-                return Ok(ToolResult {
-                    output: format!("git error: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("git error: {e}")));
             }
         }
 
@@ -113,11 +109,9 @@ impl Tool for GitTool {
             "status" => git_status(&self.working_dir),
             "diff" => {
                 if args.revision.is_some() {
-                    return Ok(ToolResult {
-                        output: "revision-based diff is not yet supported; omit 'revision' to diff working tree against index".to_string(),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(
+                        "revision-based diff is not yet supported; omit 'revision' to diff working tree against index",
+                    ));
                 }
                 git_diff(&self.working_dir, args.path.as_deref())
             }
@@ -125,13 +119,9 @@ impl Tool for GitTool {
             "show" => {
                 let rev = args.revision.as_deref().unwrap_or("HEAD");
                 if !is_safe_revision(rev) {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "invalid revision: {rev}. Use a commit hash, HEAD, HEAD~N, or a branch/tag name"
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "invalid revision: {rev}. Use a commit hash, HEAD, HEAD~N, or a branch/tag name"
+                    )));
                 }
                 git_show(&self.working_dir, rev)
             }
@@ -148,16 +138,8 @@ impl Tool for GitTool {
         };
 
         match output {
-            Ok(text) => Ok(ToolResult {
-                output: text,
-                success: true,
-                ..Default::default()
-            }),
-            Err(e) => Ok(ToolResult {
-                output: format!("git error: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Ok(text) => Ok(ToolResult::ok(text)),
+            Err(e) => Ok(ToolResult::fail(format!("git error: {e}"))),
         }
     }
 }

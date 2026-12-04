@@ -13,6 +13,35 @@ use octos_ui_protocol::ui_protocol::methods::{
 
 pub(super) const METHODS: [&str; 3] = [NOTIFICATION_GET, NOTIFICATION_SET, NOTIFICATION_RESOLVE];
 
+pub(super) fn start_cron_run(
+    state: &AppState,
+    params: &TurnStartParams,
+    continuation: &QueuedMasterContinuation,
+) -> Option<bool> {
+    let Some(id) = continuation.metadata.get("cron_run_id") else {
+        return Some(true);
+    };
+    let Some(service) =
+        resolve_session_profile_runtime(state, Some(continuation.profile_id.as_str()))
+            .and_then(|runtime| runtime.cron_service.clone())
+    else {
+        return None;
+    };
+    let workspace = session_workspace_root_for_profile(
+        state.server_runtime(),
+        Some(continuation.profile_id.as_str()),
+        &params.session_id,
+    )
+    .and_then(|root| root.canonicalize().ok());
+    match service.start_run(id, &params.turn_id.0.to_string(), workspace.as_deref()) {
+        Ok(started) => Some(started),
+        Err(error) => {
+            tracing::warn!(%error, %id, "cannot persist cron run before dispatch");
+            None
+        }
+    }
+}
+
 pub(super) fn watch_continuation(
     ws: &WsConnection,
     state: &AppState,
@@ -21,10 +50,10 @@ pub(super) fn watch_continuation(
     params: &TurnStartParams,
     continuation: &QueuedMasterContinuation,
 ) -> Option<crate::api::notification_events::AdmittedWatch> {
-    if state.host_managed.is_none()
-        && !ws.is_external()
+    if !ws.is_external()
         && !ws.session_ingress
-        && params.session_id.topic().is_none()
+        && (continuation.metadata.contains_key("cron_run_id")
+            || (state.host_managed.is_none() && params.session_id.topic().is_none()))
     {
         match ledger.notifications.prepare_continuation(
             state,
@@ -59,12 +88,12 @@ fn storage(error: eyre::Report) -> RpcError {
     RpcError::internal_error("Notification storage unavailable")
 }
 
-fn check_owner(
+pub(super) fn check_owner(
     state: &AppState,
     identity: &AuthIdentity,
     connection_profile: Option<&str>,
     profile: &str,
-) -> Result<(), RpcError> {
+) -> Result<Option<chrono::DateTime<Utc>>, RpcError> {
     if profile.is_empty() || connection_profile.is_some_and(|scope| scope != profile) {
         return Err(not_found());
     }
@@ -76,8 +105,8 @@ fn check_owner(
         .map_err(storage)?
         .flatten();
     match (identity, user) {
-        (AuthIdentity::Admin, None) => Ok(()),
-        (AuthIdentity::User { id, .. }, Some(user)) if *id == user.id => Ok(()),
+        (AuthIdentity::Admin, None) => Ok(None),
+        (AuthIdentity::User { id, .. }, Some(user)) if *id == user.id => Ok(Some(user.created_at)),
         _ => Err(not_found()),
     }
 }

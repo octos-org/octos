@@ -6,10 +6,7 @@
 # Usage:
 #   ./scripts/build-local-bundle.sh                    # build + bundle only
 #   ./scripts/build-local-bundle.sh --install          # + run installer
-#   ./scripts/build-local-bundle.sh --skip-dashboard   # skip npm/vite build
-#   ./scripts/build-local-bundle.sh --install-deps     # auto-install Node.js
-#                                                       # for the dashboard build
-#                                                       # (forwarded to install.sh too)
+#   ./scripts/build-local-bundle.sh --install --install-deps  # install missing build/runtime dependencies
 #   ./scripts/build-local-bundle.sh --install --tunnel --tenant-name alice ...
 #
 # Environment (defaults mirror .github/workflows/ci.yml):
@@ -20,12 +17,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-SKIP_DASHBOARD=false
 INSTALL_DEPS=false
 PASSTHRU=()
 for arg in "$@"; do
     case "$arg" in
-        --skip-dashboard) SKIP_DASHBOARD=true ;;
+        --skip-dashboard) ;; # Older callers can still pass this now-obsolete flag.
         --install-deps)   INSTALL_DEPS=true; PASSTHRU+=("$arg") ;;
         *)                PASSTHRU+=("$arg") ;;
     esac
@@ -85,16 +81,6 @@ ensure_cargo() {
     command -v cargo >/dev/null 2>&1
 }
 ensure_cargo || exit 1
-
-# ── Dashboard (embedded SPA — must be built before cargo, since ─────
-#    rust_embed bakes crates/octos-cli/static/admin/ into the binary) ─
-if [ "$SKIP_DASHBOARD" = true ]; then
-    echo "==> Skipping dashboard build (--skip-dashboard)"
-else
-    DASHBOARD_ARGS=()
-    [ "$INSTALL_DEPS" = true ] && DASHBOARD_ARGS+=(--install-deps)
-    ./scripts/build-dashboard.sh "${DASHBOARD_ARGS[@]}"
-fi
 
 # ── Build ─────────────────────────────────────────────────────────────
 FEATURES="${FEATURES:-api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3}"

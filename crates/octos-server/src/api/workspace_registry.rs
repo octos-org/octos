@@ -231,7 +231,7 @@ fn canonical_allowed_roots(state: &AppState) -> Vec<PathBuf> {
         .collect()
 }
 
-fn workspace_allowed(state: &AppState, path: &Path) -> bool {
+pub(super) fn workspace_allowed(state: &AppState, path: &Path) -> bool {
     if crate::runtime::chat_workspace::workspace_inside_server_root(path) {
         return false;
     }
@@ -481,11 +481,11 @@ fn upsert_session_ref(
 ) -> (SessionRefRecord, bool) {
     let now = chrono::Utc::now().timestamp_millis();
     let workspace_id = workspace.map(|workspace| workspace.workspace_id.clone());
-    if let Some(existing) = file
-        .sessions
-        .iter_mut()
-        .find(|record| record.session_id == session_id.0 && record.workspace_id == workspace_id)
-    {
+    if let Some(existing) = file.sessions.iter_mut().find(|record| {
+        record.profile_id == profile_id
+            && record.session_id == session_id.0
+            && record.workspace_id == workspace_id
+    }) {
         let mut changed = false;
         if let Some(updated_at_ms) = session_info_updated_at(info)
             && existing.updated_at_ms != updated_at_ms
@@ -710,7 +710,7 @@ pub fn resolve_session_ref(
         if let Some(record) = file
             .sessions
             .into_iter()
-            .find(|record| record.session_ref == session_ref)
+            .find(|record| record.session_ref == session_ref && record.profile_id == profile_id)
         {
             let workspace = match record.workspace_id.as_deref() {
                 Some(workspace_id) => Some(get_workspace(state, &profile_id, workspace_id)?),
@@ -726,28 +726,70 @@ pub fn resolve_session_ref(
     ))
 }
 
-/// Remove every session_ref row for `session_id` from this profile's
-/// registry, so `session/delete` leaves the old ref unresolvable instead of
-/// resurrecting a deleted session on the next `session/open {session_ref}`.
-/// No-op when the profile has no registry or the row is already gone.
-pub fn remove_session_refs(
+/// Select the persisted row without guessing between workspaces that reuse an ID.
+pub(super) fn delete_target(
     state: &AppState,
-    profile_id: &str,
-    session_id: &str,
-) -> Result<(), RpcError> {
-    let Some(data_dir) = try_profile_data_dir(state, profile_id) else {
-        return Ok(());
+    profile: &str,
+    key: &SessionKey,
+    reference: Option<&str>,
+) -> Result<(Option<SessionRefRecord>, bool), RpcError> {
+    let catalog = match try_profile_data_dir(state, profile) {
+        Some(dir) => read_json::<SessionFile>(&session_path(&dir))?,
+        None => SessionFile::default(),
     };
-    let lock = store_lock(&data_dir);
+    let mut rows = catalog
+        .sessions
+        .into_iter()
+        .filter(|row| row.profile_id == profile && row.session_id == key.0)
+        .peekable();
+    let first = rows.next();
+    let multiple = rows.peek().is_some();
+    if multiple && reference.is_none() {
+        return Err(RpcError::invalid_params(
+            "session_id is ambiguous; delete by session_ref",
+        ));
+    }
+    let row = match reference {
+        Some(reference) => Some(
+            first
+                .into_iter()
+                .chain(rows)
+                .find(|r| r.session_ref == reference)
+                .ok_or_else(|| RpcError::unknown_session(reference.to_owned()))?,
+        ),
+        None => first,
+    };
+    Ok((row, multiple))
+}
+
+/// Keep other workspace rows, including ones created since selection.
+pub(super) fn finish_delete(
+    state: &AppState,
+    profile: &str,
+    key: &SessionKey,
+    reference: Option<&str>,
+    last: impl FnOnce() -> Result<(), RpcError>,
+) -> Result<(), RpcError> {
+    let Some(dir) = try_profile_data_dir(state, profile) else {
+        return last();
+    };
+    let lock = store_lock(&dir);
     let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
-    let path = session_path(&data_dir);
+    let path = session_path(&dir);
     let mut file: SessionFile = read_json(&path)?;
     let before = file.sessions.len();
-    // Match the (profile, session id) PAIR: profiles sharing one data dir
-    // share this file, so filtering on the id alone would silently unbind
-    // another profile's same-named session.
-    file.sessions
-        .retain(|record| !(record.session_id == session_id && record.profile_id == profile_id));
+    file.sessions.retain(|row| {
+        !(row.profile_id == profile
+            && row.session_id == key.0
+            && Some(row.session_ref.as_str()) == reference)
+    });
+    if !file
+        .sessions
+        .iter()
+        .any(|row| row.profile_id == profile && row.session_id == key.0)
+    {
+        last()?;
+    }
     if file.sessions.len() != before {
         write_json(&path, &file)?;
     }

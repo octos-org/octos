@@ -86,6 +86,8 @@ pub(super) async fn persist_send_file_delivery(
     session_id: &SessionKey,
     default_thread_id: &str,
     retention: octos_bus::session_artifacts::ArtifactRetentionPolicy,
+    cron: Option<&octos_bus::CronService>,
+    workspace: Option<&Path>,
     msg: octos_core::OutboundMessage,
 ) -> Option<(Message, usize)> {
     let thread_id = msg
@@ -149,13 +151,28 @@ pub(super) async fn persist_send_file_delivery(
             .ok()?;
         Some((committed_message, committed_seq))
     };
-    if is_spawn_complete_companion {
+    let delivered = if is_spawn_complete_companion {
         MESSAGE_PROJECTION_OVERRIDE
             .scope(Some(MessageProjectionOverride::Suppress), persist)
             .await
     } else {
         persist.await
+    };
+    if let Some(cron) = cron
+        && let Some((message, _)) = &delivered
+        && let Some(turn_id) = message.thread_id.as_deref()
+        && let Err(error) = cron.add_run_artifacts(
+            session_id.0.as_str(),
+            turn_id,
+            message
+                .media
+                .iter()
+                .filter_map(|path| cron_artifact_path(workspace, path)),
+        )
+    {
+        warn!(%error, "cannot record delivered cron files");
     }
+    delivered
 }
 
 /// Downloadable files may also come from profile resources, uploads or
@@ -236,4 +253,26 @@ pub(super) fn record_appui_context_manager_external_record(
         persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)?;
     }
     Ok(())
+}
+
+fn cron_artifact_path(workspace: Option<&Path>, path: &str) -> Option<String> {
+    let path = Path::new(path);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(workspace?).ok()?
+    } else {
+        path
+    };
+    let segments = relative
+        .components()
+        .map(|part| match part {
+            std::path::Component::Normal(segment) => segment.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let text = segments.join("/");
+    (!text.is_empty()
+        && text.len() <= 256
+        && !text.contains(['\\', ':'])
+        && text.chars().all(|ch| !ch.is_control()))
+    .then_some(text)
 }

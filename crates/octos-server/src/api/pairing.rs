@@ -286,27 +286,10 @@ fn normalize_code(submitted: &str) -> Option<[u8; PAIR_CODE_LEN]> {
     Some(out)
 }
 
-/// Validate `--web-url`: an http(s) URL with a host. Returns the client
-/// origin with any trailing `/` removed so the printed link has exactly one
-/// slash before the query. `None` means "not a usable URL" — the caller
-/// prints the two labelled lines instead of a broken link.
-pub fn validate_web_url(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let parsed = url::Url::parse(raw).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
-    }
-    if parsed.host_str().unwrap_or("").is_empty() {
-        return None;
-    }
-    let trimmed = raw.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(trimmed.to_owned())
+/// Parse the operator-supplied HTTP(S) web client address.
+pub fn parse_web_url(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host()).then_some(url)
 }
 
 /// The startup lines for a freshly minted code: ONE ready link when
@@ -317,9 +300,10 @@ pub fn pairing_startup_lines(
     server_origin: &str,
     code: &str,
 ) -> Vec<String> {
-    match web_url.and_then(validate_web_url) {
-        Some(client_origin) => vec![format!(
-            "Open the web client: {client_origin}/?octos={server_origin}&pair={code}"
+    match web_url.filter(|raw| parse_web_url(raw).is_some()) {
+        Some(raw) => vec![format!(
+            "Open the web client: {}/?octos={server_origin}&pair={code}",
+            raw.trim().trim_end_matches('/')
         )],
         None => vec![
             format!("Server origin: {server_origin}"),

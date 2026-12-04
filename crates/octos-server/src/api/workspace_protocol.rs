@@ -415,6 +415,7 @@ pub fn session_ref_catalog(
             .map(|workspace| workspace.canonical_path.clone())
     });
     Ok(SessionListResult {
+        fork_origins_complete: false,
         sessions: serde_json::to_value(page).unwrap_or_else(|_| json!([])),
         workspace_root,
         profile_id: Some(profile_id.to_owned()),

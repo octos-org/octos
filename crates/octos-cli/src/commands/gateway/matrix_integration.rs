@@ -178,7 +178,7 @@ impl MatrixChannelSettings {
         })
     }
 
-    fn build_channel(
+    pub(super) fn build_channel(
         &self,
         shutdown: Arc<AtomicBool>,
         data_dir: &std::path::Path,
@@ -201,35 +201,6 @@ impl MatrixChannelSettings {
             .with_bot_router(data_dir),
         )
     }
-}
-
-#[cfg(feature = "matrix")]
-fn get_or_create_matrix_channel(
-    matrix_channel: &mut Option<Arc<octos_bus::MatrixChannel>>,
-    settings: &MatrixChannelSettings,
-    shutdown: &Arc<AtomicBool>,
-    data_dir: &std::path::Path,
-) -> Arc<octos_bus::MatrixChannel> {
-    if let Some(channel) = matrix_channel.clone() {
-        channel
-    } else {
-        let channel = settings.build_channel(shutdown.clone(), data_dir);
-        *matrix_channel = Some(channel.clone());
-        channel
-    }
-}
-
-#[cfg(feature = "matrix")]
-pub(super) fn register_matrix_channel(
-    channel_mgr: &mut ChannelManager,
-    matrix_channel: &mut Option<Arc<octos_bus::MatrixChannel>>,
-    settings: &MatrixChannelSettings,
-    shutdown: &Arc<AtomicBool>,
-    data_dir: &std::path::Path,
-) -> Arc<octos_bus::MatrixChannel> {
-    let channel = get_or_create_matrix_channel(matrix_channel, settings, shutdown, data_dir);
-    channel_mgr.register(channel.clone());
-    channel
 }
 
 /// Settings for the user-account (client) Matrix channel.
@@ -355,7 +326,7 @@ impl MatrixUserChannelSettings {
         })
     }
 
-    fn build_channel(
+    pub(super) fn build_channel(
         &self,
         shutdown: Arc<AtomicBool>,
         data_dir: &std::path::Path,
@@ -381,19 +352,6 @@ impl MatrixUserChannelSettings {
             .with_invite_store(octos_bus::MatrixInviteStore::for_profile_data_dir(data_dir)),
         )
     }
-}
-
-#[cfg(feature = "matrix")]
-pub(super) fn register_matrix_user_channel(
-    channel_mgr: &mut ChannelManager,
-    settings: &MatrixUserChannelSettings,
-    shutdown: &Arc<AtomicBool>,
-    data_dir: &std::path::Path,
-    channel_index: usize,
-) -> Arc<octos_bus::MatrixUserChannel> {
-    let channel = settings.build_channel(shutdown.clone(), data_dir, channel_index);
-    channel_mgr.register(channel.clone());
-    channel
 }
 
 /// Bot lifecycle manager for slash commands in Matrix rooms.

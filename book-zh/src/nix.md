@@ -189,8 +189,7 @@ flake.nix                          # 入口点 — 连接所有组件
 │   ├── packages/
 │   │   ├── default.nix            # 组合包（CLI + 可选 app-skills）
 │   │   ├── cli.nix                # octos-cli 的 Rust 构建派生
-│   │   ├── app-skills.nix         # app-skill 二进制文件的 Rust 构建派生
-│   │   └── admin-dashboard.nix    # Web 面板的 npm 构建
+│   │   └── app-skills.nix         # app-skill 二进制文件的 Rust 构建派生
 │   ├── modules/
 │   │   ├── options.nix            # 共享选项定义（两个平台通用）
 │   │   ├── nixos.nix              # NixOS 专属配置（systemd、tmpfiles）
@@ -249,7 +248,5 @@ nix build .#checks.x86_64-linux.darwin-module --print-build-logs
 - **`channels` 与 `enableAllChannels` 的区别** — 设置 `channels = [ ]`（空列表）不同于 `channels = null`。空列表表示"不启用任何频道"，而 `null` 表示"使用软件包的默认值"。使用 `enableAllChannels = true` 启用所有频道。
 
 - **`enableExtraPackages`** 安装系统级运行时依赖（chromium、nodejs 等）。这些是使用浏览器自动化、媒体处理或 Office 转换的技能所需的运行时依赖。默认不包含，以保持闭包大小可控。
-
-- **npm lock 导入** — 管理面板使用 `importNpmLock` 实现可重现的 npm 依赖解析。如果 `package-lock.json` 发生变化，flake 会自动获取新的锁。
 
 - **Workspace TOML 解析** — `cli.nix` 和 `app-skills.nix` 都使用 `builtins.fromTOML` 解析 `Cargo.toml`。这要求 TOML 格式正确 — 如果 `Cargo.toml` 有语法错误，flake 求值会在 Cargo 运行之前就失败。

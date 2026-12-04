@@ -1,12 +1,20 @@
 //! One-attempt spending decisions. Authorization belongs to the calling runtime.
 use super::*;
-use octos_ui_protocol::ui_protocol::ApprovalId;
+use octos_ui_protocol::ui_protocol::{ApprovalId, TurnId};
 
 // Kept after denial so recovery cannot admit the refused attempt. The session
 // index contains only work still waiting for a decision or for dispatch.
 const DECISIONS: TableDefinition<(&str, &str), &str> = TableDefinition::new("spend_decisions_v1");
 const SESSION_APPROVALS: TableDefinition<(&str, &str, &str), &str> =
     TableDefinition::new("spend_session_approvals_v1");
+
+/// Server-resolved attribution for one send and its resumable turn.
+pub struct SpendOrigin<'a> {
+    pub profile: &'a str,
+    pub session: &'a str,
+    pub job: Option<&'a str>,
+    pub turn_id: Option<&'a TurnId>,
+}
 
 /// A quote for a physical send. The checkpoint identifies the runtime's
 /// immutable, resumable request, without storing provider credentials here.
@@ -47,6 +55,8 @@ pub enum SpendDecision {
 pub struct SpendApproval {
     pub id: ApprovalId,
     pub attempt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
     pub session: String,
     pub job: Option<String>,
     pub quote: SpendQuote,
@@ -110,6 +120,34 @@ impl PersistentUsageLedger {
         quote: SpendQuote,
         still_authorized: impl FnOnce(&str) -> Result<bool>,
     ) -> Result<SpendAdmission> {
+        self.admit_attributed_spend(
+            SpendOrigin {
+                profile,
+                session,
+                job,
+                turn_id: None,
+            },
+            attempt_id,
+            quote,
+            still_authorized,
+        )
+    }
+
+    /// Persist the originating turn alongside its first pending decision.
+    /// Host-only decisions remain private to their host on reopen.
+    pub fn admit_attributed_spend(
+        &self,
+        origin: SpendOrigin<'_>,
+        attempt_id: &str,
+        quote: SpendQuote,
+        still_authorized: impl FnOnce(&str) -> Result<bool>,
+    ) -> Result<SpendAdmission> {
+        let SpendOrigin {
+            profile,
+            session,
+            job,
+            turn_id,
+        } = origin;
         let db = Self::open_database(&self.path)?;
         let tx = db.begin_write()?;
         let Some(attempt) = new_attempt(
@@ -129,6 +167,7 @@ impl PersistentUsageLedger {
         let may_send = if let Some(old) = old {
             ensure!(
                 old.session == session
+                    && old.turn_id.as_ref() == turn_id
                     && old.job.as_deref() == job
                     && old.quote.checkpoint == quote.checkpoint,
                 "attempt belongs to another spend checkpoint"
@@ -169,6 +208,7 @@ impl PersistentUsageLedger {
         let approval = SpendApproval {
             id: ApprovalId::new(),
             attempt_id: attempt_id.into(),
+            turn_id: turn_id.cloned(),
             session: session.into(),
             job: job.map(str::to_owned),
             quote,
@@ -195,6 +235,24 @@ impl PersistentUsageLedger {
         id: &ApprovalId,
         answer: SpendDecision,
     ) -> Result<()> {
+        let checked = self.decide_spend_if(profile, session, id, |_| {
+            Ok::<_, std::convert::Infallible>(answer)
+        })?;
+        match checked {
+            Ok(()) => Ok(()),
+            Err(never) => match never {},
+        }
+    }
+
+    /// Check caller authority and any notification deadline against the
+    /// exact approval under the same writer that records the answer.
+    pub fn decide_spend_if<E>(
+        &self,
+        profile: &str,
+        session: &str,
+        id: &ApprovalId,
+        decide: impl FnOnce(&SpendApproval) -> std::result::Result<SpendDecision, E>,
+    ) -> Result<std::result::Result<(), E>> {
         let db = Self::open_database(&self.path)?;
         let tx = db.begin_write()?;
         let attempt_id = tx
@@ -205,9 +263,13 @@ impl PersistentUsageLedger {
             .to_owned();
         let mut approval = lookup(&tx, profile, &attempt_id)?
             .ok_or_else(|| eyre::eyre!("missing spend decision"))?;
+        let answer = match decide(&approval) {
+            Ok(answer) => answer,
+            Err(refused) => return Ok(Err(refused)),
+        };
         if let Some(stored) = &approval.decision {
             ensure!(stored == &answer, "spend approval was already answered");
-            return Ok(());
+            return Ok(Ok(()));
         }
         if answer == SpendDecision::Denied {
             remove_index(&tx, profile, &approval)?;
@@ -215,7 +277,7 @@ impl PersistentUsageLedger {
         approval.decision = Some(answer);
         save(&tx, profile, &approval)?;
         tx.commit()?;
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// A cancelled turn cannot later spend an approval that was granted while

@@ -163,6 +163,10 @@ spec and UPCR documents. The authoritative source remains code:
 | `cron/delete` | idempotent delete with profile authorization, UPCR-2026-058 |
 | `notification/get` | authenticated interactive read of an owned subscription, eligible private destinations and delivery receipts |
 | `notification/set` | authenticated revision-checked set or revoke for a canonical session or cron job |
+| `im/group_binding/list` | authenticated owner read of one workspace's paginated group bindings and destinations |
+| `im/group_binding/pair` | create a proof challenge for a verified private destination |
+| `im/group_binding/set` | activate a verified pairing or replace a roster at the expected collection revision |
+| `im/group_binding/revoke` | revoke one binding at the expected collection revision |
 | `notification/resolve` | authenticated, read-only resolution of a notification event with ownership and expiry checks |
 | `cron/list` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `cron/toggle` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
@@ -299,3 +303,14 @@ See the workspace-team contract in the OUP specification and
 The seven `memory/*` methods also accept optional `session_id`, gated by
 `memory.session_scope.v1` (UPCR-2026-068). Omission keeps auth-profile routing;
 explicit scope uses the authorized session binding.
+
+
+### Durable background runs
+
+| Method | Capability | Transport |
+| --- | --- | --- |
+| `task/run/list` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
+| `task/run/read` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
+| `task/run/resume` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
+
+See [UPCR-2026-R94F8B0DC](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R94F8B0DC_DURABLE_BACKGROUND_RUNS.md) for revisions, replay, and retained deliveries.

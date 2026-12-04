@@ -209,11 +209,9 @@ impl Tool for GrepTool {
         // Reject file_pattern with absolute paths or traversal.
         if let Some(ref fp) = input.file_pattern {
             if fp.starts_with('/') || fp.contains("..") {
-                return Ok(ToolResult {
-                    output: "Absolute paths and '..' are not allowed in file patterns".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "Absolute paths and '..' are not allowed in file patterns",
+                ));
             }
         }
 
@@ -230,11 +228,7 @@ impl Tool for GrepTool {
                 Some(p) => match super::resolve_path_for_session_scope_read(scope, p) {
                     Ok(root) => root,
                     Err(reason) => {
-                        return Ok(ToolResult {
-                            output: format!("{reason}: {p}"),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(format!("{reason}: {p}")));
                     }
                 },
                 None => scope.workspace().to_path_buf(),
@@ -247,11 +241,9 @@ impl Tool for GrepTool {
                     match super::resolve_path_with_scope(&self.base_dir, p, self.filesystem_scope) {
                         Ok(root) => root,
                         Err(_) => {
-                            return Ok(ToolResult {
-                                output: format!("Path outside working directory: {p}"),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(format!(
+                                "Path outside working directory: {p}"
+                            )));
                         }
                     }
                 }
@@ -283,11 +275,10 @@ impl Tool for GrepTool {
         let (matches, count) = result;
 
         if matches.is_empty() {
-            Ok(ToolResult {
-                output: format!("No matches found for pattern: {}", input.pattern),
-                success: true,
-                ..Default::default()
-            })
+            Ok(ToolResult::ok(format!(
+                "No matches found for pattern: {}",
+                input.pattern
+            )))
         } else {
             let truncated = if count >= limit {
                 format!(" (limited to {limit})")

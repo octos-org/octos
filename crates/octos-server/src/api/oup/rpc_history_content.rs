@@ -3655,6 +3655,8 @@ pub(super) async fn handle_cron_list(
                     "count": count,
                     "gateway_running": gateway_running,
                     "folder_trigger_supported": result.folder_trigger_supported,
+                    "webhook_trigger_supported": result.webhook_trigger_supported,
+                    "email_trigger_supported": result.email_trigger_supported,
                     "truncated": truncated,
                 }),
             );
@@ -3671,16 +3673,17 @@ pub(super) async fn handle_cron_list(
     }
 }
 
-pub(super) async fn handle_cron_create(
+pub(super) async fn handle_cron_configuration(
     ws: &WsConnection,
     state: &Arc<AppState>,
     headers: &HeaderMap,
     identity: Option<&AuthIdentity>,
     close_on_auth_unavailable: bool,
     id: String,
-    params: octos_ui_protocol::ui_protocol::CronCreateParams,
+    command: UiCommand,
+    cron_management: bool,
 ) {
-    let method = octos_ui_protocol::ui_protocol::methods::CRON_CREATE;
+    let method = command.method();
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -3688,21 +3691,31 @@ pub(super) async fn handle_cron_create(
         let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(method));
         return;
     };
-    let result = crate::api::cron_panel::CronApplicationService::new(state.clone())
-        .create(&identity, headers, params)
-        .await;
-    match result {
-        Ok(result) => {
-            send_aux_rpc_result(ws, id, method, json!({ "job": result.job }));
+    let service = crate::api::cron_panel::CronApplicationService::new(state.clone());
+    let result = match command {
+        UiCommand::CronCreate(params)
+            if !cron_management
+                && (params.starts_at_ms.is_some() || params.ends_at_ms.is_some()) =>
+        {
+            Err(crate::api::cron_panel::CronApplicationError::InvalidWindow)
         }
+        UiCommand::CronCreate(params) => service.create(&identity, headers, params).await,
+        UiCommand::CronUpdate(params) => service.update(&identity, headers, params).await,
+        UiCommand::CronRunNow(params) => service.run_now(&identity, headers, params).await,
+        UiCommand::CronRuns(params) => service.runs(&identity, headers, params).await,
+        _ => unreachable!("cron configuration only handles create and update"),
+    };
+    match result {
+        Ok(result) => send_aux_rpc_result(ws, id, method, result),
         Err(error) => {
             let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("session", "cron");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
+            let mut rpc_error =
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context);
+            if error == crate::api::cron_panel::CronApplicationError::NotificationUnavailable {
+                rpc_error.message = "This server cannot run direct reminders on demand.".into();
+            }
+            let _ = send_rpc_error(ws, Some(id), rpc_error);
         }
     }
 }

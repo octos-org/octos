@@ -1,7 +1,8 @@
 //! OpenAI (GPT) provider implementation.
 
 mod billing;
-pub use billing::OpenAiBilling;
+pub use billing::{OpenAiBilling, has_turn_billing, with_turn_billing};
+pub(crate) use billing::{billing_origin, without_turn_billing};
 
 use crate::discovery::{DiscoveryProtocol, ModelOutputDiscovery, OutputProbe};
 use async_trait::async_trait;
@@ -853,7 +854,11 @@ impl OpenAIProvider {
                 _ => (None, None),
             };
 
-        let output = self.request_output_tokens(config, messages, tools);
+        let output = self
+            .request_output_tokens(config, messages, tools)
+            .or_else(|| {
+                billing::has_turn_billing().then(|| crate::context::max_output_tokens(&self.model))
+            });
         tracing::debug!(
             target: "octos.llm.output",
             model = %self.model,
@@ -1881,7 +1886,7 @@ pub(crate) fn parse_openai_sse_events(event: &SseEvent) -> Vec<StreamEvent> {
 
 fn parse_openai_sse_with_usage(
     event: &SseEvent,
-    final_usage: Option<&mut Option<serde_json::Value>>,
+    final_usage: Option<(&mut Option<serde_json::Value>, bool)>,
 ) -> Vec<StreamEvent> {
     if event.data == "[DONE]" {
         return vec![];
@@ -1989,14 +1994,16 @@ fn parse_openai_sse_with_usage(
         }));
     }
 
-    if let Some(slot) = final_usage {
-        // include_usage sends the total in a choices-empty frame after finish_reason.
-        *slot =
-            if data["choices"].as_array().is_some_and(Vec::is_empty) && data["usage"].is_object() {
-                Some(data["usage"].take())
-            } else {
-                None
-            };
+    if let Some((slot, finished)) = final_usage
+        && data["usage"].is_object()
+        && data["choices"].as_array().is_some_and(|choices| {
+            (finished && choices.is_empty())
+                || choices
+                    .iter()
+                    .any(|choice| choice["finish_reason"].is_string())
+        })
+    {
+        *slot = Some(data["usage"].take());
     }
 
     events

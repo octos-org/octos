@@ -84,7 +84,7 @@ impl DeliveryWorkspace {
         Ok((directory, name))
     }
 
-    fn open_file(&self, relative: &Path) -> io::Result<std::fs::File> {
+    pub fn open_file(&self, relative: &Path) -> io::Result<std::fs::File> {
         let (parent, name) = self.parent(relative)?;
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         let file: std::fs::File = openat(&parent, name, flags, Mode::empty())?.into();
@@ -96,6 +96,11 @@ impl DeliveryWorkspace {
             ));
         }
         Ok(file)
+    }
+
+    /// The pinned root for descriptor-relative workspace operations.
+    pub fn directory(&self) -> &std::fs::File {
+        &self.directory
     }
 
     /// A model writer holds this descriptor for its complete write interval.

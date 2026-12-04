@@ -102,11 +102,9 @@ impl Tool for DiffEditTool {
             serde_json::from_value(args.clone()).wrap_err("invalid diff_edit input")?;
 
         if !self.file_access.allows_write() {
-            return Ok(ToolResult {
-                output: "diff_edit is not permitted by read-only filesystem access".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "diff_edit is not permitted by read-only filesystem access",
+            ));
         }
 
         // Resolve path (with traversal protection)
@@ -117,11 +115,10 @@ impl Tool for DiffEditTool {
         ) {
             Ok(p) => p,
             Err(_) => {
-                return Ok(ToolResult {
-                    output: format!("Path outside working directory: {}", input.path),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Path outside working directory: {}",
+                    input.path
+                )));
             }
         };
 
@@ -132,21 +129,16 @@ impl Tool for DiffEditTool {
             .as_ref()
             .is_some_and(|scope| scope.hides(&path))
         {
-            return Ok(ToolResult {
-                output: format!("Path outside working directory: {}", input.path),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Path outside working directory: {}",
+                input.path
+            )));
         }
 
         // Never let a file tool touch a `.git` directory: its config/hooks
         // decide what the kernel's own git invocations execute.
         if let Err(reason) = super::refuse_git_internal_path(&path) {
-            return Ok(ToolResult {
-                output: reason,
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(reason));
         }
 
         // Read file (O_NOFOLLOW atomically rejects symlinks)
@@ -158,20 +150,12 @@ impl Tool for DiffEditTool {
         let hunks = match parse_unified_diff(&input.diff) {
             Ok(h) => h,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("Failed to parse diff: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("Failed to parse diff: {e}")));
             }
         };
 
         if hunks.is_empty() {
-            return Ok(ToolResult {
-                output: "No hunks found in diff".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("No hunks found in diff"));
         }
 
         let previous_content = if metadata.transformed {
@@ -182,11 +166,7 @@ impl Tool for DiffEditTool {
         let new_content = match apply_hunks(&content, &hunks) {
             Ok(c) => c,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("Failed to apply diff: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("Failed to apply diff: {e}")));
             }
         };
 

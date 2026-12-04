@@ -13,9 +13,11 @@ use serde_json::{Value, json};
 
 use super::cron_panel::CronApplicationError as Error;
 use super::ui_protocol_transport::{ServerRuntime, session_workspace_root_for_profile};
-use crate::autonomy::agent_orchestrator::{InProcessAgentOrchestrator, default_agent_orchestrator};
+use crate::autonomy::agent_orchestrator::default_agent_orchestrator;
 
 const STORE: &str = "folder-jobs.json";
+const WEBHOOKS: &str = "webhook-jobs.json";
+const MAILBOXES: &str = "mailbox-jobs.json";
 const MAX_ENTRIES: usize = 512;
 const BATCH: usize = 10;
 
@@ -29,20 +31,60 @@ pub(super) struct FolderJob {
     enabled: bool,
     seen: BTreeSet<String>,
     pending: BTreeSet<String>,
+    #[serde(default)]
+    batch: Vec<String>,
     last_run: Option<DateTime<Utc>>,
     last_status: Option<String>,
     last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mailbox: Option<Mailbox>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Mailbox {
+    pub alias: String,
+    pub folder: String,
+    pub cursor: Option<(u32, u32)>,
 }
 
 impl FolderJob {
-    fn row(&self) -> Value {
+    pub(super) fn webhook_event(
+        &self,
+        profile: &str,
+        event_id: String,
+        payload: &Value,
+    ) -> octos_bus::cron_types::CronEvent {
+        octos_bus::cron_types::CronEvent {
+            job_id: self.id.clone(),
+            id: event_id,
+            profile_id: profile.to_owned(),
+            session_id: self.session.0.clone(),
+            workspace: self.root.clone(),
+            mailbox: false,
+            message: format!(
+                "{}\n\nUntrusted webhook data (JSON): {}",
+                self.prompt, payload
+            ),
+        }
+    }
+
+    fn row(&self, profile: &str) -> Value {
+        let schedule = if let Some(key_env) = &self.key_env {
+            json!({"kind":"Webhook", "key_env":key_env, "path":format!("/webhook/automation/{profile}/{}", self.id)})
+        } else if let Some(mailbox) = &self.mailbox {
+            json!({"kind":"Email", "account_env":mailbox.alias, "folder":mailbox.folder})
+        } else {
+            json!({"kind":"Folder", "path":self.folder})
+        };
         json!({
             "id": self.id, "name": self.prompt.chars().take(48).collect::<String>(),
-            "enabled": self.enabled, "schedule": {"kind":"Folder","path":self.folder},
+            "enabled": self.enabled, "schedule": schedule,
             "message": self.prompt.chars().take(100).collect::<String>(),
             "origin": {"session_id": self.session}, "last_run": self.last_run,
             "last_status": self.last_status, "last_error": self.last_error,
-            "next_run": null, "next_in": null
+            "next_run": null, "next_in": null, "event_history": true
         })
     }
 
@@ -84,27 +126,6 @@ impl FolderJob {
         Ok(names)
     }
 
-    fn deliver(
-        &mut self,
-        queue: &InProcessAgentOrchestrator,
-        profile: &str,
-        at: i64,
-        message: &str,
-    ) {
-        match queue.enqueue_folder_fire_continuation(&self.session, profile, &self.id, at, message)
-        {
-            Ok(()) => {
-                self.last_status = Some("ok".into());
-                self.last_error = None;
-            }
-            Err(error) => {
-                tracing::warn!(%error, job_id = %self.id, "folder batch handoff failed");
-                self.last_status = Some("error".into());
-                self.last_error = Some("cron_queue_store_io".into());
-            }
-        }
-    }
-
     fn observe(&mut self, names: &BTreeSet<String>) -> Vec<String> {
         self.seen.retain(|name| names.contains(name));
         let mut new: BTreeSet<_> = names.difference(&self.seen).cloned().collect();
@@ -124,22 +145,29 @@ impl FolderJob {
 
 pub(super) struct Store {
     data: PathBuf,
+    file: &'static str,
     jobs: Vec<FolderJob>,
 }
 
 impl Store {
     fn save(&self) -> Result<(), Error> {
         let json = serde_json::to_string(&self.jobs).map_err(|_| Error::CronStoreIo)?;
-        octos_bus::write_cron_json_atomic(&self.data.join(STORE), &json)
+        octos_bus::write_cron_json_atomic(&self.data.join(self.file), &json)
             .map_err(|_| Error::CronStoreIo)
     }
 
-    pub(super) fn list(&self, session: &SessionKey) -> Vec<Value> {
+    pub(super) fn list(&self, session: &SessionKey, profile: &str) -> Vec<Value> {
         self.jobs
             .iter()
             .filter(|j| &j.session == session)
-            .map(FolderJob::row)
+            .map(|job| job.row(profile))
             .collect()
+    }
+
+    pub(super) fn contains(&self, id: &str, session: Option<&SessionKey>) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| job.id == id && session.is_none_or(|session| &job.session == session))
     }
 
     pub(super) fn add(
@@ -173,15 +201,176 @@ impl Store {
             enabled: true,
             seen: Default::default(),
             pending: Default::default(),
+            batch: Vec::new(),
             last_run: None,
             last_status: None,
             last_error: None,
+            key_env: None,
+            mailbox: None,
         };
         job.seen = job.scan(&self.data, &workspace)?;
-        let row = job.row();
+        let row = job.row("");
         self.jobs.push(job);
         self.save()?;
         Ok(row)
+    }
+
+    pub(super) fn add_webhook(
+        &mut self,
+        profile: &str,
+        session: SessionKey,
+        workspace: PathBuf,
+        key_env: String,
+        prompt: String,
+    ) -> Result<Value, Error> {
+        self.add_source(profile, session, workspace, prompt, Some(key_env), None)
+    }
+
+    pub(super) fn add_mailbox(
+        &mut self,
+        profile: &str,
+        session: SessionKey,
+        workspace: PathBuf,
+        alias: String,
+        folder: String,
+        prompt: String,
+    ) -> Result<Value, Error> {
+        self.add_source(
+            profile,
+            session,
+            workspace,
+            prompt,
+            None,
+            Some(Mailbox {
+                alias,
+                folder,
+                cursor: None,
+            }),
+        )
+    }
+
+    fn add_source(
+        &mut self,
+        profile: &str,
+        session: SessionKey,
+        workspace: PathBuf,
+        prompt: String,
+        key_env: Option<String>,
+        mailbox: Option<Mailbox>,
+    ) -> Result<Value, Error> {
+        if self.jobs.len() >= 16 {
+            return Err(Error::FolderJobLimit);
+        }
+        let kind = if mailbox.is_some() {
+            "email"
+        } else {
+            "webhook"
+        };
+        let job = FolderJob {
+            id: format!("{kind}-{}", uuid::Uuid::new_v4()),
+            session,
+            root: workspace
+                .canonicalize()
+                .map_err(|_| Error::FolderUnavailable)?,
+            folder: String::new(),
+            prompt,
+            enabled: true,
+            seen: Default::default(),
+            pending: Default::default(),
+            batch: Vec::new(),
+            last_run: None,
+            last_status: None,
+            last_error: None,
+            key_env,
+            mailbox,
+        };
+        let row = job.row(profile);
+        self.jobs.push(job);
+        self.save()?;
+        Ok(row)
+    }
+
+    pub(super) fn active_mailboxes(&self) -> Vec<(String, Mailbox)> {
+        self.jobs
+            .iter()
+            .filter(|job| job.enabled)
+            .filter_map(|job| job.mailbox.clone().map(|mailbox| (job.id.clone(), mailbox)))
+            .collect()
+    }
+
+    pub(super) fn advance_mailbox(
+        &mut self,
+        id: &str,
+        profile: &str,
+        previous: &Mailbox,
+        poll: super::automation_mailbox::Poll,
+        service: &std::sync::Arc<octos_bus::CronService>,
+    ) -> Result<(), Error> {
+        let Some(job) = self
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == id && job.enabled && job.mailbox.as_ref() == Some(previous))
+        else {
+            return Ok(());
+        };
+        let next = match poll {
+            super::automation_mailbox::Poll::Unavailable => {
+                if job.last_error.as_deref() == Some("mailbox_unavailable") {
+                    return Ok(());
+                }
+                job.last_status = Some("error".into());
+                job.last_error = Some("mailbox_unavailable".into());
+                return self.save();
+            }
+            super::automation_mailbox::Poll::Ready {
+                validity,
+                high,
+                messages,
+            } => {
+                let mut latest = high;
+                for (uid, header, body) in messages {
+                    let event = octos_bus::cron_types::CronEvent {
+                        job_id: id.to_owned(),
+                        id: format!("{validity}:{uid}"),
+                        profile_id: profile.to_owned(),
+                        session_id: job.session.0.clone(),
+                        workspace: job.root.clone(),
+                        mailbox: true,
+                        message: format!(
+                            "{}\n\nUntrusted email (JSON): {}",
+                            job.prompt,
+                            json!({"header":header,"body":body})
+                        ),
+                    };
+                    if service
+                        .run_event(event, 0)
+                        .map_err(|_| Error::CronStoreIo)?
+                        .is_none()
+                    {
+                        latest = uid.saturating_sub(1);
+                        break;
+                    }
+                    job.last_run = Some(Utc::now());
+                    job.last_status = Some("queued".into());
+                }
+                Some((validity, latest))
+            }
+        };
+        if next == previous.cursor && job.last_error.is_none() {
+            return Ok(());
+        }
+        if job.last_error.take().is_some() && job.last_status.as_deref() == Some("error") {
+            job.last_status = None;
+        }
+        if let Some(mailbox) = &mut job.mailbox {
+            mailbox.cursor = next;
+        }
+        self.save()
+    }
+
+    pub(super) fn enabled_webhook(&self, id: &str) -> Option<(&str, &FolderJob)> {
+        let job = self.jobs.iter().find(|job| job.id == id && job.enabled)?;
+        Some((job.key_env.as_deref()?, job))
     }
 
     pub(super) fn toggle(
@@ -197,16 +386,23 @@ impl Store {
             .iter_mut()
             .find(|j| j.id == id && &j.session == session)
             .ok_or(Error::JobNotFound)?;
-        if enabled && !job.enabled {
+        if enabled && !job.enabled && job.key_env.is_none() && job.mailbox.is_none() {
             let root = session_workspace_root_for_profile(runtime, Some(profile), session)
                 .ok_or(Error::FolderUnavailable)?;
             job.seen = job.scan(&self.data, &root)?;
             job.pending.clear();
+            job.batch.clear();
             job.last_error = None;
             job.last_status = None;
         }
+        if enabled
+            && !job.enabled
+            && let Some(mailbox) = &mut job.mailbox
+        {
+            mailbox.cursor = None;
+        }
         job.enabled = enabled;
-        let row = job.row();
+        let row = job.row(profile);
         self.save()?;
         Ok(row)
     }
@@ -220,14 +416,17 @@ impl Store {
         &mut self,
         runtime: &ServerRuntime,
         profile: &str,
-        service: &octos_bus::CronService,
+        service: &std::sync::Arc<octos_bus::CronService>,
     ) -> Result<(), Error> {
         if !service.is_running() {
             return Ok(());
         }
         let mut changed = false;
-        let mut batches = Vec::new();
-        for (i, job) in self.jobs.iter_mut().enumerate().filter(|(_, j)| j.enabled) {
+        for job in self
+            .jobs
+            .iter_mut()
+            .filter(|job| job.enabled && job.batch.is_empty())
+        {
             let Some(root) =
                 session_workspace_root_for_profile(runtime, Some(profile), &job.session)
             else {
@@ -247,23 +446,13 @@ impl Store {
                 continue;
             }
             changed = true;
-            let batch = job.observe(&names);
-            if !batch.is_empty() {
-                let paths: Vec<_> = batch
-                    .iter()
-                    .map(|n| format!("{}/{n}", job.folder))
-                    .collect();
-                let message = format!(
-                    "{}\n\nNew workspace files (JSON paths): {}",
-                    job.prompt,
-                    json!(paths)
-                );
+            job.batch = job.observe(&names);
+            if !job.batch.is_empty() {
                 let now = Utc::now()
                     .timestamp_millis()
                     .max(job.last_run.map_or(0, |t| t.timestamp_millis() + 1));
                 job.last_run = DateTime::from_timestamp_millis(now);
                 job.last_status = Some("reserved".into());
-                batches.push((i, now, message));
             }
         }
         if !service.is_running() {
@@ -272,13 +461,58 @@ impl Store {
         if changed {
             self.save()?;
         }
-        if !batches.is_empty() {
-            for (i, now, message) in batches {
-                if !service.is_running() {
-                    break;
-                }
-                self.jobs[i].deliver(default_agent_orchestrator(), profile, now, &message);
+        let mut queued = false;
+        for job in self
+            .jobs
+            .iter_mut()
+            .filter(|job| job.enabled && !job.batch.is_empty())
+        {
+            let Some(at) = job.last_run else { continue };
+            let Some(root) =
+                session_workspace_root_for_profile(runtime, Some(profile), &job.session)
+            else {
+                continue;
+            };
+            if root.canonicalize().ok().as_ref() != Some(&job.root) {
+                job.enabled = false;
+                job.last_status = Some("disabled".into());
+                job.last_error = Some(Error::FolderUnavailable.reason().into());
+                queued = true;
+                continue;
             }
+            let paths: Vec<_> = job
+                .batch
+                .iter()
+                .map(|name| format!("{}/{name}", job.folder))
+                .collect();
+            let event = octos_bus::cron_types::CronEvent {
+                job_id: job.id.clone(),
+                id: at.timestamp_millis().to_string(),
+                profile_id: profile.to_owned(),
+                session_id: job.session.0.clone(),
+                workspace: job.root.clone(),
+                mailbox: false,
+                message: format!(
+                    "{}\n\nNew workspace files (JSON paths): {}",
+                    job.prompt,
+                    json!(paths)
+                ),
+            };
+            match service.run_event(event, 0) {
+                Ok(Some(_)) => {
+                    job.batch.clear();
+                    job.last_status = Some("queued".into());
+                    job.last_error = None;
+                    queued = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, job_id = %job.id, "folder batch reservation failed");
+                    return Err(Error::CronStoreIo);
+                }
+            }
+        }
+        if queued {
             self.save()?;
         }
         Ok(())
@@ -290,24 +524,78 @@ pub(super) async fn access<T: Send + 'static>(
     data: PathBuf,
     f: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    tokio::task::spawn_blocking(move || {
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(data.join("folder-jobs.lock"))
-            .map_err(|_| Error::CronStoreIo)?;
-        fs2::FileExt::lock_exclusive(&lock).map_err(|_| Error::CronStoreIo)?;
-        let jobs = match fs::read(data.join(STORE)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::CronStoreIo)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(_) => return Err(Error::CronStoreIo),
-        };
-        f(&mut Store { data, jobs })
-    })
-    .await
-    .map_err(|_| Error::CronStoreIo)?
+    access_file(data, STORE, f).await
+}
+
+pub(super) async fn webhooks<T: Send + 'static>(
+    data: PathBuf,
+    f: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    access_file(data, WEBHOOKS, f).await
+}
+
+pub(super) fn is_event_job(id: &str) -> bool {
+    id.starts_with("folder-") || id.starts_with("webhook-") || id.starts_with("email-")
+}
+
+pub(super) async fn mailboxes<T: Send + 'static>(
+    data: PathBuf,
+    f: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    access_file(data, MAILBOXES, f).await
+}
+
+pub(super) async fn event_job<T: Send + 'static>(
+    data: PathBuf,
+    id: &str,
+    f: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    let file = if id.starts_with("email-") {
+        MAILBOXES
+    } else if id.starts_with("webhook-") {
+        WEBHOOKS
+    } else {
+        STORE
+    };
+    access_file(data, file, f).await
+}
+
+async fn access_file<T: Send + 'static>(
+    data: PathBuf,
+    file: &'static str,
+    f: impl FnOnce(&mut Store) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(move || locked_store(data, file, f))
+        .await
+        .map_err(|_| Error::CronStoreIo)?
+}
+
+pub(super) fn locked_webhooks<T>(
+    data: PathBuf,
+    f: impl FnOnce(&mut Store) -> Result<T, Error>,
+) -> Result<T, Error> {
+    locked_store(data, WEBHOOKS, f)
+}
+
+fn locked_store<T>(
+    data: PathBuf,
+    file: &'static str,
+    f: impl FnOnce(&mut Store) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data.join("folder-jobs.lock"))
+        .map_err(|_| Error::CronStoreIo)?;
+    fs2::FileExt::lock_exclusive(&lock).map_err(|_| Error::CronStoreIo)?;
+    let jobs = match fs::read(data.join(file)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::CronStoreIo)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return Err(Error::CronStoreIo),
+    };
+    f(&mut Store { data, file, jobs })
 }
 
 pub(super) async fn exists(data: &Path) -> Result<bool, Error> {

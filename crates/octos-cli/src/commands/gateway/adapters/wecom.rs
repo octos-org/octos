@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use eyre::WrapErr;
 use octos_bus::ChannelManager;
 
-use super::settings_str;
+use super::{settings_str, settings_u64};
 use crate::config::ChannelEntry;
 
 pub fn register(
@@ -23,11 +23,7 @@ pub fn register(
     let agent_id = settings_str(&entry.settings, "agent_id", "");
     let verification_token = settings_str(&entry.settings, "verification_token", "");
     let encoding_aes_key = settings_str(&entry.settings, "encoding_aes_key", "");
-    let webhook_port: u16 = entry
-        .settings
-        .get("webhook_port")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(9322) as u16;
+    let webhook_port: u16 = settings_u64(&entry.settings, "webhook_port", 9322) as u16;
     channel_mgr.register(Arc::new(
         octos_bus::WeComChannel::new(
             &corp_id,

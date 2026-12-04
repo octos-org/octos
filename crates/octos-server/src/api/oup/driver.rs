@@ -165,6 +165,7 @@ pub(super) fn decide_session_ingress_ws_origin_gate(
 pub async fn ws_handler(
     State(state): State<Arc<AppState>>,
     identity: Option<Extension<AuthIdentity>>,
+    browser_credential: Option<Extension<crate::api::router::BrowserCredential>>,
     headers: HeaderMap,
     uri: Uri,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
@@ -241,11 +242,14 @@ pub async fn ws_handler(
     // round-trip back through the router. None of the existing dispatch
     // arms read these; only the new aux-REST-to-WS arms do.
     let auth_identity = identity.map(|Extension(identity)| identity);
+    #[cfg(unix)]
+    let headers = session_instructions::retain_query_auth(headers, uri.query());
     ws.on_upgrade(move |socket| {
         ui_protocol_connection(
             socket,
             state,
             UiProtocolConnectionOptions {
+                browser_credential: browser_credential.map(|Extension(value)| value),
                 connection_profile_id,
                 routed_profile_id,
                 features,
@@ -301,6 +305,7 @@ pub(crate) async fn ws_handler_for_session_ingress(
         .or_else(|| session_id.profile_id().map(ToOwned::to_owned));
     let auth_identity = connection_profile_id.clone().map(|id| AuthIdentity::User {
         id,
+        account_created_at: None,
         role: UserRole::User,
     });
     let features = ConnectionUiFeatures::from_headers_and_query(&headers, uri.query());
@@ -314,6 +319,7 @@ pub(crate) async fn ws_handler_for_session_ingress(
             socket,
             state,
             UiProtocolConnectionOptions {
+                browser_credential: None,
                 connection_profile_id,
                 routed_profile_id: None,
                 features,
@@ -812,17 +818,16 @@ pub(super) async fn dispatch_ui_command(
         }
         UiCommand::ApprovalRespond(params) => {
             // The stdio peer is the process owner, never external.
-            handle_approval_respond(
-                ws,
-                state,
-                ledger,
-                contracts,
-                connection_profile_id,
-                external_connection_id,
-                id,
-                params,
-            )
-            .await;
+            SessionTurnService::new(state, ledger)
+                .handle_approval_respond(
+                    ws,
+                    contracts,
+                    connection_profile_id,
+                    routed_profile_id,
+                    id,
+                    params,
+                )
+                .await;
         }
         UiCommand::ApprovalScopesList(params) => {
             handle_approval_scopes_list(ws, &contracts.scopes, connection_profile_id, id, params)
@@ -1338,17 +1343,25 @@ pub(super) async fn dispatch_ui_command(
             )
             .await;
         }
-        UiCommand::CronCreate(params) => {
-            handle_cron_create(
-                ws,
-                state,
-                connection_headers,
-                connection_identity,
-                is_ws,
-                id,
-                params,
-            )
-            .await;
+        command @ (UiCommand::CronCreate(_)
+        | UiCommand::CronUpdate(_)
+        | UiCommand::CronRunNow(_)
+        | UiCommand::CronRuns(_)) => {
+            if is_ws {
+                handle_cron_configuration(
+                    ws,
+                    state,
+                    connection_headers,
+                    connection_identity,
+                    true,
+                    id,
+                    command,
+                    features.cron_management,
+                )
+                .await;
+            } else {
+                let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(command.method()));
+            }
         }
         UiCommand::CronDelete(params) => {
             handle_cron_delete(
@@ -1477,6 +1490,7 @@ pub(super) async fn dispatch_ui_command(
 }
 
 pub(super) struct UiProtocolConnectionOptions {
+    pub(super) browser_credential: Option<crate::api::router::BrowserCredential>,
     pub(super) connection_profile_id: Option<String>,
     pub(super) routed_profile_id: Option<String>,
     pub(super) features: ConnectionUiFeatures,
@@ -1491,6 +1505,7 @@ pub(super) async fn ui_protocol_connection(
     options: UiProtocolConnectionOptions,
 ) {
     let UiProtocolConnectionOptions {
+        browser_credential,
         connection_profile_id,
         routed_profile_id,
         mut features,
@@ -1516,8 +1531,30 @@ pub(super) async fn ui_protocol_connection(
     // and a dedicated drainer task. No handler ever holds a lock across an
     // await on the socket — that fixes the slow-client wedge.
     let (writer_tx, writer_rx) = mpsc::channel::<WsMessage>(WS_WRITER_CHANNEL_CAPACITY);
-    let mut writer_handle = tokio::spawn(WsConnection::writer_loop(ws_sink, writer_rx));
+    let (frames, frame_rx) = tokio::sync::watch::channel(None);
+    let browser_authenticated = (state.solo_login_enabled
+        && matches!(&connection_identity, Some(AuthIdentity::Admin))
+        || matches!(
+            &connection_identity,
+            Some(AuthIdentity::User {
+                account_created_at: Some(_),
+                ..
+            })
+        ))
+        && browser_credential.is_some()
+        && !connection_is_external
+        && session_ingress_scope.is_none();
+    features.browser_view &= browser_authenticated;
+    let mut browser_connection = browser_view::BrowserConnection::new(
+        browser_credential,
+        routed_profile_id
+            .clone()
+            .or_else(|| connection_profile_id.clone()),
+        frames,
+    );
+    let mut writer_handle = tokio::spawn(writer::run(ws_sink, writer_rx, frame_rx));
     let mut ws = WsConnection {
+        browser_authenticated,
         session_ingress: session_ingress_scope.is_some(),
         notification_identity: connection_identity
             .clone()
@@ -1525,10 +1562,21 @@ pub(super) async fn ui_protocol_connection(
         ..WsConnection::new_with_runtime(writer_tx, state.server_runtime().clone())
     };
     features.notification_access = ws.notification_identity.is_some();
+    features.spend_access =
+        spend_rpc::settings_owner(&ws, &state, &connection_headers, None).is_ok();
+    ws.snapshot_owner =
+        crate::api::snapshot_sharing::connection_owner(&state, ws.notification_identity.as_ref())
+            .map(Arc::new);
+    features.snapshot_sharing = ws.snapshot_owner.is_some();
     ws.set_external(connection_is_external);
     if !ws.server_owns_turns() {
         features.chat_connector_consent = false;
+        features.mcp_text = false;
     }
+    features.local_model_operator = matches!(connection_identity, Some(AuthIdentity::Admin))
+        && connection_profile_id.is_none()
+        && routed_profile_id.is_none()
+        && session_ingress_scope.is_none();
     if connection_is_external {
         features.session_workspace_cwd = false;
     }
@@ -1773,14 +1821,29 @@ pub(super) async fn ui_protocol_connection(
             }
         };
         let id = request.id.clone();
+        if matches!(
+            request.method.as_str(),
+            "session/open" | APPUI_METHOD_CONFIG_CAPABILITIES_LIST
+        ) {
+            features.spend_access = spend_rpc::settings_owner(
+                &ws,
+                &state,
+                &connection_headers,
+                session_open_profile_id.as_deref(),
+            )
+            .is_ok();
+        }
         if handle_client_hello_rpc(
             &ws,
             &state,
             id.clone(),
             &request,
             &mut features,
-            session_ingress_scope.is_some(),
+            &connection_headers,
         ) {
+            if !features.browser_view || !features.workspace_session_refs_v1 {
+                browser_connection.end(&ws, "disabled");
+            }
             continue;
         }
         // SECURITY (#1594): `handle_raw_appui_rpc` dispatches raw methods BEFORE
@@ -1828,6 +1891,21 @@ pub(super) async fn ui_protocol_connection(
             let _ = send_rpc_error(&ws, Some(id), error);
             continue;
         }
+        if request.method == mcp_text::RESPOND {
+            mcp_text::dispatch(&ws, &request, features.mcp_text);
+            continue;
+        }
+        if browser_view::METHODS.contains(&request.method.as_str()) {
+            browser_connection
+                .request(
+                    &ws,
+                    &state,
+                    &request,
+                    features.browser_view && features.workspace_session_refs_v1,
+                )
+                .await;
+            continue;
+        }
         if handle_raw_appui_rpc_with_identity(
             &ws,
             &state,
@@ -1839,6 +1917,7 @@ pub(super) async fn ui_protocol_connection(
             &connection_headers,
             connection_identity.as_ref(),
             connection_profile_id,
+            session_open_profile_id.as_deref(),
             id.clone(),
             &request,
         )
@@ -2205,7 +2284,14 @@ where
             record_stdio_dispatch_for_test(&dispatch_count);
             let id = request.id.clone();
             // stdio transport is never a session-ingress socket.
-            if handle_client_hello_rpc(&ws, &state, id.clone(), &request, &mut features, false) {
+            if handle_client_hello_rpc(
+                &ws,
+                &state,
+                id.clone(),
+                &request,
+                &mut features,
+                &connection_headers,
+            ) {
                 if !connection_mode_recorded {
                     record_ui_protocol_connection_mode(features, "stdio");
                     connection_mode_recorded = true;

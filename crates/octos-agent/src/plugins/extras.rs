@@ -356,6 +356,7 @@ where
         // it copied into this field; until then, the bundled servers
         // run in the parallel-friendly path.
         concurrency_class: None,
+        text_elicitation: None,
     }
 }
 

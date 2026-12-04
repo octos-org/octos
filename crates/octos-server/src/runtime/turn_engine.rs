@@ -421,6 +421,7 @@ pub struct LocalProfileBootstrapOptions {
 /// authoritative; this only supplies profile identity and profile-only knobs.
 pub fn local_profile(id: &str, config: &Config) -> UserProfile {
     let mut settings = ProfileConfig {
+        spend_limits: config.spend_limits.clone(),
         env_vars: config.env_vars.clone(),
         sandbox: config.sandbox.clone(),
         approval_policy: config.approval_policy.clone(),

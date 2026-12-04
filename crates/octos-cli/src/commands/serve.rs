@@ -385,9 +385,18 @@ pub struct ServeCommand {
     /// `Open the web client: <client-origin>/?octos=<server-origin>&pair=<code>`.
     /// Without the flag — or with a value that is not an http(s) URL — the
     /// server still starts and prints the origin and the code as two
-    /// labelled lines instead of a broken link.
+    /// labelled lines instead of a broken link. Legacy /admin/ bookmarks
+    /// redirect to this origin, defaulting to the local web client on 127.0.0.1:4173.
     #[arg(long, value_name = "URL")]
     pub web_url: Option<String>,
+    /// Separate origin for the public snapshot viewer. Serve its page on that origin.
+    #[arg(long, requires_all = ["share_read_port", "web_url"], conflicts_with_all = ["stdio", "host_managed"])]
+    pub share_viewer_url: Option<String>,
+
+    /// Dedicated loopback HTTP port for the viewer's public read endpoint.
+    /// Configure per-client read limits at the trusted viewer proxy.
+    #[arg(long, requires = "share_viewer_url")]
+    pub share_read_port: Option<u16>,
 
     /// Enable the no-password "solo" login (`POST /api/auth/solo*`) for a
     /// local single-user install. OFF by default. Only honoured for direct
@@ -1846,6 +1855,11 @@ impl ServeCommand {
                 .or_else(|| std::env::var("FRPS_SERVER").ok()),
             frps_port: std::env::var("FRPS_PORT").ok().and_then(|p| p.parse().ok()),
             deployment_mode: config.mode.clone(),
+            admin_web_origin: self
+                .web_url
+                .as_deref()
+                .and_then(crate::api::pairing::parse_web_url)
+                .map(|url| url.origin().ascii_serialization()),
             host_memory: config.memory.clone(),
             mcp_stdio_allowlist: config.mcp_stdio_allowlist.clone(),
             pairing: pairing.clone(),
@@ -1956,6 +1970,19 @@ impl ServeCommand {
             // only). Keep this install ahead of any future eager boot reconcile.
             crate::api::ui_protocol_transport::spawn_monitor_expired_sink(state.clone());
         }
+
+        let _share_listener = if !self.stdio && !self.host_managed {
+            crate::api::snapshot_sharing::start(
+                &state,
+                &data_dir,
+                self.share_viewer_url.as_deref(),
+                self.web_url.as_deref(),
+                self.share_read_port,
+            )
+            .await?
+        } else {
+            None
+        };
 
         // T-0654: `serve.im` bots are this serve's alone. Take them and check
         // every binding before a gateway starts or a request arrives; held
@@ -2290,7 +2317,7 @@ impl ServeCommand {
             // An unusable `--web-url` is never fatal: warn once on stderr and
             // fall through to the two labelled lines below.
             if let Some(raw) = self.web_url.as_deref() {
-                if crate::api::pairing::validate_web_url(raw).is_none() {
+                if crate::api::pairing::parse_web_url(raw).is_none() {
                     let _ = serve_console::print_stderr(&format!(
                         "{}: --web-url must be an http(s) URL; printing the origin and code instead",
                         "warning".yellow()

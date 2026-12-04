@@ -460,24 +460,6 @@ impl Message {
             timestamp: Utc::now(),
         }
     }
-
-    /// Attach a client-supplied UUID used by the web/runtime client to
-    /// correlate optimistic message bubbles back to the persisted seq.
-    #[must_use]
-    pub fn with_client_message_id(mut self, client_message_id: impl Into<String>) -> Self {
-        self.client_message_id = Some(client_message_id.into());
-        self
-    }
-
-    /// Attach a typed [`ClientMessageId`]. Convenience for paths that already
-    /// hold the typed identity (e.g. PR A migrations) so they don't need to
-    /// stringify before calling [`Message::with_client_message_id`].
-    #[must_use]
-    pub fn with_typed_client_message_id(mut self, cmid: ClientMessageId) -> Self {
-        self.client_message_id = Some(cmid.0);
-        self
-    }
-
     /// Attach a typed [`ThreadId`].
     #[must_use]
     pub fn with_thread_id(mut self, thread_id: ThreadId) -> Self {

@@ -187,11 +187,7 @@ impl ShellTool {
         let usage_guard = match begin_build_cache_use(ctx) {
             Ok(guard) => guard,
             Err(message) => {
-                return ToolResult {
-                    output: message.to_owned(),
-                    success: false,
-                    ..Default::default()
-                };
+                return ToolResult::fail(message.to_owned());
             }
         };
         let slot = resolve_build_cache_slot(ctx);
@@ -272,11 +268,7 @@ impl ShellTool {
                 if let (Some(sup), Some(id)) = (supervisor.as_ref(), task_id.as_deref()) {
                     sup.mark_failed(id, format!("Failed to start background command: {e}"));
                 }
-                return ToolResult {
-                    output: format!("Failed to start background command: {e}"),
-                    success: false,
-                    ..Default::default()
-                };
+                return ToolResult::fail(format!("Failed to start background command: {e}"));
             }
         };
         let child_pid = child.id();
@@ -329,16 +321,12 @@ impl ShellTool {
                         ),
                     }
                 });
-                ToolResult {
-                    output: format!(
-                        "Started background task {id} (pid {}): {label}",
-                        child_pid
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| "?".to_string())
-                    ),
-                    success: true,
-                    ..Default::default()
-                }
+                ToolResult::ok(format!(
+                    "Started background task {id} (pid {}): {label}",
+                    child_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "?".to_string())
+                ))
             }
             // Untracked (no supervisor, or fan-out cap refused the register):
             // still run detached, but reap the child so it doesn't zombie.
@@ -350,16 +338,12 @@ impl ShellTool {
                     }
                     let _ = child.wait().await;
                 });
-                ToolResult {
-                    output: format!(
-                        "Started background command (untracked, pid {}): {label}",
-                        child_pid
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| "?".to_string())
-                    ),
-                    success: true,
-                    ..Default::default()
-                }
+                ToolResult::ok(format!(
+                    "Started background command (untracked, pid {}): {label}",
+                    child_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "?".to_string())
+                ))
             }
         }
     }
@@ -1088,11 +1072,7 @@ impl Tool for ShellTool {
             && !command_allows_write_explicitly(&input.command)
             && command_looks_like_file_write(&input.command)
         {
-            return Ok(ToolResult {
-                output: "Command refused by tool_policy.bash_file_writes=deny (it looks like a file-writing shell command). Use the edit_file / diff_edit tools for code changes instead. If this refusal is a false positive, append the comment `# octos:allow-write` to the command line to run it explicitly. Command: ".to_owned() + &input.command,
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("Command refused by tool_policy.bash_file_writes=deny (it looks like a file-writing shell command). Use the edit_file / diff_edit tools for code changes instead. If this refusal is a false positive, append the comment `# octos:allow-write` to the command line to run it explicitly. Command: ".to_owned() + &input.command));
         }
         // #28a — BEFORE snapshot for the file-change receipt (git-status
         // level; None on non-git/fail-open omits the receipt entirely).
@@ -1114,11 +1094,10 @@ impl Tool for ShellTool {
                     tree_sovereignty_denial(&input.command, effective_cwd, &sovereignty)
                 {
                     tracing::warn!(command = %input.command, "command refused by main-tree sovereignty");
-                    return Ok(ToolResult {
-                        output: format!("{denial}\n\nCommand: {}", input.command),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "{denial}\n\nCommand: {}",
+                        input.command
+                    )));
                 }
             }
         }
@@ -1128,14 +1107,10 @@ impl Tool for ShellTool {
         match decision {
             Decision::Deny => {
                 tracing::warn!(command = %input.command, "command denied by policy");
-                return Ok(ToolResult {
-                    output: format!(
-                        "Command denied by security policy: {}\n\nThis command was blocked because it matches a dangerous pattern.",
-                        input.command
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Command denied by security policy: {}\n\nThis command was blocked because it matches a dangerous pattern.",
+                    input.command
+                )));
             }
             Decision::Ask => {
                 if !self.approval_policy.allows_prompt() {
@@ -1143,27 +1118,19 @@ impl Tool for ShellTool {
                         command = %input.command,
                         "command requires approval but approval policy is never"
                     );
-                    return Ok(ToolResult {
-                        output: format!(
-                            "Command requires approval but approval_policy is never: {}",
-                            input.command
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Command requires approval but approval_policy is never: {}",
+                        input.command
+                    )));
                 }
 
                 let requester = TOOL_APPROVAL_CTX.try_with(Clone::clone).ok();
                 let Some(requester) = requester else {
                     tracing::warn!(command = %input.command, "command requires approval — denied (no interactive approval available)");
-                    return Ok(ToolResult {
-                        output: format!(
-                            "Command requires approval and was denied: {}\n\nThis command matches a potentially dangerous pattern (e.g. sudo, rm -rf, git push --force). It cannot be executed without interactive approval.",
-                            input.command
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Command requires approval and was denied: {}\n\nThis command matches a potentially dangerous pattern (e.g. sudo, rm -rf, git push --force). It cannot be executed without interactive approval.",
+                        input.command
+                    )));
                 };
 
                 let tool_id = if ctx.tool_id.is_empty() {
@@ -1187,11 +1154,10 @@ impl Tool for ShellTool {
                     .await;
                 if matches!(decision, ToolApprovalDecision::Deny) {
                     tracing::warn!(command = %input.command, "command denied by interactive approval");
-                    return Ok(ToolResult {
-                        output: format!("Command denied by user approval: {}", input.command),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Command denied by user approval: {}",
+                        input.command
+                    )));
                 }
             }
             Decision::Allow => {}
@@ -1210,14 +1176,10 @@ impl Tool for ShellTool {
                 command = %input.command,
                 "background/detached shell execution is disabled for this worker",
             );
-            return Ok(ToolResult {
-                output: format!(
-                    "background/detached execution is disabled for this worker: {}",
-                    input.command
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "background/detached execution is disabled for this worker: {}",
+                input.command
+            )));
         }
 
         // Background execution: a trailing `&` or an explicit `background: true`
@@ -1232,11 +1194,7 @@ impl Tool for ShellTool {
         // its stderr, and the model deserves the full refusal text, not a
         // truncated stderr line.
         if let Some(refusal) = self.sandbox.refusal() {
-            return Ok(ToolResult {
-                output: refusal.to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(refusal.to_string()));
         }
 
         if is_background_command(&input.command, input.background) {
@@ -1268,11 +1226,7 @@ impl Tool for ShellTool {
         let usage_guard = match begin_build_cache_use(ctx) {
             Ok(guard) => guard,
             Err(message) => {
-                return Ok(ToolResult {
-                    output: message.to_owned(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(message.to_owned()));
             }
         };
         let slot = resolve_build_cache_slot(ctx);
@@ -1312,11 +1266,7 @@ impl Tool for ShellTool {
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("Failed to execute command: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("Failed to execute command: {e}")));
             }
         };
         let child_pid = child.id();

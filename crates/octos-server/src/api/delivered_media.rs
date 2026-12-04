@@ -97,3 +97,42 @@ impl DeliveredDownloadRequest {
         open(&source)
     }
 }
+
+/// The download API receives the legacy session key. Match the scoped
+/// reference to the workspace currently admitted for that key.
+pub(super) fn admits_background_download(
+    state: &super::AppState,
+    profile: &str,
+    data_dir: &Path,
+    session_id: &str,
+    reference: &str,
+) -> bool {
+    let Some((session_ref, _)) = reference
+        .strip_prefix("bg-output/")
+        .and_then(|suffix| suffix.split_once('/'))
+    else {
+        return false;
+    };
+    let key = SessionKey(session_id.to_owned());
+    let cwd = super::ui_protocol_transport::session_workspace_root_for_profile(
+        state.server_runtime(),
+        Some(profile),
+        &key,
+    );
+    let Ok(Some(current)) = crate::api::workspace_registry::admitted_session_ref(
+        data_dir,
+        profile,
+        &key,
+        cwd.as_deref(),
+    ) else {
+        return false;
+    };
+    current == session_ref
+        && crate::api::workspace_registry::notification_session(
+            state,
+            data_dir,
+            profile,
+            session_ref,
+        )
+        .is_some()
+}

@@ -33,7 +33,7 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct ParsedMetricSample {
     name: String,
     labels: BTreeMap<String, String>,
@@ -121,7 +121,7 @@ where
             .as_deref()
             .map(parse_metric_samples)
             .unwrap_or_default();
-        let available = !samples.is_empty();
+        let sample_count = samples.len();
         let totals = build_totals(&samples);
 
         if source.scope == "gateway" {
@@ -142,14 +142,14 @@ where
             }
         }
 
-        combined_samples.extend(samples.iter().cloned());
+        combined_samples.extend(samples);
         source_rows.push(OperatorSummarySource {
             scope: source.scope,
             profile_id: source.profile_id,
             scrape_status: source.scrape_status,
             scrape_error: source.scrape_error,
-            available,
-            sample_count: samples.len(),
+            available: sample_count != 0,
+            sample_count,
             api_port: source.api_port,
             pid: source.pid,
             started_at: source.started_at,
@@ -165,13 +165,12 @@ where
             .then_with(|| left.api_port.cmp(&right.api_port))
     });
 
-    let (available, totals, breakdowns) = build_operator_summary_parts(&combined_samples);
     let sources_observed = source_rows.len();
     let sources_with_metrics = source_rows.iter().filter(|source| source.available).count();
-    let sources_without_metrics = sources_observed.saturating_sub(sources_with_metrics);
+    let sources_without_metrics = sources_observed - sources_with_metrics;
 
     OperatorSummary {
-        available,
+        available: !combined_samples.is_empty(),
         collection: OperatorSummaryCollection {
             running_gateways,
             configuration_error_gateways,
@@ -181,32 +180,14 @@ where
             sources_observed,
             sources_with_metrics,
             sources_without_metrics,
-            partial: collection_is_partial(
-                gateways_missing_api_port,
-                scrape_failures,
-                sources_without_metrics,
-            ),
+            partial: gateways_missing_api_port > 0
+                || scrape_failures > 0
+                || sources_without_metrics > 0,
         },
-        totals,
-        breakdowns,
+        totals: build_totals(&combined_samples),
+        breakdowns: build_breakdowns(&combined_samples),
         sources: source_rows,
     }
-}
-
-fn collection_is_partial(
-    gateways_missing_api_port: usize,
-    scrape_failures: usize,
-    sources_without_metrics: usize,
-) -> bool {
-    gateways_missing_api_port > 0 || scrape_failures > 0 || sources_without_metrics > 0
-}
-
-fn build_operator_summary_parts(
-    samples: &[ParsedMetricSample],
-) -> (bool, BTreeMap<String, u64>, BTreeMap<String, Vec<Value>>) {
-    let totals = build_totals(samples);
-    let breakdowns = build_breakdowns(samples);
-    (!samples.is_empty(), totals, breakdowns)
 }
 
 fn build_totals(samples: &[ParsedMetricSample]) -> BTreeMap<String, u64> {
@@ -279,10 +260,8 @@ fn build_totals(samples: &[ParsedMetricSample]) -> BTreeMap<String, u64> {
             "sub_agent_dispatches".to_string(),
             total_for_metric(samples, "octos_sub_agent_dispatch_total"),
         ),
-        (
-            "swarm_dispatches".to_string(),
-            total_for_metric(samples, "octos_swarm_dispatch_total"),
-        ),
+        // octos-swarm was retired; the key stays so the response shape is unchanged.
+        ("swarm_dispatches".to_string(), 0),
         (
             "cost_attributions".to_string(),
             total_for_metric(samples, "octos_cost_attribution_total"),
@@ -392,14 +371,8 @@ fn build_breakdowns(samples: &[ParsedMetricSample]) -> BTreeMap<String, Vec<Valu
                 &["backend", "outcome"],
             ),
         ),
-        (
-            "swarm_dispatches".to_string(),
-            breakdown(
-                samples,
-                "octos_swarm_dispatch_total",
-                &["topology", "outcome"],
-            ),
-        ),
+        // octos-swarm was retired; the key stays so the response shape is unchanged.
+        ("swarm_dispatches".to_string(), Vec::new()),
         (
             "cost_attributions".to_string(),
             breakdown(
@@ -707,21 +680,12 @@ pub fn derive_operator_task_flags(
         "queued" | "running" | "verifying"
     );
 
-    let stale = if is_active {
-        match input
+    let stale = is_active
+        && input
             .updated_at
             .as_deref()
             .and_then(parse_rfc3339_timestamp)
-        {
-            Some(timestamp) => {
-                let age = (now - timestamp).num_seconds();
-                age >= stale_threshold_secs
-            }
-            None => false,
-        }
-    } else {
-        false
-    };
+            .is_some_and(|timestamp| (now - timestamp).num_seconds() >= stale_threshold_secs);
 
     // "Missing artifact" = reached terminal Ready but produced no output_files,
     // or failed after the runtime selected child outputs but none were kept.

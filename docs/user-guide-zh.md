@@ -33,7 +33,7 @@
 
 Octos 是一个 Rust 原生的 AI 智能体平台，支持三种运行模式：
 
-- **`octos serve`** — 控制面板 + 管理仪表盘 + 约 140 个 REST 端点。管理多个 **配置文件**（机器人实例），每个实例作为独立的 gateway 子进程运行，拥有独立的配置、记忆、会话和消息通道。首次启动且无管理员配置时，嵌入式仪表盘会运行**首次设置向导**。
+- **`octos serve`** — 控制面板，提供 octoscode-web 使用的管理 API。管理多个 **配置文件**（机器人实例），每个实例作为独立的 gateway 子进程运行，拥有独立的配置、记忆、会话和消息通道。
 - **`octos gateway`** — 单个 gateway 实例，服务于各消息通道（Telegram、Discord、Matrix、飞书、邮件、企业微信、企业微信群机器人）。
 - **`octos chat`** — 交互式 CLI 聊天，用于开发和测试。
 
@@ -57,7 +57,6 @@ octos serve（控制面板 + 仪表盘，约 140 个 REST 端点）
        │      每轮发送全部已启用工具；spawn_only 自动转后台
        ├── 沙箱（bwrap / sandbox-exec / Docker / Windows AppContainer）
        ├── Pipeline 引擎（DOT 图，逐节点模型，限流扇出）
-       ├── Swarm 调度器（/api/swarm/dispatch — 扇出到 N 个子 Agent）
        ├── 子 Agent 输出路由器（M8.7 — 摘要 + 持久化全文）
        ├── 任务监督者（限流扇出、孤立任务清理、运行时恢复）
        ├── 会话存储（JSONL，sticky thread_id，committed_seq，三层压缩）
@@ -71,7 +70,7 @@ octos serve（控制面板 + 仪表盘，约 140 个 REST 端点）
 
 ## 2. 仪表盘与 OTP 登录
 
-管理仪表盘是嵌入在 `octos serve` 二进制文件中的 React Web 应用。它提供了管理配置文件、监控 gateway 状态和配置系统的可视化界面。
+管理入口位于 [octoscode-web](https://github.com/octos-org/octoscode-web) 的设置中。
 
 ### 2.1 访问仪表盘
 
@@ -79,8 +78,8 @@ octos serve（控制面板 + 仪表盘，约 140 个 REST 端点）
 # 启动控制面板
 octos serve --host 0.0.0.0
 
-# 仪表盘地址：
-# http://localhost:50080
+# 管理页书签
+# http://localhost:50080/admin/
 ```
 
 如果在反向代理（如 Caddy 或 Nginx）后运行，请配置转发到 serve 端口。
@@ -141,27 +140,15 @@ export SMTP_PASSWORD="your-app-password"
 
 **开发模式：** 如果未配置 SMTP，OTP 验证码会打印到服务器控制台日志中而不是发送邮件。适用于本地开发。
 
-### 2.3 仪表盘功能
+### 2.3 网页管理
 
-登录后，仪表盘提供：
+在 Core 监听地址打开 `/admin/` 即可进入 octoscode-web 管理页。
+自托管网页时，用 `octos serve --web-url https://web.example.com` 指定网页地址。
+默认跳到本地网页 `http://127.0.0.1:4173`。原有的 `/admin/users`、`/admin/audit` 等书签仍会打开对应设置。
 
-- **总览** — 配置文件总数、运行中/已停止数量、所有机器人的快速状态
-- **配置管理** — 创建、编辑、启动、停止、重启和删除配置文件
-- **日志查看** — 每个 gateway 进程的实时 SSE 日志流
-- **提供商测试** — 在部署前测试 LLM 提供商/模型/API 密钥组合
-- **平台技能** — 监控并管理 ASR/TTS 服务；mofa-fm 克隆音色通过 voice_profiles 部署脚本注册
-- **Swarm 调度** — 查看进行中的扇出调度、产物以及单次调度账本
-- **Pipeline 运行** — 节点树、单节点成本、对进行中的运行进行取消/重启
-- **指标** — 每个配置文件的 LLM 提供商 QoS 指标（延迟、错误率）
+### 2.4 首次设置
 
-### 2.4 首次设置向导
-
-当 `octos serve` 首次启动且没有管理员配置时，嵌入式仪表盘会启动**设置向导**，引导操作员依次完成：
-
-1. **部署模式** — 在本地、自托管云 + 租户、Octos Cloud 注册之间选择，每种模式有相应指引文本。
-2. **SMTP 配置** — OTP 邮件登录所需（本地部署可跳过）。
-3. **LLM 提供商** — 选择提供商、填入 API 密钥并在保存前进行联通测试。
-4. **管理员配置** — 名称、通道、可选的 Family Plan 子账户。
+在网页的服务器设置中配置服务。
 
 进度由后端跟踪：
 
@@ -170,7 +157,7 @@ export SMTP_PASSWORD="your-app-password"
 - `POST /api/admin/setup/complete` — 完成并创建管理员配置
 - `POST /api/admin/setup/skip` — 操作员逃生口（跳过剩余可选步骤）
 
-源码：`crates/octos-cli/src/api/admin_setup.rs`、`dashboard/src/pages/wizard/`。
+源码：`crates/octos-cli/src/api/admin_setup.rs`。
 
 ### 2.5 给外部代理授予会话访问（工作密钥）
 
@@ -1002,7 +989,6 @@ octos cron enable <job-id> --disable
 | `spawn` (`mode: "sync"`) | 单子 Agent，父级阻塞 | 同轮次内联返回 |
 | `spawn` (`mode: "background"`) | 单子 Agent，父级继续 | 通过 gateway 以新入站消息回送 |
 | `delegate` | 单个限定子 Agent，父级阻塞 | 内联摘要 + 全文落盘（M8.7 子 Agent 输出路由器） |
-| `/api/swarm/dispatch` | N 个并行子 Agent | 聚合产物、校验器审核、单次调度账本 |
 
 ```
 用户：深入研究这个主题，使用子智能体
@@ -1027,8 +1013,6 @@ octos cron enable <job-id> --disable
 ```
 
 **子 Agent 输出路由器（M8.7）**：长子 Agent 文稿由 `AgentSummaryGenerator` 生成精简摘要进入父上下文；完整文稿落盘以便事后查看。即使委派大型研究任务也能保持父上下文紧凑。
-
-**Swarm 调度**：扇出工作请使用 swarm API 而非多次 spawn。单次 swarm 调度将契约扇出到 N 个子 Agent，聚合产物，通过校验器审核，并把成本汇总回父级。状态持久化在 `crates/octos-swarm/src/persistence.rs`，账本在 `crates/octos-swarm/src/ledger.rs`。
 
 **`spawn_only` 技能工具自动转后台**：清单里 `spawn_only: true` 的插件工具会在执行层（`crates/octos-agent/src/agent/execution.rs`）被拦截，无论调用方意图如何都强制后台执行。Agent 立即收到「任务已启动」回执，结果稍后以新入站消息送达。子 Agent 不能再生成更深层子 Agent（`group:delegated` 递归 deny-wins）。
 

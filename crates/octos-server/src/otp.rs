@@ -15,7 +15,9 @@ use octos_core::constant_time_eq;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-use crate::user_store::{UserRole, UserStore};
+use crate::user_store::{User, UserRole, UserStore};
+
+mod browser_auth;
 
 pub use octos_services::config::{DashboardAuthConfig, SmtpConfig};
 
@@ -28,6 +30,8 @@ struct PendingOtp {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ActiveSession {
     pub user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_created_at: Option<DateTime<Utc>>,
     pub role: UserRole,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
@@ -194,25 +198,49 @@ impl AuthManager {
         }
     }
 
-    async fn store_pending_otp(&self, otp_key: &str) -> Result<bool> {
+    /// Store a fresh code for `otp_key` and return it, or `None` while the
+    /// previous code is younger than the 60 s resend window.
+    async fn store_pending_otp(&self, otp_key: &str) -> Option<String> {
         let now = Utc::now();
         let code = generate_otp_code();
         let mut otps = self.pending_otps.write().await;
         if let Some(existing) = otps.get(otp_key) {
             let elapsed = now.signed_duration_since(existing.created_at);
             if elapsed < Duration::seconds(60) {
-                return Ok(false);
+                return None;
             }
         }
         otps.insert(
             otp_key.to_string(),
             PendingOtp {
-                code,
+                code: code.clone(),
                 created_at: now,
                 attempts: 0,
             },
         );
-        Ok(true)
+        Some(code)
+    }
+
+    /// Email the freshly stored `code` for `otp_key` (dropping it again if
+    /// the send fails), or log it when no SMTP server is configured.
+    async fn deliver_otp(
+        &self,
+        otp_key: &str,
+        email: &str,
+        user_id: Option<&str>,
+        code: &str,
+    ) -> Result<()> {
+        let smtp = self.smtp_config.read().await.clone();
+        if let Some(smtp) = smtp {
+            if let Err(e) = self.send_otp_email(&smtp, email, code).await {
+                self.pending_otps.write().await.remove(otp_key);
+                return Err(e);
+            }
+        } else {
+            tracing::debug!(email = %email, user_id, code = %code, "OTP code (no SMTP configured) — configure dashboard_auth.smtp to send emails");
+            tracing::warn!(email = %email, user_id, "OTP generated (code redacted, enable debug logging to see) — configure dashboard_auth.smtp to send emails");
+        }
+        Ok(())
     }
 
     async fn verify_pending_otp(&self, otp_key: &str, code: &str) -> Result<bool> {
@@ -314,39 +342,11 @@ impl AuthManager {
         }
 
         let otp_key = Self::otp_key(&email_lower, None);
-        let should_send = self.store_pending_otp(&otp_key).await?;
-        if !should_send {
+        let Some(code) = self.store_pending_otp(&otp_key).await else {
             return Ok(false);
-        }
-
-        let smtp = self.smtp_config.read().await.clone();
-        if let Some(smtp) = smtp {
-            let code = {
-                let otps = self.pending_otps.read().await;
-                otps.get(&otp_key).map(|otp| otp.code.clone())
-            };
-            if let Some(code) = code {
-                if let Err(e) = self.send_otp_email(&smtp, &email_lower, &code).await {
-                    let mut otps = self.pending_otps.write().await;
-                    otps.remove(&otp_key);
-                    return Err(e);
-                }
-            } else {
-                let mut otps = self.pending_otps.write().await;
-                otps.remove(&otp_key);
-                bail!("pending OTP missing before email send");
-            }
-        } else {
-            let code = {
-                let otps = self.pending_otps.read().await;
-                otps.get(&otp_key)
-                    .map(|otp| otp.code.clone())
-                    .unwrap_or_default()
-            };
-            tracing::debug!(email = %email_lower, code = %code, "OTP code (no SMTP configured) — configure dashboard_auth.smtp to send emails");
-            tracing::warn!(email = %email_lower, "OTP generated (code redacted, enable debug logging to see) — configure dashboard_auth.smtp to send emails");
-        }
-
+        };
+        self.deliver_otp(&otp_key, &email_lower, None, &code)
+            .await?;
         Ok(true)
     }
 
@@ -361,39 +361,11 @@ impl AuthManager {
         }
 
         let otp_key = Self::otp_key(&email_lower, Some(user_id));
-        let should_send = self.store_pending_otp(&otp_key).await?;
-        if !should_send {
+        let Some(code) = self.store_pending_otp(&otp_key).await else {
             return Ok(false);
-        }
-
-        let smtp = self.smtp_config.read().await.clone();
-        if let Some(smtp) = smtp {
-            let code = {
-                let otps = self.pending_otps.read().await;
-                otps.get(&otp_key).map(|otp| otp.code.clone())
-            };
-            if let Some(code) = code {
-                if let Err(e) = self.send_otp_email(&smtp, &email_lower, &code).await {
-                    let mut otps = self.pending_otps.write().await;
-                    otps.remove(&otp_key);
-                    return Err(e);
-                }
-            } else {
-                let mut otps = self.pending_otps.write().await;
-                otps.remove(&otp_key);
-                bail!("pending OTP missing before email send");
-            }
-        } else {
-            let code = {
-                let otps = self.pending_otps.read().await;
-                otps.get(&otp_key)
-                    .map(|otp| otp.code.clone())
-                    .unwrap_or_default()
-            };
-            tracing::debug!(email = %email_lower, user_id = %user_id, code = %code, "OTP code (no SMTP configured) — configure dashboard_auth.smtp to send emails");
-            tracing::warn!(email = %email_lower, user_id = %user_id, "OTP generated (code redacted, enable debug logging to see) — configure dashboard_auth.smtp to send emails");
-        }
-
+        };
+        self.deliver_otp(&otp_key, &email_lower, Some(user_id), &code)
+            .await?;
         Ok(true)
     }
 
@@ -529,6 +501,7 @@ impl AuthManager {
         let token = generate_session_token();
         let session = ActiveSession {
             user_id: user.id.clone(),
+            account_created_at: Some(user.created_at),
             role: user.role.clone(),
             created_at: now,
             expires_at: now + Duration::hours(self.session_expiry_hours as i64),
@@ -574,6 +547,7 @@ impl AuthManager {
         let token = generate_session_token();
         let session = ActiveSession {
             user_id: user.id.clone(),
+            account_created_at: Some(user.created_at),
             role: user.role.clone(),
             created_at: now,
             expires_at: now + Duration::hours(self.session_expiry_hours as i64),
@@ -604,13 +578,15 @@ impl AuthManager {
         let now = Utc::now();
         // Record the login on the user, matching the OTP paths, so admin /
         // user audit views show an accurate last_login_at after a solo login.
-        if let Some(mut user) = self.user_store.get(user_id)? {
+        let mut user = self.user_store.get(user_id)?;
+        if let Some(user) = &mut user {
             user.last_login_at = Some(now);
-            self.user_store.save(&user)?;
+            self.user_store.save(user)?;
         }
         let token = generate_session_token();
         let session = ActiveSession {
             user_id: user_id.to_owned(),
+            account_created_at: user.map(|u| u.created_at),
             role,
             created_at: now,
             expires_at: now + Duration::hours(self.session_expiry_hours as i64),
@@ -630,7 +606,14 @@ impl AuthManager {
     /// Validate a session token. Returns (user_id, role) if valid.
     /// Re-reads user role from disk to reflect role changes / deletions.
     pub async fn validate_session(&self, token: &str) -> Option<(String, UserRole)> {
-        let user_id = {
+        self.validated_session_user(token)
+            .await
+            .map(|user| (user.id, user.role))
+    }
+
+    /// Return the account whose identity and role were checked for this token.
+    pub(crate) async fn validated_session_user(&self, token: &str) -> Option<User> {
+        let (user_id, account_created_at, issued_at) = {
             let sessions = self.sessions.read().await;
             let session = sessions.get(token)?;
             if Utc::now() > session.expires_at {
@@ -643,19 +626,24 @@ impl AuthManager {
                 }
                 return None;
             }
-            session.user_id.clone()
+            (
+                session.user_id.clone(),
+                session.account_created_at,
+                session.created_at,
+            )
         };
 
-        // Re-check that user still exists and get current role
-        match self.user_store.get(&user_id) {
-            Ok(Some(user)) => Some((user.id, user.role)),
-            _ => {
-                // User deleted — revoke session
-                let mut sessions = self.sessions.write().await;
-                sessions.remove(token);
-                None
+        let user = self.user_store.get(&user_id).ok().flatten().filter(|user| {
+            match account_created_at {
+                Some(created) => user.created_at == created,
+                // Older session files only record when the bearer was issued.
+                None => user.created_at <= issued_at,
             }
+        });
+        if user.is_none() {
+            self.sessions.write().await.remove(token);
         }
+        user
     }
 
     /// Revoke EVERY session of a user (T-0923): deleting an account must
@@ -899,6 +887,7 @@ mod t06_otp_security_tests {
             "secret-session-bearer".to_string(),
             ActiveSession {
                 user_id: "alice".to_string(),
+                account_created_at: None,
                 role: UserRole::User,
                 created_at: Utc::now(),
                 expires_at: Utc::now() + Duration::hours(1),

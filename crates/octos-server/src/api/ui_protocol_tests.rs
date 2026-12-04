@@ -32,6 +32,7 @@ async fn dispatch_raw_rpc_for_test(
         &HeaderMap::new(),
         connection_identity,
         connection_profile_id,
+        None,
         "req-1".to_string(),
         &req,
     )
@@ -50,6 +51,7 @@ async fn should_reject_cross_tenant_profile_llm_list_when_bound_to_profile_a() {
     let state = Arc::new(AppState::empty_for_tests());
     let identity = AuthIdentity::User {
         id: "profile-a".to_string(),
+        account_created_at: None,
         role: crate::user_store::UserRole::User,
     };
     let resp = dispatch_raw_rpc_for_test(
@@ -71,6 +73,7 @@ async fn should_reject_cross_tenant_session_compact_and_mode_set_when_bound_to_p
     let state = Arc::new(AppState::empty_for_tests());
     let identity = AuthIdentity::User {
         id: "profile-a".to_string(),
+        account_created_at: None,
         role: crate::user_store::UserRole::User,
     };
 
@@ -169,6 +172,7 @@ async fn should_isolate_session_compaction_mode_override_per_profile() {
     let state = Arc::new(AppState::empty_for_tests());
     let id_a = AuthIdentity::User {
         id: "compact-iso-a".to_string(),
+        account_created_at: None,
         role: crate::user_store::UserRole::User,
     };
     let session = SessionKey("shared-default-key".to_string());
@@ -263,6 +267,7 @@ async fn t17_profile_list_set_default_delete_rpcs_and_tenant_authorization() {
     // 2. Non-admin tenant user sees ONLY their own profile and cannot mutate defaults/delete.
     let alice_id = AuthIdentity::User {
         id: "alice".to_string(),
+        account_created_at: None,
         role: crate::user_store::UserRole::User,
     };
     let alice_list = dispatch_raw_rpc_for_test(
@@ -415,6 +420,7 @@ async fn t17_peer_prepare_auto_start_registers_peer_wire_and_emits_peer_updated(
         &HeaderMap::new(),
         None,
         None,
+        None,
         "req-peer".to_string(),
         &req,
     )
@@ -540,6 +546,7 @@ async fn m3_codex_solo_admin_mutations_and_main_peer_session_key_and_tenant_isol
     });
     let solo_admin = AuthIdentity::User {
         id: "solo-owner".to_string(),
+        account_created_at: None,
         role: crate::user_store::UserRole::Admin,
     };
     let set_def = dispatch_raw_rpc_for_test(
@@ -1728,4 +1735,27 @@ async fn autonomous_peer_executes_peer_send_input_followup_turn_without_global_d
     .await
     .expect("close_peer_on_server succeeds");
     assert!(!state.server_runtime().notify_autonomous_peer(&peer_session));
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_writer_sends_due_ping_before_more_queued_data() {
+    let (tx, rx) = mpsc::channel(2);
+    tx.try_send(WsMessage::text("first")).unwrap();
+    tx.try_send(WsMessage::text("second")).unwrap();
+    drop(tx);
+    let (_frames, frame_rx) = tokio::sync::watch::channel(None);
+    let mut sent = Vec::new();
+    let sink = futures::sink::unfold(&mut sent, |sent, frame| async move {
+        if sent.is_empty() {
+            tokio::time::sleep(ws_liveness_ping_interval()).await;
+        }
+        sent.push(frame);
+        Ok::<_, std::convert::Infallible>(sent)
+    });
+    writer::run(Box::pin(sink), rx, frame_rx).await;
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[0], WsMessage::text("first"));
+    assert!(matches!(sent[1], WsMessage::Ping(_)));
+    assert!(matches!(&sent[2], WsMessage::Text(text) if text.contains("server/heartbeat")));
+    assert_eq!(sent[3], WsMessage::text("second"));
 }

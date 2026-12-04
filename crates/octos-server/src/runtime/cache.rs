@@ -480,8 +480,7 @@ impl SessionRuntimeCache {
         profile: &Arc<ProfileRuntime>,
         session_key: &SessionKey,
     ) -> Option<Arc<SessionRuntime>> {
-        let key_root =
-            super::session::resolve_sessions_root_from_hint(profile, None, self.sessions_in_cwd);
+        let key_root = self.sessions_root_for_hint(profile, None);
         let key = (profile.profile_id.clone(), session_key.clone(), key_root);
         self.inner
             .try_read()
@@ -499,11 +498,7 @@ impl SessionRuntimeCache {
         session_key: SessionKey,
         workspace_hint: Option<PathBuf>,
     ) -> Option<Arc<SessionRuntime>> {
-        let key_root = super::session::resolve_sessions_root_from_hint(
-            profile,
-            workspace_hint.as_deref(),
-            self.sessions_in_cwd,
-        );
+        let key_root = self.sessions_root_for_hint(profile, workspace_hint.as_deref());
         let key = (profile.profile_id.clone(), session_key, key_root);
         let mut guard = self.inner.write().await;
         let entry = guard.get_mut(&key)?;
@@ -585,11 +580,7 @@ impl SessionRuntimeCache {
         // supplies a selection even when no explicit SET invalidated the cache.
         let peer_permissions = super::session_permissions::is_peer_permission_topic(&session_key)
             .then_some(permissions);
-        let key_root = super::session::resolve_sessions_root_from_hint(
-            profile,
-            workspace_hint.as_deref(),
-            self.sessions_in_cwd,
-        );
+        let key_root = self.sessions_root_for_hint(profile, workspace_hint.as_deref());
         let key = (profile.profile_id.clone(), session_key.clone(), key_root);
 
         loop {
@@ -866,6 +857,16 @@ impl SessionRuntimeCache {
         canonical
     }
 
+    pub(crate) async fn invalidate_store(&self, profile: &str, key: &SessionKey, store: &Path) {
+        self.inner
+            .write()
+            .await
+            .remove(&(profile.to_owned(), key.clone(), store.to_owned()));
+        if let Some(pool) = &self.browser_views {
+            pool.session_deleted(profile, &key.0, store).await;
+        }
+    }
+
     /// Drop every cached entry for `(profile_id, session_key)` regardless of
     /// the resolved sessions root. Used by M11-D's
     /// `/api/sessions/:id/delete` handler and by the config watcher when a
@@ -1021,34 +1022,6 @@ impl SessionRuntimeCache {
         for entry in guard.values() {
             entry.runtime.release_client_commands(owner);
         }
-    }
-
-    /// Drop every entry whose `last_used` is older than
-    /// [`Self::idle_ttl`]. Exposed so tests can verify the eviction
-    /// invariant without waiting for the 60 s background sweep.
-    /// Production callers should rely on the background task.
-    pub async fn invalidate_idle(&self) {
-        let now = Instant::now();
-        let ttl = self.idle_ttl;
-        let mut guard = self.inner.write().await;
-        guard.retain(|_, entry| now.duration_since(entry.last_used) < ttl);
-        drop(guard);
-
-        // Keep generations for queued jobs and older bootstraps that can
-        // still attempt insertion. Hold the inflight map while pruning so
-        // no new bootstrap can slip into the snapshot; active bootstraps keep
-        // their session generation and the stale-insert guard remains intact.
-        let inflight = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
-        let mut generations = self
-            .session_generations
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        generations.retain(|session, generation| {
-            generation.receiver_count() > 0
-                || inflight
-                    .keys()
-                    .any(|(_, inflight_session, _)| inflight_session == session)
-        });
     }
 
     /// Current total heuristic weight. This is deliberately NOT a precise

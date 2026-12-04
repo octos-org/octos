@@ -45,8 +45,14 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
-use octos_bus::CronService;
-use octos_ui_protocol::ui_protocol::{CronCreateMode, CronCreateSchedule, CronDeleteParams};
+use octos_bus::{
+    CronJob, CronSchedule, CronService, cron_service::CronRunNowError, cron_types::CronWindow,
+};
+use octos_ui_protocol::ui_protocol::{
+    CronCreateMode, CronCreateSchedule, CronDeleteParams, CronRunNowParams, CronRunsParams,
+    CronUpdateParams,
+};
+use serde::{Deserialize, Deserializer};
 
 use super::AppState;
 use super::router::AuthIdentity;
@@ -82,6 +88,9 @@ fn job_json(j: &octos_bus::CronJob, now_ms: i64) -> serde_json::Value {
         "id": j.id,
         "name": j.name,
         "enabled": j.enabled,
+        "revision": j.revision.to_string(),
+        "starts_at_ms": j.window.starts_at_ms,
+        "ends_at_ms": j.window.ends_at_ms,
         "schedule": j.schedule.for_display(),
         "message": crate::api::admin::truncate_str(&j.payload.message, 100),
         "channel": j.payload.channel,
@@ -115,7 +124,7 @@ async fn gateway_running(state: &AppState, profile_id: &str) -> bool {
 /// `ProfileRuntime`). Mutations MUST route through it when present —
 /// it holds the store in memory and its next save would silently
 /// overwrite a bare file edit.
-fn live_cron_service(state: &AppState, profile_id: &str) -> Option<Arc<CronService>> {
+pub(super) fn live_cron_service(state: &AppState, profile_id: &str) -> Option<Arc<CronService>> {
     crate::api::ui_protocol_transport::resolve_session_profile_runtime(state, Some(profile_id))
         .and_then(|runtime| runtime.cron_service.clone())
 }
@@ -146,6 +155,8 @@ pub(crate) struct CronListApplicationResult {
     pub(crate) truncated: bool,
     pub(crate) gateway_running: bool,
     pub(crate) folder_trigger_supported: bool,
+    pub(crate) webhook_trigger_supported: bool,
+    pub(crate) email_trigger_supported: bool,
 }
 
 #[derive(Debug)]
@@ -164,6 +175,8 @@ pub(crate) enum CronApplicationError {
     FolderUnavailable,
     FolderTooLarge,
     FolderJobLimit,
+    InvalidWebhook,
+    InvalidMailbox,
     MessageRequired,
     EveryMsMustBePositive,
     InvalidAtMs,
@@ -172,6 +185,12 @@ pub(crate) enum CronApplicationError {
     InvalidTimezone,
     InvalidCronExpr,
     NotifyUnsupported,
+    InvalidPatch,
+    InvalidWindow,
+    RevisionConflict,
+    RunConflict,
+    Inactive,
+    NotificationUnavailable,
     GatewayRunning,
     CronStoreIo,
     JobNotFound,
@@ -189,6 +208,8 @@ impl CronApplicationError {
             | Self::FolderUnavailable
             | Self::FolderTooLarge
             | Self::FolderJobLimit
+            | Self::InvalidWebhook
+            | Self::InvalidMailbox
             | Self::MessageRequired
             | Self::EveryMsMustBePositive
             | Self::InvalidAtMs
@@ -196,8 +217,14 @@ impl CronApplicationError {
             | Self::CronExprRequired
             | Self::InvalidTimezone
             | Self::InvalidCronExpr
-            | Self::NotifyUnsupported => StatusCode::BAD_REQUEST,
-            Self::GatewayRunning => StatusCode::CONFLICT,
+            | Self::NotifyUnsupported
+            | Self::InvalidPatch
+            | Self::InvalidWindow => StatusCode::BAD_REQUEST,
+            Self::GatewayRunning
+            | Self::RevisionConflict
+            | Self::RunConflict
+            | Self::Inactive
+            | Self::NotificationUnavailable => StatusCode::CONFLICT,
         }
     }
 
@@ -218,6 +245,10 @@ impl CronApplicationError {
             Self::FolderJobLimit => {
                 "folder_job_limit: delete an existing folder task (16 per profile)"
             }
+            Self::InvalidWebhook => {
+                "webhook_invalid: choose a key alias of up to 48 uppercase letters and digits"
+            }
+            Self::InvalidMailbox => "mailbox_invalid: choose a server account alias and a folder",
             Self::MessageRequired => "message_required",
             Self::EveryMsMustBePositive => "every_ms_must_be_positive",
             Self::InvalidAtMs => {
@@ -236,6 +267,14 @@ impl CronApplicationError {
             Self::NotifyUnsupported => {
                 "notify_unsupported: mode=notify requires an outbound delivery channel; use mode=agent in serve mode"
             }
+            Self::InvalidPatch => "invalid_cron_patch",
+            Self::InvalidWindow => {
+                "invalid_cron_window: use UTC bounds with an eligible occurrence"
+            }
+            Self::RevisionConflict => "cron_revision_conflict",
+            Self::RunConflict => "cron_run_conflict",
+            Self::Inactive => "cron_job_inactive",
+            Self::NotificationUnavailable => "cron_notification_unavailable",
             Self::GatewayRunning => "gateway_running",
             Self::CronStoreIo => "cron_store_io",
             Self::JobNotFound => "job_not_found",
@@ -322,12 +361,7 @@ pub(crate) async fn apply_cron_toggle(
         .iter_mut()
         .find(|j| j.id == job_id)
         .ok_or(ToggleError::NotFound)?;
-    job.enabled = enabled;
-    if enabled {
-        job.compute_next_run(Utc::now().timestamp_millis());
-    } else {
-        job.state.next_run_at_ms = None;
-    }
+    job.set_enabled(enabled, Utc::now().timestamp_millis());
     let updated = job.clone();
     let json = serde_json::to_string_pretty(&store).map_err(|_| ToggleError::Io)?;
     // Route through the SAME atomic writer CronService uses — one
@@ -374,6 +408,14 @@ async fn read_cron_store(cron_path: &Path) -> Result<Option<octos_bus::CronStore
 }
 
 pub(super) async fn notification_job_exists(data_dir: &Path, id: &str) -> eyre::Result<bool> {
+    if super::folder_jobs::is_event_job(id) {
+        let key = id.to_owned();
+        return super::folder_jobs::event_job(data_dir.to_path_buf(), id, move |store| {
+            Ok(store.contains(&key, None))
+        })
+        .await
+        .map_err(|error| eyre::eyre!(error.reason()));
+    }
     Ok(read_cron_store(&cron_path_for(data_dir))
         .await
         .map_err(|status| eyre::eyre!("cannot read profile cron store ({status})"))?
@@ -431,11 +473,11 @@ impl CronApplicationService {
         // The FILE is the freshest honest view: every owner persists
         // synchronously after each mutation, while the parent service's
         // memory can predate a gateway child's whole lifetime.
-        let jobs = match read_cron_store(&cron_path).await {
-            Ok(Some(store)) => store.jobs,
-            Ok(None) => Vec::new(),
-            Err(_) => return Err(CronApplicationError::CronStoreIo),
-        };
+        let store = read_cron_store(&cron_path)
+            .await
+            .map_err(|_| CronApplicationError::CronStoreIo)?
+            .unwrap_or_default();
+        let jobs = &store.jobs;
 
         let now_ms = Utc::now().timestamp_millis();
         // Bound the serialized list so `cron/list` always fits one WS frame:
@@ -447,10 +489,54 @@ impl CronApplicationService {
             folder_trigger_supported =
                 !running && folder_workspace(&self.state, &profile_id, session).is_some();
             if super::folder_jobs::exists(&data_dir).await? {
-                let session = session.clone();
-                folders =
-                    super::folder_jobs::access(data_dir, move |s| Ok(s.list(&session))).await?;
+                let (session, profile) = (session.clone(), profile_id.clone());
+                folders = super::folder_jobs::access(data_dir.clone(), move |s| {
+                    Ok(s.list(&session, &profile))
+                })
+                .await?;
             }
+            if self.state.host_managed.is_none() {
+                let (webhook_session, profile) = (session.clone(), profile_id.clone());
+                folders.extend(
+                    super::folder_jobs::webhooks(data_dir.clone(), move |s| {
+                        Ok(s.list(&webhook_session, &profile))
+                    })
+                    .await?,
+                );
+                let (session, profile) = (session.clone(), profile_id.clone());
+                folders.extend(
+                    super::folder_jobs::mailboxes(data_dir, move |store| {
+                        Ok(store.list(&session, &profile))
+                    })
+                    .await?,
+                );
+            }
+        }
+        for row in &mut folders {
+            if matches!(
+                row["last_status"].as_str(),
+                Some("error" | "disabled" | "reserved")
+            ) {
+                continue;
+            }
+            let Some(run) = store
+                .events
+                .iter()
+                .filter(|run| {
+                    run.event_id.is_some() && row["id"].as_str() == Some(run.job_id.as_str())
+                })
+                .max_by_key(|run| (run.at_ms, &run.run_id))
+            else {
+                continue;
+            };
+            row["last_run"] =
+                serde_json::json!(chrono::DateTime::<Utc>::from_timestamp_millis(run.at_ms));
+            row["last_status"] = serde_json::json!(run.status);
+            row["last_error"] = serde_json::json!(
+                run.error
+                    .as_deref()
+                    .map(|error| error.chars().take(256).collect::<String>())
+            );
         }
         let total = jobs.len() + folders.len();
         let mut rendered: Vec<serde_json::Value> = Vec::new();
@@ -475,6 +561,9 @@ impl CronApplicationService {
             jobs: rendered,
             gateway_running: running,
             folder_trigger_supported,
+            webhook_trigger_supported: folder_trigger_supported
+                && self.state.host_managed.is_none(),
+            email_trigger_supported: folder_trigger_supported && self.state.host_managed.is_none(),
         })
     }
 
@@ -483,7 +572,7 @@ impl CronApplicationService {
         identity: &AuthIdentity,
         headers: &HeaderMap,
         params: octos_ui_protocol::ui_protocol::CronCreateParams,
-    ) -> Result<CronJobApplicationResult, CronApplicationError> {
+    ) -> Result<serde_json::Value, CronApplicationError> {
         let profile_id = self.resolve_profile_id(identity, headers, Some(&params.session_id))?;
         if params
             .session_id
@@ -497,24 +586,29 @@ impl CronApplicationService {
         if message.is_empty() {
             return Err(CronApplicationError::MessageRequired);
         }
-        if matches!(params.schedule, CronCreateSchedule::Every { every_ms: 0 }) {
-            return Err(CronApplicationError::EveryMsMustBePositive);
-        }
-        if let Some(timezone) = params.timezone.as_deref()
-            && !octos_bus::cron_types::is_valid_cron_timezone(timezone)
-        {
-            return Err(CronApplicationError::InvalidTimezone);
-        }
+        let window = CronWindow {
+            starts_at_ms: params.starts_at_ms,
+            ends_at_ms: params.ends_at_ms,
+        };
         let now_ms = Utc::now().timestamp_millis();
         let schedule = match params.schedule {
-            CronCreateSchedule::Folder { path } => {
+            source @ (CronCreateSchedule::Folder { .. }
+            | CronCreateSchedule::Webhook { .. }
+            | CronCreateSchedule::Email { .. }) => {
+                let invalid = match &source {
+                    CronCreateSchedule::Webhook { .. } => CronApplicationError::InvalidWebhook,
+                    CronCreateSchedule::Email { .. } => CronApplicationError::InvalidMailbox,
+                    _ => CronApplicationError::InvalidFolder,
+                };
                 if params.mode != CronCreateMode::Agent
                     || params.timezone.is_some()
                     || params.deliver
                     || params.channel.is_some()
                     || params.chat_id.is_some()
+                    || window.starts_at_ms.is_some()
+                    || window.ends_at_ms.is_some()
                 {
-                    return Err(CronApplicationError::InvalidFolder);
+                    return Err(invalid);
                 }
                 let _mutation = CRON_MUTATION_LOCK.lock().await;
                 if gateway_running(&self.state, &profile_id).await {
@@ -523,45 +617,46 @@ impl CronApplicationService {
                 let root = folder_workspace(&self.state, &profile_id, &params.session_id)
                     .ok_or(CronApplicationError::FolderUnavailable)?;
                 let prompt = message.to_owned();
-                let job = super::folder_jobs::access(data_dir, move |s| {
-                    s.add(params.session_id, root, path, prompt)
-                })
-                .await?;
-                return Ok(CronJobApplicationResult { job });
+                let job = match source {
+                    CronCreateSchedule::Folder { path } => {
+                        super::folder_jobs::access(data_dir, move |s| {
+                            s.add(params.session_id, root, path, prompt)
+                        })
+                        .await?
+                    }
+                    CronCreateSchedule::Webhook { key_env }
+                        if self.state.host_managed.is_none()
+                            && super::automation_webhook_auth::valid_key_env(&key_env) =>
+                    {
+                        super::folder_jobs::webhooks(data_dir, move |s| {
+                            s.add_webhook(&profile_id, params.session_id, root, key_env, prompt)
+                        })
+                        .await?
+                    }
+                    CronCreateSchedule::Email {
+                        account_env,
+                        folder,
+                    } if self.state.host_managed.is_none()
+                        && super::automation_webhook_auth::valid_key_env(&account_env)
+                        && super::automation_mailbox::valid_folder(&folder) =>
+                    {
+                        super::folder_jobs::mailboxes(data_dir, move |s| {
+                            s.add_mailbox(
+                                &profile_id,
+                                params.session_id,
+                                root,
+                                account_env,
+                                folder,
+                                prompt,
+                            )
+                        })
+                        .await?
+                    }
+                    _ => return Err(invalid),
+                };
+                return Ok(serde_json::json!({ "job": job }));
             }
-            CronCreateSchedule::At { at_ms } => {
-                if !octos_bus::cron_types::is_supported_cron_run_at_ms(at_ms) {
-                    return Err(CronApplicationError::InvalidAtMs);
-                }
-                octos_bus::CronSchedule::At { at_ms }
-            }
-            CronCreateSchedule::Every { every_ms } => {
-                if every_ms <= 0 {
-                    return Err(CronApplicationError::EveryMsMustBePositive);
-                }
-                if octos_bus::cron_types::next_every_run_at_ms(now_ms, every_ms).is_none() {
-                    return Err(CronApplicationError::InvalidEveryMs);
-                }
-                octos_bus::CronSchedule::Every { every_ms }
-            }
-            CronCreateSchedule::Cron { expr } => {
-                if expr.trim().is_empty() {
-                    return Err(CronApplicationError::CronExprRequired);
-                }
-                // CLI/tool compatibility allows field-internal spaces; OUP does not.
-                if expr.split_whitespace().count() != 6 {
-                    return Err(CronApplicationError::InvalidCronExpr);
-                }
-                let expr = octos_bus::cron_expression::standard_cron_expression(&expr)
-                    .map_err(|_| CronApplicationError::InvalidCronExpr)?;
-                if !octos_bus::cron_types::is_valid_cron_expression(
-                    &expr,
-                    params.timezone.as_deref(),
-                ) {
-                    return Err(CronApplicationError::InvalidCronExpr);
-                }
-                octos_bus::CronSchedule::Cron { expr }
-            }
+            schedule => timer_schedule(schedule, params.timezone.as_deref(), now_ms)?,
         };
         let mode = match params.mode {
             CronCreateMode::Agent => octos_bus::CronMode::Agent,
@@ -592,12 +687,161 @@ impl CronApplicationService {
             mode,
         };
         let job = service
-            .add_job_with_origin(name, schedule, payload, params.timezone, origin)
-            .map_err(|_| CronApplicationError::CronStoreIo)?;
+            .add_job_with_window(name, schedule, payload, params.timezone, origin, window)
+            .map_err(cron_write_error)?;
         let now_ms = Utc::now().timestamp_millis();
-        Ok(CronJobApplicationResult {
-            job: cap_cron_row(job_json(&job, now_ms)),
+        Ok(serde_json::json!({ "job": cap_cron_row(job_json(&job, now_ms)) }))
+    }
+
+    pub(crate) async fn update(
+        &self,
+        identity: &AuthIdentity,
+        headers: &HeaderMap,
+        params: CronUpdateParams,
+    ) -> Result<serde_json::Value, CronApplicationError> {
+        use CronApplicationError as Error;
+        let profile_id = self.resolve_profile_id(identity, headers, Some(&params.session_id))?;
+        if params
+            .session_id
+            .profile_id()
+            .is_some_and(|scope| scope != profile_id)
+        {
+            return Err(Error::AuthScopeViolation);
+        }
+        let path = cron_path_for(&self.profile_data_dir(&profile_id)?);
+        let patch: CronPatch =
+            serde_json::from_value(params.patch).map_err(|_| Error::InvalidPatch)?;
+        let _mutation = CRON_MUTATION_LOCK.lock().await;
+        if gateway_running(&self.state, &profile_id).await {
+            return Err(Error::GatewayRunning);
+        }
+        let service = mutation_service(&self.state, &profile_id, path);
+        let now_ms = Utc::now().timestamp_millis();
+        let job = tokio::task::spawn_blocking(move || {
+            service.edit_job(&params.job_id, |job| {
+                if job.revision.to_string() != params.expected_revision {
+                    return Err(Error::RevisionConflict);
+                }
+                patch.apply(job, now_ms)
+            })
         })
+        .await
+        .map_err(|error| cron_write_error(error.into()))?
+        .map_err(cron_write_error)?
+        .ok_or(Error::JobNotFound)??;
+        Ok(serde_json::json!({ "job": cap_cron_row(job_json(&job, now_ms)) }))
+    }
+
+    pub(crate) async fn run_now(
+        &self,
+        identity: &AuthIdentity,
+        headers: &HeaderMap,
+        params: CronRunNowParams,
+    ) -> Result<serde_json::Value, CronApplicationError> {
+        use CronApplicationError as Error;
+        let profile = self.resolve_profile_id(identity, headers, Some(&params.session_id))?;
+        if params.request_id.is_empty()
+            || params.request_id.len() > 128
+            || !params
+                .request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        {
+            return Err(Error::InvalidPatch);
+        }
+        let _mutation = CRON_MUTATION_LOCK.lock().await;
+        if gateway_running(&self.state, &profile).await {
+            return Err(Error::GatewayRunning);
+        }
+        let path = cron_path_for(&self.profile_data_dir(&profile)?);
+        let service = mutation_service(&self.state, &profile, path);
+        let caller = match identity {
+            AuthIdentity::Admin => String::new(),
+            AuthIdentity::User { id, .. } => id.clone(),
+        };
+        let job_id = params.job_id;
+        let id = job_id.clone();
+        let run_id =
+            tokio::task::spawn_blocking(move || service.run_now(&id, caller, params.request_id))
+                .await
+                .map_err(|error| cron_write_error(error.into()))?
+                .map_err(|error| match error {
+                    CronRunNowError::MissingJob => Error::JobNotFound,
+                    CronRunNowError::Conflict => Error::RunConflict,
+                    CronRunNowError::Inactive => Error::Inactive,
+                    CronRunNowError::NotificationUnavailable => Error::NotificationUnavailable,
+                    CronRunNowError::Store => Error::CronStoreIo,
+                })?;
+        Ok(serde_json::json!({ "job_id": job_id, "run_id": run_id }))
+    }
+
+    pub(crate) async fn runs(
+        &self,
+        identity: &AuthIdentity,
+        headers: &HeaderMap,
+        params: CronRunsParams,
+    ) -> Result<serde_json::Value, CronApplicationError> {
+        use CronApplicationError as Error;
+        let profile = self.resolve_profile_id(identity, headers, Some(&params.session_id))?;
+        let data_dir = self.profile_data_dir(&profile)?;
+        let path = cron_path_for(&data_dir);
+        let event = super::folder_jobs::is_event_job(&params.job_id);
+        if event {
+            let (id, session) = (params.job_id.clone(), params.session_id);
+            if !super::folder_jobs::event_job(data_dir, &params.job_id, move |store| {
+                Ok(store.contains(&id, Some(&session)))
+            })
+            .await?
+            {
+                return Err(Error::JobNotFound);
+            }
+        }
+        let mut store = read_cron_store(&path)
+            .await
+            .map_err(|_| Error::CronStoreIo)?
+            .unwrap_or_default();
+        if !event && !store.jobs.iter().any(|job| job.id == params.job_id) {
+            return Err(Error::JobNotFound);
+        }
+        let history = if event {
+            &mut store.events
+        } else {
+            &mut store.runs
+        };
+        history.retain(|run| run.job_id == params.job_id);
+        history.sort_unstable_by(|a, b| (b.at_ms, &b.run_id).cmp(&(a.at_ms, &a.run_id)));
+        let start = match params.cursor {
+            Some(cursor) => {
+                history
+                    .iter()
+                    .position(|run| run.run_id == cursor)
+                    .ok_or(Error::InvalidPatch)?
+                    + 1
+            }
+            None => 0,
+        };
+        let limit = params.limit.unwrap_or(20).clamp(1, 100);
+        let mut bytes = 0;
+        let runs = history.iter().skip(start).take(limit).map(|run| {
+            let mut row = serde_json::json!({
+                "run_id": run.run_id, "trigger": if run.event_id.is_some() { "event" } else if run.request.is_some() { "manual" } else { "scheduled" },
+                "at_ms": run.at_ms, "status": run.status,
+            });
+            if let Some(ended) = run.ended_at_ms { row["ended_at_ms"] = ended.into(); }
+            if let Some(reason) = &run.error {
+                row["error"] = reason.chars().take(256).collect::<String>().into();
+            }
+            if let Some(turn) = &run.turn_id { row["turn_id"] = turn.clone().into(); }
+            if !run.artifacts.is_empty() { row["artifacts"] = serde_json::json!(run.artifacts); }
+            if let Some(cost) = run.cost_usd { row["cost_usd"] = cost.into(); }
+            row
+        }).take_while(|row| {
+            bytes += row.to_string().len() + 1;
+            bytes <= CRON_LIST_BYTE_BUDGET
+        }).collect::<Vec<_>>();
+        let stop = start + runs.len();
+        let next = (stop < history.len()).then(|| &history[stop - 1].run_id);
+        Ok(serde_json::json!({ "job_id": params.job_id, "runs": runs, "next_cursor": next }))
     }
 
     pub(crate) async fn delete(
@@ -620,9 +864,13 @@ impl CronApplicationService {
         if gateway_running(&self.state, &profile_id).await {
             return Err(CronApplicationError::GatewayRunning);
         }
-        if job_id.starts_with("folder-") {
+        if super::folder_jobs::is_event_job(job_id) {
             let id = job_id.to_owned();
-            return super::folder_jobs::access(data_dir, move |s| {
+            let service = mutation_service(&self.state, &profile_id, cron_path_for(&data_dir));
+            return super::folder_jobs::event_job(data_dir, job_id, move |s| {
+                if s.contains(&id, Some(&params.session_id)) {
+                    service.remove_event_runs(&id).map_err(cron_write_error)?;
+                }
                 s.delete(&params.session_id, &id)
             })
             .await;
@@ -652,7 +900,7 @@ impl CronApplicationService {
         if gateway_running(&self.state, &profile_id).await {
             return Err(CronApplicationError::GatewayRunning);
         }
-        if job_id.starts_with("folder-") {
+        if super::folder_jobs::is_event_job(job_id) {
             let session = session_id
                 .cloned()
                 .ok_or(CronApplicationError::JobNotFound)?;
@@ -661,7 +909,7 @@ impl CronApplicationService {
             }
             let id = job_id.to_owned();
             let server_runtime = self.state.server_runtime().clone();
-            let job = super::folder_jobs::access(data_dir, move |s| {
+            let job = super::folder_jobs::event_job(data_dir, job_id, move |s| {
                 s.toggle(&server_runtime, &session, &profile_id, &id, enabled)
             })
             .await?;
@@ -704,6 +952,132 @@ fn validate_cron_create_mode(
         }
     }
     Ok(())
+}
+
+fn cron_write_error(error: eyre::Report) -> CronApplicationError {
+    if error.is::<octos_bus::cron_types::CronWindowError>() {
+        return CronApplicationError::InvalidWindow;
+    }
+    tracing::warn!(%error, "cron store update failed");
+    CronApplicationError::CronStoreIo
+}
+
+fn timer_schedule(
+    schedule: CronCreateSchedule,
+    timezone: Option<&str>,
+    now_ms: i64,
+) -> Result<CronSchedule, CronApplicationError> {
+    use CronApplicationError as Error;
+    if timezone.is_some_and(|tz| !octos_bus::cron_types::is_valid_cron_timezone(tz)) {
+        return Err(Error::InvalidTimezone);
+    }
+    match schedule {
+        CronCreateSchedule::Folder { .. }
+        | CronCreateSchedule::Webhook { .. }
+        | CronCreateSchedule::Email { .. } => Err(Error::InvalidPatch),
+        CronCreateSchedule::At { at_ms }
+            if octos_bus::cron_types::is_supported_cron_run_at_ms(at_ms) =>
+        {
+            Ok(CronSchedule::At { at_ms })
+        }
+        CronCreateSchedule::At { .. } => Err(Error::InvalidAtMs),
+        CronCreateSchedule::Every { every_ms } if every_ms <= 0 => {
+            Err(Error::EveryMsMustBePositive)
+        }
+        CronCreateSchedule::Every { every_ms }
+            if octos_bus::cron_types::next_every_run_at_ms(now_ms, every_ms).is_some() =>
+        {
+            Ok(CronSchedule::Every { every_ms })
+        }
+        CronCreateSchedule::Every { .. } => Err(Error::InvalidEveryMs),
+        CronCreateSchedule::Cron { expr } => {
+            if expr.trim().is_empty() {
+                return Err(Error::CronExprRequired);
+            }
+            if expr.split_whitespace().count() != 6 {
+                return Err(Error::InvalidCronExpr);
+            }
+            let expr = octos_bus::cron_expression::standard_cron_expression(&expr)
+                .map_err(|_| Error::InvalidCronExpr)?;
+            if !octos_bus::cron_types::is_valid_cron_expression(&expr, timezone) {
+                return Err(Error::InvalidCronExpr);
+            }
+            Ok(CronSchedule::Cron { expr })
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CronPatch {
+    #[serde(default, deserialize_with = "present")]
+    schedule: Option<CronCreateSchedule>,
+    #[serde(default, deserialize_with = "present")]
+    message: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    timezone: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    starts_at_ms: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "present")]
+    ends_at_ms: Option<Option<i64>>,
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl CronPatch {
+    fn apply(self, job: &mut CronJob, now_ms: i64) -> Result<(), CronApplicationError> {
+        use CronApplicationError as Error;
+        let previous = (
+            job.schedule.clone(),
+            job.timezone.clone(),
+            job.window.clone(),
+        );
+        if let Some(tz) = self.timezone {
+            if tz
+                .as_deref()
+                .is_some_and(|tz| !octos_bus::cron_types::is_valid_cron_timezone(tz))
+            {
+                return Err(Error::InvalidTimezone);
+            }
+            job.timezone = tz;
+        }
+        if let Some(schedule) = self.schedule {
+            job.schedule = timer_schedule(schedule, job.timezone.as_deref(), now_ms)?;
+            if job.schedule != previous.0 {
+                job.delete_after_run = matches!(job.schedule, CronSchedule::At { .. });
+            }
+        }
+        if let Some(message) = self.message {
+            if message.trim().is_empty() {
+                return Err(Error::MessageRequired);
+            }
+            job.payload.message = message;
+        }
+        if let Some(start) = self.starts_at_ms {
+            job.window.starts_at_ms = start;
+        }
+        if let Some(end) = self.ends_at_ms {
+            job.window.ends_at_ms = end;
+        }
+        if job.schedule == previous.0 && job.timezone == previous.1 && job.window == previous.2 {
+            return Ok(());
+        }
+        job.window.validate().map_err(|_| Error::InvalidWindow)?;
+        job.state.delivery_attempts = 0;
+        job.state.delivery_fire_at_ms = None;
+        if job.enabled {
+            if matches!(job.schedule, CronSchedule::At { at_ms } if at_ms <= now_ms) {
+                return Err(Error::InvalidAtMs);
+            }
+            job.compute_first_run(now_ms)
+                .map_err(|_| Error::InvalidWindow)?;
+        } else {
+            job.state.next_run_at_ms = None;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -551,44 +551,45 @@ impl InProcessAgentOrchestrator {
         enqueue_and_persist_continuation(&mut state, request)
     }
 
-    /// Timer fires stay queued in-process when the supervisor store is unavailable.
     pub(crate) fn enqueue_cron_fire_continuation(
         &self,
         target_session: &SessionKey,
         profile_id: &str,
-        job_id: &str,
-        scheduled_fire_at_ms: i64,
-        message: &str,
+        job: &octos_bus::CronJob,
+        run_id: &str,
         late: bool,
-    ) -> MasterContinuationEnqueueOutcome {
+    ) -> std::io::Result<()> {
+        let scheduled = job.state.delivery_fire_at_ms;
+        let job_id = &job.id;
         let request = cron_fire_request(
             target_session,
             profile_id,
             job_id,
-            scheduled_fire_at_ms,
-            message,
+            scheduled.unwrap_or_default(),
+            &job.payload.message,
             late,
-        );
-        enqueue_and_persist_continuation(&mut self.state(), request)
+        )
+        .with_metadata("cron_run_id", run_id.to_owned());
+        let request = if job.state.delivery_from_mailbox {
+            request.with_metadata("cron_mailbox", "true".to_owned())
+        } else {
+            request
+        };
+        let request = match scheduled {
+            Some(ms) => request
+                .with_metadata(CRON_FIRE_META_SCHEDULED_MS, ms.to_string())
+                .with_metadata(
+                    CRON_FIRE_META_TIMEZONE,
+                    job.timezone.as_deref().unwrap_or("UTC"),
+                ),
+            None => request.with_dedupe_key(format!(
+                "external/{CRON_FIRE_EXTERNAL_KIND}/{target_session}/{job_id}/manual/{run_id}"
+            )),
+        };
+        self.persist_cron_continuation(request)
     }
 
-    /// A folder batch records success only once the queue handoff is durable.
-    pub(crate) fn enqueue_folder_fire_continuation(
-        &self,
-        target_session: &SessionKey,
-        profile_id: &str,
-        job_id: &str,
-        scheduled_fire_at_ms: i64,
-        message: &str,
-    ) -> std::io::Result<()> {
-        let request = cron_fire_request(
-            target_session,
-            profile_id,
-            job_id,
-            scheduled_fire_at_ms,
-            message,
-            false,
-        );
+    fn persist_cron_continuation(&self, request: MasterContinuationRequest) -> std::io::Result<()> {
         let mut state = self.state();
         if state.supervisor_store.is_none() {
             return Err(std::io::Error::other("cron continuation store unavailable"));

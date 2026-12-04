@@ -156,6 +156,9 @@ pub(super) async fn raw_skill_action_invoke(
             "skill action skipped a mismatched SessionScope"
         );
     }
+    if record.action.checkpoint_version.is_some() {
+        return background_run_rpc::invoke(state, &session_runtime, record, params.arguments).await;
+    }
     let approval_requester = ui_context.map(|ui_context| {
         Arc::new(UiProtocolApprovalRequester {
             ws: Arc::new(ui_context.ws),
@@ -167,6 +170,7 @@ pub(super) async fn raw_skill_action_invoke(
             session_id: params.session_id.clone(),
             turn_id: TurnId::new(),
             features: ui_context.features,
+            mcp_text: None,
         }) as Arc<dyn octos_agent::ToolApprovalRequester>
     });
     let execution_context = SkillActionExecutionContext {

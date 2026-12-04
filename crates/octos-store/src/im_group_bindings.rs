@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, path::Path};
 use uuid::Uuid;
 
+pub use octos_ui_protocol::im_group_bindings::{Platform, Role};
+
 const ROWS: TableDefinition<&str, &str> = TableDefinition::new("im_group_bindings_v1");
 const EXPIRY: TableDefinition<(i64, &str), ()> = TableDefinition::new("im_group_expiry_v1");
 const MAX_MEMBERS: usize = 64;
@@ -24,13 +26,6 @@ pub struct Workspace {
     pub owner: String,
     pub profile: String,
     pub workspace_id: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Platform {
-    Telegram,
-    Feishu,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -57,13 +52,6 @@ pub struct Group {
 pub struct VerifiedGroup {
     pub group: Group,
     pub label: String,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    View,
-    Dispatch,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -186,6 +174,64 @@ impl GroupBindings {
             load(&table, &workspace_key(workspace)?)?.unwrap_or_default();
         state.pairings.retain(|pair| pair.expires_at > now);
         Ok(state)
+    }
+
+    pub fn set_destination(
+        &self,
+        workspace: &Workspace,
+        request_id: &str,
+        target: &Target,
+    ) -> Result<Result<(Destination, bool), Rejection>> {
+        let tx = self.0.begin_read()?;
+        let table = tx.open_table(ROWS)?;
+        let request_key = key("request", &(workspace, request_id))?;
+        if let Some(previous) = load::<RecordedRequest>(&table, &request_key)? {
+            return Ok(match previous.mutation {
+                Mutation::Set {
+                    target: original,
+                    destination,
+                    ..
+                } if original == *target => Ok((destination, true)),
+                _ => Err(Rejection::Conflict),
+            });
+        }
+        let state: WorkspaceBindings =
+            load(&table, &workspace_key(workspace)?)?.unwrap_or_default();
+        let destination = match target {
+            Target::Pairing(id) => state
+                .pairings
+                .into_iter()
+                .find(|p| p.id == *id)
+                .map(|p| p.destination),
+            Target::Binding(id) => state
+                .bindings
+                .into_iter()
+                .find(|b| b.id == *id)
+                .map(|b| b.destination),
+        };
+        Ok(destination
+            .map(|destination| (destination, false))
+            .ok_or(Rejection::NotFound))
+    }
+
+    pub fn repeated_pairing(
+        &self,
+        workspace: &Workspace,
+        request_id: &str,
+        destination_id: &str,
+    ) -> Result<Result<Option<AppliedChange>, Rejection>> {
+        let tx = self.0.begin_read()?;
+        let table = tx.open_table(ROWS)?;
+        let request_key = key("request", &(workspace, request_id))?;
+        Ok(match load::<RecordedRequest>(&table, &request_key)? {
+            Some(previous) => match previous.mutation {
+                Mutation::Pair(destination) if destination.id == destination_id => {
+                    Ok(Some(previous.result))
+                }
+                _ => Err(Rejection::Conflict),
+            },
+            None => Ok(None),
+        })
     }
 
     pub fn mutate(
@@ -361,23 +407,6 @@ impl GroupBindings {
             })
         })
     }
-
-    /// Recheck immediately before handing a claim to the turn runner. The
-    /// service must serialize this handoff with changes to the same binding.
-    pub fn active_claim(&self, group: &Group, claim: &Claim) -> Result<Option<Binding>> {
-        let tx = self.0.begin_read()?;
-        let table = tx.open_table(ROWS)?;
-        let event = key("event", &(group, claim.message_id.as_str()))?;
-        if load::<Option<Claim>>(&table, &event)?.flatten().as_ref() != Some(claim) {
-            return Ok(None);
-        }
-        Ok(find_binding(&table, group)?.filter(|binding| {
-            binding.id == claim.binding_id
-                && binding.revision == claim.revision
-                && binding.members.get(&claim.sender_id) == Some(&Role::Dispatch)
-        }))
-    }
-
     fn write<T>(
         &self,
         f: impl FnOnce(&mut Table<'_, &str, &str>, &mut Table<'_, (i64, &str), ()>) -> Result<T>,

@@ -203,11 +203,10 @@ impl Tool for ReadTaskOutputTool {
         let task = match self.supervisor.get_task(&input.task_handle) {
             Some(t) => t,
             None => {
-                return Ok(ToolResult {
-                    output: format!("task_handle '{}' not found", input.task_handle),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "task_handle '{}' not found",
+                    input.task_handle
+                )));
             }
         };
 
@@ -215,14 +214,10 @@ impl Tool for ReadTaskOutputTool {
         // session's task output even if it guesses a `task_handle`.
         if let Some(ref owner) = task.session_key {
             if owner != &self.session_key {
-                return Ok(ToolResult {
-                    output: format!(
-                        "task_handle '{}' belongs to a different session",
-                        input.task_handle
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "task_handle '{}' belongs to a different session",
+                    input.task_handle
+                )));
             }
         }
 
@@ -261,11 +256,7 @@ impl Tool for ReadTaskOutputTool {
         };
 
         let trimmed = truncate_to_cap(body);
-        Ok(ToolResult {
-            output: trimmed,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(trimmed))
     }
 }
 

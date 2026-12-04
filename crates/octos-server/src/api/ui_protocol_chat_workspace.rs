@@ -7,6 +7,95 @@
 use crate::runtime::chat_workspace::{self, ChatWorkspace};
 use octos_ui_protocol::ui_protocol::{ChatCreateParams, ChatCreateResult, SessionListResult};
 
+const SAMPLE_PREPARE: &str = "session/sample/prepare";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SamplePrepareParams {
+    profile_id: Option<String>,
+    work_mode: WorkMode,
+    files: std::collections::BTreeMap<String, String>,
+}
+
+fn sample_prepare_available(state: &AppState, features: ConnectionUiFeatures) -> bool {
+    local_solo_danger_allowed(state)
+        && state.host_managed.is_none()
+        && !features.stdio_transport
+        && features.auxiliary_rest_to_ws_v1
+        && features.session_work_mode_v1
+        && features.session_chat_workspace_v1
+        && !crate::runtime::host_scope::active()
+}
+
+async fn prepare_sample_workspace(
+    state: &AppState,
+    request: &RpcRequest<Value>,
+    connection_profile_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    const FILES: [&str; 6] = [
+        "invoice.txt", "expenses.csv", "meeting.md", "ledger/README.md",
+        "ledger/ledger.py", "ledger/report.py",
+    ];
+    let SamplePrepareParams { profile_id, work_mode, files } = parse_raw_params(request)?;
+    if files.len() != FILES.len()
+        || FILES.iter().any(|name| files.get(*name).is_none_or(|text| text.len() > 8192))
+    {
+        return Err(RpcError::invalid_params("expected the six sample files, at most 8 KiB each"));
+    }
+    let profile_id = match (connection_profile_id, profile_id) {
+        (Some(bound), Some(requested)) if bound != requested => {
+            return Err(authenticated_scope_mismatch_error(
+                "profile_id is outside the authenticated profile", bound, Some(&requested),
+            ));
+        }
+        (Some(bound), _) => bound.to_owned(),
+        (None, Some(requested)) => requested,
+        (None, None) => state.profile_store.as_ref().and_then(|store| store.default_profile())
+            .or_else(|| state.profiles.contains_key(MAIN_PROFILE_ID).then(|| MAIN_PROFILE_ID.to_owned()))
+            .ok_or_else(|| RpcError::invalid_params("select a configured profile before opening a sample"))?,
+    };
+    let data_dir = if let Some(runtime) = resolve_session_profile_runtime(state, Some(&profile_id)) {
+        runtime.data_dir.clone()
+    } else {
+        let store = state.profile_store.as_ref().ok_or_else(|| profile_unresolved_error(&profile_id))?;
+        let profile = store.get(&profile_id)
+            .map_err(|error| runtime_unavailable_error(format!("could not read profile: {error}")))?
+            .ok_or_else(|| profile_unresolved_error(&profile_id))?;
+        let profile = store.resolve_runtime_profile(&profile);
+        if profile.parent_id.is_some() || !profile.config.has_llm_selection() {
+            return Err(RpcError::invalid_params("finish profile setup before opening a sample"));
+        }
+        store.resolve_data_dir(&profile)
+    };
+    let lock = chat_workspace::lock_samples().await;
+    let sample_profile = profile_id.clone();
+    let (lock, sample, mut sessions) = tokio::task::spawn_blocking(move || {
+        let sessions = octos_bus::SessionManager::open(&data_dir)?;
+        let sample = chat_workspace::prepare_sample(&data_dir, &sample_profile, work_mode, files)?;
+        Ok::<_, eyre::Report>((lock, sample, sessions))
+    })
+    .await
+    .map_err(|error| runtime_unavailable_error(format!("sample workspace task failed: {error}")))?
+    .map_err(|error| runtime_unavailable_error(format!("sample workspace unavailable: {error}")))?;
+    let _lock = lock;
+    let stored = sessions.ensure_session_record_in_mode(&sample.session_id, Some(work_mode.as_str())).await
+        .map_err(|error| runtime_unavailable_error(format!("could not persist the sample session: {error}")))?;
+    if WorkMode::from_stored(stored.as_deref()) != work_mode {
+        return Err(RpcError::invalid_request("sample session has an unexpected work mode"));
+    }
+    if sessions.get_or_create(&sample.session_id).await.title.is_none() {
+        let title = format!("{} sample workspace", if work_mode == WorkMode::Chat { "Chat" } else { "Code" });
+        sessions.update_title_existing(&sample.session_id, title).await
+            .map_err(|error| runtime_unavailable_error(format!("could not name the sample session: {error}")))?;
+    }
+    Ok(json!(ChatCreateResult {
+        session_id: sample.session_id,
+        profile_id,
+        workspace_root: sample.root.to_string_lossy().into_owned(),
+        work_mode,
+    }))
+}
+
 /// The chat `session_id` is, or an error for a recorded chat whose workspace
 /// is unusable. Chats always carry their profile in the key.
 fn session_chat_workspace(
@@ -39,10 +128,11 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          quoting counts, groups or totals, or use a reproducible calculation on the exact records \
          delivered. If verification is unavailable, refer to the file and omit unverified numbers. \
          Check calculations in notes and comparisons too, including discounts, taxes and rounding. \
-         For comparisons from sources, quote each figure's stated measure and name its source. \
-         If coverage is missing, say it is unspecified without adding a broader label anywhere in \
-         the file or handoff. The publisher identifies the source, not the population. Keep possible \
-         causes, overlap and other interpretations separate from the quotations, labeled as hypotheses. \
+         Quote each source's complete counting sentence in both the file and recap. Even in a \
+         one-sentence recap, keep place, time and eligibility limits next to the number, or omit \
+         that source figure. If no source explicitly explains the gap, report only the arithmetic \
+         difference and that its cause is unknown. Wording alone cannot establish different rules \
+         or scope. \
          When a user confirms the format in a later turn, reopen the original sources before writing. \
          Your previous draft is not a source.\n\n\
          For a file the user wants to forward or share, honor any specified format. ",
@@ -217,6 +307,7 @@ async fn session_chat_create_result(
     if session_id.profile_id() != Some(profile_id.as_str())
         || session_id.channel() != "api"
         || session_id.topic().is_some()
+        || chat_workspace::sample_mode(&session_id).is_some()
     {
         return Err(RpcError::invalid_params(
             "session_id must be an api session key of profile_id, without a topic",
@@ -327,6 +418,7 @@ async fn chat_session_list(
         let mut rows = chat_workspace::list(&data_dir, listed_profile.as_str())
             .into_iter()
             .filter(|chat| chat.profile_id == listed_profile)
+            .filter(|chat| chat_workspace::sample_mode(&chat.session_id) != Some(WorkMode::Code))
             .map(|chat| {
                 let info = listed.iter().find(|row| {
                     row.id == chat.session_id.0
@@ -352,6 +444,7 @@ async fn chat_session_list(
     .await
     .map_err(|error| runtime_unavailable_error(format!("chat listing task failed: {error}")))?;
     Ok(json!(SessionListResult {
+        fork_origins_complete: false,
         sessions: json!(sessions),
         profile_id: Some(profile_id),
         work_mode: Some(WorkMode::Chat),

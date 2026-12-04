@@ -5777,7 +5777,6 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
- "serde_norway",
  "serenity",
  "sha2 0.10.9",
  "subtle",
@@ -5795,12 +5794,14 @@ name = "octos-cli"
 version = "2.1.0"
 dependencies = [
  "argon2",
+ "async-imap",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "cap-primitives",
  "chacha20poly1305",
  "chrono",
+ "chrono-tz",
  "clap",
  "clap_complete",
  "color-eyre",
@@ -5812,6 +5813,7 @@ dependencies = [
  "fs2",
  "futures",
  "getrandom 0.2.17",
+ "hmac 0.12.1",
  "hyper-util",
  "iana-time-zone",
  "image",
@@ -5831,11 +5833,9 @@ dependencies = [
  "octos-memory",
  "octos-plugin",
  "octos-runtime-support",
- "octos-sandbox",
  "octos-server",
  "octos-services",
  "octos-store",
- "octos-swarm",
  "octos-ui-protocol",
  "octos-workflows",
  "office",
@@ -5848,7 +5848,6 @@ dependencies = [
  "reqwest 0.12.28",
  "rmcp",
  "rpassword",
- "rust-embed",
  "rustix",
  "rustls",
  "rustls-native-certs",
@@ -5863,6 +5862,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "toml",
@@ -6113,12 +6113,14 @@ name = "octos-server"
 version = "2.1.0"
 dependencies = [
  "argon2",
+ "async-imap",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "cap-primitives",
  "chacha20poly1305",
  "chrono",
+ "chrono-tz",
  "colored 2.2.0",
  "dirs",
  "dunce",
@@ -6127,6 +6129,7 @@ dependencies = [
  "fs2",
  "futures",
  "getrandom 0.2.17",
+ "hmac 0.12.1",
  "hyper-util",
  "iana-time-zone",
  "image",
@@ -6149,7 +6152,6 @@ dependencies = [
  "octos-sandbox",
  "octos-services",
  "octos-store",
- "octos-swarm",
  "octos-ui-protocol",
  "octos-workflows",
  "office",
@@ -6162,7 +6164,6 @@ dependencies = [
  "reqwest 0.12.28",
  "rmcp",
  "rusqlite",
- "rust-embed",
  "rustix",
  "rustls",
  "rustls-native-certs",
@@ -6176,6 +6177,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "toml",
@@ -6208,6 +6210,7 @@ dependencies = [
  "octos-memory",
  "octos-plugin",
  "octos-runtime-support",
+ "octos-store",
  "regex",
  "reqwest 0.12.28",
  "rustix",
@@ -6233,6 +6236,7 @@ dependencies = [
  "chrono",
  "constant_time_eq 0.3.1",
  "eyre",
+ "fs2",
  "getrandom 0.2.17",
  "octos-core",
  "octos-ui-protocol",
@@ -6244,22 +6248,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
-]
-
-[[package]]
-name = "octos-swarm"
-version = "2.1.0"
-dependencies = [
- "async-trait",
- "eyre",
- "metrics",
- "octos-agent",
- "redb",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -7612,40 +7600,6 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec 1.15.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "sqlite-wasm-rs",
-]
-
-[[package]]
-name = "rust-embed"
-version = "8.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04113cb9355a377d83f06ef1f0a45b8ab8cd7d8b1288160717d66df5c7988d27"
-dependencies = [
- "rust-embed-impl",
- "rust-embed-utils",
- "walkdir",
-]
-
-[[package]]
-name = "rust-embed-impl"
-version = "8.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da0902e4c7c8e997159ab384e6d0fc91c221375f6894346ae107f47dd0f3ccaa"
-dependencies = [
- "proc-macro2",
- "quote",
- "rust-embed-utils",
- "syn 2.0.114",
- "walkdir",
-]
-
-[[package]]
-name = "rust-embed-utils"
-version = "8.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5bcdef0be6fe7f6fa333b1073c949729274b05f123a0ad7efcb8efd878e5c3b1"
-dependencies = [
- "sha2 0.10.9",
- "walkdir",
 ]
 
 [[package]]

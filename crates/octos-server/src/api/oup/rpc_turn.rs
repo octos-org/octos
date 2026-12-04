@@ -1355,6 +1355,17 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
         if start_rx.await.is_err() {
             return;
         }
+        let cron_admission =
+            notification_rpc::start_cron_run(&state_for_turn, &params, &continuation);
+        if cron_admission != Some(true) {
+            *turn_state_for_task.lock().await = TurnState::Terminal(TerminalReason::Completed);
+            if cron_admission.is_none() {
+                default_agent_orchestrator().reinsert_peer_continuation(continuation);
+            } else {
+                default_agent_orchestrator().mark_continuation_completed(&continuation, None);
+            }
+            return;
+        }
         let _notification_watch = notification_rpc::watch_continuation(
             &ws_for_turn,
             &state_for_turn,
@@ -1441,6 +1452,7 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
             prompt,
             None,
             routed_profile_id,
+            None,
             turn_state_for_task,
             interrupt_rx,
             Some(steer_buffer_for_turn),
@@ -1488,6 +1500,7 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
                 .metadata
                 .get(crate::autonomy::agent_orchestrator::PEER_SEND_INPUT_META_INPUTS)
                 .cloned(),
+            continuation.metadata.contains_key("cron_mailbox"),
         )
         .await;
         // #436 P1 #2 — keep an undelivered peer injection durable; every other
@@ -2885,31 +2898,8 @@ pub(super) fn resolve_sharing_context_turn_origin(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_approval_respond(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    contracts: &Arc<UiProtocolContractStores>,
-    connection_profile_id: Option<&str>,
-    external_owner: Option<ConnectionId>,
-    id: String,
-    params: octos_ui_protocol::ui_protocol::ApprovalRespondParams,
-) {
-    match SessionTurnService::new(state, ledger)
-        .respond_approval(ws, contracts, connection_profile_id, external_owner, params)
-        .await
-    {
-        Ok(mut responded) => {
-            let _ = send_rpc_result(ws, id, std::mem::take(&mut responded.result));
-            responded.audit(state, contracts).await;
-        }
-        Err(refused) => refused.send(ws, id),
-    }
-}
-
 /// UPCR-2026-023 `user_question/respond` handler. Mirrors
-/// [`handle_approval_respond`]: validate session scope, resolve the pending
+/// [`SessionTurnService::handle_approval_respond`]: validate session scope, resolve the pending
 /// question's oneshot (typed `user_question_unknown` / `user_question_stale`
 /// on miss), and return the ack result.
 pub(super) async fn handle_user_question_respond(

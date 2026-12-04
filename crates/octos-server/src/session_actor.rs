@@ -4,6 +4,8 @@
 //! `set_context()` race condition where shared tools could route messages
 //! to the wrong chat.
 
+mod spend;
+pub use spend::GatewaySpend;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -3150,6 +3152,7 @@ pub struct ActorFactory {
     pub data_dir: std::path::PathBuf,
     /// Durable per-profile usage ledger for completed LLM runs.
     pub usage_ledger: Option<Arc<PersistentUsageLedger>>,
+    pub spend: Option<Arc<GatewaySpend>>,
     pub out_tx: mpsc::Sender<OutboundMessage>,
     pub spawn_inbound_tx: mpsc::Sender<InboundMessage>,
     pub cron_service: Option<Arc<octos_bus::CronService>>,
@@ -4462,6 +4465,7 @@ impl ActorFactory {
             user_status_config,
             data_dir: self.data_dir.clone(),
             usage_ledger: self.usage_ledger.clone(),
+            spend: self.spend.clone(),
             session_usage,
             max_history: self.max_history.clone(),
             idle_timeout: self.idle_timeout,
@@ -4807,32 +4811,9 @@ pub(crate) fn format_failover_push(event: &FailoverEvent) -> String {
     )
 }
 
-fn master_continuation_reason_name(reason: &MasterContinuationReason) -> &str {
-    match reason {
-        MasterContinuationReason::ChildCompleted => "child_completed",
-        MasterContinuationReason::ScatterJoinComplete => "scatter_join_complete",
-        MasterContinuationReason::LoopFire => "loop_fire",
-        MasterContinuationReason::GoalContinue => "goal_continue",
-        MasterContinuationReason::GoalWrapUp => "goal_wrap_up",
-        MasterContinuationReason::External(_) => "external",
-    }
-}
-
-/// Canonicalized (codex HIGH): delegate to the single renderer in
-/// [`crate::autonomy::agent_orchestrator::master_continuation_prompt`] so both
-/// continuation-render paths — the AppUI / WS path and this SessionActor
-/// gateway path — emit byte-identical prompts.
-///
-/// This SessionActor copy had drifted from the canonical renderer: its
-/// `GoalContinue` arm lacked the richer goal steering (Fidelity / Completion
-/// audit / tangent-pollution guard) AND rendered the raw, unescaped objective
-/// through the generic metadata list — an objective-injection gap the
-/// canonical renderer closes by escaping and fencing the objective and
-/// dropping it from the raw metadata. Forwarding eliminates the drift and
-/// prevents it from recurring (the two renderers can no longer diverge).
-fn master_continuation_prompt(continuation: &QueuedMasterContinuation) -> String {
-    crate::autonomy::agent_orchestrator::master_continuation_prompt(continuation)
-}
+use crate::autonomy::agent_orchestrator::{
+    master_continuation_prompt, master_continuation_reason_name,
+};
 
 // ── SessionActor ────────────────────────────────────────────────────────────
 
@@ -4877,6 +4858,7 @@ struct SessionActor {
     /// Durable per-profile usage ledger. `None` only in tests or if startup
     /// deliberately omitted usage accounting.
     usage_ledger: Option<Arc<PersistentUsageLedger>>,
+    spend: Option<Arc<GatewaySpend>>,
     /// Session-cumulative usage base shared with the agent (see the
     /// `octos_agent::session_usage` module docs). Seeded from
     /// `usage_ledger` at run() start so it survives the runtime-cache
@@ -7981,6 +7963,7 @@ impl SessionActor {
         // this stamp the gateway's failover surfacing would never fire.
         let router_session_id = self.session_key.to_string();
         let router_turn_id = client_message_id.clone();
+        let billing = self.spend_for_turn(&inbound);
         // RFC-3 (#1292): resolve the session's topic to a capability
         // lane (slides/code/research/etc. → InstructionStrong /
         // CodeCapable / etc.) and pass it to the AdaptiveRouter via
@@ -8013,7 +7996,8 @@ impl SessionActor {
                 },
                 octos_llm::with_lane_context(
                     lane_ctx,
-                    tokio::time::timeout(
+                    crate::runtime::model_spend::run_with_timeout(
+                        billing,
                         session_timeout,
                         agent.process_message_tracked_with_attachments(
                             &content,
@@ -8517,6 +8501,7 @@ impl SessionActor {
         let user_workspace = self.user_workspace.clone();
         let data_dir = self.data_dir.clone();
         let overflow_client_message_id = inbound_client_message_id(msg);
+        let billing = self.spend_for_turn(msg);
         // codex #1632 P2: overflow runs consume real tokens but never
         // reached `record_usage_event` (they run detached from the actor),
         // so both the live session-usage base and the durable ledger
@@ -8656,7 +8641,8 @@ impl SessionActor {
                             session_id: Some(router_ctx_session),
                             turn_id: router_ctx_turn,
                         },
-                        tokio::time::timeout(
+                        crate::runtime::model_spend::run_with_timeout(
+                            billing,
                             session_timeout,
                             agent.process_message_tracked(&content, &history, vec![], &tracker),
                         ),
@@ -9113,7 +9099,8 @@ impl SessionActor {
                 session_id: Some(self.session_key.to_string()),
                 turn_id: client_message_id.clone(),
             },
-            tokio::time::timeout(
+            crate::runtime::model_spend::run_with_timeout(
+                self.spend_for_turn(&inbound),
                 self.session_timeout,
                 self.agent.process_message_tracked_with_attachments(
                     &inbound.content,

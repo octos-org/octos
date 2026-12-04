@@ -1,6 +1,6 @@
 # UPCR-2026-R94F8B0DC — Durable background runs and delivery
 
-Status: proposed
+Status: accepted
 Task: N174 / T-1025 / octos#3456
 
 ## Existing boundaries

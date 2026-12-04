@@ -179,6 +179,11 @@ pub(super) async fn handle_session_open_with_mode(
     session_create: bool,
 ) -> bool {
     normalize_session_open_params_topic(&mut params);
+    let _sample_lock = if chat_workspace::sample_mode(&params.session_id).is_some() {
+        Some(chat_workspace::lock_samples().await)
+    } else {
+        None
+    };
     let topic_scope = params.topic.clone();
 
     // Subscribe to the live ledger broadcast BEFORE the replay query so any
@@ -346,6 +351,10 @@ pub(super) async fn handle_session_open_with_mode(
     if ws.is_external() {
         filter_capabilities_for_host_managed_external(&mut outcome.result.opened.capabilities);
     }
+    let spend_profile = pinned_profile_id
+        .map(str::to_owned)
+        .or_else(|| outcome.result.opened.active_profile_id.clone());
+    let opened_ref = outcome.result.session_ref.clone();
     let result = match serde_json::to_value(outcome.result) {
         Ok(result) => result,
         Err(error) => {
@@ -391,6 +400,14 @@ pub(super) async fn handle_session_open_with_mode(
         }
         let _ = send_ledger_event_durable(ws, ledger, event_for_wire);
     }
+    spend_rpc::replay(
+        ws,
+        state,
+        ledger,
+        &session_id_for_subscribe,
+        spend_profile.as_deref(),
+    )
+    .await;
     for event in outcome.pending_approvals {
         let _ = send_ledger_event_durable(
             ws,
@@ -474,6 +491,8 @@ pub(super) async fn handle_session_open_with_mode(
         ws.clone(),
         ledger_for_forwarder,
         session_id,
+        opened_ref,
+        outcome.workspace,
         baseline_seq,
         ws.connection_id,
         features,
@@ -1051,6 +1070,8 @@ pub(super) async fn spawn_live_forwarder(
     ws: WsConnection,
     ledger: Arc<UiProtocolLedger>,
     session_id: SessionKey,
+    opened_ref: Option<String>,
+    opened_workspace: Option<SessionWorkspaceBinding>,
     baseline_seq: u64,
     self_connection_id: ConnectionId,
     features: ConnectionUiFeatures,
@@ -1096,7 +1117,7 @@ pub(super) async fn spawn_live_forwarder(
     let session_for_log = session_id.clone();
     // Registered before the pump can run and owned by its task, so the entry
     // lasts exactly as long as the forwarder (finished or aborted).
-    let registration = ws.register_live_forwarder(&session_id);
+    let registration = ws.register_live_forwarder(&session_id, opened_ref, opened_workspace);
     let task = tokio::spawn(async move {
         let _registration = registration;
         let _permit = permit;
@@ -1493,6 +1514,7 @@ pub(super) fn live_event_passes_capability_filter(
 
 #[derive(Debug)]
 pub(super) struct SessionOpenOutcome {
+    pub(super) workspace: Option<SessionWorkspaceBinding>,
     pub(super) result: SessionOpenResult,
     pub(super) replay: Vec<LedgeredUiProtocolEvent>,
     pub(super) pending_approvals: Vec<ApprovalRequestedEvent>,
@@ -1587,6 +1609,11 @@ pub(super) async fn open_session_result_with_mode(
         None
     };
     normalize_session_open_params_topic(&mut params);
+    let _sample_lock = if chat_workspace::sample_mode(&params.session_id).is_some() {
+        Some(chat_workspace::lock_samples().await)
+    } else {
+        None
+    };
     let topic_scope = params.topic.clone();
     let active_profile_id = validate_session_scope(
         state.server_runtime(),
@@ -1825,7 +1852,7 @@ pub(super) async fn open_session_result_with_mode(
             &ledger_profile_id,
             params.session_id.clone(),
             root.clone(),
-            effective_runtime_hint,
+            effective_runtime_hint.clone(),
         );
     }
     // #436 — record a `peer-<slug>` session's wire key so `peer_send_input`
@@ -1980,6 +2007,12 @@ pub(super) async fn open_session_result_with_mode(
     // The cached SessionRuntime's `workspace_root` is the source of truth
     // for the wire response when present. Fall back to the legacy lookup
     // when no SessionRuntime was materialized (no profile registered).
+    let workspace = effective_workspace_root
+        .as_ref()
+        .map(|root| SessionWorkspaceBinding {
+            root: root.clone(),
+            runtime_hint: effective_runtime_hint,
+        });
     let workspace_root = effective_workspace_root.or_else(|| {
         session_workspace_root_for_profile(
             state.server_runtime(),
@@ -2100,6 +2133,7 @@ pub(super) async fn open_session_result_with_mode(
         None
     };
     Ok(SessionOpenOutcome {
+        workspace,
         result,
         replay,
         pending_approvals,

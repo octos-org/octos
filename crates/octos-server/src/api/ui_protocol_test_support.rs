@@ -1,11 +1,10 @@
 use super::*;
 use serde_json::Value;
 
-pub(crate) async fn make_m11e_profile_with_llm_and_sandbox(
+async fn make_m11e_profile_with_llm(
     profile_id: &str,
     data_dir: &std::path::Path,
     llm: Arc<dyn octos_llm::LlmProvider>,
-    sandbox: octos_agent::SandboxConfig,
 ) -> Arc<crate::runtime::ProfileRuntime> {
     std::fs::create_dir_all(data_dir).expect("profile data dir");
     // These fixtures model profiles that existed at server startup, so they
@@ -32,6 +31,7 @@ pub(crate) async fn make_m11e_profile_with_llm_and_sandbox(
             .await
             .expect("tool config store"),
     );
+    let sandbox = octos_agent::SandboxConfig::default();
     let base_tools = Arc::new(octos_agent::ToolRegistry::with_builtins_and_sandbox(
         data_dir,
         octos_agent::create_sandbox(&sandbox),
@@ -115,24 +115,6 @@ pub(crate) async fn make_m11e_profile_with_llm_and_sandbox(
     })
 }
 
-pub(crate) async fn state_with_profile_llm(
-    data_dir: &std::path::Path,
-    profile_id: &str,
-    llm: Arc<dyn octos_llm::LlmProvider>,
-) -> (
-    Arc<AppState>,
-    Arc<crate::runtime::ProfileRuntime>,
-    crate::runtime::chat_workspace::HiddenFixtureCleanup,
-) {
-    state_with_profile_llm_and_sandbox(
-        data_dir,
-        profile_id,
-        llm,
-        octos_agent::SandboxConfig::default(),
-    )
-    .await
-}
-
 /// The profile the chat workspace tests run as.
 pub(crate) const CHAT_PROFILE: &str = "t0596";
 
@@ -159,25 +141,25 @@ pub(crate) async fn delete_session_as_admin(
     state: &Arc<AppState>,
     id: &SessionKey,
 ) -> axum::http::StatusCode {
-    let response = crate::api::handlers::delete_session(
-        State(Arc::clone(state)),
-        HeaderMap::new(),
-        Some(axum::Extension(crate::api::router::AuthIdentity::Admin)),
-        axum::extract::Path(id.to_string()),
+    crate::api::handlers::delete_session(
+        state,
+        &HeaderMap::new(),
+        Some(&AuthIdentity::Admin),
+        &id.0,
+        None,
     )
-    .await;
-    response.status()
+    .await
+    .status()
 }
 
 /// Bootstrapping a profile runtime registers its chats root in the
 /// process-global hidden-folder set. The returned cleanup handle removes
 /// those registrations when it drops — bind it (e.g. `_hidden`) so it
 /// outlives the test's tempdir usage but not the tempdir itself (T-0700).
-pub(crate) async fn state_with_profile_llm_and_sandbox(
+pub(crate) async fn state_with_profile_llm(
     data_dir: &std::path::Path,
     profile_id: &str,
     llm: Arc<dyn octos_llm::LlmProvider>,
-    sandbox: octos_agent::SandboxConfig,
 ) -> (
     Arc<AppState>,
     Arc<crate::runtime::ProfileRuntime>,
@@ -191,8 +173,7 @@ pub(crate) async fn state_with_profile_llm_and_sandbox(
     ));
 
     let profile_data_dir = data_dir.join("profiles").join(profile_id).join("data");
-    let profile_runtime =
-        make_m11e_profile_with_llm_and_sandbox(profile_id, &profile_data_dir, llm, sandbox).await;
+    let profile_runtime = make_m11e_profile_with_llm(profile_id, &profile_data_dir, llm).await;
 
     let mut profiles = HashMap::new();
     profiles.insert(profile_id.to_string(), profile_runtime.clone());

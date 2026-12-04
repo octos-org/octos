@@ -2316,15 +2316,11 @@ impl Tool for PluginTool {
                 risk = ?self.tool_def.risk,
                 "plugin tool requires approval but approval_policy is never — denied"
             );
-            return Ok(ToolResult {
-                output: format!(
-                    "Plugin tool '{}' requires approval (manifest risk={:?}) but approval_policy is never: denied without prompting.",
-                    self.tool_def.name,
-                    self.tool_def.risk.as_deref().unwrap_or("unspecified")
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Plugin tool '{}' requires approval (manifest risk={:?}) but approval_policy is never: denied without prompting.",
+                self.tool_def.name,
+                self.tool_def.risk.as_deref().unwrap_or("unspecified")
+            )));
         } else if risk_gate.requires_approval() {
             let requester = TOOL_APPROVAL_CTX.try_with(Clone::clone).ok();
             let Some(requester) = requester else {
@@ -2334,15 +2330,11 @@ impl Tool for PluginTool {
                     risk = ?self.tool_def.risk,
                     "plugin tool requires approval but no interactive approval bridge is in scope — denied"
                 );
-                return Ok(ToolResult {
-                    output: format!(
-                        "Plugin tool '{}' requires approval (manifest risk={:?}) and was denied: no interactive approval bridge available.",
-                        self.tool_def.name,
-                        self.tool_def.risk.as_deref().unwrap_or("unspecified")
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Plugin tool '{}' requires approval (manifest risk={:?}) and was denied: no interactive approval bridge available.",
+                    self.tool_def.name,
+                    self.tool_def.risk.as_deref().unwrap_or("unspecified")
+                )));
             };
 
             let tool_id = TOOL_CTX
@@ -2399,14 +2391,10 @@ impl Tool for PluginTool {
                     tool = %self.tool_def.name,
                     "plugin tool denied by interactive approval"
                 );
-                return Ok(ToolResult {
-                    output: format!(
-                        "Plugin tool '{}' denied by user approval.",
-                        self.tool_def.name
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Plugin tool '{}' denied by user approval.",
+                    self.tool_def.name
+                )));
             }
         }
 
@@ -2618,11 +2606,7 @@ impl Tool for PluginTool {
                     error = %message,
                     "plugin arg rewrite rejected unsafe path; refusing to spawn"
                 );
-                return Ok(ToolResult {
-                    output: message,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(message));
             }
         };
 
@@ -2995,11 +2979,9 @@ impl Tool for PluginTool {
                         error = %reason,
                         "rejecting spawn_only result: malformed named_outputs"
                     );
-                    return Ok(ToolResult {
-                        output: format!("plugin emitted malformed named_outputs: {reason}"),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "plugin emitted malformed named_outputs: {reason}"
+                    )));
                 }
             };
 

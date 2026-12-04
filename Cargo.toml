@@ -24,7 +24,6 @@ members = [
     "crates/platform-skills/voice",
     "crates/octos-plugin",
     "crates/octos-sandbox",
-    "crates/octos-swarm",
     "crates/octos-fleet",
     "crates/octos-fleet-worker",
     "crates/octos-embed-llama",
@@ -57,7 +56,6 @@ octos-store = { path = "crates/octos-store" }
 octos-services = { path = "crates/octos-services" }
 octos-server = { path = "crates/octos-server", default-features = false }
 octos-plugin = { path = "crates/octos-plugin" }
-octos-swarm = { path = "crates/octos-swarm" }
 octos-fleet = { path = "crates/octos-fleet" }
 octos-fleet-worker = { path = "crates/octos-fleet-worker" }
 octos-embed-llama = { path = "crates/octos-embed-llama" }
@@ -183,7 +181,6 @@ mailparse = "0.16"
 # Web API (optional)
 axum = { version = "0.8", features = ["multipart", "ws"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
-rust-embed = "8"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 # Tracing

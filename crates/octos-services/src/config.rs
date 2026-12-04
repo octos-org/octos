@@ -206,9 +206,17 @@ pub struct RefreshKnobs {
     pub pending_confirm_days: u32,
 }
 
+mod model_spend;
+pub use model_spend::{ConfiguredModelPrice, ModelSpendConfig};
+
 /// LLM provider configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limits: Option<ModelSpendConfig>,
+    /// Runtime binding for providers serving this profile, including detached calls.
+    #[serde(skip)]
+    pub spend_profile: Option<(String, std::path::PathBuf)>,
     /// Config version for migration.
     #[serde(default)]
     pub version: Option<u32>,
@@ -2128,11 +2136,6 @@ pub fn resolve_config_file_path(
 }
 
 impl Config {
-    /// Path to the runtime config file under the resolved data dir.
-    pub fn data_dir_config_path(data_dir: &Path) -> PathBuf {
-        data_dir.join("config.json")
-    }
-
     /// Load config from the current project plus the canonical config context.
     ///
     /// This is the preferred entrypoint: it threads the single
