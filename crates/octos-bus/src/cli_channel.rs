@@ -18,10 +18,6 @@ pub struct CliChannel {
 }
 
 impl CliChannel {
-    pub fn new(shutdown: Arc<AtomicBool>) -> Self {
-        Self::with_shutdown_notify(shutdown, Arc::new(Notify::new()))
-    }
-
     pub fn with_shutdown_notify(shutdown: Arc<AtomicBool>, shutdown_notify: Arc<Notify>) -> Self {
         Self {
             shutdown,
