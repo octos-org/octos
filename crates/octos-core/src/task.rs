@@ -43,21 +43,6 @@ impl Task {
             updated_at: now,
         }
     }
-
-    /// Create a subtask of this task.
-    pub fn subtask(&self, kind: TaskKind) -> Self {
-        let now = Utc::now();
-        Self {
-            id: TaskId::new(),
-            parent_id: Some(self.id.clone()),
-            status: TaskStatus::Pending,
-            kind,
-            context: self.context.clone(),
-            result: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
 }
 
 /// Task execution status.
