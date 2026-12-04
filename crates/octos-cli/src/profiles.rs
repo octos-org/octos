@@ -3016,10 +3016,6 @@ pub fn feishu_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
 pub fn profile_webhook_port(profile: &UserProfile) -> Option<Option<u16>> {
     feishu_webhook_port(profile)
 }
-        }
-    }
-    None
-}
 
 /// Get the API channel port from a profile, if one is configured.
 pub fn api_channel_port(profile: &UserProfile) -> Option<u16> {
