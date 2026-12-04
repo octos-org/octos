@@ -2712,6 +2712,7 @@ pub(crate) fn config_from_profile(
         .collect();
 
     Config {
+        spend_profile: None,
         spend_limits: profile.config.spend_limits.clone(),
         provider: primary.and_then(|selection| selection.family_id.clone()),
         model: primary.and_then(|selection| selection.model_id.clone()),

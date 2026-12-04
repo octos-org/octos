@@ -1655,6 +1655,16 @@ Optional result fields from accepted `UPCR-2026-008`:
 The canonical minimal wire shape is preserved: when no diagnostic fields
 apply, the result is `{ "interrupted": <bool> }`.
 
+### `spend/limits/get` and `spend/limits/set`
+
+An authenticated profile owner or administrator can discover both methods under
+`spend.limits.v1`. The target is `{"kind":"profile"}` in the connection's
+profile. Get optionally accepts a `session_ref` for that profile. Set replaces
+both nullable limits using the revision returned by get. A version conflict
+includes the confirmed settings in `error.data.current`. Amounts use integer
+millionths of USD at the deployment's configured model prices.
+See the [spend limits contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R196BC347_PROVIDER_SPEND_LIMITS.md) for the request and balance fields.
+
 ### `approval/respond`
 
 Purpose:

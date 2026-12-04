@@ -1,10 +1,10 @@
-//! Owner-facing recovery and response for durable model-spend approvals.
+//! Owner-facing spend settings and durable model-spend approvals.
 use super::*;
 use octos_core::spend::{ApprovalSpendBalance, ApprovalSpendDetails, ApprovalSpendScope};
 use octos_core::ui_protocol::{ApprovalRespondParams, ApprovalRespondResult, approval_kinds};
 use octos_store::usage_ledger::{
     USAGE_LEDGER_FILE,
-    spend::{SpendApproval, SpendDecision, SpendScope},
+    spend::{ProfileSpendLimits, SpendApproval, SpendDecision, SpendScope, SpendSettingsUpdate},
 };
 
 pub(super) fn accounting(
@@ -14,12 +14,8 @@ pub(super) fn accounting(
     ledger: &Arc<UiProtocolLedger>,
     session: &SessionKey,
     turn: &TurnId,
-) -> Option<Arc<dyn octos_llm::openai::OpenAiBilling>> {
-    let limits = profile
-        .config
-        .spend_limits
-        .as_ref()
-        .filter(|p| p.capped())?;
+) -> Arc<dyn octos_llm::openai::OpenAiBilling> {
+    let limits = profile.config.spend_limits.clone().unwrap_or_default();
     let (state, ws, ledger, wire, id) = (
         state.clone(),
         ws.clone(),
@@ -45,20 +41,20 @@ pub(super) fn accounting(
         }
         Ok(())
     };
-    Some(crate::runtime::model_spend::for_turn(
-        limits,
+    crate::runtime::model_spend::for_turn(
+        &limits,
         &profile.profile_id,
         &profile.data_dir,
         storage_session,
         turn.clone(),
         users,
         move |approval| std::future::ready(announce(approval)),
-    ))
+    )
 }
 
 fn storage(error: impl std::fmt::Display) -> RpcError {
-    tracing::error!(%error, "spend approval storage unavailable");
-    RpcError::internal_error("Spend approval storage is unavailable")
+    tracing::error!(%error, "spend storage unavailable");
+    RpcError::internal_error("Spend storage is unavailable")
 }
 
 /// Resolve the effective owner again on response: a socket can outlive a role
@@ -361,6 +357,181 @@ pub(super) async fn respond(
         .map_err(storage)??;
         crate::runtime::model_spend::DECISIONS.send_replace(());
         Ok(Some(ApprovalRespondResult::accepted(id)))
+    })
+    .await
+    .map_err(storage)?
+}
+
+pub(super) const FEATURE: &str = "spend.limits.v1";
+pub(super) const GET: &str = "spend/limits/get";
+pub(super) const SET: &str = "spend/limits/set";
+
+pub(super) fn advertise(capabilities: &mut UiProtocolCapabilities) {
+    push_capability_feature(&mut capabilities.supported_features, FEATURE);
+    capabilities
+        .supported_methods
+        .extend([GET.to_owned(), SET.to_owned()]);
+}
+
+fn denied() -> RpcError {
+    RpcError::permission_denied("Spend settings require the profile owner or an administrator")
+}
+
+pub(super) fn settings_owner<'a>(
+    ws: &'a WsConnection,
+    state: &AppState,
+    headers: &HeaderMap,
+    opened_profile: Option<&str>,
+) -> Result<(&'a AuthIdentity, String), RpcError> {
+    let identity = ws
+        .notification_identity
+        .as_ref()
+        .filter(|_| ws.server_owns_turns())
+        .ok_or_else(denied)?;
+    let store = state.profile_store.as_ref().ok_or_else(denied)?;
+    let routed = crate::api::handlers::routed_profile_id_from_headers(state, headers);
+    let profile = routed
+        .or_else(|| {
+            authenticated_profile_id(identity)
+                .or(opened_profile)
+                .map(str::to_owned)
+        })
+        .or_else(|| store.default_profile())
+        .unwrap_or_else(|| crate::api::auth_handlers::ADMIN_PROFILE_ID.to_owned());
+    if crate::runtime::host_scope::profile().is_some_and(|host| host != profile)
+        || principal(state, identity, &profile)?.is_none()
+    {
+        return Err(denied());
+    }
+    Ok((identity, profile))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Target {
+    Profile {},
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetParams {
+    #[serde(rename = "target")]
+    _target: Target,
+    session_ref: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetParams {
+    #[serde(rename = "target")]
+    _target: Target,
+    expected_revision: u64,
+    limits: ProfileSpendLimits,
+}
+
+pub(super) async fn settings(
+    ws: &WsConnection,
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    opened_profile: Option<&str>,
+    request: &RpcRequest<Value>,
+) -> Result<Value, RpcError> {
+    let (identity, profile) = settings_owner(ws, state, headers, opened_profile)?;
+    let (session_ref, update) = if request.method == GET {
+        (parse_raw_params::<GetParams>(request)?.session_ref, None)
+    } else {
+        let p: SetParams = parse_raw_params(request)?;
+        if !p.limits.valid() || p.expected_revision > ((1 << 53) - 1) {
+            return Err(RpcError::invalid_params(
+                "Amounts and revisions must be nonnegative JSON safe integers",
+            ));
+        }
+        (None, Some((p.expected_revision, p.limits)))
+    };
+    let session = if let Some(reference) = session_ref {
+        let record =
+            crate::api::workspace_registry::resolve_session_ref(state, Some(&profile), &reference)?;
+        let runtime = Box::pin(ensure_session_profile_runtime(state, Some(&profile)))
+            .await?
+            .ok_or_else(|| RpcError::runtime_not_ready("Session profile is unavailable"))?;
+        let cwd = record
+            .workspace
+            .as_ref()
+            .map(|w| std::path::Path::new(&w.canonical_path));
+        let root = state.session_cache.sessions_root_for_hint(&runtime, cwd);
+        Some(match session_storage_scope(&root, &runtime.data_dir) {
+            Some(scope) => format!("{}\0~cwd-{scope}", record.session_id),
+            None => record.session_id,
+        })
+    } else {
+        None
+    };
+    let (dir, deployment) =
+        if let Some(runtime) = resolve_session_profile_runtime(state, Some(&profile)) {
+            (runtime.data_dir.clone(), None)
+        } else {
+            let store = state.profile_store.as_ref().ok_or_else(denied)?;
+            if profile == crate::api::auth_handlers::ADMIN_PROFILE_ID
+                && matches!(identity, AuthIdentity::Admin)
+            {
+                crate::api::auth_handlers::resolve_my_profile_id(identity, store, state, headers)
+                    .map_err(|_| denied())?;
+            }
+            let row = store
+                .get(&profile)
+                .map_err(storage)?
+                .ok_or_else(|| RpcError::not_found("profile", &profile))?;
+            let limits = store
+                .resolve_runtime_profile(&row)
+                .config
+                .spend_limits
+                .unwrap_or_default();
+            (store.resolve_data_dir(&row), Some(limits))
+        };
+    let identity = identity.clone();
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = PersistentUsageLedger::open_sync(dir).map_err(storage)?;
+        if let Some(limits) = deployment {
+            db.configure_profile_spend(
+                &profile,
+                limits.daily_microusd,
+                limits.per_session_microusd,
+            )
+            .map_err(storage)?;
+        }
+        let confirmed = db
+            .profile_spend_settings(&profile, session.as_deref(), update, || {
+                principal(&state, &identity, &profile)
+                    .map(|v| v.is_some())
+                    .map_err(|e| eyre::eyre!(e.message))
+            })
+            .map_err(|error| {
+                match error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind)
+                {
+                    Some(std::io::ErrorKind::WouldBlock) => RpcError::new(
+                        octos_core::ui_protocol::rpc_error_codes::RESOURCE_CONFLICT,
+                        "Retry after the current unmetered model call finishes",
+                    ),
+                    _ => storage(error),
+                }
+            })?;
+        let (receipt, stale) = match confirmed {
+            SpendSettingsUpdate::Denied => return Err(denied()),
+            SpendSettingsUpdate::Confirmed(receipt) => (receipt, false),
+            SpendSettingsUpdate::Stale(receipt) => (receipt, true),
+        };
+        let rev = receipt.revision;
+        let mut value = serde_json::to_value(receipt).map_err(storage)?;
+        value["target"] = json!({"kind":"profile"});
+        if stale {
+            let mut err = RpcError::version_conflict("spend_limits", &profile, rev.to_string());
+            err.data.get_or_insert_with(|| json!({}))["current"] = value;
+            return Err(err);
+        }
+        Ok(value)
     })
     .await
     .map_err(storage)?

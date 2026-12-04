@@ -2,6 +2,7 @@
 
 mod billing;
 pub use billing::{OpenAiBilling, has_turn_billing, with_turn_billing};
+pub(crate) use billing::{billing_origin, without_turn_billing};
 
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};

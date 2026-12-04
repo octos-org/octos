@@ -1,3 +1,40 @@
+/// MUST be called before the flow replays the session (`session/open` calls
+/// it right after the runtime cache materializes, before
+/// `replay_after_with_head`) so replay and subsequent appends agree.
+fn register_session_ledger_scope(
+    state: &AppState,
+    ledger: &UiProtocolLedger,
+    runtime: &crate::runtime::SessionRuntime,
+) {
+    let scope = session_storage_scope(&runtime.sessions_root, &runtime.profile.data_dir);
+    if let Some(observer) = state.ui_protocol.commit_observer.get() {
+        octos_bus::set_scoped_message_commit_observer(&runtime.sessions_root, observer);
+    }
+    ledger.set_session_scope(&runtime.session_key, scope.clone());
+    // #1666 residue — mirror the SAME cwd scope into the goal/autonomy store so
+    // a goal set in one folder does not leak into a fresh session that reuses
+    // this wire key in another folder. The goal store was keyed by the bare
+    // wire key while #1666 only cwd-scoped the ledger, so the goal chip leaked
+    // across folders (same profile). Keeping the two scope maps in lock-step
+    // (registered at the same site, cleared together when the flag is off) is
+    // what makes the goal store isolate cwds exactly as the transcript already
+    // does. The goal continuation dispatch strips this scope back to the wire
+    // key when it reaches the session runtime / actor.
+    let _ = default_agent_orchestrator().set_goal_scope(&runtime.session_key, scope.clone());
+    // Topic-suffixed sessions also emit ledger events under their BASE key:
+    // the alpha-9 file/visual bridges deliberately strip the `#topic` before
+    // appending so base-bucket subscribers see them (see
+    // `ui_protocol_alpha9_bridge.rs`). Register the base alias with the same
+    // scope so those appends land in the same per-project dir instead of the
+    // unscoped legacy one (codex v2 P2). Same cwd → same scope, so this can
+    // never mis-route a different project's base-key session.
+    let base = runtime.session_key.base_key();
+    if base != runtime.session_key.0 {
+        ledger.set_session_scope(&SessionKey(base.to_owned()), scope.clone());
+        let _ = default_agent_orchestrator().set_goal_scope(&SessionKey(base.to_owned()), scope);
+    }
+}
+
 /// Resolve the canonical `SessionManager` handle for read operations
 /// (hydrate, state, etc.). Closes #919.1: turn persistence writes to
 /// the profile's `SessionRuntime.sessions`, so reads under profile

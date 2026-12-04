@@ -10,6 +10,7 @@ description = "Self-contained support services extracted from octos-cli (persona
 octos-core = { workspace = true }
 octos-agent = { workspace = true }
 octos-memory = { workspace = true }
+octos-store = { workspace = true }
 octos-llm = { workspace = true }
 octos-bus = { workspace = true }
 chrono = { workspace = true }

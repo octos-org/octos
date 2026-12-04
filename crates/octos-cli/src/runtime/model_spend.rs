@@ -177,6 +177,10 @@ impl Drop for PendingAttempt {
 
 #[async_trait::async_trait]
 impl OpenAiBilling for TurnSpend {
+    fn origin(&self) -> Option<(&str, &str)> {
+        Some((&self.profile, &self.session.0))
+    }
+
     async fn reserve(&self, endpoint: &reqwest::Url, body: &[u8]) -> Result<String> {
         ensure!(
             !self.denied.load(Ordering::Acquire),

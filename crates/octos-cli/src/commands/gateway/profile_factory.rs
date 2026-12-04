@@ -804,6 +804,7 @@ impl ProfileActorFactoryBuilder {
             self.host_memory.as_ref(),
         );
         let profile_data_dir = self.profile_store.resolve_data_dir(&effective_profile);
+        profile_config.spend_profile = Some((profile_id.to_owned(), profile_data_dir.clone()));
         let (llm, provider_name, adaptive_router, llm_strong) =
             build_llm_stack(&profile_config, self.no_retry, &profile_data_dir)?;
         let llm_for_compaction = llm.clone();
