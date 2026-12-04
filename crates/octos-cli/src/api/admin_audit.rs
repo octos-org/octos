@@ -81,7 +81,7 @@ pub async fn list_audit(
 pub(crate) fn actor_from_identity(identity: Option<&AuthIdentity>) -> String {
     match identity {
         Some(AuthIdentity::Admin) => "admin-token".to_string(),
-        Some(AuthIdentity::User { id, role }) => {
+        Some(AuthIdentity::User { id, role, .. }) => {
             let role = match role {
                 crate::user_store::UserRole::Admin => "admin",
                 crate::user_store::UserRole::User => "user",

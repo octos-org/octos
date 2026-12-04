@@ -955,6 +955,45 @@ impl<'a> SessionTurnService<'a> {
         }
     }
 
+    pub(super) async fn handle_approval_respond(
+        &self,
+        ws: &WsConnection,
+        contracts: &Arc<UiProtocolContractStores>,
+        connection_profile_id: Option<&str>,
+        routed_profile: Option<&str>,
+        id: String,
+        params: octos_core::ui_protocol::ApprovalRespondParams,
+    ) {
+        if contracts
+            .approvals
+            .pending_owner(&params.session_id, &params.approval_id)
+            .is_none()
+        {
+            match spend_rpc::respond(ws, self.state, self.ledger, routed_profile, &params).await {
+                Ok(Some(answer)) => {
+                    let _ = send_rpc_result(ws, id, json!(answer));
+                    return;
+                }
+                Err(error) => {
+                    let _ = send_rpc_error(ws, Some(id), error);
+                    return;
+                }
+                Ok(None) => {}
+            }
+        }
+        let external_owner = ws.is_external().then(|| ws.connection_id());
+        match self
+            .respond_approval(ws, contracts, connection_profile_id, external_owner, params)
+            .await
+        {
+            Ok(mut responded) => {
+                let _ = send_rpc_result(ws, id, std::mem::take(&mut responded.result));
+                responded.audit(self.state, contracts).await;
+            }
+            Err(refused) => refused.send(ws, id),
+        }
+    }
+
     /// Answer an `approval/respond` for `caller`: the decided event is
     /// appended and delivered before the result is returned.
     /// `external_owner` is the caller's connection when it is an external

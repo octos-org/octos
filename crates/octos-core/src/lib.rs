@@ -24,6 +24,7 @@ pub mod resume;
 pub mod secret_redaction;
 pub mod session_scope;
 pub mod snapshot_shares;
+pub mod spend;
 mod task;
 pub mod task_inputs;
 mod types;

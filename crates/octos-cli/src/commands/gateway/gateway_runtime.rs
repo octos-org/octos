@@ -1278,6 +1278,14 @@ impl GatewayRuntime {
             hooks,
             hook_context_template,
             data_dir: data_dir.clone(),
+            spend: crate::session_actor::GatewaySpend::from_config(
+                &config,
+                profile_id.as_deref().unwrap_or(octos_core::MAIN_PROFILE_ID),
+                &usage_ledger,
+                &effective_octos_home,
+                out_tx.clone(),
+            )
+            .await?,
             usage_ledger: Some(usage_ledger.clone()),
             out_tx: out_tx.clone(),
             spawn_inbound_tx,

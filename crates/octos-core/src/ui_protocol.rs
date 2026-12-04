@@ -552,6 +552,7 @@ pub mod approval_kinds {
     /// UPCR-2026-035: a host-routed app tool's call. The host renders the
     /// sheet from `typed_details.host_tool`.
     pub const HOST_TOOL: &str = "host_tool";
+    pub const SPEND: &str = "spend";
 }
 
 pub mod approval_scopes {
@@ -6610,9 +6611,11 @@ pub struct ApprovalHostToolDetails {
 
 /// UPCR-2026-001 typed approval payload. `kind` is intentionally a string
 /// registry so unknown future values can fall back to generic approval text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalTypedDetails {
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend: Option<crate::spend::ApprovalSpendDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<ApprovalCommandDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6648,12 +6651,7 @@ impl ApprovalTypedDetails {
             kind: approval_kinds::COMMAND.to_owned(),
             command: Some(command),
             sandbox,
-            diff: None,
-            filesystem: None,
-            network: None,
-            sandbox_escalation: None,
-            mcp_tool: None,
-            host_tool: None,
+            ..Self::default()
         }
     }
 
@@ -6661,27 +6659,15 @@ impl ApprovalTypedDetails {
     pub fn host_tool(details: ApprovalHostToolDetails) -> Self {
         Self {
             kind: approval_kinds::HOST_TOOL.to_owned(),
-            command: None,
-            sandbox: None,
-            diff: None,
-            filesystem: None,
-            network: None,
-            sandbox_escalation: None,
-            mcp_tool: None,
             host_tool: Some(details),
+            ..Self::default()
         }
     }
     pub fn mcp_tool(details: ApprovalMcpToolDetails) -> Self {
         Self {
             kind: "mcp_tool".into(),
-            command: None,
-            sandbox: None,
-            diff: None,
-            filesystem: None,
-            network: None,
-            sandbox_escalation: None,
-            host_tool: None,
             mcp_tool: Some(details),
+            ..Self::default()
         }
     }
 }

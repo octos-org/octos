@@ -560,6 +560,7 @@ pub fn external_identity() -> AuthIdentity {
     AuthIdentity::User {
         id: MAIN_PROFILE_ID.to_owned(),
         role: UserRole::User,
+        account_created_at: None,
     }
 }
 

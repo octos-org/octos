@@ -40,6 +40,8 @@ mod memory_requests;
 mod notification_rpc;
 #[path = "ui_protocol_session_turn_service.rs"]
 mod session_turn_service;
+#[path = "ui_protocol_spend.rs"]
+mod spend_rpc;
 #[path = "ui_protocol_turn_connection.rs"]
 mod turn_connection;
 #[path = "ui_protocol_persistence.rs"]
@@ -7695,6 +7697,7 @@ pub(crate) async fn ws_handler_for_session_ingress(
         .or_else(|| session_id.profile_id().map(ToOwned::to_owned));
     let auth_identity = connection_profile_id.clone().map(|id| AuthIdentity::User {
         id,
+        account_created_at: None,
         role: UserRole::User,
     });
     let features = ConnectionUiFeatures::from_headers_and_query(&headers, uri.query());
@@ -8325,17 +8328,16 @@ async fn ui_protocol_connection(
                 .await;
             }
             UiCommand::ApprovalRespond(params) => {
-                handle_approval_respond(
-                    &ws,
-                    &state,
-                    &ledger,
-                    &contracts,
-                    connection_profile_id,
-                    connection_is_external.then(|| ws.connection_id()),
-                    id,
-                    params,
-                )
-                .await;
+                SessionTurnService::new(&state, &ledger)
+                    .handle_approval_respond(
+                        &ws,
+                        &contracts,
+                        connection_profile_id,
+                        routed_profile_id,
+                        id,
+                        params,
+                    )
+                    .await;
             }
             UiCommand::ApprovalScopesList(params) => {
                 handle_approval_scopes_list(
@@ -9543,17 +9545,16 @@ where
                 }
                 UiCommand::ApprovalRespond(params) => {
                     // The stdio peer is the process owner, never external.
-                    handle_approval_respond(
-                        &ws,
-                        &state,
-                        &ledger,
-                        &contracts,
-                        connection_profile_id_owned.as_deref(),
-                        None,
-                        id,
-                        params,
-                    )
-                    .await;
+                    SessionTurnService::new(&state, &ledger)
+                        .handle_approval_respond(
+                            &ws,
+                            &contracts,
+                            connection_profile_id_owned.as_deref(),
+                            None,
+                            id,
+                            params,
+                        )
+                        .await;
                 }
                 UiCommand::ApprovalScopesList(params) => {
                     handle_approval_scopes_list(
@@ -23478,6 +23479,9 @@ async fn handle_session_open_with_mode(
     if ws.is_external() {
         filter_capabilities_for_host_managed_external(&mut outcome.result.opened.capabilities);
     }
+    let spend_profile = pinned_profile_id
+        .map(str::to_owned)
+        .or_else(|| outcome.result.opened.active_profile_id.clone());
     let result = match serde_json::to_value(outcome.result) {
         Ok(result) => result,
         Err(error) => {
@@ -23523,6 +23527,14 @@ async fn handle_session_open_with_mode(
         }
         let _ = send_ledger_event_durable(ws, ledger, event_for_wire);
     }
+    spend_rpc::replay(
+        ws,
+        state,
+        ledger,
+        &session_id_for_subscribe,
+        spend_profile.as_deref(),
+    )
+    .await;
     for event in outcome.pending_approvals {
         let _ = send_ledger_event_durable(
             ws,
@@ -30033,31 +30045,8 @@ fn resolve_sharing_context_turn_origin(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_approval_respond(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    contracts: &Arc<UiProtocolContractStores>,
-    connection_profile_id: Option<&str>,
-    external_owner: Option<ConnectionId>,
-    id: String,
-    params: octos_core::ui_protocol::ApprovalRespondParams,
-) {
-    match SessionTurnService::new(state, ledger)
-        .respond_approval(ws, contracts, connection_profile_id, external_owner, params)
-        .await
-    {
-        Ok(mut responded) => {
-            let _ = send_rpc_result(ws, id, std::mem::take(&mut responded.result));
-            responded.audit(state, contracts).await;
-        }
-        Err(refused) => refused.send(ws, id),
-    }
-}
-
 /// UPCR-2026-023 `user_question/respond` handler. Mirrors
-/// [`handle_approval_respond`]: validate session scope, resolve the pending
+/// [`SessionTurnService::handle_approval_respond`]: validate session scope, resolve the pending
 /// question's oneshot (typed `user_question_unknown` / `user_question_stale`
 /// on miss), and return the ack result.
 async fn handle_user_question_respond(
@@ -41054,6 +41043,22 @@ async fn run_standalone_turn(
     };
     let run_provider_task = run_provider.clone();
     let run_model_task = run_model.clone();
+    let billing = spend_rpc::accounting(
+        &session_runtime.profile,
+        &state,
+        &ws,
+        &ledger,
+        &session_id,
+        &turn_id,
+    );
+    let connect_timeout = session_runtime
+        .profile
+        .config
+        .gateway
+        .as_ref()
+        .and_then(|g| g.llm_connect_timeout_secs)
+        .unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS);
+
     // Publish the prompt and child-task handles atomically with dispatch.
     // Connection cleanup holds this registry lock while aborting the turn.
     let registry = active_turns_registry();
@@ -41146,8 +41151,8 @@ async fn run_standalone_turn(
                 router_ctx,
                 octos_llm::with_lane_context(
                     lane_ctx,
-                    octos_agent::tools::TOOL_APPROVAL_CTX
-                        .scope(approval_requester, scoped_message_future),
+                    octos_agent::tools::TOOL_APPROVAL_CTX.scope(approval_requester,
+                        octos_llm::openai::with_turn_billing(billing, connect_timeout, scoped_message_future)),
                 ),
             ),
         )
