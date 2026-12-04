@@ -66,6 +66,7 @@ pub enum CronRunNowError {
     MissingJob,
     Conflict,
     Inactive,
+    NotificationUnavailable,
     Store,
 }
 
@@ -431,6 +432,9 @@ impl CronService {
                 let Some(job) = store.jobs.iter().find(|job| job.id == job_id) else {
                     return (Err(Error::MissingJob), false);
                 };
+                if job.payload.mode == CronMode::Notify {
+                    return (Err(Error::NotificationUnavailable), false);
+                }
                 let request = (caller, request_id);
                 if let Some(run) = store
                     .runs

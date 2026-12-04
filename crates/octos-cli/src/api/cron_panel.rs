@@ -185,6 +185,7 @@ pub(crate) enum CronApplicationError {
     RevisionConflict,
     RunConflict,
     Inactive,
+    NotificationUnavailable,
     GatewayRunning,
     CronStoreIo,
     JobNotFound,
@@ -211,9 +212,11 @@ impl CronApplicationError {
             | Self::InvalidCronExpr
             | Self::InvalidPatch
             | Self::InvalidWindow => StatusCode::BAD_REQUEST,
-            Self::GatewayRunning | Self::RevisionConflict | Self::RunConflict | Self::Inactive => {
-                StatusCode::CONFLICT
-            }
+            Self::GatewayRunning
+            | Self::RevisionConflict
+            | Self::RunConflict
+            | Self::Inactive
+            | Self::NotificationUnavailable => StatusCode::CONFLICT,
         }
     }
 
@@ -256,6 +259,7 @@ impl CronApplicationError {
             Self::RevisionConflict => "cron_revision_conflict",
             Self::RunConflict => "cron_run_conflict",
             Self::Inactive => "cron_job_inactive",
+            Self::NotificationUnavailable => "cron_notification_unavailable",
             Self::GatewayRunning => "gateway_running",
             Self::CronStoreIo => "cron_store_io",
             Self::JobNotFound => "job_not_found",
@@ -645,6 +649,7 @@ impl CronApplicationService {
                     CronRunNowError::MissingJob => Error::JobNotFound,
                     CronRunNowError::Conflict => Error::RunConflict,
                     CronRunNowError::Inactive => Error::Inactive,
+                    CronRunNowError::NotificationUnavailable => Error::NotificationUnavailable,
                     CronRunNowError::Store => Error::CronStoreIo,
                 })?;
         Ok(serde_json::json!({ "job_id": job_id, "run_id": run_id }))

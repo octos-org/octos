@@ -34798,11 +34798,12 @@ async fn handle_cron_configuration(
         Err(error) => {
             let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("session", "cron");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
+            let mut rpc_error =
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context);
+            if error == super::cron_panel::CronApplicationError::NotificationUnavailable {
+                rpc_error.message = "This server cannot run direct reminders on demand.".into();
+            }
+            let _ = send_rpc_error(ws, Some(id), rpc_error);
         }
     }
 }
