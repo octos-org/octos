@@ -50,9 +50,6 @@ pub(crate) trait TurnConnection: Send + Sync {
 
     fn is_failed(&self) -> bool;
 
-    #[cfg(any(test, feature = "transport-test-fixtures"))]
-    fn mark_failed(&self);
-
     fn try_enqueue(&self, frame: WsMessage) -> Result<(), SendError>;
 
     fn send_lifecycle(&self, frame: WsMessage) -> Result<(), SendError>;
@@ -97,11 +94,6 @@ impl TurnConnection for WsConnection {
 
     fn is_failed(&self) -> bool {
         WsConnection::is_failed(self)
-    }
-
-    #[cfg(any(test, feature = "transport-test-fixtures"))]
-    fn mark_failed(&self) {
-        WsConnection::mark_failed(self)
     }
 
     fn try_enqueue(&self, frame: WsMessage) -> Result<(), SendError> {
@@ -166,11 +158,6 @@ impl<T: TurnConnection + ?Sized> TurnConnection for Arc<T> {
 
     fn is_failed(&self) -> bool {
         (**self).is_failed()
-    }
-
-    #[cfg(any(test, feature = "transport-test-fixtures"))]
-    fn mark_failed(&self) {
-        (**self).mark_failed()
     }
 
     fn try_enqueue(&self, frame: WsMessage) -> Result<(), SendError> {
@@ -252,9 +239,6 @@ impl TurnConnection for LedgerConnection {
     fn is_failed(&self) -> bool {
         false
     }
-
-    #[cfg(any(test, feature = "transport-test-fixtures"))]
-    fn mark_failed(&self) {}
 
     fn try_enqueue(&self, _frame: WsMessage) -> Result<(), SendError> {
         Ok(())

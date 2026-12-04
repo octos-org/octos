@@ -498,8 +498,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             delete(auth_handlers::remove_my_profile_skill),
         )
         .route("/api/auth/me", get(auth_handlers::me))
-        // Admin/config plane (kept REST): consumed by the admin dashboard SPA
-        // (dashboard/src/api.ts), not the AppUI WS client. These functionally
+        // Admin/config plane (kept REST): the web administration settings
+        // use these endpoints. They functionally
         // overlap `profile/llm/*` but serve the REST-based admin surface, which
         // is intentionally outside the M12 WS migration scope. See octos#1371.
         .route("/api/my/test-provider", post(admin::test_provider))

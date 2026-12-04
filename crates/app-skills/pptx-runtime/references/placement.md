@@ -61,7 +61,7 @@ perspective transforms.
 
 With `register:true`, the tool records the object's allowed area, exclusions,
 reference image, canvas, copy and typography under `.octos/pptx-placement-contracts/`.
-It does not edit page source or the deck's existing continuation policy/history.
+It does not edit page source.
 Subsequent searches can omit `area` and reuse the same contract with a fresh
 output directory. Moving or widening that area, removing exclusions, disabling
 artwork checks, deleting copy or silently changing typography cannot clear it.

@@ -14,7 +14,6 @@ use std::sync::Arc;
 use crate::vertex_auth::{ServiceAccount, TokenSource, VertexTokenProvider};
 use crate::vision;
 
-use crate::cache_manifest::{PromptCacheInputManifest, without_cache_markers};
 use crate::config::ChatConfig;
 use crate::provider::{LlmProvider, endpoint_label_from_base_url};
 use crate::types::{
@@ -263,58 +262,6 @@ impl GeminiProvider {
                 }),
         })
     }
-
-    fn prompt_cache_input_manifest(
-        &self,
-        request: &GeminiRequest,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let normalized = without_cache_markers(
-            serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({})),
-        );
-        let mut stable = Vec::new();
-        if let Some(system) = normalized.get("system_instruction") {
-            stable.push(("system_instruction".to_owned(), system.clone()));
-        }
-        if let Some(tools) = normalized.get("tools").and_then(|value| value.as_array()) {
-            stable.extend(
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tool)| (format!("tool:{index}"), tool.clone())),
-            );
-        }
-        let conversation = normalized
-            .get("contents")
-            .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .map(|(index, content)| {
-                let role = content
-                    .get("role")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("unknown");
-                (format!("content:{index}:{role}"), content.clone())
-            })
-            .collect();
-        PromptCacheInputManifest::from_normalized_segments(
-            self.provider_name(),
-            self.model.clone(),
-            config
-                .prompt_cache_context
-                .as_ref()
-                .map(|context| context.epoch_id.as_str()),
-            stable,
-            conversation,
-        )
-    }
-
-    fn trace_prompt_cache_input(&self, request: &GeminiRequest, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest(request, config).trace();
-        }
-    }
 }
 
 #[async_trait]
@@ -326,7 +273,6 @@ impl LlmProvider for GeminiProvider {
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
         let request = self.build_request(messages, tools, config)?;
-        self.trace_prompt_cache_input(&request, config);
 
         let url = self.build_url(false);
 
@@ -378,7 +324,6 @@ impl LlmProvider for GeminiProvider {
         config: &ChatConfig,
     ) -> Result<ChatStream> {
         let request = self.build_request(messages, tools, config)?;
-        self.trace_prompt_cache_input(&request, config);
 
         let url = self.build_url(true);
 

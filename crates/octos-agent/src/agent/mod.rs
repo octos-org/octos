@@ -1,7 +1,6 @@
 //! Agent implementation.
 
 mod activity;
-mod append_only_audit;
 mod budget;
 
 /// #27h-r1 — shared result.md ownership judgment (see `budget::result_md_owner_content_is_peer`);
@@ -12,7 +11,6 @@ mod convergence;
 mod detection;
 mod dispatch;
 mod execution;
-mod iteration_evidence;
 mod llm_call;
 mod loop_compaction;
 mod loop_runner;
@@ -540,13 +538,6 @@ pub struct Agent {
     /// [`crate::compaction::CompactionRunner`] wrapped as a
     /// [`crate::compaction_tiered::FullCompactor`].
     pub(super) tiered_compaction: Option<Arc<crate::compaction_tiered::TieredCompactionRunner>>,
-    /// Measurement only (`OCTOS_APPEND_ONLY_AUDIT=1`). Held here rather than
-    /// on the per-turn state because the rewrite path we know about —
-    /// `truncate_old_tool_results` — only collapses tool results BEFORE the
-    /// last user message, so it fires ACROSS turns and a per-turn auditor
-    /// would never observe it.
-    pub(super) append_only_audit:
-        std::sync::Mutex<crate::agent::append_only_audit::AppendOnlyAudit>,
     /// M8.7 sub-agent output router. When configured, the spawn_only
     /// background branch in `execution.rs` calls
     /// [`crate::SubAgentOutputRouter::mark_terminal`] when a task ends so
@@ -744,7 +735,6 @@ impl Agent {
             execution_lifetime_guard: None,
             profile: None,
             tiered_compaction: None,
-            append_only_audit: Default::default(),
             subagent_output_router: None,
             subagent_summary_generator: None,
             cost_accountant: None,
@@ -835,7 +825,6 @@ impl Agent {
             execution_lifetime_guard: None,
             profile: None,
             tiered_compaction: None,
-            append_only_audit: Default::default(),
             subagent_output_router: None,
             subagent_summary_generator: None,
             cost_accountant: None,

@@ -361,23 +361,6 @@ impl GroupBindings {
             })
         })
     }
-
-    /// Recheck immediately before handing a claim to the turn runner. The
-    /// service must serialize this handoff with changes to the same binding.
-    pub fn active_claim(&self, group: &Group, claim: &Claim) -> Result<Option<Binding>> {
-        let tx = self.0.begin_read()?;
-        let table = tx.open_table(ROWS)?;
-        let event = key("event", &(group, claim.message_id.as_str()))?;
-        if load::<Option<Claim>>(&table, &event)?.flatten().as_ref() != Some(claim) {
-            return Ok(None);
-        }
-        Ok(find_binding(&table, group)?.filter(|binding| {
-            binding.id == claim.binding_id
-                && binding.revision == claim.revision
-                && binding.members.get(&claim.sender_id) == Some(&Role::Dispatch)
-        }))
-    }
-
     fn write<T>(
         &self,
         f: impl FnOnce(&mut Table<'_, &str, &str>, &mut Table<'_, (i64, &str), ()>) -> Result<T>,

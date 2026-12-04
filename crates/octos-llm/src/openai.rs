@@ -15,9 +15,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::vision;
 
-use crate::cache_manifest::{
-    PromptCacheInputManifest, prompt_cache_features_enabled, without_cache_markers,
-};
+use crate::cache_manifest::prompt_cache_features_enabled;
 use crate::config::ChatConfig;
 use crate::provider::{LlmProvider, endpoint_label_from_base_url};
 use crate::sse::SseEvent;
@@ -870,60 +868,6 @@ impl OpenAIProvider {
             tool_choice: config.tool_choice.openai_chat_wire(!tools.is_empty()),
         }
     }
-
-    fn prompt_cache_input_manifest(
-        &self,
-        request: &OpenAIRequest<'_>,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let normalized = without_cache_markers(
-            serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({})),
-        );
-        let mut stable = Vec::new();
-        let mut conversation = Vec::new();
-        if let Some(messages) = normalized
-            .get("messages")
-            .and_then(|value| value.as_array())
-        {
-            for (index, message) in messages.iter().enumerate() {
-                let role = message
-                    .get("role")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("unknown");
-                let segment = (format!("message:{index}:{role}"), message.clone());
-                if role == "system" || role == "developer" {
-                    stable.push(segment);
-                } else {
-                    conversation.push(segment);
-                }
-            }
-        }
-        if let Some(tools) = normalized.get("tools").and_then(|value| value.as_array()) {
-            stable.extend(
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tool)| (format!("tool:{index}"), tool.clone())),
-            );
-        }
-        let metadata = self.provider_metadata();
-        PromptCacheInputManifest::from_normalized_segments(
-            metadata.provider,
-            metadata.model,
-            config
-                .prompt_cache_context
-                .as_ref()
-                .map(|context| context.epoch_id.as_str()),
-            stable,
-            conversation,
-        )
-    }
-
-    fn trace_prompt_cache_input(&self, request: &OpenAIRequest<'_>, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest(request, config).trace();
-        }
-    }
 }
 
 /// Request keys octos sets via dedicated `OpenAIRequest` fields; if an operator
@@ -954,7 +898,6 @@ impl LlmProvider for OpenAIProvider {
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
         let request = self.build_request(messages, tools, config, false);
-        self.trace_prompt_cache_input(&request, config);
         let (mut response, mut attempt) = self.post_chat(&request).await?;
 
         // Graceful image-modality fallback: a vision-capable model behind a
@@ -1000,7 +943,6 @@ impl LlmProvider for OpenAIProvider {
             };
             match retry {
                 Some(retry) => {
-                    self.trace_prompt_cache_input(&retry, config);
                     (response, attempt) = self.post_chat(&retry).await?;
                 }
                 None => {
@@ -1163,7 +1105,6 @@ impl LlmProvider for OpenAIProvider {
         config: &ChatConfig,
     ) -> Result<ChatStream> {
         let request = self.build_request(messages, tools, config, false);
-        self.trace_prompt_cache_input(&request, config);
         let (mut response, mut attempt) = self.post_chat_stream(&request).await?;
 
         // Graceful image-modality fallback (see `chat()`): retry once
@@ -1200,7 +1141,6 @@ impl LlmProvider for OpenAIProvider {
                 None
             };
             if let Some(retry) = retry {
-                self.trace_prompt_cache_input(&retry, config);
                 (response, attempt) = self.post_chat_stream(&retry).await?;
             } else {
                 let body = unretried_body(keeps_images, &text);

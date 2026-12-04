@@ -391,6 +391,8 @@ pub struct AppState {
     pub frps_port: Option<u16>,
     /// Deployment mode (local, tenant, or cloud).
     pub deployment_mode: crate::config::DeploymentMode,
+    /// Web origin for legacy administration bookmarks on the Core listener.
+    pub admin_web_origin: Option<String>,
     /// One-time pairing state (WEB-PAIRING-CONTRACT-5100): the single
     /// per-process pairing code, the API token it can be exchanged for, and
     /// the loopback origin to hand back. `Some` only for an HTTP `octos
@@ -585,6 +587,7 @@ impl AppState {
             frps_server: None,
             frps_port: None,
             deployment_mode: crate::config::DeploymentMode::Local,
+            admin_web_origin: None,
             pairing: None,
             solo_login_enabled: false,
             host_managed: None,

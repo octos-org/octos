@@ -58,17 +58,6 @@ impl Lane {
             Lane::FastChat => "fast_chat",
         }
     }
-
-    /// Parse from the same lowercase identifier emitted by [`Self::as_str`].
-    pub fn from_str_opt(s: &str) -> Option<Self> {
-        match s {
-            "instruction_strong" => Some(Lane::InstructionStrong),
-            "code_capable" => Some(Lane::CodeCapable),
-            "general" => Some(Lane::General),
-            "fast_chat" => Some(Lane::FastChat),
-            _ => None,
-        }
-    }
 }
 
 /// Built-in defaults: lane → ordered list of `(provider_name, model_id)`

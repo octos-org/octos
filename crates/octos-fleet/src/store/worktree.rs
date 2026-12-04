@@ -51,73 +51,6 @@ pub enum BeginVerification {
     Superseded,
 }
 
-/// The rows a fenced worktree write acts on.
-struct Fenced {
-    child: FleetChildRecord,
-    child_key: String,
-    fleet_generation: u64,
-}
-
-/// Load the child, attempt and fleet rows under the caller's write txn and
-/// apply `complete_child`'s identity checks, terminal-fleet fence and four-part
-/// predicate. `Ok(None)` is a lost fence (the caller returns its `Superseded`).
-fn load_fenced(
-    children: &impl ReadableTable<&'static str, &'static str>,
-    attempts: &impl ReadableTable<&'static str, &'static str>,
-    fleets: &impl ReadableTable<&'static str, &'static str>,
-    fleet_id: &str,
-    child_id: &str,
-    attempt_id: &str,
-    owner_epoch: u64,
-) -> Result<Option<Fenced>> {
-    let ckey = child_key(fleet_id, child_id);
-    let akey = attempt_key(child_id, attempt_id);
-
-    let Some(cj) = children.get(ckey.as_str())?.map(|g| g.value().to_string()) else {
-        return Ok(None);
-    };
-    let Some(child) = decode_row::<FleetChildRecord>(&cj)? else {
-        return Ok(None);
-    };
-    let Some(aj) = attempts.get(akey.as_str())?.map(|g| g.value().to_string()) else {
-        return Ok(None);
-    };
-    let Some(attempt) = decode_row::<Attempt>(&aj)? else {
-        return Ok(None);
-    };
-    let Some(fj) = fleets.get(fleet_id)?.map(|g| g.value().to_string()) else {
-        return Ok(None);
-    };
-    let Some(fleet) = decode_row::<FleetRecord>(&fj)? else {
-        return Ok(None);
-    };
-
-    if child.fleet_id != fleet_id
-        || child.child_id != child_id
-        || attempt.fleet_id != fleet_id
-        || attempt.child_id != child_id
-        || attempt.attempt_id != attempt_id
-        || fleet.fleet_id != fleet_id
-    {
-        return Ok(None);
-    }
-    if !fleet_is_live(&fleet) {
-        return Ok(None);
-    }
-    let is_current = child.current_attempt_id.as_deref() == Some(attempt_id);
-    let is_running = attempt.status == AttemptStatus::Running;
-    let gen_ok = attempt.generation == fleet.generation;
-    let lease_ok = attempt.lease.owner_epoch == owner_epoch;
-    if !(is_current && is_running && gen_ok && lease_ok) {
-        return Ok(None);
-    }
-    Ok(Some(Fenced {
-        child,
-        child_key: ckey,
-        fleet_generation: fleet.generation,
-    }))
-}
-
 impl FleetKernelStore {
     /// Bind a task to its worktree and base revision.
     ///
@@ -152,7 +85,7 @@ impl FleetKernelStore {
                 let mut children = wtx.open_table(FLEET_CHILDREN)?;
                 let attempts = wtx.open_table(ATTEMPTS)?;
                 let fleets = wtx.open_table(FLEETS)?;
-                let Some(mut fenced) = load_fenced(
+                let Some((mut child, _, fleet)) = current_attempt(
                     &children,
                     &attempts,
                     &fleets,
@@ -165,26 +98,25 @@ impl FleetKernelStore {
                     return Ok(BindWorktreeOutcome::Superseded);
                 };
 
-                if let Some(existing) = fenced.child.worktree.as_ref() {
-                    if existing.generation == fenced.fleet_generation {
+                if let Some(existing) = child.worktree.as_ref() {
+                    if existing.generation == fleet.generation {
                         return Ok(BindWorktreeOutcome::Bound(existing.clone()));
                     }
                 }
                 let binding = WorktreeBinding {
-                    generation: fenced.fleet_generation,
+                    generation: fleet.generation,
                     repo_root: request.repo_root,
                     branch: request.branch,
                     checkout: request.checkout,
                     base_commit: request.base_commit,
                     base_tree: request.base_tree,
-                    bound_at_ms: now_ms,
                     populated: false,
                 };
-                fenced.child.worktree = Some(binding.clone());
-                fenced.child.updated_at_ms = now_ms;
+                child.worktree = Some(binding.clone());
+                child.updated_at_ms = now_ms;
                 children.insert(
-                    fenced.child_key.as_str(),
-                    serde_json::to_string(&fenced.child)?.as_str(),
+                    child_key(&fleet_id, &child_id).as_str(),
+                    serde_json::to_string(&child)?.as_str(),
                 )?;
                 binding
             };
@@ -225,7 +157,7 @@ impl FleetKernelStore {
                 let mut children = wtx.open_table(FLEET_CHILDREN)?;
                 let attempts = wtx.open_table(ATTEMPTS)?;
                 let fleets = wtx.open_table(FLEETS)?;
-                let Some(mut fenced) = load_fenced(
+                let Some((mut child, _, fleet)) = current_attempt(
                     &children,
                     &attempts,
                     &fleets,
@@ -237,8 +169,8 @@ impl FleetKernelStore {
                 else {
                     return Ok(CompleteOutcome::Superseded);
                 };
-                let generation = fenced.fleet_generation;
-                match fenced.child.worktree.as_mut() {
+                let generation = fleet.generation;
+                match child.worktree.as_mut() {
                     Some(binding) if binding.generation == generation => {
                         binding.checkout = checkout;
                         binding.populated = true;
@@ -248,10 +180,10 @@ impl FleetKernelStore {
                          for generation {generation}"
                     ),
                 }
-                fenced.child.updated_at_ms = now_ms;
+                child.updated_at_ms = now_ms;
                 children.insert(
-                    fenced.child_key.as_str(),
-                    serde_json::to_string(&fenced.child)?.as_str(),
+                    child_key(&fleet_id, &child_id).as_str(),
+                    serde_json::to_string(&child)?.as_str(),
                 )?;
             }
             wtx.commit()?;
@@ -323,7 +255,7 @@ impl FleetKernelStore {
                 let mut children = wtx.open_table(FLEET_CHILDREN)?;
                 let attempts = wtx.open_table(ATTEMPTS)?;
                 let fleets = wtx.open_table(FLEETS)?;
-                let Some(mut fenced) = load_fenced(
+                let Some((mut child, _, fleet)) = current_attempt(
                     &children,
                     &attempts,
                     &fleets,
@@ -335,14 +267,13 @@ impl FleetKernelStore {
                 else {
                     return Ok(BeginVerification::Superseded);
                 };
-                let generation = fenced.fleet_generation;
-                let unknown_prior = fenced
-                    .child
+                let generation = fleet.generation;
+                let unknown_prior = child
                     .verifications
                     .iter()
                     .filter(|r| r.is_run(generation, &request) && r.result.is_none())
                     .count();
-                fenced.child.verifications.push(VerificationRecord {
+                child.verifications.push(VerificationRecord {
                     op_id: op_id.clone(),
                     attempt_id: attempt_id.clone(),
                     generation,
@@ -354,10 +285,10 @@ impl FleetKernelStore {
                     started_at_ms: now_ms,
                     result: None,
                 });
-                fenced.child.updated_at_ms = now_ms;
+                child.updated_at_ms = now_ms;
                 children.insert(
-                    fenced.child_key.as_str(),
-                    serde_json::to_string(&fenced.child)?.as_str(),
+                    child_key(&fleet_id, &child_id).as_str(),
+                    serde_json::to_string(&child)?.as_str(),
                 )?;
                 unknown_prior
             };
@@ -402,7 +333,7 @@ impl FleetKernelStore {
                 let mut children = wtx.open_table(FLEET_CHILDREN)?;
                 let attempts = wtx.open_table(ATTEMPTS)?;
                 let fleets = wtx.open_table(FLEETS)?;
-                let Some(mut fenced) = load_fenced(
+                let Some((mut child, _, _)) = current_attempt(
                     &children,
                     &attempts,
                     &fleets,
@@ -414,8 +345,7 @@ impl FleetKernelStore {
                 else {
                     return Ok(None);
                 };
-                let Some(record) = fenced
-                    .child
+                let Some(record) = child
                     .verifications
                     .iter_mut()
                     .find(|r| r.op_id == op_id && r.attempt_id == attempt_id)
@@ -431,10 +361,10 @@ impl FleetKernelStore {
                     finished_at_ms: now_ms,
                 });
                 let record = record.clone();
-                fenced.child.updated_at_ms = now_ms;
+                child.updated_at_ms = now_ms;
                 children.insert(
-                    fenced.child_key.as_str(),
-                    serde_json::to_string(&fenced.child)?.as_str(),
+                    child_key(&fleet_id, &child_id).as_str(),
+                    serde_json::to_string(&child)?.as_str(),
                 )?;
                 record
             };

@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::item::{ItemKind, SearchHit};
+use crate::text::is_cjk;
 use crate::urls;
 
 /// One merged, ranked result (octos.research items schema, metasearch form).
@@ -118,11 +119,6 @@ pub fn title_tokens(title: &str) -> HashSet<String> {
     out
 }
 
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32,
-        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
-}
-
 /// Whether two titles name the same story: Jaccard similarity of their
 /// tokens ≥ 0.8, with at least four tokens each so short titles ("Home",
 /// "Rust") never merge.
@@ -132,7 +128,7 @@ pub fn near_duplicate(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     }
     let inter = a.intersection(b).count() as f64;
     let union = (a.len() + b.len()) as f64 - inter;
-    union > 0.0 && inter / union >= 0.8
+    inter / union >= 0.8
 }
 
 fn is_aggregator(url: &str) -> bool {

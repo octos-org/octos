@@ -3248,6 +3248,13 @@ Change record: [UPCR-2026-RD1002E7E](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UP
 - `At.at_ms` must be a representable UTC instant before 2100-01-01T00:00:00Z; unrepresentable values (including `i64::MIN`) return 400 before persistence. Representable past instants remain accepted. At runtime, an unrepresentable stored `At.at_ms` or `next_run_at_ms` disables only that job with `next_run: null`, `last_status: "error"`, and an explanatory `last_error`; healthy jobs continue. The schedule remains for repair and explicit re-enable. Quarantine is persisted; a failed write is warned and the job stays disabled in memory until startup retries. Listing an inactive store does not rewrite it and renders an invalid deadline as `next_in: "invalid timestamp"`. See [UPCR-058](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_058_CRON_CREATE_DELETE.md).
 - Acknowledged delivery remains unchanged: queue acceptance is the commit point. Delivery refusal retains `last_error` and disables after five 15-minute retries; startup catch-up is one late occurrence, not a replay of every missed interval.
 
+#### `cron/update` (UPCR-2026-RDEDF83D1)
+
+- Gate: `cron.management.v1` and advertised `cron/update`, with the same authenticated profile scope and gateway-owner exclusion as `cron/create`.
+- Accepts `{session_id,job_id,expected_revision,patch}` and returns `{job}`. A stale revision conflicts without changing the job. The patch accepts replacement `schedule`, `message`, `timezone`, `starts_at_ms`, or `ends_at_ms`. Omitted values are preserved, and null clears a timezone or bound. The short list prompt is a preview.
+- Timer rows include opaque `revision` and nullable UTC `starts_at_ms` (inclusive) and `ends_at_ms` (exclusive). A client that negotiates the feature may set the bounds on create. Timer configuration writers advance the revision. A disabled job remains disabled when edited. A change to timing recomputes the next eligible fire. A prompt-only change preserves the existing deadline and any delivery retry.
+- Weekdays and monthly recurrence use the existing six-field calendar syntax. The following [UPCR](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_RDEDF83D1_CRON_MANAGEMENT_AND_RUN_HISTORY.md) describes the companion run management methods.
+
 #### `cron/toggle`
 
 - Gate: `auxiliary.rest_to_ws.v1`

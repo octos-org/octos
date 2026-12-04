@@ -161,24 +161,6 @@ jobs:
       - name: Compile octos-cli with release features
         run: cargo check -p octos-cli --all-targets --features ${{ env.FEATURES }} --locked
 
-  # Web frontends: typecheck + production build.
-  frontend:
-    runs-on: ${{ vars.OCTOS_CI_SELF_HOSTED == 'true' && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","octos-ci"]') || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: 22
-      - name: Dashboard typecheck and build
-        working-directory: dashboard
-        run: |
-          npm ci
-          npm run typecheck
-          npm run build
-      - name: Dashboard build script runs cleanly
-        run: ./scripts/build-dashboard.sh
-
   # The kept Rust tests (keep_tests.md v2): the 12 tests that caught real
   # regressions in the last 90 days. Each group must run exactly the listed
   # number of tests, so a renamed or deleted kept test fails here instead of
@@ -249,7 +231,7 @@ jobs:
   ci-required:
     name: CI required
     if: always()
-    needs: [check, check-features, frontend, kept-tests]
+    needs: [check, check-features, kept-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

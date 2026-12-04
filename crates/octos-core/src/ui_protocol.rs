@@ -193,6 +193,7 @@ pub const UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2: &str = "projection.envelop
 /// REST endpoints stay live for clients that do not negotiate this
 /// feature; D-1 is additive only. Phase D-5 retires the REST routes
 /// once `octos-web` has migrated (tracked separately).
+pub const CRON_MANAGEMENT_FEATURE: &str = "cron.management.v1";
 pub const UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1: &str = "auxiliary.rest_to_ws.v1";
 
 /// Optional session-bound profile selection for all seven memory RPCs.
@@ -403,6 +404,7 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
     UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1,
     UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
+    CRON_MANAGEMENT_FEATURE,
     UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
     UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
     UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
@@ -503,6 +505,7 @@ fn method_capability_gate(method: &str) -> Option<&'static str> {
         | methods::CRON_DELETE
         | methods::CRON_LIST
         | methods::CRON_TOGGLE => Some(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1),
+        methods::CRON_UPDATE => Some(CRON_MANAGEMENT_FEATURE),
         methods::AGENT_LIST
         | methods::AGENT_STATUS_READ
         | methods::AGENT_OUTPUT_READ
@@ -838,10 +841,6 @@ impl<T> RpcRequest<T> {
             params,
         }
     }
-
-    pub fn is_jsonrpc_v2(&self) -> bool {
-        self.jsonrpc == JSON_RPC_VERSION
-    }
 }
 
 /// Generic JSON-RPC success envelope.
@@ -860,10 +859,6 @@ impl<T> RpcResponse<T> {
             result,
         }
     }
-
-    pub fn is_jsonrpc_v2(&self) -> bool {
-        self.jsonrpc == JSON_RPC_VERSION
-    }
 }
 
 /// Generic JSON-RPC notification envelope.
@@ -881,10 +876,6 @@ impl<T> RpcNotification<T> {
             method: method.into(),
             params,
         }
-    }
-
-    pub fn is_jsonrpc_v2(&self) -> bool {
-        self.jsonrpc == JSON_RPC_VERSION
     }
 }
 
@@ -947,46 +938,6 @@ impl RpcError {
             "session_id": session_id,
         }))
     }
-
-    /// Spec §10 `unknown_turn`.
-    pub fn unknown_turn(turn_id: &TurnId) -> Self {
-        let turn_id_str = turn_id.0.to_string();
-        Self::new(
-            rpc_error_codes::UNKNOWN_TURN,
-            format!("unknown turn: {turn_id_str}"),
-        )
-        .with_data(serde_json::json!({
-            "kind": "unknown_turn",
-            "turn_id": turn_id_str,
-        }))
-    }
-
-    /// Spec §10 `unknown_approval`.
-    pub fn unknown_approval_id(approval_id: &ApprovalId) -> Self {
-        let approval_id_str = approval_id.0.to_string();
-        Self::new(
-            rpc_error_codes::UNKNOWN_APPROVAL_ID,
-            format!("unknown approval id: {approval_id_str}"),
-        )
-        .with_data(serde_json::json!({
-            "kind": "unknown_approval",
-            "approval_id": approval_id_str,
-        }))
-    }
-
-    /// Spec §10 `unknown_preview`.
-    pub fn unknown_preview_id(preview_id: &PreviewId) -> Self {
-        let preview_id_str = preview_id.0.to_string();
-        Self::new(
-            rpc_error_codes::UNKNOWN_PREVIEW_ID,
-            format!("unknown preview id: {preview_id_str}"),
-        )
-        .with_data(serde_json::json!({
-            "kind": "unknown_preview",
-            "preview_id": preview_id_str,
-        }))
-    }
-
     /// Spec §10 `unknown_task`.
     pub fn unknown_task_id(task_id: &TaskId) -> Self {
         let task_id_str = task_id.to_string();
@@ -1026,41 +977,6 @@ impl RpcError {
     pub fn permission_denied(message: impl Into<String>) -> Self {
         Self::new(rpc_error_codes::PERMISSION_DENIED, message)
     }
-
-    /// Spec §10 `approval_not_pending` (`-32011`). Carries the recorded
-    /// decision in `data.recorded_decision` (snake-case form).
-    pub fn approval_not_pending(decision: ApprovalDecision) -> Self {
-        let recorded =
-            serde_json::to_value(decision).expect("ApprovalDecision serializes to a JSON string");
-        Self::new(
-            rpc_error_codes::APPROVAL_NOT_PENDING,
-            "approval is no longer pending",
-        )
-        .with_data(serde_json::json!({ "recorded_decision": recorded }))
-    }
-
-    /// Read back the recorded decision attached to an
-    /// `APPROVAL_NOT_PENDING` (`-32011`) error, if present and well-formed.
-    pub fn recorded_decision(&self) -> Option<ApprovalDecision> {
-        if self.code != rpc_error_codes::APPROVAL_NOT_PENDING {
-            return None;
-        }
-        let data = self.data.as_ref()?;
-        let recorded = data.get("recorded_decision")?.clone();
-        serde_json::from_value(recorded).ok()
-    }
-
-    /// Spec §10 capability-mismatch error. Carries a typed
-    /// `UnsupportedCapabilityReport` in `data` for uniform client handling.
-    pub fn unsupported_capability(method: impl Into<String>, reason: impl Into<String>) -> Self {
-        let report = UnsupportedCapabilityReport::method(method, reason);
-        Self::new(
-            rpc_error_codes::UNSUPPORTED_CAPABILITY,
-            format!("unsupported capability: {}", report.method),
-        )
-        .with_data(report.to_error_data())
-    }
-
     /// Spec §10 `runtime_unavailable` / `runtime_not_ready`.
     pub fn runtime_not_ready(message: impl Into<String>) -> Self {
         Self::new(rpc_error_codes::RUNTIME_NOT_READY, message)
@@ -1147,14 +1063,6 @@ impl RpcErrorResponse {
             id,
             error,
         }
-    }
-
-    pub fn for_request<T>(request: &RpcRequest<T>, error: RpcError) -> Self {
-        Self::new(Some(request.id.clone()), error)
-    }
-
-    pub fn is_jsonrpc_v2(&self) -> bool {
-        self.jsonrpc == JSON_RPC_VERSION
     }
 }
 
@@ -1489,6 +1397,7 @@ pub mod methods {
     pub const MEMORY_RECORD_DELETE: &str = "memory/record_delete";
     /// Replaces `GET /api/my/cron` — cron panel job listing.
     pub const CRON_CREATE: &str = "cron/create";
+    pub const CRON_UPDATE: &str = "cron/update";
     pub const CRON_DELETE: &str = "cron/delete";
     pub const CRON_LIST: &str = "cron/list";
     /// Replaces `PUT /api/my/cron/{job_id}/enabled` — cron job toggle.
@@ -1702,6 +1611,7 @@ pub const UI_PROTOCOL_COMMAND_METHODS: &[&str] = &[
     methods::MEMORY_RECORD_SOURCES,
     methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
+    methods::CRON_UPDATE,
     methods::CRON_DELETE,
     methods::CRON_LIST,
     methods::CRON_TOGGLE,
@@ -1862,6 +1772,7 @@ pub const UI_PROTOCOL_FIRST_SERVER_METHODS: &[&str] = &[
     methods::MEMORY_RECORD_SOURCES,
     methods::MEMORY_RECORD_DELETE,
     methods::CRON_CREATE,
+    methods::CRON_UPDATE,
     methods::CRON_DELETE,
     methods::CRON_LIST,
     methods::CRON_TOGGLE,
@@ -1894,12 +1805,6 @@ impl UiProtocolVersion {
             jsonrpc: JSON_RPC_VERSION.to_owned(),
         }
     }
-
-    pub fn is_supported_by_current_runtime(&self) -> bool {
-        self.protocol == UI_PROTOCOL_V1
-            && self.schema_version <= UI_PROTOCOL_SCHEMA_VERSION
-            && self.jsonrpc == JSON_RPC_VERSION
-    }
 }
 
 /// Capability payload suitable for a client/server handshake.
@@ -1926,45 +1831,6 @@ impl UiProtocolCapabilities {
             unsupported: Vec::new(),
         }
     }
-
-    pub fn full_protocol() -> Self {
-        Self::new(
-            UI_PROTOCOL_COMMAND_METHODS,
-            UI_PROTOCOL_NOTIFICATION_METHODS,
-        )
-        .with_supported_features([
-            UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
-            UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1,
-            UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
-            UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1,
-            UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1,
-            UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
-            UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1,
-            UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1,
-            UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1,
-            UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1,
-            UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
-            UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
-            UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
-            UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
-            UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
-            UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
-            UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1,
-            UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1,
-            UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1,
-            UI_PROTOCOL_FEATURE_REVIEW_START_V1,
-            UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1,
-            UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1,
-            UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
-            UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
-            UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1,
-            UI_PROTOCOL_FEATURE_PLAN_TODOS_V1,
-            UI_PROTOCOL_FEATURE_SMART_HOME_V1,
-            UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
-            UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
-        ])
-    }
-
     pub fn first_server_slice() -> Self {
         let mut capabilities = Self::new(
             UI_PROTOCOL_FIRST_SERVER_METHODS,
@@ -2078,13 +1944,6 @@ impl UiProtocolCapabilities {
             .collect();
         self
     }
-
-    pub fn supports_method(&self, method: &str) -> bool {
-        self.supported_methods
-            .iter()
-            .any(|candidate| candidate == method)
-    }
-
     pub fn supports_feature(&self, feature: &str) -> bool {
         self.supported_features
             .iter()
@@ -2132,12 +1991,7 @@ pub enum ProtocolCompat {
     SchemaIncompatible { server: u32, client: u32 },
 }
 
-impl ProtocolCompat {
-    /// Whether the comparison found no problems at all.
-    pub fn is_compatible(&self) -> bool {
-        matches!(self, ProtocolCompat::Compatible)
-    }
-}
+impl ProtocolCompat {}
 
 /// Pure protocol-compatibility comparator (no new deps; reasons only over the
 /// existing protocol consts + the advertised capability payload).
@@ -2270,42 +2124,6 @@ pub enum UiResultKind {
     SessionAppendMessage,
     UnsupportedCapability,
 }
-
-pub(crate) fn first_server_result_kind_for_method(method: &str) -> Option<UiResultKind> {
-    match method {
-        methods::PROFILE_LOCAL_CREATE => Some(UiResultKind::ProfileLocalCreate),
-        methods::SESSION_OPEN => Some(UiResultKind::SessionOpen),
-        methods::TURN_START => Some(UiResultKind::TurnStart),
-        methods::TURN_INTERRUPT => Some(UiResultKind::TurnInterrupt),
-        methods::APPROVAL_RESPOND => Some(UiResultKind::ApprovalRespond),
-        methods::APPROVAL_SCOPES_LIST => Some(UiResultKind::ApprovalScopesList),
-        methods::APPROVAL_SCOPES_REVOKE => Some(UiResultKind::ApprovalScopesRevoke),
-        methods::PERMISSION_PROFILE_LIST => Some(UiResultKind::PermissionProfileList),
-        methods::PERMISSION_PROFILE_SET => Some(UiResultKind::PermissionProfileSet),
-        methods::DIFF_PREVIEW_GET => Some(UiResultKind::DiffPreviewGet),
-        methods::TASK_LIST => Some(UiResultKind::TaskList),
-        methods::TASK_CANCEL => Some(UiResultKind::TaskCancel),
-        methods::TASK_RESTART_FROM_NODE => Some(UiResultKind::TaskRestartFromNode),
-        methods::TASK_OUTPUT_READ => Some(UiResultKind::TaskOutputRead),
-        methods::TASK_ARTIFACT_LIST => Some(UiResultKind::TaskArtifactList),
-        methods::TASK_ARTIFACT_READ => Some(UiResultKind::TaskArtifactRead),
-        methods::SESSION_HYDRATE => Some(UiResultKind::SessionHydrate),
-        methods::SESSION_ROLLBACK => Some(UiResultKind::SessionRollback),
-        methods::SESSION_FORK => Some(UiResultKind::SessionFork),
-        methods::THREAD_GRAPH_GET => Some(UiResultKind::ThreadGraphGet),
-        methods::TURN_STATE_GET => Some(UiResultKind::TurnStateGet),
-        methods::SESSION_BTW => Some(UiResultKind::SessionBtw),
-        methods::SESSION_TURN_COMMIT_PREPARE => Some(UiResultKind::TurnCommitPrepare),
-        methods::SESSION_TURN_COMMIT_APPLY => Some(UiResultKind::TurnCommitApply),
-        methods::SESSION_FILES_READ => Some(UiResultKind::SessionFilesRead),
-        methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
-            Some(UiResultKind::SessionExecutionEnvironmentRead)
-        }
-        methods::SESSION_APPEND_MESSAGE => Some(UiResultKind::SessionAppendMessage),
-        _ => None,
-    }
-}
-
 /// Minimal input item for a started turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -4933,6 +4751,18 @@ pub struct CronCreateParams {
     pub mode: CronCreateMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CronUpdateParams {
+    pub session_id: SessionKey,
+    pub job_id: String,
+    pub expected_revision: String,
+    pub patch: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5422,6 +5252,7 @@ pub enum UiCommand {
     MemoryRecordSources(MemoryRecordSourcesParams),
     MemoryRecordDelete(MemoryRecordDeleteParams),
     CronCreate(CronCreateParams),
+    CronUpdate(CronUpdateParams),
     CronDelete(CronDeleteParams),
     CronList(CronListParams),
     CronToggle(CronToggleParams),
@@ -5503,6 +5334,7 @@ impl UiCommand {
             Self::MemoryRecordSources(_) => methods::MEMORY_RECORD_SOURCES,
             Self::MemoryRecordDelete(_) => methods::MEMORY_RECORD_DELETE,
             Self::CronCreate(_) => methods::CRON_CREATE,
+            Self::CronUpdate(_) => methods::CRON_UPDATE,
             Self::CronDelete(_) => methods::CRON_DELETE,
             Self::CronList(_) => methods::CRON_LIST,
             Self::CronToggle(_) => methods::CRON_TOGGLE,
@@ -5585,6 +5417,7 @@ impl UiCommand {
             Self::MemoryRecordSources(params) => serde_json::to_value(params),
             Self::MemoryRecordDelete(params) => serde_json::to_value(params),
             Self::CronCreate(params) => serde_json::to_value(params),
+            Self::CronUpdate(params) => serde_json::to_value(params),
             Self::CronDelete(params) => serde_json::to_value(params),
             Self::CronList(params) => serde_json::to_value(params),
             Self::CronToggle(params) => serde_json::to_value(params),
@@ -5740,6 +5573,7 @@ impl UiCommand {
                 Ok(Self::MemoryRecordDelete(decode_params(method, params)?))
             }
             methods::CRON_CREATE => Ok(Self::CronCreate(decode_params(method, params)?)),
+            methods::CRON_UPDATE => Ok(Self::CronUpdate(decode_params(method, params)?)),
             methods::CRON_DELETE => Ok(Self::CronDelete(decode_params(method, params)?)),
             methods::CRON_LIST => Ok(Self::CronList(decode_optional_params(method, params)?)),
             methods::CRON_TOGGLE => Ok(Self::CronToggle(decode_params(method, params)?)),
@@ -6180,79 +6014,6 @@ impl UiRpcResult {
             Self::UnsupportedCapability(result) => serde_json::to_value(result),
         }
     }
-
-    pub fn into_rpc_response(
-        self,
-        id: impl Into<String>,
-    ) -> Result<RpcResponse<Value>, serde_json::Error> {
-        let result = self.into_result_value()?;
-        Ok(RpcResponse::success(id, result))
-    }
-
-    pub fn from_method_and_result(method: &str, result: Value) -> Result<Self, RpcError> {
-        // A server may answer any command method with an
-        // `UnsupportedCapabilityResult` payload (per spec §3 capability
-        // negotiation). The wire shape — an object with a single
-        // `"unsupported"` key — is unambiguous, so peek at it before
-        // committing to the method-specific decode path.
-        if is_unsupported_capability_result(&result) {
-            let parsed: UnsupportedCapabilityResult = decode_result(method, result)?;
-            return Ok(Self::UnsupportedCapability(parsed));
-        }
-        match method {
-            methods::PROFILE_LOCAL_CREATE => {
-                Ok(Self::ProfileLocalCreate(decode_result(method, result)?))
-            }
-            methods::SESSION_OPEN => Ok(Self::SessionOpen(decode_result(method, result)?)),
-            methods::TURN_START => Ok(Self::TurnStart(decode_result(method, result)?)),
-            methods::TURN_INTERRUPT => Ok(Self::TurnInterrupt(decode_result(method, result)?)),
-            methods::APPROVAL_RESPOND => Ok(Self::ApprovalRespond(decode_result(method, result)?)),
-            methods::APPROVAL_SCOPES_LIST => {
-                Ok(Self::ApprovalScopesList(decode_result(method, result)?))
-            }
-            methods::APPROVAL_SCOPES_REVOKE => {
-                Ok(Self::ApprovalScopesRevoke(decode_result(method, result)?))
-            }
-            methods::PERMISSION_PROFILE_LIST => {
-                Ok(Self::PermissionProfileList(decode_result(method, result)?))
-            }
-            methods::PERMISSION_PROFILE_SET => {
-                Ok(Self::PermissionProfileSet(decode_result(method, result)?))
-            }
-            methods::DIFF_PREVIEW_GET => Ok(Self::DiffPreviewGet(decode_result(method, result)?)),
-            methods::TASK_LIST => Ok(Self::TaskList(decode_result(method, result)?)),
-            methods::TASK_CANCEL => Ok(Self::TaskCancel(decode_result(method, result)?)),
-            methods::TASK_RESTART_FROM_NODE => {
-                Ok(Self::TaskRestartFromNode(decode_result(method, result)?))
-            }
-            methods::TASK_OUTPUT_READ => Ok(Self::TaskOutputRead(decode_result(method, result)?)),
-            methods::TASK_ARTIFACT_LIST => {
-                Ok(Self::TaskArtifactList(decode_result(method, result)?))
-            }
-            methods::TASK_ARTIFACT_READ => {
-                Ok(Self::TaskArtifactRead(decode_result(method, result)?))
-            }
-            methods::SESSION_HYDRATE => Ok(Self::SessionHydrate(decode_result(method, result)?)),
-            methods::SESSION_ROLLBACK => Ok(Self::SessionRollback(decode_result(method, result)?)),
-            methods::SESSION_FORK => Ok(Self::SessionFork(decode_result(method, result)?)),
-            methods::THREAD_GRAPH_GET => Ok(Self::ThreadGraphGet(decode_result(method, result)?)),
-            methods::TURN_STATE_GET => Ok(Self::TurnStateGet(decode_result(method, result)?)),
-            methods::SESSION_BTW => Ok(Self::SessionBtw(decode_result(method, result)?)),
-            methods::SESSION_TURN_COMMIT_PREPARE => {
-                Ok(Self::TurnCommitPrepare(decode_result(method, result)?))
-            }
-            methods::SESSION_TURN_COMMIT_APPLY => {
-                Ok(Self::TurnCommitApply(decode_result(method, result)?))
-            }
-            methods::SESSION_FILES_READ => {
-                Ok(Self::SessionFilesRead(decode_result(method, result)?))
-            }
-            methods::SESSION_EXECUTION_ENVIRONMENT_READ => Ok(
-                Self::SessionExecutionEnvironmentRead(decode_result(method, result)?),
-            ),
-            _ => Err(RpcError::method_not_found(method)),
-        }
-    }
 }
 
 /// Heuristic gate for `UiRpcResult::UnsupportedCapability` decoding: returns
@@ -6500,11 +6261,6 @@ impl UiProgressMetadata {
 
     pub fn with_message(mut self, message: impl Into<String>) -> Self {
         self.message = Some(message.into());
-        self
-    }
-
-    pub fn with_iteration(mut self, iteration: u32) -> Self {
-        self.iteration = Some(iteration);
         self
     }
 }

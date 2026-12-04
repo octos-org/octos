@@ -431,7 +431,7 @@ pub(crate) const DEFAULT_TIER2_KEEP_LAST_N_TURNS: u32 = 10;
 /// prune stale tool uses on its side.  We emit exactly that payload; we do
 /// not try to replicate Anthropic's server-side clearing logic ourselves.
 ///
-/// When [`Self::enabled`] is `false` (the default), [`Self::into_context_management_json`]
+/// When [`Self::enabled`] is `false` (the default), [`Self::payload_for_provider`]
 /// returns `None` and the agent loop sends no additional payload.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiMicroCompactionConfig {
@@ -467,12 +467,12 @@ impl ApiMicroCompactionConfig {
         }
     }
 
-    /// Build the opaque `context_management` payload.  Returns `None` when
-    /// tier 2 is disabled (or the header has been explicitly suppressed) so
-    /// the caller can safely merge it into `ChatConfig.context_management`
-    /// without introducing noise.
-    pub(crate) fn into_context_management_json(&self) -> Option<serde_json::Value> {
-        if !self.enabled || !self.emit_clear_tool_uses_header {
+    /// Build the provider's tool-use clearing payload when tier 2 and its header are enabled.
+    pub(crate) fn payload_for_provider(&self, provider_name: &str) -> Option<serde_json::Value> {
+        if !is_anthropic_provider(provider_name)
+            || !self.enabled
+            || !self.emit_clear_tool_uses_header
+        {
             return None;
         }
         Some(serde_json::json!({
@@ -486,16 +486,6 @@ impl ApiMicroCompactionConfig {
                 }
             ]
         }))
-    }
-
-    /// Build a `(provider_name, payload)` pair that a call-site can feed into
-    /// `build_tier2_payload_for`.  Separate helper so tests can assert the
-    /// provider gating without instantiating a full agent.
-    pub(crate) fn payload_for_provider(&self, provider_name: &str) -> Option<serde_json::Value> {
-        if !is_anthropic_provider(provider_name) {
-            return None;
-        }
-        self.into_context_management_json()
     }
 }
 

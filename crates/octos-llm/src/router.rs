@@ -172,22 +172,6 @@ impl ProviderRouter {
             .map(|(key, provider)| format!("{}/{}", key, provider.model_id()))
             .collect()
     }
-
-    /// Register a sub-provider with metadata for LLM-visible tool schemas.
-    ///
-    /// Stores the provider and auto-derives cost info from `pricing::model_pricing()`.
-    /// If `default_context_window` is set, sub-agents using this provider get that
-    /// context budget automatically (unless the LLM explicitly overrides it).
-    pub fn register_with_meta(
-        &self,
-        key: &str,
-        provider: Arc<dyn LlmProvider>,
-        description: Option<String>,
-        default_context_window: Option<u32>,
-    ) {
-        self.register_with_full_meta(key, provider, description, default_context_window, None);
-    }
-
     /// Register with all metadata fields, including optional max_output_tokens override.
     pub fn register_with_full_meta(
         &self,

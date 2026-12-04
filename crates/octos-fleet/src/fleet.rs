@@ -322,11 +322,6 @@ impl Fleet {
         }
     }
 
-    /// This fleet's id.
-    pub fn fleet_id(&self) -> &str {
-        &self.fleet_id
-    }
-
     /// The underlying store — for ops `Fleet` intentionally does not wrap
     /// (attempt launch/run, outbox, recovery), which belong to the executor
     /// and keeper PRs.

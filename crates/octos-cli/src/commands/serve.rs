@@ -444,7 +444,8 @@ pub struct ServeCommand {
     /// `Open the web client: <client-origin>/?octos=<server-origin>&pair=<code>`.
     /// Without the flag — or with a value that is not an http(s) URL — the
     /// server still starts and prints the origin and the code as two
-    /// labelled lines instead of a broken link.
+    /// labelled lines instead of a broken link. Legacy /admin/ bookmarks
+    /// redirect to this origin, defaulting to the local web client on 127.0.0.1:4173.
     #[arg(long, value_name = "URL")]
     pub web_url: Option<String>,
 
@@ -2039,6 +2040,11 @@ impl ServeCommand {
                 .or_else(|| std::env::var("FRPS_SERVER").ok()),
             frps_port: std::env::var("FRPS_PORT").ok().and_then(|p| p.parse().ok()),
             deployment_mode: config.mode.clone(),
+            admin_web_origin: self
+                .web_url
+                .as_deref()
+                .and_then(crate::api::pairing::parse_web_url)
+                .map(|url| url.origin().ascii_serialization()),
             host_memory: config.memory.clone(),
             mcp_stdio_allowlist: config.mcp_stdio_allowlist.clone(),
             pairing: pairing.clone(),
@@ -2232,17 +2238,14 @@ impl ServeCommand {
             let pm = process_manager.clone();
             tokio::spawn(async move {
                 use crate::profiles::{ProfileChange, UserProfile, diff_profiles};
-                use sha2::{Digest, Sha256};
                 use std::collections::HashMap;
 
-                // Snapshot of known profile states: (hash, profile)
-                let mut known: HashMap<String, ([u8; 32], UserProfile)> = HashMap::new();
+                let mut known: HashMap<String, (Vec<u8>, UserProfile)> = HashMap::new();
                 // Seed with current profiles
                 if let Ok(list) = ps.list() {
                     for p in list {
                         if let Ok(bytes) = std::fs::read(ps.profile_path(&p.id)) {
-                            let hash: [u8; 32] = Sha256::digest(&bytes).into();
-                            known.insert(p.id.clone(), (hash, p));
+                            known.insert(p.id.clone(), (bytes, p));
                         }
                     }
                 }
@@ -2262,10 +2265,9 @@ impl ServeCommand {
                             Ok(b) => b,
                             Err(_) => continue,
                         };
-                        let hash: [u8; 32] = Sha256::digest(&bytes).into();
 
-                        if let Some((old_hash, old_profile)) = known.get(&profile.id) {
-                            if hash == *old_hash {
+                        if let Some((old_bytes, old_profile)) = known.get(&profile.id) {
+                            if bytes == *old_bytes {
                                 continue; // no change
                             }
                             let status = pm.status(&profile.id).await;
@@ -2350,7 +2352,7 @@ impl ServeCommand {
                                 );
                             }
                         }
-                        known.insert(profile.id.clone(), (hash, profile.clone()));
+                        known.insert(profile.id.clone(), (bytes, profile.clone()));
                     }
                 }
             });
@@ -2482,7 +2484,7 @@ impl ServeCommand {
             // An unusable `--web-url` is never fatal: warn once on stderr and
             // fall through to the two labelled lines below.
             if let Some(raw) = self.web_url.as_deref() {
-                if crate::api::pairing::validate_web_url(raw).is_none() {
+                if crate::api::pairing::parse_web_url(raw).is_none() {
                     let _ = serve_console::print_stderr(&format!(
                         "{}: --web-url must be an http(s) URL; printing the origin and code instead",
                         "warning".yellow()

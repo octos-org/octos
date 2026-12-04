@@ -48,7 +48,7 @@ use crate::compaction::CompactionRunner;
 use crate::harness_errors::HarnessError;
 use crate::harness_events::HARNESS_EVENT_SCHEMA_V1;
 use crate::sandbox::{SandboxConfig, create_sandbox};
-use crate::task_supervisor::{TaskLifecycleState, TaskSupervisor};
+use crate::task_supervisor::TaskSupervisor;
 use crate::validators::ValidatorPhase;
 use crate::workspace_contract::run_declared_validators;
 use crate::workspace_policy::{CompactionSummarizerKind, read_workspace_policy};
@@ -814,21 +814,6 @@ impl Tool for DelegateTool {
                 terminal_outcome,
             ),
         );
-
-        // Invariant #5 sanity check — if the supervisor is wired, the task
-        // must have settled into a terminal lifecycle state by now.
-        if let Some(supervisor) = self.task_supervisor.as_ref() {
-            if let Some(task) = supervisor.get_task(&child_task_id) {
-                let state = task.lifecycle_state();
-                debug_assert!(
-                    matches!(
-                        state,
-                        TaskLifecycleState::Ready | TaskLifecycleState::Failed
-                    ),
-                    "delegate child must reach Ready/Failed before returning, got {state:?}"
-                );
-            }
-        }
 
         Ok(ToolResult {
             output,

@@ -128,19 +128,37 @@ pub async fn update_user(
         return Ok(Json(user));
     }
 
-    user.role = req.role;
-    us.save(&user)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    // T-0937: role changes are high-risk — audit with before/after roles.
-    super::admin_audit::record_admin_action(
+    // alan0x (T-0937 rework): intent durable before the role write — a
+    // failed intent refuses the change; a failed completion still leaves
+    // the intent attributable.
+    super::admin_audit::record_admin_intent(
         &state,
         Some(&identity),
         "user.role.update",
         id.clone(),
         Some(serde_json::json!({ "role": old_role })),
-        Some(serde_json::json!({ "role": user.role })),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    user.role = req.role;
+    if us.save(&user).is_err() {
+        // alan0x: a known save failure is indistinguishable from an
+        // interrupted operation without the aborted outcome.
+        super::admin_audit::record_admin_abort(
+            &state,
+            Some(&identity),
+            "user.role.update",
+            id.clone(),
+            "save_failed",
+        );
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    super::admin_audit::record_admin_outcome(
+        &state,
+        Some(&identity),
+        "user.role.update",
+        id.clone(),
+        serde_json::json!({ "role": user.role }),
+    );
     tracing::info!(
         user_id = %id,
         old_role = ?old_role,
@@ -473,4 +491,70 @@ async fn delete_profile_record(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// alan0x (T-0937 rework): a failed role save leaves a durable
+    /// intent+aborted pair — never a bare intent.
+    #[tokio::test]
+    async fn role_save_failure_records_aborted_outcome() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = AppState::empty_for_tests();
+        state.user_store = Some(Arc::new(
+            crate::user_store::UserStore::open(temp.path()).unwrap(),
+        ));
+        state.admin_audit_store = Some(Arc::new(
+            octos_store::admin_audit_store::AdminAuditStore::open(temp.path()).unwrap(),
+        ));
+        let state = Arc::new(state);
+        let us = state.user_store.as_ref().unwrap();
+        us.save(&crate::user_store::User {
+            id: "alice".into(),
+            email: "alice@x.io".into(),
+            name: "Alice".into(),
+            role: crate::user_store::UserRole::User,
+            created_at: chrono::Utc::now(),
+            last_login_at: None,
+        })
+        .unwrap();
+
+        // Block ONLY the role save: a directory at the save's tmp path
+        // (File::create fails; the existing record stays readable).
+        let users_dir = temp.path().join("users");
+        std::fs::create_dir(users_dir.join("alice.json.tmp")).unwrap();
+        let err = update_user(
+            State(state.clone()),
+            axum::Extension(AuthIdentity::Admin),
+            Path("alice".into()),
+            Json(UpdateUserRequest {
+                role: crate::user_store::UserRole::Admin,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, StatusCode::INTERNAL_SERVER_ERROR);
+
+        let mut phases: Vec<String> = state
+            .admin_audit_store
+            .as_ref()
+            .unwrap()
+            .list(octos_store::admin_audit_store::AdminAuditQuery::default())
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|e| e.action == "user.role.update")
+            .filter_map(|e| {
+                e.after_summary
+                    .as_ref()?
+                    .get("phase")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        phases.sort();
+        assert_eq!(phases, ["aborted", "intent"]);
+    }
 }

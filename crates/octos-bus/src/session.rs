@@ -19,6 +19,9 @@ pub mod delivery;
 mod lifecycle;
 #[path = "session_mutations.rs"]
 mod mutations;
+#[path = "session_snapshot.rs"]
+mod snapshot;
+pub use snapshot::with_session_snapshot;
 
 #[cfg(unix)]
 type DeliveryWorkspaceHandle = (PathBuf, octos_core::gateway::DeliveryFileStamp);
@@ -455,21 +458,28 @@ fn fold_session_timeline(timeline: Vec<SessionTimelineItem>) -> Vec<Message> {
 fn fold_session_timeline_tracking_spill(
     timeline: Vec<SessionTimelineItem>,
 ) -> (Vec<Message>, bool) {
-    let mut messages: Vec<Message> = Vec::new();
+    let mut messages = Vec::new();
+    let spilled = replay_session_timeline(&mut messages, timeline);
+    synthesize_thread_ids(&mut messages);
+    (messages, spilled)
+}
+
+fn replay_session_timeline(
+    messages: &mut Vec<Message>,
+    timeline: impl IntoIterator<Item = SessionTimelineItem>,
+) -> bool {
     let mut spilled = false;
     for item in timeline {
         match item {
             SessionTimelineItem::Message(message) => messages.push(*message),
             SessionTimelineItem::Rollback { num_turns, .. } => {
-                synthesize_thread_ids(&mut messages);
-                let dropped =
-                    crate::resume_policy::drop_last_n_user_turns(&mut messages, num_turns);
+                synthesize_thread_ids(messages);
+                let dropped = crate::resume_policy::drop_last_n_user_turns(messages, num_turns);
                 spilled |= dropped < num_turns;
             }
         }
     }
-    synthesize_thread_ids(&mut messages);
-    (messages, spilled)
+    spilled
 }
 
 /// Assemble the ordered `Message` list from a session JSONL's post-meta lines,

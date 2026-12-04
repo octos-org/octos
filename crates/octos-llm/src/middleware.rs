@@ -82,11 +82,6 @@ impl MiddlewareStack {
         self.layers.push(layer);
         self
     }
-
-    /// Number of middleware layers.
-    pub fn layer_count(&self) -> usize {
-        self.layers.len()
-    }
 }
 
 #[async_trait]
@@ -258,11 +253,6 @@ impl CostTracker {
 
     pub fn total_output_tokens(&self) -> u64 {
         self.total_output.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn request_count(&self) -> u64 {
-        self.request_count
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

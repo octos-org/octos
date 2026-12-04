@@ -2,14 +2,13 @@
 //!
 //! [`SwarmResult`] is returned by [`Swarm::dispatch`](crate::Swarm::dispatch)
 //! and captures everything a supervisor needs to render a post-dispatch
-//! report: per-subtask provenance, the aggregate artifact, the M4.3
-//! validator outcomes, and the rolled-up cost.
+//! report: per-subtask provenance, the aggregate artifact, and the
+//! rolled-up cost.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use octos_agent::tools::mcp_agent::DispatchOutcome;
-use octos_agent::validators::ValidatorOutcome;
 use serde::{Deserialize, Serialize};
 
 use crate::topology::SwarmTopology;
@@ -28,15 +27,6 @@ pub enum SubtaskStatus {
 }
 
 impl SubtaskStatus {
-    /// Stable label for metrics and event payloads.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::RetryableFailed => "retryable_failed",
-            Self::TerminalFailed => "terminal_failed",
-        }
-    }
-
     /// Map the MCP [`DispatchOutcome`] to a swarm-level status. Only
     /// [`DispatchOutcome::Success`] counts as completed. Remote /
     /// timeout errors are retryable; transport, protocol and SSRF
@@ -159,9 +149,6 @@ pub struct SwarmResult {
     pub per_task_outcomes: Vec<SubtaskOutcome>,
     /// Flattened aggregate artifact.
     pub aggregate_artifact: AggregateArtifact,
-    /// Outcomes from the M4.3 aggregate validator (if configured).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub validator_results: Vec<ValidatorOutcome>,
     /// Rolled-up cost from the cost ledger. `None` until M7.4 lands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_cost_usd: Option<f64>,
@@ -172,7 +159,6 @@ impl SwarmResult {
         dispatch_id: String,
         topology: &SwarmTopology,
         per_task_outcomes: Vec<SubtaskOutcome>,
-        validator_results: Vec<ValidatorOutcome>,
         total_cost_usd: Option<f64>,
         retry_rounds_used: u32,
     ) -> Self {
@@ -193,20 +179,16 @@ impl SwarmResult {
             && per_task_outcomes
                 .iter()
                 .any(|outcome| outcome.last_dispatch_outcome == "not_run");
-        let validator_failed = validator_results
-            .iter()
-            .any(|result| !result.required_gate_passed());
 
-        let outcome =
-            if completed_subtasks == total_subtasks && total_subtasks > 0 && !validator_failed {
-                SwarmOutcomeKind::Success
-            } else if aborted {
-                SwarmOutcomeKind::Aborted
-            } else if completed_subtasks == 0 && total_subtasks > 0 {
-                SwarmOutcomeKind::Failed
-            } else {
-                SwarmOutcomeKind::Partial
-            };
+        let outcome = if completed_subtasks == total_subtasks && total_subtasks > 0 {
+            SwarmOutcomeKind::Success
+        } else if aborted {
+            SwarmOutcomeKind::Aborted
+        } else if completed_subtasks == 0 && total_subtasks > 0 {
+            SwarmOutcomeKind::Failed
+        } else {
+            SwarmOutcomeKind::Partial
+        };
 
         let aggregate_artifact = build_aggregate(&per_task_outcomes);
 
@@ -219,7 +201,6 @@ impl SwarmResult {
             retry_rounds_used,
             per_task_outcomes,
             aggregate_artifact,
-            validator_results,
             total_cost_usd,
         }
     }

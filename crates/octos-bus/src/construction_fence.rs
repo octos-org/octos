@@ -11,20 +11,11 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use octos_core::SessionKey;
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock, RwLockReadGuard};
 
+#[derive(Default)]
 struct KeyFence {
     gate: Arc<RwLock<()>>,
     deleting: AtomicUsize,
     tickets: Mutex<Vec<Weak<ConstructionTicket>>>,
-}
-
-impl KeyFence {
-    fn new() -> Self {
-        Self {
-            gate: Arc::new(RwLock::new(())),
-            deleting: AtomicUsize::new(0),
-            tickets: Mutex::new(Vec::new()),
-        }
-    }
 }
 
 fn key_fence(key: &SessionKey) -> Arc<KeyFence> {
@@ -37,7 +28,7 @@ fn key_fence(key: &SessionKey) -> Arc<KeyFence> {
     if let Some(fence) = fences.get(&key.0).and_then(Weak::upgrade) {
         return fence;
     }
-    let fence = Arc::new(KeyFence::new());
+    let fence = Arc::new(KeyFence::default());
     fences.insert(key.0.clone(), Arc::downgrade(&fence));
     fence
 }
@@ -98,23 +89,10 @@ impl ConstructionTicket {
     }
 }
 
-struct PendingDeletion {
-    fence: Arc<KeyFence>,
-    armed: bool,
-}
-
-impl Drop for PendingDeletion {
-    fn drop(&mut self) {
-        if self.armed {
-            self.fence.deleting.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-}
-
 /// Holds deletion exclusion for the complete filesystem/registry cleanup.
 pub(crate) struct ConstructionDeletion {
     fence: Arc<KeyFence>,
-    _guard: OwnedRwLockWriteGuard<()>,
+    write: Option<OwnedRwLockWriteGuard<()>>,
 }
 
 impl Drop for ConstructionDeletion {
@@ -129,28 +107,16 @@ impl Drop for ConstructionDeletion {
 pub(crate) async fn begin_session_deletion(key: &SessionKey) -> ConstructionDeletion {
     let fence = key_fence(key);
     fence.deleting.fetch_add(1, Ordering::AcqRel);
-    let mut pending = PendingDeletion {
-        fence: fence.clone(),
-        armed: true,
-    };
-    let guard = fence.gate.clone().write_owned().await;
-    pending.armed = false;
-    let tickets = {
-        let mut registered = fence
-            .tickets
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        registered.retain(|ticket| ticket.strong_count() > 0);
-        registered
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect::<Vec<_>>()
-    };
-    for ticket in tickets {
+    let mut deletion = ConstructionDeletion { fence, write: None };
+    deletion.write = Some(deletion.fence.gate.clone().write_owned().await);
+    let mut tickets = deletion
+        .fence
+        .tickets
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for ticket in tickets.drain(..).filter_map(|ticket| ticket.upgrade()) {
         ticket.cancelled.store(true, Ordering::Release);
     }
-    ConstructionDeletion {
-        fence,
-        _guard: guard,
-    }
+    drop(tickets);
+    deletion
 }

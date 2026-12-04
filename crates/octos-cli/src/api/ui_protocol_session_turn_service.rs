@@ -78,8 +78,6 @@ pub(super) struct TurnRun {
     pub(super) steer_buffer: Option<octos_agent::SharedSteerBuffer>,
     pub(super) interactive_goal_binding: Option<(String, String)>,
     pub(super) turn_cancel: tokio_util::sync::CancellationToken,
-    #[cfg(any(test, feature = "transport-test-fixtures"))]
-    pub(super) fixture: Option<M9ProtocolFixture>,
 }
 
 impl TurnCaller for WsConnection {
@@ -120,24 +118,6 @@ impl TurnCaller for WsConnection {
 
 impl TurnRunner for WsConnection {
     async fn run(self, run: TurnRun) {
-        #[cfg(any(test, feature = "transport-test-fixtures"))]
-        if let Some(fixture) = run.fixture {
-            run_m9_fixture_turn(
-                self,
-                run.state,
-                run.ledger,
-                run.contracts,
-                run.params,
-                // #2081 — the turn's resolved profile for fixture-seeded
-                // agent mirrors (same value run_standalone_turn receives).
-                run.resolved_profile_id.as_deref(),
-                fixture,
-                run.turn_state,
-                run.interrupt_rx,
-            )
-            .await;
-            return;
-        }
         run_admitted_turn(Arc::new(self), run).await;
     }
 }
@@ -549,68 +529,58 @@ impl<'a> SessionTurnService<'a> {
             None => prompt,
         };
 
-        #[cfg(any(test, feature = "transport-test-fixtures"))]
-        let fixture = m9_protocol_fixture_for_prompt(&prompt);
-        let mut background_profile = None;
-        let mut notification_profile = None;
-        #[cfg(any(test, feature = "transport-test-fixtures"))]
-        let is_fixture = fixture.is_some();
-        #[cfg(not(any(test, feature = "transport-test-fixtures")))]
-        let is_fixture = false;
-        if !is_fixture {
-            // M11-F: validate that a `ProfileRuntime` is registered for the
-            // routed profile BEFORE spawning the turn task. The legacy
-            // `validate_runtime` (which checked `state.agent` /
-            // `state.sessions`) was deleted; the equivalent gate now is
-            // "the SessionRuntimeCache can resolve a ProfileRuntime for
-            // this session's profile id". Fail fast with the same
-            // `runtime_unavailable` shape so existing clients see no wire
-            // change.
-            let active_profile_id = params
-                .session_id
-                .profile_id()
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    connection_profile_id
-                        .or(routed_profile_id)
-                        .map(ToOwned::to_owned)
-                })
-                // #2162: a raw id on an unscoped, un-routed connection — the
-                // profile the session's `session/open` resolved under.
-                .or_else(|| session_open_profiles().lookup(&params.session_id));
-            if let Some(profile_id) = active_profile_id.as_deref() {
-                if let Err(error) = ensure_known_profile(state, profile_id) {
-                    return Err(Refused::Error(error));
-                }
-            }
-            let Some(profile_runtime) =
-                resolve_session_profile_runtime(state, active_profile_id.as_deref())
-            else {
-                return Err(Refused::Error(runtime_unavailable_error(
-                    profile_runtime_unavailable_message(
-                        state,
-                        active_profile_id.as_deref().unwrap_or("<unset>"),
-                    ),
-                )));
-            };
-            background_profile = Some(profile_runtime.profile_id.clone());
-            if state.host_managed.is_none()
-                && caller.ingress_generation().is_none()
-                && params.session_id.topic().is_none()
-            {
-                notification_profile = Some((
-                    profile_runtime.profile_id.clone(),
-                    profile_runtime.data_dir.clone(),
-                ));
-            }
-            if let Err(error) = require_recovered_scoped_session_open(
-                state,
-                ledger,
-                &params.session_id,
-                &profile_runtime.profile_id,
-            ) {
+        // M11-F: validate that a `ProfileRuntime` is registered for the
+        // routed profile BEFORE spawning the turn task. The legacy
+        // `validate_runtime` (which checked `state.agent` /
+        // `state.sessions`) was deleted; the equivalent gate now is
+        // "the SessionRuntimeCache can resolve a ProfileRuntime for
+        // this session's profile id". Fail fast with the same
+        // `runtime_unavailable` shape so existing clients see no wire
+        // change.
+        let active_profile_id = params
+            .session_id
+            .profile_id()
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                connection_profile_id
+                    .or(routed_profile_id)
+                    .map(ToOwned::to_owned)
+            })
+            // #2162: a raw id on an unscoped, un-routed connection — the
+            // profile the session's `session/open` resolved under.
+            .or_else(|| session_open_profiles().lookup(&params.session_id));
+        if let Some(profile_id) = active_profile_id.as_deref() {
+            if let Err(error) = ensure_known_profile(state, profile_id) {
                 return Err(Refused::Error(error));
             }
+        }
+        let Some(profile_runtime) =
+            resolve_session_profile_runtime(state, active_profile_id.as_deref())
+        else {
+            return Err(Refused::Error(runtime_unavailable_error(
+                profile_runtime_unavailable_message(
+                    state,
+                    active_profile_id.as_deref().unwrap_or("<unset>"),
+                ),
+            )));
+        };
+        let background_profile = Some(profile_runtime.profile_id.clone());
+        let notification_profile = (state.host_managed.is_none()
+            && caller.ingress_generation().is_none()
+            && params.session_id.topic().is_none())
+        .then(|| {
+            (
+                profile_runtime.profile_id.clone(),
+                profile_runtime.data_dir.clone(),
+            )
+        });
+        if let Err(error) = require_recovered_scoped_session_open(
+            state,
+            ledger,
+            &params.session_id,
+            &profile_runtime.profile_id,
+        ) {
+            return Err(Refused::Error(error));
         }
 
         let state_for_turn = state.clone();
@@ -624,11 +594,8 @@ impl<'a> SessionTurnService<'a> {
         let turn_state_for_task = turn_state.clone();
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
         // `turn/steer` pending-input buffer (codex `TurnState.pending_input`).
-        // Regular standalone turns are steerable; M9 protocol fixture turns are
-        // not (they never run the agent loop, so a pushed input would silently
-        // vanish — advertise that by registering no buffer).
         let steer_buffer: Option<octos_agent::SharedSteerBuffer> =
-            (!is_fixture).then(|| Arc::new(octos_agent::SteerBuffer::default()));
+            Some(Arc::new(octos_agent::SteerBuffer::default()));
         let steer_buffer_for_turn = steer_buffer.clone();
         let resolved_profile_id = connection_profile_id
             .or(routed_profile_id)
@@ -731,8 +698,6 @@ impl<'a> SessionTurnService<'a> {
                     steer_buffer: steer_buffer_for_turn,
                     interactive_goal_binding,
                     turn_cancel: turn_cancel_for_agent,
-                    #[cfg(any(test, feature = "transport-test-fixtures"))]
-                    fixture,
                 })
                 .await;
         });
