@@ -278,8 +278,9 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
                 .map(String::as_str)
                 .unwrap_or("false")
                 == "true";
+            let calendar = cron_fire_calendar(continuation, chrono::Utc::now()).unwrap_or_default();
             format!(
-                "[system-internal]\nA scheduled cron job {job_id} is due{}.\n\n\
+                "[system-internal]\nA scheduled cron job {job_id} is due{}.{calendar}\n\n\
                  If the job compares workspace files, read the current input and its saved baseline \
                  with tools on this run, even after repeated identical results. Report a change or \
                  no change only from successful reads of both. If a required read fails, name the \
@@ -294,6 +295,30 @@ pub(crate) fn master_continuation_prompt(continuation: &QueuedMasterContinuation
             group = continuation.group_id.as_str(),
         ),
     }
+}
+
+fn cron_fire_calendar(
+    continuation: &QueuedMasterContinuation,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let scheduled_ms = continuation
+        .metadata
+        .get(CRON_FIRE_META_SCHEDULED_MS)?
+        .parse()
+        .ok()?;
+    let scheduled = chrono::DateTime::from_timestamp_millis(scheduled_ms)?;
+    let timezone: chrono_tz::Tz = continuation
+        .metadata
+        .get(CRON_FIRE_META_TIMEZONE)?
+        .parse()
+        .ok()?;
+    let format = "%Y-%m-%d (%A) %H:%M:%S %:z";
+    Some(format!(
+        "\nTask timezone: {timezone}. Scheduled occurrence: {}. Actual turn time: {}. \
+         Use the scheduled local date for this occurrence’s report and distinguish it from the actual time when catching up.",
+        scheduled.with_timezone(&timezone).format(format),
+        now.with_timezone(&timezone).format(format),
+    ))
 }
 
 /// Fleet-keeper wake prompt from pre-stuffed metadata (no I/O). Objective and
