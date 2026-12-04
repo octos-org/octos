@@ -1,7 +1,7 @@
 use octos_ui_protocol::ui_protocol::{MAX_TEXT_FRAME_BYTES, RpcError, RpcResponse};
 use serde_json::{Value, json};
 
-use crate::commands::skills::SkillEntry;
+use octos_services::skills_manager::SkillEntry;
 
 /// Keep the original list deliverable even if many packages provide a summary.
 pub(super) fn list_result(

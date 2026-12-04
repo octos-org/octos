@@ -22,15 +22,21 @@ use octos_llm::{AdaptiveRouter, LlmProvider, QosCatalog};
 use octos_memory::{EpisodeStore, MemoryStore};
 use tracing::{info, warn};
 
-use crate::commands::chat;
-use crate::commands::gateway::build_system_prompt;
-use crate::commands::gateway::profile_factory::{profile_plugin_env, profile_search_provider_keys};
 use crate::config::Config;
 use crate::cron_tool::CronTool;
 use crate::profiles::{ReviewConfig, UserProfile, config_from_profile};
 use crate::qos_catalog::{ExporterMode, build_adaptive_provider_chain};
+use crate::runtime::embedder::create_embedder_async;
+use crate::runtime::profile_env::{
+    apply_resolved_profile_llm_env, build_research_synthesis_config, profile_plugin_env,
+    profile_search_provider_keys,
+};
 use crate::skills_scope::{
     build_account_skills_loader, discover_ominix_url, push_runtime_plugin_env,
+};
+use octos_services::provider_factory::create_provider_with_api_type;
+use octos_services::runtime_prompts::{
+    GatewayPromptParts, build_system_prompt, load_profile_prompt_template,
 };
 
 /// Create directories that background profile services expect to exist for
@@ -317,7 +323,7 @@ pub fn build_goal_verifier_provider(config: &Config) -> Result<Option<Arc<dyn Ll
     // #1935 codex blocker — never let the global auth store satisfy the
     // verifier lane's credential (see the doc comment above).
     sp_config.bypass_auth_store = true;
-    match chat::create_provider_with_api_type(
+    match create_provider_with_api_type(
         &sp.provider,
         &sp_config,
         sp.model.clone(),
@@ -643,7 +649,7 @@ pub struct ProfileRuntime {
     /// The same prompt split at the memory slot — per-session agents
     /// compose `pre → [memory segment] → post` to keep the pre-refactor
     /// precedence (memory before skills/tool guidance).
-    pub prompt_parts: crate::commands::gateway::prompt::GatewayPromptParts,
+    pub prompt_parts: GatewayPromptParts,
 
     /// Hook configurations contributed by loaded plugins (skill
     /// manifests can declare `before_tool_call` / `after_tool_call` /
@@ -996,8 +1002,7 @@ impl ProfileRuntime {
         }
         if let Some(profile) = &self.agent_profile
             && let Some(template) = &profile.system_prompt_template
-            && let Some(template) =
-                crate::commands::load_profile_prompt_template(&profile.name, template)
+            && let Some(template) = load_profile_prompt_template(&profile.name, template)
         {
             prompt_parts.pre_memory = template;
             prompt_parts.uses_bundled_base = false;
@@ -1330,9 +1335,16 @@ impl ProfileRuntime {
         // Step 3: build the LLM provider chain.
         let base_provider = match provider_override {
             Some(provider) => provider,
-            None => chat::create_provider(&provider_name, &config, model, base_url).wrap_err_with(
-                || format!("failed to create LLM provider for profile '{}'", profile.id),
-            )?,
+            None => create_provider_with_api_type(
+                &provider_name,
+                &config,
+                model,
+                base_url,
+                config.api_type.as_deref(),
+            )
+            .wrap_err_with(|| {
+                format!("failed to create LLM provider for profile '{}'", profile.id)
+            })?,
         };
         let primary_model_id = base_provider.model_id().to_string();
         let bundle = build_adaptive_provider_chain(
@@ -1389,7 +1401,7 @@ impl ProfileRuntime {
                 shared.tool_config.clone(),
             )
         } else {
-            let embedder = chat::create_embedder_async(&config)
+            let embedder = create_embedder_async(&config)
                 .await
                 .map(|e| e as Arc<dyn octos_llm::EmbeddingProvider>);
             let index_dimension = embedder
@@ -1455,7 +1467,7 @@ impl ProfileRuntime {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| data_dir.to_path_buf());
         let mut plugin_env_template = profile_plugin_env(profile);
-        crate::commands::gateway::profile_factory::apply_resolved_profile_llm_env(
+        apply_resolved_profile_llm_env(
             &mut plugin_env_template,
             &config,
             &profile.updated_at.to_rfc3339(),
@@ -1628,8 +1640,7 @@ impl ProfileRuntime {
             plugin_dirs: plugin_dirs.clone(),
             plugin_env: plugin_env_template.clone(),
             work_dir: plugin_work_dir,
-            synthesis_config:
-                crate::commands::gateway::profile_factory::build_research_synthesis_config(&config),
+            synthesis_config: build_research_synthesis_config(&config),
             require_signed: config.plugins.require_signed,
             tool_policy: config.tool_policy.clone(),
             context_filter: config.context_filter.clone(),
@@ -2024,7 +2035,7 @@ impl ProfileRuntime {
         }
         let memory_refresh = if memory_refresh_enabled {
             let refresh_cfg = config.memory.as_ref().and_then(|m| m.refresh.as_ref());
-            crate::memory_refresh::MemoryRefreshService::try_start(
+            crate::memory_refresh::MemoryRefreshService::try_start_with_filter(
                 data_dir.to_path_buf(),
                 memory_store.clone(),
                 crate::memory_refresh::resolve_refresh_provider(
@@ -2038,6 +2049,10 @@ impl ProfileRuntime {
                     refresh_cfg.and_then(|r| r.consolidate_model.as_deref()),
                 ),
                 crate::config::MemoryRefreshConfig::knobs(config.memory.as_ref()),
+                Some(Arc::new(|peers_root, key| {
+                    crate::peers::app_binding::resolve_session_app_binding(peers_root, key)
+                        .is_bound_or_refused()
+                })),
             )
             .map(Arc::new)
         } else {

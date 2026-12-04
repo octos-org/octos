@@ -8,6 +8,7 @@ pub mod agent_repo_git;
 pub mod env_hygiene;
 pub mod file_handle;
 pub mod git_worktree;
+pub mod process_util;
 pub mod session_scope;
 
 pub use env_hygiene::{

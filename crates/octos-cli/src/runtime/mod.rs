@@ -56,6 +56,7 @@
 pub mod cache;
 mod chat_office;
 pub(crate) mod chat_workspace;
+pub(crate) mod embedder;
 pub mod execution_environment;
 pub(crate) mod host_scope;
 pub mod launch;
@@ -63,6 +64,7 @@ pub mod launch;
 pub(crate) mod local_oup;
 pub mod memory_namespace;
 pub mod profile;
+pub(crate) mod profile_env;
 pub mod profile_registry;
 pub mod session;
 pub mod session_ownership;
@@ -74,3 +76,46 @@ pub use cache::SessionRuntimeCache;
 pub use profile::{BootstrapRole, ProfileRuntime};
 pub use profile_registry::ProfileRuntimeRegistry;
 pub use session::SessionRuntime;
+
+#[cfg(test)]
+mod layering_tests {
+    /// Guardrail (T-18): `runtime/` and `api/` must NEVER depend upward on
+    /// `crate::commands::`. Command handlers call downward into `runtime/` and
+    /// `octos-services`, never the reverse.
+    #[test]
+    fn t18_no_upward_commands_imports_in_runtime_or_api() {
+        fn scan_dir(dir: &std::path::Path, violations: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    scan_dir(&path, violations);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let content = std::fs::read_to_string(&path).expect("read rs");
+                    let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+                    for (idx, line) in prod.lines().enumerate() {
+                        let trimmed = line.trim();
+                        if trimmed.starts_with("//") {
+                            continue;
+                        }
+                        if trimmed.contains("crate::commands::") {
+                            violations.push(format!("{}:{}: {trimmed}", path.display(), idx + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut violations = Vec::new();
+        scan_dir(&src_dir.join("runtime"), &mut violations);
+        scan_dir(&src_dir.join("api"), &mut violations);
+        assert!(
+            violations.is_empty(),
+            "runtime/ and api/ must not import upward from crate::commands:::\n{}",
+            violations.join("\n")
+        );
+    }
+}

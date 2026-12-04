@@ -22,7 +22,13 @@ use octos_memory::MemoryStore;
 use super::extract::{EXTRACTION_SYSTEM_PROMPT, parse_extraction_response, validate_items};
 use super::input::{build_input_lines, render_transcript};
 
-pub use octos_services::config::RefreshKnobs;
+pub use crate::config::RefreshKnobs;
+
+/// Optional predicate returning `true` when a session belongs to a host-owned
+/// app peer (whose transcript must stay confined to its own memory namespace
+/// rather than leaking into the profile's memory sweep).
+pub type SessionAppBindingFilter =
+    Arc<dyn Fn(&Path, &octos_core::SessionKey) -> bool + Send + Sync>;
 
 const MAX_EXTRACT_INPUT_BYTES: usize = 512 * 1024;
 /// Per-session consecutive failure cap before the session is skipped.
@@ -151,6 +157,26 @@ impl MemoryRefreshService {
         consolidate_provider: Arc<dyn LlmProvider>,
         knobs: RefreshKnobs,
     ) -> Option<Self> {
+        Self::try_start_with_filter(
+            data_dir,
+            memory_store,
+            provider,
+            consolidate_provider,
+            knobs,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::try_start`] accepting an optional host-app-binding
+    /// filter so profile-level sweeps exclude host-owned app peers.
+    pub fn try_start_with_filter(
+        data_dir: PathBuf,
+        memory_store: Arc<MemoryStore>,
+        provider: Arc<dyn LlmProvider>,
+        consolidate_provider: Arc<dyn LlmProvider>,
+        knobs: RefreshKnobs,
+        app_bound_filter: Option<SessionAppBindingFilter>,
+    ) -> Option<Self> {
         let lock_file = match acquire_refresh_lock(&data_dir) {
             Ok(Some(file)) => file,
             Ok(None) => {
@@ -209,18 +235,24 @@ impl MemoryRefreshService {
                     // staged remember/forget notes may not wait behind an
                     // unrelated broken session. First error wins the report.
                     let extract_result = if full_pass {
-                        run_extraction_pass(&data_dir, &memory_store, provider.as_ref(), &knobs)
-                            .await
-                            .map(|report| {
-                                if report.extracted > 0 || report.skipped_budget {
-                                    tracing::info!(
-                                        extracted = report.extracted,
-                                        candidates = report.candidates,
-                                        skipped_budget = report.skipped_budget,
-                                        "memory extraction pass complete"
-                                    );
-                                }
-                            })
+                        run_extraction_pass(
+                            &data_dir,
+                            &memory_store,
+                            provider.as_ref(),
+                            &knobs,
+                            app_bound_filter.as_ref(),
+                        )
+                        .await
+                        .map(|report| {
+                            if report.extracted > 0 || report.skipped_budget {
+                                tracing::info!(
+                                    extracted = report.extracted,
+                                    candidates = report.candidates,
+                                    skipped_budget = report.skipped_budget,
+                                    "memory extraction pass complete"
+                                );
+                            }
+                        })
                     } else {
                         Ok(())
                     };
@@ -365,6 +397,26 @@ pub async fn run_once(
     consolidate_provider: Arc<dyn LlmProvider>,
     knobs: &RefreshKnobs,
 ) -> Result<PassReport> {
+    run_once_with_filter(
+        data_dir,
+        memory_store,
+        provider,
+        consolidate_provider,
+        knobs,
+        None,
+    )
+    .await
+}
+
+/// Variant of [`run_once`] accepting an optional host-app-binding filter.
+pub async fn run_once_with_filter(
+    data_dir: &Path,
+    memory_store: &Arc<MemoryStore>,
+    provider: &dyn LlmProvider,
+    consolidate_provider: Arc<dyn LlmProvider>,
+    knobs: &RefreshKnobs,
+    app_bound_filter: Option<SessionAppBindingFilter>,
+) -> Result<PassReport> {
     let Some(_lock) = acquire_refresh_lock(data_dir)? else {
         let holder = std::fs::read_to_string(data_dir.join("memory").join(".refresh.lock"))
             .unwrap_or_default();
@@ -375,7 +427,14 @@ pub async fn run_once(
     };
     // Consolidation runs even when extraction fails — staged host notes
     // must apply regardless; the extraction error is surfaced after.
-    let extract_result = run_extraction_pass(data_dir, memory_store, provider, knobs).await;
+    let extract_result = run_extraction_pass(
+        data_dir,
+        memory_store,
+        provider,
+        knobs,
+        app_bound_filter.as_ref(),
+    )
+    .await;
     let consolidate_result = run_consolidation_pass(data_dir, consolidate_provider, knobs).await;
     let report = extract_result?;
     consolidate_result?;
@@ -417,6 +476,7 @@ pub(crate) async fn run_extraction_pass(
     memory_store: &Arc<MemoryStore>,
     provider: &dyn LlmProvider,
     knobs: &RefreshKnobs,
+    app_bound_filter: Option<&SessionAppBindingFilter>,
 ) -> Result<PassReport> {
     let mut report = PassReport::default();
     let state_path = data_dir.join("memory").join("refresh_state.json");
@@ -430,8 +490,7 @@ pub(crate) async fn run_extraction_pass(
     // must never read its transcript into the profile's memory.
     let peers_root = data_dir.join("peers");
     let app_bound = |key: &octos_core::SessionKey| {
-        crate::peers::app_binding::resolve_session_app_binding(&peers_root, key)
-            .is_bound_or_refused()
+        app_bound_filter.is_some_and(|filter| filter(&peers_root, key))
     };
 
     // Pre-upgrade cursor backfill — INDEPENDENT of extraction eligibility
@@ -639,7 +698,7 @@ pub(crate) async fn run_consolidation_pass(
     let allow_merge = state.consolidations_today < knobs.max_consolidations_per_day
         && state.tokens_today < knobs.max_daily_tokens;
 
-    let mut params = crate::memory_consolidate::ConsolidateParams::new(data_dir.join("memory"));
+    let mut params = octos_memory::consolidate::ConsolidateParams::new(data_dir.join("memory"));
     params.max_memory_file_tokens = knobs.max_memory_file_tokens;
     params.unused_days = knobs.unused_days;
     params.pending_confirm_days = knobs.pending_confirm_days;
@@ -659,7 +718,7 @@ pub(crate) async fn run_consolidation_pass(
         }
     }
 
-    let outcome = crate::memory_consolidate::run_consolidation(provider, &params).await?;
+    let outcome = octos_memory::consolidate::run_consolidation(provider, &params).await?;
 
     if outcome.skipped_clean {
         return Ok(());

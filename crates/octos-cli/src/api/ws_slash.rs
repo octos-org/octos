@@ -60,7 +60,7 @@ use octos_bus::SessionManager;
 use octos_core::SessionKey;
 use tokio::sync::Mutex;
 
-use crate::commands::gateway::prompt::{CLIENT_HANDLED_COMMANDS, SERVER_STATE_COMMANDS};
+use octos_services::runtime_prompts::{CLIENT_HANDLED_COMMANDS, SERVER_STATE_COMMANDS};
 
 /// References to the per-turn state the WS slash dispatcher needs.
 ///

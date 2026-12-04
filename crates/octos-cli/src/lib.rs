@@ -79,10 +79,10 @@ pub(crate) mod contracts;
 pub mod cron_tool;
 pub mod gateway_dispatcher;
 pub mod goal_tool;
+pub use octos_memory::consolidate as memory_consolidate;
+pub use octos_services::memory_refresh;
 #[cfg(feature = "api")]
 pub use octos_store::login_allowlist;
-pub mod memory_consolidate;
-pub mod memory_refresh;
 #[cfg(feature = "api")]
 pub mod monitor;
 pub(crate) mod obs_events;
@@ -96,7 +96,7 @@ pub use octos_services::persona_service;
 pub mod pending_messages;
 #[cfg(feature = "api")]
 pub mod process_manager;
-pub(crate) mod process_util;
+pub(crate) use octos_runtime_support::process_util;
 pub mod profile_qr;
 pub mod profiles;
 pub mod project_templates;

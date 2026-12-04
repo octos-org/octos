@@ -4,6 +4,7 @@
 //! - Episode storage (summaries of completed tasks)
 //! - Memory store (long-term, daily notes)
 
+pub mod consolidate;
 pub mod guard;
 
 mod episode;

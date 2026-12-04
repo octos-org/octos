@@ -23,11 +23,11 @@ use octos_runtime_support::{
 
 use super::ProfileRuntime;
 use super::execution_environment::ExecutionEnvironmentCache;
-use crate::commands::gateway::prompt::{
+use crate::cron_tool::CronTool;
+use octos_services::runtime_prompts::{
     SLASH_COMMANDS_SEGMENT_NAME, accepted_client_commands, render_client_commands,
     strip_slash_commands,
 };
-use crate::cron_tool::CronTool;
 
 /// All per-session state derived from a parent [`ProfileRuntime`].
 ///

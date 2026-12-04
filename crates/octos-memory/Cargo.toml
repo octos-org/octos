@@ -9,6 +9,7 @@ description = "Episodic memory layer for octos, extends codex-state"
 [dependencies]
 regex = { workspace = true }
 octos-core = { workspace = true }
+octos-llm = { workspace = true }
 # codex-state = { workspace = true }  # Enable when codex builds
 redb = { workspace = true }
 tokio = { workspace = true }
@@ -22,10 +23,10 @@ sha2 = { workspace = true }
 fs2 = { workspace = true }
 hnsw_rs = { workspace = true }
 bincode = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 tokio-test = { workspace = true }
-tempfile = { workspace = true }

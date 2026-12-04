@@ -13434,7 +13434,7 @@ fn raw_profile_skills_dir(
     profile_id: &str,
 ) -> Result<std::path::PathBuf, RpcError> {
     let store = profile_store(state)?;
-    crate::commands::skills::resolve_profile_skills_dir(store.as_ref(), profile_id).map_err(|err| {
+    crate::skills_scope::resolve_account_skills_dir(store.as_ref(), profile_id).map_err(|err| {
         RpcError::invalid_params(format!("profile skills unavailable: {err}")).with_data(json!({
             "kind": "profile_skills_unavailable",
             "profile_id": profile_id,
@@ -13452,7 +13452,7 @@ async fn raw_profile_skills_list(
     // Publish, runtime rebuild and rollback share this per-account guard.
     let _guard = state.profile_skill_mutation_locks.lock(&profile_id).await;
     let skills_dir = raw_profile_skills_dir(state, &profile_id)?;
-    let skills = crate::commands::skills::list_skills(&skills_dir)
+    let skills = octos_services::skills_manager::list_skills(&skills_dir)
         .map_err(|err| RpcError::internal_error(format!("failed to list skills: {err}")))?;
     installed_skills::list_result(&request.id, &profile_id, skills)
 }
@@ -14949,12 +14949,12 @@ async fn raw_profile_skills_registry_search(
     let params: RawProfileSkillsRegistrySearchParams = parse_raw_params(request)?;
     let profile_id = raw_profile_skill_profile_id(params.profile_id, connection_profile_id)?;
     let skills_dir = raw_profile_skills_dir(state, &profile_id)?;
-    let installed = crate::commands::skills::list_skills(&skills_dir)
+    let installed = octos_services::skills_manager::list_skills(&skills_dir)
         .map_err(|err| RpcError::internal_error(format!("failed to list skills: {err}")))?;
     let installed_names: HashSet<String> = installed.into_iter().map(|skill| skill.name).collect();
     let q = params.q;
     let packages = tokio::task::spawn_blocking(move || {
-        crate::commands::skills::search_registry(q.as_deref(), None)
+        octos_services::skills_manager::search_registry(q.as_deref(), None)
     })
     .await
     .map_err(|err| RpcError::internal_error(format!("registry search join error: {err}")))?
@@ -14992,7 +14992,7 @@ async fn raw_profile_skills_registry_search(
         // `install_reviewed` validates against, so the web can build a legal
         // install request for source-only or multi-platform packages without
         // guessing from the browser.
-        "server_platform": crate::commands::skills::platform_key(),
+        "server_platform": octos_services::skills_manager::platform_key(),
         "packages": packages,
     }))
 }
@@ -15013,7 +15013,7 @@ async fn raw_profile_skills_install(
     let branch = nonempty(params.branch).unwrap_or_else(|| "main".into());
     let force = params.force;
     let result = tokio::task::spawn_blocking(move || {
-        crate::commands::skills::install_skill(&skills_dir, &repo, force, &branch)
+        octos_services::skills_manager::install_skill(&skills_dir, &repo, force, &branch)
     })
     .await
     .map_err(|err| RpcError::internal_error(format!("skill install join error: {err}")))?
@@ -15050,14 +15050,14 @@ async fn raw_profile_skills_install_reviewed(
     // mutation, runtime rebuild and rollback must not interleave.
     let _mutation_guard = state.profile_skill_mutation_locks.lock(&profile_id).await;
     let skills_dir = raw_profile_skills_dir(state, &profile_id)?;
-    let install_request = crate::commands::skills::ReviewedInstallRequest {
+    let install_request = octos_services::skills_manager::ReviewedInstallRequest {
         package: params.package,
         repo: params.repo,
         source_commit: params.source_commit,
         reviewed_at: params.reviewed_at,
         platform: params.platform,
         artifact: params.artifact.map(|artifact| {
-            crate::commands::skills::ReviewedArtifactExpectation {
+            octos_services::skills_manager::ReviewedArtifactExpectation {
                 sha256: artifact.sha256,
                 signature: artifact.signature,
             }
@@ -15066,13 +15066,16 @@ async fn raw_profile_skills_install_reviewed(
     };
     let skills_dir_for_install = skills_dir.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        crate::commands::skills::install_reviewed_skill(&skills_dir_for_install, &install_request)
+        octos_services::skills_manager::install_reviewed_skill(
+            &skills_dir_for_install,
+            &install_request,
+        )
     })
     .await
     .map_err(|err| RpcError::internal_error(format!("reviewed skill install join error: {err}")))?
     .map_err(|err| {
         let kind = err
-            .downcast_ref::<crate::commands::skills::ReviewedInstallError>()
+            .downcast_ref::<octos_services::skills_manager::ReviewedInstallError>()
             .map(|typed| typed.kind)
             .unwrap_or("reviewed_install_failed");
         RpcError::invalid_params(format!("failed to install the reviewed skill: {err:#}"))
@@ -15088,7 +15091,7 @@ async fn raw_profile_skills_install_reviewed(
             let backup = outcome.backup_dir.clone();
             let skill_name = installed[0].clone();
             let rollback = tokio::task::spawn_blocking(move || {
-                crate::commands::skills::rollback_reviewed_install(
+                octos_services::skills_manager::rollback_reviewed_install(
                     &skills_dir_for_rollback,
                     &skill_name,
                     backup.as_deref(),
@@ -15111,12 +15114,14 @@ async fn raw_profile_skills_install_reviewed(
             error.data = Some(data);
             return Err(error);
         }
-        crate::commands::skills::commit_reviewed_install_backup(outcome.backup_dir.as_deref())
-            .map_err(|err| {
-                RpcError::internal_error(format!(
-                    "failed to clean up the replaced install backup: {err:#}"
-                ))
-            })?;
+        octos_services::skills_manager::commit_reviewed_install_backup(
+            outcome.backup_dir.as_deref(),
+        )
+        .map_err(|err| {
+            RpcError::internal_error(format!(
+                "failed to clean up the replaced install backup: {err:#}"
+            ))
+        })?;
     }
     Ok(json!({
         "profile_id": profile_id,
@@ -15145,10 +15150,12 @@ async fn raw_profile_skills_remove(
     let name =
         nonempty(Some(params.name)).ok_or_else(|| RpcError::invalid_params("name is required"))?;
     let removed = name.clone();
-    tokio::task::spawn_blocking(move || crate::commands::skills::remove_skill(&skills_dir, &name))
-        .await
-        .map_err(|err| RpcError::internal_error(format!("skill remove join error: {err}")))?
-        .map_err(|err| RpcError::invalid_params(format!("failed to remove skill: {err}")))?;
+    tokio::task::spawn_blocking(move || {
+        octos_services::skills_manager::remove_skill(&skills_dir, &name)
+    })
+    .await
+    .map_err(|err| RpcError::internal_error(format!("skill remove join error: {err}")))?
+    .map_err(|err| RpcError::invalid_params(format!("failed to remove skill: {err}")))?;
     rebuild_profile_runtime_after_skill_mutation(state, &profile_id).await?;
     Ok(json!({
         "profile_id": profile_id,
@@ -18887,7 +18894,7 @@ fn build_peer_lane_provider(
         return None;
     };
     let sp_config = lane_provider_config(config, sp);
-    match crate::commands::chat::create_provider_with_api_type(
+    match octos_services::provider_factory::create_provider_with_api_type(
         &sp.provider,
         &sp_config,
         sp.model.clone(),

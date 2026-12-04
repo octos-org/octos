@@ -719,12 +719,16 @@ async fn run_refresh(data_dir: Option<PathBuf>) -> Result<()> {
         "octos memory refresh".cyan().bold(),
         provider.model_id()
     );
-    let report = crate::memory_refresh::run_once(
+    let report = crate::memory_refresh::run_once_with_filter(
         &data_dir,
         &memory_store,
         provider.as_ref(),
         consolidate_provider,
         &knobs,
+        Some(Arc::new(|peers_root, key| {
+            crate::peers::app_binding::resolve_session_app_binding(peers_root, key)
+                .is_bound_or_refused()
+        })),
     )
     .await?;
     println!(

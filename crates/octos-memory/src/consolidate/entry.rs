@@ -275,5 +275,5 @@ pub fn sha256_hex(s: &str) -> String {
 
 /// CJK-aware token estimate shared with `octos-memory` (no provider tokenizer).
 pub fn estimate_tokens(s: &str) -> usize {
-    octos_memory::estimate_tokens(s)
+    crate::estimate_tokens(s)
 }

@@ -6002,6 +6002,7 @@ dependencies = [
  "fs2",
  "hnsw_rs",
  "octos-core",
+ "octos-llm",
  "redb",
  "regex",
  "serde",
@@ -6110,21 +6111,27 @@ name = "octos-services"
 version = "2.1.0"
 dependencies = [
  "async-trait",
+ "cap-primitives",
  "chrono",
+ "colored 2.2.0",
  "dirs",
  "eyre",
  "flate2",
+ "fs2",
  "futures",
  "octos-agent",
  "octos-bus",
  "octos-core",
  "octos-llm",
  "octos-memory",
+ "octos-plugin",
  "octos-runtime-support",
+ "regex",
  "reqwest 0.12.28",
  "rustix",
  "serde",
  "serde_json",
+ "serde_norway",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -6133,6 +6140,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wiremock",
+ "zip",
 ]
 
 [[package]]
@@ -6213,11 +6221,18 @@ dependencies = [
 name = "office"
 version = "1.0.0"
 dependencies = [
+ "chrono",
+ "colored 2.2.0",
+ "dirs",
  "eyre",
  "image",
+ "octos-core",
+ "octos-runtime-support",
  "quick-xml 0.37.5",
+ "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "zip",
 ]
 

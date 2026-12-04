@@ -1141,9 +1141,9 @@ pub async fn my_profile_skills(
     ))?;
     let profile_id = resolve_my_profile_id(&identity, store, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &profile_id)
+    let skills_dir = crate::skills_scope::resolve_account_skills_dir(store, &profile_id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    let skills = crate::commands::skills::list_skills(&skills_dir)
+    let skills = octos_services::skills_manager::list_skills(&skills_dir)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(serde_json::json!({ "skills": skills })))
@@ -1169,12 +1169,12 @@ pub async fn my_profile_skill_registry(
     let profile_id = resolve_my_profile_id(&identity, store, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
     // Validate this profile has a resolvable skills scope.
-    crate::commands::skills::resolve_profile_skills_dir(store, &profile_id)
+    crate::skills_scope::resolve_account_skills_dir(store, &profile_id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
 
     let q = query.q;
     let packages = tokio::task::spawn_blocking(move || {
-        crate::commands::skills::search_registry(q.as_deref(), None)
+        octos_services::skills_manager::search_registry(q.as_deref(), None)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1196,11 +1196,16 @@ pub async fn install_my_profile_skill(
     ))?;
     let profile_id = resolve_my_profile_id(&identity, store, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &profile_id)
+    let skills_dir = crate::skills_scope::resolve_account_skills_dir(store, &profile_id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
 
     let result = tokio::task::spawn_blocking(move || {
-        crate::commands::skills::install_skill(&skills_dir, &req.repo, req.force, &req.branch)
+        octos_services::skills_manager::install_skill(
+            &skills_dir,
+            &req.repo,
+            req.force,
+            &req.branch,
+        )
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1227,7 +1232,7 @@ pub async fn remove_my_profile_skill(
     ))?;
     let profile_id = resolve_my_profile_id(&identity, store, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &profile_id)
+    let skills_dir = crate::skills_scope::resolve_account_skills_dir(store, &profile_id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
 
     // remove_skill builds its own current-thread tokio runtime via block_on
@@ -1236,7 +1241,7 @@ pub async fn remove_my_profile_skill(
     // runtime constructs on a separate OS thread (mirrors install_skill).
     let name_for_remove = name.clone();
     tokio::task::spawn_blocking(move || {
-        crate::commands::skills::remove_skill(&skills_dir, &name_for_remove)
+        octos_services::skills_manager::remove_skill(&skills_dir, &name_for_remove)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?

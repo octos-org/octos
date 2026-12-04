@@ -2659,9 +2659,9 @@ pub async fn list_profile_skills(
         StatusCode::SERVICE_UNAVAILABLE,
         "admin not configured".into(),
     ))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &id)
+    let skills_dir = crate::skills_scope::resolve_account_skills_dir(store, &id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    let skills = crate::commands::skills::list_skills(&skills_dir)
+    let skills = octos_services::skills_manager::list_skills(&skills_dir)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(serde_json::json!({ "skills": skills })))
 }
@@ -2690,12 +2690,17 @@ pub async fn install_profile_skill(
         StatusCode::SERVICE_UNAVAILABLE,
         "admin not configured".into(),
     ))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &id)
+    let skills_dir = crate::skills_scope::resolve_account_skills_dir(store, &id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
 
     // install_via_git is blocking (spawns git process)
     let result = tokio::task::spawn_blocking(move || {
-        crate::commands::skills::install_skill(&skills_dir, &req.repo, req.force, &req.branch)
+        octos_services::skills_manager::install_skill(
+            &skills_dir,
+            &req.repo,
+            req.force,
+            &req.branch,
+        )
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -2718,7 +2723,7 @@ pub async fn remove_profile_skill(
         StatusCode::SERVICE_UNAVAILABLE,
         "admin not configured".into(),
     ))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &id)
+    let skills_dir = crate::skills_scope::resolve_account_skills_dir(store, &id)
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
 
     // Defer to spawn_blocking so remove_skill's internal current-thread
@@ -2726,7 +2731,7 @@ pub async fn remove_profile_skill(
     // (mirrors install_skill).
     let name_for_remove = name.clone();
     tokio::task::spawn_blocking(move || {
-        crate::commands::skills::remove_skill(&skills_dir, &name_for_remove)
+        octos_services::skills_manager::remove_skill(&skills_dir, &name_for_remove)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -2761,7 +2766,7 @@ pub async fn list_platform_skills(
         .join(octos_agent::bootstrap::PLATFORM_SKILLS_DIR);
 
     // List installed platform skills
-    let installed = crate::commands::skills::list_skills(&skills_dir).unwrap_or_default();
+    let installed = octos_services::skills_manager::list_skills(&skills_dir).unwrap_or_default();
 
     let ominix_runtime = ominix_runtime::runtime_status(&state.http_client).await;
     let ominix_url = ominix_runtime.url.clone();
@@ -2995,7 +3000,7 @@ pub async fn remove_platform_skill(
     // (mirrors install_skill).
     let name_for_remove = name.clone();
     tokio::task::spawn_blocking(move || {
-        crate::commands::skills::remove_skill(&skills_dir, &name_for_remove)
+        octos_services::skills_manager::remove_skill(&skills_dir, &name_for_remove)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?

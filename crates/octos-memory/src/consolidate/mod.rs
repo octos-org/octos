@@ -534,7 +534,7 @@ pub async fn run_consolidation(
     // bank-listing error skips pruning entirely rather than risk dropping
     // live bank usage.
     {
-        let usage_store = octos_memory::MemoryStore::at_memory_dir(memory_dir);
+        let usage_store = crate::MemoryStore::at_memory_dir(memory_dir);
         match usage_store.list_entities().await {
             Ok(bank) => {
                 let mut live: std::collections::HashSet<String> =
@@ -769,7 +769,7 @@ pub async fn run_consolidation(
     // empty and consolidation proceeds exactly as before. (Pruning runs
     // near the top, before the quiet-run early return, so it happens on
     // EVERY invocation.)
-    let usage = octos_memory::MemoryStore::at_memory_dir(memory_dir)
+    let usage = crate::MemoryStore::at_memory_dir(memory_dir)
         .load_usage()
         .await;
 
@@ -1881,10 +1881,7 @@ pub struct FailedAsk {
 
 /// The parked state of the explicit memory request `request_id`
 /// (`memory/request`), if consolidation parked it as a failed ask.
-pub async fn failed_request(
-    store: &octos_memory::MemoryStore,
-    request_id: &str,
-) -> Option<FailedAsk> {
+pub async fn failed_request(store: &crate::MemoryStore, request_id: &str) -> Option<FailedAsk> {
     let stem = store.staging_request_note(request_id).await.ok()??;
     failed_ask(store.memory_md_path().parent()?, &stem)
 }

@@ -10,7 +10,10 @@ pub(crate) mod input;
 pub(crate) mod redact;
 pub mod service;
 
-pub use service::{MemoryRefreshService, PassReport, RefreshKnobs, refresh_status, run_once};
+pub use service::{
+    MemoryRefreshService, PassReport, RefreshKnobs, SessionAppBindingFilter, refresh_status,
+    run_once, run_once_with_filter,
+};
 
 /// Resolve the provider for background memory passes.
 ///
@@ -39,7 +42,7 @@ pub fn resolve_refresh_provider(
             }
         },
     };
-    match crate::commands::chat::create_provider_with_api_type(
+    match crate::provider_factory::create_provider_with_api_type(
         &provider_name,
         config,
         model,

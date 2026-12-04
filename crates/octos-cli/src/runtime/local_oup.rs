@@ -112,9 +112,10 @@ async fn bootstrap_with_profile_root(
         // existing CLI counterpart; workspace instructions are loaded later
         // by OUP against the actual opened session cwd.
         if let Some(template) = &tool_profile.system_prompt_template {
-            if let Some(template) =
-                crate::commands::load_profile_prompt_template(&tool_profile.name, template)
-            {
+            if let Some(template) = octos_services::runtime_prompts::load_profile_prompt_template(
+                &tool_profile.name,
+                template,
+            ) {
                 runtime.prompt_parts.pre_memory = template;
                 runtime.prompt_parts.uses_bundled_base = false;
                 runtime.system_prompt = runtime.prompt_parts.joined();
