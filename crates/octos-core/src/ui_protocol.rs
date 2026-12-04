@@ -1333,6 +1333,8 @@ pub mod methods {
     /// Replaces `GET /api/sessions/{id}/files` — files panel listing.
     pub const SESSION_FILES_LIST: &str = "session/files.list";
     /// Reads a byte range from one session file as base64 content.
+    pub const SESSION_INSTRUCTIONS_READ: &str = "session/instructions/read";
+    pub const SESSION_INSTRUCTIONS_UPDATE: &str = "session/instructions/update";
     pub const SESSION_DELIVERED_TEXT_OPEN: &str = "session/delivered_text/open";
     pub const SESSION_DELIVERED_TEXT_SAVE: &str = "session/delivered_text/save";
     pub const SESSION_FILES_READ: &str = "session/files/read";

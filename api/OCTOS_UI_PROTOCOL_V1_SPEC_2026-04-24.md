@@ -2709,6 +2709,22 @@ After the user has seen the patch, branch and editable message, `session/turn_co
 - Authorization and containment: the same session/profile workspace owner as #1377. The approved root is canonicalized once (allowing legitimate symlinked ancestors), then on Unix it and every user-controlled relative component are opened relative to a trusted directory descriptor with `O_NOFOLLOW` (non-Unix uses checked paths); type and size are validated on the opened descriptor. Absolute paths, traversal, directories, non-regular files and ancestor/leaf symlink escapes are refused. Host-managed external access is separately reviewable and, when enabled, requires that this connection has already opened the same session; another session returns `external_session_not_opened`.
 - Errors: `method_not_supported` without the feature, plus typed `data.kind` values `workspace_file_invalid_path`, `workspace_file_escape`, `workspace_file_not_found`, `workspace_file_not_regular`, `workspace_file_too_large`, `workspace_file_offset_out_of_range`, `workspace_file_invalid_length`, `session_workspace_not_found`, and `workspace_file_access_denied`. A session that is not a chat cannot read a file in any profile's chat folders, even when its workspace holds them: `permission_denied` with `data.kind = "chat_workspace_reserved"` (UPCR-2026-R1EFC56A3). Absolute host paths are never included.
 
+#### `session/instructions/read` and `session/instructions/update`
+
+Supporting authenticated Unix WebSocket sessions advertise these methods
+without a feature token. Read takes `{session_id}` and returns `{sources}` in
+application order. Chat can have `profile_chats` and `workspace`; Code has
+`workspace`. Each source has `scope`, `content` (null when absent), an opaque
+`revision`, and `writable`. Operator bootstrap is excluded.
+
+Update takes `{session_id, scope, expected_revision, content}` and returns
+`{source}`. Core checks the live binding and current permissions. Shared
+Chat edits require authority over the profile. Existing files with
+uncoordinated writers are read-only. UTF-8 content is limited to 64 KiB.
+On `data.kind: instruction_revision_conflict`, read the current revision
+before retrying. Cleared sources contribute no text to the next turn. See
+[UPCR-2026-R8B7DC5D5](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R8B7DC5D5_SESSION_INSTRUCTION_SOURCES.md).
+
 #### `session/execution_environment/read`
 
 - Gate: `session.execution_environment.v1` (proposed `UPCR-2026-067`).
