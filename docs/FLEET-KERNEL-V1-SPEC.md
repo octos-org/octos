@@ -64,7 +64,6 @@ Tables (all `TableDefinition<&str, &str>`, JSON values):
 | `fleet_children` | `"{fleet_id}\0{child_id}"` | `FleetChildRecord` |
 | `attempts` | `"{child_id}\0{attempt_id}"` | `Attempt` |
 | `plans` | `fleet_id` | `DurablePlan` |
-| `decision_log` | `"{fleet_id}\0{seq:020}"` | `DecisionEntry` (append by seq) |
 | `outbox` | `"{sequence:020}"` | `OutboxEvent` (claim/ack) |
 
 ### One-write-transaction CAS (native, confirmed)
@@ -182,7 +181,6 @@ struct PlanTask {                               // the SPEC only — live state 
 struct AcceptanceCriterion { id: String, description: String,
   verifier: Manual | FileExists{path} | CommandExit{cmd, code} | ValidatorRef{id} }  // data + a verifier — "done" is checkable
 struct EvidenceRef { kind, locator: String, sha256: String, captured_at_ms: u64 }
-struct DecisionEntry { seq: u64, at_ms: u64, actor: String, kind, note: String }     // append-only
 ```
 
 Every plan mutation is a write-txn CAS on `revision` (read `revision N` → write
