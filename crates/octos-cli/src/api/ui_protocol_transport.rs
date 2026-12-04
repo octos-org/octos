@@ -39959,7 +39959,8 @@ async fn run_standalone_turn(
                 .apply_tool_envelope(&mut tool_registry);
         }
     }
-    let inline_tool_approval = external_turns::group_rule_approval(&approval_requester);
+    let inline_tool_approval =
+        external_turns::configure_group_tools(&approval_requester, &mut tool_registry);
     let approval_requester: Arc<dyn octos_agent::ToolApprovalRequester> = approval_requester;
     let tool_registry = Arc::new(tool_registry);
 

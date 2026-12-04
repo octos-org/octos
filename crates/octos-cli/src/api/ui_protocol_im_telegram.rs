@@ -238,6 +238,7 @@ pub(crate) async fn poll(
     bridge: Arc<ServeImBridge>,
     bot: Arc<TelegramBot>,
     status: super::im_status::ImStatusRegistry,
+    turns: Arc<super::external_turns::ExternalTurns>,
 ) {
     // After the last batch, the offset that confirms it; else 0.
     let mut offset = 0;
@@ -315,8 +316,7 @@ pub(crate) async fn poll(
                             };
                             let topic = message.topic_id.as_deref().and_then(|id| id.parse().ok());
                             let bot = bot.clone();
-                            if let Err(error) = bridge
-                                .turns
+                            if let Err(error) = turns
                                 .receive_group(installation, message, move |text| async move {
                                     Ok(bot.api.reply_to_group(chat, parent, topic, &text).await?)
                                 })

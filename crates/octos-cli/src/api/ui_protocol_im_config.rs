@@ -30,6 +30,7 @@ use super::*;
 pub(crate) struct ServeIm {
     wecom: Vec<super::im_wecom::Bot>,
     pub(crate) bridges: Vec<Arc<ServeImBridge>>,
+    group_turns: Arc<ExternalTurns>,
     pub(super) callbacks: Vec<(tokio::net::TcpListener, axum::Router, ImChannelId<String>)>,
     pollers: Vec<tokio::task::JoinHandle<()>>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -147,7 +148,9 @@ pub(crate) async fn start(
     let polled = im.bridges.iter().cloned().zip(bots);
     let status = state.im_status.clone();
     let mut pollers: Vec<tokio::task::JoinHandle<()>> = polled
-        .map(|(bridge, bot)| tokio::spawn(poll(bridge, bot, status.clone())))
+        .map(|(bridge, bot)| {
+            tokio::spawn(poll(bridge, bot, status.clone(), im.group_turns.clone()))
+        })
         .collect();
     // Projected approvals outlive their buttons: sweep them past the TTL so
     // the original message is marked expired even without a press.
@@ -185,6 +188,11 @@ pub(crate) async fn assemble(
     let mut im = ServeIm {
         wecom: Vec::new(),
         bridges: Vec::new(),
+        group_turns: Arc::new(ExternalTurns::new(
+            state.clone(),
+            ledger.clone(),
+            contract_stores(),
+        )),
         callbacks: Vec::new(),
         pollers: Vec::new(),
         shutdown: Default::default(),
@@ -358,7 +366,7 @@ pub(crate) async fn assemble(
                         .map_err(|e| refuse(format!("Feishu callback port {webhook_port}: {e}")))?;
                 im.callbacks.push((
                     listener,
-                    im_feishu::router(bot, key, token, bridge, im.shutdown.clone()),
+                    im_feishu::router(bot, key, token, bridge, im.group_turns.clone()),
                     id,
                 ));
             }

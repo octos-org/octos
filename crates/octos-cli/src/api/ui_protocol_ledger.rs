@@ -577,7 +577,7 @@ impl SessionLedger {
 pub(crate) struct UiProtocolLedger {
     pub(super) notifications: Arc<super::notification_events::NotificationEvents>,
     groups: tokio::sync::OnceCell<octos_store::im_group_bindings::GroupBindings>,
-    pub(super) group_admission: tokio::sync::Mutex<()>,
+    pub(super) group_admission: Arc<tokio::sync::Mutex<()>>,
     config: LedgerConfig,
     inner: Mutex<LedgerInner>,
     /// Per-project (`appui.sessions_in_cwd`) storage scopes, keyed by the
