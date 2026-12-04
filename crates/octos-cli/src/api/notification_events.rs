@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use eyre::Result;
 use octos_core::SessionKey;
 use octos_core::notifications::Source;
@@ -306,6 +306,9 @@ pub(crate) fn source_key(state: &AppState, profile: &str, source: &Source) -> Re
 #[async_trait::async_trait]
 pub(crate) trait PrivateRecipient: Send + Sync {
     fn available(&self) -> bool;
+    fn group_installation(&self) -> Option<(octos_store::im_group_bindings::Installation, String)> {
+        None
+    }
     async fn send(&self, text: &str) -> octos_store::notification_outbox::SendResult;
 }
 
@@ -411,24 +414,26 @@ impl NotificationEvents {
 }
 
 pub(crate) fn owner_key(state: &AppState, profile: &str) -> Result<String> {
-    let user = state
-        .user_store
-        .as_ref()
-        .map(|s| s.get(profile))
-        .transpose()?
-        .flatten();
-    let profile_row = state
+    let account_created_at = match &state.user_store {
+        Some(store) => store.get(profile)?.map(|user| user.created_at),
+        None => None,
+    };
+    owner_key_for_account(state, profile, account_created_at)
+}
+
+pub(super) fn owner_key_for_account(
+    state: &AppState,
+    profile: &str,
+    account_created_at: Option<DateTime<Utc>>,
+) -> Result<String> {
+    let generation = state
         .profile_store
         .as_ref()
         .map(|s| s.get(profile))
         .transpose()?
-        .flatten();
-    let generation = profile_row
+        .flatten()
         .ok_or_else(|| eyre::eyre!("notification profile has no durable identity"))?
         .created_at;
-    Ok(serde_json::to_string(&(
-        profile,
-        generation,
-        user.map(|u| u.created_at),
-    ))?)
+    let owner = (profile, generation, account_created_at);
+    Ok(serde_json::to_string(&owner)?)
 }

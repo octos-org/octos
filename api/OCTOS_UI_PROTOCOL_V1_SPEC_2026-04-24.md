@@ -619,6 +619,16 @@ An approval opened from a notification carries `notification_event_id` on
 `approval/respond`. The server checks its deadline while deciding the pending
 approval. See the [subscription and delivery contract](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R541523F1_NOTIFICATION_SUBSCRIPTIONS.md).
 
+Workspace group binding management uses an owned workspace `session_ref` on
+the same authenticated interactive WebSocket. `im/group_binding/list` returns
+the collection revision, binding page, pending pairings and eligible private
+destinations. `im/group_binding/pair` creates a challenge that the owner sends
+as `/octos-pair <challenge>` while mentioning the selected bot in the group.
+`im/group_binding/set` accepts exactly one of `pairing_id` and `binding_id`,
+the complete member roster and the expected collection revision.
+`im/group_binding/revoke` also compares that revision. All three mutations
+take an idempotency key. See the [group binding UPCR](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R2CD7A8C6_GROUP_WORKSPACE_BINDINGS.md).
+
 M12 Phase-D auxiliary REST→WS surface (all gated `auxiliary.rest_to_ws.v1`):
 
 - `session/list`, `session/snapshot`, `session/messages_page`,

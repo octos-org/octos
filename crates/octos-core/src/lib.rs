@@ -17,6 +17,7 @@ mod error;
 pub mod file_handle;
 pub mod gateway;
 pub mod git_worktree;
+pub mod im_group_bindings;
 pub mod media;
 mod message;
 pub mod notifications;

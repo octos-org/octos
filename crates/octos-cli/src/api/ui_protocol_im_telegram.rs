@@ -238,10 +238,12 @@ pub(crate) async fn poll(
     bridge: Arc<ServeImBridge>,
     bot: Arc<TelegramBot>,
     status: super::im_status::ImStatusRegistry,
+    ledger: Arc<UiProtocolLedger>,
 ) {
     poll_with(
         &bot,
         &status,
+        &ledger,
         {
             let bridge = bridge.clone();
             move |message| {
@@ -263,6 +265,7 @@ pub(crate) async fn poll(
 pub(crate) async fn poll_with<F, Fut, G, Gut>(
     bot: &TelegramBot,
     status: &super::im_status::ImStatusRegistry,
+    ledger: &UiProtocolLedger,
     handle: F,
     handle_callback: G,
 ) where
@@ -274,6 +277,7 @@ pub(crate) async fn poll_with<F, Fut, G, Gut>(
     // After the last batch, the offset that confirms it; else 0.
     let mut offset = 0;
     let mut backoff = BACKOFF;
+    let identity = tokio::sync::OnceCell::new();
     loop {
         let asked = std::mem::take(&mut offset);
         let updates = match bot.api.get_updates(asked, WAIT).await {
@@ -323,7 +327,33 @@ pub(crate) async fn poll_with<F, Fut, G, Gut>(
                 }
             }
             if let Some(message) = &update.message {
-                let handled = AssertUnwindSafe(async { handle(im_message(message)).await });
+                let handled = AssertUnwindSafe(async {
+                    match message.chat.kind.as_str() {
+                        "group" | "supergroup" => {
+                            let Ok(me) = identity.get_or_try_init(|| bot.api.get_me()).await else {
+                                return;
+                            };
+                            let Some(message) =
+                                message.group_mention(me).filter(|_| me.id == bot.id.bot)
+                            else {
+                                return;
+                            };
+                            let installation = octos_store::im_group_bindings::Installation {
+                                platform: octos_store::im_group_bindings::Platform::Telegram,
+                                bot: bot.id.bot.to_string(),
+                                tenant: None,
+                            };
+                            if let Err(error) =
+                                super::group_bindings::handle_pairing(ledger, installation, message)
+                                    .await
+                            {
+                                tracing::error!(%error, "Telegram group pairing storage unavailable");
+                            }
+                        }
+                        "private" => handle(im_message(message)).await,
+                        _ => {}
+                    }
+                });
                 if handled.catch_unwind().await.is_err() {
                     tracing::error!(
                         bot = bot.id.bot,

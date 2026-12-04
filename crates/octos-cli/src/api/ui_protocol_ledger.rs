@@ -576,6 +576,7 @@ impl SessionLedger {
 
 pub(crate) struct UiProtocolLedger {
     pub(super) notifications: Arc<super::notification_events::NotificationEvents>,
+    groups: tokio::sync::OnceCell<octos_store::im_group_bindings::GroupBindings>,
     config: LedgerConfig,
     inner: Mutex<LedgerInner>,
     /// Per-project (`appui.sessions_in_cwd`) storage scopes, keyed by the
@@ -915,6 +916,26 @@ impl UiProtocolLedger {
     pub(crate) fn config_data_dir(&self) -> Option<PathBuf> {
         self.config.data_dir.clone()
     }
+
+    pub(super) async fn group_bindings(
+        &self,
+    ) -> eyre::Result<&octos_store::im_group_bindings::GroupBindings> {
+        let root = self
+            .config
+            .data_dir
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("Group bindings require durable storage"))?;
+        self.groups
+            .get_or_try_init(|| async {
+                let path = root.join("im-group-bindings.redb");
+                tokio::task::spawn_blocking(move || {
+                    octos_store::im_group_bindings::GroupBindings::open(&path)
+                })
+                .await?
+            })
+            .await
+    }
+
     pub(crate) fn with_config(config: LedgerConfig) -> Self {
         if let Some(dir) = &config.data_dir {
             if let Err(error) = fs::create_dir_all(dir.join("ui-protocol")) {
@@ -929,6 +950,7 @@ impl UiProtocolLedger {
         Self {
             config,
             notifications: Default::default(),
+            groups: Default::default(),
             inner: Mutex::new(LedgerInner::new()),
             scopes: Mutex::new(HashMap::new()),
             index: Mutex::new(HashMap::new()),
