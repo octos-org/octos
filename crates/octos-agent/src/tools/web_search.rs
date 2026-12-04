@@ -1330,10 +1330,11 @@ impl WebSearchTool {
                 // No max_tokens: output size is left to the provider (standing
                 // decision: no hard-coded output caps on model calls).
             }));
-        let pplx: PerplexityResponse = match send_provider(req, "Perplexity", "Perplexity API").await? {
-            Ok(parsed) => parsed,
-            Err(failure) => return Ok(failure),
-        };
+        let pplx: PerplexityResponse =
+            match send_provider(req, "Perplexity", "Perplexity API").await? {
+                Ok(parsed) => parsed,
+                Err(failure) => return Ok(failure),
+            };
 
         let answer = pplx
             .choices
@@ -1431,10 +1432,11 @@ impl WebSearchTool {
             .header("X-Subscription-Token", api_key)
             .header("Accept", "application/json")
             .query(&[("q", query), ("count", &count.to_string())]);
-        let brave: BraveResponse = match send_provider(req, "Brave Search", "Brave Search API").await? {
-            Ok(parsed) => parsed,
-            Err(failure) => return Ok(failure),
-        };
+        let brave: BraveResponse =
+            match send_provider(req, "Brave Search", "Brave Search API").await? {
+                Ok(parsed) => parsed,
+                Err(failure) => return Ok(failure),
+            };
         Ok(results_output(
             query,
             brave
