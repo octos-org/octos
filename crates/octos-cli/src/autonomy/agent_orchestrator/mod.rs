@@ -3730,25 +3730,31 @@ impl InProcessAgentOrchestrator {
         enqueue_and_persist_continuation(&mut state, request)
     }
 
-    /// Timer fires stay queued in-process when the supervisor store is unavailable.
     pub(crate) fn enqueue_cron_fire_continuation(
         &self,
         target_session: &SessionKey,
         profile_id: &str,
         job_id: &str,
-        scheduled_fire_at_ms: i64,
+        scheduled_fire_at_ms: Option<i64>,
+        run_id: &str,
         message: &str,
         late: bool,
-    ) -> MasterContinuationEnqueueOutcome {
-        let request = cron_fire_request(
+    ) -> std::io::Result<()> {
+        let mut request = cron_fire_request(
             target_session,
             profile_id,
             job_id,
-            scheduled_fire_at_ms,
+            scheduled_fire_at_ms.unwrap_or_default(),
             message,
             late,
-        );
-        enqueue_and_persist_continuation(&mut self.state(), request)
+        )
+        .with_metadata("cron_run_id", run_id.to_owned());
+        if scheduled_fire_at_ms.is_none() {
+            request = request.with_dedupe_key(format!(
+                "external/{CRON_FIRE_EXTERNAL_KIND}/{target_session}/{job_id}/manual/{run_id}"
+            ));
+        }
+        self.persist_cron_continuation(request)
     }
 
     /// A folder batch records success only once the queue handoff is durable.
@@ -3768,6 +3774,10 @@ impl InProcessAgentOrchestrator {
             message,
             false,
         );
+        self.persist_cron_continuation(request)
+    }
+
+    fn persist_cron_continuation(&self, request: MasterContinuationRequest) -> std::io::Result<()> {
         let mut state = self.state();
         if state.supervisor_store.is_none() {
             return Err(std::io::Error::other("cron continuation store unavailable"));

@@ -45,9 +45,12 @@ use std::sync::Arc;
 
 use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
-use octos_bus::{CronJob, CronSchedule, CronService, cron_types::CronWindow};
+use octos_bus::{
+    CronJob, CronSchedule, CronService, cron_service::CronRunNowError, cron_types::CronWindow,
+};
 use octos_core::ui_protocol::{
-    CronCreateMode, CronCreateSchedule, CronDeleteParams, CronUpdateParams,
+    CronCreateMode, CronCreateSchedule, CronDeleteParams, CronRunNowParams, CronRunsParams,
+    CronUpdateParams,
 };
 use serde::{Deserialize, Deserializer};
 
@@ -180,6 +183,9 @@ pub(crate) enum CronApplicationError {
     InvalidPatch,
     InvalidWindow,
     RevisionConflict,
+    RunConflict,
+    Inactive,
+    NotificationUnavailable,
     GatewayRunning,
     CronStoreIo,
     JobNotFound,
@@ -206,7 +212,11 @@ impl CronApplicationError {
             | Self::InvalidCronExpr
             | Self::InvalidPatch
             | Self::InvalidWindow => StatusCode::BAD_REQUEST,
-            Self::GatewayRunning | Self::RevisionConflict => StatusCode::CONFLICT,
+            Self::GatewayRunning
+            | Self::RevisionConflict
+            | Self::RunConflict
+            | Self::Inactive
+            | Self::NotificationUnavailable => StatusCode::CONFLICT,
         }
     }
 
@@ -247,6 +257,9 @@ impl CronApplicationError {
                 "invalid_cron_window: use UTC bounds with an eligible occurrence"
             }
             Self::RevisionConflict => "cron_revision_conflict",
+            Self::RunConflict => "cron_run_conflict",
+            Self::Inactive => "cron_job_inactive",
+            Self::NotificationUnavailable => "cron_notification_unavailable",
             Self::GatewayRunning => "gateway_running",
             Self::CronStoreIo => "cron_store_io",
             Self::JobNotFound => "job_not_found",
@@ -485,7 +498,7 @@ impl CronApplicationService {
         identity: &AuthIdentity,
         headers: &HeaderMap,
         params: octos_core::ui_protocol::CronCreateParams,
-    ) -> Result<CronJobApplicationResult, CronApplicationError> {
+    ) -> Result<serde_json::Value, CronApplicationError> {
         let profile_id = self.resolve_profile_id(identity, headers, Some(&params.session_id))?;
         if params
             .session_id
@@ -527,7 +540,7 @@ impl CronApplicationService {
                     s.add(params.session_id, root, path, prompt)
                 })
                 .await?;
-                return Ok(CronJobApplicationResult { job });
+                return Ok(serde_json::json!({ "job": job }));
             }
             schedule => timer_schedule(schedule, params.timezone.as_deref(), now_ms)?,
         };
@@ -557,9 +570,7 @@ impl CronApplicationService {
             .add_job_with_window(name, schedule, payload, params.timezone, origin, window)
             .map_err(cron_write_error)?;
         let now_ms = Utc::now().timestamp_millis();
-        Ok(CronJobApplicationResult {
-            job: cap_cron_row(job_json(&job, now_ms)),
-        })
+        Ok(serde_json::json!({ "job": cap_cron_row(job_json(&job, now_ms)) }))
     }
 
     pub(crate) async fn update(
@@ -567,7 +578,7 @@ impl CronApplicationService {
         identity: &AuthIdentity,
         headers: &HeaderMap,
         params: CronUpdateParams,
-    ) -> Result<CronJobApplicationResult, CronApplicationError> {
+    ) -> Result<serde_json::Value, CronApplicationError> {
         use CronApplicationError as Error;
         let profile_id = self.resolve_profile_id(identity, headers, Some(&params.session_id))?;
         if params
@@ -598,9 +609,103 @@ impl CronApplicationService {
         .map_err(|error| cron_write_error(error.into()))?
         .map_err(cron_write_error)?
         .ok_or(Error::JobNotFound)??;
-        Ok(CronJobApplicationResult {
-            job: cap_cron_row(job_json(&job, now_ms)),
-        })
+        Ok(serde_json::json!({ "job": cap_cron_row(job_json(&job, now_ms)) }))
+    }
+
+    pub(crate) async fn run_now(
+        &self,
+        identity: &AuthIdentity,
+        headers: &HeaderMap,
+        params: CronRunNowParams,
+    ) -> Result<serde_json::Value, CronApplicationError> {
+        use CronApplicationError as Error;
+        let profile = self.resolve_profile_id(identity, headers, Some(&params.session_id))?;
+        if params.request_id.is_empty()
+            || params.request_id.len() > 128
+            || !params
+                .request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        {
+            return Err(Error::InvalidPatch);
+        }
+        let _mutation = CRON_MUTATION_LOCK.lock().await;
+        if gateway_running(&self.state, &profile).await {
+            return Err(Error::GatewayRunning);
+        }
+        let path = cron_path_for(&self.profile_data_dir(&profile)?);
+        let service = mutation_service(&self.state, &profile, path);
+        let caller = match identity {
+            AuthIdentity::Admin => String::new(),
+            AuthIdentity::User { id, .. } => id.clone(),
+        };
+        let job_id = params.job_id;
+        let id = job_id.clone();
+        let run_id =
+            tokio::task::spawn_blocking(move || service.run_now(&id, caller, params.request_id))
+                .await
+                .map_err(|error| cron_write_error(error.into()))?
+                .map_err(|error| match error {
+                    CronRunNowError::MissingJob => Error::JobNotFound,
+                    CronRunNowError::Conflict => Error::RunConflict,
+                    CronRunNowError::Inactive => Error::Inactive,
+                    CronRunNowError::NotificationUnavailable => Error::NotificationUnavailable,
+                    CronRunNowError::Store => Error::CronStoreIo,
+                })?;
+        Ok(serde_json::json!({ "job_id": job_id, "run_id": run_id }))
+    }
+
+    pub(crate) async fn runs(
+        &self,
+        identity: &AuthIdentity,
+        headers: &HeaderMap,
+        params: CronRunsParams,
+    ) -> Result<serde_json::Value, CronApplicationError> {
+        use CronApplicationError as Error;
+        let profile = self.resolve_profile_id(identity, headers, Some(&params.session_id))?;
+        let path = cron_path_for(&self.profile_data_dir(&profile)?);
+        let mut store = read_cron_store(&path)
+            .await
+            .map_err(|_| Error::CronStoreIo)?
+            .filter(|store| store.jobs.iter().any(|job| job.id == params.job_id))
+            .ok_or(Error::JobNotFound)?;
+        store.runs.retain(|run| run.job_id == params.job_id);
+        store
+            .runs
+            .sort_unstable_by(|a, b| (b.at_ms, &b.run_id).cmp(&(a.at_ms, &a.run_id)));
+        let start = match params.cursor {
+            Some(cursor) => {
+                store
+                    .runs
+                    .iter()
+                    .position(|run| run.run_id == cursor)
+                    .ok_or(Error::InvalidPatch)?
+                    + 1
+            }
+            None => 0,
+        };
+        let limit = params.limit.unwrap_or(20).clamp(1, 100);
+        let mut bytes = 0;
+        let runs = store.runs.iter().skip(start).take(limit).map(|run| {
+            let mut row = serde_json::json!({
+                "run_id": run.run_id, "trigger": if run.request.is_some() { "manual" } else { "scheduled" },
+                "at_ms": run.at_ms, "status": run.status,
+            });
+            if let Some(ended) = run.ended_at_ms { row["ended_at_ms"] = ended.into(); }
+            if let Some(reason) = &run.error {
+                row["error"] = reason.chars().take(256).collect::<String>().into();
+            }
+            if let Some(turn) = &run.turn_id { row["turn_id"] = turn.clone().into(); }
+            if !run.artifacts.is_empty() { row["artifacts"] = serde_json::json!(run.artifacts); }
+            if let Some(cost) = run.cost_usd { row["cost_usd"] = cost.into(); }
+            row
+        }).take_while(|row| {
+            bytes += row.to_string().len() + 1;
+            bytes <= CRON_LIST_BYTE_BUDGET
+        }).collect::<Vec<_>>();
+        let stop = start + runs.len();
+        let next = (stop < store.runs.len()).then(|| &store.runs[stop - 1].run_id);
+        Ok(serde_json::json!({ "job_id": params.job_id, "runs": runs, "next_cursor": next }))
     }
 
     pub(crate) async fn delete(

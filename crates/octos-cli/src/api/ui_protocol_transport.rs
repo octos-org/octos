@@ -8885,7 +8885,10 @@ async fn ui_protocol_connection(
                 )
                 .await;
             }
-            command @ (UiCommand::CronCreate(_) | UiCommand::CronUpdate(_)) => {
+            command @ (UiCommand::CronCreate(_)
+            | UiCommand::CronUpdate(_)
+            | UiCommand::CronRunNow(_)
+            | UiCommand::CronRuns(_)) => {
                 handle_cron_configuration(
                     &ws,
                     &state,
@@ -10031,7 +10034,10 @@ where
                     handle_memory_ingest(&ws, &state, &connection_headers, None, false, id, params)
                         .await;
                 }
-                command @ (UiCommand::CronCreate(_) | UiCommand::CronUpdate(_)) => {
+                command @ (UiCommand::CronCreate(_)
+                | UiCommand::CronUpdate(_)
+                | UiCommand::CronRunNow(_)
+                | UiCommand::CronRuns(_)) => {
                     let _ = send_rpc_error(&ws, Some(id), auth_unavailable_error(command.method()));
                 }
                 UiCommand::CronDelete(params) => {
@@ -22739,7 +22745,9 @@ fn route_rpc_command(
         | octos_core::ui_protocol::methods::CRON_DELETE
         | octos_core::ui_protocol::methods::CRON_LIST
         | octos_core::ui_protocol::methods::CRON_TOGGLE => Some(features.auxiliary_rest_to_ws_v1),
-        octos_core::ui_protocol::methods::CRON_UPDATE => Some(features.cron_management),
+        octos_core::ui_protocol::methods::CRON_UPDATE
+        | octos_core::ui_protocol::methods::CRON_RUN_NOW
+        | octos_core::ui_protocol::methods::CRON_RUNS => Some(features.cron_management),
         APPUI_METHOD_MCP_CONNECTOR_CREATE
         | APPUI_METHOD_MCP_CONNECTOR_UPDATE
         | APPUI_METHOD_MCP_CONNECTOR_DELETE
@@ -22957,6 +22965,8 @@ fn session_ingress_callable_method(method: &str) -> bool {
             | octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES
             | octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE
             | octos_core::ui_protocol::methods::CRON_UPDATE
+            | octos_core::ui_protocol::methods::CRON_RUN_NOW
+            | octos_core::ui_protocol::methods::CRON_RUNS
             | octos_core::ui_protocol::methods::CRON_LIST
             | octos_core::ui_protocol::methods::CRON_TOGGLE
             | octos_core::ui_protocol::methods::SESSION_FORK
@@ -23061,6 +23071,8 @@ fn validate_session_ingress_command_scope(
         | UiCommand::MemoryRecordDelete(_)
         | UiCommand::CronCreate(_)
         | UiCommand::CronUpdate(_)
+        | UiCommand::CronRunNow(_)
+        | UiCommand::CronRuns(_)
         | UiCommand::CronDelete(_)
         | UiCommand::CronList(_)
         | UiCommand::CronToggle(_)
@@ -28539,6 +28551,17 @@ async fn maybe_spawn_appui_master_continuation_runner(
     let handle = tokio::spawn(async move {
         let _cache_reservation = cache_reservation;
         if start_rx.await.is_err() {
+            return;
+        }
+        let cron_admission =
+            notification_rpc::start_cron_run(&state_for_turn, &params, &continuation);
+        if cron_admission != Some(true) {
+            *turn_state_for_task.lock().await = TurnState::Terminal(TerminalReason::Completed);
+            if cron_admission.is_none() {
+                default_agent_orchestrator().reinsert_peer_continuation(continuation);
+            } else {
+                default_agent_orchestrator().mark_continuation_completed(&continuation, None);
+            }
             return;
         }
         let _notification_watch = notification_rpc::watch_continuation(
@@ -34767,28 +34790,29 @@ async fn handle_cron_configuration(
     };
     let service = super::cron_panel::CronApplicationService::new(state.clone());
     let result = match command {
-        UiCommand::CronCreate(params) => {
-            if !cron_management && (params.starts_at_ms.is_some() || params.ends_at_ms.is_some()) {
-                Err(super::cron_panel::CronApplicationError::InvalidWindow)
-            } else {
-                service.create(&identity, headers, params).await
-            }
+        UiCommand::CronCreate(params)
+            if !cron_management
+                && (params.starts_at_ms.is_some() || params.ends_at_ms.is_some()) =>
+        {
+            Err(super::cron_panel::CronApplicationError::InvalidWindow)
         }
+        UiCommand::CronCreate(params) => service.create(&identity, headers, params).await,
         UiCommand::CronUpdate(params) => service.update(&identity, headers, params).await,
+        UiCommand::CronRunNow(params) => service.run_now(&identity, headers, params).await,
+        UiCommand::CronRuns(params) => service.runs(&identity, headers, params).await,
         _ => unreachable!("cron configuration only handles create and update"),
     };
     match result {
-        Ok(result) => {
-            send_aux_rpc_result(ws, id, method, json!({ "job": result.job }));
-        }
+        Ok(result) => send_aux_rpc_result(ws, id, method, result),
         Err(error) => {
             let detail = error.reason().to_owned();
             let context = RestResourceContext::resource("session", "cron");
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                rest_status_to_rpc_error(method, error.status(), Some(detail), &context),
-            );
+            let mut rpc_error =
+                rest_status_to_rpc_error(method, error.status(), Some(detail), &context);
+            if error == super::cron_panel::CronApplicationError::NotificationUnavailable {
+                rpc_error.message = "This server cannot run direct reminders on demand.".into();
+            }
+            let _ = send_rpc_error(ws, Some(id), rpc_error);
         }
     }
 }
@@ -39801,6 +39825,8 @@ async fn run_standalone_turn(
         let consumer_context_dir = session_runtime.sessions_root.clone();
         let consumer_download_root = session_runtime.profile.data_dir.clone();
         let consumer_retention = session_runtime.profile.artifact_retention;
+        let consumer_cron = session_runtime.profile.cron_service.clone();
+        let consumer_cwd = workspace_root.clone();
         tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
                 let persisted = persist_send_file_delivery(
@@ -39809,19 +39835,19 @@ async fn run_standalone_turn(
                     &consumer_session_id,
                     &consumer_thread_id,
                     consumer_retention,
+                    consumer_cron.as_deref(),
+                    consumer_cwd.as_deref(),
                     msg,
                 )
                 .await;
                 if let Some((message, seq)) = persisted {
-                    {
-                        record_appui_context_manager_background_message(
-                            &consumer_context_dir,
-                            &consumer_context_manager,
-                            &consumer_session_id,
-                            &message,
-                            seq,
-                        );
-                    }
+                    record_appui_context_manager_background_message(
+                        &consumer_context_dir,
+                        &consumer_context_manager,
+                        &consumer_session_id,
+                        &message,
+                        seq,
+                    );
                 }
             }
         });
