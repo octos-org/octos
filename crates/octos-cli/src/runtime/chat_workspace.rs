@@ -572,7 +572,7 @@ pub(crate) fn ensure_profile_data_dir_safe(data_dir: &Path) -> std::io::Result<(
 /// [`lookup`] refuses every spelling but the chat's own. Normalization follows
 /// the profile's transcript store (`data_dir`), even when the chat folder is
 /// under the server-level root on another volume.
-fn folder_name(data_dir: &Path, session_id: &SessionKey) -> String {
+fn chat_folder_name(data_dir: &Path, session_id: &SessionKey) -> String {
     use sha2::{Digest, Sha256};
     let base = session_id.base_key();
     let base = if folds_case(data_dir) {
@@ -582,6 +582,39 @@ fn folder_name(data_dir: &Path, session_id: &SessionKey) -> String {
     };
     let digest = format!("{:x}", Sha256::digest(base.as_bytes()));
     digest[..32].to_owned()
+}
+
+fn folder_name(data_dir: &Path, session_id: &SessionKey) -> String {
+    let name = chat_folder_name(data_dir, session_id);
+    match sample_mode(session_id) {
+        Some(mode) => format!("sample-{}-{name}", mode.as_str()),
+        None => name,
+    }
+}
+
+pub(crate) fn sample_mode(session_id: &SessionKey) -> Option<octos_core::ui_protocol::WorkMode> {
+    use octos_core::ui_protocol::WorkMode;
+    if session_id.channel() != "api" || session_id.profile_id().is_none() {
+        return None;
+    }
+    let (mode, id) = session_id
+        .chat_id()
+        .strip_prefix("octos-sample-")?
+        .split_once('-')?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match mode {
+        "chat" => Some(WorkMode::Chat),
+        "code" => Some(WorkMode::Code),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "api")]
+pub(crate) async fn lock_samples() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
 }
 
 /// Whether the profile's transcript storage folds ASCII case. `sessions` is
@@ -625,8 +658,19 @@ fn may_be_chat(session_id: &SessionKey) -> bool {
 }
 
 fn record_candidates(data_dir: &Path, session_id: &SessionKey) -> Vec<(PathBuf, PathBuf)> {
+    record_roots(data_dir, session_id.profile_id())
+        .into_iter()
+        .map(|root| {
+            let name = folder_name(data_dir, session_id);
+            let path = root.join(format!("{name}.json"));
+            (root, path)
+        })
+        .collect()
+}
+
+fn record_roots(data_dir: &Path, profile_id: Option<&str>) -> Vec<PathBuf> {
     let mut roots = vec![chats_root(data_dir)];
-    if let Some(profile_id) = session_id.profile_id() {
+    if let Some(profile_id) = profile_id {
         let server_roots = server_profile_roots(data_dir, profile_id)
             .into_iter()
             .filter(|root| !roots.contains(root))
@@ -634,12 +678,6 @@ fn record_candidates(data_dir: &Path, session_id: &SessionKey) -> Vec<(PathBuf, 
         roots.extend(server_roots);
     }
     roots
-        .into_iter()
-        .map(|root| {
-            let name = folder_name(data_dir, session_id);
-            (root.clone(), root.join(format!("{name}.json")))
-        })
-        .collect()
 }
 
 /// The chat `session_id` owns under `data_dir`. `Ok(None)`: it has no chat
@@ -653,6 +691,9 @@ pub(crate) fn lookup(
     session_id: &SessionKey,
 ) -> std::io::Result<Option<ChatWorkspace>> {
     let Some((record, root)) = read_record(data_dir, session_id)? else {
+        if sample_mode(session_id).is_some() {
+            return Err(unusable("the sample record is missing"));
+        }
         return Ok(None);
     };
     let folder = root.join(folder_name(data_dir, session_id));
@@ -678,7 +719,7 @@ fn read_record(
     }
     let mut found = None;
     for (root, path) in record_candidates(data_dir, session_id) {
-        let bytes = match std::fs::read(&path) {
+        let bytes = match read_record_bytes(&path, sample_mode(session_id).is_some()) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
@@ -693,6 +734,19 @@ fn read_record(
         found = Some((record, root));
     }
     Ok(found)
+}
+
+fn read_record_bytes(path: &Path, sample: bool) -> std::io::Result<Vec<u8>> {
+    if sample {
+        let root = path
+            .parent()
+            .ok_or_else(|| unusable("sample record has no root"))?;
+        if !std::fs::symlink_metadata(root)?.is_dir() || !std::fs::symlink_metadata(path)?.is_file()
+        {
+            return Err(unusable("sample record is outside its private directory"));
+        }
+    }
+    std::fs::read(path)
 }
 
 /// Candidate snapshot-store dirs for `session_id`'s chat (T-0793, BH3GEI
@@ -776,7 +830,72 @@ pub(crate) fn create(
     profile_id: &str,
     session_id: &SessionKey,
 ) -> std::io::Result<ChatWorkspace> {
-    if let Some(existing) = lookup(data_dir, session_id)? {
+    if sample_mode(session_id).is_some() {
+        return Err(unusable("reserved sample session id"));
+    }
+    create_seeded(data_dir, profile_id, session_id, None)
+}
+
+#[cfg(feature = "api")]
+pub(crate) fn prepare_sample(
+    data_dir: &Path,
+    profile_id: &str,
+    mode: octos_core::ui_protocol::WorkMode,
+    files: BTreeMap<String, String>,
+) -> std::io::Result<ChatWorkspace> {
+    let mut existing = None;
+    let prefix = format!("sample-{}-", mode.as_str());
+    for root in record_roots(data_dir, Some(profile_id)) {
+        match std::fs::symlink_metadata(&root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(unusable("sample root is not a directory")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        for entry in std::fs::read_dir(&root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
+            {
+                continue;
+            }
+            let record: ChatRecord = serde_json::from_slice(&read_record_bytes(&path, true)?)?;
+            if record.profile_id != profile_id {
+                continue;
+            }
+            let key = SessionKey(record.session_id);
+            if sample_mode(&key) != Some(mode)
+                || path != root.join(format!("{}.json", folder_name(data_dir, &key)))
+                || existing.replace(key).is_some()
+            {
+                return Err(unusable("invalid or duplicate sample record"));
+            }
+        }
+    }
+    if let Some(key) = existing {
+        return lookup(data_dir, &key)?.ok_or_else(|| unusable("sample record vanished"));
+    }
+    let key = SessionKey::with_profile(
+        profile_id,
+        "api",
+        &format!("octos-sample-{}-{}", mode.as_str(), Uuid::new_v4().simple()),
+    );
+    create_seeded(data_dir, profile_id, &key, Some(files))
+}
+
+#[cfg(feature = "api")]
+fn create_seeded(
+    data_dir: &Path,
+    profile_id: &str,
+    session_id: &SessionKey,
+    files: Option<BTreeMap<String, String>>,
+) -> std::io::Result<ChatWorkspace> {
+    if files.is_none()
+        && let Some(existing) = lookup(data_dir, session_id)?
+    {
         return Ok(existing);
     }
     let root = creation_root(data_dir, profile_id)?;
@@ -787,11 +906,21 @@ pub(crate) fn create(
         private_dir(&root, true)?;
     }
     let _locked = connector_grants::lock_records(&root)?;
-    if let Some(existing) = lookup(data_dir, session_id)? {
+    if files.is_none()
+        && let Some(existing) = lookup(data_dir, session_id)?
+    {
         return Ok(existing);
     }
     let name = folder_name(data_dir, session_id);
-    private_dir(&root.join(&name), false)?;
+    let folder = root.join(&name);
+    if files.is_some() {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&folder)?;
+    } else {
+        private_dir(&folder, false)?;
+    }
     let record = serde_json::to_vec(&ChatRecord {
         connector_grants: Default::default(),
         session_id: session_id.0.clone(),
@@ -802,6 +931,16 @@ pub(crate) fn create(
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let written = (|| {
         use std::io::Write;
+        if let Some(files) = &files {
+            std::fs::create_dir(folder.join("ledger"))?;
+            for (leaf, contents) in files {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(folder.join(leaf))?
+                    .write_all(contents.as_bytes())?;
+            }
+        }
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(&record)?;
         file.sync_all()?;
@@ -816,6 +955,9 @@ pub(crate) fn create(
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
+        if files.is_some() {
+            let _ = std::fs::remove_dir_all(&folder);
+        }
     }
     written?;
     lookup(data_dir, session_id)?.ok_or_else(|| std::io::Error::other("chat folder vanished"))
@@ -1185,7 +1327,7 @@ pub(crate) fn remove_record(data_dir: &Path, session_id: &SessionKey) -> std::io
             return Err(unusable("its record exists in multiple chat roots"));
         }
     }
-    let bytes = match std::fs::read(path) {
+    let bytes = match read_record_bytes(path, sample_mode(session_id).is_some()) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return forget_edit_scopes(),
         Err(error) => return Err(error),
