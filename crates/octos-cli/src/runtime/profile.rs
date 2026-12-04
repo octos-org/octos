@@ -147,6 +147,8 @@ pub(crate) fn skills_layer_fingerprint(dirs: &[PathBuf]) -> u64 {
 pub struct ProfileRuntimeLifecycle {
     #[cfg(feature = "api")]
     folder_watcher: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "api")]
+    mailbox_watcher: Option<tokio::task::JoinHandle<()>>,
     cron_service: Option<Arc<CronService>>,
 }
 
@@ -154,6 +156,10 @@ impl Drop for ProfileRuntimeLifecycle {
     fn drop(&mut self) {
         #[cfg(feature = "api")]
         if let Some(handle) = &self.folder_watcher {
+            handle.abort();
+        }
+        #[cfg(feature = "api")]
+        if let Some(handle) = &self.mailbox_watcher {
             handle.abort();
         }
         if let Some(ref cron) = self.cron_service {
@@ -1691,13 +1697,18 @@ impl ProfileRuntime {
                 let session = octos_core::SessionKey(session_id.to_owned());
                 // A newly opened session has no transcript file yet; its
                 // rehydrated workspace is the authoritative live-session check.
-                if crate::api::ui_protocol_transport::session_workspace_root_for_profile(
-                    Some(&self.profile_id),
-                    &session,
-                )
-                .is_none()
-                {
+                let Some(root) =
+                    crate::api::ui_protocol_transport::session_workspace_root_for_profile(
+                        Some(&self.profile_id),
+                        &session,
+                    )
+                else {
                     return Err("session_open_required".to_owned());
+                };
+                if let Some(workspace) = &job.state.delivery_workspace
+                    && root.canonicalize().ok().as_ref() != Some(workspace)
+                {
+                    return Err("cron_event_workspace_changed".to_owned());
                 }
                 let scheduled_fire_at_ms = job.state.delivery_fire_at_ms;
                 let run_id = job
@@ -1765,6 +1776,14 @@ impl ProfileRuntime {
                     #[cfg(feature = "api")]
                     folder_watcher: cron_service.is_running().then(|| {
                         crate::api::folder_jobs::start(
+                            data_dir.to_owned(),
+                            profile.id.clone(),
+                            cron_service.clone(),
+                        )
+                    }),
+                    #[cfg(feature = "api")]
+                    mailbox_watcher: cron_service.is_running().then(|| {
+                        crate::api::automation_mailbox::start(
                             data_dir.to_owned(),
                             profile.id.clone(),
                             cron_service.clone(),

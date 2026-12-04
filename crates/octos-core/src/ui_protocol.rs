@@ -11,6 +11,7 @@ pub mod background_runs;
 /// Negotiated local WebSocket extension for server-bound editable deliveries.
 pub mod delivered_text;
 mod git;
+pub mod mcp_text;
 
 pub use git::{
     TurnCommitApplyParams, TurnCommitApplyResult, TurnCommitFile, TurnCommitPrepareParams,
@@ -2005,8 +2006,6 @@ pub enum ProtocolCompat {
     /// the two cannot interoperate regardless of features.
     SchemaIncompatible { server: u32, client: u32 },
 }
-
-impl ProtocolCompat {}
 
 /// Pure protocol-compatibility comparator (no new deps; reasons only over the
 /// existing protocol consts + the advertised capability payload).
@@ -4767,6 +4766,8 @@ pub struct CronListResult {
 #[serde(tag = "kind")]
 pub enum CronCreateSchedule {
     Folder { path: String },
+    Webhook { key_env: String },
+    Email { account_env: String, folder: String },
     At { at_ms: i64 },
     Every { every_ms: i64 },
     Cron { expr: String },

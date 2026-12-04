@@ -3736,6 +3736,11 @@ impl InProcessAgentOrchestrator {
             late,
         )
         .with_metadata("cron_run_id", run_id.to_owned());
+        let request = if job.state.delivery_from_mailbox {
+            request.with_metadata("cron_mailbox", "true".to_owned())
+        } else {
+            request
+        };
         let request = match scheduled {
             Some(ms) => request
                 .with_metadata(CRON_FIRE_META_SCHEDULED_MS, ms.to_string())
@@ -3747,26 +3752,6 @@ impl InProcessAgentOrchestrator {
                 "external/{CRON_FIRE_EXTERNAL_KIND}/{target_session}/{job_id}/manual/{run_id}"
             )),
         };
-        self.persist_cron_continuation(request)
-    }
-
-    /// A folder batch records success only once the queue handoff is durable.
-    pub(crate) fn enqueue_folder_fire_continuation(
-        &self,
-        target_session: &SessionKey,
-        profile_id: &str,
-        job_id: &str,
-        scheduled_fire_at_ms: i64,
-        message: &str,
-    ) -> std::io::Result<()> {
-        let request = cron_fire_request(
-            target_session,
-            profile_id,
-            job_id,
-            scheduled_fire_at_ms,
-            message,
-            false,
-        );
         self.persist_cron_continuation(request)
     }
 
@@ -10174,42 +10159,7 @@ impl InProcessAgentOrchestrator {
         let Some(agent) = siblings.first().cloned() else {
             return;
         };
-        let cwd_hash = scatter_scope_hash(agent.workspace_scope.as_ref());
-        // #19 (round-4 B1) — cohort-scoped join state.
-        let join_group_key = scatter_cohort_key(group_id.as_str(), cwd_hash);
-        let join_epoch = state
-            .scatter_join_state
-            .get(&join_group_key)
-            .map(|join_state| join_state.join_epoch)
-            .unwrap_or(0);
-        let join_key = format!(
-            "scatter_join/{group}/{session}/{profile}/{cwd_hash}/{epoch}",
-            group = group_id.as_str(),
-            session = agent.session_id.0,
-            profile = agent.profile_id,
-            cwd_hash = cwd_hash,
-            epoch = join_epoch,
-        );
-        let already_joined =
-            state
-                .scatter_join_state
-                .get(&join_group_key)
-                .is_some_and(|join_state| {
-                    join_state.last_joined_key.as_deref() == Some(join_key.as_str())
-                })
-                || state.delivered_scatter_marks.contains_key(&join_key);
-        if already_joined {
-            return;
-        }
-        reconcile_missing_scatter(
-            &mut state,
-            &agent,
-            group_id,
-            join_group_key,
-            join_key,
-            join_epoch,
-            siblings.len(),
-        );
+        reconcile_scatter_join(&mut state, &agent, group_id, siblings.len());
     }
 
     /// #1707 round 5 (board item #7, /stop side A) — purge every PENDING
@@ -12346,9 +12296,22 @@ fn enqueue_agent_terminal_continuations(
     {
         return;
     }
-    // Identify a join by its admission epoch. Changes to summary metadata
-    // or the reported count must not trigger another delivery.
     let group_id = agent_continuation_group_id(agent);
+    reconcile_scatter_join(state, agent, group_id, siblings.len());
+}
+
+/// Deliver a scatter cohort's join once. A join is identified by its
+/// admission epoch (summary metadata or the reported count must not trigger
+/// another delivery); each workspace in a shared group keys its own
+/// cohort-scoped join state (#19 round-4 B1). Already joined → no-op.
+/// Live delivery and restore use the same checked write so both establish
+/// the same durable proof.
+fn reconcile_scatter_join(
+    state: &mut AutonomyRuntimeState,
+    agent: &AutonomyAgentRecord,
+    group_id: String,
+    terminal_children: usize,
+) {
     let cwd_hash = scatter_scope_hash(agent.workspace_scope.as_ref());
     let join_group_key = scatter_cohort_key(group_id.as_str(), cwd_hash);
     let join_epoch = state
@@ -12372,8 +12335,6 @@ fn enqueue_agent_terminal_continuations(
     if already_joined {
         return;
     }
-    // Live delivery and restore use the same checked write so both
-    // establish the same durable proof.
     reconcile_missing_scatter(
         state,
         agent,
@@ -12381,7 +12342,7 @@ fn enqueue_agent_terminal_continuations(
         join_group_key,
         join_key,
         join_epoch,
-        siblings.len(),
+        terminal_children,
     );
 }
 
@@ -12517,42 +12478,7 @@ fn reconcile_missing_scatters_on_restore(state: &mut AutonomyRuntimeState) {
         let Some(agent) = siblings.first().cloned() else {
             continue;
         };
-        let cwd_hash = scatter_scope_hash(agent.workspace_scope.as_ref());
-        // Each workspace in a shared group must rebuild with its own epoch.
-        let join_group_key = scatter_cohort_key(group_id.as_str(), cwd_hash);
-        let join_epoch = state
-            .scatter_join_state
-            .get(&join_group_key)
-            .map(|join_state| join_state.join_epoch)
-            .unwrap_or(0);
-        let join_key = format!(
-            "scatter_join/{group}/{session}/{profile}/{cwd_hash}/{epoch}",
-            group = group_id.as_str(),
-            session = agent.session_id.0,
-            profile = agent.profile_id,
-            cwd_hash = cwd_hash,
-            epoch = join_epoch,
-        );
-        let already_joined =
-            state
-                .scatter_join_state
-                .get(&join_group_key)
-                .is_some_and(|join_state| {
-                    join_state.last_joined_key.as_deref() == Some(join_key.as_str())
-                })
-                || state.delivered_scatter_marks.contains_key(&join_key);
-        if already_joined {
-            continue;
-        }
-        reconcile_missing_scatter(
-            state,
-            &agent,
-            group_id,
-            join_group_key,
-            join_key,
-            join_epoch,
-            siblings.len(),
-        );
+        reconcile_scatter_join(state, &agent, group_id, siblings.len());
     }
 }
 

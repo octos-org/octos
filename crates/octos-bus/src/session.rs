@@ -212,6 +212,20 @@ fn fnv1a_64(data: &[u8]) -> u64 {
 
 /// Encode a string for safe use as a directory/file name component.
 /// Alphanumerics, `-`, `_` pass through; everything else is percent-encoded.
+
+/// `users/{base}/sessions` under `data_dir`: the canonical per-user layout.
+fn user_sessions_dir(data_dir: &Path, base_key: &str) -> PathBuf {
+    data_dir
+        .join("users")
+        .join(encode_path_component(base_key))
+        .join("sessions")
+}
+
+/// `users/{base}/sessions/{topic|default}.jsonl` for `key`.
+fn per_user_session_path(data_dir: &Path, key: &SessionKey) -> PathBuf {
+    user_sessions_dir(data_dir, key.base_key()).join(SessionHandle::topic_filename(key))
+}
+
 pub fn encode_path_component(s: &str) -> String {
     let mut encoded = String::new();
     for byte in s.as_bytes() {
@@ -1504,6 +1518,30 @@ impl SessionMeta {
             base_seq: 0,
         }
     }
+
+    /// The meta line for `session`'s current state. `sealed_segments` and
+    /// `base_seq` start at zero; `rewrite_active_from_window` and
+    /// `append_row_rolling` set them from the session's window.
+    fn from_session(session: &Session) -> Self {
+        Self {
+            schema_version: CURRENT_SESSION_SCHEMA,
+            session_key: session.key.0.clone(),
+            parent_key: session.parent_key.as_ref().map(|k| k.0.clone()),
+            fork_origin: session.fork_origin.clone(),
+            topic: session.topic.clone(),
+            summary: session.summary.clone(),
+            title: session.title.clone(),
+            title_manual: session.title_manual,
+            child_contracts: session.child_contracts.clone(),
+            work_mode: session.work_mode.clone(),
+            fork_inherited_media: session.fork_inherited_media.clone(),
+            fork_inherited_row_ids: session.fork_inherited_row_ids.clone(),
+            created_at: session.created_at,
+            updated_at: session.updated_at,
+            sealed_segments: 0,
+            base_seq: 0,
+        }
+    }
 }
 
 /// A conversation session with message history.
@@ -1561,6 +1599,49 @@ impl Session {
     /// Seq the NEXT appended message will receive.
     pub fn next_seq(&self) -> usize {
         self.base_seq + self.messages.len()
+    }
+
+    /// Rebuild a session from a loaded window: the active file's meta plus
+    /// the folded timeline.
+    fn from_window(window: SessionWindow, key: &SessionKey) -> Self {
+        let messages = fold_session_timeline(window.timeline);
+        Self::from_meta(
+            key,
+            window.meta,
+            messages,
+            window.base_seq,
+            window.sealed_segments,
+            window.loaded_sealed,
+        )
+    }
+
+    fn from_meta(
+        key: &SessionKey,
+        meta: SessionMeta,
+        messages: Vec<Message>,
+        base_seq: usize,
+        sealed_segments: u32,
+        loaded_sealed: u32,
+    ) -> Self {
+        Self {
+            key: key.clone(),
+            parent_key: meta.parent_key.map(SessionKey),
+            fork_origin: meta.fork_origin,
+            topic: meta.topic,
+            summary: meta.summary,
+            title: meta.title,
+            title_manual: meta.title_manual,
+            child_contracts: meta.child_contracts,
+            work_mode: meta.work_mode,
+            fork_inherited_media: meta.fork_inherited_media,
+            fork_inherited_row_ids: meta.fork_inherited_row_ids,
+            messages,
+            base_seq,
+            sealed_segments,
+            loaded_sealed,
+            created_at: meta.created_at,
+            updated_at: meta.updated_at,
+        }
     }
 
     fn new(key: SessionKey) -> Self {
@@ -1952,11 +2033,7 @@ impl SessionManager {
         }
 
         // 2. Per-user layout: data/users/{base_key}/sessions/{topic}.jsonl
-        let users_dir = self
-            .sessions_dir
-            .parent()
-            .unwrap_or(&self.sessions_dir)
-            .join("users");
+        let users_dir = self.data_dir().join("users");
         if let Ok(user_entries) = std::fs::read_dir(&users_dir) {
             for user_entry in user_entries.flatten() {
                 let user_path = user_entry.path();
@@ -2214,16 +2291,7 @@ impl SessionManager {
         if session_file_present(&Self::session_path_static(&sessions_dir, key)) {
             return true;
         }
-        session_file_present(
-            &data_dir
-                .join("users")
-                .join(encode_path_component(key.base_key()))
-                .join("sessions")
-                .join(format!(
-                    "{}.jsonl",
-                    encode_path_component(key.topic().unwrap_or("default"))
-                )),
-        )
+        session_file_present(&per_user_session_path(&data_dir, key))
     }
 
     /// Read-only tombstone preflight for the same authorization path.
@@ -2511,14 +2579,7 @@ impl SessionManager {
     }
 
     fn per_user_session_path(&self, key: &SessionKey) -> PathBuf {
-        self.data_dir()
-            .join("users")
-            .join(encode_path_component(key.base_key()))
-            .join("sessions")
-            .join(format!(
-                "{}.jsonl",
-                encode_path_component(key.topic().unwrap_or("default"))
-            ))
+        per_user_session_path(&self.data_dir(), key)
     }
 
     /// Keep a first-open canonical per-user record canonical when the Manager
@@ -2622,11 +2683,7 @@ impl SessionManager {
         }
 
         // Canonical per-user layout: users/{base}/sessions/{topic}.jsonl
-        let users_root = self
-            .sessions_dir
-            .parent()
-            .unwrap_or(&self.sessions_dir)
-            .join("users");
+        let users_root = self.data_dir().join("users");
         if let Ok(users) = std::fs::read_dir(&users_root) {
             for user in users.flatten() {
                 let Some(encoded_base) = user.file_name().to_str().map(str::to_string) else {
@@ -2704,16 +2761,7 @@ impl SessionManager {
     /// ancestor chat folders through this chain. Bounded read (first 64 KiB),
     /// fail-closed `None` on any miss.
     pub fn session_parent_key(data_dir: &Path, key: &SessionKey) -> Option<SessionKey> {
-        let base_key = key.base_key();
-        let encoded_base = SessionHandle::encode_path_component(base_key);
-        let topic = key.topic().unwrap_or("default");
-        let encoded_topic = SessionHandle::encode_path_component(topic);
-        let name = format!("{encoded_topic}.jsonl");
-        let per_user = data_dir
-            .join("users")
-            .join(&encoded_base)
-            .join("sessions")
-            .join(&name);
+        let per_user = per_user_session_path(data_dir, key);
         // Legacy flat files encode the WHOLE key, not the topic stem.
         let legacy = Self::session_path_static(&data_dir.join("sessions"), key);
         let read_meta = |path: &Path| -> Option<SessionMeta> {
@@ -2738,18 +2786,9 @@ impl SessionManager {
     /// fork child's download grant is limited to references it actually
     /// inherited. Bounded read, fail-closed empty on any miss.
     pub fn session_media_references(data_dir: &Path, key: &SessionKey) -> Vec<InheritedMediaRef> {
-        let base_key = key.base_key();
-        let encoded_base = SessionHandle::encode_path_component(base_key);
-        let topic = key.topic().unwrap_or("default");
-        let encoded_topic = SessionHandle::encode_path_component(topic);
-        let name = format!("{encoded_topic}.jsonl");
         let mut references = Vec::new();
         for path in [
-            data_dir
-                .join("users")
-                .join(&encoded_base)
-                .join("sessions")
-                .join(&name),
+            per_user_session_path(data_dir, key),
             Self::session_path_static(&data_dir.join("sessions"), key),
         ] {
             // T-0754 r5 (alan0x P1/P2): the grant comes from the server-owned
@@ -2866,19 +2905,7 @@ impl SessionManager {
 
     async fn load_from_disk_with_budget(&self, key: &SessionKey, budget: u64) -> Option<Session> {
         let flat_path = self.session_path(key);
-        let base_key = key.base_key();
-        let encoded_base = encode_path_component(base_key);
-        let topic = key.topic().unwrap_or("default");
-        let encoded_topic = encode_path_component(topic);
-        let users_dir = self
-            .sessions_dir
-            .parent()
-            .unwrap_or(&self.sessions_dir)
-            .join("users");
-        let per_user_path = users_dir
-            .join(&encoded_base)
-            .join("sessions")
-            .join(format!("{encoded_topic}.jsonl"));
+        let per_user_path = self.per_user_session_path(key);
 
         if !session_file_present(&flat_path) && !session_file_present(&per_user_path) {
             return None;
@@ -2917,35 +2944,6 @@ impl SessionManager {
     ) -> Option<Session> {
         // Fold a single file's timeline into a `Session` (per-user only or
         // legacy flat only — the marker application is unambiguous).
-        fn session_from(window: SessionWindow, key: &SessionKey) -> Session {
-            let SessionWindow {
-                meta,
-                timeline,
-                base_seq,
-                sealed_segments,
-                loaded_sealed,
-            } = window;
-            Session {
-                key: key.clone(),
-                parent_key: meta.parent_key.map(SessionKey),
-                fork_origin: meta.fork_origin,
-                topic: meta.topic,
-                summary: meta.summary,
-                title: meta.title,
-                title_manual: meta.title_manual,
-                child_contracts: meta.child_contracts,
-                work_mode: meta.work_mode,
-                fork_inherited_media: meta.fork_inherited_media,
-                fork_inherited_row_ids: meta.fork_inherited_row_ids,
-                messages: fold_session_timeline(timeline),
-                base_seq,
-                sealed_segments,
-                loaded_sealed,
-                created_at: meta.created_at,
-                updated_at: meta.updated_at,
-            }
-        }
-
         Some(match (flat, per_user) {
             (Some(flat), Some(per_user)) => {
                 // Segments only ever accrue on the layout being written
@@ -3072,7 +3070,7 @@ impl SessionManager {
                     updated_at: flat_meta.updated_at.max(per_user_meta.updated_at),
                 }
             }
-            (Some(window), None) | (None, Some(window)) => session_from(window, key),
+            (Some(window), None) | (None, Some(window)) => Session::from_window(window, key),
             (None, None) => return None,
         })
     }
@@ -3091,24 +3089,16 @@ impl SessionManager {
         let path = self.session_write_path(key);
 
         // Prepare metadata outside spawn_blocking (needs cache access)
-        let session_peek = self.cache.peek(&key.0);
-        let parent_key = session_peek.and_then(|s| s.parent_key.as_ref().map(|k| k.0.clone()));
-        let fork_origin = session_peek.and_then(|s| s.fork_origin.clone());
-        let created_at = session_peek.map(|s| s.created_at).unwrap_or_else(Utc::now);
-        let topic = session_peek.and_then(|s| s.topic.clone());
-        let summary = session_peek.and_then(|s| s.summary.clone());
-        let title = session_peek.and_then(|s| s.title.clone());
-        let title_manual = session_peek.map(|s| s.title_manual).unwrap_or(false);
-        let child_contracts = session_peek
-            .map(|session| session.child_contracts.clone())
-            .unwrap_or_default();
-        let work_mode = session_peek.and_then(|s| s.work_mode.clone());
-        let fork_inherited_row_ids = session_peek
-            .map(|s| s.fork_inherited_row_ids.clone())
-            .unwrap_or_default();
-        let fork_inherited_media = session_peek
-            .map(|s| s.fork_inherited_media.clone())
-            .unwrap_or_default();
+        let template = SessionMeta {
+            session_key: key.0.clone(),
+            ..match self.cache.peek(&key.0) {
+                Some(session) => SessionMeta::from_session(session),
+                None => SessionMeta {
+                    topic: None,
+                    ..SessionMeta::placeholder(key)
+                },
+            }
+        };
         let key_str = key.0.clone();
         let msg_json = serde_json::to_string(message)?;
 
@@ -3123,22 +3113,10 @@ impl SessionManager {
             let mut lifecycle = lifecycle::Guard::acquire(&root, &SessionKey(key_str.clone()))?;
             lifecycle.check_message(&epoch, &message, true, false)?;
             let meta_for = |sealed_segments: u32, base_seq: usize| SessionMeta {
-                schema_version: CURRENT_SESSION_SCHEMA,
-                session_key: key_str.clone(),
-                parent_key,
-                fork_origin,
-                topic,
-                summary,
-                title,
-                title_manual,
-                child_contracts,
-                work_mode,
-                fork_inherited_media,
-                fork_inherited_row_ids,
-                created_at,
                 updated_at: Utc::now(),
                 sealed_segments,
                 base_seq,
+                ..template
             };
             let rolled = append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)?;
             lifecycle.committed(&message)?;
@@ -3197,23 +3175,8 @@ impl SessionManager {
 
         // Build the full content string synchronously (no I/O)
         let meta = SessionMeta {
-            schema_version: CURRENT_SESSION_SCHEMA,
             session_key: key.0.clone(),
-            parent_key: session.parent_key.as_ref().map(|k| k.0.clone()),
-            fork_origin: session.fork_origin.clone(),
-            topic: session.topic.clone(),
-            summary: session.summary.clone(),
-            title: session.title.clone(),
-            title_manual: session.title_manual,
-            child_contracts: session.child_contracts.clone(),
-            work_mode: session.work_mode.clone(),
-            fork_inherited_media: session.fork_inherited_media.clone(),
-            fork_inherited_row_ids: session.fork_inherited_row_ids.clone(),
-            created_at: session.created_at,
-            updated_at: session.updated_at,
-            // Set by `rewrite_active_from_window` from the session's window.
-            sealed_segments: 0,
-            base_seq: 0,
+            ..SessionMeta::from_session(session)
         };
         let msg_count = session.messages.len();
         let key_display = key.to_string();
@@ -3377,21 +3340,13 @@ impl SessionManager {
         }
 
         // 2. Per-user layout JSONL
-        let base_key = key.base_key();
-        let encoded_base = encode_path_component(base_key);
-        let users_dir = self
-            .sessions_dir
-            .parent()
-            .unwrap_or(&self.sessions_dir)
-            .join("users");
-        let user_dir = users_dir.join(&encoded_base);
+        let user_dir = self
+            .data_dir()
+            .join("users")
+            .join(encode_path_component(key.base_key()));
 
         if user_dir.try_exists()? {
-            let topic = key.topic().unwrap_or("default");
-            let encoded_topic = encode_path_component(topic);
-            let per_user_path = user_dir
-                .join("sessions")
-                .join(format!("{encoded_topic}.jsonl"));
+            let per_user_path = self.per_user_session_path(key);
             remove_segments(&per_user_path)?;
             if per_user_path.try_exists()? {
                 if let Err(e) = tokio::fs::remove_file(&per_user_path).await {
@@ -3577,18 +3532,7 @@ impl SessionManager {
     /// session).
     async fn append_rollback_marker(&self, key: &SessionKey, num_turns: u32) -> Result<()> {
         let flat_path = self.session_path(key);
-        let base_key = key.base_key();
-        let encoded_base = encode_path_component(base_key);
-        let topic = key.topic().unwrap_or("default");
-        let encoded_topic = encode_path_component(topic);
-        let per_user_path = self
-            .sessions_dir
-            .parent()
-            .unwrap_or(&self.sessions_dir)
-            .join("users")
-            .join(&encoded_base)
-            .join("sessions")
-            .join(format!("{encoded_topic}.jsonl"));
+        let per_user_path = self.per_user_session_path(key);
 
         // Write the marker to the canonical layout (per-user preferred, legacy
         // flat as fallback). `load_from_disk` folds markers AFTER merging both
@@ -3640,14 +3584,7 @@ impl SessionManager {
     /// every topic-specific JSONL the actor has written under this user even
     /// when the URL didn't carry an explicit `?topic=...` parameter.
     pub(crate) fn list_user_session_keys(&self, base_key: &str) -> Vec<SessionKey> {
-        let encoded_base = encode_path_component(base_key);
-        let user_sessions_dir = self
-            .sessions_dir
-            .parent()
-            .unwrap_or(&self.sessions_dir)
-            .join("users")
-            .join(&encoded_base)
-            .join("sessions");
+        let user_sessions_dir = user_sessions_dir(&self.data_dir(), base_key);
         let mut keys = Vec::new();
         let Ok(read_dir) = std::fs::read_dir(&user_sessions_dir) else {
             return keys;
@@ -3684,14 +3621,7 @@ impl SessionManager {
     /// `base_key` must match the value passed to `list_user_sessions`
     /// (e.g. `"_main:telegram:8516089817"` or `"telegram:8516089817"`).
     pub fn touch_user_session(&self, base_key: &str, topic: &str) {
-        let encoded_base = encode_path_component(base_key);
-        let user_sessions_dir = self
-            .sessions_dir
-            .parent()
-            .unwrap_or(&self.sessions_dir)
-            .join("users")
-            .join(&encoded_base)
-            .join("sessions");
+        let user_sessions_dir = user_sessions_dir(&self.data_dir(), base_key);
         let _ = std::fs::create_dir_all(&user_sessions_dir);
 
         let effective_topic = if topic.is_empty() { "default" } else { topic };
@@ -4173,9 +4103,7 @@ impl SessionHandle {
             Ok(guard) => guard.epoch(),
             Err(error) => lifecycle::Epoch::failed(error),
         };
-        let base_key = key.base_key();
-        let encoded_base = Self::encode_path_component(base_key);
-        let user_sessions_dir = data_dir.join("users").join(&encoded_base).join("sessions");
+        let user_sessions_dir = user_sessions_dir(data_dir, key.base_key());
         let _ = std::fs::create_dir_all(&user_sessions_dir);
 
         let topic_filename = Self::topic_filename(key);
@@ -4284,17 +4212,7 @@ impl SessionHandle {
 
     /// Check whether a session file exists in either the per-user or legacy layout.
     pub fn session_exists(data_dir: &Path, key: &SessionKey) -> bool {
-        let base_key = key.base_key();
-        let encoded_base = Self::encode_path_component(base_key);
-        let topic = key.topic().unwrap_or("default");
-        let encoded_topic = Self::encode_path_component(topic);
-
-        let per_user_path = data_dir
-            .join("users")
-            .join(&encoded_base)
-            .join("sessions")
-            .join(format!("{encoded_topic}.jsonl"));
-        if per_user_path.exists() {
+        if per_user_session_path(data_dir, key).exists() {
             return true;
         }
 
@@ -4716,25 +4634,7 @@ impl SessionHandle {
     /// Snapshot-and-rename without taking the persist lock — the caller
     /// must already hold it.
     async fn rewrite_unlocked(&self) -> Result<()> {
-        let meta = SessionMeta {
-            schema_version: CURRENT_SESSION_SCHEMA,
-            session_key: self.session.key.0.clone(),
-            parent_key: self.session.parent_key.as_ref().map(|k| k.0.clone()),
-            fork_origin: self.session.fork_origin.clone(),
-            topic: self.session.topic.clone(),
-            summary: self.session.summary.clone(),
-            title: self.session.title.clone(),
-            title_manual: self.session.title_manual,
-            child_contracts: self.session.child_contracts.clone(),
-            work_mode: self.session.work_mode.clone(),
-            fork_inherited_media: self.session.fork_inherited_media.clone(),
-            fork_inherited_row_ids: self.session.fork_inherited_row_ids.clone(),
-            created_at: self.session.created_at,
-            updated_at: self.session.updated_at,
-            // Set by `rewrite_active_from_window` from the session's window.
-            sealed_segments: 0,
-            base_seq: 0,
-        };
+        let meta = SessionMeta::from_session(&self.session);
         let msg_count = self.session.messages.len();
         let path = self.session_path();
         let key_display = self.session.key.to_string();
@@ -4825,25 +4725,7 @@ impl SessionHandle {
     }
 
     fn rewrite_blocking_inner(path: &Path, session: &Session) -> Result<()> {
-        let meta = SessionMeta {
-            schema_version: CURRENT_SESSION_SCHEMA,
-            session_key: session.key.0.clone(),
-            parent_key: session.parent_key.as_ref().map(|k| k.0.clone()),
-            fork_origin: session.fork_origin.clone(),
-            topic: session.topic.clone(),
-            summary: session.summary.clone(),
-            title: session.title.clone(),
-            title_manual: session.title_manual,
-            child_contracts: session.child_contracts.clone(),
-            work_mode: session.work_mode.clone(),
-            fork_inherited_media: session.fork_inherited_media.clone(),
-            fork_inherited_row_ids: session.fork_inherited_row_ids.clone(),
-            created_at: session.created_at,
-            updated_at: session.updated_at,
-            sealed_segments: 0,
-            base_seq: 0,
-        };
-        rewrite_active_from_window(path, session, meta).map(|_| ())
+        rewrite_active_from_window(path, session, SessionMeta::from_session(session)).map(|_| ())
     }
 
     /// Append a single message to the active JSONL file, sealing it into a
@@ -4855,17 +4737,7 @@ impl SessionHandle {
         next_seq: usize,
     ) -> Result<(bool, Option<ActiveFileFingerprint>)> {
         let path = self.session_path();
-        let parent_key = self.session.parent_key.as_ref().map(|k| k.0.clone());
-        let fork_origin = self.session.fork_origin.clone();
-        let created_at = self.session.created_at;
-        let topic = self.session.topic.clone();
-        let summary = self.session.summary.clone();
-        let title = self.session.title.clone();
-        let title_manual = self.session.title_manual;
-        let child_contracts = self.session.child_contracts.clone();
-        let fork_inherited_media = self.session.fork_inherited_media.clone();
-        let fork_inherited_row_ids = self.session.fork_inherited_row_ids.clone();
-        let work_mode = self.session.work_mode.clone();
+        let template = SessionMeta::from_session(&self.session);
         let key_str = self.session.key.0.clone();
         let msg_json = serde_json::to_string(message)?;
 
@@ -4877,22 +4749,10 @@ impl SessionHandle {
             let mut lifecycle = lifecycle::Guard::acquire(&root, &SessionKey(key_str.clone()))?;
             lifecycle.check_message(&epoch, &message, admit_user, admit_user)?;
             let meta_for = |sealed_segments: u32, base_seq: usize| SessionMeta {
-                schema_version: CURRENT_SESSION_SCHEMA,
-                session_key: key_str.clone(),
-                parent_key,
-                fork_origin,
-                topic,
-                summary,
-                title,
-                title_manual,
-                child_contracts,
-                work_mode,
-                fork_inherited_media,
-                fork_inherited_row_ids,
-                created_at,
                 updated_at: Utc::now(),
                 sealed_segments,
                 base_seq,
+                ..template
             };
             let rolled = append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)?;
             lifecycle.committed(&message)?;
@@ -4913,34 +4773,9 @@ impl SessionHandle {
     /// fit in `budget` (see [`load_session_window`]), replaying rollback
     /// markers at their log position so a rewind survives a reload.
     fn load_from_file_with_budget(path: &Path, key: &SessionKey, budget: u64) -> Option<Session> {
-        let SessionWindow {
-            meta,
-            timeline,
-            base_seq,
-            sealed_segments,
-            loaded_sealed,
-        } = load_session_window(path, key, budget)?;
-        let messages = fold_session_timeline(timeline);
-        debug!(key = %key, messages = messages.len(), base_seq, "Loaded session from disk");
-        Some(Session {
-            key: key.clone(),
-            parent_key: meta.parent_key.map(SessionKey),
-            fork_origin: meta.fork_origin,
-            topic: meta.topic,
-            summary: meta.summary,
-            title: meta.title,
-            title_manual: meta.title_manual,
-            child_contracts: meta.child_contracts,
-            work_mode: meta.work_mode,
-            fork_inherited_media: meta.fork_inherited_media.clone(),
-            fork_inherited_row_ids: meta.fork_inherited_row_ids.clone(),
-            messages,
-            base_seq,
-            sealed_segments,
-            loaded_sealed,
-            created_at: meta.created_at,
-            updated_at: meta.updated_at,
-        })
+        let session = Session::from_window(load_session_window(path, key, budget)?, key);
+        debug!(key = %key, messages = session.messages.len(), base_seq = session.base_seq, "Loaded session from disk");
+        Some(session)
     }
 }
 
@@ -5012,14 +4847,7 @@ impl SessionManager {
     /// also includes any sessions from the legacy flat `{data_dir}/sessions/`
     /// directory that aren't already present in the per-user layout.
     pub fn list_user_sessions(&self, base_key: &str) -> Vec<SessionListEntry> {
-        let encoded_base = SessionHandle::encode_path_component(base_key);
-        let user_sessions_dir = self
-            .sessions_dir
-            .parent()
-            .unwrap_or(&self.sessions_dir)
-            .join("users")
-            .join(&encoded_base)
-            .join("sessions");
+        let user_sessions_dir = user_sessions_dir(&self.data_dir(), base_key);
 
         let mut entries = if user_sessions_dir.is_dir() {
             Self::scan_sessions_dir(&user_sessions_dir)

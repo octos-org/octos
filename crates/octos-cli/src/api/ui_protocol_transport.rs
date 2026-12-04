@@ -38,6 +38,8 @@ use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
 pub(super) mod background_run_rpc;
 #[path = "ui_protocol_group_bindings.rs"]
 mod group_bindings;
+#[path = "ui_protocol_mcp_text.rs"]
+mod mcp_text;
 #[path = "ui_protocol_memory_requests.rs"]
 mod memory_requests;
 #[path = "ui_protocol_notifications.rs"]
@@ -722,6 +724,7 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_SKILL_ACTION_JOB_LIST,
     APPUI_METHOD_SKILL_ACTION_JOB_READ,
     APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE,
+    super::local_model_inventory::METHOD,
     APPUI_METHOD_ONBOARDING_WORKSPACE_LIST,
     APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE,
     octos_core::ui_protocol::methods::SESSION_BTW,
@@ -953,6 +956,7 @@ pub(crate) struct WsConnection {
     /// whether an untagged ledger append will reach this connection.
     live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, ForwardedSession>>>,
     search_cursors: Arc<StdMutex<session_history_search::Cursors>>,
+    mcp_text: Arc<mcp_text::Connection>,
 }
 
 impl WsConnection {
@@ -974,6 +978,7 @@ impl WsConnection {
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
             search_cursors: Arc::default(),
+            mcp_text: Arc::default(),
         }
     }
 
@@ -1009,6 +1014,7 @@ impl WsConnection {
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
             search_cursors: Arc::default(),
+            mcp_text: Arc::default(),
         }
     }
 
@@ -1077,10 +1083,6 @@ impl WsConnection {
             failed: self.failed.clone(),
             failed_notify: self.failed_notify.clone(),
         }
-    }
-
-    fn mark_failed(&self) {
-        self.failure_signal().mark_failed();
     }
 
     pub(crate) fn connection_id(&self) -> ConnectionId {
@@ -1908,6 +1910,8 @@ macro_rules! connection_ui_features {
             snapshot_sharing: bool,
             header_present: bool,
             stdio_transport: bool,
+            /// Set from the authenticated server-side connection only, never from feature tokens.
+            local_model_operator: bool,
         }
 
         impl ConnectionUiFeatures {
@@ -1919,6 +1923,7 @@ macro_rules! connection_ui_features {
                     snapshot_sharing: false,
                     header_present: has_any_ui_feature_token(headers, query),
                     stdio_transport: false,
+                    local_model_operator: false,
                 }
             }
 
@@ -1930,6 +1935,7 @@ macro_rules! connection_ui_features {
                     snapshot_sharing: false,
                     header_present: true,
                     stdio_transport: true,
+                    local_model_operator: false,
                 }
             }
 
@@ -1950,11 +1956,13 @@ macro_rules! connection_ui_features {
                     snapshot_sharing: false,
                     header_present: true,
                     stdio_transport,
+                    local_model_operator: false,
                 };
                 // These are never negotiated over stdio.
                 features.chat_connector_consent &= !stdio_transport;
                 features.browser_view &= !stdio_transport;
                 features.background_runs &= !stdio_transport;
+                features.mcp_text &= !stdio_transport;
                 // Cron management is only honored from the HTTP feature header.
                 features.cron_management = false;
                 features
@@ -2026,6 +2034,7 @@ connection_ui_features! {
     workspace_session_refs_v1: core_ui::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1, stdio false, echo true;
     catalog_bootstrap_v1: UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1, stdio false, echo true;
     chat_connector_consent: chat_connector::FEATURE, stdio false, echo false;
+    mcp_text: mcp_text::FEATURE, stdio false, echo false;
     mcp_connector_manage_v1: core_ui::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1, stdio true, echo false;
     mcp_oauth_v1: core_ui::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1, stdio true, echo false;
     background_runs: background_run_rpc::FEATURE, stdio false, echo false;
@@ -2098,8 +2107,17 @@ impl ConnectionUiFeatures {
         !self.header_present || self.skill_action_jobs_v1
     }
 
+    fn can_list_local_models(self, state: &AppState) -> bool {
+        self.local_model_operator
+            && state.host_managed.is_none()
+            && supports_local_solo_profile_create(state)
+    }
+
     fn advertised_capabilities(self, state: &AppState) -> UiProtocolCapabilities {
         let mut capabilities = self.negotiated_capabilities();
+        if self.mcp_text {
+            mcp_text::advertise(&mut capabilities);
+        }
         if self.spend_access {
             spend_rpc::advertise(&mut capabilities);
         }
@@ -2155,6 +2173,10 @@ impl ConnectionUiFeatures {
         }
         background_run_rpc::advertise(self, &mut capabilities);
         for method in APPUI_EXTRA_METHODS {
+            if *method == super::local_model_inventory::METHOD && !self.can_list_local_models(state)
+            {
+                continue;
+            }
             if *method == SAMPLE_PREPARE && !sample_prepare_available(state, self) {
                 continue;
             }
@@ -5855,10 +5877,15 @@ struct UiProtocolApprovalRequester {
     session_id: SessionKey,
     turn_id: TurnId,
     features: ConnectionUiFeatures,
+    mcp_text: Option<Arc<dyn octos_agent::mcp::text::Ui>>,
 }
 
 #[async_trait::async_trait]
 impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
+    fn mcp_text(&self) -> Option<Arc<dyn octos_agent::mcp::text::Ui>> {
+        self.mcp_text.clone()
+    }
+
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApprovalDecision {
         let approval_id = ApprovalId::new();
         // UPCR-2026-035: a once-only approval (a host-routed app tool's exact
@@ -7089,7 +7116,12 @@ async fn ui_protocol_connection(
     ws.set_external(connection_is_external);
     if !ws.server_owns_turns() {
         features.chat_connector_consent = false;
+        features.mcp_text = false;
     }
+    features.local_model_operator = matches!(connection_identity, Some(AuthIdentity::Admin))
+        && connection_profile_id.is_none()
+        && routed_profile_id.is_none()
+        && session_ingress_scope.is_none();
     if connection_is_external {
         features.session_workspace_cwd = false;
     }
@@ -7416,6 +7448,10 @@ async fn ui_protocol_connection(
             refuse_foreign_host_peer_session_call(&state, &ws, &request.method, &request.params)
         {
             let _ = send_rpc_error(&ws, Some(id), error);
+            continue;
+        }
+        if request.method == mcp_text::RESPOND {
+            mcp_text::dispatch(&ws, &request, features.mcp_text);
             continue;
         }
         if browser_view::METHODS.contains(&request.method.as_str()) {
@@ -13685,6 +13721,7 @@ async fn raw_skill_action_invoke(
             session_id: params.session_id.clone(),
             turn_id: TurnId::new(),
             features: ui_context.features,
+            mcp_text: None,
         }) as Arc<dyn octos_agent::ToolApprovalRequester>
     });
     let execution_context = SkillActionExecutionContext {
@@ -15592,6 +15629,39 @@ fn host_peer_error(kind: &str, message: String) -> RpcError {
     RpcError::invalid_params(message).with_data(json!({ "kind": kind }))
 }
 
+/// Resolve a raw peer call's profile (scoped to the connection) and its `peers/` root.
+fn raw_peers_root(
+    state: &Arc<AppState>,
+    profile_id: Option<String>,
+    session_id: &SessionKey,
+    connection_profile_id: Option<&str>,
+) -> Result<(String, PathBuf), RpcError> {
+    let profile_id =
+        raw_scoped_llm_profile_id(profile_id, Some(session_id), connection_profile_id)?;
+    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
+    Ok((profile_id, data_dir.join("peers")))
+}
+
+fn require_host_bound_peer(peers_root: &Path, slug: &str) -> Result<(), RpcError> {
+    if crate::peers::app_binding::read_peer_host_binding(peers_root, slug).is_none() {
+        return Err(host_peer_error(
+            "peer_not_host_bound",
+            format!("peer '{slug}' is not a host-owned app peer"),
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_closed_peer(peers_root: &Path, slug: &str) -> Result<(), RpcError> {
+    if peer_is_closed(peers_root, slug) {
+        return Err(host_peer_error(
+            "peer_closed",
+            format!("peer '{slug}' is closed"),
+        ));
+    }
+    Ok(())
+}
+
 /// UPCR-2026-034 — authorize a host call against a peer: the caller must be
 /// the peer's recorded originator. Resolves a name or slug.
 fn authorize_host_peer_call(
@@ -16158,25 +16228,19 @@ fn raw_peer_model_set(
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let params: RawPeerModelSetParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let slug = authorize_host_peer_call(
         &peers_root,
         &params.peer,
         &params.session_id,
         params.host_token.as_deref(),
     )?;
-    if peer_is_closed(&peers_root, &slug) {
-        return Err(host_peer_error(
-            "peer_closed",
-            format!("peer '{slug}' is closed"),
-        ));
-    }
+    refuse_closed_peer(&peers_root, &slug)?;
     let (lanes, primary) = profile_peer_model_view(state, &profile_id);
     let requested = params
         .model
@@ -16261,13 +16325,12 @@ fn host_peer_context_prelude(
     ),
     RpcError,
 > {
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let context_id = crate::peers::app_binding::validate_context_id(&params.context_id)
         .map_err(RpcError::invalid_params)?;
     let slug = authorize_host_peer_call(
@@ -16301,12 +16364,7 @@ fn raw_peer_context_open_from(
     let params: RawPeerContextParams = parse_raw_params(request)?;
     let (profile_id, peers_root, slug, context_id, peer) =
         host_peer_context_prelude(state, &params, connection_profile_id)?;
-    if peer_is_closed(&peers_root, &slug) {
-        return Err(host_peer_error(
-            "peer_closed",
-            format!("peer '{slug}' is closed"),
-        ));
-    }
+    refuse_closed_peer(&peers_root, &slug)?;
     let share_history = params
         .share_history
         .as_ref()
@@ -16820,25 +16878,19 @@ fn raw_peer_input_reject(
 ) -> Result<Value, RpcError> {
     use crate::peers::host_tools::{PeerInputRejection, reject_peer_input};
     let params: RawPeerInputRejectParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (_, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let slug = authorize_host_peer_call(
         &peers_root,
         &params.peer,
         &params.session_id,
         params.host_token.as_deref(),
     )?;
-    if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-        return Err(host_peer_error(
-            "peer_not_host_bound",
-            format!("peer '{slug}' is not a host-owned app peer"),
-        ));
-    }
+    require_host_bound_peer(&peers_root, &slug)?;
     let rejection = PeerInputRejection::parse(&params.reason, params.message)
         .map_err(|message| host_peer_error("peer_input_reject_invalid", message))?;
     let delivery = reject_peer_input(&peers_root, &slug, &params.input_id, connection, rejection)
@@ -16878,25 +16930,19 @@ fn raw_peer_tools_unregister(
         return Err(external_host_tools_denied(&request.method));
     }
     let params: RawPeerToolsUnregisterParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let slug = authorize_host_peer_call(
         &peers_root,
         &params.peer,
         &params.session_id,
         params.host_token.as_deref(),
     )?;
-    if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-        return Err(host_peer_error(
-            "peer_not_host_bound",
-            format!("peer '{slug}' is not a host-owned app peer"),
-        ));
-    }
+    require_host_bound_peer(&peers_root, &slug)?;
     // Route-ownership gate (#2660): only the owning connection may release
     // the route — a shared host token cannot unregister another
     // connection's route out from under it.
@@ -17308,13 +17354,12 @@ fn raw_peer_tools_register(
         return Err(external_host_tools_denied(&request.method));
     }
     let params: RawPeerToolsRegisterParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let Some(peer) = params.peer.clone() else {
         // The host's own connection: the private `serve --stdio` pipe, or a
         // host-token connection of `serve --host-managed` (an external one
@@ -17342,18 +17387,8 @@ fn raw_peer_tools_register(
             ));
         }
     }
-    if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-        return Err(host_peer_error(
-            "peer_not_host_bound",
-            format!("peer '{slug}' is not a host-owned app peer"),
-        ));
-    }
-    if peer_is_closed(&peers_root, &slug) {
-        return Err(host_peer_error(
-            "peer_closed",
-            format!("peer '{slug}' is closed"),
-        ));
-    }
+    require_host_bound_peer(&peers_root, &slug)?;
+    refuse_closed_peer(&peers_root, &slug)?;
     let mut set = build_tool_set(params.tools, params.generic_tools, params.options)
         .map_err(|err| host_peer_error("peer_tools_invalid", err))?;
     let lock = registration_lock(&peers_root, &slug);
@@ -17435,13 +17470,12 @@ fn raw_peer_tool_result(
 ) -> Result<Value, RpcError> {
     use crate::peers::host_tools::{CompleteCall, HostReply, complete_host_call};
     let params: RawPeerToolResultParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (_, peers_root) = raw_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let host = match params.peer.as_deref() {
         Some(peer) => {
             let slug = authorize_host_peer_call(
@@ -17450,12 +17484,7 @@ fn raw_peer_tool_result(
                 &params.session_id,
                 params.host_token.as_deref(),
             )?;
-            if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-                return Err(host_peer_error(
-                    "peer_not_host_bound",
-                    format!("peer '{slug}' is not a host-owned app peer"),
-                ));
-            }
+            require_host_bound_peer(&peers_root, &slug)?;
             crate::peers::host_tools::ToolHost::Peer(slug)
         }
         None => {
@@ -21775,6 +21804,13 @@ async fn handle_raw_appui_rpc_with_identity(
                 }
             }
         }
+        super::local_model_inventory::METHOD => {
+            super::local_model_inventory::handle(
+                &request.params,
+                features.can_list_local_models(state),
+            )
+            .await
+        }
         APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE => {
             let params: OnboardingWorkspaceProbeParams = match parse_raw_params(request) {
                 Ok(params) => params,
@@ -21901,10 +21937,12 @@ fn handle_client_hello_rpc(
         }
     };
     if !params.supported_features.is_empty() {
+        let local_model_operator = features.local_model_operator;
         *features = ConnectionUiFeatures::from_requested_feature_tokens(
             params.supported_features.iter().map(String::as_str),
             features.stdio_transport,
         );
+        features.local_model_operator = local_model_operator;
     }
     // Codex #1336 round-2 BLOCKER 1: keep the per-connection feature
     // snapshot on WsConnection in lockstep with the local `features`
@@ -21919,6 +21957,7 @@ fn handle_client_hello_rpc(
     // workspace; its sessions stay in the workspace octos bound them to.
     if !ws.server_owns_turns() {
         features.chat_connector_consent = false;
+        features.mcp_text = false;
     }
     if ws.is_external() {
         features.session_workspace_cwd = false;
@@ -22205,6 +22244,7 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
             | APPUI_METHOD_MCP_OAUTH_CANCEL
             | APPUI_METHOD_MCP_OAUTH_REVOKE
             | APPUI_METHOD_TOOL_STATUS_LIST
+            | super::local_model_inventory::METHOD
             | APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE
             | APPUI_METHOD_ONBOARDING_WORKSPACE_LIST
             | APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE
@@ -22593,42 +22633,6 @@ fn is_auth_scope_violation(error: &RpcError) -> bool {
         .and_then(|data| data.get("auth_scope_violation"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
-}
-
-// The session/open pipeline needs the approval and question stores, live
-// forwarders, negotiated features, and the caller's profile scope as separate
-// pieces — a flat dependency list, not a missing struct.
-#[allow(clippy::too_many_arguments, dead_code)]
-async fn handle_session_open(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    live_forwarders: &SharedLiveForwarders,
-    connection_profile_id: Option<&str>,
-    pinned_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: SessionOpenParams,
-    session_ingress: bool,
-) -> bool {
-    handle_session_open_with_mode(
-        ws,
-        state,
-        ledger,
-        approvals,
-        questions,
-        live_forwarders,
-        connection_profile_id,
-        pinned_profile_id,
-        features,
-        id,
-        params,
-        session_ingress,
-        false,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -23983,36 +23987,6 @@ struct SessionOpenOutcome {
     /// or `None` when its scope is not a tenant boundary and filtering it
     /// would starve it. See `connection_filterable_profile_scope`.
     profile_scope: Option<String>,
-}
-
-// Threading both the approval store and the (UPCR-2026-023) question store
-// through the session/open contract pushes this past clippy's 7-arg lint;
-// the parameters are a flat dependency list, not a missing struct.
-#[allow(clippy::too_many_arguments, dead_code)]
-async fn open_session_result(
-    state: &Arc<AppState>,
-    ledger: &UiProtocolLedger,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    connection_id: ConnectionId,
-    connection_profile_id: Option<&str>,
-    pinned_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    params: SessionOpenParams,
-) -> Result<SessionOpenOutcome, RpcError> {
-    open_session_result_with_mode(
-        state,
-        ledger,
-        approvals,
-        questions,
-        connection_id,
-        connection_profile_id,
-        pinned_profile_id,
-        features,
-        params,
-        false,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -28024,6 +27998,7 @@ async fn maybe_spawn_appui_master_continuation_runner(
                 .metadata
                 .get(crate::autonomy::agent_orchestrator::PEER_SEND_INPUT_META_INPUTS)
                 .cloned(),
+            continuation.metadata.contains_key("cron_mailbox"),
         )
         .await;
         // #436 P1 #2 — keep an undelivered peer injection durable; every other
@@ -34053,6 +34028,8 @@ async fn handle_cron_list(
                     "count": count,
                     "gateway_running": gateway_running,
                     "folder_trigger_supported": result.folder_trigger_supported,
+                    "webhook_trigger_supported": result.webhook_trigger_supported,
+                    "email_trigger_supported": result.email_trigger_supported,
                     "truncated": truncated,
                 }),
             );
@@ -37033,6 +37010,7 @@ async fn run_standalone_turn(
     // message this turn delivers (`peers::first_inputs::check_for_message`).
     // `None` for every other turn.
     message_inputs: Option<String>,
+    mailbox_turn: bool,
 ) {
     let session_id = params.session_id.clone();
     let turn_id = params.turn_id.clone();
@@ -39202,6 +39180,13 @@ async fn run_standalone_turn(
         super::host_managed::confine_external_turn_tools(&mut tool_registry);
     }
     let approval_requester = Arc::new(UiProtocolApprovalRequester {
+        mcp_text: mcp_text::for_turn(
+            &ws,
+            features.mcp_text && !internal_master_continuation,
+            &session_runtime.profile.profile_id,
+            &session_id,
+            &turn_id,
+        ),
         ws: ws.clone(),
         ledger: ledger.clone(),
         contracts: contracts.clone(),
@@ -39233,6 +39218,9 @@ async fn run_standalone_turn(
         }
     }
     let approval_requester: Arc<dyn octos_agent::ToolApprovalRequester> = approval_requester;
+    if mailbox_turn {
+        super::automation_mailbox::restrict_tools(&mut tool_registry);
+    }
     let tool_registry = Arc::new(tool_registry);
 
     // C1 fix: `progress_tx` / `progress_dropped` are now created earlier
