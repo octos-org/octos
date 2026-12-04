@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr};
-use octos_core::{Message, MessageRole, TokenUsage};
+use octos_core::{Message, TokenUsage};
 use octos_llm::{ChatConfig, LlmProvider};
 use tracing::{info, warn};
 
