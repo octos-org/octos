@@ -29,8 +29,6 @@ pub struct SemanticCheckpointHint {
     pub checkpoint_priority: u8,
 }
 
-impl PromptCacheContext {}
-
 /// Configuration for a chat completion request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatConfig {
