@@ -186,11 +186,17 @@ impl ToolPermissions {
     /// - the tool is on the profile's deny list, or
     /// - the profile carries an allow list and the tool is not in it.
     pub(crate) fn is_tool_allowed(&self, tool: &str) -> bool {
-        if self.denied_tools.contains(tool) {
+        let equivalents = registry::policy_equivalent_tool_names(tool);
+        if equivalents
+            .iter()
+            .any(|candidate| self.denied_tools.contains(*candidate))
+        {
             return false;
         }
         match &self.allowed_tools {
-            Some(allow) => allow.contains(tool),
+            Some(allow) => equivalents
+                .iter()
+                .any(|candidate| allow.contains(*candidate)),
             None => true,
         }
     }
@@ -838,7 +844,7 @@ pub trait Tool: Send + Sync {
 // Tool registry (extracted to its own module)
 pub(crate) mod dispatcher;
 pub(crate) mod read_window;
-mod registry;
+pub(crate) mod registry;
 pub use registry::{RESERVED_BUILTIN_TOOL_NAMES, ToolOrigin, ToolRegistry};
 
 // Tool policy

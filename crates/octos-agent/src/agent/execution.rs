@@ -443,6 +443,35 @@ impl Agent {
             return Err("approver is not authorized".to_string());
         }
 
+        // Re-check live human_approval_rules so policy changes (e.g., revoking an
+        // approver or upgrading a tool rule to Deny) take effect immediately.
+        if let Some(ref rules) = self.config.human_approval_rules {
+            if let Some(rule) = rules.matching_rule(&pending.request.tool_name) {
+                match rule.action {
+                    crate::approval::ApprovalRuleAction::Deny => {
+                        return Err(format!(
+                            "tool '{}' is denied by current approval policy",
+                            pending.request.tool_name
+                        ));
+                    }
+                    crate::approval::ApprovalRuleAction::AllowOnce => {
+                        if !rule.authorized_approvers.is_empty()
+                            && !rule
+                                .authorized_approvers
+                                .iter()
+                                .any(|approver| approver == sender_user_id)
+                        {
+                            return Err(
+                                "approver is no longer authorized by current approval policy"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    crate::approval::ApprovalRuleAction::DefaultAllow => {}
+                }
+            }
+        }
+
         if let Some(ref hooks) = self.hooks {
             let payload = HookPayload::before_tool(
                 &pending.request.tool_name,

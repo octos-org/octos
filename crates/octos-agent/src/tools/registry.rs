@@ -26,17 +26,17 @@ use super::{
 };
 use crate::sandbox::{NoSandbox, Sandbox};
 
-fn policy_equivalent_tool_names(name: &str) -> Vec<&str> {
+pub(crate) fn policy_equivalent_tool_names(name: &str) -> Vec<&str> {
     match name {
-        "spawn_agent" => vec!["spawn_agent", "spawn"],
-        "wait_agent" => vec!["wait_agent", "read_task_output"],
-        // #1607 (codex round 2): `shell`/`bash`/`exec_command` are the same
-        // command capability (the `bash`/`exec_command` names are codex-compat
-        // aliases that share the shell policy — see `register`). A provider
-        // policy naming any one must apply to all three: otherwise `deny=["shell"]`
-        // is trivially bypassed via `bash`, and `allow=["shell"]` wrongly drops a
-        // `ToolCall` validator that uses `bash`/`exec_command`.
-        "shell" | "bash" | "exec_command" => vec!["shell", "bash", "exec_command"],
+        "spawn" | "spawn_agent" | "delegate" => vec!["spawn", "spawn_agent", "delegate"],
+        "wait_agent" | "read_task_output" => vec!["wait_agent", "read_task_output"],
+        // #1607 / T-07: `shell`/`bash`/`exec_command`/`write_stdin` share the
+        // command-execution capability surface. A policy or approval rule
+        // naming any one must apply symmetrically to all four so `deny=["shell"]`
+        // cannot be bypassed via `bash`, `exec_command`, or `write_stdin`.
+        "shell" | "bash" | "exec_command" | "write_stdin" => {
+            vec!["shell", "bash", "exec_command", "write_stdin"]
+        }
         _ => vec![name],
     }
 }
@@ -1159,27 +1159,12 @@ impl ToolRegistry {
     pub fn filter_by_profile(&mut self, tools: &crate::profile::ProfileTools) {
         use crate::profile::ProfileTools;
 
-        let preserved: HashSet<String> = self
-            .spawn_only
-            .iter()
-            .filter(|name| {
-                self.tools
-                    .get(*name)
-                    .is_some_and(|tool| tool.preserve_background_registration())
-            })
-            .cloned()
-            .collect();
         match tools {
             ProfileTools::Default => {
                 // No-op — the default mode is the behaviour-parity path.
             }
             ProfileTools::AllowList { tools: allow } => {
                 if allow.is_empty() {
-                    // Empty allow list would evict the entire registry
-                    // minus spawn_only tools; that is a surprising outcome
-                    // for profile authors, so treat it as a pass-through
-                    // with a warning. Authors who really want to kill
-                    // every tool should use an explicit `deny_list`.
                     tracing::warn!(
                         "profile declares empty allow_list — skipping filter; use deny_list to \
                          blacklist tools"
@@ -1188,10 +1173,9 @@ impl ToolRegistry {
                 }
                 let allow_entries: Vec<String> = allow.clone();
                 self.retain(|name| {
-                    preserved.contains(name)
-                        || allow_entries
-                            .iter()
-                            .any(|entry| policy::allow_entry_matches(entry, name))
+                    allow_entries
+                        .iter()
+                        .any(|entry| policy::allow_entry_matches(entry, name))
                 });
             }
             ProfileTools::DenyList { tools: deny } => {
@@ -1200,10 +1184,9 @@ impl ToolRegistry {
                 }
                 let deny_entries: Vec<String> = deny.clone();
                 self.retain(|name| {
-                    preserved.contains(name)
-                        || !deny_entries
-                            .iter()
-                            .any(|entry| policy::entry_matches(entry, name))
+                    !deny_entries
+                        .iter()
+                        .any(|entry| policy::entry_matches(entry, name))
                 });
             }
         }
@@ -1463,12 +1446,14 @@ impl ToolRegistry {
         if !self.host_tool_allowlist_permits(name) {
             eyre::bail!("tool '{}' is not in this session's tool list", name);
         }
-        if let Some(ref policy) = self.provider_policy {
-            if let policy::PolicyDecision::Deny { reason } =
-                evaluate_provider_policy_equivalent(policy, name)
-            {
-                eyre::bail!("tool '{}' denied by provider policy ({})", name, reason);
-            }
+        if self.internal_hidden.contains(name) {
+            eyre::bail!(
+                "tool '{}' is internal-only and cannot be invoked directly",
+                name
+            );
+        }
+        if !ctx.permissions.is_tool_allowed(name) {
+            eyre::bail!("tool '{}' is denied by tool permissions", name);
         }
 
         // Reject oversized arguments (1 MB limit).
@@ -1487,6 +1472,33 @@ impl ToolRegistry {
             .tools
             .get(name)
             .ok_or_else(|| eyre::eyre!("unknown tool: {}", name))?;
+
+        if let Some(ref policy) = self.provider_policy {
+            if let policy::PolicyDecision::Deny { reason } =
+                evaluate_provider_policy_equivalent(policy, name)
+            {
+                eyre::bail!("tool '{}' denied by provider policy ({})", name, reason);
+            }
+            if !provider_policy_allows_equivalent_with_tags(policy, name, tool.tags()) {
+                eyre::bail!(
+                    "tool '{}' denied by provider policy (required tag not matched)",
+                    name
+                );
+            }
+        }
+        if let Some(ref tags) = self.context_filter {
+            let tool_tags = tool.tags();
+            if !tool_tags.is_empty()
+                && !tool_tags
+                    .iter()
+                    .any(|tag| tags.iter().any(|allowed| allowed == tag))
+            {
+                eyre::bail!("tool '{}' is outside the active context filter", name);
+            }
+        }
+        if !self.active_context_allows(tool.as_ref()) {
+            eyre::bail!("tool '{}' is not available in the active context", name);
+        }
 
         // Layer 2 (mini5 soak): isolate a tool panic at this single dispatch
         // boundary. A panic inside a tool used to unwind through the session
@@ -2094,5 +2106,238 @@ impl ToolRegistry {
             self.register(BrowserTool::new().with_config(config.clone()));
         }
         self.register(ConfigureToolTool::new(config));
+    }
+}
+
+#[cfg(test)]
+mod t07_registry_security_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use serde_json::json;
+
+    struct EchoTool {
+        tool_name: &'static str,
+        tool_tags: &'static [&'static str],
+        tool_contexts: Vec<String>,
+    }
+
+    #[async_trait]
+    impl Tool for EchoTool {
+        fn name(&self) -> &str {
+            self.tool_name
+        }
+
+        fn description(&self) -> &str {
+            "test echo tool"
+        }
+
+        fn tags(&self) -> &[&str] {
+            self.tool_tags
+        }
+
+        fn contexts(&self) -> &[String] {
+            &self.tool_contexts
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            json!({ "type": "object" })
+        }
+
+        async fn execute(&self, _args: &serde_json::Value) -> Result<ToolResult> {
+            Ok(ToolResult {
+                output: format!("ran:{}", self.tool_name),
+                success: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn should_equate_shell_write_stdin_and_spawn_delegate_symmetrically() {
+        let deny_shell = ToolPolicy {
+            deny: vec!["shell".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_provider_policy_equivalent(&deny_shell, "write_stdin"),
+            policy::PolicyDecision::Deny { .. }
+        ));
+        let deny_write_stdin = ToolPolicy {
+            deny: vec!["write_stdin".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_provider_policy_equivalent(&deny_write_stdin, "shell"),
+            policy::PolicyDecision::Deny { .. }
+        ));
+        let deny_spawn = ToolPolicy {
+            deny: vec!["spawn".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_provider_policy_equivalent(&deny_spawn, "delegate"),
+            policy::PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_provider_policy_equivalent(&deny_spawn, "spawn_agent"),
+            policy::PolicyDecision::Deny { .. }
+        ));
+        let deny_read_task = ToolPolicy {
+            deny: vec!["read_task_output".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_provider_policy_equivalent(&deny_read_task, "wait_agent"),
+            policy::PolicyDecision::Deny { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn should_enforce_hidden_require_tags_context_and_tool_permissions_at_execution() {
+        let mut reg = ToolRegistry::new();
+        reg.register(EchoTool {
+            tool_name: "hidden_tool",
+            tool_tags: &["code"],
+            tool_contexts: vec![],
+        });
+        reg.mark_internal_hidden("hidden_tool");
+        reg.register(EchoTool {
+            tool_name: "untagged_tool",
+            tool_tags: &["web"],
+            tool_contexts: vec![],
+        });
+        reg.register(EchoTool {
+            tool_name: "ctx_only_tool",
+            tool_tags: &["code"],
+            tool_contexts: vec!["special_ctx".to_string()],
+        });
+        reg.register(EchoTool {
+            tool_name: "normal_tool",
+            tool_tags: &["code"],
+            tool_contexts: vec![],
+        });
+
+        // 1. internal_hidden must fail execution directly.
+        let hidden_res = reg
+            .execute_with_context(
+                &super::super::ToolContext::zero(),
+                "hidden_tool",
+                &json!({}),
+            )
+            .await;
+        assert!(
+            hidden_res.is_err(),
+            "internal_hidden tool must be refused by execute_with_context"
+        );
+
+        // 2. provider_policy.require_tags must be enforced at execution.
+        reg.set_provider_policy(ToolPolicy {
+            require_tags: vec!["code".into()],
+            ..Default::default()
+        });
+        let untagged_res = reg
+            .execute_with_context(
+                &super::super::ToolContext::zero(),
+                "untagged_tool",
+                &json!({}),
+            )
+            .await;
+        assert!(
+            untagged_res.is_err(),
+            "provider_policy.require_tags must be enforced at execute_with_context"
+        );
+
+        // 3. active_context must be enforced at execution.
+        reg.set_active_context(Some("other_ctx".into()));
+        let wrong_ctx_res = reg
+            .execute_with_context(
+                &super::super::ToolContext::zero(),
+                "ctx_only_tool",
+                &json!({}),
+            )
+            .await;
+        assert!(
+            wrong_ctx_res.is_err(),
+            "active_context mismatch must be refused at execute_with_context"
+        );
+
+        // 4. context_filter must be enforced at execution.
+        reg.set_provider_policy(ToolPolicy::default());
+        reg.set_context_filter(vec!["web".into()]);
+        let filtered_res = reg
+            .execute_with_context(
+                &super::super::ToolContext::zero(),
+                "normal_tool",
+                &json!({}),
+            )
+            .await;
+        assert!(
+            filtered_res.is_err(),
+            "context_filter mismatch must be refused at execute_with_context"
+        );
+
+        // 5. ctx.permissions.is_tool_allowed must be enforced at execution.
+        reg.set_context_filter(Vec::new());
+        let profile: crate::profile::ProfileDefinition = serde_json::from_value(json!({
+            "version": 1,
+            "name": "deny-normal",
+            "tools": { "mode": "deny_list", "tools": ["normal_tool"] }
+        }))
+        .expect("profile");
+        let denied_ctx = super::super::ToolContext {
+            permissions: super::super::ToolPermissions::from_profile(&profile),
+            ..super::super::ToolContext::zero()
+        };
+        let perm_res = reg
+            .execute_with_context(&denied_ctx, "normal_tool", &json!({}))
+            .await;
+        assert!(
+            perm_res.is_err(),
+            "ctx.permissions deny must be enforced at execute_with_context"
+        );
+    }
+
+    #[test]
+    fn should_not_exempt_spawn_only_tools_from_profile_allow_or_deny_list() {
+        let mut reg = ToolRegistry::new();
+        reg.register(EchoTool {
+            tool_name: "bg_plugin",
+            tool_tags: &["code"],
+            tool_contexts: vec![],
+        });
+        reg.mark_spawn_only("bg_plugin", None);
+        reg.register(EchoTool {
+            tool_name: "allowed_tool",
+            tool_tags: &["code"],
+            tool_contexts: vec![],
+        });
+
+        reg.filter_by_profile(&crate::profile::ProfileTools::DenyList {
+            tools: vec!["bg_plugin".into()],
+        });
+        assert!(
+            reg.get("bg_plugin").is_none(),
+            "explicit DenyList must remove spawn_only tools"
+        );
+
+        let mut reg2 = ToolRegistry::new();
+        reg2.register(EchoTool {
+            tool_name: "bg_plugin",
+            tool_tags: &["code"],
+            tool_contexts: vec![],
+        });
+        reg2.mark_spawn_only("bg_plugin", None);
+        reg2.register(EchoTool {
+            tool_name: "allowed_tool",
+            tool_tags: &["code"],
+            tool_contexts: vec![],
+        });
+        reg2.filter_by_profile(&crate::profile::ProfileTools::AllowList {
+            tools: vec!["allowed_tool".into()],
+        });
+        assert!(
+            reg2.get("bg_plugin").is_none(),
+            "explicit AllowList must not silently preserve unlisted spawn_only tools"
+        );
     }
 }

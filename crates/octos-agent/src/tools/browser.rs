@@ -588,11 +588,38 @@ impl BrowserTool {
                 let params = ScreenshotParams::builder().full_page(true).build();
                 match page.screenshot(params).await {
                     Ok(bytes) => {
-                        let tmp = tempfile::Builder::new()
-                            .prefix("octos-screenshot-")
-                            .suffix(".png")
-                            .tempfile()
-                            .wrap_err("failed to create screenshot temp file")?;
+                        let screenshot_dir = super::TOOL_CTX
+                            .try_with(|ctx| {
+                                ctx.session_scope
+                                    .as_ref()
+                                    .map(|s| s.workspace().join(".octos").join("screenshots"))
+                            })
+                            .ok()
+                            .flatten();
+                        let tmp = if let Some(dir) = screenshot_dir {
+                            tokio::fs::create_dir_all(&dir)
+                                .await
+                                .wrap_err("failed to create session screenshot directory")?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    &dir,
+                                    std::fs::Permissions::from_mode(0o700),
+                                );
+                            }
+                            tempfile::Builder::new()
+                                .prefix("octos-screenshot-")
+                                .suffix(".png")
+                                .tempfile_in(&dir)
+                                .wrap_err("failed to create session screenshot file")?
+                        } else {
+                            tempfile::Builder::new()
+                                .prefix("octos-screenshot-")
+                                .suffix(".png")
+                                .tempfile()
+                                .wrap_err("failed to create screenshot temp file")?
+                        };
                         let path = tmp.path().to_path_buf();
                         tokio::fs::write(&path, &bytes)
                             .await
