@@ -3926,17 +3926,30 @@ pub async fn persist_message_through_canonical_path(
 ///
 /// The id rides `client_message_id`; `role` is forced to `System` and
 /// `thread_id` to `None` (no thread semantics implied).
+pub async fn persist_system_note_once_through_canonical_path(
+    data_dir: &Path,
+    key: &SessionKey,
+    note: Message,
+    note_id: &str,
+) -> Result<Message> {
+    persist_system_note_with_epoch(data_dir, key, note, note_id, None).await
+}
+
 async fn persist_system_note_with_epoch(
     data_dir: &Path,
     key: &SessionKey,
     note: Message,
     note_id: &str,
-    epoch: lifecycle::Epoch,
+    epoch: Option<lifecycle::Epoch>,
 ) -> Result<Message> {
     let lock = persist_lock_for(key);
     let mut guard = lock.lock().await;
     let mut handle = SessionHandle::open(data_dir, key);
-    handle.epoch = epoch;
+    if let Some(epoch) = epoch {
+        handle.epoch = epoch;
+    } else {
+        handle.delivery_only = true;
+    }
 
     let canonical = handle.session_path();
     let file_meta = match std::fs::metadata(&canonical) {
@@ -4313,6 +4326,11 @@ impl SessionHandle {
         &self.session
     }
 
+    /// Mutable access to the session.
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
     /// Returns `true` when this session has a recorded parent (i.e. a
     /// background/child session forked from a top-level chat). Used by the
     /// session actor (M8.6 fix-first item 3) to distinguish top-level
@@ -4590,7 +4608,7 @@ impl SessionHandle {
             &self.session.key,
             note,
             note_id,
-            self.epoch.clone(),
+            Some(self.epoch.clone()),
         )
         .await
     }
