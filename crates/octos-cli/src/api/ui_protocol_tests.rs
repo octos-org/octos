@@ -466,3 +466,93 @@ async fn t17_peer_prepare_auto_start_registers_peer_wire_and_emits_peer_updated(
         "server-autonomous peer must register its wire session key immediately"
     );
 }
+
+#[tokio::test]
+async fn m3_codex_solo_admin_mutations_and_main_peer_session_key_and_tenant_isolation() {
+    // 1. Autonomous peer session key for an unprofiled `_main` originator MUST
+    //    carry the `_main:` profile prefix so peer wire registration, result
+    //    persistence, and peer_close interruption resolve `profile_id()`.
+    let unprofiled = SessionKey::new("api", "web-main");
+    let main_peer_key = autonomous_peer_session_key(&unprofiled, MAIN_PROFILE_ID, "peer-alpha");
+    assert_eq!(main_peer_key.profile_id(), Some(MAIN_PROFILE_ID));
+    assert_eq!(
+        peer_slug_and_profile(&main_peer_key),
+        Some((MAIN_PROFILE_ID, "alpha"))
+    );
+
+    // 2. Non-`_main` profiles with empty env_vars must still isolate from
+    //    host `auth.json` and host process env (`bypass_auth_store` + `bypass_host_env`).
+    let now = chrono::Utc::now();
+    let empty_tenant = crate::profiles::UserProfile {
+        id: "tenant-empty".to_string(),
+        name: "Tenant Empty".to_string(),
+        public_subdomain: None,
+        enabled: true,
+        data_dir: None,
+        parent_id: None,
+        config: crate::profiles::ProfileConfig::default(),
+        created_at: now,
+        updated_at: now,
+    };
+    let tenant_cfg = crate::profiles::config_from_profile(&empty_tenant, None);
+    assert!(tenant_cfg.bypass_auth_store);
+    assert!(tenant_cfg.bypass_host_env);
+
+    let main_profile = crate::profiles::UserProfile {
+        id: MAIN_PROFILE_ID.to_string(),
+        ..empty_tenant.clone()
+    };
+    let main_cfg = crate::profiles::config_from_profile(&main_profile, None);
+    assert!(!main_cfg.bypass_auth_store);
+    assert!(!main_cfg.bypass_host_env);
+
+    // 3. Normal solo admin session (`AuthIdentity::User { role: Admin }`) must
+    //    be authorized for `profile/set_default` and `profile/delete`.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(
+        crate::profiles::ProfileStore::open_unified(tmp.path()).expect("open profile store"),
+    );
+    for id in ["solo-owner", "secondary"] {
+        store
+            .save(&crate::profiles::UserProfile {
+                id: id.to_string(),
+                name: id.to_string(),
+                ..empty_tenant.clone()
+            })
+            .expect("save profile");
+    }
+    let state = Arc::new(AppState {
+        profile_store: Some(store.clone()),
+        ..AppState::without_services(tmp.path())
+    });
+    let solo_admin = AuthIdentity::User {
+        id: "solo-owner".to_string(),
+        role: crate::user_store::UserRole::Admin,
+    };
+    let set_def = dispatch_raw_rpc_for_test(
+        &state,
+        APPUI_METHOD_PROFILE_SET_DEFAULT,
+        json!({ "profile_id": "secondary" }),
+        Some(&solo_admin),
+        Some("solo-owner"),
+    )
+    .await;
+    assert_eq!(
+        set_def["result"]["default_profile_id"].as_str(),
+        Some("secondary"),
+        "solo admin user session must be allowed to call profile/set_default: {set_def}"
+    );
+    let del = dispatch_raw_rpc_for_test(
+        &state,
+        APPUI_METHOD_PROFILE_DELETE,
+        json!({ "profile_id": "secondary" }),
+        Some(&solo_admin),
+        Some("solo-owner"),
+    )
+    .await;
+    assert_eq!(
+        del["result"]["deleted"].as_bool(),
+        Some(true),
+        "solo admin user session must be allowed to call profile/delete: {del}"
+    );
+}

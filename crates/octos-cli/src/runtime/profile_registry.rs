@@ -13,14 +13,26 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::profile::{ProfileRuntime, RetiredProfileRuntime};
 
+/// Lightweight host-level template values preserved from a startup profile so
+/// replacement bootstraps inherit startup plugin/voice policy without keeping
+/// the superseded `Arc<ProfileRuntime>` (and its background services) alive.
+#[derive(Clone)]
+#[cfg_attr(not(feature = "api"), allow(dead_code))]
+pub struct StartupProfileTemplate {
+    pub plugins: crate::config::PluginsConfig,
+    pub voice: crate::config::VoiceConfig,
+}
+
 /// Single source of truth for active [`ProfileRuntime`] instances owned by one
 /// `AppState`.
 pub struct ProfileRuntimeRegistry {
-    /// Profiles assembled eagerly during process startup. Once a profile's
-    /// generation advances past `0` (via [`Self::invalidate`]), its startup
-    /// slot is never returned by [`Self::get`] again so a deleted profile or
-    /// failed rebuild cannot resurrect an obsolete provider chain.
-    startup: HashMap<String, Arc<ProfileRuntime>>,
+    /// Profiles assembled eagerly during process startup. Removed on
+    /// [`Self::invalidate`] so deleting or replacing a startup profile drops
+    /// its `Arc<ProfileRuntime>` (and background cron / memory-refresh handles)
+    /// rather than leaking them for the lifetime of the server.
+    startup: RwLock<HashMap<String, Arc<ProfileRuntime>>>,
+    /// Lightweight host policy templates copied from startup profiles.
+    startup_templates: RwLock<HashMap<String, StartupProfileTemplate>>,
     /// Dynamically bootstrapped or rebuilt runtimes.
     live: RwLock<HashMap<String, Arc<ProfileRuntime>>>,
     /// Per-profile invalidation generations. Generation `0` means no
@@ -49,8 +61,21 @@ impl ProfileRuntimeRegistry {
     }
 
     pub fn from_startup(startup: HashMap<String, Arc<ProfileRuntime>>) -> Self {
+        let templates = startup
+            .iter()
+            .map(|(id, runtime)| {
+                (
+                    id.clone(),
+                    StartupProfileTemplate {
+                        plugins: runtime.config.plugins.clone(),
+                        voice: runtime.voice.clone(),
+                    },
+                )
+            })
+            .collect();
         Self {
-            startup,
+            startup: RwLock::new(startup),
+            startup_templates: RwLock::new(templates),
             live: RwLock::new(HashMap::new()),
             generations: RwLock::new(HashMap::new()),
             global_generation: AtomicU64::new(0),
@@ -61,7 +86,20 @@ impl ProfileRuntimeRegistry {
 
     /// Register a startup profile before the owning `AppState` is wrapped in `Arc`.
     pub fn insert(&mut self, profile_id: String, runtime: Arc<ProfileRuntime>) {
-        self.startup.insert(profile_id, runtime);
+        self.startup_templates
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                profile_id.clone(),
+                StartupProfileTemplate {
+                    plugins: runtime.config.plugins.clone(),
+                    voice: runtime.voice.clone(),
+                },
+            );
+        self.startup
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(profile_id, runtime);
     }
 
     /// Resolve the current runtime for `profile_id`: live dynamic entry first,
@@ -85,14 +123,33 @@ impl ProfileRuntimeRegistry {
         if self.generation(profile_id) > 0 {
             return None;
         }
-        self.startup.get(profile_id).cloned()
+        self.startup
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(profile_id)
+            .cloned()
     }
 
-    /// Return the immutable startup template entry regardless of generation
-    /// (used to carry startup plugin/voice config templates into replacement
-    /// bootstraps and pointer-identity checks).
-    pub fn startup_get(&self, profile_id: &str) -> Option<&Arc<ProfileRuntime>> {
-        self.startup.get(profile_id)
+    /// Return the lightweight startup plugin/voice template for replacement
+    /// bootstraps without retaining the old `Arc<ProfileRuntime>`.
+    #[cfg(feature = "api")]
+    pub fn startup_template(&self, profile_id: &str) -> Option<StartupProfileTemplate> {
+        self.startup_templates
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(profile_id)
+            .cloned()
+    }
+
+    /// Return true when `runtime` is still the active startup instance for
+    /// `profile_id`.
+    #[cfg(feature = "api")]
+    pub fn is_startup_instance(&self, profile_id: &str, runtime: &Arc<ProfileRuntime>) -> bool {
+        self.startup
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(profile_id)
+            .is_some_and(|pinned| Arc::ptr_eq(pinned, runtime))
     }
 
     /// Return the currently cached live entry without falling back to startup.
@@ -109,7 +166,10 @@ impl ProfileRuntimeRegistry {
     }
 
     pub fn contains_startup(&self, profile_id: &str) -> bool {
-        self.startup.contains_key(profile_id)
+        self.startup
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(profile_id)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -121,12 +181,15 @@ impl ProfileRuntimeRegistry {
         {
             return false;
         }
+        let startup = self
+            .startup
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let generations = self
             .generations
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        !self
-            .startup
+        !startup
             .keys()
             .any(|id| generations.get(id).copied().unwrap_or(0) == 0)
     }
@@ -135,6 +198,10 @@ impl ProfileRuntimeRegistry {
     pub fn keys(&self) -> Vec<String> {
         let live = self
             .live
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let startup = self
+            .startup
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let generations = self
@@ -148,7 +215,7 @@ impl ProfileRuntimeRegistry {
                 keys.push(key.clone());
             }
         }
-        for key in self.startup.keys() {
+        for key in startup.keys() {
             if generations.get(key).copied().unwrap_or(0) == 0 && seen.insert(key.clone()) {
                 keys.push(key.clone());
             }
@@ -162,6 +229,10 @@ impl ProfileRuntimeRegistry {
             .live
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let startup = self
+            .startup
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let generations = self
             .generations
             .read()
@@ -173,7 +244,7 @@ impl ProfileRuntimeRegistry {
                 out.push((key.clone(), runtime.clone()));
             }
         }
-        for (key, runtime) in &self.startup {
+        for (key, runtime) in startup.iter() {
             if generations.get(key).copied().unwrap_or(0) == 0 && seen.insert(key.clone()) {
                 out.push((key.clone(), runtime.clone()));
             }
@@ -232,25 +303,34 @@ impl ProfileRuntimeRegistry {
             *entry
         };
         self.global_generation.fetch_add(1, Ordering::AcqRel);
-        let removed = self
+        let removed_live = self
             .live
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(profile_id);
-        if let Some(removed) = removed {
+        let removed_startup = self
+            .startup
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(profile_id);
+        if let Some(removed) = removed_live {
             self.retire(profile_id, &removed);
-        } else if new_generation == 1
-            && let Some(startup) = self.startup.get(profile_id)
-        {
-            self.retire(profile_id, startup);
+        } else if let Some(startup) = removed_startup {
+            self.retire(profile_id, &startup);
         }
         new_generation
     }
 
-    /// Drop any retired handles for a permanently deleted profile.
+    /// Drop any retired handles and startup templates for a permanently deleted
+    /// profile so background services (`cron_service`, `memory_refresh`) owned
+    /// by the deleted profile's runtime are stopped and freed immediately.
     pub fn drop_retired(&self, profile_id: &str) {
         self.retired
             .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(profile_id);
+        self.startup_templates
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(profile_id);
     }

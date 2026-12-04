@@ -2747,12 +2747,12 @@ pub(crate) fn config_from_profile(
         env_vars: profile.config.env_vars.clone(),
         // Explicit `profile.config.env_vars` always takes highest precedence in
         // `Config::resolve_api_key` (`profile.env_vars > global AuthStore > host
-        // env`). For non-`_main` tenant profiles, also bypass the host's global
-        // `auth.json` when the profile is a tenant/sub-account with explicit
-        // credentials or distinct identity so host operator login tokens never
-        // silently bill on a tenant profile's behalf.
-        bypass_auth_store: profile.id != octos_core::MAIN_PROFILE_ID
-            && !profile.config.env_vars.is_empty(),
+        // env`). For non-`_main` tenant profiles, unconditionally bypass both
+        // the host's global `auth.json` and the host process environment so a
+        // tenant (even with an empty `env_vars` map) never silently bills on
+        // the host operator's credentials.
+        bypass_auth_store: profile.id != octos_core::MAIN_PROFILE_ID,
+        bypass_host_env: profile.id != octos_core::MAIN_PROFILE_ID,
         exact_api_key_env: false,
         api_type: primary.and_then(|selection| {
             selection

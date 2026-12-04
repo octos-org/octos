@@ -1110,7 +1110,7 @@ impl GatewayRuntime {
         // moment construction returns.
         let memory_refresh = if memory_refresh_enabled {
             let refresh_cfg = config.memory.as_ref().and_then(|m| m.refresh.as_ref());
-            crate::memory_refresh::MemoryRefreshService::try_start(
+            crate::memory_refresh::MemoryRefreshService::try_start_with_filter(
                 data_dir.clone(),
                 memory_store.clone(),
                 crate::memory_refresh::resolve_refresh_provider(
@@ -1124,6 +1124,10 @@ impl GatewayRuntime {
                     refresh_cfg.and_then(|r| r.consolidate_model.as_deref()),
                 ),
                 crate::config::MemoryRefreshConfig::knobs(config.memory.as_ref()),
+                Some(Arc::new(|peers_root, key| {
+                    crate::peers::app_binding::resolve_session_app_binding(peers_root, key)
+                        .is_bound_or_refused()
+                })),
             )
         } else {
             None

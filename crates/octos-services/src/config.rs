@@ -270,6 +270,14 @@ pub struct Config {
     #[serde(skip)]
     pub bypass_auth_store: bool,
 
+    /// When true, [`Config::get_api_key`] also skips the host process
+    /// environment fallback (`std::env::var`), resolving credentials strictly
+    /// from `self.env_vars` (and `AuthStore` unless `bypass_auth_store` is also
+    /// set). Set for non-`_main` tenant profiles so a tenant without its own
+    /// key never silently bills against the host operator's shell environment.
+    #[serde(skip)]
+    pub bypass_host_env: bool,
+
     /// Resolve an explicit `api_key_env` by its exact name, without a provider
     /// login or sibling key variable. Used when a fallback changes endpoints;
     /// explicit credentials must resolve even for optional-key providers.
@@ -2501,11 +2509,14 @@ impl Config {
             }
         }
 
-        // 3. Host process environment variable fallback.
-        for name in &candidates {
-            if let Ok(value) = std::env::var(name) {
-                if !value.is_empty() {
-                    return Ok(value);
+        // 3. Host process environment variable fallback (skipped when
+        //    `bypass_host_env` is set for isolated tenant profiles).
+        if !self.bypass_host_env {
+            for name in &candidates {
+                if let Ok(value) = std::env::var(name) {
+                    if !value.is_empty() {
+                        return Ok(value);
+                    }
                 }
             }
         }
@@ -2724,6 +2735,21 @@ mod t17_credential_precedence_tests {
         assert!(
             isolated.is_err(),
             "bypass_auth_store=true must not fall back to global AuthStore"
+        );
+
+        // 4. With bypass_auth_store=true and bypass_host_env=true, even a
+        //    variable present in the host process environment (PATH) is never
+        //    used as a tenant credential fallback.
+        let tenant_isolated_cfg = Config {
+            bypass_auth_store: true,
+            bypass_host_env: true,
+            ..Default::default()
+        };
+        assert!(
+            tenant_isolated_cfg
+                .resolve_api_key_with_auth_home("openai", "PATH".to_string(), Some(tmp.path()))
+                .is_err(),
+            "bypass_host_env=true must not fall back to host process env"
         );
     }
 }

@@ -11556,7 +11556,14 @@ fn supports_profile_manage_mutation(
     if crate::runtime::host_scope::profile().is_some() {
         return false;
     }
-    if matches!(connection_identity, Some(AuthIdentity::Admin)) {
+    if matches!(
+        connection_identity,
+        Some(AuthIdentity::Admin)
+            | Some(AuthIdentity::User {
+                role: crate::user_store::UserRole::Admin,
+                ..
+            })
+    ) {
         return true;
     }
     if matches!(connection_identity, Some(AuthIdentity::User { .. })) {
@@ -11588,7 +11595,11 @@ fn raw_profile_list(
     let default_profile_id = store.default_profile();
     let host_scoped = crate::runtime::host_scope::profile();
     let restricted_profile = match connection_identity {
-        Some(AuthIdentity::Admin) => host_scoped.as_deref(),
+        Some(AuthIdentity::Admin)
+        | Some(AuthIdentity::User {
+            role: crate::user_store::UserRole::Admin,
+            ..
+        }) => host_scoped.as_deref(),
         _ => host_scoped.as_deref().or(connection_profile_id),
     };
 
@@ -16175,12 +16186,18 @@ pub(crate) async fn commit_profile_llm_runtime_transition(
     // invalidates `session_cache` and bumps the registry generation under the
     // profile's bootstrap lock so an in-flight bootstrap that read the
     // pre-commit file is refused at insert time.
-    if state.profile_store.is_some() {
+    //
+    // In host-scoped mode (or when no `profile_store` is wired), lazy
+    // re-bootstrap is intentionally forbidden (`ensure_session_profile_runtime`
+    // refuses to reopen ambient profile directories). Never drop the pinned
+    // startup runtime in that mode — keep serving it and report
+    // `RestartRequired` instead of taking the host-scoped server offline.
+    let can_lazy_rebuild =
+        state.profile_store.is_some() && crate::runtime::host_scope::profile().is_none();
+    if can_lazy_rebuild {
         state.invalidate_profile_runtime(profile_id, false).await;
     } else if state.profiles.contains_startup(profile_id) {
         state.session_cache.invalidate_profile(profile_id).await;
-        // A legacy runtime with no profile store has no persisted configuration
-        // from which to assemble a replacement.
         return ProfileLlmRuntimeTransition {
             disposition: ProfileRuntimeDisposition::RestartRequired,
             config_revision,
@@ -16703,7 +16720,7 @@ fn autonomous_peer_session_key(
     topic: &str,
 ) -> SessionKey {
     let base = originating_session.base_key();
-    if originating_session.profile_id().is_some() || profile_id == MAIN_PROFILE_ID {
+    if originating_session.profile_id().is_some() {
         SessionKey(format!("{base}#{topic}"))
     } else if base.contains(':') {
         SessionKey(format!("{profile_id}:{base}#{topic}"))
@@ -17265,7 +17282,8 @@ async fn raw_peer_prepare(
     // git-side leavings — so no slug or branch is burned by a half-staged
     // fleet. Git work is blocking; keep each member off the reactor.
     let mut staged: Vec<(String, PathBuf)> = Vec::new();
-    let mut entries: Vec<Value> = Vec::new();
+    let mut staged_members: Vec<(crate::peers::StagedPeer, Option<String>, Option<String>)> =
+        Vec::new();
     for i in 0..n as usize {
         let member_peers_root = peers_root.clone();
         let member_workspace_root = workspace_root.clone();
@@ -17340,6 +17358,14 @@ async fn raw_peer_prepare(
             &model_lane_keys,
         );
         let lane = read_peer_model_lane(&peers_root, &member.slug);
+        staged_members.push((member, model_note, lane));
+    }
+
+    // Spawn autonomous peer sessions ONLY after every fleet member has been
+    // staged successfully so a later staging failure never leaves an earlier
+    // member executing against a rolled-back staging directory.
+    let mut entries: Vec<Value> = Vec::with_capacity(staged_members.len());
+    for (member, model_note, lane) in staged_members {
         let auto_started_session = if params.auto_start == Some(true) && host_namespace.is_none() {
             let originating = params
                 .session_id
@@ -17371,7 +17397,7 @@ async fn raw_peer_prepare(
             "cwd": member.cwd.to_string_lossy(),
             "worktree_branch": member.worktree_branch,
             "profile_id": profile_id.clone(),
-            "token_budget": member_token_budget,
+            "token_budget": params.token_budget,
             "model": peer_effective_model_json(
                 &model_lanes,
                 lane.as_deref(),
@@ -27084,19 +27110,14 @@ async fn ensure_session_profile_runtime_inner(
         let had_retired = retired.is_some();
         // Boxed: the bootstrap future is large, and this function is awaited
         // inside many request futures that run on worker-thread stacks.
+        let startup_template = state.profiles.startup_template(profile_id);
         let bootstrap = Box::pin(crate::runtime::ProfileRuntime::bootstrap_replacing(
             &profile,
             &profile_data_dir,
             Some(store.octos_home_dir()),
             crate::runtime::BootstrapRole::Serve,
-            state
-                .profiles
-                .startup_get(profile_id)
-                .map(|runtime| &runtime.config.plugins),
-            state
-                .profiles
-                .startup_get(profile_id)
-                .map(|runtime| &runtime.voice),
+            startup_template.as_ref().map(|t| &t.plugins),
+            startup_template.as_ref().map(|t| &t.voice),
             state.host_memory.as_ref(),
             &mut retired,
         ))
@@ -27168,10 +27189,7 @@ async fn rebuild_profile_runtime_after_skill_mutation(
             "profile runtime catalog is unavailable for skill mutation",
         ));
     }
-    let base_is_startup_pinned = state
-        .profiles
-        .startup_get(profile_id)
-        .is_some_and(|pinned| Arc::ptr_eq(pinned, &current));
+    let base_is_startup_pinned = state.profiles.is_startup_instance(profile_id, &current);
     let replacement = current.rebuild_plugin_layer().await.map_err(|error| {
         runtime_unavailable_error(format!(
             "failed to rebuild profile runtime after skill mutation: {error}"
