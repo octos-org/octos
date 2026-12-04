@@ -243,9 +243,10 @@ pub(crate) async fn poll(
     // After the last batch, the offset that confirms it; else 0.
     let mut offset = 0;
     let mut backoff = BACKOFF;
+    let mut retried_group = None;
     let identity = tokio::sync::OnceCell::new();
     loop {
-        let asked = std::mem::take(&mut offset);
+        let asked = offset;
         let updates = match bot.api.get_updates(asked, WAIT).await {
             Ok(updates) => {
                 status.poll_ok(&bot.id);
@@ -293,6 +294,7 @@ pub(crate) async fn poll(
                 }
             }
             if let Some(message) = &update.message {
+                let mut group_failed = false;
                 let handled = AssertUnwindSafe(async {
                     match message.chat.kind.as_str() {
                         "group" | "supergroup" => {
@@ -323,6 +325,7 @@ pub(crate) async fn poll(
                                 .await
                             {
                                 tracing::warn!(%error, "Telegram group message unavailable");
+                                group_failed = true;
                             }
                         }
                         "private" => drop(bridge.handle(im_message(message)).await),
@@ -338,6 +341,11 @@ pub(crate) async fn poll(
                     );
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+                if group_failed && retried_group.replace(update.update_id) != Some(update.update_id)
+                {
+                    tokio::time::sleep(BACKOFF).await;
+                    break;
                 }
             }
             offset = offset.max(update.update_id + 1);

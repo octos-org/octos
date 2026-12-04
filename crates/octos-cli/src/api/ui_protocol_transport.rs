@@ -37766,7 +37766,9 @@ async fn run_standalone_turn(
     // An accepted WebSocket turn keeps running even if its initial lifecycle
     // delivery races a disconnect. The ledger already contains turn/started.
     // Connection-bound transports keep their existing fail-closed behavior.
-    if send_notification_lifecycle(&ws, &ledger, started).is_err() && !ws.server_owns_turns() {
+    if send_notification_lifecycle(&ws, &ledger, started).is_err()
+        && (!ws.server_owns_turns() || ws.group().is_some())
+    {
         let _ = transition_to_terminal_settling_steers(
             &turn_state,
             TerminalReason::Errored,

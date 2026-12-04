@@ -8,7 +8,9 @@ use eyre::Result;
 use octos_core::SessionKey;
 use octos_core::notifications::Source;
 use octos_core::ui_protocol::{TurnId, UiNotification};
-use octos_store::notification_outbox::{EventKind, GroupApproval, NotificationOutbox, Observation};
+use octos_store::notification_outbox::{
+    Delivery, EventKind, GroupApproval, NotificationOutbox, Observation,
+};
 
 use super::ui_protocol_ledger::{LedgeredUiProtocolEvent, UiProtocolLedger, UiProtocolLedgerEvent};
 use super::{AppState, workspace_registry};
@@ -339,16 +341,9 @@ impl NotificationEvents {
             .map_err(|_| eyre::eyre!("notification URL already configured"))
     }
 
-    pub(crate) fn link(&self, id: uuid::Uuid) -> Option<String> {
+    pub(crate) fn link(&self, parameter: &str, value: &str) -> Option<String> {
         let mut url = self.web_url.get()?.clone();
-        url.query_pairs_mut()
-            .append_pair("notification", &id.to_string());
-        Some(url.into())
-    }
-
-    pub(crate) fn session_link(&self, reference: &str) -> Option<String> {
-        let mut url = self.web_url.get()?.clone();
-        url.query_pairs_mut().append_pair("session_ref", reference);
+        url.query_pairs_mut().append_pair(parameter, value);
         Some(url.into())
     }
 
@@ -405,14 +400,8 @@ impl NotificationEvents {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&row.destination_id)
                     .cloned();
-                let group_live = group_delivery_current(
-                    state,
-                    ledger,
-                    row.group.as_ref(),
-                    row.event.approval_id.as_deref(),
-                )
-                .await;
-                let result = match (target, self.link(id)) {
+                let group_live = group_delivery_current(state, ledger, &row).await;
+                let result = match (target, self.link("notification", &id.to_string())) {
                     (Some(target), Some(link))
                         if group_live
                             && Arc::ptr_eq(&store, &target.outbox)
@@ -451,13 +440,17 @@ pub(super) async fn group_approval_binding(
 pub(super) async fn group_delivery_current(
     state: &AppState,
     ledger: &UiProtocolLedger,
-    group: Option<&GroupApproval>,
-    approval: Option<&str>,
+    delivery: &Delivery,
 ) -> bool {
-    let Some(group) = group else {
+    let Some(group) = &delivery.group else {
         return true;
     };
-    let Some(id) = approval.and_then(|id| uuid::Uuid::parse_str(id).ok()) else {
+    let Some(id) = delivery
+        .event
+        .approval_id
+        .as_deref()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+    else {
         return false;
     };
     let Some(binding) = group_approval_binding(state, ledger, group).await else {
