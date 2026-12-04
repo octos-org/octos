@@ -60,32 +60,38 @@ where
 /// Per-session compaction-mode override, set from the `/context` menu via
 /// `session/compact/mode/set`. `true` = force the LLM summary path, `false` =
 /// force the heuristic. Absent = follow the server `--llm-compaction` default.
+/// Keyed by `(profile_id, session_id)` so unprefixed session keys cannot bleed
+/// across tenants.
 #[derive(Default)]
 pub(crate) struct SessionCompactionStore {
-    pub(crate) entries: std::sync::RwLock<HashMap<SessionKey, SessionSideEntry<bool>>>,
+    pub(crate) entries: std::sync::RwLock<HashMap<(String, SessionKey), SessionSideEntry<bool>>>,
 }
 
 impl SessionCompactionStore {
-    pub(crate) fn set(&self, session_id: &SessionKey, llm: bool) {
+    pub(crate) fn set(&self, profile_id: &str, session_id: &SessionKey, llm: bool) {
         let mut entries = self
             .entries
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        session_side_insert(&mut entries, session_id.clone(), llm);
+        session_side_insert(
+            &mut entries,
+            (profile_id.to_owned(), session_id.clone()),
+            llm,
+        );
     }
 
-    pub(crate) fn get(&self, session_id: &SessionKey) -> Option<bool> {
+    pub(crate) fn get(&self, profile_id: &str, session_id: &SessionKey) -> Option<bool> {
         let mut entries = self
             .entries
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        session_side_get(&mut entries, session_id)
+        session_side_get(&mut entries, &(profile_id.to_owned(), session_id.clone()))
     }
 
-    pub(crate) fn remove(&self, session_id: &SessionKey) {
+    pub(crate) fn remove(&self, profile_id: &str, session_id: &SessionKey) {
         self.entries
             .write()
             .unwrap_or_else(|error| error.into_inner())
-            .remove(session_id);
+            .remove(&(profile_id.to_owned(), session_id.clone()));
     }
 }

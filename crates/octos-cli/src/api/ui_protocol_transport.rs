@@ -3342,7 +3342,7 @@ pub(crate) fn clear_session_side_metadata(profile_id: &str, session_id: &Session
     }
     session_context_statuses().remove(session_id);
     session_open_profiles().remove(session_id);
-    session_compaction_llm_overrides().remove(session_id);
+    session_compaction_llm_overrides().remove(profile_id, session_id);
 }
 
 /// Register a `peer-<slug>` session's wire key so `peer_send_input` can resolve
@@ -4156,22 +4156,30 @@ fn session_compaction_llm_overrides() -> &'static SessionCompactionStore {
 /// Effective LLM-vs-heuristic decision for a session: the per-session `/context`
 /// override if set, else the server `--llm-compaction` default. Read by all
 /// three compaction sites (auto pre-turn, auto in-loop, manual `session/compact`).
-fn session_compaction_llm_enabled(session_id: &SessionKey, state: &AppState) -> bool {
+fn session_compaction_llm_enabled(
+    profile_id: &str,
+    session_id: &SessionKey,
+    state: &AppState,
+) -> bool {
     session_compaction_llm_overrides()
-        .get(session_id)
+        .get(profile_id, session_id)
         .unwrap_or(state.llm_compaction)
 }
 
-/// Persist a per-session compaction-mode override.
-fn set_session_compaction_llm(session_id: &SessionKey, llm: bool) {
-    session_compaction_llm_overrides().set(session_id, llm);
+/// Persist a per-session compaction-mode override, scoped to `profile_id`.
+fn set_session_compaction_llm(profile_id: &str, session_id: &SessionKey, llm: bool) {
+    session_compaction_llm_overrides().set(profile_id, session_id, llm);
 }
 
 /// Effective compaction mode as a wire string (`"llm"` / `"heuristic"`), for the
 /// `session/status/read` payload and the `session/compact*` RPC replies so the
 /// `/context` menu can render + reflect the current selection.
-fn session_compaction_mode_str(session_id: &SessionKey, state: &AppState) -> &'static str {
-    if session_compaction_llm_enabled(session_id, state) {
+fn session_compaction_mode_str(
+    profile_id: &str,
+    session_id: &SessionKey,
+    state: &AppState,
+) -> &'static str {
+    if session_compaction_llm_enabled(profile_id, session_id, state) {
         "llm"
     } else {
         "heuristic"
@@ -4709,12 +4717,18 @@ fn appui_manual_compact_session(
 /// automatic compaction and manual `session/compact`.
 fn handle_session_compact_mode_set(
     state: &Arc<AppState>,
+    connection_profile_id: Option<&str>,
     request: &RpcRequest<Value>,
 ) -> Result<Value, RpcError> {
     let params: RawProfileParams = parse_raw_params(request)?;
     let Some(session_id) = params.session_id.clone() else {
         return Err(RpcError::invalid_params("session_id is required"));
     };
+    let profile_id = raw_scoped_llm_profile_id(
+        params.profile_id.clone(),
+        Some(&session_id),
+        connection_profile_id,
+    )?;
     let llm = match request.params.get("mode").and_then(Value::as_str) {
         Some("llm") => true,
         Some("heuristic") => false,
@@ -4724,10 +4738,10 @@ fn handle_session_compact_mode_set(
             ));
         }
     };
-    set_session_compaction_llm(&session_id, llm);
+    set_session_compaction_llm(&profile_id, &session_id, llm);
     Ok(json!({
         "session_id": session_id,
-        "mode": session_compaction_mode_str(&session_id, state),
+        "mode": session_compaction_mode_str(&profile_id, &session_id, state),
     }))
 }
 
@@ -4749,18 +4763,26 @@ async fn handle_session_compact(
     let Some(session_id) = params.session_id.clone() else {
         return Err(RpcError::invalid_params("session_id is required"));
     };
-    let profile_id = match raw_profile_id(&params, connection_profile_id) {
+    let authorized_profile_id = raw_scoped_llm_profile_id(
+        params.profile_id.clone(),
+        Some(&session_id),
+        connection_profile_id,
+    )?;
+    let profile_id = if connection_profile_id.is_none()
+        && authorized_profile_id == MAIN_PROFILE_ID
+        && nonempty(params.profile_id.clone()).is_none()
+        && session_id.profile_id().is_none()
+    {
         // #2162: a raw id carries no profile and an unscoped connection
         // supplies none either — without this, compact would bootstrap a
         // fresh `_main` runtime and compact the wrong profile's session.
         // Consult the open binding first, the same tier the sessions-manager
         // lookup uses.
-        profile if profile == MAIN_PROFILE_ID && nonempty(params.profile_id.clone()).is_none() => {
-            session_open_profiles()
-                .lookup(&session_id)
-                .unwrap_or(profile)
-        }
-        profile => profile,
+        session_open_profiles()
+            .lookup(&session_id)
+            .unwrap_or(authorized_profile_id)
+    } else {
+        authorized_profile_id
     };
     let Some(profile_runtime) = ensure_session_profile_runtime(state, Some(&profile_id)).await?
     else {
@@ -4807,7 +4829,7 @@ async fn handle_session_compact(
         &session_id,
         &history,
         &llm_provider,
-        session_compaction_llm_enabled(&session_id, state),
+        session_compaction_llm_enabled(&profile_id, &session_id, state),
     )?;
     emit_session_compact_notifications(ws, ledger, features, notifications)?;
     Ok(result)
@@ -10785,18 +10807,6 @@ fn secret_from_value(value: Option<Value>) -> Option<String> {
     }
 }
 
-fn raw_profile_id(params: &RawProfileParams, connection_profile_id: Option<&str>) -> String {
-    nonempty(params.profile_id.clone())
-        .or_else(|| {
-            params
-                .session_id
-                .as_ref()
-                .and_then(|session_id| session_id.profile_id().map(ToOwned::to_owned))
-        })
-        .or_else(|| connection_profile_id.map(ToOwned::to_owned))
-        .unwrap_or_else(|| MAIN_PROFILE_ID.to_string())
-}
-
 /// Whether the no-password local-solo profile primitive is available — both
 /// the `profile/local/create` WS method (TUI onboarding) and the
 /// `/api/auth/solo*` REST endpoints (dashboard).
@@ -15106,9 +15116,24 @@ fn raw_scoped_llm_profile_id_inner(
     requested_session_id: Option<&SessionKey>,
     connection_profile_id: Option<&str>,
 ) -> Result<String, RpcError> {
-    let requested = nonempty(requested_profile_id).or_else(|| {
-        requested_session_id.and_then(|session_id| session_id.profile_id().map(ToOwned::to_owned))
-    });
+    let explicit_profile = nonempty(requested_profile_id);
+    let session_profile =
+        requested_session_id.and_then(|session_id| session_id.profile_id().map(ToOwned::to_owned));
+    if let (Some(explicit), Some(from_session)) =
+        (explicit_profile.as_deref(), session_profile.as_deref())
+    {
+        if explicit != from_session {
+            return Err(RpcError::permission_denied(
+                "session_id profile does not match profile_id",
+            )
+            .with_data(json!({
+                "kind": "auth_scope_violation",
+                "requested_profile_id": explicit,
+                "session_profile_id": from_session,
+            })));
+        }
+    }
+    let requested = explicit_profile.or(session_profile);
     if let Some(connection_profile_id) = connection_profile_id {
         if requested
             .as_deref()
@@ -22014,10 +22039,17 @@ async fn handle_raw_appui_rpc_with_identity(
             .await
         }
         APPUI_METHOD_SESSION_COMPACT => {
-            handle_session_compact(ws, state, ledger, features, connection_profile_id, request)
-                .await
+            let scoped_profile_id = connection_identity
+                .and_then(authenticated_profile_id)
+                .or(connection_profile_id);
+            handle_session_compact(ws, state, ledger, features, scoped_profile_id, request).await
         }
-        APPUI_METHOD_SESSION_COMPACT_MODE_SET => handle_session_compact_mode_set(state, request),
+        APPUI_METHOD_SESSION_COMPACT_MODE_SET => {
+            let scoped_profile_id = connection_identity
+                .and_then(authenticated_profile_id)
+                .or(connection_profile_id);
+            handle_session_compact_mode_set(state, scoped_profile_id, request)
+        }
         APPUI_METHOD_PROFILE_LLM_CATALOG => raw_catalog_result(state, connection_profile_id),
         APPUI_METHOD_PROFILE_LLM_LIST => {
             let params: RawProfileParams = match parse_raw_params(request) {
@@ -22027,24 +22059,35 @@ async fn handle_raw_appui_rpc_with_identity(
                     return true;
                 }
             };
-            let profile_id = raw_profile_id(&params, connection_profile_id);
-            let profile = state
-                .profile_store
-                .as_ref()
-                .and_then(|store| store.get(&profile_id).ok().flatten());
-            if let Some(session_id) = params.session_id {
-                Ok(model_list_result(
-                    state,
-                    session_id,
-                    &profile_id,
-                    profile.as_ref(),
-                ))
-            } else {
-                Ok(profile_llm_list_result(
-                    state,
-                    &profile_id,
-                    profile.as_ref(),
-                ))
+            let scoped_profile_id = connection_identity
+                .and_then(authenticated_profile_id)
+                .or(connection_profile_id);
+            match raw_scoped_llm_profile_id(
+                params.profile_id.clone(),
+                params.session_id.as_ref(),
+                scoped_profile_id,
+            ) {
+                Ok(profile_id) => {
+                    let profile = state
+                        .profile_store
+                        .as_ref()
+                        .and_then(|store| store.get(&profile_id).ok().flatten());
+                    if let Some(session_id) = params.session_id {
+                        Ok(model_list_result(
+                            state,
+                            session_id,
+                            &profile_id,
+                            profile.as_ref(),
+                        ))
+                    } else {
+                        Ok(profile_llm_list_result(
+                            state,
+                            &profile_id,
+                            profile.as_ref(),
+                        ))
+                    }
+                }
+                Err(error) => Err(error),
             }
         }
         APPUI_METHOD_PROFILE_LLM_UPSERT => {
@@ -22203,21 +22246,35 @@ async fn handle_raw_appui_rpc_with_identity(
         APPUI_METHOD_PROFILE_SKILLS_REMOVE => {
             raw_profile_skills_remove(state, request, connection_profile_id).await
         }
-        APPUI_METHOD_AUTH_STATUS => Ok(json!({
-            "bootstrap_mode": false,
-            "email_login_enabled": true,
-            "admin_token_login_enabled": false,
-            "allow_self_registration": true,
-            "authenticated": true,
-            "email_otp": true,
-            "token_login": false,
-            "profile_id": connection_profile_id.unwrap_or(MAIN_PROFILE_ID),
-            "scoped_profile": {
-                "id": connection_profile_id.unwrap_or(MAIN_PROFILE_ID),
-                "name": connection_profile_id.unwrap_or(MAIN_PROFILE_ID),
-                "email_login_enabled": true
-            }
-        })),
+        APPUI_METHOD_AUTH_STATUS => {
+            let authenticated = connection_identity.is_some();
+            let resolved_profile_id = connection_identity
+                .and_then(authenticated_profile_id)
+                .or(connection_profile_id)
+                .unwrap_or(MAIN_PROFILE_ID);
+            let email_login_enabled = state.auth_manager.is_some();
+            let admin_token_login_enabled =
+                state.auth_token.is_some() || state.admin_token_store.exists();
+            let allow_self_registration = state
+                .auth_manager
+                .as_ref()
+                .is_some_and(|m| m.allow_self_registration());
+            Ok(json!({
+                "bootstrap_mode": false,
+                "email_login_enabled": email_login_enabled,
+                "admin_token_login_enabled": admin_token_login_enabled,
+                "allow_self_registration": allow_self_registration,
+                "authenticated": authenticated,
+                "email_otp": email_login_enabled,
+                "token_login": admin_token_login_enabled,
+                "profile_id": resolved_profile_id,
+                "scoped_profile": {
+                    "id": resolved_profile_id,
+                    "name": resolved_profile_id,
+                    "email_login_enabled": email_login_enabled
+                }
+            }))
+        }
         APPUI_METHOD_AUTH_ME if features.stdio_transport => {
             Err(auth_unavailable_error(APPUI_METHOD_AUTH_ME))
         }
@@ -22227,23 +22284,47 @@ async fn handle_raw_appui_rpc_with_identity(
         octos_core::ui_protocol::methods::CONTENT_DELETE if features.stdio_transport => Err(
             auth_unavailable_error(octos_core::ui_protocol::methods::CONTENT_DELETE),
         ),
-        APPUI_METHOD_AUTH_ME => Ok(json!({
-            "email": "unknown account",
-            "profile_id": connection_profile_id.unwrap_or(MAIN_PROFILE_ID)
-        })),
-        APPUI_METHOD_AUTH_SEND_CODE => {
-            Ok(json!({ "ok": true, "message": "OTP code accepted in local AppUI mode" }))
-        }
-        APPUI_METHOD_AUTH_VERIFY => Ok(json!({
-            "ok": true,
-            "token": "local-appui-token",
-            "user": { "email": "unknown account" },
-            "message": "verified"
-        })),
+        APPUI_METHOD_AUTH_ME => match connection_identity {
+            Some(AuthIdentity::Admin) => Ok(json!({
+                "role": "admin",
+                "profile_id": connection_profile_id.unwrap_or(MAIN_PROFILE_ID),
+            })),
+            Some(AuthIdentity::User { id, role }) => {
+                let email = state
+                    .user_store
+                    .as_ref()
+                    .and_then(|store| store.get(id).ok().flatten())
+                    .map(|user| user.email);
+                Ok(json!({
+                    "id": id,
+                    "role": role,
+                    "email": email,
+                    "profile_id": id,
+                }))
+            }
+            None => Err(auth_unavailable_error(APPUI_METHOD_AUTH_ME)),
+        },
+        APPUI_METHOD_AUTH_SEND_CODE => Err(auth_unavailable_error(APPUI_METHOD_AUTH_SEND_CODE)),
+        APPUI_METHOD_AUTH_VERIFY => Err(auth_unavailable_error(APPUI_METHOD_AUTH_VERIFY)),
         APPUI_METHOD_AUTH_LOGOUT if features.stdio_transport => {
             Err(auth_unavailable_error(APPUI_METHOD_AUTH_LOGOUT))
         }
-        APPUI_METHOD_AUTH_LOGOUT => Ok(json!({ "ok": true })),
+        APPUI_METHOD_AUTH_LOGOUT => match (connection_identity, state.auth_manager.as_ref()) {
+            (Some(_), Some(auth_mgr)) => {
+                let bearer = connection_headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("Bearer "))
+                    .or_else(|| super::router::bearer_subprotocol_token(connection_headers));
+                if let Some(token) = bearer.filter(|t| !t.is_empty()) {
+                    auth_mgr.revoke_session(token).await;
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(auth_unavailable_error(APPUI_METHOD_AUTH_LOGOUT))
+                }
+            }
+            _ => Err(auth_unavailable_error(APPUI_METHOD_AUTH_LOGOUT)),
+        },
         APPUI_METHOD_MCP_OAUTH_START
         | APPUI_METHOD_MCP_OAUTH_COMPLETE
         | APPUI_METHOD_MCP_OAUTH_CANCEL
@@ -38442,7 +38523,7 @@ async fn run_standalone_turn(
         &session_id,
         &raw_history,
         &llm_provider,
-        session_compaction_llm_enabled(&session_id, &state),
+        session_compaction_llm_enabled(&session_runtime.profile.profile_id, &session_id, &state),
         "appui_pre_turn",
         Some(&episode_handoff),
     );
@@ -40327,7 +40408,7 @@ async fn run_standalone_turn(
     .with_episode_handoff(episode_handoff);
     // Only wire the provider when `--llm-compaction` is on; a present provider
     // is what flips the in-loop bridge to the LLM-summarization path.
-    if session_compaction_llm_enabled(&session_id, &state) {
+    if session_compaction_llm_enabled(&session_runtime.profile.profile_id, &session_id, &state) {
         prompt_context_bridge_inner =
             prompt_context_bridge_inner.with_llm_compaction_provider(llm_provider.clone());
     }
