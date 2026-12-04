@@ -94,7 +94,7 @@ async fn handle_session_list(
     // another client — the TUI next to this browser tab — is mid-turn in but
     // this connection never opened. Taken as one snapshot BEFORE the listing
     // so no sessions lock is ever held while the registry lock is.
-    let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
+    let busy_sessions = active_turn_sessions(&state.server_runtime().active_turns).await;
     let result = super::handlers::SessionQueryService::new(state.clone())
         .list(
             headers,
@@ -112,7 +112,7 @@ async fn handle_session_list(
     match result {
         Ok(mut sessions) => {
             if let Some(scope) = cwd_scope.as_ref() {
-                remember_listed_session_workspaces(&sessions, scope);
+                remember_listed_session_workspaces(state.server_runtime(), &sessions, scope);
             }
             stamp_session_work_modes(&mut sessions, features.session_work_mode_v1);
             send_aux_rpc_result(
@@ -142,7 +142,7 @@ async fn handle_session_ref_list(
     params: SessionListParams,
 ) {
     let profile_id = connection_profile_id.unwrap_or(MAIN_PROFILE_ID);
-    let busy_sessions = active_turn_sessions(&active_turns_registry()).await;
+    let busy_sessions = active_turn_sessions(&state.server_runtime().active_turns).await;
     let result = super::handlers::SessionQueryService::new(state.clone())
         .list(headers, identity, connection_profile_id, None, &busy_sessions)
         .await;
@@ -354,7 +354,11 @@ struct SessionListScope {
 /// A sidebar mutation need not open the listed session first. Preserve the
 /// location attested by an authorized, cwd-scoped listing across that gap,
 /// including after a server restart. An explicit live open always wins.
-fn remember_listed_session_workspaces(sessions: &Value, scope: &SessionListScope) {
+fn remember_listed_session_workspaces(
+    runtime: &ServerRuntime,
+    sessions: &Value,
+    scope: &SessionListScope,
+) {
     let Some(rows) = sessions.as_array() else {
         return;
     };
@@ -377,7 +381,7 @@ fn remember_listed_session_workspaces(sessions: &Value, scope: &SessionListScope
             // cross-profile or cross-channel mutation binding.
             continue;
         };
-        session_workspaces().set_if_absent(
+        runtime.session_workspaces.set_if_absent(
             &scope.profile_id,
             key,
             scope.workspace_root.clone(),

@@ -222,28 +222,14 @@ fn retire_background_continuations(
 /// cannot complete after a replacement and overwrite its newer grant stamp.
 /// Lock order: grant observation → active_turns → BackgroundWorkStore.
 async fn lock_background_grant_observation(
+    state: &AppState,
     session: &SessionKey,
     profile: &str,
 ) -> tokio::sync::OwnedMutexGuard<()> {
-    type GrantLocks =
-        std::sync::Mutex<HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>>;
-    static LOCKS: std::sync::OnceLock<GrantLocks> = std::sync::OnceLock::new();
-    let key = (session.0.clone(), profile.to_owned());
-    let lock = {
-        let mut locks = LOCKS
-            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap();
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
-            lock
-        } else {
-            let lock = Arc::new(tokio::sync::Mutex::new(()));
-            locks.insert(key, Arc::downgrade(&lock));
-            lock
-        }
-    };
-    lock.lock_owned().await
+    state
+        .server_runtime()
+        .acquire_ingress_grant_lock(session, profile)
+        .await
 }
 
 async fn load_background_grants(
@@ -341,7 +327,7 @@ fn ingress_background_profile(
         .profile_id()
         .or(connection_profile_id)
         .map(ToOwned::to_owned)
-        .or_else(|| session_open_profiles().lookup(session_id));
+        .or_else(|| state.server_runtime().session_open_profiles.lookup(session_id));
     resolve_session_profile_runtime(state, active.as_deref())
         .map(|runtime| runtime.profile_id.clone())
         .or(active)
@@ -443,7 +429,7 @@ async fn bind_ingress_generation(
     // Complete the blocking read before taking the global admission lock. The
     // same snapshot and timestamp still drive validation and observation.
     await_ingress_bind_read_gate(&scope.session_id).await;
-    let _grant_guard = lock_background_grant_observation(&scope.session_id, profile).await;
+    let _grant_guard = lock_background_grant_observation(state, &scope.session_id, profile).await;
     let grant_snapshot = state
         .work_secret_store
         .list_for_admission_async()

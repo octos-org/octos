@@ -28,17 +28,19 @@ pub(super) async fn rpc(
 ) -> Result<Value, RpcError> {
     let params: Params = parse_raw_params(request)?;
     let profile = validate_session_scope(
+        state.server_runtime(),
         &params.session_id,
         params.profile_id.as_deref(),
         connection_profile,
     )?;
     let runtime = resolve_session_profile_runtime(state, profile.as_deref())
         .ok_or_else(|| runtime_unavailable_error("profile runtime unavailable"))?;
-    let workspace =
-        session_workspace_root_for_profile(Some(&runtime.profile_id), &params.session_id)
-            .ok_or_else(|| {
-                RpcError::invalid_request("open the session before using its workspace team")
-            })?;
+    let workspace = session_workspace_root_for_profile(
+        state.server_runtime(),
+        Some(&runtime.profile_id),
+        &params.session_id,
+    )
+    .ok_or_else(|| RpcError::invalid_request("open the session before using its workspace team"))?;
     let teams = &state.ui_protocol.workspace_teams;
     let snapshot = match request.method.as_str() {
         team::LEADER => teams.set_leader(
@@ -141,7 +143,7 @@ async fn projection(
     caller: &SessionKey,
     snapshot: &team::Team,
 ) -> Value {
-    let busy = active_turn_sessions(&active_turns_registry()).await;
+    let busy = active_turn_sessions(&state.server_runtime().active_turns).await;
     let members: Vec<_> = snapshot.members.iter().map(|m| json!({
         "agent_id": m.agent_id, "session_id": m.session_id,
         "role": if m.agent_id == snapshot.leader { "coordinator" } else { "member" },
@@ -161,7 +163,9 @@ pub(super) async fn emit_updates(ws: &WsConnection, state: &Arc<AppState>) {
         let Some(runtime) = resolve_session_profile_runtime(state, Some(&profile)) else {
             continue;
         };
-        let Some(workspace) = session_workspace_root_for_profile(Some(&profile), &session) else {
+        let Some(workspace) =
+            session_workspace_root_for_profile(state.server_runtime(), Some(&profile), &session)
+        else {
             continue;
         };
         let Ok(team) = teams.get(&runtime.data_dir, &workspace, &session) else {
@@ -190,11 +194,19 @@ pub(super) fn deliver(
         .workspace_teams
         .get(&runtime.data_dir, workspace, sender)?;
     deliver_snapshot(
-        runtime, sender, target, occurrence, message, &snapshot, false,
+        state.server_runtime(),
+        runtime,
+        sender,
+        target,
+        occurrence,
+        message,
+        &snapshot,
+        false,
     )
 }
 
 pub(super) fn deliver_snapshot(
+    server_runtime: &ServerRuntime,
     runtime: &crate::runtime::ProfileRuntime,
     sender: &SessionKey,
     target: &str,
@@ -220,10 +232,14 @@ pub(super) fn deliver_snapshot(
     {
         return Err("staged peers use their existing peer name and host delivery path".into());
     }
-    let actual_workspace =
-        session_workspace_root_for_profile(Some(&runtime.profile_id), &to.session_id).ok_or(
-            "recipient must reopen its session after server restart before receiving new messages",
-        )?;
+    let actual_workspace = session_workspace_root_for_profile(
+        server_runtime,
+        Some(&runtime.profile_id),
+        &to.session_id,
+    )
+    .ok_or(
+        "recipient must reopen its session after server restart before receiving new messages",
+    )?;
     if actual_workspace.canonicalize().map_err(|e| e.to_string())? != snapshot.workspace {
         return Err("recipient is currently open in another workspace".into());
     }

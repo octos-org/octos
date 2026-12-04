@@ -276,7 +276,11 @@ fn folder_workspace(
     {
         return None;
     }
-    super::ui_protocol_transport::session_workspace_root_for_profile(Some(profile), session)
+    super::ui_protocol_transport::session_workspace_root_for_profile(
+        state.server_runtime(),
+        Some(profile),
+        session,
+    )
 }
 
 fn mutation_service(state: &AppState, profile_id: &str, cron_path: PathBuf) -> Arc<CronService> {
@@ -656,8 +660,9 @@ impl CronApplicationService {
                 return Err(CronApplicationError::FolderUnavailable);
             }
             let id = job_id.to_owned();
+            let server_runtime = self.state.server_runtime().clone();
             let job = super::folder_jobs::access(data_dir, move |s| {
-                s.toggle(&session, &profile_id, &id, enabled)
+                s.toggle(&server_runtime, &session, &profile_id, &id, enabled)
             })
             .await?;
             return Ok(CronJobApplicationResult { job });

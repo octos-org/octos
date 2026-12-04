@@ -114,8 +114,10 @@ async fn should_keep_record_attributed_when_interrupted_prompt_is_recovered() {
     let attribution = PromptAttribution::workspace_peer_message(&envelope);
     let thread = TurnId::new().0.to_string();
 
+    let server_runtime = ServerRuntime::new();
     for _ in 0..2 {
         postturn_context_batch::persist_interrupted_turn_prompt(
+            &server_runtime,
             &store.sessions,
             &store.session,
             &thread,

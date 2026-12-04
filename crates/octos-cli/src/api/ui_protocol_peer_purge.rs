@@ -46,20 +46,17 @@ pub(super) struct RawPeerPurgeParams {
     profile_id: Option<String>,
 }
 
-/// Slugs (per peers root) being purged right now.
-fn purges_in_flight() -> &'static StdMutex<HashSet<String>> {
-    static IN_FLIGHT: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
-    IN_FLIGHT.get_or_init(Default::default)
+struct InFlight {
+    in_flight: Arc<StdMutex<HashSet<String>>>,
+    key: String,
 }
-
-struct InFlight(String);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        purges_in_flight()
+        self.in_flight
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.0);
+            .remove(&self.key);
     }
 }
 
@@ -347,7 +344,9 @@ async fn execute_peer_purge(
         }
     }
     let in_flight_key = format!("{}\u{0}{slug}", peers_root.display());
-    if !purges_in_flight()
+    if !state
+        .server_runtime()
+        .peer_purge_in_flight
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(in_flight_key.clone())
@@ -357,7 +356,10 @@ async fn execute_peer_purge(
             format!("peer '{slug}' is being purged already"),
         ));
     }
-    let _in_flight = InFlight(in_flight_key);
+    let _in_flight = InFlight {
+        in_flight: state.server_runtime().peer_purge_in_flight.clone(),
+        key: in_flight_key,
+    };
     let peer_dir = peers_root.join(&slug);
     if std::fs::symlink_metadata(&peer_dir).is_ok()
         && purge_residue_dir(&peers_root, &slug).is_none()
@@ -401,6 +403,7 @@ async fn execute_peer_purge(
         let closed_ws = ws.clone();
         let closed_ledger = ledger.clone();
         close_authorized_peer(
+            state.server_runtime(),
             &peers_root,
             &peer_dir,
             &slug,

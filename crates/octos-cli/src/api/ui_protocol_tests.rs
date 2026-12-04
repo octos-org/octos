@@ -10,7 +10,7 @@ async fn dispatch_raw_rpc_for_test(
     connection_profile_id: Option<&str>,
 ) -> Value {
     let (tx, mut rx) = mpsc::channel(16);
-    let ws = WsConnection::new(tx);
+    let ws = WsConnection::new_with_runtime(tx, state.server_runtime().clone());
     let ledger = Arc::new(UiProtocolLedger::with_config(
         crate::api::ui_protocol_ledger::LedgerConfig::ephemeral(64),
     ));
@@ -199,7 +199,10 @@ async fn should_isolate_session_compaction_mode_override_per_profile() {
 async fn m1_codex_compact_mode_set_uses_open_profile_fallback_for_raw_session_id() {
     let state = Arc::new(AppState::empty_for_tests());
     let session = SessionKey("m1-codex-raw-unscoped-session".to_string());
-    session_open_profiles().record(session.clone(), "tenant-open-prof");
+    state
+        .server_runtime()
+        .session_open_profiles
+        .record(session.clone(), "tenant-open-prof");
 
     let resp = dispatch_raw_rpc_for_test(
         &state,
@@ -382,7 +385,7 @@ async fn t17_peer_prepare_auto_start_registers_peer_wire_and_emits_peer_updated(
     });
 
     let (tx, mut rx) = mpsc::channel(16);
-    let ws = WsConnection::new(tx);
+    let ws = WsConnection::new_with_runtime(tx, state.server_runtime().clone());
     let ledger = Arc::new(UiProtocolLedger::with_config(
         crate::api::ui_protocol_ledger::LedgerConfig::ephemeral(64),
     ));
@@ -554,5 +557,308 @@ async fn m3_codex_solo_admin_mutations_and_main_peer_session_key_and_tenant_isol
         del["result"]["deleted"].as_bool(),
         Some(true),
         "solo admin user session must be allowed to call profile/delete: {del}"
+    );
+}
+
+#[tokio::test]
+async fn t19_server_runtime_isolates_concurrent_app_states() {
+    let tmp_a = tempfile::tempdir().expect("tempdir a");
+    let tmp_b = tempfile::tempdir().expect("tempdir b");
+    let state_a = Arc::new(AppState::without_services(tmp_a.path()));
+    let state_b = Arc::new(AppState::without_services(tmp_b.path()));
+
+    let session = SessionKey("shared-session-id".to_string());
+    let turn_id = TurnId::new();
+
+    // Mutate every key registry on state_a and confirm state_b sees none of it.
+    state_a.server_runtime().session_workspaces.set_resolved(
+        MAIN_PROFILE_ID,
+        session.clone(),
+        tmp_a.path().to_path_buf(),
+        Some(tmp_a.path().to_path_buf()),
+    );
+    state_a
+        .server_runtime()
+        .session_open_profiles
+        .record(session.clone(), "tenant-a");
+    state_a
+        .server_runtime()
+        .session_context_statuses
+        .set(session.clone(), json!({ "tokens": 42 }));
+    state_a
+        .server_runtime()
+        .session_compaction_overrides
+        .set(MAIN_PROFILE_ID, &session, true);
+    let _admission_a = TurnAdmission::enter(state_a.server_runtime(), &session, &turn_id);
+    btw_live_draft_append(state_a.server_runtime(), &session, &turn_id, "draft from A");
+    let fork_a = ForkReservation::try_acquire(state_a.server_runtime(), tmp_a.path(), &session);
+    assert!(fork_a.is_some());
+    let goal_event = UiNotification::SessionGoalCleared(
+        octos_ui_protocol::ui_protocol::SessionGoalClearedEvent {
+            session_id: session.clone(),
+            profile_id: Some(MAIN_PROFILE_ID.to_string()),
+            cleared: true,
+            goal: None,
+            transition_actor: "operator".to_string(),
+            generation: 5,
+        },
+    );
+    assert!(goal_event_passes_generation_guard(
+        state_a.server_runtime(),
+        &goal_event
+    ));
+    // Re-sending same generation on A is rejected, while B's watermark is independent.
+    assert!(!goal_event_passes_generation_guard(
+        state_a.server_runtime(),
+        &goal_event
+    ));
+    assert!(goal_event_passes_generation_guard(
+        state_b.server_runtime(),
+        &goal_event
+    ));
+
+    assert!(
+        session_workspace_root_for_profile(state_b.server_runtime(), None, &session).is_none(),
+        "workspace binding leaked across AppStates"
+    );
+    assert_eq!(
+        session_bound_profile_id(state_a.server_runtime(), &session).as_deref(),
+        Some("tenant-a")
+    );
+    assert!(
+        session_bound_profile_id(state_b.server_runtime(), &session).is_none(),
+        "session open profile leaked across AppStates"
+    );
+    assert!(
+        state_b
+            .server_runtime()
+            .session_context_statuses
+            .get(&session)
+            .is_none(),
+        "context status leaked across AppStates"
+    );
+    assert_eq!(
+        state_b
+            .server_runtime()
+            .session_compaction_overrides
+            .get(MAIN_PROFILE_ID, &session),
+        None
+    );
+    assert!(TurnAdmission::in_progress(
+        state_a.server_runtime(),
+        &session,
+        &turn_id
+    ));
+    assert!(!TurnAdmission::in_progress(
+        state_b.server_runtime(),
+        &session,
+        &turn_id
+    ));
+    assert_eq!(
+        btw_live_draft_tail(state_a.server_runtime(), &session, &turn_id),
+        "draft from A"
+    );
+    assert!(btw_live_draft_tail(state_b.server_runtime(), &session, &turn_id).is_empty());
+    // Same directory + session key can be reserved on B because reservations live per ServerRuntime.
+    let fork_b = ForkReservation::try_acquire(state_b.server_runtime(), tmp_a.path(), &session);
+    assert!(fork_b.is_some());
+}
+
+#[tokio::test]
+async fn t19_frame_sink_and_unified_dispatch_handle_ws_and_stdio_modes() {
+    struct RecordingSink {
+        stdio: bool,
+        failed: std::sync::atomic::AtomicBool,
+        frames: StdMutex<Vec<WsMessage>>,
+    }
+    impl FrameSink for RecordingSink {
+        fn is_stdio(&self) -> bool {
+            self.stdio
+        }
+        fn mark_failed(&self) {
+            self.failed.store(true, Ordering::Release);
+        }
+        fn send_lifecycle_frame(&self, frame: WsMessage) -> Result<(), SendError> {
+            self.frames
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(frame);
+            Ok(())
+        }
+    }
+
+    // 1. FrameSink enforces WS close-1008 vs stdio error-only on auth scope violation.
+    let auth_err = authenticated_scope_mismatch_error("outside profile", "alice", Some("bob"));
+    let ws_sink = RecordingSink {
+        stdio: false,
+        failed: std::sync::atomic::AtomicBool::new(false),
+        frames: StdMutex::new(Vec::new()),
+    };
+    send_scope_error(&ws_sink, "req-ws".into(), auth_err.clone());
+    let ws_frames = ws_sink.frames.lock().unwrap().clone();
+    assert_eq!(ws_frames.len(), 2, "WS must enqueue close 1008 then error");
+    assert!(matches!(
+        ws_frames[0],
+        WsMessage::Close(Some(axum::extract::ws::CloseFrame { code: 1008, .. }))
+    ));
+
+    let stdio_sink = RecordingSink {
+        stdio: true,
+        failed: std::sync::atomic::AtomicBool::new(false),
+        frames: StdMutex::new(Vec::new()),
+    };
+    send_scope_error(&stdio_sink, "req-stdio".into(), auth_err);
+    let stdio_frames = stdio_sink.frames.lock().unwrap().clone();
+    assert_eq!(
+        stdio_frames.len(),
+        1,
+        "Stdio must enqueue RPC error without closing the stdio writer"
+    );
+    assert!(matches!(stdio_frames[0], WsMessage::Text(_)));
+
+    // 2. Unified dispatch_ui_command handles both WebSocket and Stdio modes.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(AppState::without_services(tmp.path()));
+    let ledger = event_ledger(&state).await;
+    let contracts = state.server_runtime().contracts.clone();
+    let active_turns = state.server_runtime().active_turns.clone();
+    let connection_turns: SharedConnectionTurns = Arc::new(TokioMutex::new(HashMap::new()));
+    let live_forwarders: SharedLiveForwarders = Arc::new(TokioMutex::new(HashMap::new()));
+    let headers = HeaderMap::new();
+
+    // Dispatch SystemStatusGet in WebSocket mode.
+    let (ws_tx, mut ws_rx) = mpsc::channel::<WsMessage>(16);
+    let ws_conn = WsConnection::new_with_runtime(ws_tx, state.server_runtime().clone());
+    let mut ws_btw = Vec::new();
+    let mut session_open_profile = None;
+    let mut external_opened = HashSet::new();
+    dispatch_ui_command(
+        &mut OupConnectionDispatchCtx {
+            ws: &ws_conn,
+            state: &state,
+            ledger: &ledger,
+            contracts: &contracts,
+            active_turns: &active_turns,
+            connection_turns: &connection_turns,
+            live_forwarders: &live_forwarders,
+            connection_headers: &headers,
+            features: ConnectionUiFeatures::default(),
+            btw_aside_tasks: &mut ws_btw,
+            mode: OupTransportMode::WebSocket {
+                connection_identity: None,
+                connection_profile_id: None,
+                routed_profile_id: None,
+                session_open_profile_id: &mut session_open_profile,
+                connection_is_external: false,
+                external_opened_sessions: &mut external_opened,
+                session_ingress_scope: None,
+            },
+        },
+        "ws-status-1".into(),
+        UiCommand::SystemStatusGet(octos_ui_protocol::ui_protocol::SystemStatusGetParams {}),
+    )
+    .await;
+    let WsMessage::Text(ws_reply) = ws_rx.recv().await.expect("ws status reply") else {
+        panic!("expected text frame from WS dispatch");
+    };
+    let ws_json: Value = serde_json::from_str(&ws_reply).expect("valid ws json");
+    assert_eq!(ws_json["id"], "ws-status-1");
+    assert!(ws_json.get("result").is_some(), "ws reply: {ws_json}");
+
+    // Dispatch SystemStatusGet + MemoryRecords in Stdio mode through the SAME dispatcher.
+    let (stdio_tx, stdio_rx) = std::sync::mpsc::sync_channel::<WsMessage>(16);
+    let stdio_conn = WsConnection::new_stdio_with_runtime(stdio_tx, state.server_runtime().clone());
+    let mut stdio_btw = Vec::new();
+    let mut stdio_profile = None;
+    dispatch_ui_command(
+        &mut OupConnectionDispatchCtx {
+            ws: &stdio_conn,
+            state: &state,
+            ledger: &ledger,
+            contracts: &contracts,
+            active_turns: &active_turns,
+            connection_turns: &connection_turns,
+            live_forwarders: &live_forwarders,
+            connection_headers: &headers,
+            features: ConnectionUiFeatures::stdio_defaults(),
+            btw_aside_tasks: &mut stdio_btw,
+            mode: OupTransportMode::Stdio {
+                connection_profile_id: &mut stdio_profile,
+            },
+        },
+        "stdio-status-1".into(),
+        UiCommand::SystemStatusGet(octos_ui_protocol::ui_protocol::SystemStatusGetParams {}),
+    )
+    .await;
+    let WsMessage::Text(stdio_reply) = stdio_rx.recv().expect("stdio status reply") else {
+        panic!("expected text frame from stdio dispatch");
+    };
+    let stdio_json: Value = serde_json::from_str(&stdio_reply).expect("valid stdio json");
+    assert_eq!(stdio_json["id"], "stdio-status-1");
+    assert!(
+        stdio_json.get("result").is_some(),
+        "stdio reply: {stdio_json}"
+    );
+}
+
+#[test]
+fn t19_oup_transport_decomposition_has_no_mutable_production_statics() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let facade_path = manifest_dir.join("src/api/ui_protocol_transport.rs");
+    let facade_src = std::fs::read_to_string(&facade_path).expect("read ui_protocol_transport.rs");
+    assert!(
+        facade_src.lines().count() < 1_000,
+        "ui_protocol_transport.rs must remain a thin facade (<1000 LOC), found {}",
+        facade_src.lines().count()
+    );
+
+    let oup_dir = manifest_dir.join("src/api/oup");
+    let mut module_count = 0usize;
+    for entry in std::fs::read_dir(&oup_dir).expect("read src/api/oup") {
+        let entry = entry.expect("dir entry");
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        module_count += 1;
+        let content = std::fs::read_to_string(&path).expect("read oup module");
+        let mut prev_cfg_test = false;
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed == "#[cfg(test)]" {
+                prev_cfg_test = true;
+                continue;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.starts_with("static ")
+                || trimmed.starts_with("pub static ")
+                || trimmed.starts_with("pub(crate) static ")
+                || trimmed.starts_with("pub(super) static ")
+            {
+                let allowed_non_registry = prev_cfg_test
+                    || trimmed.contains("PING_SECS")
+                    || trimmed.contains("PROBE_COUNTER")
+                    || trimmed.contains("MESSAGE_PROJECTION_OVERRIDE")
+                    || trimmed.contains("UI_PROTOCOL_DELIVERY_METRICS_FOR_TEST")
+                    || trimmed.contains("TURN_ADMISSION_TEST_PAUSES")
+                    || trimmed.contains("static SLOT: OnceLock");
+                assert!(
+                    allowed_non_registry,
+                    "unexpected production static in {}:L{}: {}",
+                    path.display(),
+                    idx + 1,
+                    trimmed
+                );
+            }
+            if !trimmed.starts_with("#[") && !trimmed.starts_with("//") && !trimmed.is_empty() {
+                prev_cfg_test = false;
+            }
+        }
+    }
+    assert!(
+        module_count >= 15,
+        "expected decomposed api/oup/ modules, found {module_count}"
     );
 }

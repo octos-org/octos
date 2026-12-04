@@ -34,7 +34,12 @@ async fn handle_session_hydrate(
     id: String,
     params: SessionHydrateParams,
 ) {
-    if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
+    if let Err(error) = validate_session_scope(
+        state.server_runtime(),
+        &params.session_id,
+        None,
+        connection_profile_id,
+    ) {
         send_scope_error(ws, id, error);
         return;
     }
@@ -342,8 +347,12 @@ async fn handle_session_hydrate(
         let (context, context_state) = if params.message_cursor.is_none()
             && features.context_lifecycle_available()
         {
-            let (context, context_state) =
-                appui_context_inspection_snapshot(&data_dir, &params.session_id, &session.messages);
+            let (context, context_state) = appui_context_inspection_snapshot(
+                state.server_runtime(),
+                &data_dir,
+                &params.session_id,
+                &session.messages,
+            );
             context_snapshot_for_features(Some(context), Some(context_state), features)
         } else {
             (None, None)

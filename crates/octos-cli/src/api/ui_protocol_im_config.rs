@@ -198,7 +198,8 @@ pub(crate) async fn assemble(
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| refuse(format!("{name} is not set")))
         };
-        let turns = ExternalTurns::new(state.clone(), ledger.clone(), contract_stores());
+        let contracts = state.server_runtime().contracts.clone();
+        let turns = ExternalTurns::new(state.clone(), ledger.clone(), contracts);
         match entry {
             ServeImChannel::Telegram {
                 token_env,

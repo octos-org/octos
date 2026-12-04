@@ -182,11 +182,12 @@ impl ExternalTurns {
         ledger: Arc<UiProtocolLedger>,
         contracts: Arc<UiProtocolContractStores>,
     ) -> Self {
+        let server_runtime = state.server_runtime().clone();
         Self {
             state,
             ledger,
             contracts,
-            connection: Arc::new(LedgerConnection::new()),
+            connection: Arc::new(LedgerConnection::new(server_runtime)),
             connection_turns: Arc::default(),
             starting: TokioMutex::new(()),
         }
@@ -199,11 +200,11 @@ impl ExternalTurns {
         turn_id: &TurnId,
     ) -> Result<TurnRecord, RpcError> {
         let session_id = &chat.session_id;
-        if TurnAdmission::in_progress(session_id, turn_id) {
+        if TurnAdmission::in_progress(self.state.server_runtime(), session_id, turn_id) {
             return Ok(TurnRecord::Running);
         }
         let registered = {
-            let registry = active_turns_registry();
+            let registry = self.state.server_runtime().active_turns.clone();
             let registry = registry.lock().await;
             match registry.get(session_id) {
                 Some(active) if active.turn_id == *turn_id => {
@@ -272,7 +273,7 @@ impl ExternalTurns {
             .start_turn(
                 &self.caller(),
                 &self.contracts,
-                &active_turns_registry(),
+                &self.state.server_runtime().active_turns,
                 &self.connection_turns,
                 profile,
                 profile,
@@ -392,7 +393,7 @@ impl ExternalTurns {
         SessionTurnService::new(&self.state, &self.ledger)
             .interrupt(
                 &self.caller(),
-                &active_turns_registry(),
+                &self.state.server_runtime().active_turns,
                 Some(chat.profile.id.as_str()),
                 params,
             )

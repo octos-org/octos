@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::cron_panel::CronApplicationError as Error;
-use super::ui_protocol_transport::session_workspace_root_for_profile;
+use super::ui_protocol_transport::{ServerRuntime, session_workspace_root_for_profile};
 use crate::autonomy::agent_orchestrator::{InProcessAgentOrchestrator, default_agent_orchestrator};
 
 const STORE: &str = "folder-jobs.json";
@@ -186,6 +186,7 @@ impl Store {
 
     pub(super) fn toggle(
         &mut self,
+        runtime: &ServerRuntime,
         session: &SessionKey,
         profile: &str,
         id: &str,
@@ -197,7 +198,7 @@ impl Store {
             .find(|j| j.id == id && &j.session == session)
             .ok_or(Error::JobNotFound)?;
         if enabled && !job.enabled {
-            let root = session_workspace_root_for_profile(Some(profile), session)
+            let root = session_workspace_root_for_profile(runtime, Some(profile), session)
                 .ok_or(Error::FolderUnavailable)?;
             job.seen = job.scan(&self.data, &root)?;
             job.pending.clear();
@@ -215,14 +216,21 @@ impl Store {
         self.save()
     }
 
-    fn poll(&mut self, profile: &str, service: &octos_bus::CronService) -> Result<(), Error> {
+    fn poll(
+        &mut self,
+        runtime: &ServerRuntime,
+        profile: &str,
+        service: &octos_bus::CronService,
+    ) -> Result<(), Error> {
         if !service.is_running() {
             return Ok(());
         }
         let mut changed = false;
         let mut batches = Vec::new();
         for (i, job) in self.jobs.iter_mut().enumerate().filter(|(_, j)| j.enabled) {
-            let Some(root) = session_workspace_root_for_profile(Some(profile), &job.session) else {
+            let Some(root) =
+                session_workspace_root_for_profile(runtime, Some(profile), &job.session)
+            else {
                 continue;
             };
             let names = match job.scan(&self.data, &root) {
@@ -312,6 +320,7 @@ pub(crate) fn start(
     data: PathBuf,
     profile: String,
     service: std::sync::Arc<octos_bus::CronService>,
+    server_runtime_slot: std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<ServerRuntime>>>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -319,12 +328,19 @@ pub(crate) fn start(
             if !default_agent_orchestrator().has_supervisor_store() {
                 continue;
             }
+            let Some(runtime) = server_runtime_slot
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            else {
+                continue;
+            };
             let result = match exists(&data).await {
                 Ok(false) => continue,
                 Ok(true) => {
                     let profile = profile.clone();
                     let service = service.clone();
-                    access(data.clone(), move |s| s.poll(&profile, &service)).await
+                    access(data.clone(), move |s| s.poll(&runtime, &profile, &service)).await
                 }
                 Err(e) => Err(e),
             };

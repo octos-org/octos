@@ -45,7 +45,10 @@ pub(crate) async fn resolve_session_transcript_manager(
     routed_profile_id: Option<&str>,
     session_id: &SessionKey,
 ) -> Option<Arc<tokio::sync::Mutex<octos_bus::SessionManager>>> {
-    let open_binding_profile = session_open_profiles().lookup(session_id);
+    let open_binding_profile = state
+        .server_runtime()
+        .session_open_profiles
+        .lookup(session_id);
     let active_profile_id = session_id
         .profile_id()
         .or(connection_profile_id)
@@ -53,7 +56,10 @@ pub(crate) async fn resolve_session_transcript_manager(
         .or(open_binding_profile.as_deref());
     if let Some(profile_runtime) = resolve_session_profile_runtime(state, active_profile_id) {
         let workspace_profile_id = workspace_profile_scope(active_profile_id, session_id);
-        let hint = session_workspaces().runtime_hint(&workspace_profile_id, session_id);
+        let hint = state
+            .server_runtime()
+            .session_workspaces
+            .runtime_hint(&workspace_profile_id, session_id);
         if let Some(runtime) = state
             .session_cache
             .get_cached_with_hint(&profile_runtime, session_id.clone(), hint.clone())
@@ -80,7 +86,10 @@ pub(super) fn bound_session_transcript_root(
 ) -> Option<PathBuf> {
     let profile = resolve_session_profile_runtime(state, Some(profile_id))?;
     let workspace_profile_id = workspace_profile_scope(Some(profile_id), session_id);
-    let hint = session_workspaces().runtime_hint(&workspace_profile_id, session_id);
+    let hint = state
+        .server_runtime()
+        .session_workspaces
+        .runtime_hint(&workspace_profile_id, session_id);
     Some(
         state
             .session_cache
@@ -106,7 +115,10 @@ pub(crate) async fn resolve_sessions_for_mutation(
     // #2162: last resort for a raw id on an unscoped, un-routed connection —
     // the profile a successful `session/open` resolved it under. Never
     // overrides the explicit scopes below.
-    let open_binding_profile = session_open_profiles().lookup(session_id);
+    let open_binding_profile = state
+        .server_runtime()
+        .session_open_profiles
+        .lookup(session_id);
     let active_profile_id = session_id
         .profile_id()
         .or(connection_profile_id)
@@ -114,7 +126,10 @@ pub(crate) async fn resolve_sessions_for_mutation(
         .or(open_binding_profile.as_deref());
     if let Some(profile_runtime) = resolve_session_profile_runtime(state, active_profile_id) {
         let workspace_profile_id = workspace_profile_scope(active_profile_id, session_id);
-        let hint = session_workspaces().runtime_hint(&workspace_profile_id, session_id);
+        let hint = state
+            .server_runtime()
+            .session_workspaces
+            .runtime_hint(&workspace_profile_id, session_id);
         let permissions_epoch = state.session_cache.session_generation(session_id);
         let permissions =
             effective_permissions_for_session(state, session_id, active_profile_id).await?;

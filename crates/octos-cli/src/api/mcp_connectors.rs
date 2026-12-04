@@ -166,7 +166,12 @@ fn mutation_context(
     connection_profile_id: Option<&str>,
 ) -> Result<MutationContext, RpcError> {
     let profile_id = raw_scoped_llm_profile_id(None, Some(session_id), connection_profile_id)?;
-    validate_session_scope(session_id, Some(&profile_id), connection_profile_id)?;
+    validate_session_scope(
+        state.server_runtime(),
+        session_id,
+        Some(&profile_id),
+        connection_profile_id,
+    )?;
     let store = state
         .profile_store
         .clone()

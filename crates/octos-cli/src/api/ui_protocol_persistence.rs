@@ -3,17 +3,19 @@
 use super::*;
 
 pub(super) fn record_appui_context_manager_background_message(
+    runtime: &ServerRuntime,
     data_dir: &Path,
     fallback_context_manager: &Arc<StdMutex<ContextManager>>,
     session_id: &SessionKey,
     message: &Message,
     seq: usize,
 ) {
-    if let Some(live) = live_appui_session_context_manager(session_id) {
+    if let Some(live) = live_appui_session_context_manager(runtime, session_id) {
         let mut manager = live.lock().unwrap_or_else(|error| error.into_inner());
         merge_appui_out_of_band_row(&mut manager, session_id, message, seq, "background_result");
-        publish_appui_context_status(session_id, &manager);
-        if let Err(error) = persist_appui_context_snapshot(data_dir, session_id, &manager) {
+        publish_appui_context_status(runtime, session_id, &manager);
+        if let Err(error) = persist_appui_context_snapshot(runtime, data_dir, session_id, &manager)
+        {
             warn!(
                 session = %session_id.0,
                 error = %error,
@@ -24,7 +26,7 @@ pub(super) fn record_appui_context_manager_background_message(
     }
 
     {
-        let persist_lock = appui_context_persist_lock(session_id);
+        let persist_lock = appui_context_persist_lock(runtime, session_id);
         let _persist_guard = persist_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -37,7 +39,7 @@ pub(super) fn record_appui_context_manager_background_message(
                     seq,
                     "background_result",
                 );
-                publish_appui_context_status(session_id, &manager);
+                publish_appui_context_status(runtime, session_id, &manager);
                 if let Err(error) =
                     persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)
                 {
@@ -64,8 +66,8 @@ pub(super) fn record_appui_context_manager_background_message(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     merge_appui_out_of_band_row(&mut manager, session_id, message, seq, "background_result");
-    publish_appui_context_status(session_id, &manager);
-    if let Err(error) = persist_appui_context_snapshot(data_dir, session_id, &manager) {
+    publish_appui_context_status(runtime, session_id, &manager);
+    if let Err(error) = persist_appui_context_snapshot(runtime, data_dir, session_id, &manager) {
         warn!(
             session = %session_id.0,
             error = %error,
@@ -199,12 +201,13 @@ pub(super) fn merge_appui_out_of_band_row(
 /// manager nor a snapshot has nothing to keep in sync — its next bootstrap
 /// reads the durable transcript, which already contains the row.
 pub(super) fn record_appui_context_manager_external_record(
+    runtime: &ServerRuntime,
     data_dir: &Path,
     session_id: &SessionKey,
     message: &Message,
     seq: usize,
 ) -> Result<(), String> {
-    if let Some(live) = live_appui_session_context_manager(session_id) {
+    if let Some(live) = live_appui_session_context_manager(runtime, session_id) {
         let mut manager = live.lock().unwrap_or_else(|error| error.into_inner());
         merge_appui_out_of_band_row(
             &mut manager,
@@ -213,11 +216,11 @@ pub(super) fn record_appui_context_manager_external_record(
             seq,
             EXTERNAL_RECORD_EVENT_KIND,
         );
-        publish_appui_context_status(session_id, &manager);
-        persist_appui_context_snapshot(data_dir, session_id, &manager)?;
+        publish_appui_context_status(runtime, session_id, &manager);
+        persist_appui_context_snapshot(runtime, data_dir, session_id, &manager)?;
         return Ok(());
     }
-    let persist_lock = appui_context_persist_lock(session_id);
+    let persist_lock = appui_context_persist_lock(runtime, session_id);
     let _persist_guard = persist_lock
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -229,7 +232,7 @@ pub(super) fn record_appui_context_manager_external_record(
             seq,
             EXTERNAL_RECORD_EVENT_KIND,
         );
-        publish_appui_context_status(session_id, &manager);
+        publish_appui_context_status(runtime, session_id, &manager);
         persist_context_manager_snapshot(data_dir, &session_id.to_string(), &manager)?;
     }
     Ok(())

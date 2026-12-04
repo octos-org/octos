@@ -54,6 +54,7 @@ fn editing_workspace(root: &Path) -> Result<EditingWorkspace, RpcError> {
 }
 
 async fn finish(
+    server_runtime: &ServerRuntime,
     manager: &mut octos_bus::SessionManager,
     workspace: &EditingWorkspace,
     key: &SessionKey,
@@ -62,7 +63,7 @@ async fn finish(
 ) -> Result<Option<Value>, RpcError> {
     let Some(result) = manager
         .save_delivered_text(workspace, key, request, writable, |dir, key, row, seq| {
-            record_appui_context_manager_external_record(dir, key, row, seq)
+            record_appui_context_manager_external_record(server_runtime, dir, key, row, seq)
                 .map_err(eyre::Report::msg)
         })
         .await
@@ -126,7 +127,8 @@ pub(super) async fn rpc(
     let chat = chat_workspace::lookup(&profile.data_dir, &key)
         .map_err(|_| rpc_error(EditError::Ineligible))?
         .ok_or_else(|| rpc_error(EditError::Ineligible))?;
-    if session_workspace_root_for_profile(Some(&profile.profile_id), &key).as_deref()
+    if session_workspace_root_for_profile(state.server_runtime(), Some(&profile.profile_id), &key)
+        .as_deref()
         != Some(&chat.root)
         || crate::peers::app_binding::resolve_session_app_binding(
             &profile.data_dir.join("peers"),
@@ -170,6 +172,7 @@ pub(super) async fn rpc(
         .allows_write();
     if let Some(req) = save {
         return finish(
+            state.server_runtime(),
             &mut auth._sessions_guard,
             &workspace,
             &key,
@@ -182,7 +185,15 @@ pub(super) async fn rpc(
     if !writable {
         return Err(rpc_error(EditError::Denied));
     }
-    finish(&mut auth._sessions_guard, &workspace, &key, None, writable).await?;
+    finish(
+        state.server_runtime(),
+        &mut auth._sessions_guard,
+        &workspace,
+        &key,
+        None,
+        writable,
+    )
+    .await?;
     let origin = auth
         ._sessions_guard
         .committed_delivery(&key, workspace.workspace(), &reference)
@@ -238,7 +249,16 @@ pub(super) async fn admit_chat_writer(
         .await?
         .file_access
         .allows_write();
-    match finish(&mut manager, &workspace, key, None, writable).await {
+    match finish(
+        state.server_runtime(),
+        &mut manager,
+        &workspace,
+        key,
+        None,
+        writable,
+    )
+    .await
+    {
         Err(error)
             if !writable
                 && error

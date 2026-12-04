@@ -107,16 +107,3 @@ impl UiProtocolContractStores {
             .clone()
     }
 }
-
-/// The one registry every parked prompt in this process lands in.
-///
-/// A `OnceLock` process-global on purpose: `peer_respond` (master side) and the
-/// peer's own approval / question requester run on different tasks — often
-/// different sessions — and must see the SAME `HashMap`, or the master resolves
-/// a oneshot nobody is awaiting. `octos chat --peers` depends on exactly this.
-pub(crate) fn contract_stores() -> Arc<UiProtocolContractStores> {
-    static CONTRACT_STORES: OnceLock<Arc<UiProtocolContractStores>> = OnceLock::new();
-    CONTRACT_STORES
-        .get_or_init(|| Arc::new(UiProtocolContractStores::default()))
-        .clone()
-}

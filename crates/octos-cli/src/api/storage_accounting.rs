@@ -528,7 +528,7 @@ pub async fn raw_storage_cleanup_apply(
             let key = SessionKey(session_id.clone());
             // Same gate as snapshot/restore: never move files under a
             // running turn.
-            if super::ui_protocol_transport::session_has_active_turn(&key).await {
+            if super::ui_protocol_transport::session_has_active_turn(state, &key).await {
                 return Err(json_error(
                     "plan_stale",
                     "session has a running turn — preview again when idle",

@@ -336,7 +336,7 @@ impl<'a> SessionTurnService<'a> {
             ) {
                 // Eviction must not take the seat of a session whose turn is
                 // still able to record a result into the team (#2741).
-                let turn_active = active_turn_sessions(&active_turns_registry()).await;
+                let turn_active = active_turn_sessions(&state.server_runtime().active_turns).await;
                 if let Err(error) = state.ui_protocol.workspace_teams.join(
                     &runtime.data_dir,
                     Path::new(workspace),
@@ -406,7 +406,11 @@ impl<'a> SessionTurnService<'a> {
         // registry yet), `turn/state/get` must not report the turn as certainly
         // not running. Keyed by the ids exactly as the client sent them, which is
         // how it later asks about the turn.
-        let _admission = TurnAdmission::enter(&params.session_id, &params.turn_id);
+        let _admission = TurnAdmission::enter(
+            self.state.server_runtime(),
+            &params.session_id,
+            &params.turn_id,
+        );
         let raw_session_id = params.session_id.clone();
         // UPCR-2026-015 (M9-β-1): if the client carried a `topic` field
         // alongside the session_id, fold it into the resolved SessionKey
@@ -435,8 +439,13 @@ impl<'a> SessionTurnService<'a> {
         }
         // UPCR-2026-031: `turn/state/get` takes no topic, so a topic client asks
         // by the FOLDED id the registry uses — mark that key as admitting too.
-        let _folded_admission = (params.session_id.0 != raw_session_id.0)
-            .then(|| TurnAdmission::enter(&params.session_id, &params.turn_id));
+        let _folded_admission = (params.session_id.0 != raw_session_id.0).then(|| {
+            TurnAdmission::enter(
+                self.state.server_runtime(),
+                &params.session_id,
+                &params.turn_id,
+            )
+        });
         #[cfg(test)]
         turn_admission_test_pause(&params.turn_id).await;
 
@@ -474,8 +483,12 @@ impl<'a> SessionTurnService<'a> {
         pre_admitted_voice: Option<PreAdmittedVoice>,
     ) -> Result<AdmittedTurn, Refused> {
         let (state, ledger) = (self.state, self.ledger);
-        if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id)
-        {
+        if let Err(error) = validate_session_scope(
+            state.server_runtime(),
+            &params.session_id,
+            None,
+            connection_profile_id,
+        ) {
             return Err(Refused::Scope(error));
         }
         // The shared peer conversation: who speaks in this turn of a host-owned
@@ -548,7 +561,12 @@ impl<'a> SessionTurnService<'a> {
             })
             // #2162: a raw id on an unscoped, un-routed connection — the
             // profile the session's `session/open` resolved under.
-            .or_else(|| session_open_profiles().lookup(&params.session_id));
+            .or_else(|| {
+                state
+                    .server_runtime()
+                    .session_open_profiles
+                    .lookup(&params.session_id)
+            });
         if let Some(profile_id) = active_profile_id.as_deref() {
             if let Err(error) = ensure_known_profile(state, profile_id) {
                 return Err(Refused::Error(error));
@@ -634,14 +652,18 @@ impl<'a> SessionTurnService<'a> {
         // deployment-dependent. A safe fix threads the goal's stored profile
         // (or an authorized bind-by-session for admin connections) and is
         // tracked as a follow-up.
-        let interactive_goal_binding =
-            resolve_autonomy_profile_id(Some(&session_id), None, connection_profile_id)
-                .ok()
-                .and_then(|goal_profile| {
-                    default_agent_orchestrator()
-                        .active_goal_id(&session_id, &goal_profile)
-                        .map(|goal_id| (goal_profile, goal_id))
-                });
+        let interactive_goal_binding = resolve_autonomy_profile_id(
+            state.server_runtime(),
+            Some(&session_id),
+            None,
+            connection_profile_id,
+        )
+        .ok()
+        .and_then(|goal_profile| {
+            default_agent_orchestrator()
+                .active_goal_id(&session_id, &goal_profile)
+                .map(|goal_id| (goal_profile, goal_id))
+        });
         let cache_reservation = match reserve_peer_build_cache_turn(
             state,
             &session_id,
@@ -710,7 +732,8 @@ impl<'a> SessionTurnService<'a> {
             .as_deref()
             .unwrap_or(&profile_for_stamp)
             .to_owned();
-        let grant_guard = lock_background_grant_observation(&session_id, &grant_profile).await;
+        let grant_guard =
+            lock_background_grant_observation(state, &session_id, &grant_profile).await;
         let background_grants = load_background_grants(state).await;
         await_ingress_bind_admission_gate(&session_id).await;
         // `None` => admitted. `Some(refusal)` => refused; an occupied session
@@ -725,6 +748,7 @@ impl<'a> SessionTurnService<'a> {
             // `terminal_state` instead of `unknown_turn`. Any non-terminal entry
             // means there is still a turn running for this session.
             let occupied = turn_admission_refusal(
+                state.server_runtime(),
                 &active,
                 &session_id,
                 &turn_id,
@@ -765,7 +789,7 @@ impl<'a> SessionTurnService<'a> {
             if admission.is_ok() {
                 // Client-supplied turn ids carry no uniqueness guarantee — a
                 // reused id must not inherit a prior turn's `session/btw` draft.
-                btw_live_draft_clear(&session_id, &turn_id);
+                btw_live_draft_clear(state.server_runtime(), &session_id, &turn_id);
                 active.insert(
                     session_id.clone(),
                     ActiveTurn {
@@ -968,8 +992,12 @@ impl<'a> SessionTurnService<'a> {
         mut params: octos_ui_protocol::ui_protocol::ApprovalRespondParams,
     ) -> Result<ApprovalResponded, Refused> {
         let (state, ledger) = (self.state, self.ledger);
-        if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id)
-        {
+        if let Err(error) = validate_session_scope(
+            state.server_runtime(),
+            &params.session_id,
+            None,
+            connection_profile_id,
+        ) {
             return Err(Refused::Scope(error));
         }
         // `octos serve --host-managed`: a host-owned app peer's approvals belong

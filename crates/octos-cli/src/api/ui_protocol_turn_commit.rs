@@ -266,7 +266,10 @@ async fn execute(
     let profile =
         resolve_session_profile_runtime(state, Some(&profile_id)).ok_or_else(|| error(DENIED))?;
     let storage = crate::runtime::session_ownership::raw_storage_identity(&session);
-    let hint = session_workspaces().runtime_hint(&profile_id, &storage);
+    let hint = state
+        .server_runtime()
+        .session_workspaces
+        .runtime_hint(&profile_id, &storage);
     let runtime = state
         .session_cache
         .get_cached_with_hint(&profile, storage, hint)
@@ -295,7 +298,7 @@ async fn execute(
     {
         return Err(error(DENIED));
     }
-    let reservation = Publication::reserve(&session).await?;
+    let reservation = Publication::reserve(state.server_runtime(), &session).await?;
     let events = ledger
         .snapshot_events_for_turn(&session, &turn)
         .map_err(|_| error(UNAVAILABLE))?;
@@ -351,15 +354,14 @@ fn publish(dir: &Path, workspace: &Path, op: &Operation) -> Result<Value, &'stat
     }
 }
 
-static PUBLICATIONS: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<SessionKey, tokio::sync::watch::Sender<()>>>,
-> = std::sync::LazyLock::new(Default::default);
-
-struct Publication(SessionKey);
+struct Publication {
+    publications: Arc<super::server_runtime::TurnCommitPublications>,
+    session: SessionKey,
+}
 
 impl Publication {
-    async fn reserve(session: &SessionKey) -> Result<Self, RpcError> {
-        let registry = active_turns_registry();
+    async fn reserve(runtime: &ServerRuntime, session: &SessionKey) -> Result<Self, RpcError> {
+        let registry = runtime.active_turns.clone();
         loop {
             let mut previous = {
                 let active = registry.lock().await;
@@ -368,11 +370,17 @@ impl Publication {
                 {
                     return Err(error(UNAVAILABLE));
                 }
-                let mut publications = PUBLICATIONS.lock().unwrap_or_else(|err| err.into_inner());
+                let mut publications = runtime
+                    .turn_commit_publications
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
                 match publications.entry(session.clone()) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         entry.insert(tokio::sync::watch::channel(()).0);
-                        return Ok(Self(session.clone()));
+                        return Ok(Self {
+                            publications: runtime.turn_commit_publications.clone(),
+                            session: session.clone(),
+                        });
                     }
                     std::collections::hash_map::Entry::Occupied(entry) => entry.get().subscribe(),
                 }
@@ -385,15 +393,16 @@ impl Publication {
 
 impl Drop for Publication {
     fn drop(&mut self) {
-        PUBLICATIONS
+        self.publications
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .remove(&self.0);
+            .remove(&self.session);
     }
 }
 
-pub(super) fn publishing(session: &SessionKey) -> bool {
-    PUBLICATIONS
+pub(super) fn publishing(runtime: &ServerRuntime, session: &SessionKey) -> bool {
+    runtime
+        .turn_commit_publications
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .contains_key(session)

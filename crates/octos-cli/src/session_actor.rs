@@ -391,14 +391,9 @@ fn context_manager_from_history(session_key: &SessionKey, messages: &[Message]) 
     ContextManager::from_session_history(session_key.to_string(), None, messages)
 }
 
-fn publish_context_manager_status(session_key: &SessionKey, manager: &ContextManager) {
-    #[cfg(feature = "api")]
-    crate::api::ui_protocol_transport::update_session_context_status(
-        session_key,
-        crate::api::ui_protocol_transport::appui_context_status_value(manager),
-    );
-    #[cfg(not(feature = "api"))]
-    let _ = (session_key, manager);
+fn publish_context_manager_status(_session_key: &SessionKey, _manager: &ContextManager) {
+    // OUP `SessionContextStatusStore` is owned per-`AppState` (`ServerRuntime`);
+    // gateway `SessionActor` runs in its own process without an OUP `AppState`.
 }
 
 fn try_persist_context_manager_snapshot_for_session(
@@ -442,18 +437,13 @@ fn mark_context_manager_compaction_persistence_failed(
         path.display()
     );
     manager.mark_last_compaction_failed(detail);
-    #[cfg(feature = "api")]
-    {
-        let mut status = crate::api::ui_protocol_transport::appui_context_status_value(manager);
-        status["degraded"] = serde_json::Value::Bool(true);
-        status["persistence_failed"] = serde_json::json!({
-            "operation": operation,
-            "session": session_key.to_string(),
-            "path": path,
-            "error": error,
-        });
-        crate::api::ui_protocol_transport::update_session_context_status(session_key, status);
-    }
+    warn!(
+        session = %session_key,
+        operation,
+        path = %path.display(),
+        error,
+        "context manager compaction persistence failed"
+    );
 }
 
 /// Build a per-child [`ContextManager`] by forking the parent session's

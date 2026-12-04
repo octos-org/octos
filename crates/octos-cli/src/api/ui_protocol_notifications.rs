@@ -338,7 +338,7 @@ async fn resolve(
             let id = octos_ui_protocol::ui_protocol::ApprovalId(
                 uuid::Uuid::parse_str(approval).map_err(|_| not_found())?,
             );
-            let contracts = contract_stores();
+            let contracts = state.server_runtime().contracts.clone();
             if !session.as_ref().is_some_and(|s| {
                 contracts
                     .approvals

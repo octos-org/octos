@@ -40,13 +40,14 @@ pub(super) fn resolve_memory_profile_id(
     let routed = crate::api::handlers::routed_profile_id_from_headers(state, headers);
     // User identity wins; a routed admin remains confined to its tenant.
     let profile_id = validate_session_scope(
+        state.server_runtime(),
         &key,
         None,
         authenticated_profile_id(identity).or(routed.as_deref()),
     )?
     .ok_or_else(|| RpcError::not_found("session", session_id))?;
     // Unknown raw ids must not fall back to the requester's default memory.
-    if session_bound_profile_id(&key).is_none() {
+    if session_bound_profile_id(state.server_runtime(), &key).is_none() {
         return Err(RpcError::not_found("session", session_id));
     }
     let profile = profile_store

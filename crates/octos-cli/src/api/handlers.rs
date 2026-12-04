@@ -220,7 +220,7 @@ fn resolve_within_workspace(
 /// session at an approved external cwd, but profile ownership alone is not
 /// sufficient authority to serve arbitrary host files through `/api/files`.
 fn resolve_session_workspace_root(
-    _state: &AppState,
+    state: &AppState,
     data_dir: &std::path::Path,
     profile_id: Option<&str>,
     session_id: &str,
@@ -236,9 +236,11 @@ fn resolve_session_workspace_root(
         Ok(None) => {}
         Err(_) => return None,
     }
-    if let Some(ws) =
-        crate::api::ui_protocol_transport::session_workspace_root_for_profile(profile_id, &key)
-    {
+    if let Some(ws) = crate::api::ui_protocol_transport::session_workspace_root_for_profile(
+        state.server_runtime(),
+        profile_id,
+        &key,
+    ) {
         if map_workspace_belongs_to_tenant(&ws, data_dir) {
             return Some(ws);
         }
@@ -321,8 +323,11 @@ fn resolve_session_workspace_root_for_read(
         Ok(None)
     );
     if not_chat
-        && let Some(root) =
-            crate::api::ui_protocol_transport::session_workspace_root_for_profile(profile_id, &key)
+        && let Some(root) = crate::api::ui_protocol_transport::session_workspace_root_for_profile(
+            state.server_runtime(),
+            profile_id,
+            &key,
+        )
     {
         return Some(root);
     }
@@ -383,7 +388,8 @@ fn request_session_owner_profile(
 ) -> Option<String> {
     let request_profile = request_owner_profile(state, headers, identity)?;
     let key = octos_core::SessionKey(session_id.to_owned());
-    let Some(session_profile) = crate::api::ui_protocol_transport::session_bound_profile_id(&key)
+    let Some(session_profile) =
+        crate::api::ui_protocol_transport::session_bound_profile_id(state.server_runtime(), &key)
     else {
         return Some(request_profile);
     };
@@ -3001,7 +3007,9 @@ pub async fn delete_session(
             .profile_id()
             .map(ToOwned::to_owned)
             .or_else(|| routed_profile_id.clone())
-            .or_else(|| super::ui_protocol_transport::session_bound_profile_id(&key))
+            .or_else(|| {
+                super::ui_protocol_transport::session_bound_profile_id(state.server_runtime(), &key)
+            })
             .unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
         // #2890 follow-up: the session_ref catalog entry must die with the
         // session — otherwise `session/open {session_ref}` resurrects a
@@ -3059,7 +3067,11 @@ pub async fn delete_session(
                 .session_cache
                 .invalidate(&candidate_profile_id, &key)
                 .await;
-            super::ui_protocol_transport::clear_session_side_metadata(&candidate_profile_id, &key);
+            super::ui_protocol_transport::clear_session_side_metadata(
+                &state,
+                &candidate_profile_id,
+                &key,
+            );
             continue;
         };
         let mut sess = match super::session_mutation_proxy::lock_sessions(sessions).await {
@@ -3095,6 +3107,7 @@ pub async fn delete_session(
                     .invalidate(&candidate_profile_id, &key)
                     .await;
                 super::ui_protocol_transport::clear_session_side_metadata(
+                    &state,
                     &candidate_profile_id,
                     &key,
                 );
@@ -3194,7 +3207,11 @@ pub async fn delete_session(
             .session_cache
             .invalidate(&candidate_profile_id, &key)
             .await;
-        super::ui_protocol_transport::clear_session_side_metadata(&candidate_profile_id, &key);
+        super::ui_protocol_transport::clear_session_side_metadata(
+            &state,
+            &candidate_profile_id,
+            &key,
+        );
     }
 
     if let Some((profile_id, endpoint)) = gateway.filter(|_| !canonical && !delegated) {

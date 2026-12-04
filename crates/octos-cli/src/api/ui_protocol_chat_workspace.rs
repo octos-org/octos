@@ -223,7 +223,12 @@ async fn session_chat_create_result(
         )
         .with_data(json!({ "kind": "chat_session_id_invalid" })));
     }
-    validate_session_scope(&session_id, Some(&profile_id), connection_profile_id)?;
+    validate_session_scope(
+        state.server_runtime(),
+        &session_id,
+        Some(&profile_id),
+        connection_profile_id,
+    )?;
     ensure_known_profile(state, &profile_id)?;
     ensure_session_profile_runtime(state, Some(&profile_id)).await?;
     let profile = resolve_session_profile_runtime(state, Some(&profile_id))
@@ -315,7 +320,7 @@ async fn chat_session_list(
     ensure_known_profile(state, &profile_id)?;
     let profile = resolve_session_profile_runtime(state, Some(&profile_id))
         .ok_or_else(|| runtime_unavailable_error("profile runtime unavailable"))?;
-    let busy = active_turn_sessions(&active_turns_registry()).await;
+    let busy = active_turn_sessions(&state.server_runtime().active_turns).await;
     let (data_dir, listed_profile) = (profile.data_dir.clone(), profile_id.clone());
     let sessions = tokio::task::spawn_blocking(move || {
         let listed = super::handlers::list_profile_sessions(&data_dir, &busy, &listed_profile);

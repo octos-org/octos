@@ -153,7 +153,23 @@ pub(crate) fn skills_layer_fingerprint(dirs: &[PathBuf]) -> u64 {
 pub struct ProfileRuntimeLifecycle {
     #[cfg(feature = "api")]
     folder_watcher: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "api")]
+    folder_server_runtime:
+        Arc<std::sync::RwLock<Option<Arc<crate::api::ui_protocol_transport::ServerRuntime>>>>,
     cron_service: Option<Arc<CronService>>,
+}
+
+impl ProfileRuntimeLifecycle {
+    #[cfg(feature = "api")]
+    pub(crate) fn attach_server_runtime(
+        &self,
+        server_runtime: Arc<crate::api::ui_protocol_transport::ServerRuntime>,
+    ) {
+        *self
+            .folder_server_runtime
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(server_runtime);
+    }
 }
 
 impl Drop for ProfileRuntimeLifecycle {
@@ -1682,6 +1698,10 @@ impl ProfileRuntime {
         #[derive(Clone)]
         struct ServeCronDelivery {
             profile_id: String,
+            #[cfg(feature = "api")]
+            server_runtime: Arc<
+                std::sync::RwLock<Option<Arc<crate::api::ui_protocol_transport::ServerRuntime>>>,
+            >,
         }
 
         #[async_trait::async_trait]
@@ -1695,14 +1715,22 @@ impl ProfileRuntime {
                     return Err("session_profile_mismatch".to_owned());
                 }
                 let session = octos_core::SessionKey(session_id.to_owned());
+                let server_runtime = self
+                    .server_runtime
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
                 // A newly opened session has no transcript file yet; its
                 // rehydrated workspace is the authoritative live-session check.
-                if crate::api::ui_protocol_transport::session_workspace_root_for_profile(
-                    Some(&self.profile_id),
-                    &session,
-                )
-                .is_none()
-                {
+                let has_open_workspace = server_runtime.as_deref().is_some_and(|runtime| {
+                    crate::api::ui_protocol_transport::session_workspace_root_for_profile(
+                        runtime,
+                        Some(&self.profile_id),
+                        &session,
+                    )
+                    .is_some()
+                });
+                if !has_open_workspace {
                     return Err("session_open_required".to_owned());
                 }
                 let scheduled_fire_at_ms = job
@@ -1766,10 +1794,14 @@ impl ProfileRuntime {
         }) {
             Some((cron_service, lifecycle)) => (cron_service, Some(lifecycle)),
             None => {
+                #[cfg(feature = "api")]
+                let folder_server_runtime = Arc::new(std::sync::RwLock::new(None));
                 let cron_service = Arc::new(CronService::new_with_delivery(
                     data_dir.join("cron.json"),
                     Arc::new(ServeCronDelivery {
                         profile_id: profile.id.clone(),
+                        #[cfg(feature = "api")]
+                        server_runtime: folder_server_runtime.clone(),
                     }),
                 ));
                 if !super::host_scope::active() {
@@ -1788,8 +1820,11 @@ impl ProfileRuntime {
                             data_dir.to_owned(),
                             profile.id.clone(),
                             cron_service.clone(),
+                            folder_server_runtime.clone(),
                         )
                     }),
+                    #[cfg(feature = "api")]
+                    folder_server_runtime,
                     cron_service: Some(cron_service.clone()),
                 });
                 (cron_service, Some(lifecycle))

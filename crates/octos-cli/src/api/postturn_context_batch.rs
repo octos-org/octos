@@ -63,6 +63,7 @@ pub(super) fn prompt_row(prompt: &str, attribution: Option<&PromptAttribution>) 
 /// too. Returns the committed sequence, or `None` when the row was
 /// already durable or the append failed (logged).
 pub(super) async fn persist_interrupted_turn_prompt(
+    runtime: &super::ServerRuntime,
     sessions: &Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
     session: &SessionKey,
     turn_thread_id: &str,
@@ -72,6 +73,7 @@ pub(super) async fn persist_interrupted_turn_prompt(
     manager: &Arc<Mutex<ContextManager>>,
 ) -> Option<usize> {
     match persist_turn_prompt(
+        runtime,
         sessions,
         session,
         turn_thread_id,
@@ -95,6 +97,7 @@ pub(super) async fn persist_interrupted_turn_prompt(
 /// retained on normal dispatch. A new dispatch must append even when a client
 /// reused a previous turn id. Failure prevents execution of an unrecorded request.
 pub(super) async fn persist_turn_prompt(
+    runtime: &super::ServerRuntime,
     sessions: &Arc<tokio::sync::Mutex<octos_bus::SessionManager>>,
     session: &SessionKey,
     turn_thread_id: &str,
@@ -121,7 +124,7 @@ pub(super) async fn persist_turn_prompt(
     let seq = sessions
         .add_message_with_seq(session, to_save.clone())
         .await?;
-    let mut batch = AppUiContextCommitBatch::new(data_dir, manager, session);
+    let mut batch = AppUiContextCommitBatch::new(runtime, data_dir, manager, session);
     batch.record(&to_save, seq);
     if let Err(error) = batch.finish() {
         tracing::warn!(session = %session.0, seq, %error,
@@ -130,20 +133,23 @@ pub(super) async fn persist_turn_prompt(
     Ok(Some(seq))
 }
 
-pub(super) struct AppUiContextCommitBatch {
+pub(super) struct AppUiContextCommitBatch<'a> {
+    runtime: &'a super::ServerRuntime,
     data_dir: PathBuf,
     manager: Arc<Mutex<ContextManager>>,
     session: SessionKey,
     pending_rows: usize,
 }
 
-impl AppUiContextCommitBatch {
+impl<'a> AppUiContextCommitBatch<'a> {
     pub(super) fn new(
+        runtime: &'a super::ServerRuntime,
         data_dir: &Path,
         manager: &Arc<Mutex<ContextManager>>,
         session: &SessionKey,
     ) -> Self {
         Self {
+            runtime,
             data_dir: data_dir.to_path_buf(),
             manager: manager.clone(),
             session: session.clone(),
@@ -174,10 +180,14 @@ impl AppUiContextCommitBatch {
             .manager
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        super::publish_appui_context_status(&self.session, &manager);
-        let result =
-            super::persist_appui_context_transition(&self.data_dir, &self.session, &manager)
-                .map(|_| ());
+        super::publish_appui_context_status(self.runtime, &self.session, &manager);
+        let result = super::persist_appui_context_transition(
+            self.runtime,
+            &self.data_dir,
+            &self.session,
+            &manager,
+        )
+        .map(|_| ());
         tracing::info!(
             session = %self.session.0,
             committed_rows = rows,
@@ -189,7 +199,7 @@ impl AppUiContextCommitBatch {
     }
 }
 
-impl Drop for AppUiContextCommitBatch {
+impl Drop for AppUiContextCommitBatch<'_> {
     fn drop(&mut self) {
         if let Err(error) = self.finish() {
             tracing::warn!(session = %self.session.0, %error, "failed to checkpoint partial post-turn context batch");

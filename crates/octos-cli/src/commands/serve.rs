@@ -1693,8 +1693,10 @@ impl ServeCommand {
         // Peers live under the PROFILE data dir (not the serve `data_dir`), so
         // this walks the profile runtimes rather than a single root.
         if !crate::runtime::host_scope::active() {
+            let boot_server_runtime = crate::api::ui_protocol_transport::ServerRuntime::new();
             for (profile_id, rt) in &profile_runtimes {
                 crate::api::ui_protocol_transport::enqueue_boot_owed_peer_fleet_synthesis(
+                    &boot_server_runtime,
                     profile_id,
                     &rt.data_dir.join("peers"),
                 )
@@ -2092,6 +2094,11 @@ impl ServeCommand {
             // path.
             preview_sweeper: Some(preview_sweeper),
         });
+        for runtime in state.profiles.values() {
+            if let Some(lifecycle) = runtime.runtime_lifecycle.as_ref() {
+                lifecycle.attach_server_runtime(state.server_runtime().clone());
+            }
+        }
         tracing::info!(
             llm_compaction = state.llm_compaction,
             compaction_default = if state.llm_compaction {

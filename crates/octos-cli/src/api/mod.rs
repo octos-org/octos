@@ -289,6 +289,7 @@ pub struct UiProtocolRuntimeResources {
     ledger: std::sync::OnceLock<Arc<ui_protocol_ledger::UiProtocolLedger>>,
     commit_observer: std::sync::OnceLock<octos_bus::MessageCommitObserver>,
     pub(crate) permission_profile_set_tasks: PermissionProfileSetTasks,
+    pub(crate) server_runtime: Arc<ui_protocol_transport::ServerRuntime>,
 }
 
 /// Shared application state for API handlers.
@@ -539,6 +540,14 @@ impl AppState {
         // a missing dir on read and `create_dir_all`s the parent on write,
         // so the dir only appears if a test actually persists something.
         Self::without_services(&tmp)
+    }
+
+    /// Return the per-`AppState` OUP [`ui_protocol_transport::ServerRuntime`]
+    /// owning active turns, session workspaces/open-profile bindings, context
+    /// registries, contracts, and admission locks.
+    #[inline]
+    pub(crate) fn server_runtime(&self) -> &Arc<ui_protocol_transport::ServerRuntime> {
+        &self.ui_protocol.server_runtime
     }
 
     /// Invalidate cached session and profile runtimes for `profile_id` across

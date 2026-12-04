@@ -57,6 +57,9 @@ pub(crate) trait TurnConnection: Send + Sync {
     fn send_durable_offloaded<'a>(&'a self, frame: WsMessage, method: &'a str) -> PendingSend<'a>;
 
     fn send_lifecycle_offloaded(&self, frame: WsMessage) -> PendingSend<'_>;
+
+    /// Per-`AppState` OUP server runtime associated with this connection.
+    fn server_runtime(&self) -> &Arc<ServerRuntime>;
 }
 
 impl TurnConnection for WsConnection {
@@ -110,6 +113,10 @@ impl TurnConnection for WsConnection {
 
     fn send_lifecycle_offloaded(&self, frame: WsMessage) -> PendingSend<'_> {
         Box::pin(WsConnection::send_lifecycle_offloaded(self, frame))
+    }
+
+    fn server_runtime(&self) -> &Arc<ServerRuntime> {
+        &self.server_runtime
     }
 }
 
@@ -171,6 +178,10 @@ impl<T: TurnConnection + ?Sized> TurnConnection for Arc<T> {
     fn send_lifecycle_offloaded(&self, frame: WsMessage) -> PendingSend<'_> {
         (**self).send_lifecycle_offloaded(frame)
     }
+
+    fn server_runtime(&self) -> &Arc<ServerRuntime> {
+        (**self).server_runtime()
+    }
 }
 
 /// A connection with no client. Nothing is sent to it directly; every frame
@@ -183,14 +194,16 @@ impl<T: TurnConnection + ?Sized> TurnConnection for Arc<T> {
 pub(super) struct LedgerConnection {
     connection_id: ConnectionId,
     metrics: ConnectionMetrics,
+    server_runtime: Arc<ServerRuntime>,
 }
 
 impl LedgerConnection {
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn new() -> Self {
+    pub(super) fn new(server_runtime: Arc<ServerRuntime>) -> Self {
         Self {
             connection_id: ConnectionId::next(),
             metrics: ConnectionMetrics::default(),
+            server_runtime,
         }
     }
 }
@@ -254,5 +267,9 @@ impl TurnConnection for LedgerConnection {
 
     fn send_lifecycle_offloaded(&self, _frame: WsMessage) -> PendingSend<'_> {
         Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn server_runtime(&self) -> &Arc<ServerRuntime> {
+        &self.server_runtime
     }
 }

@@ -95,6 +95,7 @@ impl NotificationEvents {
             return Ok(None);
         };
         let cwd = super::ui_protocol_transport::session_workspace_root_for_profile(
+            state.server_runtime(),
             Some(profile),
             session,
         );

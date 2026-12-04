@@ -57,6 +57,7 @@ pub(super) async fn authorize_existing_session_scope(
         return Err(RpcError::unknown_session(session_id.0.clone()));
     }
     let active_profile_id = validate_follow_up_session_scope(
+        state.server_runtime(),
         session_id,
         requested_profile_id,
         authenticated_profile_id,
@@ -83,7 +84,10 @@ pub(super) async fn authorize_existing_session_scope(
             // A cold LLM profile may open databases/plugins during bootstrap.
             // Prove the session exists read-only before allowing those effects.
             let data_dir = store.resolve_data_dir(&profile);
-            let hint = session_workspaces().runtime_hint(profile_id, session_id);
+            let hint = state
+                .server_runtime()
+                .session_workspaces
+                .runtime_hint(profile_id, session_id);
             let root = match (state.session_cache.sessions_in_cwd(), hint) {
                 (true, Some(hint)) => {
                     let canonical = std::fs::canonicalize(&hint).unwrap_or(hint);
@@ -98,7 +102,10 @@ pub(super) async fn authorize_existing_session_scope(
     if let Some(profile_runtime) = profile_runtime {
         let workspace_profile_id =
             workspace_profile_scope(active_profile_id.as_deref(), session_id);
-        let hint = session_workspaces().runtime_hint(&workspace_profile_id, session_id);
+        let hint = state
+            .server_runtime()
+            .session_workspaces
+            .runtime_hint(&workspace_profile_id, session_id);
         if let Some(runtime) = state
             .session_cache
             .get_cached_with_hint(&profile_runtime, session_id.clone(), hint.clone())

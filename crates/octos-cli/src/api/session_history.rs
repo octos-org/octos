@@ -63,7 +63,7 @@ pub(super) async fn list(
             })?,
         );
         {
-            let workspaces = session_workspaces();
+            let workspaces = &state.server_runtime().session_workspaces;
             let entries = workspaces.entries.lock().unwrap_or_else(|e| e.into_inner());
             roots.extend(
                 entries
@@ -124,7 +124,7 @@ pub(super) async fn list(
     }
     let mut seen = std::collections::HashSet::new();
     stores.retain(|(profile, root, _, _)| seen.insert((profile.clone(), root.clone())));
-    let busy = active_turn_sessions(&active_turns_registry()).await;
+    let busy = active_turn_sessions(&state.server_runtime().active_turns).await;
     let offset = params.offset;
     let limit = params.limit.unwrap_or(100).clamp(1, 200);
     let rows = tokio::task::spawn_blocking(move || {

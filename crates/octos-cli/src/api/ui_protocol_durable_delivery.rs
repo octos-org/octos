@@ -99,7 +99,7 @@ pub(super) fn prepare_durable_send(
 ) -> Result<Option<(WsMessage, SendMeta)>, SendError> {
     // #1959 — drop a goal chip event that a newer clear/update already
     // superseded for this session (see the guard's doc comment).
-    if !goal_event_passes_generation_guard(&notification) {
+    if !goal_event_passes_generation_guard(ws.server_runtime(), &notification) {
         return Ok(None);
     }
     // A lifecycle source that `project_lifecycle_event_to_v2_wire` turns

@@ -39,7 +39,7 @@ impl ChatAccess {
         session: &SessionKey,
     ) -> Result<Self, RpcError> {
         let profile = raw_scoped_llm_profile_id(None, Some(session), caller)?;
-        validate_session_scope(session, Some(&profile), caller)?;
+        validate_session_scope(state.server_runtime(), session, Some(&profile), caller)?;
         if session.profile_id() != Some(profile.as_str())
             || session.channel() != "api"
             || session.topic().is_some()
