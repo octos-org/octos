@@ -115,8 +115,7 @@ impl Tool for EscalateTool {
         if reason.is_empty() {
             return Ok(ToolResult::fail(
                 "escalate: `reason` is required — describe what you tried and exactly \
-                         which capability you need."
-                    ,
+                         which capability you need.",
             ));
         }
         let requested_grant = parse_requested_grant(args.get("requested_grant"));
@@ -130,8 +129,7 @@ impl Tool for EscalateTool {
         Ok(ToolResult::ok(
             "escalation recorded. Your attempt will yield to the master (operator) for a \
                      grant decision; if approved, this task re-runs with the widened capability. \
-                     You do not need to do anything else."
-                ,
+                     You do not need to do anything else.",
         ))
     }
 }

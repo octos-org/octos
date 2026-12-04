@@ -467,8 +467,9 @@ impl Tool for SendFileTool {
                 )));
             }
             if explicit_topic.is_some() && explicit_topic != bound_topic {
-                return Ok(ToolResult::fail("Error: send_file topic must match the current turn's topic;                              refusing to deliver the attachment to a different topic/session"
-                        ));
+                return Ok(ToolResult::fail(
+                    "Error: send_file topic must match the current turn's topic;                              refusing to deliver the attachment to a different topic/session",
+                ));
             }
         }
 
