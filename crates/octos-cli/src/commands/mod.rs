@@ -40,7 +40,7 @@ mod profile;
 mod serve;
 pub mod serve_console;
 pub mod skills;
-pub(crate) mod skills_dev;
+pub(crate) use crate::skills_dev;
 mod status;
 mod steer;
 mod update;

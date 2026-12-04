@@ -1090,7 +1090,7 @@ pub(crate) fn resolve_provider_policy(
     None
 }
 
-pub(crate) use crate::runtime::embedder::{create_embedder_async, create_embedder_in};
+pub(crate) use crate::runtime::embedder::create_embedder_async;
 
 /// Create an LLM provider from name and config.
 ///
