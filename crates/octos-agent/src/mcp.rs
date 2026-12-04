@@ -998,11 +998,10 @@ impl Tool for McpTool {
         let turn_stopped = cancelled(ctx.turn_cancel.clone());
         tokio::pin!(turn_stopped);
         let interrupted_before_send = || {
-            Ok(ToolResult {
-                output: format!("MCP tool '{}' was not sent: turn interrupted.", self.name),
-                success: false,
-                ..Default::default()
-            })
+            Ok(ToolResult::fail(format!(
+                "MCP tool '{}' was not sent: turn interrupted.",
+                self.name
+            )))
         };
 
         let permit = match &self.approval {
@@ -1065,14 +1064,10 @@ impl Tool for McpTool {
                 } else {
                     "Could not send notifications/cancelled. The remote outcome is unknown."
                 };
-                return Ok(ToolResult {
-                    output: format!(
-                        "MCP tool '{}' call cancelled: {reason}. {detail}",
-                        self.name
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "MCP tool '{}' call cancelled: {reason}. {detail}",
+                    self.name
+                )));
             }
         };
 

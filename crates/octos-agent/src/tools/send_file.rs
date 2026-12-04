@@ -327,11 +327,9 @@ impl Tool for SendFileTool {
                 .as_ref()
                 .is_some_and(|pinned| *pinned != canonical_base)
             {
-                return Ok(ToolResult {
-                    output: "Error: the workspace folder is no longer available".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "Error: the workspace folder is no longer available",
+                ));
             }
             let upload_root = std::fs::canonicalize(octos_core::file_handle::temp_upload_root())
                 .unwrap_or_else(|_| octos_core::file_handle::temp_upload_root());
@@ -382,43 +380,33 @@ impl Tool for SendFileTool {
                 Err(_) => {
                     // Path can't be canonicalized (broken symlink, non-existent, etc.).
                     // Reject rather than silently skip the check — prevents TOCTOU bypass.
-                    return Ok(ToolResult {
-                        output: format!(
-                            "Error: Cannot resolve file path: {}. Use the existing file in the current workspace",
-                            input.file_path
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Error: Cannot resolve file path: {}. Use the existing file in the current workspace",
+                        input.file_path
+                    )));
                 }
             }
         }
 
         // Validate file exists
         if !path.exists() {
-            return Ok(ToolResult {
-                output: format!("Error: File not found: {}", input.file_path),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Error: File not found: {}",
+                input.file_path
+            )));
         }
         if !path.is_file() {
-            return Ok(ToolResult {
-                output: format!("Error: Not a file: {}", input.file_path),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Error: Not a file: {}",
+                input.file_path
+            )));
         }
 
         if is_stale_slides_backup(&path) {
-            return Ok(ToolResult {
-                output: format!(
-                    "Error: Refusing to send stale slides backup artifact: {}",
-                    input.file_path
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Error: Refusing to send stale slides backup artifact: {}",
+                input.file_path
+            )));
         }
 
         let explicit_channel = input.channel.clone();
@@ -438,11 +426,7 @@ impl Tool for SendFileTool {
         });
 
         if channel.is_empty() || chat_id.is_empty() {
-            return Ok(ToolResult {
-                output: "Error: No target channel/chat specified.".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("Error: No target channel/chat specified."));
         }
 
         if channel == "api" && explicit_chat_id.is_some() {
@@ -452,13 +436,9 @@ impl Tool for SendFileTool {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if chat_id != bound_chat_id {
-                return Ok(ToolResult {
-                    output: format!(
-                        "Error: send_file chat_id must match the current API turn ({bound_chat_id})"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Error: send_file chat_id must match the current API turn ({bound_chat_id})"
+                )));
             }
         }
 
@@ -482,21 +462,13 @@ impl Tool for SendFileTool {
                 && !bound_channel.is_empty()
                 && *requested != bound_channel
             {
-                return Ok(ToolResult {
-                    output: format!(
-                        "Error: send_file channel must match the current turn ({bound_channel}), not {requested}"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Error: send_file channel must match the current turn ({bound_channel}), not {requested}"
+                )));
             }
             if explicit_topic.is_some() && explicit_topic != bound_topic {
-                return Ok(ToolResult {
-                    output: "Error: send_file topic must match the current turn's topic;                              refusing to deliver the attachment to a different topic/session"
-                        .into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail("Error: send_file topic must match the current turn's topic;                              refusing to deliver the attachment to a different topic/session"
+                        .into()));
             }
         }
 
@@ -509,11 +481,9 @@ impl Tool for SendFileTool {
             && thread_id.is_none()
             && !current_spawn_complete_companion()
         {
-            return Ok(ToolResult {
-                output: "Error: send_file requires a turn thread_id for API delivery".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Error: send_file requires a turn thread_id for API delivery",
+            ));
         }
 
         let mut metadata = serde_json::Map::new();

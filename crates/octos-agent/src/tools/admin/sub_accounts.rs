@@ -52,14 +52,10 @@ impl Tool for ListSubAccountsTool {
             Ok(subs) => {
                 let items = subs.as_array().cloned().unwrap_or_default();
                 if items.is_empty() {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "No sub-accounts found for profile '{}'.",
-                            input.profile_id
-                        ),
-                        success: true,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::ok(format!(
+                        "No sub-accounts found for profile '{}'.",
+                        input.profile_id
+                    )));
                 }
 
                 let mut lines = Vec::new();
@@ -105,22 +101,16 @@ impl Tool for ListSubAccountsTool {
                     ));
                 }
 
-                Ok(ToolResult {
-                    output: format!(
-                        "{} sub-accounts for '{}':\n{}",
-                        items.len(),
-                        input.profile_id,
-                        lines.join("\n")
-                    ),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "{} sub-accounts for '{}':\n{}",
+                    items.len(),
+                    input.profile_id,
+                    lines.join("\n")
+                )))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to list sub-accounts: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to list sub-accounts: {e}"
+            ))),
         }
     }
 }
@@ -218,20 +208,14 @@ impl Tool for CreateSubAccountTool {
             Ok(resp) => {
                 let sub_id = resp.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                 let name = resp.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                Ok(ToolResult {
-                    output: format!(
-                        "Created sub-account '{name}' ({sub_id}) under parent '{}'.",
-                        input.profile_id
-                    ),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "Created sub-account '{name}' ({sub_id}) under parent '{}'.",
+                    input.profile_id
+                )))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to create sub-account: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to create sub-account: {e}"
+            ))),
         }
     }
 }

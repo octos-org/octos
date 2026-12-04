@@ -113,13 +113,11 @@ impl Tool for EscalateTool {
             .unwrap_or_default()
             .to_string();
         if reason.is_empty() {
-            return Ok(ToolResult {
-                output: "escalate: `reason` is required — describe what you tried and exactly \
+            return Ok(ToolResult::fail(
+                "escalate: `reason` is required — describe what you tried and exactly \
                          which capability you need."
                     .to_string(),
-                success: false,
-                ..Default::default()
-            });
+            ));
         }
         let requested_grant = parse_requested_grant(args.get("requested_grant"));
         // Record into the shared slot; last write wins. `run_attempt` reads this
@@ -129,14 +127,12 @@ impl Tool for EscalateTool {
             requested_grant,
             reason,
         });
-        Ok(ToolResult {
-            output: "escalation recorded. Your attempt will yield to the master (operator) for a \
+        Ok(ToolResult::ok(
+            "escalation recorded. Your attempt will yield to the master (operator) for a \
                      grant decision; if approved, this task re-runs with the widened capability. \
                      You do not need to do anything else."
                 .to_string(),
-            success: true,
-            ..Default::default()
-        })
+        ))
     }
 }
 

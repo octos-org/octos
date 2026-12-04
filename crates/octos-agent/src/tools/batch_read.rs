@@ -101,11 +101,7 @@ pub(super) async fn execute(
     while let Some((index, item, result)) = reads.next().await {
         let mut result = match result {
             Ok(result) => result,
-            Err(error) => ToolResult {
-                output: error.to_string(),
-                success: false,
-                ..Default::default()
-            },
+            Err(error) => ToolResult::fail(error.to_string()),
         };
         success &= result.success;
         let truncated = result.output.len() > item_budget;

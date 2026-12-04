@@ -2667,11 +2667,9 @@ impl Tool for SpawnTool {
             .as_ref()
             .is_some_and(|c| c.cancel.is_cancelled())
         {
-            return Ok(ToolResult {
-                output: "native continuation cancelled before admission".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "native continuation cancelled before admission",
+            ));
         }
         // Guard C (issue #607): refuse deeply-nested spawn calls before
         // we touch any shared resource (worker counters, supervisor
@@ -2689,13 +2687,9 @@ impl Tool for SpawnTool {
                 "cap" => MAX_SPAWN_DEPTH.to_string()
             )
             .increment(1);
-            return Ok(ToolResult {
-                output: format!(
-                    "Status: FAILED\nspawn depth limit ({MAX_SPAWN_DEPTH}) exceeded; refusing further nesting"
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Status: FAILED\nspawn depth limit ({MAX_SPAWN_DEPTH}) exceeded; refusing further nesting"
+            )));
         }
 
         // #1690: surface the serde detail AND the schema so the model can
@@ -2725,11 +2719,9 @@ impl Tool for SpawnTool {
         let effective_worker_config = match self.effective_worker_config(input.max_iterations) {
             Ok(config) => config,
             Err(error) => {
-                return Ok(ToolResult {
-                    output: format!("spawn configuration error: {error}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "spawn configuration error: {error}"
+                )));
             }
         };
         // Bug A (reviewer-role preflight): capture whether the CALLER named the
@@ -2843,11 +2835,9 @@ impl Tool for SpawnTool {
             Err(error) => return Ok(error.result()),
         };
         if is_agent_mcp && input.isolation == WorkerIsolation::Worktree {
-            return Ok(ToolResult {
-                output: "Status: FAILED\nworktree isolation is currently supported only for builtin subagents".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Status: FAILED\nworktree isolation is currently supported only for builtin subagents",
+            ));
         }
         // `deliverable` already gives the child a dedicated, scanned output
         // directory. Combined with worktree isolation the child's session scope
@@ -2855,11 +2845,9 @@ impl Tool for SpawnTool {
         // so the scope would reject the very writes we want to collect. Reject
         // the combination rather than silently drop the deliverable.
         if input.deliverable.is_some() && input.isolation == WorkerIsolation::Worktree {
-            return Ok(ToolResult {
-                output: "Status: FAILED\n`deliverable` collection is not supported with worktree isolation; it already provides an isolated output directory".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Status: FAILED\n`deliverable` collection is not supported with worktree isolation; it already provides an isolated output directory",
+            ));
         }
 
         info!(
@@ -2936,11 +2924,7 @@ impl Tool for SpawnTool {
                         outcome = denial.last_dispatch_outcome,
                         reason = denial.reason,
                     );
-                    return Ok(ToolResult {
-                        output: message,
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(message));
                 }
             };
 
@@ -2985,11 +2969,7 @@ impl Tool for SpawnTool {
                                 reason = %breach,
                                 "rejecting MCP sub-agent dispatch before spawn"
                             );
-                            return Ok(ToolResult {
-                                output: message,
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(message));
                         }
                     }
                 } else {
@@ -3302,11 +3282,9 @@ impl Tool for SpawnTool {
                 WorkerIsolation::Shared => (None, ctx.session_scope.clone()),
                 WorkerIsolation::Worktree => {
                     if !workspace_write {
-                        return Ok(ToolResult {
-                        output: "Status: FAILED\nworktree isolation is unavailable in a read-only workspace; use shared isolation for a review-only worker".to_string(),
-                        success: false,
-                        ..Default::default()
-                    });
+                        return Ok(ToolResult::fail(
+                            "Status: FAILED\nworktree isolation is unavailable in a read-only workspace; use shared isolation for a review-only worker",
+                        ));
                     }
                     match allocate_worker_worktree(
                         &self.working_dir,
@@ -3315,13 +3293,9 @@ impl Tool for SpawnTool {
                     ) {
                         Ok((guard, scope)) => (Some(guard), scope),
                         Err(error) => {
-                            return Ok(ToolResult {
-                                output: format!(
-                                    "Status: FAILED\nfailed to allocate worker git worktree: {error}"
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(format!(
+                                "Status: FAILED\nfailed to allocate worker git worktree: {error}"
+                            )));
                         }
                     }
                 }
@@ -3352,11 +3326,7 @@ impl Tool for SpawnTool {
                     let out = match self.deliverable_output_dir(&worker_id, workspace_write) {
                         Ok(out) => out,
                         Err(error) => {
-                            return Ok(ToolResult {
-                                output: format!("Status: FAILED\n{error}"),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(format!("Status: FAILED\n{error}")));
                         }
                     };
                     // worker_id ("subagent-N") can repeat across turns, so start
@@ -3365,13 +3335,9 @@ impl Tool for SpawnTool {
                     // baseline because it is meant to be fresh).
                     let _ = std::fs::remove_dir_all(&out);
                     if let Err(error) = seed_deliverable_contract(&out, glob) {
-                        return Ok(ToolResult {
-                            output: format!(
-                                "Status: FAILED\nfailed to seed deliverable output dir: {error}"
-                            ),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(format!(
+                            "Status: FAILED\nfailed to seed deliverable output dir: {error}"
+                        )));
                     }
                     out
                 }
@@ -3725,11 +3691,7 @@ impl Tool for SpawnTool {
                         ..Default::default()
                     }
                 }
-                Err(e) => ToolResult {
-                    output: format!("Subagent failed: {e}"),
-                    success: false,
-                    ..Default::default()
-                },
+                Err(e) => ToolResult::fail(format!("Subagent failed: {e}")),
             };
             if let Some(worktree) = worker_worktree.as_ref() {
                 worktree.mark_status(if tool_result.success {
@@ -3759,11 +3721,9 @@ impl Tool for SpawnTool {
                 .as_ref()
                 .is_some_and(|c| c.cancel.is_cancelled())
             {
-                return Ok(ToolResult {
-                    output: "native continuation cancelled before registration".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "native continuation cancelled before registration",
+                ));
             }
             let tracked_task_id = match self
                 .task_supervisor
@@ -3789,13 +3749,9 @@ impl Tool for SpawnTool {
                     } else {
                         "[TASK REGISTRATION FAILED]"
                     };
-                    return Ok(ToolResult {
-                        output: format!(
-                            "{prefix} Cannot spawn background subagent '{label}': {error}. No worker was started; do not retry immediately."
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "{prefix} Cannot spawn background subagent '{label}': {error}. No worker was started; do not retry immediately."
+                    )));
                 }
             };
             if let (Some(continuation), Some(supervisor), Some(task_id)) =
