@@ -853,52 +853,6 @@ pub(crate) fn resolve_profile(
     Ok((def, "default"))
 }
 
-/// Load the LLM config from a stored serve/onboarding profile so
-/// `octos chat --profile <id>` can reuse an octoscode / `serve` profile's
-/// provider, model, route (base URL + API type), API key (`config.env_vars`),
-/// and fallbacks — without a separate flat config or a duplicated key.
-///
-/// Returns `Ok(None)` when no `--profile` is given, the arg is a path (a runtime
-/// [`octos_agent::profile::ProfileDefinition`] file, left to [`resolve_profile`]),
-/// or the id does not name a stored profile (e.g. a built-in runtime profile like
-/// `coding`) — leaving the caller on its normal config path. An explicit
-/// `--config` still takes precedence (handled by the caller), and CLI
-/// `--provider`/`--model`/… continue to override the profile's values downstream.
-///
-/// [`ProfileStore::get`](crate::profiles::ProfileStore::get) is a lock-free JSON
-/// read, so this is safe to call while a `serve` process holds the same data dir.
-#[cfg(feature = "api")]
-pub(crate) fn load_serve_profile_config(
-    profile_arg: Option<&str>,
-    data_dir: &std::path::Path,
-) -> Result<Option<Config>> {
-    let Some(id) = profile_arg else {
-        return Ok(None);
-    };
-    // A path-form `--profile` names a runtime ProfileDefinition file, not a stored
-    // serve-profile id; leave those to `resolve_profile`.
-    if id.contains('/') || id.contains(std::path::MAIN_SEPARATOR) {
-        return Ok(None);
-    }
-    let store = crate::profiles::ProfileStore::open_unified(data_dir)
-        .wrap_err("failed to open profile store")?;
-    let Some(profile) = store.get(id)? else {
-        return Ok(None);
-    };
-    // Apply parent inheritance + global profile-defaults exactly like serve's
-    // per-profile loop, then flatten `llm.primary` into the flat provider/model/
-    // route fields the chat provider builder reads.
-    let resolved = store.resolve_runtime_profile(&profile);
-    let config = crate::profiles::config_from_profile(&resolved, None, None);
-    tracing::info!(
-        profile = id,
-        provider = config.provider.as_deref().unwrap_or("<unset>"),
-        model = config.model.as_deref().unwrap_or("<unset>"),
-        "using LLM config from stored profile",
-    );
-    Ok(Some(config))
-}
-
 /// Find the matching provider-specific tool policy for the active model.
 /// Checks model ID first (e.g. "claude-sonnet-4-20250514"), then provider name (e.g. "gemini").
 pub(crate) fn resolve_provider_policy(

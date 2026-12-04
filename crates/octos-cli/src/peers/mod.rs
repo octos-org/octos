@@ -246,36 +246,6 @@ pub(crate) fn peer_task_registry() -> &'static PeerTaskRegistry {
     PEER_TASK_REGISTRY.get_or_init(PeerTaskRegistry::default)
 }
 
-/// #1868 Phase 1 — bind a staged peer to a supervised task.
-///
-/// The task is registered against the MASTER's session, not the peer's: it
-/// represents "this master has a peer working for it", which is exactly the
-/// question liveness asks.
-///
-/// Returns `None` when the supervisor refuses the registration — `register`
-/// signals that with an EMPTY-STRING sentinel, and binding it would make the
-/// close path try to retire a task that never existed. The peer then runs
-/// UNSUPERVISED (no task row, no cancel token); callers should say so loudly.
-///
-/// Production registration goes through the strict variant
-/// ([`bind_peer_supervised_task_with_workspace_strict`]); only tests bind
-/// this legacy shape, so the api-gated `allow(dead_code)` is load-bearing
-/// (rustc-verified: without it, an api lib build warns "never used").
-#[cfg(any(feature = "api", test))]
-#[cfg_attr(feature = "api", allow(dead_code))]
-pub(crate) fn bind_peer_supervised_task(
-    supervisor: &octos_agent::TaskSupervisor,
-    registry_key: String,
-    master_session: &str,
-) -> Option<String> {
-    let task_id = supervisor.register("peer_handoff", &registry_key, Some(master_session));
-    if task_id.is_empty() {
-        return None;
-    }
-    peer_task_registry().bind(registry_key, task_id.clone());
-    Some(task_id)
-}
-
 /// #21 (round-4, codex #17 B3) — STRICT workspace-scoped binding: the FIRST
 /// durable task row already carries the workspace stamp, and a failed first
 /// write rolls the whole registration back (no half-bound task, no registry
@@ -488,9 +458,8 @@ pub(crate) fn bind_staged_peer_supervised_task(
 /// naturally idempotent: an already-adopted (Completed) row is skipped on any
 /// later restore instead of re-marking a terminal task. Returns the number of
 /// tasks adopted. A parked peer WITHOUT a result stays `Parked` (debug log
-/// only) — the client may still adopt it. Ungated (unlike
-/// [`bind_peer_supervised_task`]): the gateway session actor wires it without
-/// the `api` feature.
+/// only) — the client may still adopt it. The gateway session actor wires
+/// this without the `api` feature.
 ///
 /// #15 RA-4 — ORIGINATOR-LESS FALLBACK contract: when the staged dir carries
 /// no `originator` leaf (legacy staging predating #14's binding files), the
@@ -2376,6 +2345,7 @@ pub(crate) fn stage_peer_with_inputs(
     seed: &str,
     name: Option<&str>,
     originator: Option<&str>,
+    profile_id: Option<&str>,
     brief: &str,
     worktree: bool,
     goal_id: Option<&str>,
@@ -2390,6 +2360,24 @@ pub(crate) fn stage_peer_with_inputs(
             "token_budget must be a positive integer",
         ));
     }
+    // Read the parent's selection before reserving anything. A failed read
+    // cannot publish a peer that would start with the profile default.
+    let initial_permission = if let Some(owner) = originator {
+        let owner = SessionKey(owner.to_owned());
+        let data_dir = peers_root
+            .parent()
+            .ok_or_else(|| RpcError::internal_error("missing peer data directory"))?;
+        Some(
+            crate::runtime::session_permissions::InitialPeerPermission::capture(
+                data_dir,
+                profile_id.or_else(|| owner.profile_id()),
+                &owner,
+            )
+            .map_err(|error| RpcError::internal_error(error.detail))?,
+        )
+    } else {
+        None
+    };
     // A NAMED peer reserves its EXACT (name-derived) slug and rejects
     // collisions — a name is the primary address, so it must be unique and
     // stable. An unnamed (legacy `peer/prepare`) peer keeps the auto-suffix
@@ -2538,6 +2526,20 @@ pub(crate) fn stage_peer_with_inputs(
             cleanup_staged_peer(workspace_root, &slug, &peer_dir);
             return Err(RpcError::internal_error(format!(
                 "failed to record peer originator: {err}"
+            )));
+        }
+    }
+
+    if let Some(initial) = initial_permission {
+        let written = serde_json::to_string(&initial)
+            .map_err(std::io::Error::other)
+            .and_then(|json| {
+                peer_io::write_peer_file_durable(&peer_dir, "initial-permission.json", &json)
+            });
+        if let Err(error) = written {
+            cleanup_staged_peer(workspace_root, &slug, &peer_dir);
+            return Err(RpcError::internal_error(format!(
+                "failed to record initial peer permission: {error}"
             )));
         }
     }
@@ -3037,6 +3039,7 @@ pub(crate) fn build_peer_handoff_callback(
             &request.name,
             Some(&request.name),
             Some(originator.as_str()),
+            Some(&profile_id),
             &request.brief,
             effective_worktree,
             // Explicit goal_id wins; else the master's active goal (auto-bind).
@@ -3539,6 +3542,7 @@ pub(crate) fn peer_respond_resolve(
                 approval_id,
                 decision: ApprovalDecision::from(decision.to_owned()),
                 approval_scope: None,
+                notification_event_id: None,
                 client_note: Some(format!(
                     "answered by master via peer_respond ({origin_session})"
                 )),
@@ -4419,6 +4423,7 @@ pub(crate) fn fork_staged_peer(
     ident: &str,
     origin_session: &str,
     new_name: Option<&str>,
+    profile_id: Option<&str>,
 ) -> Result<(String, String), String> {
     let slug = resolve_peer_name_to_slug(peers_root, ident).ok_or_else(|| {
         format!("no peer named '{ident}' — check the name (or slug) with peer_list")
@@ -4500,6 +4505,7 @@ pub(crate) fn fork_staged_peer(
         &fork_name,
         named,
         Some(origin_session),
+        profile_id,
         &brief,
         false,
         None,

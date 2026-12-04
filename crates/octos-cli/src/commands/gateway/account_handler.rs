@@ -51,18 +51,11 @@ pub async fn handle_account_command(
                         .map(|c| match c {
                             crate::profiles::ChannelCredentials::Telegram { .. } => "telegram",
                             crate::profiles::ChannelCredentials::Discord { .. } => "discord",
-                            crate::profiles::ChannelCredentials::DingTalk { .. } => "dingtalk",
-                            crate::profiles::ChannelCredentials::Slack { .. } => "slack",
-                            crate::profiles::ChannelCredentials::WhatsApp { .. } => "whatsapp",
                             crate::profiles::ChannelCredentials::Feishu { .. } => "feishu",
                             crate::profiles::ChannelCredentials::Email { .. } => "email",
-                            crate::profiles::ChannelCredentials::Twilio { .. } => "twilio",
                             crate::profiles::ChannelCredentials::Api { .. } => "api",
                             crate::profiles::ChannelCredentials::WeComBot { .. } => "wecom-bot",
                             crate::profiles::ChannelCredentials::Matrix { .. } => "matrix",
-                            crate::profiles::ChannelCredentials::QQBot { .. } => "qq-bot",
-                            crate::profiles::ChannelCredentials::WeChat { .. } => "wechat",
-                            crate::profiles::ChannelCredentials::Line { .. } => "line",
                         })
                         .collect();
                     let sb = if s.config.sandbox.enabled {
@@ -214,7 +207,7 @@ fn handle_account_update(
     let kv_str = tokens.next().unwrap_or("").trim();
     if sub_id.is_empty() || kv_str.is_empty() {
         return "Usage: /account update <sub-id> key=value [key=value ...]\n\
-            Keys: telegram-token, telegram-senders, whatsapp, \
+            Keys: telegram-token, telegram-senders, \
             feishu-app-id, feishu-app-secret, system-prompt, enabled, \
             sandbox, sandbox-mode, sandbox-network\n\
             Example: /account update my--bot sandbox=true sandbox-mode=auto"
@@ -267,22 +260,6 @@ fn handle_account_update(
                 } else {
                     return "No Telegram channel to update senders on. Set telegram-token first."
                         .to_string();
-                }
-            }
-            "whatsapp" => {
-                profile.config.channels.retain(|ch| {
-                    !matches!(ch, crate::profiles::ChannelCredentials::WhatsApp { .. })
-                });
-                if val == "true" || val == "1" {
-                    profile
-                        .config
-                        .channels
-                        .push(crate::profiles::ChannelCredentials::WhatsApp {
-                            bridge_url: String::new(),
-                        });
-                    changed.push("whatsapp enabled");
-                } else {
-                    changed.push("whatsapp disabled");
                 }
             }
             "feishu-app-id" | "feishu-app-secret" => {
@@ -376,7 +353,7 @@ fn handle_account_update(
             }
             _ => {
                 return format!(
-                    "Unknown key: {key}\nValid keys: telegram-token, telegram-senders, whatsapp, feishu-app-id, feishu-app-secret, system-prompt, enabled, sandbox, sandbox-mode, sandbox-network"
+                    "Unknown key: {key}\nValid keys: telegram-token, telegram-senders, feishu-app-id, feishu-app-secret, system-prompt, enabled, sandbox, sandbox-mode, sandbox-network"
                 );
             }
         }

@@ -12,22 +12,12 @@ members = [
     "crates/octos-store",
     "crates/octos-services",
     "crates/octos-cli",
-    "crates/app-skills/news",
     "crates/app-skills/deep-search",
     "crates/app-skills/deep-crawl",
-    "crates/app-skills/send-email",
-    "crates/app-skills/account-manager",
-    "crates/app-skills/time",
     "crates/app-skills/weather",
     "crates/app-skills/office",
     "crates/app-skills/pptx-runtime",
     "crates/app-skills/smart-home",
-    "crates/app-skills/wechat-bridge",
-    "crates/app-skills/skill-evolve",
-    "crates/app-skills/harness-starter-generic",
-    "crates/app-skills/harness-starter-report",
-    "crates/app-skills/harness-starter-audio",
-    "crates/app-skills/harness-starter-coding",
     "crates/platform-skills/voice",
     "crates/octos-plugin",
     "crates/octos-sandbox",
@@ -36,9 +26,6 @@ members = [
     "crates/octos-fleet-worker",
     "crates/octos-embed-llama",
     "crates/octos-ffi",
-    "crates/octos-uniffi",
-    "crates/octos-wasm",
-    "crates/octos-pyo3",
 ]
 [workspace.package]
 version = "2.1.0"
@@ -195,7 +182,6 @@ mailparse = "0.16"
 # Web API (optional)
 axum = { version = "0.8", features = ["multipart", "ws"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
-rust-embed = "8"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 # Tracing

@@ -39,10 +39,11 @@ fn append_chat_delivery_guidance(prompt: &mut String, can_deliver_docx: bool) {
          quoting counts, groups or totals, or use a reproducible calculation on the exact records \
          delivered. If verification is unavailable, refer to the file and omit unverified numbers. \
          Check calculations in notes and comparisons too, including discounts, taxes and rounding. \
-         For comparisons from sources, quote each figure's stated measure and name its source. \
-         If coverage is missing, say it is unspecified without adding a broader label anywhere in \
-         the file or handoff. The publisher identifies the source, not the population. Keep possible \
-         causes, overlap and other interpretations separate from the quotations, labeled as hypotheses. \
+         Quote each source's complete counting sentence in both the file and recap. Even in a \
+         one-sentence recap, keep place, time and eligibility limits next to the number, or omit \
+         that source figure. If no source explicitly explains the gap, report only the arithmetic \
+         difference and that its cause is unknown. Wording alone cannot establish different rules \
+         or scope. \
          When a user confirms the format in a later turn, reopen the original sources before writing. \
          Your previous draft is not a source.\n\n\
          For a file the user wants to forward or share, honor any specified format. ",

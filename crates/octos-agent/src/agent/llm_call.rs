@@ -5,15 +5,12 @@ use std::time::{Duration, Instant};
 use eyre::Result;
 use octos_core::Message;
 use octos_core::TokenUsage;
-use octos_llm::{
-    ChatConfig, ChatResponse, LlmCallPolicy, StopReason, ToolSpec, record_prompt_cache_usage,
-    with_prompt_cache_observation_context,
-};
-use tracing::{debug, info, trace, warn};
+use octos_llm::{ChatConfig, ChatResponse, LlmCallPolicy, StopReason, ToolSpec};
+use tracing::{debug, info, warn};
 
-use super::Agent;
 use super::prompt_cache::{build_prompt_cache_context, fingerprint_prompt};
 use super::turn_state::{LoopRetryReason, LoopTurnState};
+use super::{Agent, TokenTracker};
 use crate::hooks::{HookEvent, HookPayload, HookResult};
 use crate::progress::ProgressEvent;
 
@@ -23,6 +20,12 @@ impl Agent {
 
     /// Call the LLM with before/after lifecycle hooks.
     /// Automatically retries on empty responses and retryable stream errors.
+    ///
+    /// `tracker` counts the call as open until it returns. The caller records
+    /// the returned usage before its next await, so an interrupt (which stops
+    /// the turn at an await) finds the tracker exact; a call cut off before
+    /// it returned stays open, and the turn's total is then unknown.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn call_llm_with_hooks(
         &self,
         messages: &[Message],
@@ -31,6 +34,7 @@ impl Agent {
         iteration: u32,
         total_usage: &TokenUsage,
         turn: &mut LoopTurnState,
+        tracker: Option<&TokenTracker>,
     ) -> Result<(ChatResponse, bool, Option<f64>)> {
         self.call_llm_with_hooks_mode(
             messages,
@@ -40,6 +44,7 @@ impl Agent {
             total_usage,
             turn,
             true,
+            tracker,
         )
         .await
     }
@@ -47,6 +52,7 @@ impl Agent {
     /// Internal checkpoint call: retain hooks, retries, usage attribution and
     /// provider failover, but do not stream private reflection into the user's
     /// transcript.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn call_llm_with_hooks_silent(
         &self,
         messages: &[Message],
@@ -55,6 +61,7 @@ impl Agent {
         iteration: u32,
         total_usage: &TokenUsage,
         turn: &mut LoopTurnState,
+        tracker: Option<&TokenTracker>,
     ) -> Result<(ChatResponse, bool, Option<f64>)> {
         self.call_llm_with_hooks_mode(
             messages,
@@ -64,12 +71,45 @@ impl Agent {
             total_usage,
             turn,
             false,
+            tracker,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn call_llm_with_hooks_mode(
+        &self,
+        messages: &[Message],
+        tools_spec: &[ToolSpec],
+        config: &ChatConfig,
+        iteration: u32,
+        total_usage: &TokenUsage,
+        turn: &mut LoopTurnState,
+        emit_progress: bool,
+        tracker: Option<&TokenTracker>,
+    ) -> Result<(ChatResponse, bool, Option<f64>)> {
+        if let Some(tracker) = tracker {
+            tracker.begin_spend();
+        }
+        let result = self
+            .call_llm_attempts(
+                messages,
+                tools_spec,
+                config,
+                iteration,
+                total_usage,
+                turn,
+                emit_progress,
+            )
+            .await;
+        if let Some(tracker) = tracker {
+            tracker.end_spend();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_llm_attempts(
         &self,
         messages: &[Message],
         tools_spec: &[ToolSpec],
@@ -86,36 +126,6 @@ impl Agent {
         // so callers must record it instead of re-pricing the merged total at
         // the winner's rate (codex #1632 P2). `None` = no attempt was priced.
     ) -> Result<(ChatResponse, bool, Option<f64>)> {
-        // Measurement only (#pi/dsh append-only study): report whether this
-        // turn's request history is still a prefix-extension of the last one.
-        // Off unless OCTOS_APPEND_ONLY_AUDIT=1, and never alters the request —
-        // a rewrite here means the sent history stopped being reconstructable
-        // from what came before, which is the drift that makes a resumed
-        // session differ from the one the model actually had.
-        if crate::agent::append_only_audit::enabled() {
-            let rewrites = {
-                let mut audit = self
-                    .append_only_audit
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                audit.observe(messages)
-            };
-            for rewrite in rewrites {
-                let description = rewrite.describe();
-                warn!(
-                    iteration,
-                    model = %self.llm.model_id(),
-                    "append-only audit: {description}"
-                );
-                // Also recorded out-of-band under test: a `tracing` line with
-                // no subscriber installed is not a measurement you can verify.
-                #[cfg(test)]
-                crate::agent::append_only_audit::record_finding(format!(
-                    "iteration {iteration}: {description}"
-                ));
-            }
-        }
-
         let ctx = self.hook_ctx();
         if let Some(ref hooks) = self.hooks {
             let payload = HookPayload::before_llm(
@@ -147,33 +157,7 @@ impl Agent {
             }
         }
 
-        // Phase 0 of the OUP semantic-cache plan: capture the final agent-side
-        // prompt shape immediately before provider dispatch. The normal DEBUG
-        // row contains aggregate hashes/counts only; TRACE adds per-boundary
-        // hashes so an offline soak analyzer can measure the longest common
-        // prefix across turns. Neither level contains prompt/tool-schema text.
         let prompt_fingerprint = fingerprint_prompt(messages, tools_spec);
-        debug!(
-            session = ?self.parent_session_key(),
-            provider = self.llm.provider_name(),
-            model = self.llm.model_id(),
-            iteration,
-            input_hash = %prompt_fingerprint.input_hash,
-            stable_prefix_hash = %prompt_fingerprint.stable_prefix_hash,
-            conversation_hash = %prompt_fingerprint.conversation_hash,
-            messages = prompt_fingerprint.message_count(),
-            tools = prompt_fingerprint.tool_count(),
-            estimated_tokens = prompt_fingerprint.estimated_tokens,
-            "model prompt cache fingerprint"
-        );
-        trace!(
-            session = ?self.parent_session_key(),
-            provider = self.llm.provider_name(),
-            model = self.llm.model_id(),
-            iteration,
-            manifest = %prompt_fingerprint.redacted_manifest(),
-            "model prompt cache fingerprint manifest"
-        );
         let mut provider_config = config.clone();
         let prompt_cache_epoch_id = self
             .prompt_context_manager
@@ -182,7 +166,7 @@ impl Agent {
             .or_else(|| self.prompt_cache_epoch_id.clone());
         // Session identity only: `self.llm` may be an AdaptiveRouter whose
         // `provider_name()`/`model_id()` re-run selection per call, and cache
-        // affinity must not flap with it (route is logged above instead).
+        // affinity must not flap with it.
         provider_config.prompt_cache_context = Some(build_prompt_cache_context(
             &prompt_fingerprint,
             messages,
@@ -222,30 +206,25 @@ impl Agent {
             let input_estimate = (input_bytes / 3) as u32;
 
             let attempt_config: &ChatConfig = bumped_config.as_ref().unwrap_or(&provider_config);
-            let build_and_consume = with_prompt_cache_observation_context(
-                attempt_config.prompt_cache_context.as_ref(),
-                iteration,
-                attempt,
-                async {
-                    let stream: octos_llm::ChatStream = tokio::select! {
-                        biased;
-                        _ = self.wait_for_steer_input() => Box::pin(futures::stream::empty()),
-                        result = self.llm.chat_stream(messages, tools_spec, attempt_config) => result?,
-                    };
-                    if emit_progress {
-                        self.consume_stream_with_input_estimate(stream, iteration, input_estimate)
-                            .await
-                    } else {
-                        self.consume_stream_with_input_estimate_mode(
-                            stream,
-                            iteration,
-                            input_estimate,
-                            false,
-                        )
+            let build_and_consume = async {
+                let stream: octos_llm::ChatStream = tokio::select! {
+                    biased;
+                    _ = self.wait_for_steer_input() => Box::pin(futures::stream::empty()),
+                    result = self.llm.chat_stream(messages, tools_spec, attempt_config) => result?,
+                };
+                if emit_progress {
+                    self.consume_stream_with_input_estimate(stream, iteration, input_estimate)
                         .await
-                    }
-                },
-            );
+                } else {
+                    self.consume_stream_with_input_estimate_mode(
+                        stream,
+                        iteration,
+                        input_estimate,
+                        false,
+                    )
+                    .await
+                }
+            };
             // Voice fail-fast: bound the WHOLE {build + consume} future with the
             // voice overall deadline. The per-chunk `StreamTimeouts` only start
             // inside `consume_stream`, so a provider that hangs while returning
@@ -268,7 +247,6 @@ impl Agent {
 
             match call_result {
                 Ok((response, streamed)) => {
-                    self.record_prompt_cache_usage(&response, attempt_config, iteration, attempt);
                     if self.steer_input_pending() || !Self::is_retriable_response(&response) {
                         // Genuine success -- merge retry usage into response.
                         // Price the FINAL attempt at its own slot BEFORE the
@@ -385,21 +363,8 @@ impl Agent {
                             .unwrap_or_else(|| provider_config.clone());
                         let mut fallback_truncation_retried = false;
                         loop {
-                        match with_prompt_cache_observation_context(
-                            fallback_config.prompt_cache_context.as_ref(),
-                            iteration,
-                            attempt + 1,
-                            self.llm.chat(messages, tools_spec, &fallback_config),
-                        )
-                        .await
-                        {
+                        match self.llm.chat(messages, tools_spec, &fallback_config).await {
                             Ok(fallback_resp) if !Self::is_retriable_response(&fallback_resp) => {
-                                self.record_prompt_cache_usage(
-                                    &fallback_resp,
-                                    &provider_config,
-                                    iteration,
-                                    attempt + 1,
-                                );
                                 info!("non-streaming fallback succeeded");
                                 let final_cost = self.response_usage_cost(
                                     fallback_resp.usage.input_tokens,
@@ -428,12 +393,6 @@ impl Agent {
                                 return Ok((fallback_resp, false, attributed_cost));
                             }
                             Ok(fallback_resp) => {
-                                self.record_prompt_cache_usage(
-                                    &fallback_resp,
-                                    &provider_config,
-                                    iteration,
-                                    attempt + 1,
-                                );
                                 if let Some(cost) = self.response_usage_cost(
                                     fallback_resp.usage.input_tokens,
                                     fallback_resp.usage.output_tokens,
@@ -592,21 +551,8 @@ impl Agent {
                             .unwrap_or_else(|| provider_config.clone());
                         let mut fallback_truncation_retried = false;
                         loop {
-                        match with_prompt_cache_observation_context(
-                            fallback_config.prompt_cache_context.as_ref(),
-                            iteration,
-                            attempt + 1,
-                            self.llm.chat(messages, tools_spec, &fallback_config),
-                        )
-                        .await
-                        {
+                        match self.llm.chat(messages, tools_spec, &fallback_config).await {
                             Ok(resp) if !Self::is_retriable_response(&resp) => {
-                                self.record_prompt_cache_usage(
-                                    &resp,
-                                    &provider_config,
-                                    iteration,
-                                    attempt + 1,
-                                );
                                 info!("non-streaming fallback succeeded after stream failures");
                                 // Codex #1632 r2 P2: merge the accumulated
                                 // retry usage here like the empty-response
@@ -638,12 +584,6 @@ impl Agent {
                                 return Ok((resp, false, attributed_cost));
                             }
                             Ok(resp) => {
-                                self.record_prompt_cache_usage(
-                                    &resp,
-                                    &provider_config,
-                                    iteration,
-                                    attempt + 1,
-                                );
                                 if let Some(cost) = self.response_usage_cost(
                                     resp.usage.input_tokens,
                                     resp.usage.output_tokens,
@@ -699,26 +639,6 @@ impl Agent {
             turn.record_usage(&retry_usage, None, retry_spend);
         }
         result
-    }
-
-    fn record_prompt_cache_usage(
-        &self,
-        response: &ChatResponse,
-        config: &ChatConfig,
-        agent_iteration: u32,
-        attempt: u32,
-    ) {
-        let route = self
-            .llm
-            .provider_metadata_for_index(response.provider_index);
-        record_prompt_cache_usage(
-            config.prompt_cache_context.as_ref(),
-            &route.provider,
-            &route.model,
-            agent_iteration,
-            attempt,
-            &response.usage,
-        );
     }
 
     fn observe_semantic_checkpoint_report(&self, response: &ChatResponse, config: &ChatConfig) {

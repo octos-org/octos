@@ -31,16 +31,6 @@ where
     serde_json::to_string(value)
 }
 
-/// Serialize an AppUI envelope as one NDJSON frame.
-pub fn to_ndjson_frame<T>(value: &T) -> Result<String, serde_json::Error>
-where
-    T: Serialize,
-{
-    let mut frame = to_compact_json(value)?;
-    frame.push('\n');
-    Ok(frame)
-}
-
 /// Strip a single NDJSON line ending from a byte buffer in place.
 pub fn strip_ndjson_line_ending_bytes(line: &mut Vec<u8>) {
     if line.last() == Some(&b'\n') {

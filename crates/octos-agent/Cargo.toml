@@ -7,6 +7,8 @@ license.workspace = true
 description = "Agent runtime, tool execution, and coordination for octos"
 
 [dependencies]
+sysinfo = "0.34"
+walkdir = "2"
 octos-core = { workspace = true }
 octos-memory = { workspace = true }
 octos-llm = { workspace = true }
@@ -75,6 +77,7 @@ html5ever = { workspace = true }
 markup5ever_rcdom = { workspace = true }
 dirs = { workspace = true }
 sha2 = { workspace = true }
+semver = { workspace = true }
 fs2 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 flate2 = { workspace = true }
@@ -141,9 +144,6 @@ ast = ["dep:tree-sitter", "dep:tree-sitter-rust", "dep:tree-sitter-python", "dep
 # WAV decoding is always-on via `hound`; MP3 pulls in `symphonia` which is
 # heavier so we keep it opt-in for non-audio workspaces.
 audio_mp3 = ["dep:symphonia"]
-# Test-only helpers exposed to downstream crates' test builds (e.g. the
-# octos-cli #2353 observer-cycle regression test). Off in production builds.
-test-utils = []
 
 [lints]
 workspace = true

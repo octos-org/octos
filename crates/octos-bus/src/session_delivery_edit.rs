@@ -11,6 +11,17 @@ pub struct DeliveryEditRequest {
     pub expected_revision: String,
     pub operation_id: Uuid,
     pub bytes: Vec<u8>,
+    pub allow_html: bool,
+}
+
+/// Formats permitted by the negotiated delivered-text contract.
+pub fn edit_format(path: &Path, allow_html: bool) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "md" | "markdown" => Some("markdown"),
+        "csv" => Some("csv"),
+        "htm" | "html" if allow_html => Some("html"),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -332,6 +343,9 @@ impl SessionManager {
                     return Err(EditError::Denied);
                 }
                 let req = request.ok_or(EditError::Ineligible)?;
+                if edit_format(&origin.relative, req.allow_html).is_none() {
+                    return Err(EditError::Ineligible);
+                }
                 let current = origin
                     .snapshot(&workspace.0, key, reference)
                     .map_err(|_| EditError::Conflict)?;

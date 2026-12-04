@@ -227,7 +227,7 @@ pub fn cache_rates(provider: &str, model: &str) -> CacheRates {
 /// a relabeled Anthropic proxy (r9s/custom+anthropic) correctly. The
 /// label-guessing [`cache_rates`] remains only for the legacy string-only
 /// reprice fallbacks that carry no metadata.
-pub fn cache_rates_for_lane(lane: crate::types::CacheLane) -> CacheRates {
+pub(crate) fn cache_rates_for_lane(lane: crate::types::CacheLane) -> CacheRates {
     use crate::types::CacheLane;
     match lane {
         CacheLane::Anthropic => CacheRates {
@@ -251,35 +251,6 @@ impl ModelPricing {
         (input_tokens as f64 / 1_000_000.0) * self.input_per_million
             + (output_tokens as f64 / 1_000_000.0) * self.output_per_million
     }
-
-    /// Cache-aware cost at ANTHROPIC's multipliers (0.1x read / 1.25x write)
-    /// under the crate-wide DISJOINT accounting contract: `input_tokens`
-    /// excludes cached tokens. Degenerates to [`Self::cost`] when both cache
-    /// counts are zero.
-    ///
-    /// Token-count normalization is handled at every provider's parse
-    /// boundary (see `TokenUsage`), but the MULTIPLIERS here are Anthropic's
-    /// alone — call sites pricing arbitrary providers must use
-    /// [`Self::cost_with_cache_for_provider`] instead (#2194 review).
-    pub fn cost_with_cache(
-        &self,
-        input_tokens: u32,
-        output_tokens: u32,
-        cache_read_tokens: u32,
-        cache_write_tokens: u32,
-    ) -> f64 {
-        self.cost_with_cache_rates(
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-            CacheRates {
-                read_multiplier: CACHE_READ_INPUT_MULTIPLIER,
-                write_multiplier: CACHE_WRITE_INPUT_MULTIPLIER,
-            },
-        )
-    }
-
     /// Cache-aware cost at the rate card of the slot that actually served the
     /// response ([`cache_rates`], keyed on its provider label + model). This
     /// is the entry point runtime pricing should use: `TokenUsage` counts are

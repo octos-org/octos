@@ -127,7 +127,6 @@ impl Registry {
         for (id, manifest, source) in BUILTIN {
             match Engine::load(manifest, source, EngineOrigin::Builtin) {
                 Ok(e) => {
-                    debug_assert_eq!(e.id(), *id);
                     r.engines.insert(e.id().to_string(), e);
                 }
                 // A broken built-in is a build bug; tests catch it. Keep the

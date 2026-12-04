@@ -112,3 +112,57 @@ async fn admit_live_forwarder_with_counter(
         None => ForwarderAdmission::Refused("global"),
     }
 }
+
+#[derive(Default)]
+struct ForwardedSession {
+    count: usize,
+    reference: Option<String>,
+    workspace: Option<SessionWorkspaceBinding>,
+}
+
+/// A live forwarder's entry in [`WsConnection::live_forwarder_sessions`],
+/// released when the forwarder task ends — including on abort, which drops
+/// the task's future.
+struct LiveForwarderRegistration {
+    sessions: Arc<StdMutex<HashMap<SessionKey, ForwardedSession>>>,
+    session_id: SessionKey,
+}
+
+impl Drop for LiveForwarderRegistration {
+    fn drop(&mut self) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = sessions.get_mut(&self.session_id) {
+            count.count -= 1;
+            if count.count == 0 {
+                sessions.remove(&self.session_id);
+            }
+        }
+    }
+}
+
+
+impl WsConnection {
+    fn register_live_forwarder(
+        &self,
+        session_id: &SessionKey,
+        reference: Option<String>,
+        workspace: Option<SessionWorkspaceBinding>,
+    ) -> LiveForwarderRegistration {
+        let mut sessions = self
+            .live_forwarder_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = sessions.entry(session_id.clone()).or_default();
+        entry.count += 1;
+        entry.reference = reference;
+        entry.workspace = workspace;
+        LiveForwarderRegistration {
+            sessions: self.live_forwarder_sessions.clone(),
+            session_id: session_id.clone(),
+        }
+    }
+
+}

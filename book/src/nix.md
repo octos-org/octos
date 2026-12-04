@@ -189,8 +189,7 @@ flake.nix                          # Entry point — wires everything together
 │   ├── packages/
 │   │   ├── default.nix            # Composite package (CLI + optional app-skills)
 │   │   ├── cli.nix                # Rust build derivation for octos-cli
-│   │   ├── app-skills.nix         # Rust build derivation for app-skill binaries
-│   │   └── admin-dashboard.nix    # npm build for the web dashboard
+│   │   └── app-skills.nix         # Rust build derivation for app-skill binaries
 │   ├── modules/
 │   │   ├── options.nix            # Shared option definitions (both platforms)
 │   │   ├── nixos.nix              # NixOS-specific config (systemd, tmpfiles)
@@ -249,7 +248,5 @@ Evaluates the nix-darwin module and verifies the launchd daemon plist is correct
 - **`channels` vs `enableAllChannels`** — Setting `channels = [ ]` (empty list) is different from `channels = null`. An empty list means "no channels", while `null` means "use the package's default". Use `enableAllChannels = true` to enable all channels.
 
 - **`enableExtraPackages`** installs system-wide dependencies (chromium, nodejs, etc.). These are runtime dependencies for skills that use browser automation, media processing, or Office conversion. They are NOT included by default to keep the closure size manageable.
-
-- **npm lock import** — The admin dashboard uses `importNpmLock` for reproducible npm dependency resolution. If `package-lock.json` changes, the flake will automatically pick up the new lock.
 
 - **Workspace TOML parsing** — Both `cli.nix` and `app-skills.nix` parse `Cargo.toml` with `builtins.fromTOML`. This requires the TOML to be valid — a broken `Cargo.toml` will cause flake evaluation to fail before Cargo even runs.

@@ -45,14 +45,6 @@ pub struct GatewayCommand {
     #[arg(long, conflicts_with = "config")]
     pub profile: Option<PathBuf>,
 
-    /// Override WhatsApp bridge URL (used by managed gateways).
-    #[arg(long, hide = true)]
-    pub bridge_url: Option<String>,
-
-    /// Internal: managed WeChat bridge WebSocket URL.
-    #[arg(long, hide = true)]
-    pub wechat_bridge_url: Option<String>,
-
     /// Override Feishu webhook port (used by managed gateways).
     #[arg(long, hide = true)]
     pub feishu_port: Option<u16>,

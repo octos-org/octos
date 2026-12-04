@@ -95,7 +95,6 @@ pub struct ProfilePluginReloadConfig {
     pub(crate) work_dir: PathBuf,
     pub(crate) synthesis_config: Option<octos_agent::plugins::SynthesisConfig>,
     pub(crate) require_signed: bool,
-    pub(crate) verified_cache_dir: PathBuf,
     pub(crate) tool_policy: Option<ToolPolicy>,
     pub(crate) context_filter: Vec<String>,
     pub(crate) host_hooks: Vec<octos_agent::HookConfig>,
@@ -804,7 +803,6 @@ async fn build_profile_plugin_layer(
                 work_dir: Some(&reload.work_dir),
                 synthesis_config: reload.synthesis_config.clone(),
                 require_signed: reload.require_signed,
-                verified_cache_dir: Some(reload.verified_cache_dir.clone()),
             },
             reload.skill_filter.as_ref(),
         );
@@ -1212,7 +1210,7 @@ impl ProfileRuntime {
         // Step 1: derive the per-profile Config. Apply the host plugin
         // policy on top of the profile-derived one before any downstream
         // step inspects `config.plugins.require_signed`.
-        let mut config = config_from_profile(profile, None, None);
+        let mut config = config_from_profile(profile, None);
         if let Some(host) = host_plugins {
             if host.require_signed {
                 config.plugins.require_signed = true;
@@ -1319,6 +1317,18 @@ impl ProfileRuntime {
                 profile.id
             )
         })?;
+
+        config.spend_profile = Some((profile.id.clone(), data_dir.to_owned()));
+        {
+            let limits = config.spend_limits.clone().unwrap_or_default();
+            let (daily, per_session) = (limits.daily_microusd, limits.per_session_microusd);
+            let db = octos_store::usage_ledger::PersistentUsageLedger::open(data_dir).await?;
+            let id = profile.id.clone();
+            tokio::task::spawn_blocking(move || {
+                db.configure_profile_spend(&id, daily, per_session)
+            })
+            .await??;
+        }
 
         // Step 2: resolve the provider name. `config_from_profile`
         // populates `provider`/`model` from `llm.primary` when set,
@@ -1626,7 +1636,6 @@ impl ProfileRuntime {
             synthesis_config:
                 crate::commands::gateway::profile_factory::build_research_synthesis_config(&config),
             require_signed: config.plugins.require_signed,
-            verified_cache_dir: effective_octos_home.join("cache").join("verified"),
             tool_policy: config.tool_policy.clone(),
             context_filter: config.context_filter.clone(),
             host_hooks: config.hooks.clone(),
@@ -1690,29 +1699,29 @@ impl ProfileRuntime {
                 {
                     return Err("session_open_required".to_owned());
                 }
-                let scheduled_fire_at_ms = job
+                let scheduled_fire_at_ms = job.state.delivery_fire_at_ms;
+                let run_id = job
                     .state
-                    .delivery_fire_at_ms
-                    .or(job.state.next_run_at_ms)
-                    .unwrap_or(job.created_at_ms);
-                // Ordinary timer delivery is not "late" merely because the
-                // scheduled instant has arrived. Only startup catch-up or a
-                // delayed retry beyond the grace window is marked late.
-                let late = chrono::Utc::now().timestamp_millis()
-                    > scheduled_fire_at_ms.saturating_add(60_000);
-                match crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                    .delivery_run_id
+                    .as_deref()
+                    .ok_or("cron_run_missing")?;
+                let late = scheduled_fire_at_ms.is_some_and(|scheduled| {
+                    chrono::Utc::now().timestamp_millis() > scheduled.saturating_add(60_000)
+                });
+                crate::autonomy::agent_orchestrator::default_agent_orchestrator()
                     .enqueue_cron_fire_continuation(
                         &session,
                         &self.profile_id,
                         &job.id,
                         scheduled_fire_at_ms,
+                        run_id,
                         &job.payload.message,
                         late,
                     )
-                {
-                    crate::autonomy::master_continuation_scheduler::MasterContinuationEnqueueOutcome::Queued(_)
-                    | crate::autonomy::master_continuation_scheduler::MasterContinuationEnqueueOutcome::Duplicate { .. } => Ok(()),
-                }
+                    .map_err(|error| {
+                        tracing::warn!(%error, job_id = %job.id, "cron queue write failed");
+                        "continuation_store_unavailable".to_owned()
+                    })
             }
 
             #[cfg(not(feature = "api"))]
