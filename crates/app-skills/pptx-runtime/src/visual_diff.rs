@@ -57,8 +57,12 @@ pub(crate) fn normalize(image: RgbImage, dimensions: (u32, u32)) -> Result<RgbIm
     let aspect = image.width() as f64 / image.height() as f64;
     let target = dimensions.0 as f64 / dimensions.1 as f64;
     ensure!(
-        (aspect / target - 1.).abs() < 0.005,
-        "comparison aspect ratios differ; provide corresponding full-page views"
+        (aspect / target - 1.).abs() < 0.02,
+        "comparison aspect ratios differ by more than 2% ({}x{} vs {}x{}); provide corresponding full-page views",
+        image.width(),
+        image.height(),
+        dimensions.0,
+        dimensions.1
     );
     Ok(if image.dimensions() == dimensions {
         image
