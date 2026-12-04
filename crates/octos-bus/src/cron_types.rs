@@ -118,8 +118,7 @@ pub struct CronJobState {
     /// Last queue/delivery error. Cleared when the session queue accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// Original scheduled fire time for the in-flight occurrence. Retry
-    /// backoff changes next_run_at_ms but must not change the dedupe key.
+    /// Original due time, retained across backoff and after delivery exhaustion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_fire_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -477,6 +476,12 @@ impl CronJob {
 
     /// Compute the next run time based on schedule and current state.
     pub fn compute_next_run(&mut self, now_ms: i64) {
+        self.state.delivery_fire_at_ms = None;
+        self.state.delivery_attempts = 0;
+        if !self.enabled {
+            self.state.next_run_at_ms = None;
+            return;
+        }
         self.state.next_run_at_ms = match &self.schedule {
             CronSchedule::At { at_ms } if self.state.last_run_at_ms.is_none() => Some(*at_ms),
             CronSchedule::At { .. } => None,
