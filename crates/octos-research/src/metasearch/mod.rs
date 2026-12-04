@@ -311,19 +311,6 @@ pub struct SearchResponse {
 }
 
 impl SearchResponse {
-    /// Engines that returned at least one kept item.
-    pub fn used_engines(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for i in &self.items {
-            for e in &i.engines {
-                if !out.contains(e) {
-                    out.push(e.clone());
-                }
-            }
-        }
-        out
-    }
-
     pub fn hits(&self) -> Vec<SearchHit> {
         self.items.iter().map(MetaItem::to_hit).collect()
     }
