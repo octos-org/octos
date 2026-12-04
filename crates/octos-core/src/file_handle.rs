@@ -697,18 +697,15 @@ fn materialize_one(
     if std::fs::copy(&src, &tmp).is_err() {
         return MaterializeOutcome::Passthrough;
     }
-    let published = {
-        let first = uploads_dir.join(&base);
-        match std::fs::hard_link(&tmp, &first) {
-            Ok(()) => Some(base.clone()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let unique = format!("{}-{base}", uuid::Uuid::now_v7());
-                std::fs::hard_link(&tmp, uploads_dir.join(&unique))
-                    .ok()
-                    .map(|()| unique)
-            }
-            Err(_) => None,
+    let published = match std::fs::hard_link(&tmp, uploads_dir.join(&base)) {
+        Ok(()) => Some(base),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let unique = format!("{}-{base}", uuid::Uuid::now_v7());
+            std::fs::hard_link(&tmp, uploads_dir.join(&unique))
+                .ok()
+                .map(|()| unique)
         }
+        Err(_) => None,
     };
     let _ = std::fs::remove_file(&tmp);
     match published {
