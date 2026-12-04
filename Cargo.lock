@@ -6134,22 +6134,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "octos-swarm"
-version = "2.1.0"
-dependencies = [
- "async-trait",
- "eyre",
- "metrics",
- "octos-agent",
- "redb",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "octos-workflows"
 version = "2.1.0"
 dependencies = [
