@@ -8,8 +8,6 @@
 //! dequantised vector is within ~1e-2 of the f32 original, which is far
 //! below the score gaps that matter for ranking.
 
-use serde::{Deserialize, Serialize};
-
 /// Keep the first `out` components and re-normalise (Matryoshka models are
 /// trained so prefixes stay meaningful). Vectors already shorter than `out`
 /// pass through unchanged.
@@ -23,7 +21,7 @@ pub fn mrl_truncate(v: &[f32], out: usize) -> Vec<f32> {
 }
 
 /// An int8 vector with its dequantisation scale.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct QuantizedVector {
     pub scale: f32,
     pub data: Vec<i8>,

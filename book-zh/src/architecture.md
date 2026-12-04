@@ -478,10 +478,11 @@ pub struct Episode {
 - `MEMORY.md` — 长期记忆（全量覆写）
 - `YYYY-MM-DD.md` — 每日笔记（带日期头的追加）
 
-**`get_memory_context()`** 构建系统提示注入：
-1. `## Long-term Memory` — 完整的 MEMORY.md
+**`get_injectable_context(max_tokens)`** 按 token 上限构建提示词记忆块：
+1. `## Long-term Memory` — MEMORY.md，必要时截断
 2. `## Recent Activity` — 7 天滚动窗口的每日笔记
 3. `## Today's Notes` — 当天内容
+4. `## Memory Bank` — 实体摘要
 
 ### HybridIndex — BM25 + 向量搜索
 

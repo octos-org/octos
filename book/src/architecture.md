@@ -478,10 +478,11 @@ File-based persistent memory at `{data_dir}/memory/`:
 - `MEMORY.md` — long-term memory (full overwrite)
 - `YYYY-MM-DD.md` — daily notes (append with date header)
 
-**`get_memory_context()`** builds system prompt injection:
-1. `## Long-term Memory` — full MEMORY.md
+**`get_injectable_context(max_tokens)`** assembles the memory block within a token budget:
+1. `## Long-term Memory` — MEMORY.md, truncated if needed
 2. `## Recent Activity` — 7-day rolling window of daily notes
 3. `## Today's Notes` — current day
+4. `## Memory Bank` — entity summaries
 
 ### HybridIndex — BM25 + Vector Search
 
