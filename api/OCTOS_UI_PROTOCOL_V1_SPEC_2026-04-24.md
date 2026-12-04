@@ -2603,6 +2603,22 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
   that order. If one cannot be removed, the delete fails and the session stays
   a chat, so deleting it again retries. `/clear` keeps them.
 
+#### `session/sample/prepare` (UPCR-2026-REF2A0107)
+
+- An authenticated local solo WebSocket advertises this method alongside
+  `session/delete` when Chat workspaces and session work modes are available.
+- Params are `{ profile_id?, work_mode, files }`. The profile follows the
+  connection's scope. `files` contains exactly `invoice.txt`, `expenses.csv`,
+  `meeting.md`, `ledger/README.md`, `ledger/ledger.py`, and `ledger/report.py`,
+  each a UTF-8 string of at most 8 KiB.
+- Result is `{ session_id, profile_id, work_mode, workspace_root }` for an
+  ordinary `session/open`. A profile has one sample per mode. Repeat calls
+  keep the same directory and files. No model turn starts on prepare.
+- Both sample modes use the owned-workspace isolation and read-only default.
+  `session/delete` removes the sample workspace and record after any running
+  turn ends. The next prepare allocates a new session. See
+  [the change request](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_REF2A0107_MANAGED_SAMPLE_WORKSPACES.md).
+
 #### Workspace and SessionRef catalog (UPCR-2026-060)
 
 - Gate: `workspace.session_refs.v1`.
