@@ -1,4 +1,4 @@
-use super::{WsMessage, WsSink, browser_view::PendingFrame, ws_liveness_ping_interval};
+use super::{WsMessage, browser_view::PendingFrame, ws_liveness_ping_interval};
 use futures::SinkExt;
 use tokio::sync::mpsc;
 
@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 /// We deliberately do not hold a lock across `sink.send().await` — the
 /// channel is the lock-free coordination point.
 pub(super) async fn run(
-    mut sink: WsSink,
+    mut sink: impl futures::Sink<WsMessage> + Unpin,
     mut rx: mpsc::Receiver<WsMessage>,
     mut frames: tokio::sync::watch::Receiver<Option<PendingFrame>>,
 ) {
@@ -20,21 +20,7 @@ pub(super) async fn run(
     loop {
         tokio::select! {
             biased;
-            maybe_msg = rx.recv() => {
-                match maybe_msg {
-                    Some(msg) => {
-                        let closing = matches!(&msg, WsMessage::Close(_));
-                        if sink.send(msg).await.is_err() || closing {
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-            }
-            Ok(()) = frames.changed() => {
-                let frame = frames.borrow_and_update().clone().and_then(|p| p.into_message());
-                if let Some(frame) = frame && sink.send(frame).await.is_err() { break; }
-            }
+            // A busy data queue must still let passive clients answer our Ping.
             _ = ping_interval.tick() => {
                 // Send a JSON-RPC notification as the keepalive instead of
                 // a binary `Ping`. Codex review on the mini5 intermittent
@@ -60,6 +46,21 @@ pub(super) async fn run(
                 if sink.send(ping).await.is_err() || sink.send(heartbeat).await.is_err() {
                     break;
                 }
+            }
+            maybe_msg = rx.recv() => {
+                match maybe_msg {
+                    Some(msg) => {
+                        let closing = matches!(&msg, WsMessage::Close(_));
+                        if sink.send(msg).await.is_err() || closing {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            Ok(()) = frames.changed() => {
+                let frame = frames.borrow_and_update().clone().and_then(|p| p.into_message());
+                if let Some(frame) = frame && sink.send(frame).await.is_err() { break; }
             }
         }
     }

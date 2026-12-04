@@ -16,9 +16,11 @@ mod serve_process;
 #[allow(unsafe_code)]
 mod serve_host_managed {
     use super::serve_process::{octos_binary, serial_guard};
-    use std::io::{BufRead, BufReader, Read, Write};
+    use axum::{Json, extract::State, response::IntoResponse};
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, Command, Stdio};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     const HOST: &str = "host-managed-e2e-host-token-0123456789abcdef";
@@ -92,79 +94,49 @@ mod serve_host_managed {
         None
     }
 
-    /// A scripted OpenAI-compatible model: records the tool names of every
-    /// request and answers "ok" (streamed or not).
-    fn mock_model() -> (u16, std::sync::Arc<Mutex<Vec<Vec<String>>>>) {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    type SeenTools = Arc<Mutex<Vec<Vec<String>>>>;
+
+    async fn completion(
+        State(seen): State<SeenTools>,
+        Json(request): Json<Value>,
+    ) -> axum::response::Response {
+        let tools = request["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        seen.lock().unwrap().push(tools);
+        if request["stream"] == true {
+            let chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#;
+            let done = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n"),
+            )
+                .into_response()
+        } else {
+            Json(json!({"id":"c1","object":"chat.completion","model":"mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})).into_response()
+        }
+    }
+
+    /// Record the tool names sent by the real WebSocket turns.
+    async fn mock_model() -> (u16, SeenTools) {
+        let seen = SeenTools::default();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
         let port = listener.local_addr().unwrap().port();
-        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let record = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let record = record.clone();
-                std::thread::spawn(move || {
-                    let mut stream = stream;
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut length = 0usize;
-                    let mut first = String::new();
-                    if reader.read_line(&mut first).is_err() {
-                        return;
-                    }
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                            break;
-                        }
-                        if let Some(value) =
-                            line.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
-                            length = value.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    let mut body = vec![0u8; length];
-                    let _ = reader.read_exact(&mut body);
-                    if first.starts_with("GET") {
-                        let data =
-                            r#"{"object":"list","data":[{"id":"mock-model","object":"model"}]}"#;
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{data}",
-                            data.len()
-                        );
-                        return;
-                    }
-                    let request: serde_json::Value =
-                        serde_json::from_slice(&body).unwrap_or_default();
-                    let tools: Vec<String> = request["tools"]
-                        .as_array()
-                        .map(|tools| {
-                            tools
-                                .iter()
-                                .filter_map(|tool| {
-                                    tool["function"]["name"].as_str().map(str::to_owned)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    record.lock().unwrap().push(tools);
-                    if request["stream"] == true {
-                        let chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#;
-                        let done = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n"
-                        );
-                    } else {
-                        let data = r#"{"id":"c1","object":"chat.completion","model":"mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{data}",
-                            data.len()
-                        );
-                    }
-                });
-            }
-        });
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async {
+                    Json(json!({"object":"list","data":[{"id":"mock-model","object":"model"}]}))
+                }),
+            )
+            .route("/v1/chat/completions", axum::routing::post(completion))
+            .with_state(seen.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (port, seen)
     }
 
@@ -230,32 +202,30 @@ mod serve_host_managed {
 
     /// Open the system conversation and start one turn over the real socket
     /// with `token`; return the tool names the model received for it.
-    fn tools_for_a_turn(
-        port: u16,
-        token: &str,
-        seen: &std::sync::Arc<Mutex<Vec<Vec<String>>>>,
-    ) -> Vec<String> {
+    async fn tools_for_a_turn(port: u16, token: &str, seen: &SeenTools) -> Vec<String> {
         let before = seen.lock().unwrap().len();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let mut socket = connect(port, token).await;
-            let session = "_main:api:octosense#system";
-            for (id, method, params) in [
-                ("open", "session/open", serde_json::json!({"session_id": session, "profile_id": "_main"})),
-                ("turn", "turn/start", serde_json::json!({"session_id": session, "turn_id": uuid::Uuid::now_v7().to_string(), "input": [{"kind": "text", "text": "hello"}]})),
-            ] {
-                let response = rpc(&mut socket, id, method, params).await;
-                assert!(response.get("error").is_none(), "{method}: {response}");
-            }
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while seen.lock().unwrap().len() == before {
-                assert!(Instant::now() < deadline, "the model was never called");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        });
+        let mut socket = connect(port, token).await;
+        let session = "_main:api:octosense#system";
+        for (id, method, params) in [
+            (
+                "open",
+                "session/open",
+                serde_json::json!({"session_id": session, "profile_id": "_main"}),
+            ),
+            (
+                "turn",
+                "turn/start",
+                serde_json::json!({"session_id": session, "turn_id": uuid::Uuid::now_v7().to_string(), "input": [{"kind": "text", "text": "hello"}]}),
+            ),
+        ] {
+            let response = rpc(&mut socket, id, method, params).await;
+            assert!(response.get("error").is_none(), "{method}: {response}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while seen.lock().unwrap().len() == before {
+            assert!(Instant::now() < deadline, "the model was never called");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         seen.lock().unwrap()[before].clone()
     }
 
@@ -263,13 +233,18 @@ mod serve_host_managed {
     fn serve_host_managed_gives_an_external_turn_only_the_allowlisted_tools() {
         let _serial = serial_guard();
         let dir = tempfile::tempdir().unwrap();
-        let (model_port, seen) = mock_model();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (model_port, seen) = runtime.block_on(mock_model());
         write_mock_profile(dir.path(), model_port);
         let mut child = command(dir.path(), &["--port", "0"]).spawn().unwrap();
         send_tokens(&mut child);
         let (port, _lines) = announced_port(&mut child);
-        let external = tools_for_a_turn(port, EXTERNAL, &seen);
-        let host = tools_for_a_turn(port, HOST, &seen);
+        let external = runtime.block_on(tools_for_a_turn(port, EXTERNAL, &seen));
+        let host = runtime.block_on(tools_for_a_turn(port, HOST, &seen));
         eprintln!(
             "external turn tools: {external:?}\nhost turn tools: {} tools",
             host.len()
