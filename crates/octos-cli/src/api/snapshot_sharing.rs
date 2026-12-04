@@ -5,7 +5,7 @@ use crate::runtime::{
 use axum::{
     Router,
     body::to_bytes,
-    extract::{ConnectInfo, Request, State},
+    extract::{Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -23,8 +23,6 @@ use octos_bus::{
 use octos_core::{MessageRole, SessionKey, snapshot_shares as wire};
 use octos_store::snapshot_share_auth::{Limits, Store};
 use std::{
-    collections::HashMap,
-    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
@@ -37,29 +35,25 @@ const TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) struct Sharing {
     store: Store,
     viewer: Url,
-    reads: Mutex<ReadLimits>,
+    reads: Mutex<ReadLimit>,
 }
 
-struct ReadLimits {
+struct ReadLimit {
     since: Instant,
     total: usize,
-    ips: HashMap<IpAddr, usize>,
 }
 
-impl ReadLimits {
-    fn admit(&mut self, ip: IpAddr) -> bool {
+impl ReadLimit {
+    fn admit(&mut self) -> bool {
         if self.since.elapsed().as_secs() >= 60 {
             self.since = Instant::now();
             self.total = 0;
-            self.ips.clear();
         }
         if self.total >= 600 {
             return false;
         }
         self.total += 1;
-        let count = self.ips.entry(ip).or_default();
-        *count += 1;
-        *count <= 120
+        true
     }
 }
 
@@ -126,10 +120,9 @@ pub(crate) async fn start(
     let sharing = Arc::new(Sharing {
         store,
         viewer,
-        reads: Mutex::new(ReadLimits {
+        reads: Mutex::new(ReadLimit {
             since: Instant::now(),
             total: 0,
-            ips: HashMap::new(),
         }),
     });
     state
@@ -142,12 +135,7 @@ pub(crate) async fn start(
         .with_state((state.clone(), sharing));
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(async move {
-        if let Err(error) = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        {
+        if let Err(error) = axum::serve(listener, router).await {
             tracing::error!(%error, "snapshot share listener stopped");
         }
     });
@@ -162,13 +150,12 @@ struct Token {
 
 async fn read(
     State((state, sharing)): State<(Arc<AppState>, Arc<Sharing>)>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     request: Request,
 ) -> Response {
     let origin = sharing.viewer.origin().ascii_serialization();
     let admitted = match sharing.reads.lock() {
-        Ok(mut limits) => limits.admit(peer.ip()),
+        Ok(mut limit) => limit.admit(),
         Err(_) => return response(StatusCode::SERVICE_UNAVAILABLE, ""),
     };
     if !admitted {

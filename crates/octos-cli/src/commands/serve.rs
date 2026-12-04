@@ -452,6 +452,7 @@ pub struct ServeCommand {
     pub share_viewer_url: Option<String>,
 
     /// Dedicated loopback HTTP port for the viewer's public read endpoint.
+    /// Configure per-client read limits at the trusted viewer proxy.
     #[arg(long, requires = "share_viewer_url")]
     pub share_read_port: Option<u16>,
 
