@@ -3626,7 +3626,7 @@ impl Tool for SpawnTool {
                 Ok(r) => {
                     // Review A F-004: run declared completion-phase validators
                     // against the child's artifacts before surfacing success.
-                    // Matches `enforce_spawn_task_contract`'s gating for
+                    // Matches the workspace contract's gating for
                     // spawn-only tools and closes the "vacuous pass" hole in
                     // `contract_failure_summary` (which only reads the ledger).
                     let mut output = r.output;
