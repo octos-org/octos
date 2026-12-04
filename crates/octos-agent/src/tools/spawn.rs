@@ -1593,16 +1593,6 @@ impl SpawnTool {
         self
     }
 
-    /// Set an authoritative native-child iteration policy. Zero requires
-    /// unlimited iterations even when a model supplies a finite request;
-    /// a positive value is a ceiling the model cannot raise or disable.
-    /// Overrides the construction-time `OCTOS_SPAWN_MAX_ITERATIONS` setting.
-    /// Token/cost budgets, cancellation, tool policies and permissions are unchanged.
-    pub fn with_host_max_iterations(mut self, limit: u32) -> Self {
-        self.host_max_iterations = Ok(Some(limit));
-        self
-    }
-
     fn effective_worker_config(&self, requested: Option<u32>) -> Result<AgentConfig> {
         let host_limit = self
             .host_max_iterations

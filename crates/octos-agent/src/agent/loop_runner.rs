@@ -271,53 +271,6 @@ fn split_tool_calls(
     tool_calls.chunks(batch_size).collect()
 }
 
-/// M8.5 tier 1 safety helper: collect the set of `tool_call_id`s that are
-/// currently in an unresolved state (i.e. an assistant tool call whose
-/// matching [`MessageRole::Tool`] reply has not landed yet). Those IDs are
-/// passed to the tier-1 prune pass as "protected" so we never drop a tool
-/// result that a pending retry/contract-gate handler still needs.
-///
-/// Works purely off the message list so it also covers contract-gated
-/// artifacts that are referenced by message indices — content-clearing
-/// preserves indices, but full pruning would not, so the prune pass
-/// explicitly skips these.
-fn collect_protected_tool_call_ids(messages: &[Message]) -> Vec<String> {
-    let mut requested: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for msg in messages {
-        match msg.role {
-            MessageRole::Assistant => {
-                if let Some(ref calls) = msg.tool_calls {
-                    for call in calls {
-                        requested.insert(call.id.clone());
-                    }
-                }
-            }
-            MessageRole::Tool => {
-                if let Some(ref id) = msg.tool_call_id {
-                    answered.insert(id.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-    requested.difference(&answered).cloned().collect()
-}
-
-/// M8.5 tier 2 helper: returns a `ChatConfig` with the agent's tier-2
-/// `context_management` payload attached when the active provider is
-/// Anthropic-flavoured.  Returns a clone with the field left as-is in every
-/// other case so non-Anthropic providers never see the Anthropic-only
-/// header.
-fn with_tier2_context_management(config: &ChatConfig, agent: &Agent) -> ChatConfig {
-    let Some(payload) = agent.build_tier2_context_management() else {
-        return config.clone();
-    };
-    let mut out = config.clone();
-    out.context_management = Some(payload);
-    out
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShellRetryRecoveryKind {
     DiffLikeSuccess,
@@ -1488,12 +1441,6 @@ impl Agent {
                             self.save_conversation_episode(summary).await;
                         }
                     }
-                    // Harness M8.5 tier 1: cheap in-place stale/oversized
-                    // tool-result pruning. Runs every iteration (including
-                    // the first so large bootstrap payloads shrink before
-                    // tier 3 considers whether to summarise).
-                    let protected_ids = collect_protected_tool_call_ids(&messages);
-                    self.run_tier1_compaction(&mut messages, &protected_ids, tier1_pass(iteration));
                     // #2135 review P1: a provider that learns its true
                     // context window asynchronously (the local probe) must
                     // resolve BEFORE the trim below reads context_window() —
@@ -1547,13 +1494,7 @@ impl Agent {
                         reflecting: false,
                     });
 
-                    // M8.5 tier 2: optionally decorate the outgoing ChatConfig
-                    // with the Anthropic `context_management` payload so the
-                    // server can clear old tool uses on its side. Non-Anthropic
-                    // providers ignore `context_management` via
-                    // `skip_serializing_if`. Built BEFORE the checkpoint so the
-                    // reflection request derives from the exact action config.
-                    let call_config = with_tier2_context_management(&config, self);
+                    let call_config = config.clone();
 
                     // A convergence threshold is a soft checkpoint, never a
                     // terminal budget. Run one private, tools-disabled LLM
@@ -2927,10 +2868,6 @@ impl Agent {
                         self.save_conversation_episode(summary).await;
                     }
                 }
-                // M8.5 tier 1: also runs in task mode so background workers
-                // benefit from the same cheap shrinkage before their LLM call.
-                let protected_ids = collect_protected_tool_call_ids(&messages);
-                self.run_tier1_compaction(&mut messages, &protected_ids, tier1_pass(iteration));
                 // #2135 re-review P1: task mode (delegated workers, MCP task
                 // runs) sizes its prompt here too — resolve a lazily-probed
                 // window before the trim reads context_window().
@@ -2955,8 +2892,7 @@ impl Agent {
                 );
                 let total_usage = turn.total_usage().clone();
 
-                // M8.5 tier 2: decorate the config with the Anthropic header.
-                let call_config = with_tier2_context_management(&config, self);
+                let call_config = config.clone();
                 let (mut response, _streamed, attributed_cost) = match self
                     .call_llm_with_hooks(
                         &messages,
@@ -4514,18 +4450,6 @@ fn is_useful_shell_output(content: &str) -> bool {
         && !trimmed.is_empty()
         && trimmed != "Exit code: 0"
         && !trimmed.starts_with("(no output)")
-}
-
-/// Tier-1 pass for this iteration (spec kv-cache-friendly-compaction): the
-/// turn's first call may rewrite deep history (stale pruning); later
-/// iterations only clear oversized results near the prefix tail, keeping the
-/// provider prefix cache (KV) valid across the turn's iterations.
-fn tier1_pass(iteration: u32) -> crate::compaction_tiered::Tier1Pass {
-    if iteration == 1 {
-        crate::compaction_tiered::Tier1Pass::Full
-    } else {
-        crate::compaction_tiered::Tier1Pass::OversizedOnly
-    }
 }
 
 fn is_successful_shell_output(content: &str) -> bool {

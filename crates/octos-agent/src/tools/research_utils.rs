@@ -302,33 +302,6 @@ pub fn resolve_research_dir(data_dir: &Path, input: &str) -> Option<PathBuf> {
     None
 }
 
-/// Extract the URL from a source file's YAML frontmatter.
-///
-/// Parses the `---\nurl: <url>\n---` header used by deep_search output files.
-pub fn extract_url_from_frontmatter(content: &str) -> Option<String> {
-    let content = content.trim_start();
-    if !content.starts_with("---") {
-        return None;
-    }
-
-    // Find closing ---
-    let rest = &content[3..];
-    let end = rest.find("---")?;
-    let frontmatter = &rest[..end];
-
-    for line in frontmatter.lines() {
-        let line = line.trim();
-        if let Some(url) = line.strip_prefix("url:") {
-            let url = url.trim();
-            if !url.is_empty() {
-                return Some(url.to_string());
-            }
-        }
-    }
-
-    None
-}
-
 /// Slugify a string for use as a directory name (matches deep_search binary convention).
 pub fn slugify(s: &str) -> String {
     let mut slug = String::with_capacity(s.len());

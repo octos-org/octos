@@ -21,11 +21,8 @@ pub mod bridge;
 pub mod builtin_skills;
 pub mod bundled_app_skills;
 pub mod compaction;
-pub mod compaction_tiered;
 pub mod cost_ledger;
 pub mod dispatch_policy;
-pub mod event_bus;
-pub mod exec_env;
 pub mod file_state_cache;
 pub mod format;
 pub mod harness_errors;
@@ -45,9 +42,6 @@ pub mod profile;
 pub mod progress;
 pub mod prompt_context;
 pub mod prompt_guard;
-pub mod prompt_layer;
-pub mod provider_tools;
-pub mod recorder;
 mod resource_skills;
 pub mod role_template;
 pub mod sandbox;
@@ -110,10 +104,6 @@ pub use approval::{
     ApprovalValidationError, HumanApprovalRules, PendingApproval, PendingApprovalDraft,
     PendingApprovalStore as HumanPendingApprovalStore,
 };
-pub use compaction_tiered::{
-    ApiMicroCompactionConfig, DEFAULT_TIER1_MAX_AGE_TURNS, DEFAULT_TIER1_MAX_SIZE_BYTES_PER_RESULT,
-    FullCompactor, MicroCompactionPolicy, Tier1Report, TieredCompactionRunner,
-};
 pub use cost_ledger::{
     BudgetProjection, BudgetRejectionReason, ContractCostRollup, CostAccountant,
     CostAttributionEvent, CostBudgetPolicy, CostLedger, PersistentCostLedger, project_cost_usd,
@@ -122,8 +112,6 @@ pub use dispatch_policy::{
     DispatchBackendMetadata, DispatchPolicy, DispatchTarget, GateDenial, enforce_dispatch_gates,
     enforce_dispatch_gates_for_backend,
 };
-pub use event_bus::{EventBus, EventSubscriber};
-pub use exec_env::{DockerEnvironment, ExecEnvironment, ExecOutput, LocalEnvironment};
 pub use file_state_cache::{CacheEntry as FileCacheEntry, FileStateCache, FileStateCacheBuilder};
 pub use harness_errors::{HarnessError, HarnessErrorEvent, OCTOS_LOOP_ERROR_TOTAL, RecoveryHint};
 pub use harness_events::{
@@ -150,13 +138,10 @@ pub use policy::{
     ApprovalPolicy, EffectivePermissions, FileAccessMode, FilesystemScope, NetworkPolicy,
     PermissionProfile, PermissionProfileError, RuntimeMode,
 };
-pub use progress::{ConsoleReporter, ProgressEvent, ProgressReporter, SilentReporter};
+pub use progress::{ProgressEvent, ProgressReporter, SilentReporter};
 pub use prompt_context::{
     PromptContextManager, PromptContextPhase, PromptContextReport, PromptContextRequest,
 };
-pub use prompt_layer::PromptLayerBuilder;
-pub use provider_tools::{ProviderToolsets, ToolAdjustment};
-pub use recorder::BlackBoxRecorder;
 pub use role_template::{
     ModelPreference, ROLE_REVIEWER, RoleTemplate, RoleTemplateSummary, UnknownModelPreference,
 };
@@ -168,10 +153,7 @@ pub use snapshot::{
     DEFAULT_SNAPSHOT_KEEP_LAST, SnapshotConfig, SnapshotEditConflict, SnapshotId, SnapshotInfo,
     SnapshotManager,
 };
-pub use steering::{
-    SharedSteerBuffer, SteerBuffer, SteerDrainedCallback, SteeringMessage, SteeringReceiver,
-    SteeringSender,
-};
+pub use steering::{SharedSteerBuffer, SteerBuffer, SteerDrainedCallback};
 pub use subagent_output::{AppendResult, SubAgentOutputRouter};
 pub use subagent_summary::{
     AgentSummaryGenerator, SubAgentSummaryRegistry, SubAgentSummaryWatcher,
