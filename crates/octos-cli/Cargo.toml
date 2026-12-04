@@ -67,6 +67,8 @@ reqwest = { workspace = true }
 url = { workspace = true }
 sha2 = { workspace = true }
 hmac = "0.12"
+async-imap = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 semver = { workspace = true }
 fs2 = { workspace = true }
 cap-primitives = "4.0.3"
@@ -170,7 +172,7 @@ embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda"]
 # handlers and the admin dashboard's Matrix invite UI reference matrix-only
 # types (e.g. `octos_bus::MatrixInviteStore`), so the API cannot compile
 # without it.
-api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:hyper-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "octos-bus/api", "octos-bus/feishu", "octos-bus/wecom-bot", "octos-services/api", "matrix"]
+api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:hyper-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "dep:async-imap", "dep:tokio-rustls", "octos-bus/api", "octos-bus/feishu", "octos-bus/wecom-bot", "octos-services/api", "matrix"]
 # Deterministic AppUI protocol fixtures and evidence capture for explicit test
 # lanes only. Normal production binaries never enable this feature.
 transport-test-fixtures = ["api"]

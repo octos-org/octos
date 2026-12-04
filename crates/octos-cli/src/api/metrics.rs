@@ -260,10 +260,8 @@ fn build_totals(samples: &[ParsedMetricSample]) -> BTreeMap<String, u64> {
             "sub_agent_dispatches".to_string(),
             total_for_metric(samples, "octos_sub_agent_dispatch_total"),
         ),
-        (
-            "swarm_dispatches".to_string(),
-            total_for_metric(samples, "octos_swarm_dispatch_total"),
-        ),
+        // octos-swarm was retired; the key stays so the response shape is unchanged.
+        ("swarm_dispatches".to_string(), 0),
         (
             "cost_attributions".to_string(),
             total_for_metric(samples, "octos_cost_attribution_total"),
@@ -373,14 +371,8 @@ fn build_breakdowns(samples: &[ParsedMetricSample]) -> BTreeMap<String, Vec<Valu
                 &["backend", "outcome"],
             ),
         ),
-        (
-            "swarm_dispatches".to_string(),
-            breakdown(
-                samples,
-                "octos_swarm_dispatch_total",
-                &["topology", "outcome"],
-            ),
-        ),
+        // octos-swarm was retired; the key stays so the response shape is unchanged.
+        ("swarm_dispatches".to_string(), Vec::new()),
         (
             "cost_attributions".to_string(),
             breakdown(
