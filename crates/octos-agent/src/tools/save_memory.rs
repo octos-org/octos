@@ -85,13 +85,9 @@ impl Tool for SaveMemoryTool {
         let slug = to_slug(&input.name);
 
         if !is_valid_slug(&slug) {
-            return Ok(ToolResult {
-                output: format!(
-                    "Invalid entity name: '{slug}'. Use alphanumeric chars and hyphens."
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Invalid entity name: '{slug}'. Use alphanumeric chars and hyphens."
+            )));
         }
 
         // Names reserved for recall_memory's registry load must not become
@@ -100,29 +96,21 @@ impl Tool for SaveMemoryTool {
         if octos_memory::is_reserved_memory_name(&input.name)
             || octos_memory::is_reserved_memory_name(&slug)
         {
-            return Ok(ToolResult {
-                output: format!(
-                    "'{slug}' is reserved (recall_memory uses it for the full registry). \
+            return Ok(ToolResult::fail(format!(
+                "'{slug}' is reserved (recall_memory uses it for the full registry). \
                      Choose a different entity name."
-                ),
-                success: false,
-                ..Default::default()
-            });
+            )));
         }
 
         // Write-time threat gate (#1585): entity pages are loaded into the
         // prompt via recall_memory and the memory-bank index; refuse content
         // that reads as instruction-override / exfiltration.
         if let Some(threat) = octos_memory::guard::first_threat(&input.content) {
-            return Ok(ToolResult {
-                output: format!(
-                    "Memory content rejected by the content guard ({threat}). \
+            return Ok(ToolResult::fail(format!(
+                "Memory content rejected by the content guard ({threat}). \
                      Restate the information as plain facts without \
                      instruction-like or exfiltration phrasing."
-                ),
-                success: false,
-                ..Default::default()
-            });
+            )));
         }
 
         // Read existing content before overwriting, so we can warn about lost info

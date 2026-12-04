@@ -153,21 +153,17 @@ impl Tool for ApplyPatchTool {
         let input: ApplyPatchInput =
             serde_json::from_value(args.clone()).wrap_err("invalid apply_patch input")?;
         if !self.file_access.allows_write() {
-            return Ok(ToolResult {
-                output: "apply_patch is not permitted by read-only filesystem access".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "apply_patch is not permitted by read-only filesystem access",
+            ));
         }
         if let (Some(path), Some(diff)) = (input.path.as_deref(), input.diff.as_deref()) {
             return self.apply_unified_diff(ctx, path, diff).await;
         }
         let Some(patch) = input.patch.as_deref() else {
-            return Ok(ToolResult {
-                output: "apply_patch requires either patch or {path,diff}".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "apply_patch requires either patch or {path,diff}",
+            ));
         };
         self.apply_codex_patch(ctx, patch).await
     }
@@ -192,9 +188,8 @@ impl ApplyPatchTool {
         let ops = match parse_patch_envelope(patch) {
             Ok(ops) => ops,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "Failed to parse patch: {e}\n\nExpected envelope:\n\
+                return Ok(ToolResult::fail(format!(
+                    "Failed to parse patch: {e}\n\nExpected envelope:\n\
                          *** Begin Patch\n\
                          *** Update File: <path>\n\
                          @@ <context marker>\n\
@@ -204,10 +199,7 @@ impl ApplyPatchTool {
                          *** End Patch\n\
                          (other sections: '*** Add File: <path>' with '+' lines, \
                          '*** Delete File: <path>', '*** Move to: <path>' after Update File)"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                )));
             }
         };
 
@@ -216,11 +208,9 @@ impl ApplyPatchTool {
         let plan = match self.plan_sections(ctx, &ops).await {
             Ok(plan) => plan,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("Patch validation failed — {e}. No files were modified."),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Patch validation failed — {e}. No files were modified."
+                )));
             }
         };
 

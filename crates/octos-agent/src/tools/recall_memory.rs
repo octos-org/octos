@@ -224,19 +224,15 @@ impl Tool for RecallMemoryTool {
                 let Some((best, _)) = matches.first().cloned() else {
                     let entities = self.store.list_entities().await.unwrap_or_default();
                     let available: Vec<_> = entities.iter().map(|(n, _)| n.as_str()).collect();
-                    return Ok(ToolResult {
-                        output: format!(
-                            "No memory-bank page matches \"{}\". Available: {}",
-                            q.trim(),
-                            if available.is_empty() {
-                                "(none)".to_string()
-                            } else {
-                                available.join(", ")
-                            }
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "No memory-bank page matches \"{}\". Available: {}",
+                        q.trim(),
+                        if available.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            available.join(", ")
+                        }
+                    )));
                 };
                 if let Some(content) = self.store.read_entity(&best).await? {
                     let mut output = format!("# {best}\n{content}");
@@ -260,11 +256,9 @@ impl Tool for RecallMemoryTool {
                 best
             }
             _ => {
-                return Ok(ToolResult {
-                    output: "recall_memory needs `name` (or \"MEMORY\") or `query`.".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "recall_memory needs `name` (or \"MEMORY\") or `query`.",
+                ));
             }
         };
 
@@ -308,27 +302,19 @@ impl Tool for RecallMemoryTool {
         let slug = to_slug(&name);
 
         match self.store.read_entity(&slug).await? {
-            Some(content) => Ok(ToolResult {
-                output: content,
-                success: true,
-                ..Default::default()
-            }),
+            Some(content) => Ok(ToolResult::ok(content)),
             None => {
                 let entities = self.store.list_entities().await.unwrap_or_default();
                 let available: Vec<_> = entities.iter().map(|(n, _)| n.as_str()).collect();
-                Ok(ToolResult {
-                    output: format!(
-                        "Entity '{}' not found. Available: {}",
-                        slug,
-                        if available.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            available.join(", ")
-                        }
-                    ),
-                    success: false,
-                    ..Default::default()
-                })
+                Ok(ToolResult::fail(format!(
+                    "Entity '{}' not found. Available: {}",
+                    slug,
+                    if available.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        available.join(", ")
+                    }
+                )))
             }
         }
     }
