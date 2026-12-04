@@ -79,6 +79,7 @@ mod minimax_coding;
 mod moonshot;
 mod moonshot_coding;
 mod nvidia;
+mod oasp;
 mod ollama;
 mod openai;
 mod openrouter;
@@ -219,6 +220,7 @@ static ALL: &[ProviderEntry] = &[
     nvidia::ENTRY,
     ollama::ENTRY,
     vllm::ENTRY,
+    oasp::ENTRY,
     local::ENTRY,
 ];
 

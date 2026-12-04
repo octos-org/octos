@@ -54,7 +54,7 @@ pub struct ChatCommand {
     pub base_url: Option<String>,
 
     /// API wire protocol to speak to `--base-url` (overrides config's
-    /// `api_type`): `anthropic`, `openai`, or `responses`. Use this for a
+    /// `api_type`): `anthropic`, `openai`, `responses`, or `oasp`. Use this for a
     /// custom endpoint that speaks a known protocol (e.g. a z.ai/GLM Anthropic
     /// endpoint) instead of overloading `--provider` with a vendor name.
     #[arg(long = "api-type", visible_alias = "api-style")]

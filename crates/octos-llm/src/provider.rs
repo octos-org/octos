@@ -230,6 +230,7 @@ pub enum ApiStyle {
     OpenAiResponses,
     GeminiGenerateContent,
     OpenRouterChatCompletions,
+    Oasp,
 }
 
 impl ApiStyle {
@@ -240,6 +241,7 @@ impl ApiStyle {
             Self::OpenAiResponses => "openai_responses",
             Self::GeminiGenerateContent => "gemini_generate_content",
             Self::OpenRouterChatCompletions => "openrouter_chat_completions",
+            Self::Oasp => "oasp",
         }
     }
 }

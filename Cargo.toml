@@ -7,6 +7,7 @@ members = [
     "crates/octos-diagnostics",
     "crates/octos-research",
     "crates/octos-memory",
+    "crates/oasp-sdk",
     "crates/octos-llm",
     "crates/octos-agent",
     "crates/octos-bus",
@@ -48,6 +49,7 @@ octos-runtime-support = { path = "crates/octos-runtime-support" }
 octos-diagnostics = { path = "crates/octos-diagnostics" }
 octos-research = { path = "crates/octos-research" }
 octos-memory = { path = "crates/octos-memory" }
+oasp-sdk = { path = "crates/oasp-sdk" }
 octos-llm = { path = "crates/octos-llm" }
 octos-agent = { path = "crates/octos-agent" }
 octos-bus = { path = "crates/octos-bus" }

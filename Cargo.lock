@@ -5602,6 +5602,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oasp-sdk"
+version = "2.1.0"
+dependencies = [
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "oauth2"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5981,6 +5996,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "metrics",
+ "oasp-sdk",
  "octos-core",
  "redb",
  "reqwest 0.12.28",

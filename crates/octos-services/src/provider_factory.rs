@@ -131,6 +131,40 @@ fn build_provider(
         return Ok(Arc::new(provider));
     }
 
+    // If api_type is "oasp", speak OASP/1.0-draft over WebSocket or UDS.
+    if api_type == Some("oasp") {
+        let m = model
+            .or_else(|| entry.default_model().map(str::to_string))
+            .unwrap_or_else(|| "default".to_string());
+        let url = base_url
+            .or_else(|| entry.default_base_url.map(str::to_string))
+            .unwrap_or_else(|| "http://127.0.0.1:8000/v1".to_string());
+        let probe_key = api_key.clone();
+        let mut provider = octos_llm::oasp::OaspProvider::from_url(&url, api_key, m)?
+            .with_provider_label(entry.name);
+        if let Some(t) = llm_timeout_secs {
+            provider = provider.with_rpc_timeout(std::time::Duration::from_secs(t));
+        }
+        let http_origin = provider.endpoint().http_origin();
+        let arc: Arc<dyn LlmProvider> = Arc::new(provider);
+        if let Some(origin) = http_origin {
+            let timeout = match (llm_timeout_secs, llm_connect_timeout_secs) {
+                (None, None) => None,
+                (t, c) => Some((
+                    t.unwrap_or(octos_llm::DEFAULT_LLM_TIMEOUT_SECS),
+                    c.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
+                )),
+            };
+            return Ok(octos_llm::LocalContextProbe::new(
+                arc,
+                &format!("{origin}/v1"),
+                probe_key,
+                timeout,
+            ));
+        }
+        return Ok(arc);
+    }
+
     // If api_type is "responses", use OpenAI Responses API directly.
     // This forces the Responses API even for models not auto-detected.
     if api_type == Some("responses") {
@@ -242,6 +276,33 @@ fn create_custom_provider(
             }
             Ok(Arc::new(provider))
         }
-        other => eyre::bail!("unsupported custom api_type '{other}'; use openai or anthropic"),
+        "oasp" => {
+            let mut provider =
+                octos_llm::oasp::OaspProvider::from_url(&base_url, Some(key.clone()), model)?
+                    .with_provider_label("custom");
+            let http_timeout = llm_timeout_secs.map(|t| {
+                (
+                    t,
+                    llm_connect_timeout_secs.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
+                )
+            });
+            if let Some((t, _)) = http_timeout {
+                provider = provider.with_rpc_timeout(std::time::Duration::from_secs(t));
+            }
+            let http_origin = provider.endpoint().http_origin();
+            let arc: Arc<dyn LlmProvider> = Arc::new(provider);
+            if let Some(origin) = http_origin {
+                return Ok(octos_llm::LocalContextProbe::new(
+                    arc,
+                    &format!("{origin}/v1"),
+                    Some(key),
+                    http_timeout,
+                ));
+            }
+            Ok(arc)
+        }
+        other => {
+            eyre::bail!("unsupported custom api_type '{other}'; use openai, anthropic, or oasp")
+        }
     }
 }
