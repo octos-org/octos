@@ -174,11 +174,9 @@ impl WriteFileTool {
             super::args::parse_tool_args(self.name(), &self.input_schema(), args)?;
 
         if !self.file_access.allows_write() {
-            return Ok(ToolResult {
-                output: "write_file is not permitted by read-only filesystem access".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "write_file is not permitted by read-only filesystem access",
+            ));
         }
 
         // Phase 2-C of the SessionScope migration: when the host has
@@ -196,11 +194,7 @@ impl WriteFileTool {
             Some(scope) => match super::resolve_path_for_session_scope_write(scope, &input.path) {
                 Ok(p) => p,
                 Err(reason) => {
-                    return Ok(ToolResult {
-                        output: format!("{reason}: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!("{reason}: {}", input.path)));
                 }
             },
             None => match super::resolve_path_with_scope(
@@ -210,11 +204,10 @@ impl WriteFileTool {
             ) {
                 Ok(p) => p,
                 Err(_) => {
-                    return Ok(ToolResult {
-                        output: format!("Path outside working directory: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Path outside working directory: {}",
+                        input.path
+                    )));
                 }
             },
         };
@@ -222,11 +215,7 @@ impl WriteFileTool {
         // Never let a file tool touch a `.git` directory: its config/hooks
         // decide what the kernel's own git invocations execute.
         if let Err(reason) = super::refuse_git_internal_path(&path) {
-            return Ok(ToolResult {
-                output: reason,
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(reason));
         }
 
         // #1638 (c): armed FAIL-CLOSED overwrite guard. write_file
@@ -410,11 +399,7 @@ impl WriteFileTool {
             let rel = match grant.check_write(&workspace_root, &path, &input.path, self.name()) {
                 Ok(rel) => rel,
                 Err(denied) => {
-                    return Ok(ToolResult {
-                        output: denied,
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(denied));
                 }
             };
             // #2193 R4: an armed, AUTHORIZED over-window overwrite must bind the
@@ -441,30 +426,22 @@ impl WriteFileTool {
                                 super::read_window::forget(session, &path);
                             }
                             let shown_path = octos_core::truncated_utf8(&input.path, 200, "...");
-                            return Ok(ToolResult {
-                                output: format!(
-                                    "{} write_file refused: {} changed on disk between your read \
+                            return Ok(ToolResult::fail(format!(
+                                "{} write_file refused: {} changed on disk between your read \
                                      and this write ({} bytes now), so the overwrite was not \
                                      applied. Re-read it with read_file, then retry.",
-                                    super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
-                                    shown_path,
-                                    found.size,
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
+                                super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
+                                shown_path,
+                                found.size,
+                            )));
                         }
                         Err(e) => {
-                            return Ok(ToolResult {
-                                output: grant.map_confined_error(
-                                    &e,
-                                    &workspace_root,
-                                    &input.path,
-                                    self.name(),
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(grant.map_confined_error(
+                                &e,
+                                &workspace_root,
+                                &input.path,
+                                self.name(),
+                            )));
                         }
                     }
                 }
@@ -477,16 +454,12 @@ impl WriteFileTool {
                     )
                     .await
                     {
-                        return Ok(ToolResult {
-                            output: grant.map_confined_error(
-                                &e,
-                                &workspace_root,
-                                &input.path,
-                                self.name(),
-                            ),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(grant.map_confined_error(
+                            &e,
+                            &workspace_root,
+                            &input.path,
+                            self.name(),
+                        )));
                     }
                 }
             }
@@ -526,18 +499,14 @@ impl WriteFileTool {
                         super::read_window::forget(session, &path);
                     }
                     let shown_path = octos_core::truncated_utf8(&input.path, 200, "...");
-                    return Ok(ToolResult {
-                        output: format!(
-                            "{} write_file refused: {} changed on disk between your read \
+                    return Ok(ToolResult::fail(format!(
+                        "{} write_file refused: {} changed on disk between your read \
                                      and this write ({} bytes now), so the overwrite was not \
                                      applied. Re-read it with read_file, then retry.",
-                            super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
-                            shown_path,
-                            found.size,
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                        super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
+                        shown_path,
+                        found.size,
+                    )));
                 }
                 Err(e) => return Ok(super::file_io_error(e, &input.path)),
             }

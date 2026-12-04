@@ -44,11 +44,7 @@ impl PeerListTool {
 }
 
 fn failure(output: impl Into<String>) -> ToolResult {
-    ToolResult {
-        output: output.into(),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(output)
 }
 
 #[async_trait]
@@ -87,11 +83,7 @@ impl Tool for PeerListTool {
     async fn execute(&self, _args: &Value) -> Result<ToolResult> {
         // No arguments: `peer_list` always lists every peer the caller has.
         match (self.list)() {
-            Ok(text) => Ok(ToolResult {
-                output: text,
-                success: true,
-                ..Default::default()
-            }),
+            Ok(text) => Ok(ToolResult::ok(text)),
             Err(err) => Ok(failure(err)),
         }
     }

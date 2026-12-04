@@ -123,14 +123,10 @@ impl Tool for ManageSkillsTool {
                     action = %input.action,
                     "skill mutation requires approval — denied (no interactive approval available)"
                 );
-                return Ok(ToolResult {
-                    output: format!(
-                        "Skill {} requires interactive approval and was denied: no interactive approval channel is available. The user can run `octos skills {}` themselves instead.",
-                        input.action, input.action
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Skill {} requires interactive approval and was denied: no interactive approval channel is available. The user can run `octos skills {}` themselves instead.",
+                    input.action, input.action
+                )));
             };
             let tool_id = TOOL_CTX
                 .try_with(|inner| inner.tool_id.clone())
@@ -159,14 +155,10 @@ impl Tool for ManageSkillsTool {
                 .await;
             if matches!(decision, ToolApprovalDecision::Deny) {
                 tracing::warn!(action = %input.action, "skill mutation denied by interactive approval");
-                return Ok(ToolResult {
-                    output: format!(
-                        "Skill {} was denied by interactive approval. Do not retry without the user asking again.",
-                        input.action
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Skill {} was denied by interactive approval. Do not retry without the user asking again.",
+                    input.action
+                )));
             }
         }
 
@@ -210,11 +202,9 @@ impl Tool for ManageSkillsTool {
                     }
                 }
                 if force_input.repo.is_none() {
-                    return Ok(ToolResult {
-                        output: "repo or name required for update. Use name of an installed skill (reads .source for repo).".into(),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(
+                        "repo or name required for update. Use name of an installed skill (reads .source for repo).",
+                    ));
                 }
 
                 // Pre-clone version check: compare local vs registry
@@ -231,11 +221,9 @@ impl Tool for ManageSkillsTool {
                         );
                         if let Some(ref rv) = registry_ver {
                             if !version_newer(rv, lv) {
-                                return Ok(ToolResult {
-                                    output: format!("'{name}' is up to date (v{lv})"),
-                                    success: true,
-                                    ..Default::default()
-                                });
+                                return Ok(ToolResult::ok(format!(
+                                    "'{name}' is up to date (v{lv})"
+                                )));
                             }
                         }
                     }
@@ -243,13 +231,9 @@ impl Tool for ManageSkillsTool {
 
                 do_install(&skills_dir, &force_input, &abort_for_thread)
             }
-            other => Ok(ToolResult {
-                output: format!(
-                    "Unknown action: {other}. Use list, install, update, remove, or search."
-                ),
-                success: false,
-                ..Default::default()
-            }),
+            other => Ok(ToolResult::fail(format!(
+                "Unknown action: {other}. Use list, install, update, remove, or search."
+            ))),
         });
 
         // R-16: bound the whole mutation (clone + npm/cargo + copies) and
@@ -258,14 +242,10 @@ impl Tool for ManageSkillsTool {
         let result = match tokio::time::timeout(SKILL_MUTATION_TIMEOUT, mutation).await {
             Ok(joined) => joined.map_err(|e| eyre::eyre!("task join error: {e}"))??,
             Err(_elapsed) => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "Skill operation timed out after {}s; the running subprocess was killed.",
-                        SKILL_MUTATION_TIMEOUT.as_secs()
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Skill operation timed out after {}s; the running subprocess was killed.",
+                    SKILL_MUTATION_TIMEOUT.as_secs()
+                )));
             }
         };
 
@@ -277,11 +257,7 @@ fn do_list(skills_dir: &std::path::Path) -> Result<ToolResult> {
     // Re-use the public API from octos-cli's skills command
     // But since we can't depend on octos-cli from octos-agent, do it inline
     if !skills_dir.exists() {
-        return Ok(ToolResult {
-            output: "No skills installed.".into(),
-            success: true,
-            ..Default::default()
-        });
+        return Ok(ToolResult::ok("No skills installed."));
     }
 
     let mut entries: Vec<_> = std::fs::read_dir(skills_dir)?
@@ -291,11 +267,7 @@ fn do_list(skills_dir: &std::path::Path) -> Result<ToolResult> {
     entries.sort_by_key(|e| e.file_name());
 
     if entries.is_empty() {
-        return Ok(ToolResult {
-            output: "No skills installed.".into(),
-            success: true,
-            ..Default::default()
-        });
+        return Ok(ToolResult::ok("No skills installed."));
     }
 
     let mut lines = Vec::new();
@@ -324,15 +296,11 @@ fn do_list(skills_dir: &std::path::Path) -> Result<ToolResult> {
         lines.push(info_parts.join("  "));
     }
 
-    Ok(ToolResult {
-        output: format!(
-            "Installed skills ({}):\n{}",
-            entries.len(),
-            lines.join("\n")
-        ),
-        success: true,
-        ..Default::default()
-    })
+    Ok(ToolResult::ok(format!(
+        "Installed skills ({}):\n{}",
+        entries.len(),
+        lines.join("\n")
+    )))
 }
 
 #[derive(Debug)]
@@ -476,12 +444,9 @@ fn do_install(
     let repo = match input.repo.as_deref() {
         Some(r) => r,
         None => {
-            return Ok(ToolResult {
-                output: "repo is required for install (e.g. user/repo or user/repo/skill-name)"
-                    .into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "repo is required for install (e.g. user/repo or user/repo/skill-name)",
+            ));
         }
     };
     let branch = input.branch.as_deref().unwrap_or("main");
@@ -521,11 +486,9 @@ fn do_install(
     })?;
 
     if !status.success() {
-        return Ok(ToolResult {
-            output: format!("git clone failed for {clone_url} (branch: {branch})"),
-            success: false,
-            ..Default::default()
-        });
+        return Ok(ToolResult::fail(format!(
+            "git clone failed for {clone_url} (branch: {branch})"
+        )));
     }
 
     // Clone succeeded but the cancel may have fired since: no copy may
@@ -545,22 +508,16 @@ fn do_install(
         let src_canonical = src.canonicalize()?;
         let clone_canonical = clone_dir.canonicalize()?;
         if !src_canonical.starts_with(&clone_canonical) {
-            return Ok(ToolResult {
-                output: format!("Subdirectory '{sub}' escapes the cloned repository"),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Subdirectory '{sub}' escapes the cloned repository"
+            )));
         }
         let src = src_canonical;
         if !src.is_dir() {
-            return Ok(ToolResult {
-                output: format!(
-                    "Subdirectory '{sub}' not found in {}/{}",
-                    spec.owner, spec.repository
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Subdirectory '{sub}' not found in {}/{}",
+                spec.owner, spec.repository
+            )));
         }
         let name = spec.install_name.clone();
         let dest = skills_dir.join(&name);
@@ -678,22 +635,14 @@ fn do_install(
         output.push_str("No skills found in repository.\n");
     }
 
-    Ok(ToolResult {
-        output: output.trim().to_string(),
-        success: true,
-        ..Default::default()
-    })
+    Ok(ToolResult::ok(output.trim().to_string()))
 }
 
 fn do_remove(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult> {
     let name = match input.name.as_deref() {
         Some(n) => n,
         None => {
-            return Ok(ToolResult {
-                output: "name is required for remove".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("name is required for remove"));
         }
     };
 
@@ -704,28 +653,16 @@ fn do_remove(skills_dir: &std::path::Path, input: &Input) -> Result<ToolResult> 
         || name == "."
         || name.contains('\0')
     {
-        return Ok(ToolResult {
-            output: format!("Invalid skill name: {name}"),
-            success: false,
-            ..Default::default()
-        });
+        return Ok(ToolResult::fail(format!("Invalid skill name: {name}")));
     }
 
     let dest = skills_dir.join(name);
     if !dest.exists() {
-        return Ok(ToolResult {
-            output: format!("Skill '{name}' not found"),
-            success: false,
-            ..Default::default()
-        });
+        return Ok(ToolResult::fail(format!("Skill '{name}' not found")));
     }
 
     crate::plugins::source_runtime::clear_for_installed_tree(&dest)?;
-    Ok(ToolResult {
-        output: format!("Removed skill '{name}'"),
-        success: true,
-        ..Default::default()
-    })
+    Ok(ToolResult::ok(format!("Removed skill '{name}'")))
 }
 
 fn do_search(input: &Input) -> Result<ToolResult> {
@@ -774,11 +711,7 @@ fn do_search(input: &Input) -> Result<ToolResult> {
         } else {
             "Registry is empty.".into()
         };
-        return Ok(ToolResult {
-            output: msg,
-            success: true,
-            ..Default::default()
-        });
+        return Ok(ToolResult::ok(msg));
     }
 
     let mut lines = Vec::new();
@@ -811,15 +744,11 @@ fn do_search(input: &Input) -> Result<ToolResult> {
         lines.push(block);
     }
 
-    Ok(ToolResult {
-        output: format!(
-            "Available packages ({}):\n{}",
-            filtered.len(),
-            lines.join("\n\n")
-        ),
-        success: true,
-        ..Default::default()
-    })
+    Ok(ToolResult::ok(format!(
+        "Available packages ({}):\n{}",
+        filtered.len(),
+        lines.join("\n\n")
+    )))
 }
 
 /// Fetch the registry version for a repo (e.g. "mofa-org/mofa-skills") or skill name.
