@@ -5603,13 +5603,13 @@ dependencies = [
 
 [[package]]
 name = "oasp-sdk"
-version = "2.1.0"
+version = "0.1.0"
+source = "git+https://github.com/OminiX-ai/oasp-sdk-rs.git?tag=v0.1.0#9324d8340cffd0cc1b971487db69647e9bb674dd"
 dependencies = [
  "futures",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tokio-tungstenite 0.26.2",
  "tracing",
