@@ -624,6 +624,17 @@ pub enum PatchField<T> {
     Value(T),
 }
 
+impl<T> PatchField<T> {
+    /// `Absent` leaves `slot` alone, `Clear` empties it, `Value` replaces it.
+    fn apply_to(self, slot: &mut Option<T>) {
+        match self {
+            PatchField::Absent => {}
+            PatchField::Clear => *slot = None,
+            PatchField::Value(value) => *slot = Some(value),
+        }
+    }
+}
+
 impl<'de, T> Deserialize<'de> for PatchField<T>
 where
     T: Deserialize<'de>,
@@ -937,62 +948,22 @@ impl ProfileConfig {
     }
 
     pub fn apply_patch(&mut self, patch: ProfileConfigPatch) {
-        match patch.llm {
-            PatchField::Absent => {}
-            PatchField::Clear => self.llm = None,
-            PatchField::Value(llm) => self.llm = Some(llm),
-        }
-        match patch.review {
-            PatchField::Absent => {}
-            PatchField::Clear => self.review = None,
-            PatchField::Value(review) => self.review = Some(review),
-        }
-        match patch.search {
-            PatchField::Absent => {}
-            PatchField::Clear => self.search = None,
-            PatchField::Value(search) => self.search = Some(search),
-        }
-        match patch.deep_crawl {
-            PatchField::Absent => {}
-            PatchField::Clear => self.deep_crawl = None,
-            PatchField::Value(deep_crawl) => self.deep_crawl = Some(deep_crawl),
-        }
-        match patch.apps {
-            PatchField::Absent => {}
-            PatchField::Clear => self.apps = None,
-            PatchField::Value(apps) => self.apps = Some(apps),
-        }
-        match patch.home {
-            PatchField::Absent => {}
-            PatchField::Clear => self.home = None,
-            PatchField::Value(home) => self.home = Some(home),
-        }
-        match patch.robot {
-            PatchField::Absent => {}
-            PatchField::Clear => self.robot = None,
-            PatchField::Value(robot) => self.robot = Some(robot),
-        }
+        patch.llm.apply_to(&mut self.llm);
+        patch.review.apply_to(&mut self.review);
+        patch.search.apply_to(&mut self.search);
+        patch.deep_crawl.apply_to(&mut self.deep_crawl);
+        patch.apps.apply_to(&mut self.apps);
+        patch.home.apply_to(&mut self.home);
+        patch.robot.apply_to(&mut self.robot);
         if let Some(channels) = patch.channels {
             self.channels = channels;
         }
         if let Some(gateway) = patch.gateway {
             gateway.apply_to(&mut self.gateway);
         }
-        match patch.email {
-            PatchField::Absent => {}
-            PatchField::Clear => self.email = None,
-            PatchField::Value(email) => self.email = Some(email),
-        }
-        match patch.smart_home {
-            PatchField::Absent => {}
-            PatchField::Clear => self.smart_home = None,
-            PatchField::Value(smart_home) => self.smart_home = Some(smart_home),
-        }
-        match patch.asr_language {
-            PatchField::Absent => {}
-            PatchField::Clear => self.asr_language = None,
-            PatchField::Value(asr_language) => self.asr_language = Some(asr_language),
-        }
+        patch.email.apply_to(&mut self.email);
+        patch.smart_home.apply_to(&mut self.smart_home);
+        patch.asr_language.apply_to(&mut self.asr_language);
         if let Some(env_vars) = patch.env_vars {
             self.env_vars = env_vars;
         }
@@ -1005,34 +976,14 @@ impl ProfileConfig {
         if let Some(sandbox) = patch.sandbox {
             self.sandbox = sandbox;
         }
-        match patch.adaptive_routing {
-            PatchField::Absent => {}
-            PatchField::Clear => self.adaptive_routing = None,
-            PatchField::Value(adaptive_routing) => self.adaptive_routing = Some(adaptive_routing),
-        }
-        match patch.cost_budget {
-            PatchField::Absent => {}
-            PatchField::Clear => self.cost_budget = None,
-            PatchField::Value(cost_budget) => self.cost_budget = Some(cost_budget),
-        }
-        match patch.content_routing {
-            PatchField::Absent => {}
-            PatchField::Clear => self.content_routing = None,
-            PatchField::Value(content_routing) => self.content_routing = Some(content_routing),
-        }
-        match patch.credential_pool {
-            PatchField::Absent => {}
-            PatchField::Clear => self.credential_pool = None,
-            PatchField::Value(credential_pool) => self.credential_pool = Some(credential_pool),
-        }
+        patch.adaptive_routing.apply_to(&mut self.adaptive_routing);
+        patch.cost_budget.apply_to(&mut self.cost_budget);
+        patch.content_routing.apply_to(&mut self.content_routing);
+        patch.credential_pool.apply_to(&mut self.credential_pool);
         if let Some(plugins) = patch.plugins {
             self.plugins = plugins;
         }
-        match patch.lane_routing {
-            PatchField::Absent => {}
-            PatchField::Clear => self.lane_routing = None,
-            PatchField::Value(lane_routing) => self.lane_routing = Some(lane_routing),
-        }
+        patch.lane_routing.apply_to(&mut self.lane_routing);
 
         self.normalize_llm_contract();
     }
@@ -1069,56 +1020,18 @@ impl ProfileConfig {
 
 impl GatewaySettingsPatch {
     fn apply_to(self, gateway: &mut GatewaySettings) {
-        match self.max_history {
-            PatchField::Absent => {}
-            PatchField::Clear => gateway.max_history = None,
-            PatchField::Value(max_history) => gateway.max_history = Some(max_history),
-        }
-        match self.max_iterations {
-            PatchField::Absent => {}
-            PatchField::Clear => gateway.max_iterations = None,
-            PatchField::Value(max_iterations) => gateway.max_iterations = Some(max_iterations),
-        }
-        match self.system_prompt {
-            PatchField::Absent => {}
-            PatchField::Clear => gateway.system_prompt = None,
-            PatchField::Value(system_prompt) => gateway.system_prompt = Some(system_prompt),
-        }
-        match self.max_concurrent_sessions {
-            PatchField::Absent => {}
-            PatchField::Clear => gateway.max_concurrent_sessions = None,
-            PatchField::Value(max_concurrent_sessions) => {
-                gateway.max_concurrent_sessions = Some(max_concurrent_sessions);
-            }
-        }
-        match self.browser_timeout_secs {
-            PatchField::Absent => {}
-            PatchField::Clear => gateway.browser_timeout_secs = None,
-            PatchField::Value(browser_timeout_secs) => {
-                gateway.browser_timeout_secs = Some(browser_timeout_secs);
-            }
-        }
-        match self.max_output_tokens {
-            PatchField::Absent => {}
-            PatchField::Clear => gateway.max_output_tokens = None,
-            PatchField::Value(max_output_tokens) => {
-                gateway.max_output_tokens = Some(max_output_tokens);
-            }
-        }
-        match self.watchdog_enabled {
-            PatchField::Absent => {}
-            PatchField::Clear => gateway.watchdog_enabled = None,
-            PatchField::Value(watchdog_enabled) => {
-                gateway.watchdog_enabled = Some(watchdog_enabled);
-            }
-        }
-        match self.alerts_enabled {
-            PatchField::Absent => {}
-            PatchField::Clear => gateway.alerts_enabled = None,
-            PatchField::Value(alerts_enabled) => {
-                gateway.alerts_enabled = Some(alerts_enabled);
-            }
-        }
+        self.max_history.apply_to(&mut gateway.max_history);
+        self.max_iterations.apply_to(&mut gateway.max_iterations);
+        self.system_prompt.apply_to(&mut gateway.system_prompt);
+        self.max_concurrent_sessions
+            .apply_to(&mut gateway.max_concurrent_sessions);
+        self.browser_timeout_secs
+            .apply_to(&mut gateway.browser_timeout_secs);
+        self.max_output_tokens
+            .apply_to(&mut gateway.max_output_tokens);
+        self.watchdog_enabled
+            .apply_to(&mut gateway.watchdog_enabled);
+        self.alerts_enabled.apply_to(&mut gateway.alerts_enabled);
     }
 }
 
@@ -3031,71 +2944,41 @@ pub fn diff_profiles(old: &UserProfile, new: &UserProfile) -> ProfileChange {
         restart_fields.push("parent_id".into());
     }
 
-    if oc.llm != nc.llm {
-        restart_fields.push("llm".into());
+    macro_rules! restart_on_change {
+        ($($field:ident),* $(,)?) => {
+            $(if oc.$field != nc.$field {
+                restart_fields.push(stringify!($field).into());
+            })*
+        };
     }
-    if oc.review != nc.review {
-        restart_fields.push("review".into());
-    }
-    if oc.search != nc.search {
-        restart_fields.push("search".into());
-    }
-    if oc.deep_crawl != nc.deep_crawl {
-        restart_fields.push("deep_crawl".into());
-    }
-    if oc.apps != nc.apps {
-        restart_fields.push("apps".into());
-    }
-    if oc.robot != nc.robot {
-        restart_fields.push("robot".into());
-    }
-    if oc.channels != nc.channels {
-        restart_fields.push("channels".into());
-    }
-    if oc.env_vars != nc.env_vars {
-        restart_fields.push("env_vars".into());
-    }
-    if oc.email != nc.email {
-        restart_fields.push("email".into());
-    }
-    if oc.hooks != nc.hooks {
-        restart_fields.push("hooks".into());
-    }
-    if oc.admin_mode != nc.admin_mode {
-        restart_fields.push("admin_mode".into());
-    }
-    if oc.sandbox != nc.sandbox {
-        restart_fields.push("sandbox".into());
-    }
-    if oc.adaptive_routing != nc.adaptive_routing {
-        restart_fields.push("adaptive_routing".into());
-    }
-    if oc.cost_budget != nc.cost_budget {
-        restart_fields.push("cost_budget".into());
-    }
-    if oc.content_routing != nc.content_routing {
-        restart_fields.push("content_routing".into());
-    }
-    if oc.credential_pool != nc.credential_pool {
-        restart_fields.push("credential_pool".into());
-    }
-    // Section B (codex review round-6): plugin loader policy changes
-    // (e.g. flipping `plugins.require_signed`) only take effect during
-    // bootstrap, so a toggle must trigger a gateway restart to flush
-    // the stale plugin registry and apply the new gate.
-    if oc.plugins != nc.plugins {
-        restart_fields.push("plugins".into());
-    }
-    if oc.lane_routing != nc.lane_routing {
-        restart_fields.push("lane_routing".into());
-    }
-    // #2217: tool_policy is applied to the tool registry only at bootstrap
-    // (`apply_policy` in gateway setup), so a policy-only edit must trigger
-    // a restart — otherwise the running gateway keeps enforcing the stale
-    // allow/deny list indefinitely, with no signal.
-    if oc.tool_policy != nc.tool_policy {
-        restart_fields.push("tool_policy".into());
-    }
+    // `plugins` (Section B, codex review round-6): loader policy such as
+    // `plugins.require_signed` only takes effect during bootstrap, so a
+    // toggle must restart the gateway to flush the stale plugin registry.
+    // `tool_policy` (#2217) is applied to the tool registry only at
+    // bootstrap (`apply_policy` in gateway setup), so a policy-only edit
+    // must restart too — otherwise the running gateway keeps enforcing the
+    // stale allow/deny list with no signal.
+    restart_on_change!(
+        llm,
+        review,
+        search,
+        deep_crawl,
+        apps,
+        robot,
+        channels,
+        env_vars,
+        email,
+        hooks,
+        admin_mode,
+        sandbox,
+        adaptive_routing,
+        cost_budget,
+        content_routing,
+        credential_pool,
+        plugins,
+        lane_routing,
+        tool_policy,
+    );
 
     if !restart_fields.is_empty() {
         return ProfileChange::RestartRequired(restart_fields);
