@@ -43,7 +43,6 @@ use crate::file_state_cache::FileStateCache;
 use crate::hooks::{HookContext, HookExecutor};
 use crate::progress::{ProgressReporter, SilentReporter};
 use crate::prompt_context::PromptContextManager;
-use crate::session::{SessionLimits, SessionUsage};
 use crate::tools::ToolRegistry;
 use verifier::AgentVerifierConfig;
 
@@ -488,10 +487,6 @@ pub struct Agent {
     /// by a terminal error so the loop cannot keep emitting identical noise.
     pub(super) loop_detected_recently: Arc<AtomicBool>,
     interactive_failure_budget: bool,
-    /// Optional per-session runtime limits for tool rounds and per-tool calls.
-    pub(super) session_limits: Option<SessionLimits>,
-    /// Mutable usage tracked against `session_limits`.
-    pub(super) session_usage: std::sync::Mutex<SessionUsage>,
     /// Optional realtime controller (heartbeat + sensor context injector) for
     /// robotics operators. Absent by default -- the agent loop behaves exactly
     /// as before when this is `None`.
@@ -549,11 +544,6 @@ pub struct Agent {
     /// it on terminal completion. `None` keeps pre-M8.7 behaviour.
     pub(super) subagent_summary_generator:
         Option<Arc<crate::subagent_summary::AgentSummaryGenerator>>,
-    /// M8 parity (W1.A4): optional shared cost accountant. When set,
-    /// the agent threads it onto every `ToolContext` so background
-    /// sub-agents (pipeline workers, spawn children) reserve and commit
-    /// against the same ledger as the parent session.
-    pub(super) cost_accountant: Option<Arc<crate::cost_ledger::CostAccountant>>,
     /// Session-cumulative usage base shared with the owning session
     /// actor. The actor seeds it from the persistent usage ledger and
     /// folds each completed run back in (priced at the model that ran
@@ -723,8 +713,6 @@ impl Agent {
             shutdown: Arc::new(AtomicBool::new(false)),
             turn_cancel: tokio_util::sync::CancellationToken::new(),
             loop_detected_recently: Arc::new(AtomicBool::new(false)),
-            session_limits: None,
-            session_usage: std::sync::Mutex::new(SessionUsage::default()),
             realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
@@ -737,7 +725,6 @@ impl Agent {
             tiered_compaction: None,
             subagent_output_router: None,
             subagent_summary_generator: None,
-            cost_accountant: None,
             session_usage_base: None,
             parent_session_key: None,
             prompt_cache_epoch_id: None,
@@ -813,8 +800,6 @@ impl Agent {
             shutdown: Arc::new(AtomicBool::new(false)),
             turn_cancel: tokio_util::sync::CancellationToken::new(),
             loop_detected_recently: Arc::new(AtomicBool::new(false)),
-            session_limits: None,
-            session_usage: std::sync::Mutex::new(SessionUsage::default()),
             realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
@@ -827,7 +812,6 @@ impl Agent {
             tiered_compaction: None,
             subagent_output_router: None,
             subagent_summary_generator: None,
-            cost_accountant: None,
             session_usage_base: None,
             parent_session_key: None,
             prompt_cache_epoch_id: None,
