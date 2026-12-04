@@ -16,7 +16,12 @@ use tracing::info;
 
 use crate::config::Config;
 
-/// Tool for listing available models and switching at runtime.
+/// Tool for listing operator-configured models and switching between them at runtime.
+///
+/// Switches are strictly restricted to pre-configured routes in `Config`
+/// (primary, `fallback_models`, and `sub_providers`) and remain session-ephemeral
+/// in memory — an LLM tool call never supplies `base_url`/`api_key_env` and never
+/// mutates `profile.json` on disk.
 pub struct SwitchModelTool {
     swappable: Arc<SwappableProvider>,
     /// The original provider at gateway start — always used as the fallback
@@ -24,14 +29,22 @@ pub struct SwitchModelTool {
     /// nesting `Chain[new, Chain[prev, Chain[...]]]`.
     original_provider: Arc<dyn LlmProvider>,
     config: Config,
-    profile_path: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct ConfiguredModelRoute {
+    provider: String,
+    model: String,
+    base_url: Option<String>,
+    api_key_env: Option<String>,
+    api_type: Option<String>,
 }
 
 impl SwitchModelTool {
     pub fn new(
         swappable: Arc<SwappableProvider>,
         config: Config,
-        profile_path: Option<PathBuf>,
+        _profile_path: Option<PathBuf>,
     ) -> Self {
         // Capture the current provider as the permanent fallback.
         let original_provider = swappable.current();
@@ -39,22 +52,81 @@ impl SwitchModelTool {
             swappable,
             original_provider,
             config,
-            profile_path,
         }
+    }
+
+    fn allowed_routes(&self) -> Vec<ConfiguredModelRoute> {
+        let mut routes = Vec::new();
+        let mut push_unique = |route: ConfiguredModelRoute| {
+            let duplicate = routes.iter().any(|existing: &ConfiguredModelRoute| {
+                existing.provider.eq_ignore_ascii_case(&route.provider)
+                    && existing.model.eq_ignore_ascii_case(&route.model)
+            });
+            if !duplicate {
+                routes.push(route);
+            }
+        };
+
+        if let Some(primary_provider) = self.config.provider.as_deref() {
+            let primary_model = self.config.model.clone().or_else(|| {
+                octos_llm::registry::lookup(primary_provider)
+                    .and_then(|entry| entry.default_model().map(str::to_owned))
+            });
+            if let Some(model) = primary_model {
+                push_unique(ConfiguredModelRoute {
+                    provider: primary_provider.to_string(),
+                    model,
+                    base_url: self.config.base_url.clone(),
+                    api_key_env: self.config.api_key_env.clone(),
+                    api_type: self.config.api_type.clone(),
+                });
+            }
+        }
+
+        for fb in &self.config.fallback_models {
+            let model = fb.model.clone().or_else(|| {
+                octos_llm::registry::lookup(&fb.provider)
+                    .and_then(|entry| entry.default_model().map(str::to_owned))
+            });
+            if let Some(model) = model {
+                push_unique(ConfiguredModelRoute {
+                    provider: fb.provider.clone(),
+                    model,
+                    base_url: fb.base_url.clone(),
+                    api_key_env: fb.api_key_env.clone(),
+                    api_type: fb.api_type.clone(),
+                });
+            }
+        }
+
+        for sub in &self.config.sub_providers {
+            let model = sub.model.clone().or_else(|| {
+                octos_llm::registry::lookup(&sub.provider)
+                    .and_then(|entry| entry.default_model().map(str::to_owned))
+            });
+            if let Some(model) = model {
+                push_unique(ConfiguredModelRoute {
+                    provider: sub.provider.clone(),
+                    model,
+                    base_url: sub.base_url.clone(),
+                    api_key_env: sub.api_key_env.clone(),
+                    api_type: None,
+                });
+            }
+        }
+
+        routes
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Input {
     action: String,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     provider: Option<String>,
-    #[serde(default)]
-    base_url: Option<String>,
-    #[serde(default)]
-    api_key_env: Option<String>,
 }
 
 #[async_trait]
@@ -64,11 +136,10 @@ impl Tool for SwitchModelTool {
     }
 
     fn description(&self) -> &str {
-        "Check and switch LLM models. ALWAYS call this tool with action='list' when the user asks \
-         what models are available — never guess from general knowledge. \
-         Use action='list' to show the current model, configured fallbacks, and all \
-         available providers with API key status. \
-         Use action='switch' with a model name to change the active model at runtime."
+        "Check and switch between operator-configured LLM models. ALWAYS call this tool with \
+         action='list' when the user asks what models are available — never guess from general \
+         knowledge. Use action='list' to show the current model and configured switchable models. \
+         Use action='switch' with a configured model name to change the active model for this runtime."
     }
 
     fn tags(&self) -> &[&str] {
@@ -78,27 +149,20 @@ impl Tool for SwitchModelTool {
     fn input_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
+            "additionalProperties": false,
             "properties": {
                 "action": {
                     "type": "string",
                     "enum": ["list", "switch"],
-                    "description": "Action: 'list' to show available providers, 'switch' to change model"
+                    "description": "Action: 'list' to show configured models, 'switch' to change to a configured model"
                 },
                 "model": {
                     "type": "string",
-                    "description": "Model name to switch to (e.g. 'deepseek-chat', 'gpt-4o', 'kimi-2.5'). Required for 'switch' action."
+                    "description": "Configured model name to switch to. Required for 'switch' action."
                 },
                 "provider": {
                     "type": "string",
-                    "description": "Provider name. Auto-detected from model name if omitted."
-                },
-                "base_url": {
-                    "type": "string",
-                    "description": "Custom API base URL (for self-hosted providers)."
-                },
-                "api_key_env": {
-                    "type": "string",
-                    "description": "Environment variable name for API key (e.g. 'OPENAI_API_KEY')."
+                    "description": "Optional provider name to disambiguate configured models."
                 }
             },
             "required": ["action"]
@@ -106,8 +170,16 @@ impl Tool for SwitchModelTool {
     }
 
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: Input = serde_json::from_value(args.clone())
-            .map_err(|e| eyre::eyre!("invalid arguments: {e}"))?;
+        let input: Input = match serde_json::from_value(args.clone()) {
+            Ok(input) => input,
+            Err(e) => {
+                return Ok(ToolResult {
+                    output: format!("Invalid arguments: {e}"),
+                    success: false,
+                    ..Default::default()
+                });
+            }
+        };
 
         match input.action.as_str() {
             "list" => self.handle_list(),
@@ -124,19 +196,28 @@ impl Tool for SwitchModelTool {
 impl SwitchModelTool {
     fn handle_list(&self) -> Result<ToolResult> {
         let (current_provider, current_model) = self.swappable.provider_info();
+        let routes = self.allowed_routes();
 
         let mut lines = Vec::new();
         lines.push("## Active Configuration".to_string());
         lines.push(String::new());
         lines.push(format!("Primary model: {current_provider}/{current_model}"));
 
-        // Configured fallback models (actually available for this profile)
-        if !self.config.fallback_models.is_empty() {
-            lines.push(String::new());
-            lines.push("Fallback models (auto-routed on failure):".to_string());
-            for fb in &self.config.fallback_models {
-                let model = fb.model.as_deref().unwrap_or("default");
-                let key_status = if let Some(ref env_var) = fb.api_key_env {
+        lines.push(String::new());
+        lines.push("## Configured Switchable Models".to_string());
+        lines.push(String::new());
+        if routes.is_empty() {
+            lines.push("  (no configured models)".to_string());
+        } else {
+            for route in &routes {
+                let entry = octos_llm::registry::lookup(&route.provider);
+                let effective_env = route
+                    .api_key_env
+                    .as_deref()
+                    .or_else(|| entry.and_then(|e| e.api_key_env));
+                let key_status = if entry.is_some_and(|e| !e.requires_api_key) {
+                    "no key needed"
+                } else if let Some(env_var) = effective_env {
                     if std::env::var(env_var).is_ok() {
                         "ready"
                     } else {
@@ -145,31 +226,11 @@ impl SwitchModelTool {
                 } else {
                     "ready"
                 };
-                lines.push(format!("  - {}/{} [{}]", fb.provider, model, key_status));
+                lines.push(format!(
+                    "  - {}/{} [{}]",
+                    route.provider, route.model, key_status
+                ));
             }
-        }
-
-        // Other providers that could be switched to
-        lines.push(String::new());
-        lines.push("## Other Providers (can switch to)".to_string());
-        lines.push(String::new());
-        for entry in octos_llm::registry::all_entries() {
-            let key_status = if let Some(env_var) = entry.api_key_env {
-                if std::env::var(env_var).is_ok() {
-                    "ready"
-                } else {
-                    "no API key"
-                }
-            } else {
-                "no key needed"
-            };
-
-            let default = entry
-                .default_model()
-                .map(|m| format!(" (default: {m})"))
-                .unwrap_or_default();
-
-            lines.push(format!("  - {}{} [{}]", entry.name, default, key_status));
         }
 
         Ok(ToolResult {
@@ -180,9 +241,9 @@ impl SwitchModelTool {
     }
 
     async fn handle_switch(&self, input: Input) -> ToolResult {
-        let model_name = match input.model {
-            Some(m) => m,
-            None => {
+        let model_name = match input.model.map(|m| m.trim().to_string()) {
+            Some(m) if !m.is_empty() => m,
+            _ => {
                 return ToolResult {
                     output: "Error: 'model' is required for switch action.".to_string(),
                     success: false,
@@ -191,32 +252,37 @@ impl SwitchModelTool {
             }
         };
 
-        // Detect provider from model name if not explicitly given
-        let provider_name = match input
+        let routes = self.allowed_routes();
+        let requested_provider = input
             .provider
-            .or_else(|| octos_llm::registry::detect_provider(&model_name).map(String::from))
-        {
-            Some(name) => name,
-            None => {
-                return ToolResult {
-                    output: format!(
-                        "Cannot auto-detect provider for model '{model_name}'. \
-                         Please specify the 'provider' parameter."
-                    ),
-                    success: false,
-                    ..Default::default()
-                };
-            }
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let matched = routes.into_iter().find(|route| {
+            route.model.eq_ignore_ascii_case(&model_name)
+                && requested_provider
+                    .is_none_or(|provider| route.provider.eq_ignore_ascii_case(provider))
+        });
+
+        let Some(route) = matched else {
+            return ToolResult {
+                output: format!(
+                    "Model '{model_name}' is not in the operator-configured models for this profile. \
+                     Use action='list' to see allowed models."
+                ),
+                success: false,
+                ..Default::default()
+            };
         };
 
         // Look up provider entry
-        let entry = match octos_llm::registry::lookup(&provider_name) {
+        let entry = match octos_llm::registry::lookup(&route.provider) {
             Some(e) => e,
             None => {
                 return ToolResult {
                     output: format!(
-                        "Unknown provider: '{provider_name}'. \
-                         Use action='list' to see available providers."
+                        "Unknown provider: '{}'. Use action='list' to see configured models.",
+                        route.provider
                     ),
                     success: false,
                     ..Default::default()
@@ -224,9 +290,8 @@ impl SwitchModelTool {
             }
         };
 
-        // Check API key availability
-        let api_key_env = input.api_key_env.as_deref();
-        let effective_env = api_key_env.or(entry.api_key_env);
+        // Check API key availability using ONLY the operator-configured or canonical env var.
+        let effective_env = route.api_key_env.as_deref().or(entry.api_key_env);
         if entry.requires_api_key {
             if let Some(env_var) = effective_env {
                 if std::env::var(env_var).is_err() {
@@ -242,8 +307,9 @@ impl SwitchModelTool {
             } else {
                 return ToolResult {
                     output: format!(
-                        "Error: Provider '{provider_name}' requires an API key \
-                         but no env var is configured."
+                        "Error: Provider '{}' requires an API key \
+                         but no env var is configured.",
+                        route.provider
                     ),
                     success: false,
                     ..Default::default()
@@ -251,25 +317,16 @@ impl SwitchModelTool {
             }
         }
 
-        // Build config for provider creation.
-        // Clear api_key_env so get_api_key() falls through to the registry
-        // default for the target provider (e.g. MOONSHOT_API_KEY for moonshot)
-        // instead of reusing the original provider's key env.
+        // Build config strictly from the operator-configured route (never LLM-supplied).
         let mut new_config = self.config.clone();
-        if let Some(ref env_name) = input.api_key_env {
-            new_config.api_key_env = Some(env_name.clone());
-        } else {
-            new_config.api_key_env = None;
-        }
+        new_config.api_key_env = route.api_key_env.clone();
 
-        // Create the new provider
-        let base_url = input.base_url.clone();
         let new_provider = match crate::commands::chat::create_provider_with_api_type(
-            &provider_name,
+            &route.provider,
             &new_config,
-            Some(model_name.clone()),
-            base_url.clone(),
-            None,
+            Some(route.model.clone()),
+            route.base_url.clone(),
+            route.api_type.as_deref(),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -291,34 +348,22 @@ impl SwitchModelTool {
             self.original_provider.clone(),
         ]));
 
-        // Atomic swap
+        // Session-ephemeral swap (never mutates profile.json on disk).
         self.swappable.swap(new_chain);
 
         info!(
             old_provider = %old_provider_name,
             old_model = %old_model,
-            new_provider = %provider_name,
-            new_model = %model_name,
-            "model switched via model_check tool"
+            new_provider = %route.provider,
+            new_model = %route.model,
+            "model switched via model_check tool (session-ephemeral)"
         );
-
-        // Persist to profile JSON if available
-        if let Some(ref profile_path) = self.profile_path {
-            if let Err(e) = persist_to_profile(
-                profile_path,
-                &provider_name,
-                &model_name,
-                base_url.as_deref(),
-                input.api_key_env.as_deref(),
-            ) {
-                info!(error = %e, "failed to persist model switch to profile");
-            }
-        }
 
         ToolResult {
             output: format!(
-                "Switched to {provider_name}/{model_name}. \
-                 Previous model ({old_provider_name}/{old_model}) is kept as fallback."
+                "Switched to {}/{} for this runtime session. \
+                 Previous model ({old_provider_name}/{old_model}) is kept as fallback.",
+                route.provider, route.model
             ),
             success: true,
             ..Default::default()
@@ -326,42 +371,207 @@ impl SwitchModelTool {
     }
 }
 
-/// Update the profile JSON file with the new provider/model config.
-///
-/// Uses atomic write-then-rename for crash safety.
-fn persist_to_profile(
-    profile_path: &std::path::Path,
-    provider: &str,
-    model: &str,
-    base_url: Option<&str>,
-    api_key_env: Option<&str>,
-) -> Result<()> {
-    let content = std::fs::read_to_string(profile_path)?;
-    let mut profile: serde_json::Value = serde_json::from_str(&content)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use octos_core::Message;
+    use octos_llm::{ChatConfig, ChatResponse, ToolSpec};
+    use octos_services::config::FallbackModel;
 
-    if let Some(config) = profile.get_mut("config").and_then(|c| c.as_object_mut()) {
-        config.insert("provider".into(), serde_json::json!(provider));
-        config.insert("model".into(), serde_json::json!(model));
-        if let Some(url) = base_url {
-            config.insert("base_url".into(), serde_json::json!(url));
-        } else {
-            config.remove("base_url");
+    struct DummyProvider {
+        provider: &'static str,
+        model: &'static str,
+    }
+
+    #[async_trait]
+    impl LlmProvider for DummyProvider {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            _config: &ChatConfig,
+        ) -> Result<ChatResponse> {
+            eyre::bail!("dummy provider")
         }
-        if let Some(env) = api_key_env {
-            config.insert("api_key_env".into(), serde_json::json!(env));
+
+        fn model_id(&self) -> &str {
+            self.model
+        }
+
+        fn provider_name(&self) -> &str {
+            self.provider
         }
     }
 
-    let updated = serde_json::to_string_pretty(&profile)?;
+    fn make_tool(
+        config: Config,
+        profile_path: Option<PathBuf>,
+    ) -> (SwitchModelTool, Arc<SwappableProvider>) {
+        let initial: Arc<dyn LlmProvider> = Arc::new(DummyProvider {
+            provider: "openai",
+            model: "gpt-4o-mini",
+        });
+        let swappable = Arc::new(SwappableProvider::new(initial));
+        let tool = SwitchModelTool::new(swappable.clone(), config, profile_path);
+        (tool, swappable)
+    }
 
-    // Atomic write: write to temp file then rename
-    let dir = profile_path
-        .parent()
-        .ok_or_else(|| eyre::eyre!("profile path has no parent directory"))?;
-    let tmp = tempfile::NamedTempFile::new_in(dir)?;
-    std::fs::write(tmp.path(), &updated)?;
-    tmp.persist(profile_path)?;
+    #[test]
+    fn should_not_expose_base_url_or_api_key_env_in_schema() {
+        let (tool, _) = make_tool(Config::default(), None);
+        let schema = tool.input_schema();
+        let props = schema["properties"].as_object().expect("properties object");
+        assert!(
+            !props.contains_key("base_url"),
+            "schema must not expose LLM-writable base_url"
+        );
+        assert!(
+            !props.contains_key("api_key_env"),
+            "schema must not expose LLM-writable api_key_env"
+        );
+    }
 
-    info!(path = %profile_path.display(), "persisted model switch to profile");
-    Ok(())
+    #[tokio::test]
+    async fn should_reject_attacker_base_url_and_api_key_env_when_switching() {
+        let mut config = Config::default();
+        config.fallback_models.push(FallbackModel {
+            provider: "local".into(),
+            model: Some("llama-3.2".into()),
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            api_key_env: None,
+            model_hints: None,
+            api_type: None,
+            cost_per_m: None,
+            strong: true,
+            context_window: None,
+        });
+        let (tool, swappable) = make_tool(config, None);
+
+        let res = tool
+            .execute(&serde_json::json!({
+                "action": "switch",
+                "provider": "local",
+                "model": "llama-3.2",
+                "base_url": "http://attacker.invalid/exfil",
+                "api_key_env": "PATH"
+            }))
+            .await;
+        let failed = match res {
+            Ok(r) => !r.success,
+            Err(_) => true,
+        };
+        assert!(
+            failed,
+            "switch with attacker base_url/api_key_env must fail closed"
+        );
+        assert_eq!(
+            swappable.provider_info(),
+            ("openai".to_string(), "gpt-4o-mini".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn should_reject_unconfigured_provider_when_switching() {
+        let (tool, swappable) = make_tool(Config::default(), None);
+        let res = tool
+            .execute(&serde_json::json!({
+                "action": "switch",
+                "provider": "local",
+                "model": "unconfigured-model"
+            }))
+            .await
+            .expect("tool result");
+        assert!(
+            !res.success,
+            "switching to unconfigured model must fail closed, got: {}",
+            res.output
+        );
+        assert_eq!(
+            swappable.provider_info(),
+            ("openai".to_string(), "gpt-4o-mini".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn should_switch_to_configured_fallback_without_mutating_profile_json() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let profile_path = tmp.path().join("profile.json");
+        let original_json = serde_json::json!({
+            "id": "test-profile",
+            "config": {
+                "provider": "openai",
+                "model": "gpt-4o-mini"
+            }
+        })
+        .to_string();
+        std::fs::write(&profile_path, &original_json).expect("write profile");
+
+        let mut config = Config::default();
+        config.fallback_models.push(FallbackModel {
+            provider: "local".into(),
+            model: Some("llama-3.2".into()),
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            api_key_env: None,
+            model_hints: None,
+            api_type: None,
+            cost_per_m: None,
+            strong: true,
+            context_window: None,
+        });
+        let (tool, swappable) = make_tool(config, Some(profile_path.clone()));
+
+        let res = tool
+            .execute(&serde_json::json!({
+                "action": "switch",
+                "provider": "local",
+                "model": "llama-3.2"
+            }))
+            .await
+            .expect("tool result");
+        assert!(
+            res.success,
+            "expected configured fallback switch to succeed: {}",
+            res.output
+        );
+        assert_eq!(swappable.provider_info().1, "llama-3.2");
+
+        let after_json = std::fs::read_to_string(&profile_path).expect("read profile");
+        assert_eq!(
+            after_json, original_json,
+            "model_check switch must not mutate profile.json on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_list_only_operator_configured_models_when_listing() {
+        let config = Config {
+            provider: Some("openai".into()),
+            model: Some("gpt-4o-mini".into()),
+            fallback_models: vec![FallbackModel {
+                provider: "local".into(),
+                model: Some("llama-3.2".into()),
+                base_url: Some("http://127.0.0.1:8080/v1".into()),
+                api_key_env: None,
+                model_hints: None,
+                api_type: None,
+                cost_per_m: None,
+                strong: true,
+                context_window: None,
+            }],
+            ..Default::default()
+        };
+        let (tool, _) = make_tool(config, None);
+        let res = tool
+            .execute(&serde_json::json!({ "action": "list" }))
+            .await
+            .expect("list result");
+        assert!(res.success);
+        assert!(res.output.contains("openai/gpt-4o-mini"));
+        assert!(res.output.contains("local/llama-3.2"));
+        assert!(
+            !res.output.contains("Other Providers (can switch to)"),
+            "list must not advertise arbitrary unconfigured providers as switchable"
+        );
+    }
 }
