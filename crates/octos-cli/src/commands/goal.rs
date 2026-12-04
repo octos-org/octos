@@ -23,6 +23,7 @@ use eyre::WrapErr;
 use eyre::{Result, bail, eyre};
 
 use super::Executable;
+use crate::autonomy::agent_orchestrator::InProcessAgentOrchestrator;
 use crate::autonomy::supervisor_store::{
     GroupStatus, SupervisedGroupRecord, SupervisorEvent, SupervisorStore,
 };
@@ -497,28 +498,6 @@ enum ServeLiveness {
     Live,
 }
 
-// Test-only observation point at the start of the offline append arm of
-// `route_transition`: installed probes run while the transition is about to
-// append, so a test can assert what a concurrently starting serve would
-// observe on the data-dir lock at that exact moment.
-#[cfg(test)]
-type OfflineAppendProbe = Box<dyn Fn(&Path)>;
-
-#[cfg(test)]
-std::thread_local! {
-    static OFFLINE_APPEND_PROBE_FOR_TEST: std::cell::RefCell<Option<OfflineAppendProbe>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-fn notify_offline_append_probe_for_test(data_dir: &Path) {
-    OFFLINE_APPEND_PROBE_FOR_TEST.with(|probe| {
-        if let Some(probe) = &*probe.borrow() {
-            probe(data_dir);
-        }
-    });
-}
-
 fn serve_liveness(data_dir: &Path) -> Result<ServeLiveness> {
     let lock_path = data_dir.join(".octos-serve.lock");
     let file = std::fs::OpenOptions::new()
@@ -663,24 +642,6 @@ struct GoalStatusError {
     goal_id: Option<String>,
 }
 
-fn sanitize_goal_id_for_file(goal_id: &str) -> String {
-    // Mirror `autonomy::agent_orchestrator::sanitize_filename_for_ledger`
-    // (alphanumeric / '-' / '_' kept, everything else -> '_'). Kept as a
-    // local copy so the read-only CLI never reaches into the
-    // orchestrator's private module; both are covered by tests asserting
-    // the on-disk layout.
-    goal_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 /// #2116 — the most recently modified goal ledger id in `dir` (mtime scan).
 fn latest_goal_ledger_id(dir: &Path) -> Option<String> {
     let mut best: Option<(std::time::SystemTime, String)> = None;
@@ -702,16 +663,10 @@ fn latest_goal_ledger_id(dir: &Path) -> Option<String> {
     best.map(|(_, id)| id)
 }
 
-fn goal_ledger_db_path(data_dir: &Path, goal_id: &str) -> PathBuf {
-    data_dir
-        .join("goal-ledgers")
-        .join(format!("{}.db", sanitize_goal_id_for_file(goal_id)))
-}
-
 /// Load one goal's status straight from its ledger file. Returns
 /// `Ok(None)` when the ledger file or the goal row does not exist.
 pub(crate) fn load_goal_status(data_dir: &Path, goal_id: &str) -> Result<Option<GoalStatusView>> {
-    let db_path = goal_ledger_db_path(data_dir, goal_id);
+    let db_path = InProcessAgentOrchestrator::goal_ledger_path(data_dir, goal_id);
     if !db_path.exists() {
         return Ok(None);
     }
@@ -749,63 +704,23 @@ fn print_table(view: &GoalStatusView) {
 impl Executable for GoalCommand {
     fn execute(self) -> Result<()> {
         let data_dir = super::resolve_data_dir(self.data_dir)?;
-        match self.subcommand {
-            // ###27-B3 — the supervisor store load lives INSIDE the
-            // transition arms: `goal status` is contractually a DIRECT
-            // ledger read that must succeed even when the (unrelated)
-            // supervisor event store is corrupt or unreadable — hoisting
-            // the load above the match let a broken store break status.
-            GoalSubcommand::List
-            | GoalSubcommand::Reopen { .. }
-            | GoalSubcommand::Archive { .. } => {
-                // Mirror the serve layout: the supervisor store for a profile lives
-                // under `<data_dir>/supervisor` (the store itself namespaces its
-                // events/snapshot files inside that root).
-                let store_root = data_dir.join("supervisor");
-                let store = SupervisorStore::new(&store_root);
-                // #26a — goal-scoped view: folded BY GOAL ID so superseded goals (the
-                // same session scope's earlier goal_NN rows) remain visible for
-                // zombie cleanup, instead of vanishing under the newest goal's group.
-                let goals_by_id = store.load_goal_groups_by_id().map_err(|error| {
-                    eyre!("failed to load goal-scoped view from {store_root:?}: {error}")
-                })?;
-                match self.subcommand {
-                    GoalSubcommand::List => cmd_list(&goals_by_id),
-                    GoalSubcommand::Reopen { goal_id } => route_transition(
-                        &data_dir,
-                        &store,
-                        &goals_by_id,
-                        &self.profile,
-                        &goal_id,
-                        "reopen",
-                    ),
-                    GoalSubcommand::Archive { goal_id } => route_transition(
-                        &data_dir,
-                        &store,
-                        &goals_by_id,
-                        &self.profile,
-                        &goal_id,
-                        "archive",
-                    ),
-                    GoalSubcommand::Status(_) => unreachable!("guarded by the outer match"),
-                }
-            }
-            // #35 — union with #2116's read-only Status: reads the goal
-            // ledger DIRECTLY (no serve required), --json / table shared
-            // assembly via GoalStatusView.
+        let transition = match self.subcommand {
+            GoalSubcommand::List => None,
+            GoalSubcommand::Reopen { goal_id } => Some((goal_id, "reopen")),
+            GoalSubcommand::Archive { goal_id } => Some((goal_id, "archive")),
+            // Status reads the ledger directly, even if the supervisor store is corrupt.
             GoalSubcommand::Status(args) => {
-                let data_dir2 = data_dir.clone();
-                let goal_id = match args.goal.as_deref() {
-                    Some(id) => id.to_owned(),
+                let goal_id = match args.goal {
+                    Some(id) => id,
                     None => {
                         // #2116 default: the most recently updated ledger in
                         // the goal-ledgers dir.
-                        let dir = data_dir2.join("goal-ledgers");
+                        let dir = data_dir.join("goal-ledgers");
                         latest_goal_ledger_id(&dir)
                             .ok_or_else(|| eyre!("no goal ledgers under {}", dir.display()))?
                     }
                 };
-                match load_goal_status(&data_dir2, &goal_id)? {
+                match load_goal_status(&data_dir, &goal_id)? {
                     Some(view) => {
                         if args.json {
                             println!(
@@ -818,8 +733,25 @@ impl Executable for GoalCommand {
                     }
                     None => emit_error(args.json, Some(&goal_id), "goal not found"),
                 }
-                Ok(())
+                return Ok(());
             }
+        };
+        let store_root = data_dir.join("supervisor");
+        let store = SupervisorStore::new(&store_root);
+        // Fold by goal ID so superseded goals in the same session remain visible.
+        let goals_by_id = store.load_goal_groups_by_id().map_err(|error| {
+            eyre!("failed to load goal-scoped view from {store_root:?}: {error}")
+        })?;
+        match transition {
+            Some((goal_id, action)) => route_transition(
+                &data_dir,
+                &store,
+                &goals_by_id,
+                &self.profile,
+                &goal_id,
+                action,
+            ),
+            None => cmd_list(&goals_by_id),
         }
     }
 }
@@ -838,8 +770,6 @@ fn route_transition(
         // The guard binding keeps the lock held until the append returns
         // (success or failure), closing the probe→append window.
         ServeLiveness::Offline(_serve_lock) => {
-            #[cfg(test)]
-            notify_offline_append_probe_for_test(data_dir);
             cmd_transition_located(store, located, goal_id, action)
         }
     }
