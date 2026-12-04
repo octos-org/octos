@@ -68,19 +68,12 @@ pub(crate) async fn transcribe_audio_media(
     media: &[String],
     language: Option<&str>,
 ) -> VoiceAsrOutcome {
-    transcribe_audio_media_with_base_url(media, language, &asr_base_url()).await
-}
-
-async fn transcribe_audio_media_with_base_url(
-    media: &[String],
-    language: Option<&str>,
-    base_url: &str,
-) -> VoiceAsrOutcome {
+    let base_url = asr_base_url();
     let audios = audio_paths(media);
     if audios.is_empty() {
         return VoiceAsrOutcome::default();
     }
-    let client = OminixClient::new(base_url).with_language(language.map(|s| s.to_string()));
+    let client = OminixClient::new(&base_url).with_language(language.map(|s| s.to_string()));
     let asr_t = std::time::Instant::now();
     let mut outcome = VoiceAsrOutcome {
         audio_count: audios.len(),
@@ -1155,15 +1148,7 @@ pub(crate) async fn synthesize_reply_streaming(
     .await
 }
 
-fn local_tts_gate() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
-    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-        std::sync::OnceLock::new();
-    GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-}
-
-async fn acquire_local_tts_permit() -> Option<tokio::sync::OwnedSemaphorePermit> {
-    local_tts_gate().clone().acquire_owned().await.ok()
-}
+static LOCAL_TTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 pub(crate) async fn synthesize_reply(
     text: &str,
@@ -1204,7 +1189,7 @@ pub(crate) async fn synthesize_reply(
     // OminiX owns one process-wide model/GPU. Every caller (voice turns and the
     // generic REST endpoint alike) passes through this shared boundary so
     // profiles cannot start overlapping local synthesis work.
-    let _local_tts_permit = acquire_local_tts_permit().await?;
+    let _local_tts_permit = LOCAL_TTS.acquire().await.ok()?;
     let engine = "sovits";
     let out_path = out_dir.join(format!("reply-{}.wav", uuid::Uuid::now_v7()));
     let client = OminixClient::new(&ominix_base_url());

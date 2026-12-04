@@ -628,30 +628,32 @@ pub(crate) fn mcp_status_list_payload(context: McpStatusListContext<'_>) -> Valu
     })
 }
 
-pub(crate) fn coding_runtime_policy_stamp_extensions(
-    context: RuntimePolicyStampContext<'_>,
-) -> Value {
-    json!({
-        "tool_policy_id": context.policy.tool_policy_id,
-        "tool_contract_id": CODING_TOOL_CONTRACT_ID,
-        "tool_contract_version": CODING_TOOL_CONTRACT_VERSION,
-        "model_toolset": CODING_MODEL_TOOLSET,
-        "dynamic_tool_discovery": CODING_DYNAMIC_TOOL_DISCOVERY,
-        "mcp_servers": mcp_server_stamp_values(context.mcp_servers),
-    })
-}
-
 pub(crate) fn apply_coding_runtime_policy_stamp_extensions(
     stamp: &mut Value,
     context: RuntimePolicyStampContext<'_>,
 ) {
-    let Some(stamp) = stamp.as_object_mut() else {
-        return;
-    };
-    let Value::Object(extensions) = coding_runtime_policy_stamp_extensions(context) else {
-        return;
-    };
-    stamp.extend(extensions);
+    if let Some(stamp) = stamp.as_object_mut() {
+        stamp.extend([
+            (
+                "tool_policy_id".into(),
+                json!(context.policy.tool_policy_id),
+            ),
+            ("tool_contract_id".into(), json!(CODING_TOOL_CONTRACT_ID)),
+            (
+                "tool_contract_version".into(),
+                json!(CODING_TOOL_CONTRACT_VERSION),
+            ),
+            ("model_toolset".into(), json!(CODING_MODEL_TOOLSET)),
+            (
+                "dynamic_tool_discovery".into(),
+                json!(CODING_DYNAMIC_TOOL_DISCOVERY),
+            ),
+            (
+                "mcp_servers".into(),
+                json!(mcp_server_stamp_values(context.mcp_servers)),
+            ),
+        ]);
+    }
 }
 
 pub(crate) fn coding_tool_contract_payload(
@@ -699,17 +701,9 @@ pub(crate) fn coding_tool_contract_payload(
     // `prompt_prefix` stays off the wire. The acceptance gate
     // (`Test: role/tool/sandbox/model policy is resolved by the
     // server runtime`) checks for this field's presence + shape.
-    let role_templates: Vec<Value> = octos_agent::RoleTemplate::all()
+    let role_templates: Vec<_> = octos_agent::RoleTemplate::all()
         .iter()
-        .map(|tpl| {
-            serde_json::to_value(tpl.summary()).unwrap_or_else(|_| {
-                // Should not happen — RoleTemplateSummary is plain
-                // &str / &[&str] and infallibly serializable. Fall
-                // back to the role name so the client still gets
-                // SOMETHING bounded to render.
-                json!({ "name": tpl.name })
-            })
-        })
+        .map(octos_agent::RoleTemplate::summary)
         .collect();
 
     json!({
