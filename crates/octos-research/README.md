@@ -135,5 +135,4 @@ The results-page engines (`results_page`: DuckDuckGo, Bing, Bing News, Brave web
 ```sh
 cargo test -p octos-research                                  # unit, core, fixture replay, UA grep (no network)
 cargo test -p octos-research --features http --test engines_live -- --ignored --test-threads=1
-cargo run -p octos-research --features http --example record_engine_fixtures [engine ...]
 ```
