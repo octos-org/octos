@@ -1629,50 +1629,6 @@ fn lookup_registry_binaries(
     }))
 }
 
-/// Verify downloaded remote bytes before any file is written. The public key
-/// comes from the operator, never from the registry response itself.
-fn verify_downloaded_binary(
-    dir: &Path,
-    bytes: &[u8],
-    sha256: Option<&str>,
-    signature: Option<&str>,
-) -> Result<()> {
-    verify_downloaded_binary_with_trust(
-        dir,
-        bytes,
-        sha256,
-        signature,
-        std::env::var(octos_plugin::integrity::HUB_TRUST_PUBLIC_KEY_ENV)
-            .ok()
-            .as_deref(),
-    )
-}
-
-fn verify_downloaded_binary_with_trust(
-    dir: &Path,
-    bytes: &[u8],
-    sha256: Option<&str>,
-    signature: Option<&str>,
-    trusted_public_key: Option<&str>,
-) -> Result<()> {
-    let package = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| eyre::eyre!("skill install directory has no valid package name"))?;
-    octos_plugin::integrity::verify_remote_binary(
-        bytes,
-        octos_plugin::integrity::RemoteBinaryProof {
-            sha256,
-            signature,
-            package,
-            platform: &platform_key(),
-            source_commit: None,
-            reviewed_at: None,
-            trusted_public_key,
-        },
-    )
-}
-
 /// Download a pre-built binary from registry binary info.
 /// Returns true only after a trusted signature and matching digest verify.
 fn download_binary(dir: &Path, registry: &RegistryBinarySet) -> Result<bool> {
@@ -1699,105 +1655,26 @@ fn download_binary(dir: &Path, registry: &RegistryBinarySet) -> Result<bool> {
         eyre::bail!("registry binary entry has an empty URL");
     }
     println!("  Downloading binary for {}...", key.cyan());
-
-    let response = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .wrap_err("failed to create HTTP client")?
-        .get(&info.url)
-        .send()
-        .wrap_err_with(|| format!("failed to download binary from {}", info.url))?;
-
-    if !response.status().is_success() {
-        println!(
-            "  {} Download failed (HTTP {})",
-            "WARN".yellow(),
-            response.status()
-        );
-        return Ok(false);
-    }
-
-    // R-24: cap the download — the 120s timeout bounds time, not bytes.
-    let bytes = octos_core::bounded_read::read_to_end_capped(
-        response,
-        octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES,
+    download_binary_from_url(
+        dir,
+        &info.url,
+        info.sha256.as_deref(),
+        info.signature.as_deref(),
+        Some((&registry.source_commit, &registry.reviewed_at)),
     )
-    .wrap_err_with(|| {
-        format!(
-            "failed to read binary response (exceeded {} byte cap)",
-            octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES
-        )
-    })?;
-
-    let package = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| eyre::eyre!("skill install directory has no valid package name"))?;
-    octos_plugin::integrity::verify_remote_binary(
-        &bytes,
-        octos_plugin::integrity::RemoteBinaryProof {
-            sha256: info.sha256.as_deref(),
-            signature: info.signature.as_deref(),
-            package,
-            platform: &key,
-            source_commit: Some(&registry.source_commit),
-            reviewed_at: Some(&registry.reviewed_at),
-            trusted_public_key: std::env::var(octos_plugin::integrity::HUB_TRUST_PUBLIC_KEY_ENV)
-                .ok()
-                .as_deref(),
-        },
-    )?;
-    println!("  {} Signature and hash verified", "OK".green());
-
-    let dest = dir.join("main");
-
-    if info.url.ends_with(".tar.gz") || info.url.ends_with(".tgz") {
-        let gz = flate2::read::GzDecoder::new(&bytes[..]);
-        let mut archive = tar::Archive::new(gz);
-        let mut found = false;
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            if entry.header().entry_type().is_file() {
-                // R-24: cap the decompressed member before writing anything.
-                let buf = octos_core::bounded_read::read_to_end_capped(
-                    &mut entry,
-                    octos_core::bounded_read::ARCHIVE_ENTRY_CAP_BYTES,
-                )
-                .wrap_err("archive member exceeded the extraction byte cap")?;
-                std::fs::write(&dest, &buf)?;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            println!("  {} No file found in archive", "WARN".yellow());
-            return Ok(false);
-        }
-    } else {
-        std::fs::write(&dest, &bytes)?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
-    }
-
-    println!(
-        "  {} Downloaded binary ({} bytes)",
-        "OK".green(),
-        bytes.len()
-    );
-    Ok(true)
 }
 
-/// Download a binary from a direct URL with mandatory signed SHA-256 proof.
+/// Download a binary from a direct URL with mandatory signed SHA-256 proof,
+/// verified before any file is written (the public key comes from the
+/// operator, never from the registry response itself). `provenance` is the
+/// registry's `(source_commit, reviewed_at)` when the URL came from it.
 /// Supports both raw binaries and `.tar.gz` archives (auto-detected from URL).
 fn download_binary_from_url(
     dir: &Path,
     url: &str,
     sha256: Option<&str>,
     signature: Option<&str>,
+    provenance: Option<(&str, &str)>,
 ) -> Result<bool> {
     let response = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
@@ -1828,33 +1705,17 @@ fn download_binary_from_url(
         )
     })?;
 
-    verify_downloaded_binary(dir, &bytes, sha256, signature)?;
+    verify_remote_bytes(dir, &bytes, sha256, signature, provenance)?;
     println!("  {} Signature and hash verified", "OK".green());
 
     let dest = dir.join("main");
 
     if url.ends_with(".tar.gz") || url.ends_with(".tgz") {
-        let gz = flate2::read::GzDecoder::new(&bytes[..]);
-        let mut archive = tar::Archive::new(gz);
-        let mut found = false;
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            if entry.header().entry_type().is_file() {
-                // R-24: cap the decompressed member before writing anything.
-                let buf = octos_core::bounded_read::read_to_end_capped(
-                    &mut entry,
-                    octos_core::bounded_read::ARCHIVE_ENTRY_CAP_BYTES,
-                )
-                .wrap_err("archive member exceeded the extraction byte cap")?;
-                std::fs::write(&dest, &buf)?;
-                found = true;
-                break;
-            }
-        }
-        if !found {
+        let Some(buf) = first_tar_gz_file(&bytes)? else {
             println!("  {} No file found in archive", "WARN".yellow());
             return Ok(false);
-        }
+        };
+        std::fs::write(&dest, &buf)?;
     } else {
         std::fs::write(&dest, &bytes)?;
     }
@@ -1871,6 +1732,23 @@ fn download_binary_from_url(
         bytes.len()
     );
     Ok(true)
+}
+
+/// The first regular file in a `.tar.gz`, capped before anything is written (R-24).
+fn first_tar_gz_file(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_file() {
+            let buf = octos_core::bounded_read::read_to_end_capped(
+                &mut entry,
+                octos_core::bounded_read::ARCHIVE_ENTRY_CAP_BYTES,
+            )
+            .wrap_err("archive member exceeded the extraction byte cap")?;
+            return Ok(Some(buf));
+        }
+    }
+    Ok(None)
 }
 
 /// Install binary for skill package.
@@ -1931,6 +1809,7 @@ fn maybe_install_binary(dir: &Path, trusted_local: bool) -> Result<()> {
                 &info.url,
                 info.sha256.as_deref(),
                 info.signature.as_deref(),
+                None,
             )? {
                 // Log installation
                 install_main_to_cargo_bin(dir, &manifest.name);
@@ -2055,19 +1934,37 @@ fn verify_bundled_remote_binary(
         octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES,
     )
     .wrap_err("bundled remote executable exceeded the size cap")?;
+    verify_remote_bytes(
+        dir,
+        &bytes,
+        manifest.sha256.as_deref(),
+        manifest.signature.as_deref(),
+        None,
+    )
+}
+
+/// Check remote bytes against their signed SHA-256 proof for this skill
+/// package and platform, trusting only the operator-configured hub key.
+fn verify_remote_bytes(
+    dir: &Path,
+    bytes: &[u8],
+    sha256: Option<&str>,
+    signature: Option<&str>,
+    provenance: Option<(&str, &str)>,
+) -> Result<()> {
     let package = dir
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| eyre::eyre!("skill install directory has no valid package name"))?;
     octos_plugin::integrity::verify_remote_binary(
-        &bytes,
+        bytes,
         octos_plugin::integrity::RemoteBinaryProof {
-            sha256: manifest.sha256.as_deref(),
-            signature: manifest.signature.as_deref(),
+            sha256,
+            signature,
             package,
             platform: &platform_key(),
-            source_commit: None,
-            reviewed_at: None,
+            source_commit: provenance.map(|(commit, _)| commit),
+            reviewed_at: provenance.map(|(_, reviewed)| reviewed),
             trusted_public_key: std::env::var(octos_plugin::integrity::HUB_TRUST_PUBLIC_KEY_ENV)
                 .ok()
                 .as_deref(),

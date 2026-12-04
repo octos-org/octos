@@ -7,7 +7,7 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -842,12 +842,7 @@ pub async fn me(
                 } else {
                     crate::process_manager::ProcessStatus::stopped()
                 };
-                Some(ProfileResponse {
-                    runtime: None,
-                    email: None,
-                    profile: mask_secrets(&p),
-                    status,
-                })
+                Some(ProfileResponse::from(mask_secrets(&p), status))
             } else {
                 None
             }
@@ -919,12 +914,7 @@ pub async fn me(
             } else {
                 crate::process_manager::ProcessStatus::stopped()
             };
-            Some(ProfileResponse {
-                runtime: None,
-                email: None,
-                profile: mask_secrets(&p),
-                status,
-            })
+            Some(ProfileResponse::from(mask_secrets(&p), status))
         } else {
             None
         }
@@ -949,10 +939,7 @@ pub async fn my_profile(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<ProfileResponse>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
 
     let profile = resolve_my_profile(&identity, ps, &state, &headers)?;
 
@@ -1135,18 +1122,10 @@ pub async fn my_profile_skills(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let profile_id = resolve_my_profile_id(&identity, store, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &profile_id)
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-    let skills = crate::commands::skills::list_skills(&skills_dir)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    Ok(Json(serde_json::json!({ "skills": skills })))
+    super::admin::list_skills_for(store, &profile_id)
 }
 
 #[derive(Deserialize, Default)]
@@ -1162,10 +1141,7 @@ pub async fn my_profile_skill_registry(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Query(query): Query<MySkillRegistryQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let profile_id = resolve_my_profile_id(&identity, store, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
     // Validate this profile has a resolvable skills scope.
@@ -1190,28 +1166,10 @@ pub async fn install_my_profile_skill(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Json(req): Json<super::admin::InstallSkillRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let profile_id = resolve_my_profile_id(&identity, store, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &profile_id)
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-
-    let result = tokio::task::spawn_blocking(move || {
-        crate::commands::skills::install_skill(&skills_dir, &req.repo, req.force, &req.branch)
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "installed": result.installed,
-        "skipped": result.skipped,
-        "deps_installed": result.deps_installed,
-    })))
+    super::admin::install_skill_for(store, &profile_id, req).await
 }
 
 /// DELETE /api/my/profile/skills/:name
@@ -1221,31 +1179,10 @@ pub async fn remove_my_profile_skill(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Path(name): Path<String>,
 ) -> Result<Json<super::admin::ActionResponse>, (StatusCode, String)> {
-    let store = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let store = state.admin_profiles()?;
     let profile_id = resolve_my_profile_id(&identity, store, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
-    let skills_dir = crate::commands::skills::resolve_profile_skills_dir(store, &profile_id)
-        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-
-    // remove_skill builds its own current-thread tokio runtime via block_on
-    // to drive the optional shutdown lifecycle phase — that panics if invoked
-    // from inside the axum runtime. Defer to spawn_blocking so the new
-    // runtime constructs on a separate OS thread (mirrors install_skill).
-    let name_for_remove = name.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::commands::skills::remove_skill(&skills_dir, &name_for_remove)
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
-
-    Ok(Json(super::admin::ActionResponse {
-        ok: true,
-        message: Some(format!("Removed skill: {name}")),
-    }))
+    super::admin::remove_skill_for(store, &profile_id, name).await
 }
 
 /// Move a freshly-entered keychain-backed secret out of `env_vars` and into the
@@ -1308,10 +1245,7 @@ pub async fn update_my_profile(
             format!("Invalid request body: {e}"),
         )
     })?;
-    let ps = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let ps = state.admin_profiles()?;
 
     let mut profile = resolve_my_profile(&identity, ps, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
@@ -1403,10 +1337,7 @@ pub async fn list_voices(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<VoicesResponse>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let profile = resolve_my_profile(&identity, ps, &state, &headers)?;
     let profile_id = profile.id.clone();
 
@@ -1485,10 +1416,7 @@ pub async fn set_my_voice(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Json(req): Json<SetVoiceRequest>,
 ) -> Result<Json<SetVoiceResponse>, (StatusCode, String)> {
-    let ps = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let ps = state.admin_profiles()?;
     let mut profile = resolve_my_profile(&identity, ps, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
 
@@ -1876,10 +1804,7 @@ pub async fn voice_readiness(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<VoiceReadiness>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let profile = resolve_my_profile(&identity, ps, &state, &headers)?;
     let profile_id = profile.id.clone();
 
@@ -2801,10 +2726,7 @@ pub async fn test_my_matrix_connection(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Json(req): Json<MatrixTestConnectionRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let ps = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let ps = state.admin_profiles()?;
     let profile = resolve_my_profile(&identity, ps, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
     let config = matrix_test_channel_config(&profile, &req)?;
@@ -2837,10 +2759,7 @@ pub async fn my_matrix_invites(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let ps = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let ps = state.admin_profiles()?;
     let profile = resolve_my_profile(&identity, ps, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
     let data_dir = ps.resolve_data_dir(&profile);
@@ -2860,10 +2779,7 @@ pub async fn accept_my_matrix_invite(
     Path(room_id): Path<String>,
     Json(req): Json<MatrixInviteActionRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let ps = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let ps = state.admin_profiles()?;
     let mut profile = resolve_my_profile(&identity, ps, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
     let data_dir = ps.resolve_data_dir(&profile);
@@ -2914,10 +2830,7 @@ pub async fn reject_my_matrix_invite(
     Path(room_id): Path<String>,
     Json(req): Json<MatrixInviteActionRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let ps = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let ps = state.admin_profiles()?;
     let profile = resolve_my_profile(&identity, ps, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
     let data_dir = ps.resolve_data_dir(&profile);
@@ -2950,10 +2863,7 @@ pub async fn dismiss_my_matrix_invite(
     Path(room_id): Path<String>,
     Json(req): Json<MatrixInviteActionRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let ps = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let ps = state.admin_profiles()?;
     let profile = resolve_my_profile(&identity, ps, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
     let data_dir = ps.resolve_data_dir(&profile);
@@ -2988,10 +2898,7 @@ pub async fn my_soul(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<SoulResponse>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let profile = resolve_my_profile(&identity, ps, &state, &headers)?;
     let data_dir = ps.resolve_data_dir(&profile);
     let content = crate::soul_service::read_soul(&data_dir);
@@ -3017,10 +2924,7 @@ pub async fn update_my_soul(
     if req.content.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "content must not be empty".into()));
     }
-    let ps = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let ps = state.admin_profiles()?;
     let profile = resolve_my_profile(&identity, ps, &state, &headers)
         .map_err(|s| (s, "profile not found".into()))?;
     let data_dir = ps.resolve_data_dir(&profile);
@@ -3040,10 +2944,7 @@ pub async fn delete_my_soul(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<SoulResponse>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let profile = resolve_my_profile(&identity, ps, &state, &headers)?;
     let data_dir = ps.resolve_data_dir(&profile);
     crate::soul_service::remove_soul(&data_dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -3180,10 +3081,7 @@ pub async fn my_content_thumbnail(
     use axum::http::header;
     use axum::response::IntoResponse;
 
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let mgr = state
         .content_catalog_mgr
         .as_ref()
@@ -3216,10 +3114,7 @@ pub async fn my_content_body(
     use axum::http::header;
     use axum::response::IntoResponse;
 
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let mgr = state
         .content_catalog_mgr
         .as_ref()
@@ -3345,14 +3240,8 @@ pub async fn start_my_gateway(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<ActionResponse>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
+    let pm = state.processes_or_503()?;
 
     let profile = resolve_my_profile(&identity, ps, &state, &headers)?;
 
@@ -3388,15 +3277,9 @@ pub async fn stop_my_gateway(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<ActionResponse>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let profile_id = resolve_my_profile_id(&identity, ps, &state, &headers)?;
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let pm = state.processes_or_503()?;
 
     let stopped = pm.stop(&profile_id).await.unwrap_or(false);
     if stopped {
@@ -3420,14 +3303,8 @@ pub async fn restart_my_gateway(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<ActionResponse>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
+    let pm = state.processes_or_503()?;
 
     let profile = resolve_my_profile(&identity, ps, &state, &headers)?;
 
@@ -3455,15 +3332,9 @@ pub async fn my_gateway_status(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<crate::process_manager::ProcessStatus>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let profile_id = resolve_my_profile_id(&identity, ps, &state, &headers)?;
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let pm = state.processes_or_503()?;
     Ok(Json(pm.status(&profile_id).await))
 }
 
@@ -3473,15 +3344,9 @@ pub async fn my_gateway_logs(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let profile_id = resolve_my_profile_id(&identity, ps, &state, &headers)?;
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let pm = state.processes_or_503()?;
 
     // Get buffered history first, then subscribe for live logs.
     let history = pm.log_history(&profile_id).await;
@@ -3490,26 +3355,7 @@ pub async fn my_gateway_logs(
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let history_stream = futures::stream::iter(
-        history
-            .into_iter()
-            .map(|line| Ok(Event::default().data(line))),
-    );
-    let live_stream = futures::stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(line) => {
-                    let event: Result<Event, std::convert::Infallible> =
-                        Ok(Event::default().data(line));
-                    return Some((event, rx));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-            }
-        }
-    });
-
-    Ok(Sse::new(history_stream.chain(live_stream)).keep_alive(KeepAlive::default()))
+    Ok(super::admin::gateway_log_sse(history, rx))
 }
 
 /// GET /api/my/profile/metrics
@@ -3518,15 +3364,9 @@ pub async fn my_provider_metrics(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let profile_id = resolve_my_profile_id(&identity, ps, &state, &headers)?;
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let pm = state.processes_or_503()?;
 
     match pm.read_metrics(&profile_id).await {
         Some(metrics) => Ok(Json(metrics)),
@@ -3540,15 +3380,9 @@ pub async fn my_sub_accounts(
     headers: HeaderMap,
     axum::Extension(identity): axum::Extension<AuthIdentity>,
 ) -> Result<Json<Vec<crate::api::admin::ProfileResponse>>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
     let profile_id = resolve_my_profile_id(&identity, ps, &state, &headers)?;
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let pm = state.processes_or_503()?;
 
     let subs = ps
         .list_sub_accounts(&profile_id)
@@ -3557,12 +3391,10 @@ pub async fn my_sub_accounts(
     let mut items = Vec::with_capacity(subs.len());
     for s in subs {
         let status = pm.status(&s.id).await;
-        items.push(crate::api::admin::ProfileResponse {
-            runtime: None,
-            email: None,
-            profile: crate::profiles::mask_secrets(&s),
+        items.push(crate::api::admin::ProfileResponse::from(
+            crate::profiles::mask_secrets(&s),
             status,
-        });
+        ));
     }
     Ok(Json(items))
 }
@@ -3587,23 +3419,15 @@ pub async fn my_sub_account(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Path(sub_id): Path<String>,
 ) -> Result<Json<crate::api::admin::ProfileResponse>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
+    let pm = state.processes_or_503()?;
 
     let sub = resolve_my_sub_account(&identity, ps, &state, &headers, &sub_id)?;
     let status = pm.status(&sub.id).await;
-    Ok(Json(crate::api::admin::ProfileResponse {
-        runtime: None,
-        email: None,
-        profile: crate::profiles::mask_secrets(&sub),
+    Ok(Json(crate::api::admin::ProfileResponse::from(
+        crate::profiles::mask_secrets(&sub),
         status,
-    }))
+    )))
 }
 
 /// POST /api/my/profile/accounts — Create a sub-account owned by the current user.
@@ -3613,14 +3437,8 @@ pub async fn create_my_sub_account(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Json(req): Json<crate::api::admin::CreateSubAccountRequest>,
 ) -> Result<(StatusCode, Json<crate::api::admin::ProfileResponse>), (StatusCode, String)> {
-    let ps = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let ps = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
     let parent = resolve_my_managed_parent_profile(&identity, ps, &state, &headers)
         .map_err(|status| (status, "sub-accounts cannot create sub-accounts".into()))?;
@@ -3657,12 +3475,10 @@ pub async fn create_my_sub_account(
     let status = pm.status(&sub.id).await;
     Ok((
         StatusCode::CREATED,
-        Json(crate::api::admin::ProfileResponse {
-            runtime: None,
-            email: None,
-            profile: crate::profiles::mask_secrets(&sub),
+        Json(crate::api::admin::ProfileResponse::from(
+            crate::profiles::mask_secrets(&sub),
             status,
-        }),
+        )),
     ))
 }
 
@@ -3681,14 +3497,8 @@ pub async fn update_my_sub_account(
                 format!("Invalid request body: {e}"),
             )
         })?;
-    let ps = state.profile_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
-    let pm = state.process_manager.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "admin not configured".into(),
-    ))?;
+    let ps = state.admin_profiles()?;
+    let pm = state.admin_processes()?;
 
     let _parent = resolve_my_managed_parent_profile(&identity, ps, &state, &headers)
         .map_err(|status| (status, "sub-accounts cannot manage sub-accounts".into()))?;
@@ -3763,12 +3573,10 @@ pub async fn update_my_sub_account(
     }
 
     let status = pm.status(&sub.id).await;
-    Ok(Json(crate::api::admin::ProfileResponse {
-        runtime: None,
-        email: None,
-        profile: crate::profiles::mask_secrets(&sub),
+    Ok(Json(crate::api::admin::ProfileResponse::from(
+        crate::profiles::mask_secrets(&sub),
         status,
-    }))
+    )))
 }
 
 /// Helper: resolve a sub-account owned by the current user.
@@ -3798,14 +3606,8 @@ pub async fn start_my_sub_gateway(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Path(sub_id): Path<String>,
 ) -> Result<Json<ActionResponse>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
+    let pm = state.processes_or_503()?;
 
     let sub = resolve_my_sub_account(&identity, ps, &state, &headers, &sub_id)?;
 
@@ -3828,14 +3630,8 @@ pub async fn stop_my_sub_gateway(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Path(sub_id): Path<String>,
 ) -> Result<Json<ActionResponse>, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let pm = state
-        .process_manager
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
+    let pm = state.processes_or_503()?;
 
     let _ = resolve_my_sub_account(&identity, ps, &state, &headers, &sub_id)?;
 
@@ -4081,10 +3877,7 @@ fn build_portal_state(
     identity: &AuthIdentity,
     user: &User,
 ) -> Result<PortalState, StatusCode> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ps = state.profiles_or_503()?;
 
     let mut all_profiles = ps.list().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     all_profiles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));

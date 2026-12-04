@@ -20,7 +20,7 @@ use chrono::NaiveDate;
 use eyre::{Result, WrapErr};
 
 use super::entry::{Entry, render_memory_md, sha256_hex, split_blocks};
-use super::staging::NoteFile;
+use super::staging::{NoteFile, list_md_files};
 
 /// One hard-deleted entry's scrub set.
 #[derive(Debug, Clone)]
@@ -138,23 +138,6 @@ fn delete_backups(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn list_md_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(files),
-        Err(e) => return Err(e).wrap_err_with(|| format!("failed to list {}", dir.display())),
-    };
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "md") && path.is_file() {
-            files.push(path);
-        }
-    }
-    files.sort();
-    Ok(files)
 }
 
 /// All archive month files.
