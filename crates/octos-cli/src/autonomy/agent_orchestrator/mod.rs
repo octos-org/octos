@@ -3229,34 +3229,30 @@ impl InProcessAgentOrchestrator {
     /// claim is persisted through the goal's own ledger, so it is recovered
     /// by any process that reopens the ledger after a restart.
     pub(crate) fn claim_main_tree_owner(&self, profile_data_dir: &std::path::Path, goal_id: &str) {
-        let profile_data_dir = profile_data_dir.to_path_buf();
-        let goal_id = goal_id.to_owned();
-        offload_goal_ledger_io(move || {
-            let ledger_dir = Self::goal_ledger_dir(&profile_data_dir);
-            if let Err(error) = std::fs::create_dir_all(&ledger_dir) {
-                tracing::warn!(%error, "main-tree owner claim: ledger dir create failed (best-effort)");
+        let ledger_dir = Self::goal_ledger_dir(profile_data_dir);
+        if let Err(error) = std::fs::create_dir_all(&ledger_dir) {
+            tracing::warn!(%error, "main-tree owner claim: ledger dir create failed (best-effort)");
+            return;
+        }
+        let ledger_path = Self::goal_ledger_path(profile_data_dir, goal_id);
+        let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                tracing::warn!(%error, ledger = %ledger_path.display(),
+                    "main-tree owner claim: ledger open failed (best-effort)");
                 return;
             }
-            let ledger_path = Self::goal_ledger_path(&profile_data_dir, &goal_id);
-            let ledger = match octos_fleet::GoalLedger::open(&ledger_path) {
-                Ok(ledger) => ledger,
-                Err(error) => {
-                    tracing::warn!(%error, ledger = %ledger_path.display(),
-                        "main-tree owner claim: ledger open failed (best-effort)");
-                    return;
-                }
-            };
-            let now = current_epoch_ms() as i64;
-            match ledger.claim_main_tree_owner(&goal_id, now) {
-                Ok(owner) if owner != goal_id => tracing::info!(
-                    owner = %owner,
-                    claimant = %goal_id,
-                    "main tree already owned — claim ignored (first-writer-wins)"
-                ),
-                Ok(_) => tracing::info!(owner = %goal_id, "main-tree owner recorded"),
-                Err(error) => tracing::warn!(%error, "main-tree owner claim failed (best-effort)"),
-            }
-        });
+        };
+        let now = current_epoch_ms() as i64;
+        match ledger.claim_main_tree_owner(goal_id, now) {
+            Ok(owner) if owner != goal_id => tracing::info!(
+                owner = %owner,
+                claimant = %goal_id,
+                "main tree already owned — claim ignored (first-writer-wins)"
+            ),
+            Ok(_) => tracing::info!(owner = %goal_id, "main-tree owner recorded"),
+            Err(error) => tracing::warn!(%error, "main-tree owner claim failed (best-effort)"),
+        }
     }
 
     /// #20b — wire the shell tool's main-tree sovereignty provider for this
@@ -3296,6 +3292,9 @@ impl InProcessAgentOrchestrator {
                 // (first-writer-wins) so later cross-goal checkouts are refused.
                 if let (Some(b), Some(goal)) = (branch.as_deref(), caller_goal_id) {
                     if b != "main" && b != "master" {
+                        // Complete the claim BEFORE scanning ledgers below so
+                        // the shell sovereignty decision never observes a stale
+                        // pre-claim `None` owner.
                         orchestrator.claim_main_tree_owner(&profile_data_dir_for_closure, goal);
                     }
                 }
@@ -5468,7 +5467,7 @@ impl InProcessAgentOrchestrator {
         // guard's Drop re-locks the state (no self-deadlock), and the claim
         // is released on every exit path, panic included.
         let mut clear_claim_guard: Option<ClearDispatchClaimGuard> = None;
-        let (removed, generation, fleet_store) = {
+        let (removed, generation, fleet_store, supervisor_store) = {
             let mut state = self.state();
             let removed = match state.goals.get(&key) {
                 Some(goal) if goal.profile_id == request.profile_id => state.goals.remove(&key),
@@ -5483,7 +5482,6 @@ impl InProcessAgentOrchestrator {
                 None => None,
             };
             if removed.is_some() {
-                persist_goal_cleared(&state, &key, &request.profile_id);
                 // #2064(a) — serialize with the continuation dispatcher,
                 // under the SAME lock that removed the record: claim the
                 // dispatch marker when it is free (released by the guard
@@ -5509,10 +5507,17 @@ impl InProcessAgentOrchestrator {
             // identity = the scoped key this clear resolved and removed under.
             let generation = next_goal_event_generation(&mut state, &key);
             let fleet_store = state.fleet_store.clone();
-            (removed, generation, fleet_store)
+            let supervisor_store = state.supervisor_store.clone();
+            (removed, generation, fleet_store, supervisor_store)
         };
         let cleared = removed.is_some();
         if let Some(goal) = removed {
+            // Persist the cleared goal record OUTSIDE `self.state()` AND
+            // synchronously before acknowledging `session/goal/clear`, so an
+            // immediate process/stdio exit cannot resurrect the cleared goal
+            // on restart while still never holding the global runtime mutex
+            // across disk I/O.
+            persist_goal_cleared_durable(supervisor_store.as_ref(), &key, &request.profile_id);
             if let (Some(fleet_id), Some(store)) = (goal.fleet_id.clone(), fleet_store) {
                 match tokio::runtime::Handle::try_current() {
                     Ok(handle) => {
@@ -13593,45 +13598,11 @@ fn group_status_for_goal(status: &str) -> GroupStatus {
     }
 }
 
-fn persist_goal_cleared(state: &AutonomyRuntimeState, session_id: &SessionKey, profile_id: &str) {
-    let now = now_ms();
-    let goal = AutonomyGoalRecord {
-        profile_id: profile_id.to_owned(),
-        goal_id: format!("cleared_{}", now.max(0)),
-        objective: String::new(),
-        status: "cleared".to_owned(),
-        token_budget: GOAL_DEFAULT_TOKEN_BUDGET,
-        tokens_used: 0,
-        time_used_seconds: 0,
-        ledger_additive_tokens: 0,
-        ledger_additive_time_seconds: 0,
-        created_at_ms: now,
-        updated_at_ms: now,
-        continuations_used: 0,
-        last_continued_at_ms: 0,
-        rate_window_start_ms: now,
-        rate_window_count: 0,
-        wrap_up_emitted: false,
-        consecutive_failed_turns: 0,
-        no_progress_turns: 0,
-        fleet_id: None,
-        controller_workspace_root: None,
-        controller_workspace_has_runtime_hint: None,
-        revision: 0,
-        wrap_up_generation: 0,
-    };
-    persist_goal_state(state, session_id, &goal, true);
-}
-
-fn persist_goal_state_with_store(
-    store: Option<&SupervisorStore>,
+fn build_goal_state_event(
     session_id: &SessionKey,
     goal: &AutonomyGoalRecord,
     cleared: bool,
-) {
-    let Some(store) = store else {
-        return;
-    };
+) -> (String, SupervisorEvent) {
     let now = now_ms_u64();
     let mut group = SupervisedGroupRecord::new(autonomy_goal_group_id(session_id), now);
     group.parent_session_id = Some(session_id.to_string());
@@ -13678,8 +13649,59 @@ fn persist_goal_state_with_store(
         group.group_id,
         unique_event_suffix()
     );
+    (event_id, SupervisorEvent::GroupRegistered { group })
+}
+
+fn persist_goal_cleared_durable(
+    store: Option<&SupervisorStore>,
+    session_id: &SessionKey,
+    profile_id: &str,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    let now = now_ms();
+    let goal = AutonomyGoalRecord {
+        profile_id: profile_id.to_owned(),
+        goal_id: format!("cleared_{}", now.max(0)),
+        objective: String::new(),
+        status: "cleared".to_owned(),
+        token_budget: GOAL_DEFAULT_TOKEN_BUDGET,
+        tokens_used: 0,
+        time_used_seconds: 0,
+        ledger_additive_tokens: 0,
+        ledger_additive_time_seconds: 0,
+        created_at_ms: now,
+        updated_at_ms: now,
+        continuations_used: 0,
+        last_continued_at_ms: 0,
+        rate_window_start_ms: now,
+        rate_window_count: 0,
+        wrap_up_emitted: false,
+        consecutive_failed_turns: 0,
+        no_progress_turns: 0,
+        fleet_id: None,
+        controller_workspace_root: None,
+        controller_workspace_has_runtime_hint: None,
+        revision: 0,
+        wrap_up_generation: 0,
+    };
+    let (event_id, event) = build_goal_state_event(session_id, &goal, true);
+    let _ = store.append_event(event_id, event);
+}
+
+fn persist_goal_state_with_store(
+    store: Option<&SupervisorStore>,
+    session_id: &SessionKey,
+    goal: &AutonomyGoalRecord,
+    cleared: bool,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    let (event_id, event) = build_goal_state_event(session_id, goal, cleared);
     store.spawn_best_effort(move |store| {
-        let _ = store.append_event(event_id, SupervisorEvent::GroupRegistered { group });
+        let _ = store.append_event(event_id, event);
     });
 }
 

@@ -1134,6 +1134,10 @@ pub struct SupervisorStore {
     /// writes so concurrent background persistence tasks do not spin against
     /// each other's append lockfile or block Tokio worker threads.
     io_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Number of queued or in-flight `spawn_best_effort` writes (for deterministic
+    /// drain in tests and graceful shutdown).
+    pending_writes: Arc<std::sync::atomic::AtomicUsize>,
+    writes_idle: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug)]
@@ -1158,6 +1162,8 @@ impl SupervisorStore {
             append_fsync_every: None,
             seq_cache: Arc::new(Mutex::new(SeqCache::default())),
             io_gate: Arc::new(tokio::sync::Mutex::new(())),
+            pending_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            writes_idle: Arc::new(tokio::sync::Notify::new()),
             root_dir,
         }
     }
@@ -1172,20 +1178,36 @@ impl SupervisorStore {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let gate = Arc::clone(&self.io_gate);
+                let pending = Arc::clone(&self.pending_writes);
+                let idle = Arc::clone(&self.writes_idle);
                 let store = self.clone();
+                pending.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 handle.spawn(async move {
                     let _permit = gate.lock().await;
                     let _ = tokio::task::spawn_blocking(move || work(store)).await;
+                    if pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                        idle.notify_waiters();
+                    }
                 });
             }
             Err(_) => work(self.clone()),
         }
     }
 
+    /// Wait until all previously queued `spawn_best_effort` writes have completed.
     #[cfg(test)]
     pub(crate) async fn flush_pending_writes(&self) {
-        tokio::task::yield_now().await;
-        let _permit = self.io_gate.lock().await;
+        loop {
+            let notified = self.writes_idle.notified();
+            if self
+                .pending_writes
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Load the current state: snapshot (if any) plus a replay of the ledger

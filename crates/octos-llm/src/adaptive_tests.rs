@@ -308,3 +308,68 @@ async fn t12_adaptive_router_late_failure_credits_actual_serving_failover_slot()
     )
     .await;
 }
+
+#[tokio::test]
+async fn m2_codex_hedge_fast_alternate_model_not_found_does_not_abort_healthy_primary() {
+    let primary_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let alternate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    struct SlowHealthyPrimary {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for SlowHealthyPrimary {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            _config: &ChatConfig,
+        ) -> Result<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            Ok(ChatResponse {
+                content: Some("from-healthy-primary".into()),
+                reasoning_content: None,
+                tool_calls: vec![],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+                provider_index: None,
+            })
+        }
+        fn model_id(&self) -> &str {
+            "primary-m"
+        }
+        fn provider_name(&self) -> &str {
+            "primary"
+        }
+    }
+
+    let router = AdaptiveRouter::new(
+        vec![
+            Arc::new(SlowHealthyPrimary {
+                calls: primary_calls.clone(),
+            }),
+            Arc::new(TypedErrorProvider {
+                name: "alternate",
+                model: "bad-m",
+                kind: Some(crate::error::LlmErrorKind::ModelNotFound {
+                    model: "bad-m".into(),
+                }),
+                calls: alternate_calls.clone(),
+            }),
+        ],
+        &[],
+        AdaptiveConfig {
+            probe_probability: 0.0,
+            ..Default::default()
+        },
+    );
+    router.set_mode(AdaptiveMode::Hedge);
+
+    let resp = router
+        .chat(&[], &[], &ChatConfig::default())
+        .await
+        .expect("healthy primary must succeed even when speculative hedge alternate fails with ModelNotFound");
+    assert_eq!(resp.content.as_deref(), Some("from-healthy-primary"));
+}

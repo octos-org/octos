@@ -70,11 +70,12 @@ impl BrowserSession {
         for var in BLOCKED_ENV_VARS {
             builder = builder.env(*var, "");
         }
-        for (name, _) in std::env::vars() {
-            if octos_core::is_secret_env_name(&name)
-                || octos_core::is_registered_secret_env_name(&name)
+        for (name, _) in std::env::vars_os() {
+            if let Some(name_str) = name.to_str()
+                && (octos_core::is_secret_env_name(name_str)
+                    || octos_core::is_registered_secret_env_name(name_str))
             {
-                builder = builder.env(name, "");
+                builder = builder.env(name_str, "");
             }
         }
 

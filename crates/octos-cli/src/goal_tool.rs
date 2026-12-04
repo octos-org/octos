@@ -581,10 +581,8 @@ impl Tool for GoalGetTool {
             // Offload SQLite GoalLedger reads to Tokio's blocking pool so
             // `GoalLedger::open` / busy_timeout never stalls an executor worker.
             // Also fold in the DURABLE ledger findings (persisted when each
-            // goal-scoped peer completed a turn), OPEN escalations (#1967,
-            // compact shape ≤300 chars, omitted when none are open), and the
-            // bounded ledger DIGEST (#1945, fixed-size summary with task
-            // counts, finding aggregates, and cost_tokens).
+            // goal-scoped peer completed a turn). These survive restarts and
+            // result.md overwrites — the authoritative history.
             let (ledger_findings, open_escalations, ledger_digest) = {
                 let data_dir = data_dir.clone();
                 let goal_id = goal_id.clone();
@@ -603,6 +601,12 @@ impl Tool for GoalGetTool {
                     map.insert("ledger_findings".to_owned(), Value::Array(ledger_findings));
                 }
             }
+            // #1967 — fold in the goal's OPEN escalations (rows written when a
+            // goal-scoped peer parks on an approval/question). Until this read
+            // the escalations table was write-only: a master that missed the
+            // park-time wake could never rediscover a blocked peer from
+            // goal_get. Open rows only, compact shape (question ≤300 chars),
+            // omitted entirely when none are open.
             if !open_escalations.is_empty() {
                 if let Value::Object(map) = &mut snapshot {
                     map.insert(
@@ -611,6 +615,17 @@ impl Tool for GoalGetTool {
                     );
                 }
             }
+            // #1945 — and the bounded ledger DIGEST, what a master
+            // re-orienting after a restart reads: fixed-size however large
+            // the goal grew, absent when the goal has no ledger file. Keys:
+            // `tasks` = counts by status over the ledger's FK stub rows —
+            // production only ever writes `running` stubs today and nothing
+            // updates them, so real counts read {"running": N} until a task-
+            // status writer lands; `findings.total`/`by_lifecycle`/`by_kind`
+            // = SQL aggregates over ALL findings, task-less rows included;
+            // `cost_tokens` sums the real per-finding charges (#1965) —
+            // Completed peer turns carry real usage; errored/interrupted
+            // turns under-charge 0 until #1969 lands.
             if let Some(ledger_digest) = ledger_digest {
                 if let Value::Object(map) = &mut snapshot {
                     map.insert("ledger_digest".to_owned(), ledger_digest);

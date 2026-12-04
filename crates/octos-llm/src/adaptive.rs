@@ -2316,6 +2316,17 @@ impl AdaptiveRouter {
                     Ok(resp) => Some(Ok(resp)),
                     // Primary failed — try alternate sequentially (it was
                     // cancelled by select); name both lanes if it fails too.
+                    Err(first) if !RetryProvider::should_failover(&first) => {
+                        let failures = [LaneFailure::capture(
+                            self.slots[primary_idx].provider.as_ref(),
+                            &first,
+                        )];
+                        Some(Err(attribute_lane_failures(
+                            first,
+                            LANE_FAILED_NOT_FAILOVER_WORTHY,
+                            &failures,
+                        )))
+                    }
                     Err(first) => Some(
                         self.hedge_alternate(
                             primary_idx,
@@ -2346,6 +2357,9 @@ impl AdaptiveRouter {
                     Ok(resp) => Some(Ok(resp)),
                     // Alternate failed — try primary sequentially; name both
                     // lanes if it fails too.
+                    // Alternate failed — always try primary sequentially (even if
+                    // the speculative alternate returned ModelNotFound, it must
+                    // never suppress a healthy primary).
                     Err(first) => Some(
                         self.hedge_alternate(
                             alternate_idx,
@@ -2374,17 +2388,6 @@ impl AdaptiveRouter {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        if !RetryProvider::should_failover(&first) {
-            let failures = [LaneFailure::capture(
-                self.slots[failed_idx].provider.as_ref(),
-                &first,
-            )];
-            return Err(attribute_lane_failures(
-                first,
-                LANE_FAILED_NOT_FAILOVER_WORTHY,
-                &failures,
-            ));
-        }
         match self
             .try_chat(
                 next_idx,

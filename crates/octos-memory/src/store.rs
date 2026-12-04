@@ -367,6 +367,11 @@ pub struct EpisodeStore {
     /// another process (see the type-level docs).
     db: Option<Arc<Database>>,
     index: RwLock<HybridIndex>,
+    /// Serializes redb+index mutations (`store`, `store_if_absent`,
+    /// `store_embedding`, `delete_by_id`) with full-index rebuilds
+    /// (`compact_index`, `reset_embedding_provenance`) so a rebuild can never
+    /// swap an older snapshot over a newer write.
+    index_write_gate: Arc<tokio::sync::Mutex<()>>,
     dimension: usize,
     /// Persisted embedding provenance loaded from `episodes.redb`.
     stored_provenance: RwLock<Option<EmbeddingProvenance>>,
@@ -429,6 +434,7 @@ impl EpisodeStore {
         Ok(Self {
             db: Some(Arc::new(db)),
             index: RwLock::new(HybridIndex::new(DEFAULT_DIMENSION)),
+            index_write_gate: Arc::new(tokio::sync::Mutex::new(())),
             dimension: DEFAULT_DIMENSION,
             stored_provenance: RwLock::new(None),
             provenance_mismatch: RwLock::new(None),
@@ -646,6 +652,7 @@ impl EpisodeStore {
             Some((db, index, stored_provenance, provenance_mismatch)) => Ok(Self {
                 db: Some(Arc::new(db)),
                 index: RwLock::new(index),
+                index_write_gate: Arc::new(tokio::sync::Mutex::new(())),
                 dimension,
                 stored_provenance: RwLock::new(stored_provenance),
                 provenance_mismatch: RwLock::new(provenance_mismatch),
@@ -663,6 +670,7 @@ impl EpisodeStore {
                 Ok(Self {
                     db: None,
                     index: RwLock::new(HybridIndex::new(dimension)),
+                    index_write_gate: Arc::new(tokio::sync::Mutex::new(())),
                     dimension,
                     stored_provenance: RwLock::new(None),
                     provenance_mismatch: RwLock::new(None),
@@ -722,6 +730,7 @@ impl EpisodeStore {
         let Some(db) = self.db.clone() else {
             return Ok(());
         };
+        let _gate = self.index_write_gate.lock().await;
         let active_for_db = active.clone();
         let rebuilt = tokio::task::spawn_blocking(move || -> Result<HybridIndex> {
             let write_txn = db.begin_write()?;
@@ -758,6 +767,11 @@ impl EpisodeStore {
     /// Rebuild the in-memory hybrid index from `episodes.redb` to reclaim
     /// accumulated tombstones from deletions. Returns `true` if compacted.
     pub async fn compact_index(&self) -> Result<bool> {
+        let _gate = self.index_write_gate.lock().await;
+        self.compact_index_locked().await
+    }
+
+    async fn compact_index_locked(&self) -> Result<bool> {
         let Some(db) = self.db.clone() else {
             return Ok(false);
         };
@@ -783,6 +797,7 @@ impl EpisodeStore {
     /// DB to fetch bodies from. The intent is "writes accepted, reads
     /// empty," not in-memory persistence.
     pub async fn store(&self, episode: Episode) -> Result<()> {
+        let _gate = self.index_write_gate.lock().await;
         let episode_id = episode.id.clone();
         let episode_id_for_index = episode_id.clone();
         let summary = episode.summary.clone();
@@ -858,6 +873,7 @@ impl EpisodeStore {
         episode: Episode,
         recall: Option<Arc<RecallStore>>,
     ) -> Result<Option<EpisodeHandoffPermit>> {
+        let _gate = self.index_write_gate.lock().await;
         let marker_root = self.handoff_marker_root.clone();
         let db = self.db.clone();
         let expected_width = self
@@ -1281,6 +1297,7 @@ impl EpisodeStore {
     }
 
     pub async fn store_embedding(&self, episode_id: &str, embedding: Vec<f32>) -> Result<()> {
+        let _gate = self.index_write_gate.lock().await;
         // Degraded fallback: skip the disk write, update the in-memory
         // embedding entry only, return success.
         let Some(db) = self.db.clone() else {
@@ -1326,6 +1343,7 @@ impl EpisodeStore {
     /// `false` (there is nothing the degraded handle can authoritatively
     /// claim was persisted).
     pub async fn delete_by_id(&self, episode_id: &str) -> Result<bool> {
+        let _gate = self.index_write_gate.lock().await;
         // Degraded fallback: no DB to delete from; clear the in-memory
         // entry (if any) and report `false`.
         let Some(db) = self.db.clone() else {
@@ -1418,7 +1436,7 @@ impl EpisodeStore {
                 }
             };
             if needs_compaction {
-                if let Err(e) = self.compact_index().await {
+                if let Err(e) = self.compact_index_locked().await {
                     warn!("failed to compact hybrid index after deletes: {e}");
                 }
             }

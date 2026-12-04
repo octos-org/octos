@@ -1138,12 +1138,34 @@ impl HookExecutor {
                                 ?event,
                                 "hook modified event payload"
                             );
-                            let (sanitized_modified, _) = sanitize_payload(
-                                active_payload.tool_name.as_deref(),
-                                Some(modified_args.clone()),
-                                None,
-                            );
-                            active_payload.arguments = sanitized_modified;
+                            if event == HookEvent::BeforeSpawnVerify {
+                                // `BeforeSpawnVerify` hooks replace the top-level
+                                // `output_files` list (either a JSON string array
+                                // or `{"output_files": [...]}`), not `arguments`.
+                                let maybe_files = match &modified_args {
+                                    serde_json::Value::Array(items) => Some(items),
+                                    serde_json::Value::Object(obj) => {
+                                        obj.get("output_files").and_then(|v| v.as_array())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(items) = maybe_files {
+                                    let parsed: Option<Vec<String>> = items
+                                        .iter()
+                                        .map(|v| v.as_str().map(str::to_owned))
+                                        .collect();
+                                    if let Some(files) = parsed {
+                                        active_payload.output_files = files;
+                                    }
+                                }
+                            } else {
+                                let (sanitized_modified, _) = sanitize_payload(
+                                    active_payload.tool_name.as_deref(),
+                                    Some(modified_args.clone()),
+                                    None,
+                                );
+                                active_payload.arguments = sanitized_modified;
+                            }
                             match serde_json::to_string(&active_payload) {
                                 Ok(updated_json) => {
                                     payload_json = updated_json;
@@ -1564,6 +1586,47 @@ mod t13_hooks_tests {
         assert!(
             matches!(res, HookResult::Deny(ref msg) if msg.contains("blocked .env write")),
             "second deny hook must run on modified payload instead of short-circuiting; got: {res:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m2_codex_before_spawn_verify_modifier_updates_output_files_for_next_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = vec![
+            HookConfig {
+                event: HookEvent::BeforeSpawnVerify,
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    r#"printf '["/tmp/replacement.txt"]'; exit 2"#.into(),
+                ],
+                tool_filter: vec![],
+                path_filter: vec![],
+                requires_bin: None,
+                timeout_ms: 5000,
+            },
+            HookConfig {
+                event: HookEvent::BeforeSpawnVerify,
+                command: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    r#"cat | grep -q '/tmp/replacement.txt' && { printf 'saw replacement'; exit 1; } || exit 0"#.into(),
+                ],
+                tool_filter: vec![],
+                path_filter: vec![],
+                requires_bin: None,
+                timeout_ms: 5000,
+            },
+        ];
+        let exec = HookExecutor::new(hooks);
+        let mut payload = HookPayload::empty(HookEvent::BeforeSpawnVerify);
+        payload.output_files = vec!["/tmp/original.txt".into()];
+        payload.cwd = Some(dir.path().to_string_lossy().into_owned());
+        let res = exec.run(HookEvent::BeforeSpawnVerify, &payload).await;
+        assert!(
+            matches!(res, HookResult::Deny(ref msg) if msg.contains("saw replacement")),
+            "subsequent BeforeSpawnVerify hook must observe updated output_files; got: {res:?}"
         );
     }
 }

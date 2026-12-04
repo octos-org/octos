@@ -993,7 +993,18 @@ impl UiProtocolLedger {
                 return Arc::clone(existing);
             }
             let evicted = if inner.sessions.len() >= self.config.active_session_cap {
-                inner.lru.pop_back().and_then(|victim| {
+                // Only evict a victim shard that no live operation currently
+                // holds an Arc clone to (`strong_count == 1`), so an active
+                // appender can never race with a freshly re-hydrated shard for
+                // the same session_id and reuse cursor numbers.
+                let victim_pos = inner.lru.iter().rposition(|candidate| {
+                    inner
+                        .sessions
+                        .get(candidate)
+                        .is_some_and(|s| Arc::strong_count(s) == 1)
+                });
+                victim_pos.and_then(|pos| {
+                    let victim = inner.lru.remove(pos)?;
                     inner.sessions.remove(&victim).map(|shard| {
                         inner.evicted_count = inner.evicted_count.saturating_add(1);
                         (victim, shard)
@@ -1312,10 +1323,55 @@ impl UiProtocolLedger {
         self.clear_read_failure(storage_id);
         let total_disk_bytes = snapshot.total_disk_bytes;
         let replayed_events = snapshot.retained_entries.len();
-        let shard = self.get_or_create_shard(storage_id);
-        let mut hydrated_now = false;
-        let mut added_disk_bytes = 0u64;
-        {
+        // Hydrate a fresh SessionShard BEFORE registering it in `inner.sessions`
+        // so no concurrent writer can ever observe an empty unhydrated shard
+        // and allocate cursor 1 for an existing session.
+        let snapshot_head_seq = snapshot.head_seq;
+        let mut prepared = SessionShard::new();
+        hydrate_session_from_snapshot(&mut prepared.ledger, snapshot);
+        let (shard, unused_prepared, evicted) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(existing) = inner.sessions.get(storage_id) {
+                (Arc::clone(existing), Some(prepared), None)
+            } else {
+                let evicted = if inner.sessions.len() >= self.config.active_session_cap {
+                    let victim_pos = inner.lru.iter().rposition(|candidate| {
+                        inner
+                            .sessions
+                            .get(candidate)
+                            .is_some_and(|s| Arc::strong_count(s) == 1)
+                    });
+                    victim_pos.and_then(|pos| {
+                        let victim = inner.lru.remove(pos)?;
+                        inner.sessions.remove(&victim).map(|shard| {
+                            inner.evicted_count = inner.evicted_count.saturating_add(1);
+                            (victim, shard)
+                        })
+                    })
+                } else {
+                    None
+                };
+                let inserted = Arc::new(Mutex::new(prepared));
+                inner
+                    .sessions
+                    .insert(storage_id.clone(), Arc::clone(&inserted));
+                (inserted, None, evicted)
+            }
+        };
+        if let Some((victim, victim_shard)) = evicted {
+            let guard = victim_shard.lock().unwrap_or_else(|p| p.into_inner());
+            self.preserve_write_failure(&victim, &guard.ledger);
+            info!(
+                target = "octos::ledger",
+                session_id = %victim.0,
+                cause = "lru_cap",
+                evicted_in_memory_bytes = guard.ledger.in_memory_bytes,
+                "ledger evicted session from in-memory cache"
+            );
+        }
+        let mut hydrated_now = unused_prepared.is_none();
+        let mut added_disk_bytes = if hydrated_now { total_disk_bytes } else { 0 };
+        if let Some(mut prepared) = unused_prepared {
             let mut guard = shard.lock().unwrap_or_else(|p| p.into_inner());
             check_session_available(storage_id, &guard.ledger)?;
             self.check_recovery_latch(storage_id)?;
@@ -1323,11 +1379,11 @@ impl UiProtocolLedger {
             // `replay_after_from_disk_with_head`): an append that landed
             // while we were reading disk made the ring newer than our
             // snapshot — never roll it back.
-            if guard.ledger.next_seq <= snapshot.head_seq {
+            if guard.ledger.next_seq <= snapshot_head_seq {
                 if guard.ledger.next_seq == 0 && guard.ledger.entries.is_empty() {
                     hydrated_now = true;
                 }
-                hydrate_session_from_snapshot(&mut guard.ledger, snapshot);
+                std::mem::swap(&mut guard.ledger, &mut prepared.ledger);
                 added_disk_bytes = total_disk_bytes;
             }
         }

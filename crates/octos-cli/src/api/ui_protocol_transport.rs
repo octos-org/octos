@@ -20106,14 +20106,6 @@ fn close_authorized_peer(
             "failed to write close marker for peer '{slug}': {err}"
         ));
     }
-    // The fence branch lives in the peer's own clone, so pull it into the
-    // workspace repo now that the peer is done — otherwise its work is
-    // invisible from the workspace and looks like it never happened.
-    // AFTER the marker: collection is best-effort and must never leave a
-    // peer un-closed. Reclaim the peer's standalone `wt/` clone immediately
-    // once its `peer/<slug>` branch has been fetched back into the workspace.
-    collect_peer_branch(peer_dir, slug);
-    crate::peers::remove_peer_clone_checkout(peer_dir);
     // #436 leak fix — the marker now refuses NEW sends; actively CANCEL +
     // tombstone any injection queued for this peer BEFORE the close so
     // nothing stays stranded in the durable queue (the drain gates skip a
@@ -20128,17 +20120,26 @@ fn close_authorized_peer(
         );
     }
     // #1842(a) — ABORT the peer's in-flight turn through the interrupt path
-    // `run_standalone_turn` honors, so a closed peer definitively STOPS and
-    // cannot park again after the sweep below. Ordered after the durable
-    // marker (which already refuses any new park, #1842(b)) and before the
-    // wire eviction (which removes the slug→session mapping this resolves
-    // through). Best-effort and non-blocking.
+    // `run_standalone_turn` honors BEFORE collecting and reclaiming `wt/`,
+    // so a running turn cannot race the fetch or mutate the checkout being
+    // removed. Ordered after the durable marker (which already refuses any new
+    // park, #1842(b)) and before the wire eviction (which removes the
+    // slug→session mapping this resolves through). Best-effort and non-blocking.
     interrupt_closed_peer_turn(profile_id, slug);
     // #P1-2 — cancel any pending approval/question this peer is parked on
     // (from the authoritative store) so its in-flight turn is released
     // fail-closed. BEFORE the wire eviction below, which removes the
     // slug→session mapping the cancel derives its trusted session key from.
     cancel_peer_pending_on_close(contracts, profile_id, slug, emit_cancelled);
+    // The fence branch lives in the peer's own clone, so pull it into the
+    // workspace repo now that the peer is stopped — otherwise its work is
+    // invisible from the workspace and looks like it never happened.
+    // Reclaim the peer's standalone `wt/` clone ONLY when collection succeeded
+    // and the worktree is clean so uncommitted or unfetched commits are never
+    // permanently destroyed.
+    if collect_peer_branch(peer_dir, slug) {
+        crate::peers::remove_peer_clone_checkout(peer_dir);
+    }
     // #1967 — the cancel above released the live oneshot, but the
     // escalation row written at park time
     // (`model_goal_record_peer_escalation`) is DURABLE: with the peer now

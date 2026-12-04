@@ -2822,11 +2822,15 @@ pub(crate) fn remove_peer_worktree(workspace_root: &Path, dir: &Path) {
 /// Best-effort by design: a peer that never committed, was staged without a
 /// worktree, or whose clone is gone simply has nothing to collect, and none of
 /// those should fail the close.
+/// Pull `peer/<slug>` from the peer's standalone `wt/` clone into its parent
+/// workspace repo. Returns `true` ONLY when it is safe to reclaim `wt/`
+/// (either `wt/` has no `.git`, OR `git fetch` succeeded AND the clone has no
+/// uncommitted dirty files in `git status --porcelain`).
 #[cfg(feature = "api")]
-pub(crate) fn collect_peer_branch(peer_dir: &Path, slug: &str) {
+pub(crate) fn collect_peer_branch(peer_dir: &Path, slug: &str) -> bool {
     let clone = peer_dir.join("wt");
     if !clone.join(".git").exists() {
-        return;
+        return true;
     }
     // The clone's `origin` IS the workspace repo it was cloned from, so the
     // destination is self-describing — no need to thread a workspace root
@@ -2839,17 +2843,17 @@ pub(crate) fn collect_peer_branch(peer_dir: &Path, slug: &str) {
         .output()
     {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-        _ => return,
+        _ => return false,
     };
     if origin.is_empty() {
-        return;
+        return false;
     }
     let workspace_root = PathBuf::from(origin);
     let branch = format!("peer/{slug}");
     // `+` forces the update: a re-opened peer that committed again must not be
     // refused for a non-fast-forward.
     let refspec = format!("+{branch}:{branch}");
-    match std::process::Command::new("git")
+    let fetched = match std::process::Command::new("git")
         .arg("-C")
         .arg(&workspace_root)
         .args(["fetch", "--no-tags", "--quiet"])
@@ -2859,14 +2863,54 @@ pub(crate) fn collect_peer_branch(peer_dir: &Path, slug: &str) {
     {
         Ok(out) if out.status.success() => {
             tracing::info!(slug, branch = %branch, "collected peer branch from its clone");
+            true
         }
-        Ok(out) => tracing::warn!(
-            slug,
-            branch = %branch,
-            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-            "could not collect the peer branch (it may have committed nothing)"
-        ),
-        Err(error) => tracing::warn!(slug, %error, "failed to run git to collect the peer branch"),
+        Ok(out) => {
+            tracing::warn!(
+                slug,
+                branch = %branch,
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                "could not collect the peer branch — retaining wt/ clone to avoid losing commits"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                slug,
+                %error,
+                "failed to run git to collect the peer branch — retaining wt/ clone"
+            );
+            false
+        }
+    };
+    if !fetched {
+        return false;
+    }
+    // Verify the clone worktree has no uncommitted changes before allowing
+    // deletion so un-committed edits are never silently discarded.
+    match std::process::Command::new("git")
+        .arg("-C")
+        .arg(&clone)
+        .args(["status", "--porcelain"])
+        .output()
+    {
+        Ok(out) if out.status.success() && out.stdout.is_empty() => true,
+        Ok(out) => {
+            tracing::warn!(
+                slug,
+                dirty = !out.stdout.is_empty(),
+                "peer wt/ clone has uncommitted changes — retaining wt/ to avoid data loss"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                slug,
+                %error,
+                "failed to check git status on peer wt/ clone — retaining wt/"
+            );
+            false
+        }
     }
 }
 
@@ -2915,11 +2959,20 @@ pub(crate) fn sweep_closed_peer_clones(peers_root: &Path) -> usize {
         if !peer_dir.join("closed").is_file() || !peer_dir.join("wt").exists() {
             continue;
         }
-        #[cfg(feature = "api")]
-        if let Some(slug) = peer_dir.file_name().and_then(|n| n.to_str()) {
-            collect_peer_branch(&peer_dir, slug);
-        }
-        if remove_peer_clone_checkout(&peer_dir) {
+        let safe_to_reclaim = {
+            #[cfg(feature = "api")]
+            {
+                peer_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|slug| collect_peer_branch(&peer_dir, slug))
+            }
+            #[cfg(not(feature = "api"))]
+            {
+                !peer_dir.join("wt").join(".git").exists()
+            }
+        };
+        if safe_to_reclaim && remove_peer_clone_checkout(&peer_dir) {
             swept += 1;
         }
     }
@@ -4684,7 +4737,7 @@ mod t11_peer_clone_gc_tests {
         std::fs::write(peer_dir.join("brief.md"), "brief").expect("write brief");
 
         // Collect branch + remove clone checkout (as peer_close does).
-        collect_peer_branch(&peer_dir, "alpha");
+        assert!(collect_peer_branch(&peer_dir, "alpha"));
         assert!(remove_peer_clone_checkout(&peer_dir));
         assert!(!wt.exists(), "peers/alpha/wt clone must be reclaimed");
         assert!(
@@ -4705,16 +4758,38 @@ mod t11_peer_clone_gc_tests {
         );
         assert_eq!(String::from_utf8_lossy(&show.stdout), "peer output\n");
 
-        // Orphan sweep: closed peer `beta` with leftover `wt` is reclaimed; open peer `gamma` stays.
+        // Orphan sweep: closed peer `beta` with leftover non-git `wt` is reclaimed;
+        // open peer `gamma` stays; closed peer `delta` with uncommitted dirty files
+        // in its git clone is RETAINED so uncollected edits are never lost.
         let beta = peers_root.join("beta");
         std::fs::create_dir_all(beta.join("wt")).expect("mkdir beta wt");
         std::fs::write(beta.join("closed"), "master\n1\n").expect("write beta closed");
         let gamma = peers_root.join("gamma");
         std::fs::create_dir_all(gamma.join("wt")).expect("mkdir gamma wt");
+        let delta = peers_root.join("delta");
+        let delta_wt = delta.join("wt");
+        std::fs::create_dir_all(&delta).expect("mkdir delta");
+        git(
+            &repo,
+            &[
+                "clone",
+                "--no-hardlinks",
+                "--quiet",
+                repo.to_str().unwrap(),
+                delta_wt.to_str().unwrap(),
+            ],
+        );
+        git(&delta_wt, &["checkout", "-b", "peer/delta"]);
+        std::fs::write(delta_wt.join("uncommitted.txt"), "keep me\n").expect("write dirty");
+        std::fs::write(delta.join("closed"), "master\n1\n").expect("write delta closed");
 
         let swept = sweep_closed_peer_clones(&peers_root);
         assert_eq!(swept, 1);
         assert!(!beta.join("wt").exists(), "closed orphan wt must be swept");
         assert!(gamma.join("wt").is_dir(), "open peer wt must not be swept");
+        assert!(
+            delta_wt.join("uncommitted.txt").is_file(),
+            "dirty closed peer clone must be retained to prevent data loss"
+        );
     }
 }

@@ -2013,8 +2013,9 @@ async fn probe_http(
     expected_status: u16,
     expected_contains: Option<&str>,
 ) -> Result<String, HttpProbeFailure> {
-    let client =
-        match octos_research::net::pinned_client(url, Duration::from_millis(timeout_ms)).await {
+    let budget = Duration::from_millis(timeout_ms);
+    let fut = async {
+        let client = match octos_research::net::pinned_client(url, budget).await {
             Ok(client) => client,
             Err(err) => {
                 return Err(HttpProbeFailure::Error(format!(
@@ -2022,19 +2023,25 @@ async fn probe_http(
                 )));
             }
         };
-    let response = match client.get(url).send().await {
-        Ok(response) => response,
-        Err(err) if err.is_timeout() => return Err(HttpProbeFailure::Timeout),
-        Err(err) => {
-            return Err(HttpProbeFailure::Error(format!(
-                "http probe request failed for {url}: {err}"
-            )));
-        }
+        let response = match client.get(url).send().await {
+            Ok(response) => response,
+            Err(err) if err.is_timeout() => return Err(HttpProbeFailure::Timeout),
+            Err(err) => {
+                return Err(HttpProbeFailure::Error(format!(
+                    "http probe request failed for {url}: {err}"
+                )));
+            }
+        };
+        let actual = response.status().as_u16();
+        let body = octos_research::net::read_capped(response, MAX_HTTP_PROBE_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        Ok((actual, body))
     };
-    let actual = response.status().as_u16();
-    let body = octos_research::net::read_capped(response, MAX_HTTP_PROBE_BODY_BYTES)
-        .await
-        .unwrap_or_default();
+    let (actual, body) = match tokio::time::timeout(budget, fut).await {
+        Ok(res) => res?,
+        Err(_) => return Err(HttpProbeFailure::Timeout),
+    };
     if actual != expected_status {
         let preview = preview_body(&body);
         return Err(HttpProbeFailure::Fail(format!(

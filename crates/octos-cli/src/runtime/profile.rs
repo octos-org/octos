@@ -1395,12 +1395,19 @@ impl ProfileRuntime {
             let index_dimension = embedder
                 .as_ref()
                 .map_or(octos_memory::EPISODIC_INDEX_DIMENSION, |e| e.dimension());
+            let provenance = episode_embedding_provenance(&config, embedder.as_deref());
 
-            let memory_open_result = match role {
-                BootstrapRole::Serve => {
+            let memory_open_result = match (role, provenance) {
+                (BootstrapRole::Serve, Some(prov)) => {
+                    EpisodeStore::open_with_provenance(data_dir, prov).await
+                }
+                (BootstrapRole::Serve, None) => {
                     EpisodeStore::open_with_dimension(data_dir, index_dimension).await
                 }
-                BootstrapRole::Gateway => {
+                (BootstrapRole::Gateway, Some(prov)) => {
+                    EpisodeStore::open_or_degraded_with_provenance(data_dir, prov).await
+                }
+                (BootstrapRole::Gateway, None) => {
                     EpisodeStore::open_or_degraded_with_dimension(data_dir, index_dimension).await
                 }
             };
@@ -2200,6 +2207,35 @@ pub(crate) async fn open_recall_store_strict(
     tokio::task::spawn_blocking(move || octos_memory::RecallStore::open(&dir, recall_config))
         .await
         .wrap_err("recall store open task failed")?
+}
+
+/// Derive the active `(provider, model, dimension)` provenance for
+/// `EpisodeStore` whenever an embedder is ready, mirroring `recall_config_for`.
+pub(crate) fn episode_embedding_provenance(
+    config: &Config,
+    embedder: Option<&dyn octos_llm::EmbeddingProvider>,
+) -> Option<octos_memory::EmbeddingProvenance> {
+    let provider = embedder.filter(|e| e.is_ready())?;
+    let dim = provider.dimension();
+    match config.embedding.as_ref() {
+        None => Some(octos_memory::EmbeddingProvenance::new(
+            "bundled",
+            crate::embed_model::DEFAULT_MODEL_ID,
+            dim,
+        )),
+        Some(e) => {
+            let model = e
+                .model
+                .clone()
+                .or_else(|| e.model_path.clone())
+                .unwrap_or_else(|| crate::embed_model::DEFAULT_MODEL_ID.to_string());
+            Some(octos_memory::EmbeddingProvenance::new(
+                e.provider.clone(),
+                model,
+                dim,
+            ))
+        }
+    }
 }
 
 /// The Recall geometry the runtime uses for `config` + `embedder`.

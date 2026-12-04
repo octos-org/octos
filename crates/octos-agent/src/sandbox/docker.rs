@@ -174,7 +174,12 @@ pub(crate) fn is_blocked_bind_source(source: &str) -> bool {
 /// Resolve a safe non-root `uid:gid` for `--user` on Unix (preferring the
 /// workspace owner when non-root so mounted workspace writes keep host
 /// ownership, falling back to `65534:65534` `nobody`).
-fn container_non_root_user(cwd: &Path) -> String {
+///
+/// For a root-owned non-world-writable workspace mounted `ReadWrite` (e.g. a
+/// `0755` root-owned CI checkout), returns `None` so writes into `/workspace`
+/// do not fail with `EACCES` (capabilities remain dropped via `--cap-drop ALL`
+/// and `--security-opt no-new-privileges`).
+fn container_non_root_user(cwd: &Path, mount_mode: &MountMode) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -182,12 +187,15 @@ fn container_non_root_user(cwd: &Path) -> String {
             let uid = meta.uid();
             let gid = meta.gid();
             if uid != 0 {
-                return format!("{uid}:{gid}");
+                return Some(format!("{uid}:{gid}"));
+            }
+            if *mount_mode == MountMode::ReadWrite && (meta.mode() & 0o002) == 0 {
+                return None;
             }
         }
     }
-    let _ = cwd;
-    "65534:65534".to_string()
+    let _ = (cwd, mount_mode);
+    Some("65534:65534".to_string())
 }
 
 /// Docker container sandbox.
@@ -389,7 +397,9 @@ impl DockerSandbox {
         // non-root user, no-new-privileges, and all capabilities dropped.
         cmd.arg("--read-only");
         cmd.arg("--tmpfs").arg("/tmp:rw,nosuid,nodev");
-        cmd.arg("--user").arg(container_non_root_user(cwd));
+        if let Some(user) = container_non_root_user(cwd, &self.config.mount_mode) {
+            cmd.arg("--user").arg(user);
+        }
         cmd.arg("--security-opt").arg("no-new-privileges");
         cmd.arg("--cap-drop").arg("ALL");
 
