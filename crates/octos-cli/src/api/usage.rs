@@ -68,10 +68,7 @@ pub async fn admin_usage(
     State(state): State<Arc<AppState>>,
     Query(query): Query<UsageApiQuery>,
 ) -> Result<Json<UsageAnalytics>, StatusCode> {
-    let store = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let store = state.profiles_or_503()?;
     aggregate_profiles_usage(store, query).await.map(Json)
 }
 
@@ -80,10 +77,7 @@ pub async fn admin_profile_usage(
     AxumPath(id): AxumPath<String>,
     Query(query): Query<UsageApiQuery>,
 ) -> Result<Json<UsageAnalytics>, StatusCode> {
-    let store = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let store = state.profiles_or_503()?;
     let data_dir = resolve_profile_data_dir(store, &id)?;
     usage_for_data_dir(&data_dir, query.into_ledger_query(Some(id)))
         .await
@@ -95,10 +89,7 @@ pub async fn admin_profile_session_usage(
     AxumPath((id, session_id)): AxumPath<(String, String)>,
     Query(query): Query<UsageApiQuery>,
 ) -> Result<Json<UsageAnalytics>, StatusCode> {
-    let store = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let store = state.profiles_or_503()?;
     let data_dir = resolve_profile_data_dir(store, &id)?;
     let mut query = query.into_ledger_query(Some(id));
     query.session_id = Some(session_id);
@@ -158,10 +149,7 @@ fn resolve_my_usage_profile(
     headers: &HeaderMap,
     identity: &AuthIdentity,
 ) -> Result<(String, std::path::PathBuf), StatusCode> {
-    let store = state
-        .profile_store
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let store = state.profiles_or_503()?;
     let profile_id = auth_handlers::resolve_my_profile_id(identity, store, state, headers)?;
     let data_dir = resolve_profile_data_dir(store, &profile_id)?;
     Ok((profile_id, data_dir))
