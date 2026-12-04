@@ -73,6 +73,7 @@ rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 rust-embed = { workspace = true, optional = true }
 metrics = { workspace = true }
+rusqlite = { workspace = true }
 metrics-exporter-prometheus = { workspace = true, optional = true }
 lettre = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }

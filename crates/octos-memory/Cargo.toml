@@ -12,6 +12,7 @@ octos-core = { workspace = true }
 octos-llm = { workspace = true }
 # codex-state = { workspace = true }  # Enable when codex builds
 redb = { workspace = true }
+rusqlite = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1483,17 +1483,23 @@ impl ServeCommand {
             .fleet_store()
             .filter(|_| fleet_reconciled)
         {
-            let keeper = profile_runtimes
-                .get(octos_core::MAIN_PROFILE_ID)
-                .cloned()
-                .or_else(|| {
-                    profile_runtimes
-                        .iter()
-                        .min_by(|left, right| left.0.cmp(right.0))
-                        .map(|(_, rt)| rt.clone())
+            if profile_runtimes.is_empty() {
+                tracing::warn!(
+                    "no bootstrapped profile runtime; fleet worker pools not built \
+                     (goal_dispatch will report the pool unavailable)"
+                );
+            } else {
+                // T-22: parameterize `FleetWorkerPool` per `ProfileRuntime` so
+                // every bootstrapped profile dispatches onto its own LLM,
+                // episodic memory, sandbox, and data directory instead of
+                // sharing a single hardcoded keeper profile.
+                let mut ordered_profiles: Vec<(&String, &Arc<crate::runtime::ProfileRuntime>)> =
+                    profile_runtimes.iter().collect();
+                ordered_profiles.sort_by(|(a, _), (b, _)| {
+                    (a.as_str() != octos_core::MAIN_PROFILE_ID, a.as_str())
+                        .cmp(&(b.as_str() != octos_core::MAIN_PROFILE_ID, b.as_str()))
                 });
-            match keeper {
-                Some(rt) => {
+                for (_pid, rt) in ordered_profiles {
                     // PR-3 requires a network-isolated sandbox: the worker tool
                     // set is a denylist, not a boundary, so the shell's reach is
                     // bounded only by the sandbox. Base the sandbox on the profile
@@ -1516,65 +1522,65 @@ impl ServeCommand {
                         tracing::error!(
                             keeper_profile = %rt.profile_id,
                             sandbox_mode = ?sandbox_cfg.mode,
-                            "fleet dispatch disabled: no network-isolating sandbox available \
+                            "fleet dispatch disabled for profile: no network-isolating sandbox available \
                              (requires a real backend: bwrap / macos / docker). goal_dispatch \
                              will report the pool unavailable."
                         );
-                    } else {
-                        // §5 gate condition 3: compute the repo-`.git`-write
-                        // capability BEFORE the factory closure moves `sandbox_cfg`
-                        // in (the closure needs the whole config; the pool only
-                        // needs the bool).
-                        let repo_git_write_supported =
-                            fleet_sandbox_supports_worktree(&sandbox_cfg);
-                        // The SandboxFactory folds the per-attempt SandboxGrant
-                        // (derived from the task's WorkerGrant) onto the base
-                        // network-isolated sandbox: `allow_network` from the
-                        // network lane (`Full` → true, `None`/`Hosts` → false) and
-                        // `repo_git_write` from the FS lane (`FsGrant::Host` worktree
-                        // worker → `Some(<repo>/.git)`, a TARGETED rw-bind so its
-                        // `git commit` can reach `<repo>/.git` outside its cwd
-                        // WITHOUT exposing host sockets via `--bind / /`).
-                        let sandbox_factory: octos_fleet_worker::SandboxFactory = Arc::new(
-                            move |_cwd: &std::path::Path,
-                                  grant: octos_fleet_worker::SandboxGrant| {
-                                let mut cfg = sandbox_cfg.clone();
-                                cfg.allow_network = grant.allow_network;
-                                cfg.repo_git_write = grant.repo_git_dir;
-                                // #1976 — fold the per-path SHELL write fence
-                                // onto the base config. macOS enforces it as
-                                // SBPL regex rules; bwrap/docker degrade the
-                                // workspace to read-only for the shell (warned
-                                // in create_sandbox). Deny-wins with the file
-                                // tools' own fence.
-                                cfg.write_allow_globs = grant.write_allow_globs;
-                                Arc::<dyn octos_agent::sandbox::Sandbox>::from(
-                                    octos_agent::sandbox::create_sandbox(&cfg),
-                                )
-                            },
-                        );
-                        // #1976 — the `[denied]` write-grant violation sink:
-                        // a fenced worker's refused write is returned to the
-                        // model by the tool AND recorded here as a durable
-                        // `[denied]`-class finding on the offending task's
-                        // goal ledger. Detached to the blocking pool (sqlite
-                        // I/O) so a rare violation never stalls the worker's
-                        // async turn. Best-effort — the tool refusal already
-                        // bounded the write.
-                        let denial_data_dir = rt.data_dir.clone();
-                        let denial_profile_id = rt.profile_id.clone();
-                        let violation_sink: octos_agent::tools::write_grant::WriteGrantViolationSink =
-                            Arc::new(move |v: octos_agent::tools::write_grant::WriteGrantViolation| {
+                        continue;
+                    }
+                    // §5 gate condition 3: compute the repo-`.git`-write
+                    // capability BEFORE the factory closure moves `sandbox_cfg`
+                    // in (the closure needs the whole config; the pool only
+                    // needs the bool).
+                    let repo_git_write_supported = fleet_sandbox_supports_worktree(&sandbox_cfg);
+                    // The SandboxFactory folds the per-attempt SandboxGrant
+                    // (derived from the task's WorkerGrant) onto the base
+                    // network-isolated sandbox: `allow_network` from the
+                    // network lane (`Full` → true, `None`/`Hosts` → false) and
+                    // `repo_git_write` from the FS lane (`FsGrant::Host` worktree
+                    // worker → `Some(<repo>/.git)`, a TARGETED rw-bind so its
+                    // `git commit` can reach `<repo>/.git` outside its cwd
+                    // WITHOUT exposing host sockets via `--bind / /`).
+                    let sandbox_factory: octos_fleet_worker::SandboxFactory = Arc::new(
+                        move |_cwd: &std::path::Path, grant: octos_fleet_worker::SandboxGrant| {
+                            let mut cfg = sandbox_cfg.clone();
+                            cfg.allow_network = grant.allow_network;
+                            cfg.repo_git_write = grant.repo_git_dir;
+                            // #1976 — fold the per-path SHELL write fence
+                            // onto the base config. macOS enforces it as
+                            // SBPL regex rules; bwrap/docker degrade the
+                            // workspace to read-only for the shell (warned
+                            // in create_sandbox). Deny-wins with the file
+                            // tools' own fence.
+                            cfg.write_allow_globs = grant.write_allow_globs;
+                            Arc::<dyn octos_agent::sandbox::Sandbox>::from(
+                                octos_agent::sandbox::create_sandbox(&cfg),
+                            )
+                        },
+                    );
+                    // #1976 — the `[denied]` write-grant violation sink:
+                    // a fenced worker's refused write is returned to the
+                    // model by the tool AND recorded here as a durable
+                    // `[denied]`-class finding on the offending task's
+                    // goal ledger. Detached to the blocking pool (sqlite
+                    // I/O) so a rare violation never stalls the worker's
+                    // async turn. Best-effort — the tool refusal already
+                    // bounded the write.
+                    let denial_data_dir = rt.data_dir.clone();
+                    let denial_profile_id = rt.profile_id.clone();
+                    let violation_sink: octos_agent::tools::write_grant::WriteGrantViolationSink =
+                        Arc::new(
+                            move |v: octos_agent::tools::write_grant::WriteGrantViolation| {
                                 let data_dir = denial_data_dir.clone();
                                 let profile_id = denial_profile_id.clone();
                                 let record = move || {
                                     crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                                        .record_fleet_write_grant_denial(
-                                            &data_dir,
-                                            &profile_id,
-                                            &v.workspace,
-                                            &v.detail,
-                                        );
+                                    .record_fleet_write_grant_denial(
+                                        &data_dir,
+                                        &profile_id,
+                                        &v.workspace,
+                                        &v.detail,
+                                    );
                                 };
                                 match tokio::runtime::Handle::try_current() {
                                     Ok(handle) => {
@@ -1582,63 +1588,52 @@ impl ServeCommand {
                                     }
                                     Err(_) => record(),
                                 }
-                            });
-                        let factory = Arc::new(
-                            octos_fleet_worker::AgentFactory::new(
-                                rt.llm.clone(),
-                                rt.memory.clone(),
-                                sandbox_factory,
-                            )
-                            .with_violation_sink(violation_sink),
+                            },
                         );
-                        let cfg = octos_fleet_worker::PoolConfig {
-                            global_concurrency: FLEET_POOL_GLOBAL_CONCURRENCY,
-                            per_fleet_concurrency: FLEET_POOL_PER_FLEET_CONCURRENCY,
-                            deadline: std::time::Duration::from_secs(
-                                FLEET_POOL_ATTEMPT_DEADLINE_SECS,
-                            ),
-                            owner_epoch: fleet_owner_epoch,
-                            lease_ttl_ms: FLEET_POOL_LEASE_TTL_MS,
-                            projected_tokens: FLEET_POOL_PROJECTED_TOKENS,
-                            // Each attempt gets its own `<root>/<fleet>/<task>` cwd.
-                            workspace_root: data_dir.join("fleet-work"),
-                            // Fix (HIGH 4): the pool's bound keeper profile — the
-                            // keeper fences a cross-profile goal against it.
-                            keeper_profile_id: rt.profile_id.clone(),
-                            // §5 gate condition 3: only take the worktree flow when
-                            // the resolved backend supports full-FS write (bwrap /
-                            // macOS) AND runs the POSIX sh the worker-side
-                            // commands are written in (#2707). Otherwise every task
-                            // falls back to a scratch workspace so a non-supporting
-                            // backend never loses a deliverable.
-                            repo_git_write_supported,
-                        };
-                        let pool = octos_fleet_worker::FleetWorkerPool::new(
-                            Arc::new(fleet_store),
-                            factory,
-                            cfg,
-                            Arc::new(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+                    let factory = Arc::new(
+                        octos_fleet_worker::AgentFactory::new(
+                            rt.llm.clone(),
+                            rt.memory.clone(),
+                            sandbox_factory,
+                        )
+                        .with_violation_sink(violation_sink),
+                    );
+                    let cfg = octos_fleet_worker::PoolConfig {
+                        global_concurrency: FLEET_POOL_GLOBAL_CONCURRENCY,
+                        per_fleet_concurrency: FLEET_POOL_PER_FLEET_CONCURRENCY,
+                        deadline: std::time::Duration::from_secs(FLEET_POOL_ATTEMPT_DEADLINE_SECS),
+                        owner_epoch: fleet_owner_epoch,
+                        lease_ttl_ms: FLEET_POOL_LEASE_TTL_MS,
+                        projected_tokens: FLEET_POOL_PROJECTED_TOKENS,
+                        // Each attempt gets its own `<profile_data_dir>/fleet-work/<fleet>/<task>` cwd.
+                        workspace_root: rt.data_dir.join("fleet-work"),
+                        // Bind this pool strictly to its owning ProfileRuntime.
+                        keeper_profile_id: rt.profile_id.clone(),
+                        // §5 gate condition 3: only take the worktree flow when
+                        // the resolved backend supports full-FS write (bwrap /
+                        // macOS) AND runs the POSIX sh the worker-side
+                        // commands are written in (#2707). Otherwise every task
+                        // falls back to a scratch workspace so a non-supporting
+                        // backend never loses a deliverable.
+                        repo_git_write_supported,
+                    };
+                    let pool = octos_fleet_worker::FleetWorkerPool::new(
+                        Arc::new(fleet_store.clone()),
+                        factory,
+                        cfg,
+                        Arc::new(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+                    );
+                    crate::autonomy::agent_orchestrator::default_agent_orchestrator()
+                        .register_fleet_pool(
+                            rt.profile_id.clone(),
+                            Arc::new(pool),
+                            rt.data_dir.clone(),
                         );
-                        crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                            .set_fleet_pool(Arc::new(pool));
-                        // #1865/#1964 — the keeper profile's data dir, installed
-                        // beside the pool it belongs to: the eager fleet settle
-                        // monitor syncs fleet-driven goal terminals into
-                        // `<data_dir>/goal-ledgers/` (the SAME dir the profile's
-                        // goal_get/goal_update/goal_deny tools carry via
-                        // `.with_data_dir` in runtime/profile.rs).
-                        crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                            .set_fleet_ledger_data_dir(rt.data_dir.clone());
-                        tracing::info!(
-                            keeper_profile = %rt.profile_id,
-                            "fleet worker pool installed (goal keeper dispatch enabled)"
-                        );
-                    }
+                    tracing::info!(
+                        keeper_profile = %rt.profile_id,
+                        "fleet worker pool registered for profile (goal keeper dispatch enabled)"
+                    );
                 }
-                None => tracing::warn!(
-                    "no bootstrapped profile runtime; fleet worker pool not built \
-                     (goal_dispatch will report the pool unavailable)"
-                ),
             }
         }
 
@@ -1647,21 +1642,19 @@ impl ServeCommand {
         // to `Ready`, but emitted NO outbox event — so the outbox consumer never
         // wakes the keeper and an in-progress fleet would STALL forever after a
         // restart (nothing re-dispatches its ready tasks). Now that the worker
-        // pool is installed, enqueue a keeper wake for every live fleet with a
+        // pools are installed, enqueue a keeper wake for every live fleet with a
         // launchable child; the global master-continuation drain (started below,
         // ~5s poll) picks them up on its next tick → PR-4b reseed pre-pass →
         // `run_standalone_turn` → the keeper's `goal_dispatch` re-launches the
-        // ready set. Gated on a reconciled store AND an installed pool (no pool ⇒
-        // nothing to dispatch onto). Re-fetch the store here: the local binding
-        // was moved into the outbox consumer / worker pool above.
+        // ready set. Gated on a reconciled store AND at least one installed pool.
         let boot_resume_orchestrator =
             crate::autonomy::agent_orchestrator::default_agent_orchestrator();
-        let boot_resume_store =
-            if fleet_reconciled && boot_resume_orchestrator.fleet_pool().is_some() {
-                boot_resume_orchestrator.fleet_store()
-            } else {
-                None
-            };
+        let boot_resume_store = if fleet_reconciled && boot_resume_orchestrator.has_any_fleet_pool()
+        {
+            boot_resume_orchestrator.fleet_store()
+        } else {
+            None
+        };
         if let Some(store) = boot_resume_store {
             let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
             match crate::autonomy::fleet_wake::enqueue_fleet_boot_resume_wakes(

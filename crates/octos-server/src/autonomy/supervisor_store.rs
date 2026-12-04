@@ -32,6 +32,9 @@ const EVENTS_FILE_NAME: &str = "supervisor-events.jsonl";
 const EVENTS_ROTATED_FILE_NAME: &str = "supervisor-events.jsonl.old";
 const EVENTS_LOCK_FILE_NAME: &str = "supervisor-events.lock";
 const SNAPSHOT_FILE_NAME: &str = "supervisor-snapshot.json";
+const CONTINUATIONS_DB_FILE_NAME: &str = "supervisor-continuations.db";
+const CONTINUATIONS_MIGRATED_KEY: &str = "migrated_from_jsonl";
+const CONTINUATIONS_SEQ_KEY: &str = "last_seq";
 const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 const APPEND_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const APPEND_LOCK_RETRY_DELAY: Duration = Duration::from_millis(5);
@@ -1056,6 +1059,7 @@ struct SnapshotFingerprint {
     identity: (u64, u64),
 }
 
+#[allow(dead_code)]
 #[derive(Debug)]
 struct ContinuationIndex {
     // Only continuations, global event IDs and last_sequence are retained.
@@ -1067,6 +1071,7 @@ struct ContinuationIndex {
     extendable: bool,
 }
 
+#[allow(dead_code)]
 impl ContinuationIndex {
     fn project(state: SupervisorState) -> SupervisorState {
         SupervisorState {
@@ -1123,6 +1128,11 @@ pub struct SupervisorStore {
     events_path: PathBuf,
     rotated_events_path: PathBuf,
     snapshot_path: PathBuf,
+    /// SQLite WAL database backing the supervisor continuation outbox
+    /// (`supervisor-continuations.db`), replacing spin-lockfile JSONL writes on
+    /// continuation state transitions.
+    continuations_db_path: PathBuf,
+    continuations_db: Arc<Mutex<Option<rusqlite::Connection>>>,
     /// Live-ledger row count that triggers snapshot + compaction on append;
     /// `0` disables auto-compaction.
     snapshot_every_appends: u64,
@@ -1158,6 +1168,8 @@ impl SupervisorStore {
             events_path: root_dir.join(EVENTS_FILE_NAME),
             rotated_events_path: root_dir.join(EVENTS_ROTATED_FILE_NAME),
             snapshot_path: root_dir.join(SNAPSHOT_FILE_NAME),
+            continuations_db_path: root_dir.join(CONTINUATIONS_DB_FILE_NAME),
+            continuations_db: Arc::new(Mutex::new(None)),
             snapshot_every_appends: SNAPSHOT_EVERY_APPENDS,
             append_fsync_every: None,
             seq_cache: Arc::new(Mutex::new(SeqCache::default())),
@@ -1225,6 +1237,17 @@ impl SupervisorStore {
     }
 
     fn load_state_with_cutoff(&self) -> io::Result<(SupervisorState, u64)> {
+        let (mut state, snapshot_last_sequence) = self.load_jsonl_state_with_cutoff()?;
+        if self.continuations_db_path.exists() {
+            let wal_continuations = self.load_continuations_from_sqlite()?;
+            for (key, rec) in wal_continuations {
+                state.continuations.insert(key, rec);
+            }
+        }
+        Ok((state, snapshot_last_sequence))
+    }
+
+    fn load_jsonl_state_with_cutoff(&self) -> io::Result<(SupervisorState, u64)> {
         let rows = self.read_ledger_rows()?;
         let snapshot = self.load_snapshot()?;
         let snapshot_last_sequence = snapshot.as_ref().map_or(0, |s| s.last_sequence);
@@ -1237,6 +1260,178 @@ impl SupervisorStore {
             }
         }
         Ok((state, snapshot_last_sequence))
+    }
+
+    /// Execute `work` against the SQLite WAL continuation outbox database,
+    /// opening and initializing WAL mode + one-shot legacy JSONL migration on
+    /// first use.
+    fn with_continuations_conn<T>(
+        &self,
+        work: impl FnOnce(&mut rusqlite::Connection) -> rusqlite::Result<T>,
+    ) -> io::Result<T> {
+        use rusqlite::{Connection, OptionalExtension, params};
+
+        let mut slot = self
+            .continuations_db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            self.ensure_root_dir()?;
+            let mut conn = Connection::open(&self.continuations_db_path).map_err(sqlite_io_err)?;
+            conn.busy_timeout(Duration::from_secs(5))
+                .map_err(sqlite_io_err)?;
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .map_err(sqlite_io_err)?;
+            conn.pragma_update(None, "synchronous", "NORMAL")
+                .map_err(sqlite_io_err)?;
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS continuations (
+                     continuation_key TEXT PRIMARY KEY,
+                     record_json TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS continuation_meta (
+                     k TEXT PRIMARY KEY,
+                     v TEXT NOT NULL
+                 );",
+            )
+            .map_err(sqlite_io_err)?;
+
+            // One-shot import of legacy JSONL/snapshot continuations into SQLite WAL.
+            let migrated: Option<String> = conn
+                .query_row(
+                    "SELECT v FROM continuation_meta WHERE k = ?1",
+                    params![CONTINUATIONS_MIGRATED_KEY],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_io_err)?;
+            if migrated.is_none() {
+                let legacy = if self.events_path.exists() || self.snapshot_path.exists() {
+                    self.load_jsonl_state_with_cutoff().ok().map(|(s, _)| s)
+                } else {
+                    None
+                };
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(sqlite_io_err)?;
+                if let Some(legacy_state) = legacy {
+                    let mut stmt = tx
+                        .prepare(
+                            "INSERT OR IGNORE INTO continuations (continuation_key, record_json)
+                             VALUES (?1, ?2)",
+                        )
+                        .map_err(sqlite_io_err)?;
+                    for (key, rec) in legacy_state.continuations {
+                        let json = serde_json::to_string(&rec).map_err(invalid_data)?;
+                        stmt.execute(params![key, json]).map_err(sqlite_io_err)?;
+                    }
+                    let seq_str = legacy_state.last_sequence.to_string();
+                    tx.execute(
+                        "INSERT OR IGNORE INTO continuation_meta (k, v) VALUES (?1, ?2)",
+                        params![CONTINUATIONS_SEQ_KEY, seq_str],
+                    )
+                    .map_err(sqlite_io_err)?;
+                }
+                tx.execute(
+                    "INSERT OR IGNORE INTO continuation_meta (k, v) VALUES (?1, ?2)",
+                    params![CONTINUATIONS_MIGRATED_KEY, "1"],
+                )
+                .map_err(sqlite_io_err)?;
+                tx.commit().map_err(sqlite_io_err)?;
+            }
+            *slot = Some(conn);
+        }
+        let conn = slot.as_mut().expect("connection initialized above");
+        work(conn).map_err(sqlite_io_err)
+    }
+
+    fn load_continuations_from_sqlite(
+        &self,
+    ) -> io::Result<HashMap<String, PendingContinuationRecord>> {
+        self.with_continuations_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT continuation_key, record_json FROM continuations")?;
+            let mut rows = stmt.query([])?;
+            let mut out = HashMap::new();
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                let json: String = row.get(1)?;
+                if let Ok(rec) = serde_json::from_str::<PendingContinuationRecord>(&json) {
+                    out.insert(key, rec);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn apply_continuation_event_sqlite(
+        &self,
+        event_id: String,
+        group_id: &str,
+        continuation_id: &str,
+        event: SupervisorEvent,
+        reject_if_completed: bool,
+    ) -> io::Result<ContinuationQueueOutcome> {
+        use rusqlite::{OptionalExtension, params};
+
+        let key = continuation_key(group_id, continuation_id);
+        let recorded_at_ms = unix_time_millis();
+        self.with_continuations_conn(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let existing: Option<PendingContinuationRecord> = tx
+                .query_row(
+                    "SELECT record_json FROM continuations WHERE continuation_key = ?1",
+                    params![key.as_str()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|json| serde_json::from_str(&json).ok());
+
+            if reject_if_completed
+                && let Some(current) = existing.as_ref()
+                && current.status == ContinuationStatus::Completed
+            {
+                return Ok(ContinuationQueueOutcome::AlreadyCompleted(current.clone()));
+            }
+
+            let mut scratch = SupervisorState::default();
+            if let Some(current) = existing {
+                scratch.continuations.insert(key.clone(), current);
+            }
+            scratch.apply_event(&event, recorded_at_ms);
+            if let Some(updated) = scratch.continuations.get(&key) {
+                let json = serde_json::to_string(updated)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                tx.execute(
+                    "INSERT INTO continuations (continuation_key, record_json) VALUES (?1, ?2)
+                     ON CONFLICT(continuation_key) DO UPDATE SET record_json = excluded.record_json",
+                    params![key.as_str(), json.as_str()],
+                )?;
+            }
+
+            let prev_seq: u64 = tx
+                .query_row(
+                    "SELECT v FROM continuation_meta WHERE k = ?1",
+                    params![CONTINUATIONS_SEQ_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let next_seq = prev_seq.saturating_add(1);
+            tx.execute(
+                "INSERT INTO continuation_meta (k, v) VALUES (?1, ?2)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![CONTINUATIONS_SEQ_KEY, next_seq.to_string()],
+            )?;
+            tx.commit()?;
+            Ok(ContinuationQueueOutcome::Written(SupervisorEventLedgerRow {
+                event_id,
+                sequence: next_seq,
+                recorded_at_ms,
+                event,
+            }))
+        })
     }
 
     /// #26a — goal-scoped view of the stream, folded BY (session, goal) KEY.
@@ -1445,17 +1640,27 @@ impl SupervisorStore {
         &self,
         continuation: PendingContinuationRecord,
     ) -> io::Result<SupervisorEventLedgerRow> {
+        let group_id = continuation.group_id.clone();
+        let continuation_id = continuation.continuation_id.clone();
         let event_id = format!(
             "continuation_queued:{}:{}:{}",
-            continuation.group_id, continuation.continuation_id, continuation.attempt
+            group_id, continuation_id, continuation.attempt
         );
-        self.append_event(
+        match self.apply_continuation_event_sqlite(
             event_id,
+            &group_id,
+            &continuation_id,
             SupervisorEvent::ContinuationQueued { continuation },
-        )
+            false,
+        )? {
+            ContinuationQueueOutcome::Written(row) => Ok(row),
+            ContinuationQueueOutcome::AlreadyCompleted(_) => {
+                unreachable!("reject_if_completed=false")
+            }
+        }
     }
 
-    /// Check replayed state and append under the same cross-process lock.
+    /// Check replayed state and append atomically inside SQLite WAL (`BEGIN IMMEDIATE`).
     /// Completed is final for retry callers, even for a higher offered attempt.
     pub fn record_continuation_queued_if_not_completed(
         &self,
@@ -1467,28 +1672,19 @@ impl SupervisorStore {
                 "expected Queued continuation",
             ));
         }
-        let _lock = self.acquire_append_lock()?;
-        let mut cache = self.lock_seq_cache();
-        self.refresh_continuations_locked(&mut cache)?;
-        let key = continuation_key(&continuation.group_id, &continuation.continuation_id);
-        if let Some(current) = cache
-            .continuations
-            .as_ref()
-            .and_then(|index| index.state.continuations.get(&key))
-            && current.status == ContinuationStatus::Completed
-        {
-            return Ok(ContinuationQueueOutcome::AlreadyCompleted(current.clone()));
-        }
+        let group_id = continuation.group_id.clone();
+        let continuation_id = continuation.continuation_id.clone();
         let event_id = format!(
             "continuation_queued:{}:{}:{}",
-            continuation.group_id, continuation.continuation_id, continuation.attempt
+            group_id, continuation_id, continuation.attempt
         );
-        self.append_event_locked(
+        self.apply_continuation_event_sqlite(
             event_id,
+            &group_id,
+            &continuation_id,
             SupervisorEvent::ContinuationQueued { continuation },
-            &mut cache,
+            true,
         )
-        .map(ContinuationQueueOutcome::Written)
     }
 
     pub fn record_continuation_started(
@@ -1502,15 +1698,23 @@ impl SupervisorStore {
         let continuation_id = continuation_id.into();
         let event_id =
             format!("continuation_started:{group_id}:{continuation_id}:{started_at_ms}:{attempt}");
-        self.append_event(
+        match self.apply_continuation_event_sqlite(
             event_id,
+            &group_id,
+            &continuation_id,
             SupervisorEvent::ContinuationStarted {
-                group_id,
-                continuation_id,
+                group_id: group_id.clone(),
+                continuation_id: continuation_id.clone(),
                 started_at_ms,
                 attempt,
             },
-        )
+            false,
+        )? {
+            ContinuationQueueOutcome::Written(row) => Ok(row),
+            ContinuationQueueOutcome::AlreadyCompleted(_) => {
+                unreachable!("reject_if_completed=false")
+            }
+        }
     }
 
     pub fn record_continuation_completed(
@@ -1526,16 +1730,24 @@ impl SupervisorStore {
         let event_id = format!(
             "continuation_completed:{group_id}:{continuation_id}:{completed_at_ms}:{attempt}"
         );
-        self.append_event(
+        match self.apply_continuation_event_sqlite(
             event_id,
+            &group_id,
+            &continuation_id,
             SupervisorEvent::ContinuationCompleted {
-                group_id,
-                continuation_id,
+                group_id: group_id.clone(),
+                continuation_id: continuation_id.clone(),
                 completed_at_ms,
                 result,
                 attempt,
             },
-        )
+            false,
+        )? {
+            ContinuationQueueOutcome::Written(row) => Ok(row),
+            ContinuationQueueOutcome::AlreadyCompleted(_) => {
+                unreachable!("reject_if_completed=false")
+            }
+        }
     }
 
     /// One coalesced-fold tombstone (a folded extra, marked `Completed` with
@@ -1544,62 +1756,73 @@ impl SupervisorStore {
     /// #1707 round 4 (codex Should-fix 3): the terminal-coalesce fold used to
     /// issue one `record_continuation_completed` per extra — N independent
     /// append-lock acquisitions serialised inside the orchestrator state
-    /// lock. [`SupervisorStore::record_continuations_coalesced`] now appends
-    /// the whole batch under ONE append lock with one ledger open,
-    /// `write_all`, and flush (one lock wait, at most one snapshot compaction).
+    /// lock. [`SupervisorStore::record_continuations_coalesced`] now commits
+    /// the whole batch inside a single transactional SQLite WAL write.
     /// `/stop` tombstones use this same batch path.
     pub fn record_continuations_coalesced(
         &self,
         entries: &[CoalescedTombstoneEntry],
     ) -> io::Result<()> {
+        use rusqlite::{OptionalExtension, params};
+
         if entries.is_empty() {
             return Ok(());
         }
-        // Single-append-lock batch: mirror `append_event`'s lock + seq-cache
-        // pattern, then assign consecutive sequences and write one payload.
-        // Every entry keeps its own STABLE event id (keyed on the
-        // continuation id + completed_at_ms) so replay's `applied_event_ids`
-        // dedup makes a partial batch + caller retry idempotent per entry.
-        let _lock = self.acquire_append_lock()?;
-        let mut cache = self.lock_seq_cache();
-        self.refresh_seq_cache_locked(&mut cache)?;
-        let mut sequence = cache.last_sequence;
-        let rows: Vec<_> = entries
-            .iter()
-            .map(|entry| {
-                sequence = sequence.saturating_add(1);
-                SupervisorEventLedgerRow {
-                    event_id: format!(
-                        "continuation_completed:{}:{}:{}",
-                        entry.group_id, entry.continuation_id, entry.completed_at_ms
-                    ),
-                    sequence,
-                    recorded_at_ms: unix_time_millis(),
-                    event: SupervisorEvent::ContinuationCompleted {
+        let recorded_at_ms = unix_time_millis();
+        self.with_continuations_conn(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut prev_seq: u64 = tx
+                .query_row(
+                    "SELECT v FROM continuation_meta WHERE k = ?1",
+                    params![CONTINUATIONS_SEQ_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            for entry in entries {
+                let key = continuation_key(&entry.group_id, &entry.continuation_id);
+                let existing: Option<PendingContinuationRecord> = tx
+                    .query_row(
+                        "SELECT record_json FROM continuations WHERE continuation_key = ?1",
+                        params![key.as_str()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|json| serde_json::from_str(&json).ok());
+                let mut scratch = SupervisorState::default();
+                if let Some(current) = existing {
+                    scratch.continuations.insert(key.clone(), current);
+                }
+                scratch.apply_event(
+                    &SupervisorEvent::ContinuationCompleted {
                         group_id: entry.group_id.clone(),
                         continuation_id: entry.continuation_id.clone(),
                         completed_at_ms: entry.completed_at_ms,
                         result: Some(entry.result.clone()),
                         attempt: entry.attempt,
                     },
-                }
-            })
-            .collect();
-        let result = self.append_rows_locked(&rows, &mut cache);
-        if self.snapshot_every_appends > 0 && cache.ledger_rows >= self.snapshot_every_appends {
-            if let Err(err) = self.snapshot_and_compact_locked(&mut cache) {
-                // Mirror `append_event`: a failed compaction never fails the
-                // already-durable appends; the threshold stays exceeded so a
-                // later append retries.
-                tracing::warn!(
-                    error = %err,
-                    events_path = %self.events_path.display(),
-                    "supervisor ledger auto-compaction failed; will retry on a later append"
+                    recorded_at_ms,
                 );
+                if let Some(updated) = scratch.continuations.get(&key) {
+                    let json = serde_json::to_string(updated)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    tx.execute(
+                        "INSERT INTO continuations (continuation_key, record_json) VALUES (?1, ?2)
+                         ON CONFLICT(continuation_key) DO UPDATE SET record_json = excluded.record_json",
+                        params![key.as_str(), json.as_str()],
+                    )?;
+                }
+                prev_seq = prev_seq.saturating_add(1);
             }
-        }
-        result?;
-        Ok(())
+            tx.execute(
+                "INSERT INTO continuation_meta (k, v) VALUES (?1, ?2)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![CONTINUATIONS_SEQ_KEY, prev_seq.to_string()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Whole-line batch append (append lock must be held — EVERY events-file write
@@ -1914,6 +2137,7 @@ impl SupervisorStore {
     // The append lock is held throughout validation, catch-up, check and write.
     // Take the index before fallible reads; never publish partial replay after
     // an error and never clone the whole index on the ordinary warm path.
+    #[allow(dead_code)]
     fn refresh_continuations_locked(&self, cache: &mut SeqCache) -> io::Result<()> {
         let previous = cache.continuations.take();
         let snapshot = self.snapshot_fingerprint()?;
@@ -2548,4 +2772,102 @@ fn unix_time_millis() -> u64 {
 
 fn invalid_data(err: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err)
+}
+
+fn sqlite_io_err(err: rusqlite::Error) -> io::Error {
+    io::Error::other(format!("supervisor SQLite WAL error: {err}"))
+}
+
+#[cfg(test)]
+mod t22_supervisor_sqlite_tests {
+    use super::*;
+
+    #[test]
+    fn t22_supervisor_continuation_outbox_migrates_legacy_jsonl_and_uses_sqlite_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SupervisorStore::new(dir.path());
+
+        // Write a legacy continuation event directly into JSONL to simulate pre-WAL state.
+        let legacy_rec = PendingContinuationRecord {
+            group_id: "g-legacy".to_string(),
+            continuation_id: "c-legacy".to_string(),
+            child_id: None,
+            prompt: Some("legacy prompt".to_string()),
+            status: ContinuationStatus::Queued,
+            queued_at_ms: 1_000,
+            started_at_ms: None,
+            completed_at_ms: None,
+            result: None,
+            attempt: 1,
+            metadata: SupervisorMetadata::new(),
+        };
+        store
+            .append_event(
+                "legacy-evt-1",
+                SupervisorEvent::ContinuationQueued {
+                    continuation: legacy_rec.clone(),
+                },
+            )
+            .unwrap();
+
+        // First SQLite WAL continuation write triggers one-shot migration from legacy JSONL.
+        let new_rec = PendingContinuationRecord {
+            group_id: "g-wal".to_string(),
+            continuation_id: "c-wal".to_string(),
+            child_id: None,
+            prompt: Some("wal prompt".to_string()),
+            status: ContinuationStatus::Queued,
+            queued_at_ms: 2_000,
+            started_at_ms: None,
+            completed_at_ms: None,
+            result: None,
+            attempt: 1,
+            metadata: SupervisorMetadata::new(),
+        };
+        assert!(matches!(
+            store
+                .record_continuation_queued_if_not_completed(new_rec.clone())
+                .unwrap(),
+            ContinuationQueueOutcome::Written(_)
+        ));
+        store
+            .record_continuation_started("g-wal", "c-wal", 2_010, 1)
+            .unwrap();
+        store
+            .record_continuation_completed("g-wal", "c-wal", 2_020, Some("done".to_string()), 1)
+            .unwrap();
+
+        // Retrying a completed continuation must atomically return AlreadyCompleted.
+        let retry = PendingContinuationRecord {
+            attempt: 2,
+            ..new_rec
+        };
+        assert!(matches!(
+            store
+                .record_continuation_queued_if_not_completed(retry)
+                .unwrap(),
+            ContinuationQueueOutcome::AlreadyCompleted(rec) if rec.status == ContinuationStatus::Completed
+        ));
+
+        // Fresh store sees both migrated legacy continuation and new WAL continuation.
+        let reloaded = SupervisorStore::new(dir.path()).load_state().unwrap();
+        assert_eq!(
+            reloaded
+                .continuations
+                .get("g-legacy/c-legacy")
+                .map(|r| &r.status),
+            Some(&ContinuationStatus::Queued)
+        );
+        assert_eq!(
+            reloaded.continuations.get("g-wal/c-wal").map(|r| &r.status),
+            Some(&ContinuationStatus::Completed)
+        );
+
+        // Verify SQLite WAL mode on `supervisor-continuations.db`.
+        let conn = rusqlite::Connection::open(dir.path().join(CONTINUATIONS_DB_FILE_NAME)).unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
 }

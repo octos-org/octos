@@ -37,24 +37,25 @@ use std::sync::Arc;
 
 use eyre::{Result, WrapErr, bail};
 use octos_core::SessionKey;
-use redb::{Database, ReadableTable, TableDefinition};
 use uuid::Uuid;
 
 use crate::grant::WorkerGrant;
 use crate::records::*;
 
+mod sqlite_kv;
 mod worktree;
 
+use sqlite_kv::{KvTableDef, SqliteKvDatabase, SqliteTable};
 pub use worktree::{BeginVerification, BindWorktreeOutcome};
 
-const FLEETS: TableDefinition<&str, &str> = TableDefinition::new("fleets");
-const FLEET_CHILDREN: TableDefinition<&str, &str> = TableDefinition::new("fleet_children");
-const ATTEMPTS: TableDefinition<&str, &str> = TableDefinition::new("attempts");
-const PLANS: TableDefinition<&str, &str> = TableDefinition::new("plans");
-const DECISION_LOG: TableDefinition<&str, &str> = TableDefinition::new("decision_log");
-const OUTBOX: TableDefinition<&str, &str> = TableDefinition::new("outbox");
+const FLEETS: KvTableDef = KvTableDef("fleets");
+const FLEET_CHILDREN: KvTableDef = KvTableDef("fleet_children");
+const ATTEMPTS: KvTableDef = KvTableDef("attempts");
+const PLANS: KvTableDef = KvTableDef("plans");
+const DECISION_LOG: KvTableDef = KvTableDef("decision_log");
+const OUTBOX: KvTableDef = KvTableDef("outbox");
 
-const DB_FILENAME: &str = "fleet-kernel.redb";
+const DB_FILENAME: &str = "fleet-kernel.db";
 
 // ---------------------------------------------------------------------------
 // Outcome / report types
@@ -197,23 +198,23 @@ pub struct FleetSnapshot {
 /// `Database` prints an opaque summary, exposing no row contents.
 #[derive(Clone, Debug)]
 pub struct FleetKernelStore {
-    db: Arc<Database>,
+    db: Arc<SqliteKvDatabase>,
     path: Arc<PathBuf>,
     io_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Load the rows for a live worker under the caller's write transaction.
 fn current_attempt(
-    children: &impl ReadableTable<&'static str, &'static str>,
-    attempts: &impl ReadableTable<&'static str, &'static str>,
-    fleets: &impl ReadableTable<&'static str, &'static str>,
+    children: &SqliteTable<'_>,
+    attempts: &SqliteTable<'_>,
+    fleets: &SqliteTable<'_>,
     fleet_id: &str,
     child_id: &str,
     attempt_id: &str,
     owner_epoch: u64,
 ) -> Result<Option<(FleetChildRecord, Attempt, FleetRecord)>> {
     fn read<T: serde::de::DeserializeOwned>(
-        table: &impl ReadableTable<&'static str, &'static str>,
+        table: &SqliteTable<'_>,
         key: &str,
     ) -> Result<Option<T>> {
         match table.get(key)? {
@@ -256,19 +257,8 @@ impl FleetKernelStore {
             .wrap_err("create fleet kernel dir")?;
         let db_path = dir.join(DB_FILENAME);
         let path_for_spawn = db_path.clone();
-        let db = tokio::task::spawn_blocking(move || -> Result<Database> {
-            let db = Database::create(&path_for_spawn).wrap_err("open fleet-kernel redb")?;
-            let wtx = db.begin_write().wrap_err("begin fleet-kernel init")?;
-            {
-                wtx.open_table(FLEETS)?;
-                wtx.open_table(FLEET_CHILDREN)?;
-                wtx.open_table(ATTEMPTS)?;
-                wtx.open_table(PLANS)?;
-                wtx.open_table(DECISION_LOG)?;
-                wtx.open_table(OUTBOX)?;
-            }
-            wtx.commit().wrap_err("commit fleet-kernel init")?;
-            Ok(db)
+        let db = tokio::task::spawn_blocking(move || -> Result<SqliteKvDatabase> {
+            SqliteKvDatabase::open(&path_for_spawn)
         })
         .await
         .wrap_err("join fleet-kernel open")??;
@@ -1124,6 +1114,37 @@ impl FleetKernelStore {
                         Some(&attempt_id),
                     ),
                 )?;
+
+                // T-22: emit durable `FleetDrained` atomically in the same
+                // transaction when completing this child leaves zero
+                // non-terminal children in the fleet.
+                let mut fleet_has_children = false;
+                let mut all_terminal = true;
+                for item in children.iter()? {
+                    let (k, v) = item?;
+                    if let Some(rec) = decode_row::<FleetChildRecord>(v.value())? {
+                        if rec.fleet_id == fleet_id
+                            && child_key(&rec.fleet_id, &rec.child_id) == k.value()
+                        {
+                            fleet_has_children = true;
+                            if !matches!(
+                                rec.status,
+                                ChildStatus::Succeeded
+                                    | ChildStatus::Failed
+                                    | ChildStatus::Cancelled
+                            ) {
+                                all_terminal = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if fleet_has_children && all_terminal {
+                    append_outbox(
+                        &mut outbox,
+                        outbox_event(FleetEventKind::FleetDrained, &fleet_id, None, None),
+                    )?;
+                }
 
                 CompleteOutcome::Completed
             };
@@ -2558,7 +2579,7 @@ fn outbox_event(
 /// launch/complete CAS ops append **inside their own write-txn** — never
 /// by re-entering the gated `append_event` (which would deadlock on the
 /// `io_gate`).
-fn append_outbox(outbox: &mut redb::Table<'_, &str, &str>, mut event: OutboxEvent) -> Result<u64> {
+fn append_outbox(outbox: &mut SqliteTable<'_>, mut event: OutboxEvent) -> Result<u64> {
     let next = match outbox.last()? {
         Some((k, _)) => {
             let last: u64 = k
@@ -2575,4 +2596,230 @@ fn append_outbox(outbox: &mut redb::Table<'_, &str, &str>, mut event: OutboxEven
     let key = outbox_key(next);
     outbox.insert(key.as_str(), serde_json::to_string(&event)?.as_str())?;
     Ok(next)
+}
+
+#[cfg(test)]
+mod t22_fleet_sqlite_tests {
+    use super::*;
+    use crate::grant::WorkerGrant;
+    use redb::{Database as RedbDatabase, TableDefinition as RedbTableDefinition};
+
+    #[tokio::test]
+    async fn t22_fleet_kernel_store_migrates_legacy_redb_to_sqlite_wal_and_creates_bak() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join(sqlite_kv::LEGACY_REDB_FILENAME);
+
+        let fleet = FleetRecord {
+            schema_version: SCHEMA_VERSION,
+            fleet_id: "fleet-legacy-1".to_string(),
+            controller_session_key: SessionKey::new("web", "controller-1"),
+            controller_workspace_root: Some("/tmp/ws".to_string()),
+            controller_workspace_has_runtime_hint: Some(true),
+            profile_id: "_main".to_string(),
+            budget: FleetBudget {
+                token_budget: 100_000,
+                tokens_reserved: 0,
+                tokens_committed: 0,
+                hard: false,
+            },
+            status: FleetStatus::Active,
+            generation: 0,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let fleet_json = serde_json::to_string(&fleet).unwrap();
+
+        {
+            let redb = RedbDatabase::create(&legacy_path).unwrap();
+            let wtx = redb.begin_write().unwrap();
+            {
+                let def: RedbTableDefinition<&str, &str> = RedbTableDefinition::new("fleets");
+                let mut t = wtx.open_table(def).unwrap();
+                t.insert(fleet.fleet_id.as_str(), fleet_json.as_str())
+                    .unwrap();
+            }
+            wtx.commit().unwrap();
+        }
+        assert!(legacy_path.exists());
+
+        let store = FleetKernelStore::open(dir.path()).await.unwrap();
+        assert!(dir.path().join(DB_FILENAME).exists());
+        assert!(
+            !legacy_path.exists(),
+            "legacy fleet-kernel.redb must be moved to .bak"
+        );
+        assert!(
+            dir.path()
+                .join(sqlite_kv::LEGACY_REDB_BAK_FILENAME)
+                .exists(),
+            "legacy fleet-kernel.redb.bak must be preserved"
+        );
+        let loaded = store
+            .get_fleet("fleet-legacy-1")
+            .await
+            .unwrap()
+            .expect("migrated fleet record must be readable");
+        assert_eq!(loaded.profile_id, "_main");
+        assert_eq!(loaded.budget.token_budget, 100_000);
+
+        // Verify SQLite WAL mode is enabled.
+        let conn = rusqlite::Connection::open(dir.path().join(DB_FILENAME)).unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+
+    #[tokio::test]
+    async fn t22_complete_child_emits_durable_fleet_drained_when_last_child_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FleetKernelStore::open(dir.path()).await.unwrap();
+        let fleet_id = "fleet-drain-1";
+        let plan = DurablePlan {
+            schema_version: SCHEMA_VERSION,
+            fleet_id: fleet_id.to_string(),
+            revision: 1,
+            objective: "drain test".to_string(),
+            tasks: vec![
+                PlanTask {
+                    task_id: "child-1".to_string(),
+                    title: "first task".to_string(),
+                    detail: "first task".to_string(),
+                    deps: vec![],
+                    acceptance: vec![],
+                    grant: WorkerGrant::minimal(),
+                    inputs: vec![],
+                    failing_test: None,
+                },
+                PlanTask {
+                    task_id: "child-2".to_string(),
+                    title: "second task".to_string(),
+                    detail: "second task".to_string(),
+                    deps: vec![],
+                    acceptance: vec![],
+                    grant: WorkerGrant::minimal(),
+                    inputs: vec![],
+                    failing_test: None,
+                },
+            ],
+        };
+        store
+            .create_fleet_with_plan_and_workspace_provenance(
+                SessionKey::new("web", "ctrl"),
+                None,
+                None,
+                "_main",
+                50_000,
+                false,
+                plan,
+                100,
+            )
+            .await
+            .unwrap();
+
+        // Launch & run both children.
+        let LaunchOutcome::Launched { attempt_id: a1, .. } = store
+            .launch_child(fleet_id, "child-1", 1_000, 200, 1, 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("child-1 must launch");
+        };
+        assert_eq!(
+            store.mark_running("child-1", &a1).await.unwrap(),
+            MarkRunningOutcome::Running
+        );
+        let LaunchOutcome::Launched { attempt_id: a2, .. } = store
+            .launch_child(fleet_id, "child-2", 1_000, 202, 1, 60_000)
+            .await
+            .unwrap()
+        else {
+            panic!("child-2 must launch");
+        };
+        assert_eq!(
+            store.mark_running("child-2", &a2).await.unwrap(),
+            MarkRunningOutcome::Running
+        );
+
+        // Drain launch events first.
+        while let Some(ev) = store.claim_next("test", 60_000, 210).await.unwrap() {
+            store
+                .ack(ev.sequence, "test", ev.claim_token.as_deref().unwrap())
+                .await
+                .unwrap();
+        }
+
+        // Complete child-1 (child-2 still running) -> emits ChildDone ONLY (no FleetDrained yet).
+        assert_eq!(
+            store
+                .complete_child(
+                    fleet_id,
+                    "child-1",
+                    &a1,
+                    AcceptanceVerdict::Accepted { evidence: vec![] },
+                    ChildResultSnapshot::default(),
+                    100,
+                    1,
+                    300,
+                )
+                .await
+                .unwrap(),
+            CompleteOutcome::Completed
+        );
+        let ev1 = store
+            .claim_next("test", 60_000, 301)
+            .await
+            .unwrap()
+            .expect("ChildDone for child-1");
+        assert_eq!(ev1.kind, FleetEventKind::ChildDone);
+        store
+            .ack(ev1.sequence, "test", ev1.claim_token.as_deref().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_next("test", 60_000, 302)
+                .await
+                .unwrap()
+                .is_none(),
+            "FleetDrained must NOT be emitted while child-2 is still running"
+        );
+
+        // Complete child-2 (last non-terminal child) -> emits ChildDone AND durable FleetDrained!
+        assert_eq!(
+            store
+                .complete_child(
+                    fleet_id,
+                    "child-2",
+                    &a2,
+                    AcceptanceVerdict::Accepted { evidence: vec![] },
+                    ChildResultSnapshot::default(),
+                    200,
+                    1,
+                    400,
+                )
+                .await
+                .unwrap(),
+            CompleteOutcome::Completed
+        );
+        let ev2 = store
+            .claim_next("test", 60_000, 401)
+            .await
+            .unwrap()
+            .expect("ChildDone for child-2");
+        assert_eq!(ev2.kind, FleetEventKind::ChildDone);
+        store
+            .ack(ev2.sequence, "test", ev2.claim_token.as_deref().unwrap())
+            .await
+            .unwrap();
+
+        let ev3 = store
+            .claim_next("test", 60_000, 402)
+            .await
+            .unwrap()
+            .expect("durable FleetDrained must be emitted when final child completes");
+        assert_eq!(ev3.kind, FleetEventKind::FleetDrained);
+        assert_eq!(ev3.fleet_id, fleet_id);
+        assert!(ev3.child_id.is_none());
+    }
 }
