@@ -619,6 +619,7 @@ enum RegisteredScope {
 pub(crate) struct SharedLedger {
     pub(super) notifications: Arc<super::notification_events::NotificationEvents>,
     groups: tokio::sync::OnceCell<octos_store::im_group_bindings::GroupBindings>,
+    pub(super) group_admission: tokio::sync::Mutex<()>,
     config: LedgerConfig,
     /// Lightweight session directory, LRU order, and aggregate counters.
     /// NEVER held across disk I/O or while locking any [`SessionShard`].
@@ -937,6 +938,17 @@ impl UiProtocolLedger {
                 index_scan_failed: std::sync::atomic::AtomicBool::new(false),
                 recovered_session_ids: Mutex::new(std::collections::HashSet::new()),
             }),
+            config,
+            notifications: Default::default(),
+            groups: Default::default(),
+            group_admission: Default::default(),
+            inner: Mutex::new(LedgerInner::new()),
+            scopes: Mutex::new(HashMap::new()),
+            index: Mutex::new(HashMap::new()),
+            index_scan_failed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            lazy_replays: std::sync::atomic::AtomicUsize::new(0),
+            recovered_session_ids: Mutex::new(std::collections::HashSet::new()),
         }
     }
 

@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Utc};
 use eyre::Result;
 use octos_core::SessionKey;
-use octos_store::notification_outbox::{EventKind, NotificationOutbox, Observation};
+use octos_store::notification_outbox::{EventKind, GroupApproval, NotificationOutbox, Observation};
 use octos_ui_protocol::notifications::Source;
 use octos_ui_protocol::ui_protocol::{TurnId, UiNotification};
 
-use super::ui_protocol_ledger::{LedgeredUiProtocolEvent, UiProtocolLedgerEvent};
+use super::ui_protocol_ledger::{LedgeredUiProtocolEvent, UiProtocolLedger, UiProtocolLedgerEvent};
 use super::{AppState, workspace_registry};
 use crate::ui_stores::UiProtocolContractStores;
 
@@ -273,7 +273,8 @@ impl NotificationEvents {
         };
         let now = Utc::now();
         if let Some((source, _)) = &watch.session {
-            outbox.enqueue(source, event.clone(), now, None)?;
+            let group = approval.and_then(|id| watch.contracts.approvals.group(id));
+            outbox.enqueue(source, event.clone(), now, group)?;
         }
         if let Some((job, occurrence)) = &watch.cron {
             let mut cron = event;
@@ -346,6 +347,12 @@ impl NotificationEvents {
         Some(url.into())
     }
 
+    pub(crate) fn session_link(&self, reference: &str) -> Option<String> {
+        let mut url = self.web_url.get()?.clone();
+        url.query_pairs_mut().append_pair("session_ref", reference);
+        Some(url.into())
+    }
+
     pub(crate) fn register(&self, target: DestinationBinding) -> Result<()> {
         use std::collections::hash_map::Entry;
         match self
@@ -376,7 +383,11 @@ impl NotificationEvents {
     }
 
     /// Each durable claim precedes the provider write. No retry on an ambiguous ACK.
-    pub(crate) async fn deliver_queued(&self, state: &AppState) -> Result<()> {
+    pub(crate) async fn deliver_queued(
+        &self,
+        state: &AppState,
+        ledger: &UiProtocolLedger,
+    ) -> Result<()> {
         let stores: Vec<_> = self
             .stores
             .lock()
@@ -395,9 +406,22 @@ impl NotificationEvents {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&row.destination_id)
                     .cloned();
+                let group_live = match &row.group {
+                    None => true,
+                    Some(group) => {
+                        group_delivery_current(
+                            state,
+                            ledger,
+                            group,
+                            row.event.approval_id.as_deref(),
+                        )
+                        .await
+                    }
+                };
                 let result = match (target, self.link(id)) {
                     (Some(target), Some(link))
-                        if Arc::ptr_eq(&store, &target.outbox)
+                        if group_live
+                            && Arc::ptr_eq(&store, &target.outbox)
                             && owner_key(state, &target.profile)
                                 .is_ok_and(|current| current == target.owner_key)
                             && target.recipient.available() =>
@@ -412,6 +436,54 @@ impl NotificationEvents {
         }
         Ok(())
     }
+}
+
+pub(super) async fn group_approval_binding(
+    state: &AppState,
+    ledger: &UiProtocolLedger,
+    group: &GroupApproval,
+) -> Option<octos_store::im_group_bindings::Binding> {
+    let binding = ledger
+        .group_bindings()
+        .await
+        .ok()?
+        .current(&group.group, &group.claim)
+        .ok()??;
+    (binding.destination.id == group.destination_id
+        && owner_key(state, &binding.workspace.profile).ok()? == binding.workspace.owner)
+        .then_some(binding)
+}
+
+pub(super) async fn group_delivery_current(
+    state: &AppState,
+    ledger: &UiProtocolLedger,
+    group: &GroupApproval,
+    approval: Option<&str>,
+) -> bool {
+    let Some(id) = approval
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .map(octos_ui_protocol::ui_protocol::ApprovalId)
+    else {
+        return false;
+    };
+    let Some(binding) = group_approval_binding(state, ledger, group).await else {
+        return false;
+    };
+    let pending = crate::contracts::contract_stores().approvals.group(&id);
+    pending.as_ref() == Some(group)
+        && ledger
+            .notifications
+            .targets(&binding.workspace.profile, &binding.workspace.owner)
+            .into_iter()
+            .any(|target| {
+                target.info.id == group.destination_id
+                    && target.recipient.available()
+                    && target.recipient.group_installation()
+                        == Some((
+                            binding.destination.installation.clone(),
+                            binding.destination.sender_id.clone(),
+                        ))
+            })
 }
 
 pub(crate) fn owner_key(state: &AppState, profile: &str) -> Result<String> {

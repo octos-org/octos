@@ -238,42 +238,7 @@ pub(crate) async fn poll(
     bridge: Arc<ServeImBridge>,
     bot: Arc<TelegramBot>,
     status: super::im_status::ImStatusRegistry,
-    ledger: Arc<UiProtocolLedger>,
 ) {
-    poll_with(
-        &bot,
-        &status,
-        &ledger,
-        {
-            let bridge = bridge.clone();
-            move |message| {
-                let bridge = bridge.clone();
-                // A turn this starts runs on and replies by itself.
-                async move { drop(bridge.handle(message).await) }
-            }
-        },
-        move |callback| {
-            let bridge = bridge.clone();
-            async move { bridge.handle_callback(callback).await }
-        },
-    )
-    .await
-}
-
-/// Give `bot`'s messages to `handle` and its button presses to
-/// `handle_callback` until aborted.
-pub(crate) async fn poll_with<F, Fut, G, Gut>(
-    bot: &TelegramBot,
-    status: &super::im_status::ImStatusRegistry,
-    ledger: &UiProtocolLedger,
-    handle: F,
-    handle_callback: G,
-) where
-    F: Fn(ImMessage) -> Fut,
-    Fut: Future<Output = ()>,
-    G: Fn(ImCallback) -> Gut,
-    Gut: Future<Output = ()>,
-{
     // After the last batch, the offset that confirms it; else 0.
     let mut offset = 0;
     let mut backoff = BACKOFF;
@@ -317,7 +282,7 @@ pub(crate) async fn poll_with<F, Fut, G, Gut>(
                     offset = offset.max(update.update_id + 1);
                     continue;
                 };
-                let handled = AssertUnwindSafe(async { handle_callback(callback).await });
+                let handled = AssertUnwindSafe(bridge.handle_callback(callback));
                 if handled.catch_unwind().await.is_err() {
                     tracing::error!(
                         bot = bot.id.bot,
@@ -343,14 +308,24 @@ pub(crate) async fn poll_with<F, Fut, G, Gut>(
                                 bot: bot.id.bot.to_string(),
                                 tenant: None,
                             };
-                            if let Err(error) =
-                                super::group_bindings::handle_pairing(ledger, installation, message)
-                                    .await
+                            let (chat, parent) =
+                                (message.group_id.parse(), message.message_id.parse());
+                            let (Ok(chat), Ok(parent)) = (chat, parent) else {
+                                return;
+                            };
+                            let topic = message.topic_id.as_deref().and_then(|id| id.parse().ok());
+                            let bot = bot.clone();
+                            if let Err(error) = bridge
+                                .turns
+                                .receive_group(installation, message, move |text| async move {
+                                    Ok(bot.api.reply_to_group(chat, parent, topic, &text).await?)
+                                })
+                                .await
                             {
-                                tracing::error!(%error, "Telegram group pairing storage unavailable");
+                                tracing::warn!(%error, "Telegram group message unavailable");
                             }
                         }
-                        "private" => handle(im_message(message)).await,
+                        "private" => drop(bridge.handle(im_message(message)).await),
                         _ => {}
                     }
                 });

@@ -24,6 +24,10 @@ pub(crate) trait TurnConnection: Send + Sync {
         None
     }
 
+    fn group(&self) -> Option<&super::external_turns::AdmittedGroup> {
+        None
+    }
+
     /// Stamped on the ledger rows sent to this connection directly, so its
     /// own live forwarder does not deliver them twice.
     fn connection_id(&self) -> ConnectionId;
@@ -143,6 +147,10 @@ impl<T: TurnConnection + ?Sized> TurnConnection for Arc<T> {
         (**self).spend_identity()
     }
 
+    fn group(&self) -> Option<&super::external_turns::AdmittedGroup> {
+        (**self).group()
+    }
+
     fn connection_id(&self) -> ConnectionId {
         (**self).connection_id()
     }
@@ -214,6 +222,7 @@ pub(super) struct LedgerConnection {
     connection_id: ConnectionId,
     metrics: ConnectionMetrics,
     server_runtime: Arc<ServerRuntime>,
+    pub(super) group: Option<super::external_turns::AdmittedGroup>,
 }
 
 impl LedgerConnection {
@@ -222,11 +231,20 @@ impl LedgerConnection {
             connection_id: ConnectionId::next(),
             metrics: ConnectionMetrics::default(),
             server_runtime,
+            group: None,
         }
     }
 }
 
 impl TurnConnection for LedgerConnection {
+    fn spend_identity(&self) -> Option<&AuthIdentity> {
+        self.group.as_ref().map(|group| &group.owner)
+    }
+
+    fn group(&self) -> Option<&super::external_turns::AdmittedGroup> {
+        self.group.as_ref()
+    }
+
     fn connection_id(&self) -> ConnectionId {
         self.connection_id
     }
@@ -236,11 +254,11 @@ impl TurnConnection for LedgerConnection {
     }
 
     fn chats_only(&self) -> bool {
-        true
+        self.group.is_none()
     }
 
     fn server_owns_turns(&self) -> bool {
-        false
+        self.group.is_some()
     }
 
     fn metrics(&self) -> &ConnectionMetrics {

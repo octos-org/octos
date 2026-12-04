@@ -1973,6 +1973,10 @@ impl ConnectionUiFeatures {
             let methods = &mut capabilities.supported_methods;
             methods.extend(notification_rpc::METHODS.map(str::to_owned));
             methods.extend(octos_ui_protocol::im_group_bindings::METHODS.map(str::to_owned));
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                octos_ui_protocol::im_group_bindings::FEATURE,
+            );
         }
         background_run_rpc::advertise(self, &mut capabilities);
         for method in APPUI_EXTRA_METHODS {

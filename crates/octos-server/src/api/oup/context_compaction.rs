@@ -3418,6 +3418,11 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
     }
 
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApprovalDecision {
+        if let Some(group) = self.ws.group()
+            && !group.current(&self.state, &self.ledger).await
+        {
+            return ToolApprovalDecision::Deny;
+        }
         let approval_id = ApprovalId::new();
         // UPCR-2026-035: a once-only approval (a host-routed app tool's exact
         // call) is never answered by a remembered scope.
@@ -3428,7 +3433,7 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
         // hydrate) nor answer it. Registered before anything about it
         // reaches the ledger.
         let external_turn = self.ws.is_external();
-        if external_turn {
+        if external_turn && self.ws.group().is_none() {
             crate::api::host_managed::register_external_prompt(
                 &approval_id.0.to_string(),
                 self.ws.connection_id().0,
@@ -3606,15 +3611,18 @@ impl UiProtocolApprovalRequester {
         let response_rx = self.contracts.approvals.request_runtime_entry(
             event.clone(),
             Some(self.ws.connection_id().0),
-            once_only,
+            once_only || self.ws.group().is_some(),
             host_route.clone(),
             connector,
             resource,
+            self.ws
+                .group()
+                .map(crate::api::ui_protocol_external_turns::AdmittedGroup::approval),
         );
         if let Some(route) = host_route {
             crate::peers::host_tools::register_host_approval(&approval_id.0.to_string(), route);
         }
-        if external_turn {
+        if external_turn && self.ws.group().is_none() {
             self.contracts.approvals.mark_external(&approval_id);
         }
 

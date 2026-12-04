@@ -20,6 +20,7 @@ struct TurnLedgerProjection {
     completed_at: Option<DateTime<Utc>>,
     completed_at_durable: Option<bool>,
     thread_id: Option<String>,
+    im_sender: Option<octos_ui_protocol::ui_protocol::ImGroupSender>,
 }
 
 /// Project a turn's lifecycle from ledger notifications and canonical v2
@@ -36,6 +37,7 @@ fn project_turn_from_ledger(
         match notification {
             UiNotification::TurnStarted(started) if started.turn_id == *target => {
                 projection.started_at = Some(started.timestamp);
+                projection.im_sender = started.im_sender.clone();
                 if projection.state.is_none() {
                     projection.state = Some(TurnLifecycleState::Active);
                 }
@@ -141,7 +143,7 @@ async fn collect_session_turns(
                 completed_at: proj.completed_at,
                 completed_at_durable: proj.completed_at_durable,
                 thread_id,
-                            im_sender: None,
+                im_sender: proj.im_sender,
             }
         })
         .collect();

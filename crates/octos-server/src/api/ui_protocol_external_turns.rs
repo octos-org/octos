@@ -29,6 +29,9 @@ use super::*;
 use crate::runtime::chat_workspace;
 use sha2::Digest;
 
+pub(crate) use group::AdmittedGroup;
+pub(super) use group::group_rule_approval;
+
 /// Where a profile keeps the ids of the external turns it was asked to run.
 const JOURNAL_DIR: &str = "external_turns";
 
@@ -450,6 +453,320 @@ impl ExternalTurns {
 
     fn caller(&self) -> ExternalCaller {
         ExternalCaller(self.connection.clone())
+    }
+}
+
+mod group {
+    use super::*;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use octos_bus::im_group_message::GroupMessage;
+    use octos_ui_protocol::ui_protocol::ImGroupSender;
+    use octos_store::im_group_bindings as store;
+
+    use crate::api::{notification_events::owner_key, workspace_registry};
+
+    pub(crate) struct AdmittedGroup {
+        group: store::Group,
+        claim: store::Claim,
+        workspace: store::Workspace,
+        root: PathBuf,
+        destination_id: String,
+        private_sender: String,
+        pub(in super::super) owner: AuthIdentity,
+    }
+
+    impl AdmittedGroup {
+        pub(in super::super) fn approval(&self) -> octos_store::notification_outbox::GroupApproval {
+            octos_store::notification_outbox::GroupApproval {
+                group: self.group.clone(),
+                claim: self.claim.clone(),
+                destination_id: self.destination_id.clone(),
+            }
+        }
+
+        pub(in super::super) fn root(&self) -> &Path {
+            &self.root
+        }
+
+        pub(in super::super) fn sender(&self) -> ImGroupSender {
+            ImGroupSender {
+                binding_id: self.claim.binding_id,
+                binding_revision: self.claim.revision,
+                platform: self.group.installation.platform,
+                sender_id: self.claim.sender_id.clone(),
+                message_id: self.claim.message_id.clone(),
+                display_label: None,
+            }
+        }
+
+        pub(in super::super) async fn current(
+            &self,
+            state: &AppState,
+            ledger: &UiProtocolLedger,
+        ) -> bool {
+            let Ok(bindings) = ledger.group_bindings().await else {
+                return false;
+            };
+            bindings
+                .current(&self.group, &self.claim)
+                .is_ok_and(|binding| {
+                    binding.is_some_and(|binding| binding.workspace == self.workspace)
+                })
+                && workspace_root(state, &self.workspace).is_ok_and(|path| path == self.root)
+        }
+    }
+
+    type InlineApproval = Arc<
+        dyn Fn(
+                octos_agent::approval::PendingApprovalDraft,
+            ) -> futures::future::BoxFuture<'static, bool>
+            + Send
+            + Sync,
+    >;
+
+    pub(in super::super) fn group_rule_approval(
+        requester: &Arc<UiProtocolApprovalRequester>,
+    ) -> Option<InlineApproval> {
+        let group = requester.ws.group()?;
+        let owner = group.workspace.profile.clone();
+        let sender = group.private_sender.clone();
+        let requester = requester.clone();
+        Some(Arc::new(move |draft| {
+            let requester = requester.clone();
+            let authorized = draft
+                .request
+                .authorized_approvers
+                .iter()
+                .any(|id| id == &owner || id == &sender);
+            Box::pin(async move {
+                if !authorized {
+                    return false;
+                }
+                let Ok(timeout) = (draft.request.expires_at - Utc::now()).to_std() else {
+                    return false;
+                };
+                let request = ToolApprovalRequest {
+                    tool_id: draft.tool_id,
+                    tool_name: draft.request.tool_name,
+                    title: draft.request.title,
+                    body: draft.request.summary,
+                    cwd: None,
+                    command: None,
+                    once_only: true,
+                    host_tool: None,
+                };
+                tokio::time::timeout(
+                    timeout,
+                    octos_agent::ToolApprovalRequester::request_approval(&*requester, request),
+                )
+                .await
+                .is_ok_and(|decision| decision == ToolApprovalDecision::Approve)
+            })
+        }))
+    }
+
+    fn workspace_root(state: &AppState, workspace: &store::Workspace) -> eyre::Result<PathBuf> {
+        eyre::ensure!(
+            owner_key(state, &workspace.profile)? == workspace.owner,
+            "IM workspace owner changed"
+        );
+        let root =
+            workspace_registry::get_workspace(state, &workspace.profile, &workspace.workspace_id)
+                .map_err(|e| eyre::eyre!(e.message))?;
+        eyre::ensure!(
+            root.available && root.writable && !root.archived,
+            "IM workspace unavailable"
+        );
+        Ok(PathBuf::from(root.canonical_path))
+    }
+
+    fn session_id(profile: &str, claim: &store::Claim, topic: Option<&str>) -> SessionKey {
+        let topic = topic.map_or_else(String::new, |topic| URL_SAFE_NO_PAD.encode(topic));
+        SessionKey(format!(
+            "{profile}:api:im-group-{}-{topic}",
+            claim.binding_id
+        ))
+    }
+
+    impl ExternalTurns {
+        pub(in super::super) async fn receive_group<R, F>(
+            &self,
+            installation: store::Installation,
+            message: GroupMessage,
+            reply: R,
+        ) -> eyre::Result<()>
+        where
+            R: FnOnce(String) -> F + Send + 'static,
+            F: Future<Output = eyre::Result<()>> + Send + 'static,
+        {
+            if self.state.host_managed.is_some() {
+                return Ok(());
+            }
+            if message.text.starts_with("/octos-pair ") {
+                return super::super::group_bindings::handle_pairing(
+                    &self.ledger,
+                    installation,
+                    message,
+                )
+                .await;
+            }
+            let group = store::Group {
+                installation,
+                id: message.group_id,
+            };
+            let bindings = self.ledger.group_bindings().await?;
+            let decision = bindings.claim(&store::Message {
+                group: &group,
+                id: &message.message_id,
+                sender_id: &message.sender_id,
+                sent_at: message.sent_at,
+            })?;
+            let (claim, replay) = match decision {
+                store::Decision::Ignore => return Ok(()),
+                store::Decision::Deny => {
+                    return reply("You cannot start work in this group.".into()).await;
+                }
+                store::Decision::Admit(claim) => (claim, false),
+                store::Decision::Replay(claim) => (claim, true),
+            };
+            let Some(binding) = bindings.current(&group, &claim)? else {
+                return Ok(());
+            };
+            let profile = binding.workspace.profile.as_str();
+            let session = session_id(profile, &claim, message.topic_id.as_deref());
+            let turn = TurnId(claim.turn_id);
+            if replay {
+                ledger_record(&self.ledger, &session, &turn).map_err(|e| eyre::eyre!(e.message))?;
+                return Ok(());
+            }
+            let root = workspace_root(&self.state, &binding.workspace)?;
+            let cwd = root
+                .to_str()
+                .ok_or_else(|| eyre::eyre!("IM workspace path is not UTF-8"))?;
+            let owner = self
+                .state
+                .user_store
+                .as_ref()
+                .map(|store| store.get(profile))
+                .transpose()?
+                .flatten()
+                .map_or(AuthIdentity::Admin, |user| AuthIdentity::User {
+                    id: user.id,
+                    role: user.role,
+                    account_created_at: Some(user.created_at),
+                });
+            let mut connection = LedgerConnection::new();
+            connection.group = Some(AdmittedGroup {
+                group,
+                claim,
+                workspace: binding.workspace.clone(),
+                root: root.clone(),
+                destination_id: binding.destination.id.clone(),
+                private_sender: binding.destination.sender_id.clone(),
+                owner,
+            });
+            let connection = Arc::new(connection);
+            let caller = ExternalCaller(connection.clone());
+            let features = ConnectionUiFeatures {
+                session_workspace_cwd: true,
+                session_work_mode_v1: true,
+                workspace_session_refs_v1: true,
+                ..Self::ui_features()
+            };
+            let opened = open_session_result_with_mode(
+                &self.state,
+                &self.ledger,
+                &self.contracts.approvals,
+                &self.contracts.user_questions,
+                connection.connection_id(),
+                Some(profile),
+                Some(profile),
+                features,
+                SessionOpenParams {
+                    session_id: session.clone(),
+                    cwd: Some(cwd.into()),
+                    work_mode: Some(WorkMode::Code),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .map_err(|e| eyre::eyre!(e.message))?;
+            let link = opened
+                .result
+                .session_ref
+                .as_deref()
+                .and_then(|reference| self.ledger.notifications.session_link(reference));
+
+            let group = connection
+                .group
+                .as_ref()
+                .expect("the group connection carries its admission");
+            let guard = self.ledger.group_admission.lock().await;
+            if !group.current(&self.state, &self.ledger).await {
+                return Ok(());
+            }
+            let mut events = self.ledger.subscribe(&session);
+            let params = TurnStartParams {
+                session_id: session.clone(),
+                turn_id: turn.clone(),
+                input: vec![InputItem::Text { text: message.text }],
+                media: Vec::new(),
+                topic: None,
+                rewrite_for: None,
+                reasoning_effort: None,
+                tool_context: None,
+                live_video: false,
+                origin: None,
+            };
+            let start = SessionTurnService::new(&self.state, &self.ledger)
+                .start_turn(
+                    &caller,
+                    &self.contracts,
+                    &active_turns_registry(),
+                    &self.connection_turns,
+                    Some(profile),
+                    Some(profile),
+                    features,
+                    params,
+                    None,
+                )
+                .await;
+            let admitted = start
+                .outcome
+                .map_err(|(Refused::Scope(e) | Refused::Error(e))| eyre::eyre!(e.message))?;
+            admitted.start();
+            drop(guard);
+            let ledger = self.ledger.clone();
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                while !matches!(
+                    events.recv().await,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed)
+                ) {
+                    let text = match ledger_record(&ledger, &session, &turn) {
+                        Ok(TurnRecord::NotStarted | TurnRecord::Running) => continue,
+                        Ok(TurnRecord::Completed) => {
+                            "Group request finished. Open Octos to view its result."
+                        }
+                        Ok(_) => "Group request did not complete. Open Octos to view its status.",
+                        Err(_) => break,
+                    };
+                    if let Some(group) = connection.group()
+                        && group.current(&state, &ledger).await
+                        && let Err(error) = reply(match &link {
+                            Some(link) => format!("{text}\n{link}"),
+                            None => text.into(),
+                        })
+                        .await
+                    {
+                        tracing::warn!(%error, "IM group reply failed");
+                    }
+                    break;
+                }
+            });
+            Ok(())
+        }
     }
 }
 

@@ -273,6 +273,25 @@ impl TelegramBotApi {
             .map(drop)
     }
 
+    pub async fn reply_to_group(
+        &self,
+        chat: i64,
+        message: i64,
+        topic: Option<i64>,
+        text: &str,
+    ) -> Result<(), ApiError> {
+        let mut body = json!({
+            "chat_id": chat,
+            "text": text,
+            "reply_parameters": {"message_id": message},
+        });
+        if let Some(topic) = topic {
+            body["message_thread_id"] = json!(topic);
+        }
+        self.call("sendMessage", body).await?;
+        Ok(())
+    }
+
     /// [`Self::send_message`] with an inline keyboard (one `(label, callback
     /// data)` pair per button, one array per row), returning the sent
     /// message's id so it can be edited later. Telegram caps callback data

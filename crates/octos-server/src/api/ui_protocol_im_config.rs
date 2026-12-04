@@ -44,7 +44,8 @@ impl ServeIm {
         web_url: Option<&str>,
     ) -> eyre::Result<()> {
         if !self.notification_bindings.is_empty() {
-            let events = event_ledger(state).await.notifications.clone();
+            let ledger = event_ledger(state).await;
+            let events = ledger.notifications.clone();
             if let Some(url) = web_url {
                 events.set_web_url(url)?;
             }
@@ -60,7 +61,7 @@ impl ServeIm {
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
                         _ = tick.tick() => {
-                            if let Err(error) = events.deliver_queued(&state).await {
+                            if let Err(error) = events.deliver_queued(&state, &ledger).await {
                                 tracing::error!(%error, "notification dispatch failed");
                             }
                         }
@@ -145,9 +146,8 @@ pub(crate) async fn start(
     let bots = bots.into_inner().unwrap_or_else(|p| p.into_inner());
     let polled = im.bridges.iter().cloned().zip(bots);
     let status = state.im_status.clone();
-    let ledger = event_ledger(state).await;
     let mut pollers: Vec<tokio::task::JoinHandle<()>> = polled
-        .map(|(bridge, bot)| tokio::spawn(poll(bridge, bot, status.clone(), ledger.clone())))
+        .map(|(bridge, bot)| tokio::spawn(poll(bridge, bot, status.clone())))
         .collect();
     // Projected approvals outlive their buttons: sweep them past the TTL so
     // the original message is marked expired even without a press.
@@ -359,7 +359,7 @@ pub(crate) async fn assemble(
                         .map_err(|e| refuse(format!("Feishu callback port {webhook_port}: {e}")))?;
                 im.callbacks.push((
                     listener,
-                    im_feishu::router(bot, key, token, bridge, ledger.clone(), im.shutdown.clone()),
+                    im_feishu::router(bot, key, token, bridge, im.shutdown.clone()),
                     id,
                 ));
             }
