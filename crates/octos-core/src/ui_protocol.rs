@@ -4167,8 +4167,28 @@ pub const SESSION_TITLE_SET_MAX_CHARS: usize = 200;
 
 /// Params for `session/delete`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionDeleteParams {
-    pub session_id: String,
+#[serde(rename_all = "snake_case", try_from = "DeleteSelector")]
+pub enum SessionDeleteParams {
+    SessionId(String),
+    SessionRef(String),
+}
+
+#[derive(Deserialize)]
+struct DeleteSelector {
+    session_id: Option<String>,
+    session_ref: Option<String>,
+}
+
+impl TryFrom<DeleteSelector> for SessionDeleteParams {
+    type Error = &'static str;
+
+    fn try_from(value: DeleteSelector) -> Result<Self, Self::Error> {
+        match (value.session_id, value.session_ref) {
+            (Some(id), None) if !id.is_empty() => Ok(Self::SessionId(id)),
+            (None, Some(reference)) if !reference.is_empty() => Ok(Self::SessionRef(reference)),
+            _ => Err("session/delete requires one session_id or session_ref"),
+        }
+    }
 }
 
 /// Result for `session/delete`. Empty (the REST `DELETE` returns

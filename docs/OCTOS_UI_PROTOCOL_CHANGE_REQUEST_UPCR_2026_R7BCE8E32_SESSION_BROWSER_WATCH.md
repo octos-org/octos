@@ -126,6 +126,8 @@ Notifications go only to the connection holding the watch. They are ephemeral: t
 
 Nothing existing changes on the wire. A client that does not negotiate the feature never receives these notifications. An older server without the feature fails closed: the client offers no browser view. With viewing disabled, which is the default, the browser tool behaves as today.
 
+A client that negotiated workspace references and auxiliary mutations can delete an individual project session with `session/delete {"session_ref":"sr_…"}`. Send only that selector so an older server rejects the request. The existing `session_id` selector remains available for unambiguous IDs. When the catalog contains two workspaces with the same ID, select the reference; if the server cannot distinguish their physical stores, it refuses the delete. A turn sent over a connection that opened a workspace reference uses that connection's admitted workspace.
+
 ## Acceptance for the implementation
 
 Verify with a real browser:

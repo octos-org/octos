@@ -945,31 +945,8 @@ pub(crate) struct WsConnection {
     /// counted per session. Held by [`LiveForwarderRegistration`] for the
     /// forwarder task's lifetime, so the synchronous send helpers can tell
     /// whether an untagged ledger append will reach this connection.
-    live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, usize>>>,
+    live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, ForwardedSession>>>,
     search_cursors: Arc<StdMutex<session_history_search::Cursors>>,
-}
-
-/// A live forwarder's entry in [`WsConnection::live_forwarder_sessions`],
-/// released when the forwarder task ends — including on abort, which drops
-/// the task's future.
-struct LiveForwarderRegistration {
-    sessions: Arc<StdMutex<HashMap<SessionKey, usize>>>,
-    session_id: SessionKey,
-}
-
-impl Drop for LiveForwarderRegistration {
-    fn drop(&mut self) {
-        let mut sessions = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(count) = sessions.get_mut(&self.session_id) {
-            *count -= 1;
-            if *count == 0 {
-                sessions.remove(&self.session_id);
-            }
-        }
-    }
 }
 
 impl WsConnection {
@@ -1024,21 +1001,6 @@ impl WsConnection {
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
             search_cursors: Arc::default(),
-        }
-    }
-
-    /// Record a live forwarder for `session_id` until the returned
-    /// registration drops (see [`spawn_live_forwarder`]).
-    fn register_live_forwarder(&self, session_id: &SessionKey) -> LiveForwarderRegistration {
-        *self
-            .live_forwarder_sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(session_id.clone())
-            .or_default() += 1;
-        LiveForwarderRegistration {
-            sessions: self.live_forwarder_sessions.clone(),
-            session_id: session_id.clone(),
         }
     }
 
@@ -23207,7 +23169,10 @@ fn validate_session_ingress_command_scope(
         }
         UiCommand::SessionWorkspaceGet(params) => SessionKey(params.session_id.clone()),
         UiCommand::SessionTitleSet(params) => SessionKey(params.session_id.clone()),
-        UiCommand::SessionDelete(params) => SessionKey(params.session_id.clone()),
+        UiCommand::SessionDelete(SessionDeleteParams::SessionId(id)) => SessionKey(id.clone()),
+        UiCommand::SessionDelete(SessionDeleteParams::SessionRef(_)) => {
+            return Err(RpcError::permission_denied("session ingress cannot select a workspace reference"));
+        }
         UiCommand::RouterSetMode(params) => params.session_id.clone(),
         UiCommand::RouterGetMetrics(params) => params.session_id.clone(),
     };
@@ -23573,6 +23538,7 @@ async fn handle_session_open_with_mode(
     let spend_profile = pinned_profile_id
         .map(str::to_owned)
         .or_else(|| outcome.result.opened.active_profile_id.clone());
+    let opened_ref = outcome.result.session_ref.clone();
     let result = match serde_json::to_value(outcome.result) {
         Ok(result) => result,
         Err(error) => {
@@ -23709,6 +23675,8 @@ async fn handle_session_open_with_mode(
         ws.clone(),
         ledger_for_forwarder,
         session_id,
+        opened_ref,
+        outcome.workspace,
         baseline_seq,
         ws.connection_id,
         features,
@@ -24268,6 +24236,8 @@ async fn spawn_live_forwarder(
     ws: WsConnection,
     ledger: Arc<UiProtocolLedger>,
     session_id: SessionKey,
+    opened_ref: Option<String>,
+    opened_workspace: Option<SessionWorkspaceBinding>,
     baseline_seq: u64,
     self_connection_id: ConnectionId,
     features: ConnectionUiFeatures,
@@ -24313,7 +24283,7 @@ async fn spawn_live_forwarder(
     let session_for_log = session_id.clone();
     // Registered before the pump can run and owned by its task, so the entry
     // lasts exactly as long as the forwarder (finished or aborted).
-    let registration = ws.register_live_forwarder(&session_id);
+    let registration = ws.register_live_forwarder(&session_id, opened_ref, opened_workspace);
     let task = tokio::spawn(async move {
         let _registration = registration;
         let _permit = permit;
@@ -24710,6 +24680,7 @@ fn live_event_passes_capability_filter(
 
 #[derive(Debug)]
 struct SessionOpenOutcome {
+    workspace: Option<SessionWorkspaceBinding>,
     result: SessionOpenResult,
     replay: Vec<LedgeredUiProtocolEvent>,
     pending_approvals: Vec<ApprovalRequestedEvent>,
@@ -25036,7 +25007,7 @@ async fn open_session_result_with_mode(
             &ledger_profile_id,
             params.session_id.clone(),
             root.clone(),
-            effective_runtime_hint,
+            effective_runtime_hint.clone(),
         );
     }
     // #436 — record a `peer-<slug>` session's wire key so `peer_send_input`
@@ -25190,6 +25161,12 @@ async fn open_session_result_with_mode(
     // The cached SessionRuntime's `workspace_root` is the source of truth
     // for the wire response when present. Fall back to the legacy lookup
     // when no SessionRuntime was materialized (no profile registered).
+    let workspace = effective_workspace_root
+        .as_ref()
+        .map(|root| SessionWorkspaceBinding {
+            root: root.clone(),
+            runtime_hint: effective_runtime_hint,
+        });
     let workspace_root = effective_workspace_root.or_else(|| {
         session_workspace_root_for_profile(active_profile_id.as_deref(), &params.session_id)
     });
@@ -25298,6 +25275,7 @@ async fn open_session_result_with_mode(
         None
     };
     Ok(SessionOpenOutcome {
+        workspace,
         result,
         replay,
         pending_approvals,
@@ -28709,6 +28687,7 @@ async fn maybe_spawn_appui_master_continuation_runner(
             prompt,
             None,
             routed_profile_id,
+            None,
             turn_state_for_task,
             interrupt_rx,
             Some(steer_buffer_for_turn),
@@ -37717,6 +37696,7 @@ async fn run_standalone_turn(
     // This prevents the committed turn from running ASR twice.
     pre_admitted_voice: Option<PreAdmittedVoice>,
     routed_profile_id: Option<String>,
+    opened_workspace: Option<SessionWorkspaceBinding>,
     turn_state: Arc<TokioMutex<TurnState>>,
     mut interrupt_rx: mpsc::Receiver<()>,
     // `turn/steer` pending-input buffer for THIS turn (codex
@@ -37899,7 +37879,8 @@ async fn run_standalone_turn(
     // workspace root for tools/goals/UI, but only a Tier-1 client cwd or Tier-2
     // operator default is a runtime hint that may relocate transcript storage.
     // A derived Tier-3 workspace therefore yields `hint == None`.
-    let workspace_binding = session_workspaces().snapshot(&workspace_profile_id, &session_id);
+    let workspace_binding = opened_workspace
+        .or_else(|| session_workspaces().snapshot(&workspace_profile_id, &session_id));
     let hint = workspace_binding
         .as_ref()
         .and_then(|binding| binding.runtime_hint.clone());

@@ -159,14 +159,15 @@ pub(crate) async fn delete_session_as_admin(
     state: &Arc<AppState>,
     id: &SessionKey,
 ) -> axum::http::StatusCode {
-    let response = crate::api::handlers::delete_session(
-        State(Arc::clone(state)),
-        HeaderMap::new(),
-        Some(axum::Extension(crate::api::router::AuthIdentity::Admin)),
-        axum::extract::Path(id.to_string()),
+    crate::api::handlers::delete_session(
+        state,
+        &HeaderMap::new(),
+        Some(&AuthIdentity::Admin),
+        &id.0,
+        None,
     )
-    .await;
-    response.status()
+    .await
+    .status()
 }
 
 /// Bootstrapping a profile runtime registers its chats root in the

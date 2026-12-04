@@ -1,7 +1,7 @@
 //! Browsers owned by admitted session stores. Only a tool action may launch one.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,30 @@ impl SessionBrowsers {
         }
     }
 
+    /// Retire tool handles and watches for the transcript that was deleted.
+    pub async fn session_deleted(&self, profile: &str, session: &str, store: &Path) {
+        let mut retired = Vec::new();
+        self.bindings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, weak| {
+                if key.profile != profile || key.session != session || key.store != store {
+                    return true;
+                }
+                if let Some(browser) = weak.upgrade() {
+                    browser.deleted.store(true, Ordering::Release);
+                    browser
+                        .state
+                        .send_replace(BrowserUpdate::idle(Some("session_deleted")));
+                    retired.push(browser);
+                }
+                false
+            });
+        for browser in retired {
+            browser.stop(None, Some("session_deleted")).await;
+        }
+    }
+
     pub fn config(&self) -> &BrowserViewConfig {
         &self.config
     }
@@ -75,6 +99,7 @@ impl SessionBrowsers {
             storage: self.storage.clone(),
             viewers: Arc::new(Semaphore::new(self.config.limits.max_viewers_per_session)),
             live: Mutex::new(None),
+            deleted: AtomicBool::new(false),
             state: watch::Sender::new(BrowserUpdate::idle(None)),
             action: Mutex::new(()),
             rejected_navigation: AtomicU64::new(0),
@@ -143,6 +168,7 @@ pub struct SessionBrowser {
     storage: Arc<StdMutex<HashMap<u64, u64>>>,
     viewers: Arc<Semaphore>,
     live: Mutex<Option<Running>>,
+    deleted: AtomicBool,
     state: watch::Sender<BrowserUpdate>,
     pub(super) action: Mutex<()>,
     pub(super) rejected_navigation: AtomicU64,
@@ -154,6 +180,9 @@ impl SessionBrowser {
     }
 
     pub fn watch(&self) -> Option<(OwnedSemaphorePermit, watch::Receiver<BrowserUpdate>)> {
+        if self.deleted.load(Ordering::Acquire) {
+            return None;
+        }
         let permit = self.viewers.clone().try_acquire_owned().ok()?;
         Some((permit, self.state.subscribe()))
     }
@@ -165,6 +194,9 @@ impl SessionBrowser {
 
     pub(super) async fn tool_page(self: &Arc<Self>) -> Result<Page> {
         let mut live = self.live.lock().await;
+        if self.deleted.load(Ordering::Acquire) {
+            bail!("Session was deleted");
+        }
         if let Some(running) = live.as_mut() {
             running.last_action = Instant::now();
             return Ok(running.chrome.page.clone());
@@ -185,6 +217,10 @@ impl SessionBrowser {
                 self.state.send_replace(BrowserUpdate::idle(Some(reason)));
                 eyre::eyre!("Could not start the session browser ({reason})")
             })?;
+        if self.deleted.load(Ordering::Acquire) {
+            chrome.shutdown().await;
+            bail!("Session was deleted");
+        }
         let page = chrome.page.clone();
         let pid = chrome
             .browser
@@ -239,6 +275,11 @@ impl SessionBrowser {
             return;
         }
         if let Some(running) = live.take() {
+            let reason = if self.deleted.load(Ordering::Acquire) {
+                Some("session_deleted")
+            } else {
+                reason
+            };
             self.state.send_replace(BrowserUpdate::idle(reason));
             running.chrome.shutdown().await;
         }
