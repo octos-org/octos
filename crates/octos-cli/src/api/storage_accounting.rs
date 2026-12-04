@@ -53,25 +53,18 @@ const SCAN_ENTRY_BUDGET: usize = 100_000;
 const SCAN_DEPTH_BUDGET: usize = 24;
 
 /// Server-side, in-memory cleanup plans.
+#[derive(Default)]
 pub struct StorageCleanupPlans {
     plans: HashMap<String, CleanupPlan>,
 }
 
 impl StorageCleanupPlans {
     pub fn new() -> Self {
-        Self {
-            plans: HashMap::new(),
-        }
+        Self::default()
     }
 
     fn sweep_expired(&mut self, now: DateTime<Utc>) {
         self.plans.retain(|_, plan| plan.expires_at > now);
-    }
-}
-
-impl Default for StorageCleanupPlans {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -130,11 +123,11 @@ fn authorize_profile(
 }
 
 /// One category wire row: nonnegative logical bytes, or null + reason.
-fn category(bytes: Option<u64>, reason: Option<&str>, shared: bool, incomplete: bool) -> Value {
+fn category(bytes: Option<u64>, reason: Option<&str>, incomplete: bool) -> Value {
     json!({
         "bytes": bytes,
         "reason": reason,
-        "shared": shared,
+        "shared": false,
         "incomplete": incomplete,
     })
 }
@@ -144,14 +137,12 @@ fn category(bytes: Option<u64>, reason: Option<&str>, shared: bool, incomplete: 
 fn walk_logical_bytes(root: &Path) -> (Option<u64>, bool) {
     let mut bytes = 0u64;
     let mut entries = 0usize;
-    let mut truncated = false;
     #[cfg(unix)]
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        if depth > SCAN_DEPTH_BUDGET || entries >= SCAN_ENTRY_BUDGET {
-            truncated = true;
-            break;
+        if depth > SCAN_DEPTH_BUDGET {
+            return (None, true);
         }
         let read = match std::fs::read_dir(&dir) {
             Ok(read) => read,
@@ -160,8 +151,7 @@ fn walk_logical_bytes(root: &Path) -> (Option<u64>, bool) {
         for entry in read.flatten() {
             entries += 1;
             if entries >= SCAN_ENTRY_BUDGET {
-                truncated = true;
-                break;
+                return (None, true);
             }
             let path = entry.path();
             let Ok(meta) = entry.metadata() else {
@@ -190,15 +180,8 @@ fn walk_logical_bytes(root: &Path) -> (Option<u64>, bool) {
             }
             bytes = bytes.saturating_add(meta.len());
         }
-        if truncated {
-            break;
-        }
     }
-    if truncated {
-        (None, true)
-    } else {
-        (Some(bytes), false)
-    }
+    (Some(bytes), false)
 }
 
 fn json_error(reason: &'static str, message: &str) -> RpcError {
@@ -227,55 +210,51 @@ pub fn raw_storage_usage(
         .and_then(|key| super::ui_protocol_transport::session_workspace_root_for_state(state, key));
 
     let (workspace_cat, snapshot_cat, attachment_cat, history_cat) = match &session_key {
-        None => (
-            category(None, Some("no_session"), false, false),
-            category(None, Some("no_session"), false, false),
-            category(None, Some("no_session"), false, false),
-            category(None, Some("no_session"), false, false),
-        ),
+        None => {
+            let row = category(None, Some("no_session"), false);
+            (row.clone(), row.clone(), row.clone(), row)
+        }
         Some(key) => {
             let workspace_cat = match &workspace {
                 Some(root) => {
                     let (bytes, incomplete) = walk_logical_bytes(root);
-                    category(bytes, None, false, incomplete)
+                    category(bytes, None, incomplete)
                 }
-                None => category(None, Some("no_workspace"), false, false),
+                None => category(None, Some("no_workspace"), false),
             };
             let snapshot_cat = match snapshot_store_dir(state, connection_profile_id, key) {
                 Ok(Some(dir)) => {
                     let (bytes, incomplete) = walk_logical_bytes(&dir);
-                    category(bytes, None, false, incomplete)
+                    category(bytes, None, incomplete)
                 }
-                Ok(None) => category(None, Some("snapshots_disabled"), false, false),
-                Err(_) => category(None, Some("scan_failed"), false, false),
+                Ok(None) => category(None, Some("snapshots_disabled"), false),
+                Err(_) => category(None, Some("scan_failed"), false),
             };
             let attachment_dir = std::env::temp_dir().join("octos-uploads").join(&profile_id);
             let attachment_cat = if attachment_dir.is_dir() {
                 let (bytes, incomplete) = walk_logical_bytes(&attachment_dir);
-                category(bytes, None, false, incomplete)
+                category(bytes, None, incomplete)
             } else {
-                category(Some(0), None, false, false)
+                category(Some(0), None, false)
             };
             let history_cat = match data_dir.as_ref() {
-                Some(dir) => match session_history_bytes(dir, key) {
-                    Some(bytes) => category(Some(bytes), None, false, false),
-                    None => category(Some(0), None, false, false),
-                },
-                None => category(None, Some("profile_unknown"), false, false),
+                Some(dir) => category(
+                    Some(session_history_bytes(dir, key).unwrap_or(0)),
+                    None,
+                    false,
+                ),
+                None => category(None, Some("profile_unknown"), false),
             };
             (workspace_cat, snapshot_cat, attachment_cat, history_cat)
         }
     };
 
     let residue_cat = match &data_dir {
-        Some(dir) => match residue_candidates(dir) {
-            Ok(candidates) => {
-                let bytes = candidates.iter().map(|c| c.bytes).sum();
-                category(Some(bytes), None, false, false)
-            }
-            Err(_) => category(None, Some("scan_failed"), false, false),
-        },
-        None => category(None, Some("profile_unknown"), false, false),
+        Some(dir) => {
+            let bytes = residue_candidates(dir).iter().map(|c| c.bytes).sum();
+            category(Some(bytes), None, false)
+        }
+        None => category(None, Some("profile_unknown"), false),
     };
 
     Ok(json!({
@@ -337,10 +316,9 @@ struct ResidueCandidate {
 
 /// Tombstoned sessions whose records still occupy the profile's sessions
 /// root. Skips child/internal sessions — their lifecycle is the parent's.
-fn residue_candidates(data_dir: &Path) -> std::io::Result<Vec<ResidueCandidate>> {
-    let manager = match octos_bus::SessionManager::open(data_dir) {
-        Ok(manager) => manager,
-        Err(_) => return Ok(Vec::new()),
+fn residue_candidates(data_dir: &Path) -> Vec<ResidueCandidate> {
+    let Ok(manager) = octos_bus::SessionManager::open(data_dir) else {
+        return Vec::new();
     };
     let mut out = Vec::new();
     for entry in manager.list_for_analysis() {
@@ -358,7 +336,7 @@ fn residue_candidates(data_dir: &Path) -> std::io::Result<Vec<ResidueCandidate>>
             bytes,
         });
     }
-    Ok(out)
+    out
 }
 
 /// Read-only tombstone preflight (the authoritative lifecycle record).
@@ -431,8 +409,7 @@ pub fn raw_storage_cleanup_preview(
             (TARGET_OLD_SNAPSHOTS, Some(session_id), eligible, None)
         }
         TARGET_DELETED_RESIDUE => {
-            let candidates = residue_candidates(&runtime.data_dir)
-                .map_err(|_| json_error("scan_failed", "could not scan session residue"))?;
+            let candidates = residue_candidates(&runtime.data_dir);
             let bytes: u64 = candidates.iter().map(|c| c.bytes).sum();
             let mut items: Vec<String> = candidates.iter().map(|c| c.key.0.clone()).collect();
             items.sort();
