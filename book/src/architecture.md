@@ -868,7 +868,7 @@ pub struct PluginToolDef {
 pub struct PluginLoader;  // stateless, all methods are associated functions
 ```
 
-**`load_into(registry, dirs)`**:
+**`load_into_with_options(registry, dirs, extra_env, options)`**:
 1. Scan each directory for subdirectories
 2. For each subdirectory, look for `manifest.json`
 3. Parse manifest, find executable (try directory name first, then `main`)

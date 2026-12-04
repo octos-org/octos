@@ -83,11 +83,7 @@ impl HostConfinedImage {
             None
         };
         let Some((format, mime, supported)) = format else {
-            return Ok(ToolResult {
-                output: "view_image: unrecognized image format".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("view_image: unrecognized image format"));
         };
         let mut result = json!({"path":path.to_string_lossy(),"format":format,"mime_type":mime,"byte_length":size,"shown_to_model":false});
         let mut media = Vec::new();

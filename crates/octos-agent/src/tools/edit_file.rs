@@ -171,11 +171,9 @@ impl Tool for EditFileTool {
         };
 
         if !self.file_access.allows_write() {
-            return Ok(ToolResult {
-                output: "edit_file is not permitted by read-only filesystem access".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "edit_file is not permitted by read-only filesystem access",
+            ));
         }
 
         // Phase 2-C of the SessionScope migration: when the host has
@@ -190,11 +188,7 @@ impl Tool for EditFileTool {
             Some(scope) => match super::resolve_path_for_session_scope_write(scope, &input.path) {
                 Ok(p) => p,
                 Err(reason) => {
-                    return Ok(ToolResult {
-                        output: format!("{reason}: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!("{reason}: {}", input.path)));
                 }
             },
             None => match super::resolve_path_with_scope(
@@ -204,11 +198,10 @@ impl Tool for EditFileTool {
             ) {
                 Ok(p) => p,
                 Err(_) => {
-                    return Ok(ToolResult {
-                        output: format!("Path outside working directory: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Path outside working directory: {}",
+                        input.path
+                    )));
                 }
             },
         };
@@ -216,11 +209,7 @@ impl Tool for EditFileTool {
         // Never let a file tool touch a `.git` directory: its config/hooks
         // decide what the kernel's own git invocations execute.
         if let Err(reason) = super::refuse_git_internal_path(&path) {
-            return Ok(ToolResult {
-                output: reason,
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(reason));
         }
 
         // #1976 — per-path write fence, BEFORE any file I/O. SECURITY ROUND
@@ -243,11 +232,7 @@ impl Tool for EditFileTool {
             let rel = match grant.check_edit(&workspace_root, &path, &input.path, self.name()) {
                 Ok(rel) => rel,
                 Err(denied) => {
-                    return Ok(ToolResult {
-                        output: denied,
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(denied));
                 }
             };
             match super::write_grant::confined_open_rdwr(workspace_root.clone(), rel).await {
@@ -256,16 +241,12 @@ impl Tool for EditFileTool {
                     (content, false)
                 }
                 Err(e) => {
-                    return Ok(ToolResult {
-                        output: grant.map_confined_error(
-                            &e,
-                            &workspace_root,
-                            &input.path,
-                            self.name(),
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(grant.map_confined_error(
+                        &e,
+                        &workspace_root,
+                        &input.path,
+                        self.name(),
+                    )));
                 }
             }
         } else {
@@ -290,19 +271,15 @@ impl Tool for EditFileTool {
                     replacers.push(replacer);
                 }
                 Err(reason) => {
-                    return Ok(ToolResult {
-                        output: if is_batch {
-                            format!(
-                                "Edit {} of {} failed: {reason} No changes were written.",
-                                index + 1,
-                                edits.len()
-                            )
-                        } else {
-                            reason
-                        },
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(if is_batch {
+                        format!(
+                            "Edit {} of {} failed: {reason} No changes were written.",
+                            index + 1,
+                            edits.len()
+                        )
+                    } else {
+                        reason
+                    }));
                 }
             }
         }
@@ -319,11 +296,12 @@ impl Tool for EditFileTool {
                 // `map_confined_error` records the typed `[denied]`/[io] to the
                 // sink; a rewrite failure is not create_only-relevant.
                 let grant = self.write_grant.as_ref().expect("fenced implies a grant");
-                return Ok(ToolResult {
-                    output: grant.map_confined_error(&e, &workspace_root, &input.path, self.name()),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(grant.map_confined_error(
+                    &e,
+                    &workspace_root,
+                    &input.path,
+                    self.name(),
+                )));
             }
         } else if let Err(e) = TurnWriter::new(ctx, &self.base_dir, &path)
             .with_source(Source::edited(previous_content.as_deref()))
