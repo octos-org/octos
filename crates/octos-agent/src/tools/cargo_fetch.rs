@@ -1,7 +1,9 @@
 //! Fetch-only Cargo registry artifacts with integrity and network controls.
 //! No registry response is executed and no shell/Cargo subprocess is spawned.
 
-use std::io::{Read, Write};
+mod artifact;
+
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -481,8 +483,6 @@ fn write_artifact(
     checksum: &str,
     policy: ArtifactPolicy,
 ) -> Result<PathBuf, String> {
-    use super::write_grant::{ConfinedLeaf, open_confined};
-
     let ArtifactPolicy {
         file_access,
         filesystem_scope,
@@ -502,16 +502,14 @@ fn write_artifact(
         }
         (_, grant) => grant,
     };
-    let create_only = write_grant
-        .as_ref()
-        .is_some_and(WritePathGrant::create_only);
     let relative = match &write_grant {
         Some(grant) => grant.check_write(cwd, &path, &relative.to_string_lossy(), "cargo_fetch")?,
         None => relative,
     };
     let path = cwd.join(&relative);
-    match open_confined(cwd, &relative, ConfinedLeaf::OpenExistingReadNonblocking) {
-        Ok(mut file) => {
+    match artifact::open_or_publish(cwd, &relative, bytes) {
+        Ok(None) => Ok(path),
+        Ok(Some(mut file)) => {
             let metadata = file.metadata().map_err(|e| e.to_string())?;
             if !metadata.is_file() || metadata.len() > MAX_CRATE_BYTES as u64 {
                 return Err("existing artifact is not a bounded regular file".into());
@@ -531,72 +529,13 @@ fn write_artifact(
                 // not chmod or otherwise mutate the existing artifact.
                 return Ok(path);
             }
-            if metadata.len() != 0 {
-                return Err("existing artifact has a different sha256".into());
-            }
-            if create_only {
-                return Err("create_only cannot edit an existing partial artifact".into());
-            }
-            if !recoverable_empty_regular(&metadata) {
-                return Err("empty artifact is not a recoverable single-link file".into());
-            }
-            drop(file);
-            // Recover only a known empty partial. Revalidate the reopened
-            // descriptor so a path swap can never truncate a non-empty file.
-            let mut file = open_confined(cwd, &relative, ConfinedLeaf::OpenExistingRwNonblocking)
-                .map_err(|e| format!("open confined partial artifact: {e}"))?;
-            let metadata = file.metadata().map_err(|e| e.to_string())?;
-            if !recoverable_empty_regular(&metadata) {
-                return Err("partial artifact changed or gained a hard link".into());
-            }
-            // A failed recovery must not invalidate content another call may
-            // already have completed and returned.
-            write_new_artifact(&mut file, bytes, false).map(|()| path)
+            Err(
+                "existing artifact has unexpected contents; remove it explicitly before retrying"
+                    .into(),
+            )
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // CreateNew performs a component-wise no-follow walk and creates
-            // missing parents from dirfds; no symlink-following create_dir_all.
-            let mut file = open_confined(cwd, &relative, ConfinedLeaf::CreateNew)
-                .map_err(|e| format!("create confined artifact: {e}"))?;
-            write_new_artifact(&mut file, bytes, true).map(|()| path)
-        }
-        Err(error) => Err(format!("open confined artifact: {error}")),
+        Err(error) => Err(format!("open or publish confined artifact: {error}")),
     }
-}
-
-fn recoverable_empty_regular(metadata: &std::fs::Metadata) -> bool {
-    if !metadata.is_file() || metadata.len() != 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        metadata.nlink() == 1
-    }
-    #[cfg(not(unix))]
-    {
-        // No portable hard-link count is available here; fail recovery closed.
-        false
-    }
-}
-
-fn write_new_artifact(
-    file: &mut std::fs::File,
-    bytes: &[u8],
-    invalidate_on_error: bool,
-) -> Result<(), String> {
-    let result = (|| {
-        file.write_all(bytes).map_err(|e| e.to_string())?;
-        let mut permissions = file.metadata().map_err(|e| e.to_string())?.permissions();
-        permissions.set_readonly(true);
-        file.set_permissions(permissions).map_err(|e| e.to_string())
-    })();
-    if result.is_err() && invalidate_on_error {
-        // Fresh creates are invalidated through their confined descriptor;
-        // never return to a path-based unlink that could race a swap.
-        let _ = file.set_len(0);
-    }
-    result
 }
 
 #[async_trait]
@@ -747,22 +686,16 @@ mod tests {
     async fn should_reject_invalid_downloads_auth_and_symlinks_without_artifacts() {
         let transport = MockTransport::default();
         let dir = tempfile::tempdir().unwrap();
-        let tool = CargoFetchTool::new(dir.path())
-            .with_transport(transport.clone())
-            .with_file_access(FileAccessMode::ReadWrite);
-        let error = tool
+        let tool = || CargoFetchTool::new(dir.path()).with_transport(transport.clone());
+        let error = tool()
+            .with_file_access(FileAccessMode::ReadWrite)
             .execute(&json!({"package":"demo","version":"1.1.0","sha256":"00".repeat(32)}))
             .await
             .unwrap();
         assert!(!error.success && error.output.contains("sha256"));
-        let read_only = CargoFetchTool::new(dir.path())
-            .with_transport(MockTransport::default())
-            .execute(&json!({"package":"demo"}))
-            .await
-            .unwrap();
+        let read_only = tool().execute(&json!({"package":"demo"})).await.unwrap();
         assert!(read_only.output.contains("read-write"));
-        let denied = CargoFetchTool::new(dir.path())
-            .with_transport(transport.clone())
+        let denied = tool()
             .with_file_access(FileAccessMode::ReadWrite)
             .with_host_allowlist(Vec::new())
             .execute(&json!({"package":"demo"}))
@@ -781,8 +714,7 @@ mod tests {
             ),
             (REGISTRY, Some("private"), false, "not granted"),
         ] {
-            let tool = CargoFetchTool::new(dir.path())
-                .with_transport(MockTransport::default())
+            let tool = tool()
                 .with_file_access(FileAccessMode::ReadWrite)
                 .with_registry_credentials(credentials)
                 .with_auth_resolver(|_, _| None);
@@ -797,10 +729,13 @@ mod tests {
         let write =
             |policy| super::write_artifact(dir.path(), "demo", "1.1.0", CRATE, CHECKSUM, policy);
         assert!(write(ArtifactPolicy::default()).is_err());
-        let fenced = ArtifactPolicy::default()
-            .with_file_access(FileAccessMode::ReadWrite)
-            .with_write_grant(super::WritePathGrant::new(&[], false).unwrap());
-        assert!(write(fenced).is_err());
+        let writable = ArtifactPolicy::default().with_file_access(FileAccessMode::ReadWrite);
+        let grant = |patterns: &[String], only| {
+            writable
+                .clone()
+                .with_write_grant(super::WritePathGrant::new(patterns, only).unwrap())
+        };
+        assert!(write(grant(&[], false)).is_err());
         let cache = dir.path().join(".octos/cargo-fetch");
         assert!(!cache.exists() || std::fs::read_dir(&cache).unwrap().next().is_none());
         #[cfg(unix)]
@@ -811,8 +746,7 @@ mod tests {
             std::fs::create_dir(&outside).unwrap();
             let outside_artifact = outside.join("artifact");
             std::fs::write(&outside_artifact, []).unwrap();
-            let write_default =
-                || write(ArtifactPolicy::default().with_file_access(FileAccessMode::ReadWrite));
+            let write_default = || write(writable.clone());
             symlink(&outside, &octos).unwrap();
             assert!(write_default().is_err());
             assert!(!outside.join("cargo-fetch").exists());
@@ -831,18 +765,21 @@ mod tests {
                 "hard-linked partials are immutable"
             );
             std::fs::remove_file(&linked).unwrap();
-            let create_only = ArtifactPolicy::default()
-                .with_file_access(FileAccessMode::ReadWrite)
-                .with_write_grant(
-                    super::WritePathGrant::new(&[".octos/cargo-fetch/*".into()], true).unwrap(),
-                );
-            assert!(write(create_only.clone()).is_err());
-            assert!(write_default().is_ok(), "empty partial artifacts recover");
-            assert!(write_default().is_ok(), "valid cache hits need no mutation");
-            assert!(
-                write(create_only).is_ok(),
-                "create_only permits cache reads"
+            let exact = format!(
+                ".octos/cargo-fetch/{}",
+                artifact.file_name().unwrap().to_str().unwrap()
             );
+            let create_only = grant(&[exact], true);
+            for invalid in [vec![], vec![0; CRATE.len()]] {
+                std::fs::write(&artifact, &invalid).unwrap();
+                assert!(write(create_only.clone()).is_err());
+                assert!(write_default().is_err());
+                assert_eq!(std::fs::read(&artifact).unwrap(), invalid);
+            }
+            std::fs::remove_file(&artifact).unwrap();
+            assert!(write(create_only.clone()).is_ok());
+            assert!(write_default().is_ok());
+            assert!(write(create_only).is_ok());
         }
     }
 }
