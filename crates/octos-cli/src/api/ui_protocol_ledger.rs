@@ -3265,7 +3265,7 @@ impl UiProtocolLedger {
         session_id: &SessionKey,
         after: Option<&UiCursor>,
     ) -> Result<(Vec<LedgeredUiProtocolEvent>, UiCursor), RpcError> {
-        self.snapshot_with_cursor_filtered(session_id, after, None)
+        self.snapshot_for_store(&self.storage_session_id(session_id), after, None)
     }
 
     /// Turn-scoped variant of [`Self::snapshot_with_cursor`]: identical
@@ -3280,25 +3280,21 @@ impl UiProtocolLedger {
         turn_id: &TurnId,
     ) -> Result<Vec<LedgeredUiProtocolEvent>, RpcError> {
         let turn_wire_id = turn_id.0.to_string();
-        let (events, _) = self.snapshot_with_cursor_filtered(
-            session_id,
+        let (events, _) = self.snapshot_for_store(
+            &self.storage_session_id(session_id),
             None,
             Some(&|event| event_belongs_to_turn(event, turn_id, &turn_wire_id)),
         )?;
         Ok(events)
     }
 
-    fn snapshot_with_cursor_filtered(
+    /// Read from the admitted store and validate any client cursor against that store.
+    pub(super) fn snapshot_for_store(
         &self,
-        session_id: &SessionKey,
+        storage_id: &SessionKey,
         after: Option<&UiCursor>,
         event_filter: Option<&dyn Fn(&UiProtocolLedgerEvent) -> bool>,
     ) -> Result<(Vec<LedgeredUiProtocolEvent>, UiCursor), RpcError> {
-        // Shadow with the per-project STORAGE identity (no-op when no scope
-        // is registered): ring lookups, disk fallbacks, minted cursor
-        // `stream`s, and the `after.stream` check below all follow it, so
-        // cursors round-trip against the same identity appends mint.
-        let session_id = &self.storage_session_id(session_id);
         // Atomicity contract (codex review #1): events and the returned
         // cursor are observed under a single lock acquisition. Concurrent
         // appenders see the same `inner` mutex, so no event can land
@@ -3320,17 +3316,17 @@ impl UiProtocolLedger {
             Some(after) => after,
             None => {
                 default_cursor = UiCursor {
-                    stream: session_id.0.clone(),
+                    stream: storage_id.0.clone(),
                     seq: 0,
                 };
                 &default_cursor
             }
         };
-        validate_cursor_stream(session_id, after)?;
+        validate_cursor_stream(storage_id, after)?;
 
         // Lazy recovery: first touch of a boot-indexed session replays its
         // disk log into the ring before we evaluate the preload condition.
-        self.ensure_session_loaded(session_id)
+        self.ensure_session_loaded(storage_id)
             .map_err(hydrate_ledger_error)?;
 
         // Pre-load disk snapshot for sessions whose ring has dropped
@@ -3341,7 +3337,7 @@ impl UiProtocolLedger {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .sessions
-            .get(session_id)
+            .get(storage_id)
             .map(|session| {
                 let oldest = session.entries.front().map(|entry| entry.seq);
                 match oldest {
@@ -3351,16 +3347,16 @@ impl UiProtocolLedger {
             })
             .unwrap_or(true)
         {
-            self.read_disk_snapshot_for_replay(session_id, after)?
+            self.read_disk_snapshot_for_replay(storage_id, after)?
         } else {
             None
         };
 
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        self.check_recovery_latch(session_id)
+        self.check_recovery_latch(storage_id)
             .map_err(hydrate_ledger_error)?;
-        if let Some(session) = inner.sessions.get(session_id) {
-            check_session_available(session_id, session).map_err(hydrate_ledger_error)?;
+        if let Some(session) = inner.sessions.get(storage_id) {
+            check_session_available(storage_id, session).map_err(hydrate_ledger_error)?;
         }
         if let Some(snapshot) = preload_snapshot {
             // Hydrate the in-memory ring from disk, mirroring what
@@ -3368,14 +3364,14 @@ impl UiProtocolLedger {
             // we read `next_seq` from. This closes the atomicity gap
             // codex flagged: events and head_seq come out of the same
             // critical section.
-            if !inner.sessions.contains_key(session_id)
+            if !inner.sessions.contains_key(storage_id)
                 && inner.sessions.len() >= self.config.active_session_cap
             {
                 self.evict_lru_locked(&mut inner);
             }
             let session = inner
                 .sessions
-                .entry(session_id.clone())
+                .entry(storage_id.clone())
                 .or_insert_with(SessionLedger::new);
             // codex P1: never hydrate a STALE disk snapshot over a newer live
             // session. `hydrate_session_from_snapshot` overwrites `next_seq` and
@@ -3391,12 +3387,12 @@ impl UiProtocolLedger {
             }
         }
 
-        let session = match inner.sessions.get(session_id) {
+        let session = match inner.sessions.get(storage_id) {
             Some(session) => session,
             None => {
                 // Empty session — return empty events and a seq-0 cursor.
                 let cursor = UiCursor {
-                    stream: session_id.0.clone(),
+                    stream: storage_id.0.clone(),
                     seq: 0,
                 };
                 return Ok((Vec::new(), cursor));
@@ -3413,7 +3409,7 @@ impl UiProtocolLedger {
             .filter(|entry| entry.seq > after.seq && event_filter.is_none_or(|f| f(&entry.event)))
             .map(|entry| LedgeredUiProtocolEvent {
                 cursor: UiCursor {
-                    stream: session_id.0.clone(),
+                    stream: storage_id.0.clone(),
                     seq: entry.seq,
                 },
                 event: entry.event.clone(),
@@ -3438,22 +3434,22 @@ impl UiProtocolLedger {
             let from_beginning = after.seq == 0;
             if (!from_beginning && after.seq < min_after_seq) || after.seq > head_seq {
                 let head_cursor = UiCursor {
-                    stream: session_id.0.clone(),
+                    stream: storage_id.0.clone(),
                     seq: head_seq,
                 };
                 return Err(RpcError::cursor_out_of_range(after, &head_cursor));
             }
         } else if after.seq != head_seq && after.seq != 0 {
             let head_cursor = UiCursor {
-                stream: session_id.0.clone(),
+                stream: storage_id.0.clone(),
                 seq: head_seq,
             };
             return Err(RpcError::cursor_out_of_range(after, &head_cursor));
         }
 
-        inner.touch_lru(session_id);
+        inner.touch_lru(storage_id);
         let cursor = UiCursor {
-            stream: session_id.0.clone(),
+            stream: storage_id.0.clone(),
             seq: head_seq,
         };
         Ok((events, cursor))
@@ -3516,13 +3512,19 @@ impl UiProtocolLedger {
         session_id: &SessionKey,
         after: Option<&UiCursor>,
     ) -> Result<(Vec<LedgeredUiProtocolEvent>, u64), RpcError> {
-        // Per-project STORAGE identity (no-op without a registered scope) —
-        // see `snapshot_with_cursor`. Callers pass the plain wire id.
-        let session_id = &self.storage_session_id(session_id);
+        self.replay_for_store(&self.storage_session_id(session_id), after)
+    }
+
+    /// The caller selects the store; a resume cursor can only select a position in it.
+    pub(super) fn replay_for_store(
+        &self,
+        storage_id: &SessionKey,
+        after: Option<&UiCursor>,
+    ) -> Result<(Vec<LedgeredUiProtocolEvent>, u64), RpcError> {
         // Lazy recovery: even a "live only" caller needs the head seq of a
         // boot-indexed session, so replay-on-first-touch runs before any
         // branch below reads `next_seq`.
-        self.ensure_session_loaded(session_id)?;
+        self.ensure_session_loaded(storage_id)?;
         let Some(after) = after else {
             // No `after` — caller asked for "live only", no replay history.
             // Pair the empty replay with the current head_seq so the
@@ -3531,34 +3533,34 @@ impl UiProtocolLedger {
                 let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 inner
                     .sessions
-                    .get(session_id)
+                    .get(storage_id)
                     .map(|s| s.next_seq)
                     .unwrap_or(0)
             };
             return Ok((Vec::new(), head_seq));
         };
-        validate_cursor_stream(session_id, after)?;
+        validate_cursor_stream(storage_id, after)?;
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(ledger) = inner.sessions.get(session_id) {
+            if let Some(ledger) = inner.sessions.get(storage_id) {
                 if let Some(oldest_seq) = ledger.entries.front().map(|entry| entry.seq) {
                     let min_after_seq = oldest_seq.saturating_sub(1);
                     if after.seq >= min_after_seq && after.seq <= ledger.next_seq {
-                        let result = replay_from_entries(session_id, &ledger.entries, after.seq);
+                        let result = replay_from_entries(storage_id, &ledger.entries, after.seq);
                         let head_seq = ledger.next_seq;
-                        inner.touch_lru(session_id);
+                        inner.touch_lru(storage_id);
                         return Ok((result, head_seq));
                     }
                 } else if after.seq == ledger.next_seq {
                     let head_seq = ledger.next_seq;
-                    inner.touch_lru(session_id);
+                    inner.touch_lru(storage_id);
                     return Ok((Vec::new(), head_seq));
                 }
 
                 if self.config.data_dir.is_none() {
                     return Err(cursor_out_of_range_error(
-                        session_id,
+                        storage_id,
                         after,
                         ledger.next_seq,
                         ledger.entries.front().map(|entry| entry.seq),
@@ -3568,12 +3570,12 @@ impl UiProtocolLedger {
                 return if after.seq == 0 {
                     Ok((Vec::new(), 0))
                 } else {
-                    Err(cursor_out_of_range_error(session_id, after, 0, None))
+                    Err(cursor_out_of_range_error(storage_id, after, 0, None))
                 };
             }
         }
 
-        self.replay_after_from_disk_with_head(session_id, after)
+        self.replay_after_from_disk_with_head(storage_id, after)
     }
 
     fn replay_after_from_disk_with_head(
