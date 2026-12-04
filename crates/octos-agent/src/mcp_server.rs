@@ -57,6 +57,10 @@ use crate::harness_events::HarnessEvent;
 use crate::task_supervisor::{TaskLifecycleState, TaskSupervisor};
 use crate::validators::ValidatorOutcome;
 
+/// MCP protocol version negotiated by `octos mcp-serve`. Stays in sync with
+/// the client implementation in [`crate::mcp`].
+pub(crate) const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
 /// The single session-level MCP tool exposed by the server.
 pub(crate) const RUN_OCTOS_SESSION_TOOL: &str = "run_octos_session";
 
@@ -757,6 +761,21 @@ fn emit_call_outcome(
         "outcome" => outcome_label,
     )
     .increment(1);
+}
+
+/// Build the `initialize` response. Public so transports outside this module
+/// (notably the CLI integration layer) can reuse it.
+pub fn build_initialize_response(_server: &McpServer) -> Value {
+    json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {
+            "tools": {"listChanged": false},
+        },
+        "serverInfo": {
+            "name": "octos",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    })
 }
 
 /// Parse `Authorization: Bearer <token>`, returning the raw token.

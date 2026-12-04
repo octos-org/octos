@@ -169,6 +169,45 @@ impl PluginLoadResult {
 pub struct PluginLoader;
 
 impl PluginLoader {
+    /// Scan directories for plugins and register tools into the registry.
+    ///
+    /// Each plugin is a directory containing:
+    /// - `manifest.json` — plugin metadata and tool definitions
+    /// - An executable file (same name as directory, or `main`)
+    ///
+    /// `extra_env` is injected into plugin processes. Secret-like entries
+    /// (API keys, passwords, tokens, secrets) are only injected when the tool
+    /// manifest explicitly allowlists that environment variable.
+    ///
+    /// Returns a `PluginLoadResult` with tool count and any resolved extras
+    /// (MCP servers, hooks, prompt fragments).
+    pub fn load_into(
+        registry: &mut ToolRegistry,
+        dirs: &[PathBuf],
+        extra_env: &[(String, String)],
+    ) -> Result<PluginLoadResult> {
+        Self::load_into_with_work_dir(registry, dirs, extra_env, None)
+    }
+
+    /// Like `load_into`, but sets a working directory for plugin processes.
+    pub(crate) fn load_into_with_work_dir(
+        registry: &mut ToolRegistry,
+        dirs: &[PathBuf],
+        extra_env: &[(String, String)],
+        work_dir: Option<&Path>,
+    ) -> Result<PluginLoadResult> {
+        Self::load_into_with_options(
+            registry,
+            dirs,
+            extra_env,
+            PluginLoadOptions {
+                work_dir,
+                synthesis_config: None,
+                require_signed: false,
+            },
+        )
+    }
+
     /// Full-featured loader that accepts arbitrary [`PluginLoadOptions`].
     ///
     /// New host-controlled config (e.g. `synthesis_config`) is plumbed
