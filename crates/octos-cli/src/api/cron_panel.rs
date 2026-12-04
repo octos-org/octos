@@ -46,7 +46,7 @@ use std::sync::Arc;
 use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
 use octos_bus::CronService;
-use octos_core::ui_protocol::{CronCreateMode, CronCreateSchedule, CronDeleteParams};
+use octos_ui_protocol::ui_protocol::{CronCreateMode, CronCreateSchedule, CronDeleteParams};
 
 use super::AppState;
 use super::router::AuthIdentity;
@@ -478,7 +478,7 @@ impl CronApplicationService {
         &self,
         identity: &AuthIdentity,
         headers: &HeaderMap,
-        params: octos_core::ui_protocol::CronCreateParams,
+        params: octos_ui_protocol::ui_protocol::CronCreateParams,
     ) -> Result<CronJobApplicationResult, CronApplicationError> {
         let profile_id = self.resolve_profile_id(identity, headers, Some(&params.session_id))?;
         if params

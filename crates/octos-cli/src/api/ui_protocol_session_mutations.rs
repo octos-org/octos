@@ -6,7 +6,7 @@ async fn handle_session_title_set(
     id: String,
     params: SessionTitleSetParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SESSION_TITLE_SET;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_TITLE_SET;
     let trimmed = params.title.trim();
     if trimmed.is_empty() {
         let _ = send_rpc_error(
@@ -64,7 +64,7 @@ async fn handle_session_delete(
     id: String,
     params: SessionDeleteParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SESSION_DELETE;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_DELETE;
     let session_id_str = params.session_id.clone();
     let response = super::handlers::delete_session(
         State(state.clone()),

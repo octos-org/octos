@@ -1,6 +1,6 @@
 //! UPCR-2026-R36BA863C. Only a transport that enforces local write authority
 //! advertises these extension methods.
-use crate::SessionKey;
+use octos_core::SessionKey;
 
 pub const FEATURE: &str = "session.delivered_text.edit.v1";
 

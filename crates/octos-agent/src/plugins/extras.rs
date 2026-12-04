@@ -321,8 +321,8 @@ where
     let mut env = HashMap::new();
     for name in &srv.env {
         if crate::subprocess_env::is_injection_env_name(name)
-            || octos_core::is_secret_env_name(name)
-            || octos_core::is_registered_secret_env_name(name)
+            || octos_runtime_support::is_secret_env_name(name)
+            || octos_runtime_support::is_registered_secret_env_name(name)
         {
             warn!(
                 env_var = %name,

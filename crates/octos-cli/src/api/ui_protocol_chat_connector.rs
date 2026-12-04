@@ -4,7 +4,8 @@ use crate::profiles::{ProfileStore, UserProfile};
 use crate::runtime::chat_workspace::{
     ConnectorGrant, ConnectorGrants, connector_grants as grants, connector_revisions as revisions,
 };
-use octos_core::{SessionKey, ui_protocol::RpcError};
+use octos_core::SessionKey;
+use octos_ui_protocol::ui_protocol::RpcError;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -271,7 +272,7 @@ impl octos_agent::mcp::McpChatApproval for ConnectorToolAccess {
         tool: &str,
         args: &Value,
     ) -> eyre::Result<octos_agent::mcp::McpChatPermit> {
-        use octos_core::ui_protocol::{
+        use octos_ui_protocol::ui_protocol::{
             ApprovalId, ApprovalMcpToolDetails, ApprovalRequestedEvent, ApprovalTypedDetails,
         };
         let arguments = args

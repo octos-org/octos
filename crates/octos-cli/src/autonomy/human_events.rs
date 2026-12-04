@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use octos_core::ui_protocol::BackgroundActivityEvent;
+use octos_ui_protocol::ui_protocol::BackgroundActivityEvent;
 
 /// The installed human sink. Sync + `Send + Sync` so any producer (a watcher
 /// task, the outbox consumer, a blocking-pool sweep) can call it directly.
@@ -293,9 +293,9 @@ pub(crate) fn flush_human_sink_drops(
 ) {
     flush_human_sink_drops_with(pending_sink_drops(), now, |marker| {
         ledger
-            .try_append_notification(octos_core::ui_protocol::UiNotification::BackgroundActivity(
-                marker,
-            ))
+            .try_append_notification(
+                octos_ui_protocol::ui_protocol::UiNotification::BackgroundActivity(marker),
+            )
             .is_ok()
     });
 }

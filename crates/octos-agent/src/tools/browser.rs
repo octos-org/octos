@@ -72,8 +72,8 @@ impl BrowserSession {
         }
         for (name, _) in std::env::vars_os() {
             if let Some(name_str) = name.to_str()
-                && (octos_core::is_secret_env_name(name_str)
-                    || octos_core::is_registered_secret_env_name(name_str))
+                && (octos_runtime_support::is_secret_env_name(name_str)
+                    || octos_runtime_support::is_registered_secret_env_name(name_str))
             {
                 builder = builder.env(name_str, "");
             }

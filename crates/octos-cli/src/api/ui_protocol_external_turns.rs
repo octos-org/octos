@@ -418,7 +418,7 @@ impl ExternalTurns {
     pub(crate) async fn respond_approval(
         &self,
         chat: &BoundChat,
-        params: octos_core::ui_protocol::ApprovalRespondParams,
+        params: octos_ui_protocol::ui_protocol::ApprovalRespondParams,
     ) -> Result<Value, RpcError> {
         if params.session_id != chat.session_id {
             return Err(RpcError::invalid_params(

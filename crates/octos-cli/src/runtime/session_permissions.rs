@@ -12,9 +12,9 @@ use std::{
 };
 
 use octos_agent::{ApprovalPolicy, EffectivePermissions, SandboxConfig, SandboxMode};
-use octos_core::{
-    SessionKey,
-    ui_protocol::{PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileSelection},
+use octos_core::SessionKey;
+use octos_ui_protocol::ui_protocol::{
+    PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileSelection,
 };
 use serde::{Deserialize, Serialize};
 

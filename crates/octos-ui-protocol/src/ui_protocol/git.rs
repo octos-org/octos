@@ -1,6 +1,6 @@
 //! Git pane snapshots and turn-local commit operations.
 use super::{TurnId, UiPaneSnapshotLimitation};
-use crate::SessionKey;
+use octos_core::SessionKey;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

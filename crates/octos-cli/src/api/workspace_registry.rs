@@ -8,8 +8,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use octos_core::ui_protocol::{RpcError, SessionRefRecord, WorkspaceSummary, rpc_error_codes};
 use octos_core::{MAIN_PROFILE_ID, SessionKey};
+use octos_ui_protocol::ui_protocol::{
+    RpcError, SessionRefRecord, WorkspaceSummary, rpc_error_codes,
+};
 use sha2::{Digest, Sha256};
 
 use super::AppState;
@@ -431,15 +433,15 @@ pub fn resolve_workspace_for_create(
 pub fn session_open_params_for_create(
     state: &AppState,
     connection_profile_id: Option<&str>,
-    params: &octos_core::ui_protocol::SessionCreateParams,
-) -> Result<octos_core::ui_protocol::SessionOpenParams, RpcError> {
+    params: &octos_ui_protocol::ui_protocol::SessionCreateParams,
+) -> Result<octos_ui_protocol::ui_protocol::SessionOpenParams, RpcError> {
     let (profile_id, workspace) = resolve_workspace_for_create(
         state,
         connection_profile_id,
         &params.workspace_id,
         params.profile_id.as_deref(),
     )?;
-    Ok(octos_core::ui_protocol::SessionOpenParams {
+    Ok(octos_ui_protocol::ui_protocol::SessionOpenParams {
         session_id: SessionKey::with_profile(
             &profile_id,
             "api",

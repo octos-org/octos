@@ -8,7 +8,7 @@ use octos_bus::session::delivery::{
     MAX_EDIT_BYTES, edit_format,
 };
 
-use octos_core::ui_protocol::delivered_text::{Open, Save};
+use octos_ui_protocol::ui_protocol::delivered_text::{Open, Save};
 
 fn rpc_error(error: EditError) -> RpcError {
     use EditError::*;

@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, RwLock};
 
 use octos_core::SessionKey;
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     QuestionId, RpcError, TurnId, UserQuestionAnswer, UserQuestionRequestedEvent,
     UserQuestionRespondParams, UserQuestionRespondResult, methods, rpc_error_codes,
 };
@@ -316,7 +316,7 @@ impl PendingQuestionStore {
 /// server validates the client payload against server-held state before
 /// resolving the runtime waiter, so a bad answer never reaches the tool.
 fn validate_answers(
-    questions: &[octos_core::ui_protocol::UserQuestion],
+    questions: &[octos_ui_protocol::ui_protocol::UserQuestion],
     answers: &[UserQuestionAnswer],
 ) -> Result<(), String> {
     if answers.len() != questions.len() {

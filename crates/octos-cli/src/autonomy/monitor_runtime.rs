@@ -14,7 +14,7 @@
 //! the probe; a sandbox config that cannot be honored on this host (or a
 //! profile that cannot be loaded) fails CLOSED — the probe never falls back
 //! to unconfined host-user execution. Env hygiene (injection + credential
-//! denylist, shared `octos_core::env_hygiene`) is applied to the WRAPPED
+//! denylist, shared `octos_runtime_support::env_hygiene`) is applied to the WRAPPED
 //! command so a backend cannot smuggle a secret back in. The process is
 //! group-isolated (`process_group(0)`) so a forking probe is reaped as a
 //! group, and its output is bounded (per-line + per-batch + per-poll caps)
@@ -882,7 +882,7 @@ fn sandboxed_monitor_command(
 /// command about to be spawned as a monitor probe. Split from construction
 /// so the sandbox wrapper's env (set by backends) is ALSO scrubbed.
 fn apply_monitor_env_hygiene(cmd: &mut tokio::process::Command) {
-    use octos_core::env_hygiene::{
+    use octos_runtime_support::env_hygiene::{
         BLOCKED_ENV_VARS, is_registered_secret_env_name, is_secret_env_name,
     };
     for (key, _) in std::env::vars_os() {

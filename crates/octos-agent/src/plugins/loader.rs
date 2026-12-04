@@ -323,9 +323,13 @@ impl PluginLoader {
                             n -= 1;
                             continue;
                         }
-                        let risk =
-                            octos_core::ui_protocol::manifest_tool_risk(loaded.risk.as_deref());
-                        octos_core::ui_protocol::register_tool_approval_risk(name.clone(), risk);
+                        let risk = octos_ui_protocol::ui_protocol::manifest_tool_risk(
+                            loaded.risk.as_deref(),
+                        );
+                        octos_ui_protocol::ui_protocol::register_tool_approval_risk(
+                            name.clone(),
+                            risk,
+                        );
                         result.tool_names.push(name.clone());
                         registry.mark_as_plugin(&name);
                         registry.register(tool);

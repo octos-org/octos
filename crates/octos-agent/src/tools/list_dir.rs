@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use eyre::Result;
-use octos_core::PathClassification;
+use octos_runtime_support::PathClassification;
 use serde::Deserialize;
 
 use super::{Tool, ToolContext, ToolResult};

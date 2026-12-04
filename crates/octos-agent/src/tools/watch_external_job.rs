@@ -68,7 +68,8 @@ impl WatchExternalJobTool {
                 // The legacy lexical resolver alone accepts symlinked parents.
                 // Use the scoped reader's canonical containment check even for
                 // direct/CLI callers that have not supplied a SessionScope.
-                let scope = octos_core::SessionScope::solo(self.base_dir.clone(), vec![])?;
+                let scope =
+                    octos_runtime_support::SessionScope::solo(self.base_dir.clone(), vec![])?;
                 super::resolve_path_for_session_scope_read(&scope, path)
                     .map_err(|e| eyre::eyre!("{e}"))
             }

@@ -17,8 +17,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::types::SessionKey;
 use crate::ui_protocol::{RpcError, methods};
+use octos_core::SessionKey;
 
 /// `agent/list`, `loop/list` and `monitor/list` params — all fields
 /// optional; a null params object decodes to the default.

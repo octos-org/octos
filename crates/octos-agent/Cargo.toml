@@ -10,6 +10,8 @@ description = "Agent runtime, tool execution, and coordination for octos"
 sysinfo = "0.34"
 walkdir = "2"
 octos-core = { workspace = true }
+octos-ui-protocol = { workspace = true }
+octos-runtime-support = { workspace = true }
 octos-memory = { workspace = true }
 octos-llm = { workspace = true }
 octos-plugin = { workspace = true }

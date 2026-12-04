@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use octos_agent::BackgroundResultPayload;
 use octos_core::SessionKey;
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     FileAttachedEvent, TurnId, UiNotification, VisualFailedEvent, VisualGeneratingEvent,
     VisualSucceededEvent, VoiceExitEvent,
 };

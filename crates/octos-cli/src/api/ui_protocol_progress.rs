@@ -4,14 +4,14 @@
 //! protocol mapping can be tested before the live transport adopts it.
 
 use chrono::{DateTime, Utc};
-use octos_core::ui_protocol::{
+use octos_core::{SessionKey, TaskId};
+use octos_ui_protocol::ui_protocol::{
     ApprovalId, ApprovalRequestedEvent, MessageDeltaEvent, PlanUpdatedEvent, ReasoningDeltaEvent,
     TaskRuntimeState as UiTaskRuntimeState, TaskUpdatedEvent, ToolCompletedEvent,
     ToolProgressEvent, ToolStartedEvent, TurnId, UiFileMutationNotice, UiNotification,
     UiPlanRecord, UiProgressEvent, UiProgressMetadata, UiRetryBackoff, UiTokenCostUpdate,
     WarningEvent, file_mutation_operations, progress_kinds,
 };
-use octos_core::{SessionKey, TaskId};
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -456,7 +456,7 @@ fn map_tool_end(context: &ProgressMappingContext, event: &Value) -> UiProgressMa
             output_preview: string_field(event, &["output_preview"]).map(|preview| {
                 octos_core::truncated_utf8(
                     &preview,
-                    octos_core::ui_protocol::ENVELOPE_TOOL_OUTPUT_PREVIEW_MAX,
+                    octos_ui_protocol::ui_protocol::ENVELOPE_TOOL_OUTPUT_PREVIEW_MAX,
                     "…",
                 )
             }),

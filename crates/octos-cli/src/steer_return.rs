@@ -7,7 +7,7 @@
 //! and sends it — always BEFORE the terminal frame (`event.turn_steer_dropped.v1`).
 
 use octos_core::SessionKey;
-use octos_core::ui_protocol::{TurnId, TurnSteerDroppedEvent, UiNotification};
+use octos_ui_protocol::ui_protocol::{TurnId, TurnSteerDroppedEvent, UiNotification};
 
 // No per-item allow needed: the only production reader is the allow-covered
 // `leftover_steer_notification` below, and rustc seeds liveness from

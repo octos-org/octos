@@ -48,7 +48,7 @@
 //! criterion is answered from the commit too.
 //!
 //! That checkout is a repository of its own
-//! ([`octos_core::clean_checkout_command`]): it borrows the task repository's
+//! ([`octos_runtime_support::clean_checkout_command`]): it borrows the task repository's
 //! objects and reads none of its configuration, attribute files or hooks —
 //! all of which a worker can write. A filter planted there to rewrite a file
 //! as it is checked out therefore changes nothing: the files tested are the
@@ -455,7 +455,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
     ///
     /// The commit is strict (a snapshot that did not commit leaves the work
     /// only in `dead`), and it does not depend on where `dead`'s `HEAD` points:
-    /// see [`octos_core::deliverable_commit_command`].
+    /// see [`octos_runtime_support::deliverable_commit_command`].
     async fn snapshot_dead(
         &self,
         dead: &Path,
@@ -476,10 +476,12 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             Err(reason) => return failed(reason),
         };
         let message = format!("fleet {} recovered work", self.task_id);
-        let command = match octos_core::recovery_snapshot_command(&self.worktree.branch, &message) {
-            Ok(command) => command,
-            Err(err) => return failed(format!("{err:#}")),
-        };
+        let command =
+            match octos_runtime_support::recovery_snapshot_command(&self.worktree.branch, &message)
+            {
+                Ok(command) => command,
+                Err(err) => return failed(format!("{err:#}")),
+            };
         match run_sandboxed_git(&sandbox, dead, &command, budget, true).await {
             Ok(()) => None,
             Err(err) => failed(err),
@@ -497,7 +499,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
         let work_root = self.worktree.work_root.clone();
         let retired = dead.to_path_buf();
         let _ = tokio::task::spawn_blocking(move || {
-            octos_core::remove_checkout_keep_branch(&repo_root, &work_root, &retired);
+            octos_runtime_support::remove_checkout_keep_branch(&repo_root, &work_root, &retired);
         })
         .await;
         if dead.exists() {
@@ -634,15 +636,16 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
         mut budget: Duration,
     ) -> Result<(AcceptanceVerdict, Option<String>), Stop> {
         let message = format!("fleet {} deliverable", self.task_id);
-        let snapshot = match octos_core::recovery_snapshot_command(&self.worktree.branch, &message)
-        {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                return Ok(terminated(format!(
-                    "could not commit the worktree for verification: {err:#}"
-                )));
-            }
-        };
+        let snapshot =
+            match octos_runtime_support::recovery_snapshot_command(&self.worktree.branch, &message)
+            {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    return Ok(terminated(format!(
+                        "could not commit the worktree for verification: {err:#}"
+                    )));
+                }
+            };
         let mut verified: Option<(String, Vec<EvidenceRef>)> = None;
 
         for run in 0..=MAX_VERIFICATION_RUNS {
@@ -922,7 +925,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
     /// nothing an earlier run wrote can be in it, and a process that outlived
     /// an earlier attempt does not know its name. It is filled as a repository
     /// of its own that borrows the task repository's objects and reads none of
-    /// its configuration ([`octos_core::clean_checkout_command`]), so its files
+    /// its configuration ([`octos_runtime_support::clean_checkout_command`]), so its files
     /// are the commit's own whatever a worker wrote into the shared `.git`. The
     /// sandbox is made by the same factory, from the same grant, as the
     /// attempt's own; one that does not isolate, or cannot run the worktree
@@ -934,9 +937,9 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
     ) -> Result<CleanCheckout, String> {
         let number = self.clean_checkouts.fetch_add(1, Ordering::Relaxed);
         let label = format!("{}-{number}", octos_core::safe_filename(self.attempt_id));
-        let dir = octos_core::clean_checkout_path(&self.worktree.stem, &label)
+        let dir = octos_runtime_support::clean_checkout_path(&self.worktree.stem, &label)
             .map_err(|err| format!("{err:#}"))?;
-        let fill = octos_core::clean_checkout_command(&self.worktree.git_dir, commit)
+        let fill = octos_runtime_support::clean_checkout_command(&self.worktree.git_dir, commit)
             .map_err(|err| format!("{err:#}"))?;
 
         let started = Instant::now();
@@ -944,7 +947,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             let work_root = self.worktree.work_root.clone();
             let dir = dir.clone();
             tokio::task::spawn_blocking(move || {
-                octos_core::prepare_clean_checkout_dir(&work_root, &dir)
+                octos_runtime_support::prepare_clean_checkout_dir(&work_root, &dir)
             })
             .await
         };
@@ -983,7 +986,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
         let repo_root = self.worktree.repo_root.clone();
         let work_root = self.worktree.work_root.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            octos_core::remove_checkout_keep_branch(&repo_root, &work_root, &dir);
+            octos_runtime_support::remove_checkout_keep_branch(&repo_root, &work_root, &dir);
         })
         .await;
     }
@@ -993,7 +996,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
         let repo_root = self.worktree.repo_root.clone();
         let (commit, path) = (commit.to_string(), path.to_string());
         tokio::task::spawn_blocking(move || {
-            octos_core::commit_has_regular_file(&repo_root, &commit, &path)
+            octos_runtime_support::commit_has_regular_file(&repo_root, &commit, &path)
         })
         .await
         .map_err(|err| format!("reading the commit failed: {err}"))?
@@ -1032,10 +1035,12 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
     async fn head(&self) -> Result<(String, String), String> {
         let repo_root = self.worktree.repo_root.clone();
         let branch = self.worktree.branch.clone();
-        tokio::task::spawn_blocking(move || octos_core::branch_commit_and_tree(&repo_root, &branch))
-            .await
-            .map_err(|err| format!("reading the task branch failed: {err}"))?
-            .map_err(|err| format!("reading the task branch failed: {err:#}"))
+        tokio::task::spawn_blocking(move || {
+            octos_runtime_support::branch_commit_and_tree(&repo_root, &branch)
+        })
+        .await
+        .map_err(|err| format!("reading the task branch failed: {err}"))?
+        .map_err(|err| format!("reading the task branch failed: {err:#}"))
     }
 
     fn record_error(&self, op: &str, err: &eyre::Report) -> Stop {

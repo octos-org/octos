@@ -10,15 +10,16 @@ use octos_core::SessionKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub(crate) const LIST: &str = octos_core::ui_protocol::methods::PEER_TEAM_LIST;
-pub(crate) const LEADER: &str = octos_core::ui_protocol::methods::PEER_TEAM_LEADER_SET;
-pub(crate) const MESSAGE: &str = octos_core::ui_protocol::methods::PEER_TEAM_MESSAGE;
+pub(crate) const LIST: &str = octos_ui_protocol::ui_protocol::methods::PEER_TEAM_LIST;
+pub(crate) const LEADER: &str = octos_ui_protocol::ui_protocol::methods::PEER_TEAM_LEADER_SET;
+pub(crate) const MESSAGE: &str = octos_ui_protocol::ui_protocol::methods::PEER_TEAM_MESSAGE;
 pub(crate) const UPDATED: &str = "peer/team/updated";
 pub(crate) const FEATURE: &str = "peer.workspace_team.v1";
 pub(crate) const MESSAGE_KIND: &str = "workspace_peer_message";
 /// UPCR-2026-RF506E103: `Message::source` of the recipient's history row that
 /// records one delivered message.
-pub(crate) const MESSAGE_SOURCE: &str = octos_core::ui_protocol::WORKSPACE_PEER_MESSAGE_SOURCE;
+pub(crate) const MESSAGE_SOURCE: &str =
+    octos_ui_protocol::ui_protocol::WORKSPACE_PEER_MESSAGE_SOURCE;
 const MESSAGE_PROMPT_MARKER: &str = "[workspace-peer-message]";
 const MAX_MEMBERS: usize = 1024;
 /// New-member admissions at or past this seat count warn the operator (#2741).
@@ -73,7 +74,7 @@ pub(crate) fn envelope_participant(envelope: &str) -> Option<String> {
 /// (UPCR-2026-RF506E103). `None` for every other history row.
 pub(crate) fn message_record(
     row: &octos_core::Message,
-) -> Option<octos_core::ui_protocol::PeerMessageRecord> {
+) -> Option<octos_ui_protocol::ui_protocol::PeerMessageRecord> {
     if row.source.as_deref() != Some(MESSAGE_SOURCE) {
         return None;
     }
@@ -88,7 +89,7 @@ pub(crate) fn message_record(
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
     };
-    Some(octos_core::ui_protocol::PeerMessageRecord {
+    Some(octos_ui_protocol::ui_protocol::PeerMessageRecord {
         // A row whose envelope no longer parses still names its sender from
         // the stored participant, and shows what the model was given.
         from_agent: text("from_agent")

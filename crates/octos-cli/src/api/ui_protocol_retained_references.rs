@@ -37,7 +37,7 @@ pub(crate) fn tool_start_reference(event: &UiProtocolLedgerEvent) -> Option<(&st
     let UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) = event else {
         return None;
     };
-    let octos_core::ui_protocol::PayloadV2::ToolStart { tool_call_id, .. } =
+    let octos_ui_protocol::ui_protocol::PayloadV2::ToolStart { tool_call_id, .. } =
         &envelope.envelope.payload
     else {
         return None;
@@ -50,7 +50,7 @@ pub(crate) fn tool_start_reference(event: &UiProtocolLedgerEvent) -> Option<(&st
 /// the row text.
 pub(crate) fn tool_completed_outcome(
     event: &UiProtocolLedgerEvent,
-) -> Option<(String, Option<bool>, octos_core::ui_protocol::TurnId)> {
+) -> Option<(String, Option<bool>, octos_ui_protocol::ui_protocol::TurnId)> {
     match event {
         UiProtocolLedgerEvent::Notification(UiNotification::ToolCompleted(completed)) => Some((
             completed.tool_call_id.clone(),

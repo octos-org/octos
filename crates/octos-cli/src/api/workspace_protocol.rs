@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use octos_core::ui_protocol::{
+use octos_core::{MAIN_PROFILE_ID, SessionKey};
+use octos_ui_protocol::ui_protocol::{
     CatalogBootstrapParams, CatalogBootstrapResult, CatalogBootstrapSummary, RpcError,
     SessionListParams, SessionListResult,
 };
-use octos_core::{MAIN_PROFILE_ID, SessionKey};
 use serde_json::json;
 
 use super::AppState;
@@ -24,7 +24,7 @@ pub async fn handle_workspace_list(
     let profile_id = connection_profile_id.unwrap_or(MAIN_PROFILE_ID);
     match super::workspace_registry::list_workspaces(state, profile_id) {
         Ok(workspaces) => {
-            let result = octos_core::ui_protocol::WorkspaceListResult { workspaces };
+            let result = octos_ui_protocol::ui_protocol::WorkspaceListResult { workspaces };
             let _ = send_rpc_result(
                 ws,
                 id,
@@ -42,7 +42,7 @@ pub async fn handle_workspace_register(
     state: &Arc<AppState>,
     connection_profile_id: Option<&str>,
     id: String,
-    params: octos_core::ui_protocol::WorkspaceRegisterParams,
+    params: octos_ui_protocol::ui_protocol::WorkspaceRegisterParams,
 ) {
     let profile_id = connection_profile_id.unwrap_or(MAIN_PROFILE_ID);
     match super::workspace_registry::register_workspace(
@@ -52,7 +52,7 @@ pub async fn handle_workspace_register(
         params.display_name,
     ) {
         Ok(workspace) => {
-            let result = octos_core::ui_protocol::WorkspaceRegisterResult { workspace };
+            let result = octos_ui_protocol::ui_protocol::WorkspaceRegisterResult { workspace };
             let _ = send_rpc_result(
                 ws,
                 id,
@@ -70,12 +70,12 @@ pub async fn handle_workspace_get(
     state: &Arc<AppState>,
     connection_profile_id: Option<&str>,
     id: String,
-    params: octos_core::ui_protocol::WorkspaceGetParams,
+    params: octos_ui_protocol::ui_protocol::WorkspaceGetParams,
 ) {
     let profile_id = connection_profile_id.unwrap_or(MAIN_PROFILE_ID);
     match super::workspace_registry::get_workspace(state, profile_id, &params.workspace_id) {
         Ok(workspace) => {
-            let result = octos_core::ui_protocol::WorkspaceGetResult { workspace };
+            let result = octos_ui_protocol::ui_protocol::WorkspaceGetResult { workspace };
             let _ = send_rpc_result(
                 ws,
                 id,
@@ -258,8 +258,8 @@ fn session_ref_records(
     workspace_id: Option<&str>,
 ) -> Result<
     (
-        Vec<octos_core::ui_protocol::WorkspaceSummary>,
-        Vec<octos_core::ui_protocol::SessionRefRecord>,
+        Vec<octos_ui_protocol::ui_protocol::WorkspaceSummary>,
+        Vec<octos_ui_protocol::ui_protocol::SessionRefRecord>,
     ),
     RpcError,
 > {
@@ -316,15 +316,17 @@ pub fn catalog_bootstrap(
         for workspace in profile_workspaces {
             workspaces
                 .entry(workspace.workspace_id.clone())
-                .and_modify(|existing: &mut octos_core::ui_protocol::WorkspaceSummary| {
-                    for profile in &workspace.profile_ids {
-                        if !existing.profile_ids.contains(profile) {
-                            existing.profile_ids.push(profile.clone());
+                .and_modify(
+                    |existing: &mut octos_ui_protocol::ui_protocol::WorkspaceSummary| {
+                        for profile in &workspace.profile_ids {
+                            if !existing.profile_ids.contains(profile) {
+                                existing.profile_ids.push(profile.clone());
+                            }
                         }
-                    }
-                    existing.last_opened_at_ms =
-                        existing.last_opened_at_ms.max(workspace.last_opened_at_ms);
-                })
+                        existing.last_opened_at_ms =
+                            existing.last_opened_at_ms.max(workspace.last_opened_at_ms);
+                    },
+                )
                 .or_insert(workspace);
         }
         records.append(&mut profile_records);
@@ -372,7 +374,7 @@ pub fn catalog_bootstrap(
     let returned_count = sessions.len();
     let has_more = next_cursor.is_some();
     Ok(CatalogBootstrapResult {
-        connection_scope: octos_core::ui_protocol::CatalogConnectionScope {
+        connection_scope: octos_ui_protocol::ui_protocol::CatalogConnectionScope {
             profile_ids: profile_ids.to_vec(),
         },
         workspaces,
@@ -395,7 +397,7 @@ pub fn session_ref_catalog(
     global: Vec<SessionInfo>,
     busy_sessions: HashSet<SessionKey>,
     params: SessionListParams,
-) -> Result<SessionListResult, octos_core::ui_protocol::RpcError> {
+) -> Result<SessionListResult, octos_ui_protocol::ui_protocol::RpcError> {
     let (workspaces, records) = session_ref_records(
         state,
         profile_id,

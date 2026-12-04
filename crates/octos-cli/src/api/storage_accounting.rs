@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 
 use super::AppState;
 use super::ui_protocol_transport::parse_raw_params;
-use octos_core::ui_protocol::{RpcError, RpcRequest};
+use octos_ui_protocol::ui_protocol::{RpcError, RpcRequest};
 
 pub const APPUI_METHOD_STORAGE_USAGE: &str = "storage/usage";
 pub const APPUI_METHOD_STORAGE_CLEANUP_PREVIEW: &str = "storage/cleanup/preview";

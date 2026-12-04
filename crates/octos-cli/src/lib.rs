@@ -66,7 +66,7 @@ pub(crate) mod conversation_outcome;
 pub mod embed_model;
 // Interactive-contract stores (pending approvals / user questions / diff
 // previews / approval scopes). Deliberately NOT `api`-gated: they are plain
-// in-memory registries over `octos_core::ui_protocol` types with no axum /
+// in-memory registries over `octos_ui_protocol::ui_protocol` types with no axum /
 // AppState / WebSocket dependency, and `octos chat --peers` needs the SAME
 // process-global `contract_stores()` the serve WS path uses so a peer's parked
 // oneshot and the master's `peer_respond` meet in one registry.

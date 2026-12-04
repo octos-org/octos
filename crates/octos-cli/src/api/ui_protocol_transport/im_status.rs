@@ -5,8 +5,8 @@
 use super::im_bridge::ImChannelId;
 use super::{AppState, RpcError, WsConnection, json, send_aux_rpc_result, send_rpc_error};
 use chrono::{DateTime, Utc};
-use octos_core::ui_protocol::{ImBotState, ImBotStatus, ImStatusBinding, ImStatusError};
-use octos_core::ui_protocol::{ImStatusGetParams, methods};
+use octos_ui_protocol::ui_protocol::{ImBotState, ImBotStatus, ImStatusBinding, ImStatusError};
+use octos_ui_protocol::ui_protocol::{ImStatusGetParams, methods};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::{Arc, Mutex as StdMutex};

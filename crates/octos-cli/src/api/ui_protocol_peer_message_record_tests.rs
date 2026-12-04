@@ -4,7 +4,7 @@
 //! `tests/serve_workspace_team.rs`; these are the cases that test cannot reach.
 use super::*;
 
-use octos_core::ui_protocol::{PeerMessageRecord, PeerTeamMessageReceivedEvent};
+use octos_ui_protocol::ui_protocol::{PeerMessageRecord, PeerTeamMessageReceivedEvent};
 use postturn_context_batch::PromptAttribution;
 
 const SENDER: &str = "workspace-1";

@@ -261,7 +261,7 @@ fn content_display_text(content: &str) -> String {
 /// person's prompt: it never titles the session, is never the `last_prompt`
 /// preview, and never roots a rollback turn.
 pub(crate) fn is_peer_message_record(message: &Message) -> bool {
-    message.source.as_deref() == Some(octos_core::ui_protocol::WORKSPACE_PEER_MESSAGE_SOURCE)
+    message.source.as_deref() == Some(octos_ui_protocol::ui_protocol::WORKSPACE_PEER_MESSAGE_SOURCE)
 }
 
 fn derive_title_from_message(content: &str) -> String {

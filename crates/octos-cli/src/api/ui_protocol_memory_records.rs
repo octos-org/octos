@@ -1,8 +1,8 @@
 use super::*;
-use octos_core::ui_protocol::{
+use octos_memory::{RecallStore, RecordDeleteOutcome};
+use octos_ui_protocol::ui_protocol::{
     MemoryRecordDeleteResult, MemoryRecordItem, MemoryRecordSourcesResult, MemoryRecordsResult,
 };
-use octos_memory::{RecallStore, RecordDeleteOutcome};
 
 fn page_limit(limit: Option<usize>) -> Result<usize, RpcError> {
     let limit = limit.unwrap_or(25);

@@ -2,12 +2,12 @@
 //! only admit work; the existing profile consolidator remains the sole writer.
 
 use super::*;
-use octos_core::ui_protocol::{
+use octos_memory::{MemoryStore, NoteKind, NoteOrigin, StagingNote};
+use octos_ui_protocol::ui_protocol::{
     MEMORY_PROMOTE_DEFAULT_LIMIT, MEMORY_PROMOTE_MAX_LIMIT, MEMORY_PROMOTE_MAX_SOURCES,
     MEMORY_REQUEST_MAX_CONTENT_BYTES, MemoryPromoteParams, MemoryPromoteResult,
     MemoryRequestOperation, MemoryRequestParams, MemoryRequestResult, MemoryRequestStatus,
 };
-use octos_memory::{MemoryStore, NoteKind, NoteOrigin, StagingNote};
 
 fn validate_request(params: &MemoryRequestParams) -> Result<StagingNote, RpcError> {
     let invalid = RpcError::invalid_params;
@@ -141,7 +141,7 @@ pub(super) async fn handle_memory_request(
     id: String,
     params: MemoryRequestParams,
 ) {
-    let method = octos_core::ui_protocol::methods::MEMORY_REQUEST;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_REQUEST;
     let Some(identity) = identity else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -223,7 +223,7 @@ pub(super) async fn handle_memory_promote(
     id: String,
     params: MemoryPromoteParams,
 ) {
-    let method = octos_core::ui_protocol::methods::MEMORY_PROMOTE;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_PROMOTE;
     let Some(identity) = identity else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");

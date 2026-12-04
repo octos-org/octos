@@ -35,7 +35,7 @@ pub struct BwrapSandbox {
     /// UPCR-2026-034 `read_parent` (see `SandboxConfig::read_only_view`).
     pub(crate) read_only_view: Option<Box<super::SandboxReadOnlyView>>,
     /// UPCR-2026-R1EFC56A3 (see `SandboxConfig::hidden_folders`).
-    pub(crate) hidden_folders: Option<octos_core::HiddenFolders>,
+    pub(crate) hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// How the sandbox hides `hidden`: each existing folder inside a `bound`
@@ -46,7 +46,7 @@ pub struct BwrapSandbox {
 /// mount point cannot be renamed or removed, so the shell cannot move a
 /// hidden folder out from under the next command's mounts.
 fn hidden_mounts(
-    hidden: &octos_core::HiddenFolders,
+    hidden: &octos_runtime_support::HiddenFolders,
     cwd: &Path,
     view_root: Option<&Path>,
     cwd_writable: bool,

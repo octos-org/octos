@@ -47,7 +47,7 @@ use eyre::Result;
 use octos_core::TokenUsage;
 
 use crate::progress::ProgressReporter;
-use octos_core::{PathClassification, SessionScope};
+use octos_runtime_support::{PathClassification, SessionScope};
 
 /// Error a tool returns when the MODEL supplied malformed arguments — a schema
 /// / deserialize failure, as opposed to a genuine execution error. Such
@@ -348,7 +348,7 @@ pub struct ToolContext {
     /// plugin tool `work_dir`, file tools, shell, etc. to read from
     /// this field; Phase 3 will retire bespoke validators like
     /// `api_session_workspace_dirs` in favour of
-    /// [`SessionScope::workspace`]. See `octos_core::session_scope`
+    /// [`SessionScope::workspace`]. See `octos_runtime_support::session_scope`
     /// for the contract and migration notes.
     pub session_scope: Option<Arc<SessionScope>>,
     /// Goal ID this tool call is working under (peer-agent-based goal).
@@ -1028,7 +1028,7 @@ use crate::policy::FilesystemScope;
 /// `base_dir` **or** inside the authenticated upload tmpdir.
 ///
 /// This is a thin compatibility wrapper around
-/// [`octos_core::file_handle::resolve_tool_path`] — the unified resolver
+/// [`octos_runtime_support::file_handle::resolve_tool_path`] — the unified resolver
 /// introduced by `refactor: unified file-path resolver`. The wrapper
 /// preserves the historical signature (`(base_dir, user_path) ->
 /// Result<PathBuf>`) so existing tool implementations keep compiling,
@@ -1051,15 +1051,15 @@ use crate::policy::FilesystemScope;
 /// Callers that need to know whether the resolved file lives inside
 /// the upload tmpdir vs the workspace (e.g. for read-only enforcement
 /// on profile files) should call
-/// [`octos_core::file_handle::resolve_tool_path`] directly and inspect
-/// the [`octos_core::file_handle::ToolPathScope`].
+/// [`octos_runtime_support::file_handle::resolve_tool_path`] directly and inspect
+/// the [`octos_runtime_support::file_handle::ToolPathScope`].
 pub fn resolve_path(base_dir: &Path, user_path: &str) -> Result<PathBuf> {
-    match octos_core::file_handle::resolve_tool_path(base_dir, None, user_path) {
+    match octos_runtime_support::file_handle::resolve_tool_path(base_dir, None, user_path) {
         Ok(resolved) => Ok(resolved.absolute),
-        Err(octos_core::file_handle::ToolPathError::Traversal) => {
+        Err(octos_runtime_support::file_handle::ToolPathError::Traversal) => {
             eyre::bail!("path outside working directory: {}", user_path)
         }
-        Err(octos_core::file_handle::ToolPathError::OutsideAllowedRoots) => {
+        Err(octos_runtime_support::file_handle::ToolPathError::OutsideAllowedRoots) => {
             // Preserve the legacy error text — call sites and tests
             // string-match on "absolute paths are not allowed" to
             // identify the upload-tmpdir-only escape rejection.
@@ -1068,7 +1068,7 @@ pub fn resolve_path(base_dir: &Path, user_path: &str) -> Result<PathBuf> {
                 user_path
             )
         }
-        Err(octos_core::file_handle::ToolPathError::DecodeFailed) => {
+        Err(octos_runtime_support::file_handle::ToolPathError::DecodeFailed) => {
             // Should not happen for callers that pass `profile_root =
             // None` (only `pf/...` handles produce `DecodeFailed`). If
             // we ever do see one, surface it as the closest matching
@@ -1079,7 +1079,7 @@ pub fn resolve_path(base_dir: &Path, user_path: &str) -> Result<PathBuf> {
 }
 
 // Note: lexical-normalisation and lossy-canonicalisation now live in
-// `octos_core::file_handle::resolve_tool_path` so every entry point (file
+// `octos_runtime_support::file_handle::resolve_tool_path` so every entry point (file
 // tools, plugin tools, send_file, read_task_output) shares the same
 // machinery. The previously-inline helpers were retired with that
 // unification.
@@ -1230,7 +1230,7 @@ pub(crate) fn is_process_secret_path(path: &Path) -> bool {
 /// the FINAL component, not symlinked ancestors. To close that gap
 /// before classification we canonicalize both the candidate and each
 /// zone root via [`canonicalize_lossy`], matching the containment
-/// guarantee `octos_core::file_handle::resolve_tool_path` gave the
+/// guarantee `octos_runtime_support::file_handle::resolve_tool_path` gave the
 /// pre-Phase-2C path. See PR #1201 codex review for the precise
 /// scenario (`<workspace>/link/out`).
 ///
@@ -1296,8 +1296,8 @@ fn resolve_for_scope(
         // `octos chat`) keep resolving handles for back-compat.
         if scope.tenant_id().is_some()
             && matches!(
-                octos_core::file_handle::decode_file_handle(user_path),
-                Some(octos_core::file_handle::FileHandleScope::TempUpload(_))
+                octos_runtime_support::file_handle::decode_file_handle(user_path),
+                Some(octos_runtime_support::file_handle::FileHandleScope::TempUpload(_))
             )
         {
             return Err(
@@ -1305,9 +1305,14 @@ fn resolve_for_scope(
                  read with read_file(\"uploads/<name>\")",
             );
         }
-        match octos_core::file_handle::resolve_tool_path(scope.workspace(), None, user_path) {
+        match octos_runtime_support::file_handle::resolve_tool_path(
+            scope.workspace(),
+            None,
+            user_path,
+        ) {
             Ok(resolved)
-                if resolved.scope == octos_core::file_handle::ToolPathScope::UploadTmpdir =>
+                if resolved.scope
+                    == octos_runtime_support::file_handle::ToolPathScope::UploadTmpdir =>
             {
                 return if for_write {
                     Err("Writes to uploaded files are not permitted")
@@ -1324,8 +1329,8 @@ fn resolve_for_scope(
                 // no longer canonicalises under the upload root — report it as a
                 // missing upload rather than masking it as a workspace path.
                 if matches!(
-                    octos_core::file_handle::decode_file_handle(user_path),
-                    Some(octos_core::file_handle::FileHandleScope::TempUpload(_))
+                    octos_runtime_support::file_handle::decode_file_handle(user_path),
+                    Some(octos_runtime_support::file_handle::FileHandleScope::TempUpload(_))
                 ) {
                     return Err("Uploaded file not found");
                 }
@@ -1425,8 +1430,8 @@ pub(crate) fn upload_handle_namespace_guidance(path: &str) -> Option<&'static st
 pub(crate) fn upload_namespace_redirect(path: &str, workspace_root: &Path) -> Option<&'static str> {
     let guidance = upload_handle_namespace_guidance(path)?;
     let decodes_as_upload = matches!(
-        octos_core::file_handle::decode_file_handle(path),
-        Some(octos_core::file_handle::FileHandleScope::TempUpload(_))
+        octos_runtime_support::file_handle::decode_file_handle(path),
+        Some(octos_runtime_support::file_handle::FileHandleScope::TempUpload(_))
     );
     if decodes_as_upload || !workspace_root.join("up").is_dir() {
         Some(guidance)
@@ -1436,7 +1441,7 @@ pub(crate) fn upload_namespace_redirect(path: &str, workspace_root: &Path) -> Op
 }
 
 /// Lexical normalise (collapse `.`, refuse `..`). Mirrors the helper
-/// inside `octos_core::session_scope` so the canonicalize walk above
+/// inside `octos_runtime_support::session_scope` so the canonicalize walk above
 /// can't absorb a traversal escape.
 pub(crate) fn lexical_normalise_strict(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();

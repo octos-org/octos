@@ -438,7 +438,7 @@ fn register_notification<I: PlatformId>(
     let platform = bound.channel.platform.clone();
     let label = format!("{platform} …{}", &id[id.len() - 6..]);
     targets.push(DestinationBinding {
-        info: octos_core::notifications::Destination {
+        info: octos_ui_protocol::notifications::Destination {
             id,
             platform,
             label,

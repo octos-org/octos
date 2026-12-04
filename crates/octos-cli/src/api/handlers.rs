@@ -18,11 +18,11 @@ use octos_bus::file_handle::{
 // `Message` is used by non-test lib code (`dedupe_history_rows` below),
 // so this import must not be test-gated.
 use octos_core::Message;
-use octos_core::ui_protocol::{
+use octos_core::{MAIN_PROFILE_ID, SessionKey};
+use octos_ui_protocol::ui_protocol::{
     RpcError, SessionFilesListParams, SessionFilesReadParams, SessionFilesReadResult, WorkMode,
     rpc_error_codes,
 };
-use octos_core::{MAIN_PROFILE_ID, SessionKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncReadExt;

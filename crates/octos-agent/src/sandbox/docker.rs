@@ -211,7 +211,7 @@ pub struct DockerSandbox {
     /// The reverse containment — a mount source inside a hidden folder —
     /// cannot be masked (a bind over the destination would shadow the tmpfs),
     /// so the command refuses, as on the non-hiding backends.
-    pub(crate) hidden_folders: Option<octos_core::HiddenFolders>,
+    pub(crate) hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// Resolve each registered hidden folder and return the container paths to
@@ -219,7 +219,7 @@ pub struct DockerSandbox {
 /// validation or cannot be accounted for is an error, so the wrap fails
 /// closed instead of running the command.
 fn hidden_masks(
-    hidden: &octos_core::HiddenFolders,
+    hidden: &octos_runtime_support::HiddenFolders,
     mounts: &[(std::path::PathBuf, String)],
     command_roots: &[std::path::PathBuf],
 ) -> std::io::Result<Vec<String>> {

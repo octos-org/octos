@@ -40,12 +40,13 @@ pub(crate) const TOOL_AUDIT_LEAF: &str = "tool_audit.jsonl";
 
 /// Server → host: run an app tool.
 pub(crate) const PEER_TOOL_CALL_NOTIFICATION: &str =
-    octos_core::ui_protocol::methods::PEER_TOOL_CALL;
+    octos_ui_protocol::ui_protocol::methods::PEER_TOOL_CALL;
 /// Server → host: stop a call the kernel no longer waits for.
 pub(crate) const PEER_TOOL_CANCEL_NOTIFICATION: &str =
-    octos_core::ui_protocol::methods::PEER_TOOL_CANCEL;
+    octos_ui_protocol::ui_protocol::methods::PEER_TOOL_CANCEL;
 /// Server → host: the system agent's input for a host-owned peer.
-pub(crate) const PEER_INPUT_NOTIFICATION: &str = octos_core::ui_protocol::methods::PEER_INPUT;
+pub(crate) const PEER_INPUT_NOTIFICATION: &str =
+    octos_ui_protocol::ui_protocol::methods::PEER_INPUT;
 
 /// An app peer's set: one app's own tools.
 pub(crate) const MAX_APP_TOOLS: usize = 64;
@@ -1373,7 +1374,7 @@ pub(crate) fn deliver_peer_input(
             ));
         }
     }
-    let turn_id = octos_core::ui_protocol::TurnId::new();
+    let turn_id = octos_ui_protocol::ui_protocol::TurnId::new();
     HUB.input_turns
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2200,7 +2201,7 @@ pub(crate) fn register_host_approval(approval_id: &str, route_key: String) {
 /// longer knows its host (after a restart or an eviction). Every other
 /// approval is decided by [`host_approval_visible`].
 pub(crate) fn host_approval_event_visible(
-    event: &octos_core::ui_protocol::ApprovalRequestedEvent,
+    event: &octos_ui_protocol::ui_protocol::ApprovalRequestedEvent,
     connection: u64,
 ) -> bool {
     let key = HOST_APPROVALS
@@ -2212,7 +2213,7 @@ pub(crate) fn host_approval_event_visible(
         Some(key) => route_connection_by_key(&key) == Some(connection),
         None => {
             event.approval_kind.as_deref()
-                != Some(octos_core::ui_protocol::approval_kinds::HOST_TOOL)
+                != Some(octos_ui_protocol::ui_protocol::approval_kinds::HOST_TOOL)
         }
     }
 }

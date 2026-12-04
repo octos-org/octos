@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use octos_core::SessionKey;
-use octos_core::ui_protocol::{OutputCursor, RpcError, rpc_error_codes};
+use octos_ui_protocol::ui_protocol::{OutputCursor, RpcError, rpc_error_codes};
 use serde_json::{Value, json};
 pub(crate) const AUTONOMY_POLICY_ID: &str = "coding-autonomy-v1";
 /// Cap on a peer finding stored in the ledger; matches the transport-side

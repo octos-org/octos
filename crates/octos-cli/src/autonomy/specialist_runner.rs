@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use octos_agent::tools::mcp_agent::{DispatchContextContract, SessionDispatchPermissions};
-use octos_core::ui_protocol::{OutputCursor, methods};
 use octos_core::{SessionKey, TaskId};
+use octos_ui_protocol::ui_protocol::{OutputCursor, methods};
 use serde_json::{Value, json};
 use tokio::time::MissedTickBehavior;
 

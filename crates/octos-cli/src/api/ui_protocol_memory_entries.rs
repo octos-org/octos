@@ -12,7 +12,7 @@
 use super::memory_profile::auth_or_error;
 use super::*;
 use crate::memory_consolidate::direct::{self, DirectError};
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     MEMORY_REQUEST_MAX_CONTENT_BYTES, MemoryDeleteParams, MemoryDeleteResult, MemoryEditParams,
     MemoryEditResult, MemoryEntriesParams, MemoryEntriesResult, MemoryEntryItem,
 };
@@ -110,7 +110,7 @@ pub(super) async fn handle_memory_entries(
     id: String,
     params: MemoryEntriesParams,
 ) {
-    let method = octos_core::ui_protocol::methods::MEMORY_ENTRIES;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_ENTRIES;
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
@@ -183,7 +183,7 @@ pub(super) async fn handle_memory_edit(
     id: String,
     params: MemoryEditParams,
 ) {
-    let method = octos_core::ui_protocol::methods::MEMORY_EDIT;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_EDIT;
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
@@ -261,7 +261,7 @@ pub(super) async fn handle_memory_delete(
     id: String,
     params: MemoryDeleteParams,
 ) {
-    let method = octos_core::ui_protocol::methods::MEMORY_DELETE;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_DELETE;
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };

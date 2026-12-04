@@ -201,7 +201,7 @@ pub struct MacosSandbox {
     /// UPCR-2026-034 `read_parent` (see `SandboxConfig::read_only_view`).
     pub(crate) read_only_view: Option<Box<super::SandboxReadOnlyView>>,
     /// UPCR-2026-R1EFC56A3 (see `SandboxConfig::hidden_folders`).
-    pub(crate) hidden_folders: Option<octos_core::HiddenFolders>,
+    pub(crate) hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// Whether `path` would break out of an SBPL string literal.
@@ -245,7 +245,7 @@ fn read_only_view_rules(view: &super::SandboxReadOnlyView, real_cwd: &str) -> Op
 /// rules. `None` when a path cannot be written into SBPL safely (the caller
 /// refuses to run).
 fn hidden_folder_rules(
-    hidden: &octos_core::HiddenFolders,
+    hidden: &octos_runtime_support::HiddenFolders,
     real_cwd: &Path,
     read_allow_paths: &[String],
 ) -> Option<String> {

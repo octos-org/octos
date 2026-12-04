@@ -16,8 +16,9 @@ use octos_agent::{
     SubAgentOutputRouter, ToolRegistry,
 };
 use octos_bus::SessionManager;
-use octos_core::{
-    AgentId, DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES, SessionKey, SessionScope, is_safe_session_id,
+use octos_core::{AgentId, SessionKey};
+use octos_runtime_support::{
+    DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES, SessionScope, is_safe_session_id,
 };
 
 use super::ProfileRuntime;
@@ -220,7 +221,7 @@ fn context_read_view(
 fn with_context_read_view(
     scope: Option<Arc<SessionScope>>,
     binding: &crate::peers::app_binding::SessionAppBinding,
-) -> Result<Option<Arc<SessionScope>>, octos_core::SessionScopeError> {
+) -> Result<Option<Arc<SessionScope>>, octos_runtime_support::SessionScopeError> {
     match (scope, context_read_view(binding)) {
         (Some(scope), Some((root, excluded))) => Ok(Some(Arc::new(
             (*scope).clone().with_read_only_view(root, excluded)?,

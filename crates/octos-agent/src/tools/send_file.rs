@@ -31,7 +31,7 @@ pub struct SendFileTool {
     base_dir_only: Option<PathBuf>,
     /// Folders nothing is delivered from, wherever else they lie (e.g. the
     /// chat folders, for any session that is not a chat).
-    hidden: octos_core::HiddenFolders,
+    hidden: octos_runtime_support::HiddenFolders,
     /// Only the gateway API consumer rejects messages without a turn thread.
     /// Serve's API consumers retain their existing thread-optional behavior.
     require_turn_scope: bool,
@@ -131,7 +131,7 @@ impl SendFileTool {
     /// Deliver nothing from the folders of `hidden`, as they are when a file
     /// is sent, even where `base_dir` or an extra allowed directory holds
     /// them.
-    pub fn with_hidden_folders(mut self, hidden: octos_core::HiddenFolders) -> Self {
+    pub fn with_hidden_folders(mut self, hidden: octos_runtime_support::HiddenFolders) -> Self {
         self.hidden = hidden;
         self
     }
@@ -311,7 +311,7 @@ impl SendFileTool {
                 // hint. Subsequent extras still get covered by the
                 // legacy allowlist below.
                 let profile_hint = self.extra_allowed_dirs.first().map(PathBuf::as_path);
-                match octos_core::file_handle::resolve_tool_path(
+                match octos_runtime_support::file_handle::resolve_tool_path(
                     base_dir,
                     profile_hint,
                     &input.file_path,
@@ -357,8 +357,9 @@ impl SendFileTool {
                     ..Default::default()
                 });
             }
-            let upload_root = std::fs::canonicalize(octos_core::file_handle::temp_upload_root())
-                .unwrap_or_else(|_| octos_core::file_handle::temp_upload_root());
+            let upload_root =
+                std::fs::canonicalize(octos_runtime_support::file_handle::temp_upload_root())
+                    .unwrap_or_else(|_| octos_runtime_support::file_handle::temp_upload_root());
             let extra_canonical: Vec<PathBuf> = self
                 .extra_allowed_dirs
                 .iter()
@@ -648,7 +649,7 @@ impl SendFileTool {
 #[cfg(test)]
 mod t07_send_file_security_tests {
     use super::*;
-    use octos_core::SessionScope;
+    use octos_runtime_support::SessionScope;
     use serde_json::json;
     use std::sync::Arc;
 
@@ -693,7 +694,7 @@ mod t07_send_file_security_tests {
         .expect("scope");
         std::fs::create_dir_all(scope.workspace()).expect("mkdir ws");
 
-        let upload_dir = octos_core::file_handle::temp_upload_root();
+        let upload_dir = octos_runtime_support::file_handle::temp_upload_root();
         std::fs::create_dir_all(&upload_dir).expect("mkdir upload root");
         let other_tenant_file =
             upload_dir.join(format!("t07-other-tenant-{}.txt", std::process::id()));

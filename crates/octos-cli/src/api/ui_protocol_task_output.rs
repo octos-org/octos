@@ -8,11 +8,11 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use octos_core::ui_protocol::{
+use octos_core::{SessionKey, TaskId};
+use octos_ui_protocol::ui_protocol::{
     OutputCursor, RpcError, TaskOutputReadLimitation, TaskOutputReadParams, TaskOutputReadResult,
     TaskOutputReadSource, methods,
 };
-use octos_core::{SessionKey, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

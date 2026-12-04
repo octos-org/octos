@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use eyre::Result;
-use octos_core::{SessionKey, ui_protocol::*};
+use octos_core::SessionKey;
+use octos_ui_protocol::ui_protocol::*;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 

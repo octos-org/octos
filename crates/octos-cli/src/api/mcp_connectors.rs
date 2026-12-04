@@ -9,7 +9,8 @@ use octos_agent::McpServerConfig;
 use octos_agent::mcp_auth::{
     StoredTokens, delete_tokens_scoped, save_tokens_scoped, token_storage_kind,
 };
-use octos_core::{SessionKey, ui_protocol::RpcError};
+use octos_core::SessionKey;
+use octos_ui_protocol::ui_protocol::RpcError;
 use serde_json::{Value, json};
 
 use crate::api::admin_audit::record_admin_action;

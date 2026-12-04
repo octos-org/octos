@@ -251,11 +251,11 @@ async fn handle_session_hydrate(
     // for both.
     let completions_by_id: std::collections::HashMap<
         String,
-        Vec<(bool, octos_core::ui_protocol::TurnId)>,
+        Vec<(bool, octos_ui_protocol::ui_protocol::TurnId)>,
     > = {
         let mut by_id: std::collections::HashMap<
             String,
-            Vec<(bool, octos_core::ui_protocol::TurnId)>,
+            Vec<(bool, octos_ui_protocol::ui_protocol::TurnId)>,
         > = std::collections::HashMap::new();
         for event in &retained {
             if let Some((id, Some(success), turn)) =
@@ -570,7 +570,7 @@ async fn handle_session_hydrate(
     // T-0752: every ledger-derived section is scoped to threads that survived
     // the store's trim — a rolled-back turn's envelopes, tool events, and file
     // mutations must not rebuild it after a refresh.
-    let envelope_survives = |envelope: &octos_core::ui_protocol::EnvelopeV2| {
+    let envelope_survives = |envelope: &octos_ui_protocol::ui_protocol::EnvelopeV2| {
         let thread_id = envelope.thread_id.as_str();
         // alan0x r4: a background child completes on its own
         // `<parent>:background:<task>` stream — keep it when the PARENT
@@ -676,7 +676,7 @@ async fn handle_session_hydrate(
         None
     };
 
-    let file_mutations: Option<Vec<octos_core::ui_protocol::UiFileMutationNotice>> =
+    let file_mutations: Option<Vec<octos_ui_protocol::ui_protocol::UiFileMutationNotice>> =
         include_set.messages.then(|| {
             // T-0752 + alan0x r3: resolve each mutation to the thread of the
             // LATEST tool start for its call BEFORE the mutation row — the

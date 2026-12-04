@@ -5,7 +5,7 @@
 // `session/open` binding.
 
 use crate::runtime::chat_workspace::{self, ChatWorkspace};
-use octos_core::ui_protocol::{ChatCreateParams, ChatCreateResult, SessionListResult};
+use octos_ui_protocol::ui_protocol::{ChatCreateParams, ChatCreateResult, SessionListResult};
 
 /// The chat `session_id` is, or an error for a recorded chat whose workspace
 /// is unusable. Chats always carry their profile in the key.
@@ -295,7 +295,7 @@ async fn chat_session_list(
         )
         .with_data(json!({
             "kind": "feature_required",
-            "feature": octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
+            "feature": octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
         })));
     }
     if params.work_mode != Some(WorkMode::Chat)

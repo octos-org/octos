@@ -965,7 +965,7 @@ impl<'a> SessionTurnService<'a> {
         contracts: &Arc<UiProtocolContractStores>,
         connection_profile_id: Option<&str>,
         external_owner: Option<ConnectionId>,
-        mut params: octos_core::ui_protocol::ApprovalRespondParams,
+        mut params: octos_ui_protocol::ui_protocol::ApprovalRespondParams,
     ) -> Result<ApprovalResponded, Refused> {
         let (state, ledger) = (self.state, self.ledger);
         if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id)

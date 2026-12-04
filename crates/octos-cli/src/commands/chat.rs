@@ -15,9 +15,9 @@ use eyre::{Result, WrapErr, eyre};
 use octos_agent::{ToolApprovalDecision, ToolApprovalRequest, ToolApprovalRequester};
 #[cfg(feature = "api")]
 use octos_agent::{UserQuestionOutcome, UserQuestionRequest, UserQuestionRequester};
-#[cfg(feature = "api")]
-use octos_core::ui_protocol::UserQuestionAnswer;
 use octos_llm::{EmbeddingProvider, LlmProvider, OpenAIEmbedder};
+#[cfg(feature = "api")]
+use octos_ui_protocol::ui_protocol::UserQuestionAnswer;
 #[cfg(feature = "api")]
 use rustyline::DefaultEditor;
 
@@ -600,7 +600,7 @@ fn prompt_for_cli_user_question(request: UserQuestionRequest) -> UserQuestionOut
 /// without stdin.
 #[cfg(feature = "api")]
 fn parse_question_selection(
-    question: &octos_core::ui_protocol::UserQuestion,
+    question: &octos_ui_protocol::ui_protocol::UserQuestion,
     line: &str,
 ) -> (Vec<String>, bool) {
     let other_index = question.options.len() + 1;

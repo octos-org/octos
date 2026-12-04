@@ -33,7 +33,7 @@ use axum::extract::{ConnectInfo, Json, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::Serialize;
 
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ProfileLocalCreateParams, ProfileLocalCreateResult, RpcError, rpc_error_codes,
 };
 

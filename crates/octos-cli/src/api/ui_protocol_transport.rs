@@ -1,6 +1,6 @@
 //! UI Protocol v1 WebSocket transport.
 
-use octos_core::ui_protocol::user_question_cancelled_reasons;
+use octos_ui_protocol::ui_protocol::user_question_cancelled_reasons;
 
 #[path = "ui_protocol_chat_connector.rs"]
 mod chat_connector;
@@ -49,7 +49,7 @@ mod workspace_team_rpc;
 use super::delivered_media::store_delivered_media_copies;
 pub(crate) use dto::*;
 pub(crate) use im_config::start_serve_im;
-pub(crate) use octos_core::autonomy_rpc::{AutonomyCommand, parse_autonomy_command};
+pub(crate) use octos_ui_protocol::autonomy_rpc::{AutonomyCommand, parse_autonomy_command};
 use session_turn_service::{SessionTurnService, TurnCaller};
 use turn_connection::TurnConnection;
 
@@ -93,8 +93,13 @@ use octos_agent::{
     PromptContextReport, PromptContextRequest, ToolApprovalDecision, ToolApprovalRequest,
     UserQuestionOutcome, UserQuestionRequest,
 };
-use octos_core::app_ui_codec::{self, AppUiFrame, MAX_TEXT_FRAME_BYTES};
-use octos_core::ui_protocol::{
+use octos_core::{
+    AgentId, InboundMessage, MAIN_PROFILE_ID, Message, MessageOrigin, MessageRole, SessionKey,
+    TaskId,
+};
+use octos_llm::pricing::model_pricing;
+use octos_ui_protocol::app_ui_codec::{self, AppUiFrame, MAX_TEXT_FRAME_BYTES};
+use octos_ui_protocol::ui_protocol::{
     AgentOutputDeltaEvent, AgentUpdatedEvent, ApprovalAutoResolvedEvent, ApprovalCancelledEvent,
     ApprovalCommandDetails, ApprovalDecidedEvent, ApprovalDecision, ApprovalId,
     ApprovalRenderHints, ApprovalRequestedEvent, ApprovalTypedDetails, AttachmentOwnerV2,
@@ -145,11 +150,6 @@ use octos_core::ui_protocol::{
     UserQuestionRequestedEvent, UserQuestionRespondParams, VoiceAudioChunkEvent, WorkMode,
     approval_cancelled_reasons, approval_kinds, hydrate_sections, thread_status,
 };
-use octos_core::{
-    AgentId, InboundMessage, MAIN_PROFILE_ID, Message, MessageOrigin, MessageRole, SessionKey,
-    TaskId,
-};
-use octos_llm::pricing::model_pricing;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
@@ -419,15 +419,15 @@ const APPROVAL_CANCELLED_REASON_WAITER_DROPPED: &str = "waiter_dropped";
 /// Cancelled) instead of wedging it forever awaiting an answer no one will give.
 const APPROVAL_CANCELLED_REASON_PEER_CLOSED: &str = "peer_closed";
 const APPUI_METHOD_CONFIG_CAPABILITIES_LIST: &str =
-    octos_core::ui_protocol::methods::CONFIG_CAPABILITIES_LIST;
+    octos_ui_protocol::ui_protocol::methods::CONFIG_CAPABILITIES_LIST;
 const APPUI_METHOD_CLIENT_HELLO: &str = "client_hello";
 /// Stop this `octos serve`, exactly as Ctrl+C would. Local `--solo` HTTP
 /// servers only — see [`supports_server_shutdown`].
 const APPUI_METHOD_SERVER_SHUTDOWN: &str = "server/shutdown";
 const APPUI_METHOD_SESSION_STATUS_READ: &str =
-    octos_core::ui_protocol::methods::SESSION_STATUS_READ;
+    octos_ui_protocol::ui_protocol::methods::SESSION_STATUS_READ;
 const APPUI_METHOD_PROFILE_LOCAL_CREATE: &str =
-    octos_core::ui_protocol::methods::PROFILE_LOCAL_CREATE;
+    octos_ui_protocol::ui_protocol::methods::PROFILE_LOCAL_CREATE;
 const APPUI_METHOD_PROFILE_LLM_LIST: &str = "profile/llm/list";
 const APPUI_METHOD_PROFILE_LLM_SELECT: &str = "profile/llm/select";
 const APPUI_METHOD_MCP_STATUS_LIST: &str = "mcp/status/list";
@@ -583,7 +583,7 @@ const APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE: &str = "onboarding/workspace_prob
 /// banned-system-root rule, same `~` expansion.
 const APPUI_METHOD_ONBOARDING_WORKSPACE_LIST: &str = "onboarding/workspace_list";
 const APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE: &str = "onboarding/workspace_create";
-const APPUI_METHOD_REVIEW_START: &str = octos_core::ui_protocol::methods::REVIEW_START;
+const APPUI_METHOD_REVIEW_START: &str = octos_ui_protocol::ui_protocol::methods::REVIEW_START;
 
 /// The canonical model catalog — the single source of truth for provisionable
 /// models (`model_catalog.json`). Compiled in so onboarding always has the full
@@ -632,16 +632,16 @@ const APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1: &str = "onboarding.workspace_
 /// does not see it keeps the typed-path form and hides every browsing
 /// affordance (fail closed).
 const APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1: &str = "onboarding.workspace_browse.v1";
-use octos_core::ui_protocol::delivered_text::{FEATURE as EDIT_FEATURE, HTML_FEATURE};
-const EDIT_OPEN: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
-const EDIT_SAVE: &str = octos_core::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
+use octos_ui_protocol::ui_protocol::delivered_text::{FEATURE as EDIT_FEATURE, HTML_FEATURE};
+const EDIT_OPEN: &str = octos_ui_protocol::ui_protocol::methods::SESSION_DELIVERED_TEXT_OPEN;
+const EDIT_SAVE: &str = octos_ui_protocol::ui_protocol::methods::SESSION_DELIVERED_TEXT_SAVE;
 
 const APPUI_EXTRA_METHODS: &[&str] = &[
     EDIT_OPEN,
     EDIT_SAVE,
-    octos_core::ui_protocol::methods::NOTIFICATION_GET,
-    octos_core::ui_protocol::methods::NOTIFICATION_SET,
-    octos_core::ui_protocol::methods::NOTIFICATION_RESOLVE,
+    octos_ui_protocol::ui_protocol::methods::NOTIFICATION_GET,
+    octos_ui_protocol::ui_protocol::methods::NOTIFICATION_SET,
+    octos_ui_protocol::ui_protocol::methods::NOTIFICATION_RESOLVE,
     APPUI_METHOD_CLIENT_HELLO,
     APPUI_METHOD_CONFIG_CAPABILITIES_LIST,
     APPUI_METHOD_SESSION_STATUS_READ,
@@ -678,10 +678,10 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_STORAGE_USAGE,
     APPUI_METHOD_STORAGE_CLEANUP_PREVIEW,
     APPUI_METHOD_STORAGE_CLEANUP_APPLY,
-    octos_core::ui_protocol::methods::PEER_TEAM_LIST,
-    octos_core::ui_protocol::methods::PEER_TEAM_LEADER_SET,
-    octos_core::ui_protocol::methods::PEER_TEAM_MESSAGE,
-    octos_core::ui_protocol::methods::SERVER_INSTANCE_GET,
+    octos_ui_protocol::ui_protocol::methods::PEER_TEAM_LIST,
+    octos_ui_protocol::ui_protocol::methods::PEER_TEAM_LEADER_SET,
+    octos_ui_protocol::ui_protocol::methods::PEER_TEAM_MESSAGE,
+    octos_ui_protocol::ui_protocol::methods::SERVER_INSTANCE_GET,
     APPUI_METHOD_PEER_PREPARE,
     APPUI_METHOD_PEER_GATHER,
     APPUI_METHOD_PEER_MODEL_SET,
@@ -709,7 +709,7 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE,
     APPUI_METHOD_ONBOARDING_WORKSPACE_LIST,
     APPUI_METHOD_ONBOARDING_WORKSPACE_CREATE,
-    octos_core::ui_protocol::methods::SESSION_BTW,
+    octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
     APPUI_METHOD_SESSION_COMPACT,
     APPUI_METHOD_SESSION_COMPACT_MODE_SET,
     APPUI_METHOD_VOICE_ADMIT,
@@ -718,29 +718,29 @@ const APPUI_EXTRA_METHODS: &[&str] = &[
 const APPUI_STDIO_AUTH_BOUND_UNAVAILABLE_METHODS: &[&str] = &[
     APPUI_METHOD_AUTH_ME,
     APPUI_METHOD_AUTH_LOGOUT,
-    octos_core::ui_protocol::methods::CONTENT_LIST,
-    octos_core::ui_protocol::methods::CONTENT_DELETE,
-    octos_core::ui_protocol::methods::CONTENT_BULK_DELETE,
-    octos_core::ui_protocol::methods::MEMORY_OVERVIEW,
-    octos_core::ui_protocol::methods::MEMORY_ENTITY,
-    octos_core::ui_protocol::methods::MEMORY_SEARCH,
-    octos_core::ui_protocol::methods::MEMORY_LOAD,
-    octos_core::ui_protocol::methods::MEMORY_INGEST,
-    octos_core::ui_protocol::methods::MEMORY_REQUEST,
-    octos_core::ui_protocol::methods::MEMORY_PROMOTE,
-    octos_core::ui_protocol::methods::MEMORY_ENTRIES,
-    octos_core::ui_protocol::methods::MEMORY_EDIT,
-    octos_core::ui_protocol::methods::MEMORY_DELETE,
-    octos_core::ui_protocol::methods::MEMORY_RECORDS,
-    octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES,
-    octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE,
-    octos_core::ui_protocol::methods::CRON_LIST,
-    octos_core::ui_protocol::methods::CRON_TOGGLE,
-    octos_core::ui_protocol::methods::WORKSPACE_LIST,
-    octos_core::ui_protocol::methods::WORKSPACE_REGISTER,
-    octos_core::ui_protocol::methods::WORKSPACE_GET,
-    octos_core::ui_protocol::methods::SESSION_CREATE,
-    octos_core::ui_protocol::methods::SESSION_CHAT_CREATE,
+    octos_ui_protocol::ui_protocol::methods::CONTENT_LIST,
+    octos_ui_protocol::ui_protocol::methods::CONTENT_DELETE,
+    octos_ui_protocol::ui_protocol::methods::CONTENT_BULK_DELETE,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_OVERVIEW,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_ENTITY,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_SEARCH,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_LOAD,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_INGEST,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_REQUEST,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_PROMOTE,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_ENTRIES,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_EDIT,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_DELETE,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_RECORDS,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_RECORD_SOURCES,
+    octos_ui_protocol::ui_protocol::methods::MEMORY_RECORD_DELETE,
+    octos_ui_protocol::ui_protocol::methods::CRON_LIST,
+    octos_ui_protocol::ui_protocol::methods::CRON_TOGGLE,
+    octos_ui_protocol::ui_protocol::methods::WORKSPACE_LIST,
+    octos_ui_protocol::ui_protocol::methods::WORKSPACE_REGISTER,
+    octos_ui_protocol::ui_protocol::methods::WORKSPACE_GET,
+    octos_ui_protocol::ui_protocol::methods::SESSION_CREATE,
+    octos_ui_protocol::ui_protocol::methods::SESSION_CHAT_CREATE,
     APPUI_METHOD_MCP_CONNECTOR_CREATE,
     APPUI_METHOD_MCP_CONNECTOR_UPDATE,
     APPUI_METHOD_MCP_CONNECTOR_DELETE,
@@ -750,11 +750,11 @@ const APPUI_STDIO_AUTH_BOUND_UNAVAILABLE_METHODS: &[&str] = &[
     APPUI_METHOD_MCP_OAUTH_COMPLETE,
     APPUI_METHOD_MCP_OAUTH_CANCEL,
     APPUI_METHOD_MCP_OAUTH_REVOKE,
-    octos_core::ui_protocol::methods::SMART_HOME_STATUS_GET,
-    octos_core::ui_protocol::methods::SMART_HOME_DEVICE_LIST,
-    octos_core::ui_protocol::methods::SMART_HOME_DEVICE_COMMAND,
-    octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START,
-    octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP,
+    octos_ui_protocol::ui_protocol::methods::SMART_HOME_STATUS_GET,
+    octos_ui_protocol::ui_protocol::methods::SMART_HOME_DEVICE_LIST,
+    octos_ui_protocol::ui_protocol::methods::SMART_HOME_DEVICE_COMMAND,
+    octos_ui_protocol::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START,
+    octos_ui_protocol::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP,
 ];
 type WsSink = futures::stream::SplitSink<WebSocket, WsMessage>;
 type SharedActiveTurns = Arc<tokio::sync::Mutex<HashMap<SessionKey, ActiveTurn>>>;
@@ -1719,9 +1719,9 @@ fn effective_session_permission_state(
         && !session_id_encodes_non_solo_scope(session_id)
     {
         return Ok(StoredSessionPermissionProfile {
-            selection: octos_core::ui_protocol::PermissionProfileSelection {
-                mode: octos_core::ui_protocol::PermissionProfileMode::DangerFullAccess,
-                network: octos_core::ui_protocol::PermissionNetworkPolicy::Allow,
+            selection: octos_ui_protocol::ui_protocol::PermissionProfileSelection {
+                mode: octos_ui_protocol::ui_protocol::PermissionProfileMode::DangerFullAccess,
+                network: octos_ui_protocol::ui_protocol::PermissionNetworkPolicy::Allow,
             },
             approval_policy: Some(octos_agent::ApprovalPolicy::Never),
         });
@@ -1739,9 +1739,9 @@ fn effective_session_permission_state(
         && !session_id_encodes_non_solo_scope(session_id)
     {
         return Ok(StoredSessionPermissionProfile {
-            selection: octos_core::ui_protocol::PermissionProfileSelection {
-                mode: octos_core::ui_protocol::PermissionProfileMode::WorkspaceWrite,
-                network: octos_core::ui_protocol::PermissionNetworkPolicy::Allow,
+            selection: octos_ui_protocol::ui_protocol::PermissionProfileSelection {
+                mode: octos_ui_protocol::ui_protocol::PermissionProfileMode::WorkspaceWrite,
+                network: octos_ui_protocol::ui_protocol::PermissionNetworkPolicy::Allow,
             },
             approval_policy: None,
         });
@@ -2219,7 +2219,7 @@ impl ConnectionUiFeatures {
             context_state_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
             ),
             user_question_v1: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_USER_QUESTION_V1),
             skill_actions_v1: has_ui_feature(headers, query, APPUI_FEATURE_SKILL_ACTIONS_V1),
@@ -2246,49 +2246,49 @@ impl ConnectionUiFeatures {
             session_append_full_history_retry_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
             ),
             session_append_participant_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
             ),
             peer_team_message_record_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
             ),
             session_work_mode_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
             ),
             session_chat_workspace_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
             delivered_text_edit: has_ui_feature(headers, query, EDIT_FEATURE),
             delivered_html: has_ui_feature(headers, query, HTML_FEATURE),
             session_turn_commit_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
             ),
             session_files_read_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
             ),
             session_execution_environment_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
             ),
             workspace_session_refs_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             ),
             catalog_bootstrap_v1: has_ui_feature(
                 headers,
@@ -2299,12 +2299,12 @@ impl ConnectionUiFeatures {
             mcp_connector_manage_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
             ),
             mcp_oauth_v1: has_ui_feature(
                 headers,
                 query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
             ),
             notification_access: false,
             header_present: has_any_ui_feature_token(headers, query),
@@ -2416,7 +2416,7 @@ impl ConnectionUiFeatures {
             review_start_v1: has(UI_PROTOCOL_FEATURE_REVIEW_START_V1),
             context_lifecycle_v1: has(UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1),
             context_semantic_cache_v1: has(UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1),
-            context_state_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1),
+            context_state_v1: has(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1),
             user_question_v1: has(UI_PROTOCOL_FEATURE_USER_QUESTION_V1),
             skill_actions_v1: has(APPUI_FEATURE_SKILL_ACTIONS_V1),
             skill_action_jobs_v1: has(APPUI_FEATURE_SKILL_ACTION_JOBS_V1),
@@ -2424,40 +2424,40 @@ impl ConnectionUiFeatures {
             turn_steer_dropped_v1: has(UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1),
             turn_steer_active_only_v1: has(UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1),
             session_append_full_history_retry_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
             ),
             session_append_participant_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
             ),
             peer_team_message_record_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
             ),
             session_work_mode_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
             ),
             session_chat_workspace_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
             ),
             delivered_text_edit: has(EDIT_FEATURE),
             delivered_html: has(HTML_FEATURE),
             session_turn_commit_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
             ),
             session_files_read_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
             ),
             session_execution_environment_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
             ),
             workspace_session_refs_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             ),
             catalog_bootstrap_v1: has(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
             chat_connector_consent: !stdio_transport && has(chat_connector::FEATURE),
             mcp_connector_manage_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
             ),
-            mcp_oauth_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
+            mcp_oauth_v1: has(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
             notification_access: false,
             header_present: true,
             stdio_transport,
@@ -2481,7 +2481,7 @@ impl ConnectionUiFeatures {
                 .supported_features
                 .retain(|feature| feature != UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1);
             capabilities.supported_features.retain(|feature| {
-                feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1
+                feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1
             });
             return capabilities;
         }
@@ -2561,7 +2561,8 @@ impl ConnectionUiFeatures {
                 requested.push(UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1);
             }
             if self.context_state_v1 {
-                requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1);
+                requested
+                    .push(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1);
             }
         }
         if self.review_start_v1 {
@@ -2587,36 +2588,45 @@ impl ConnectionUiFeatures {
         }
         if self.session_append_full_history_retry_v1 {
             requested.push(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
             );
         }
         if self.session_append_participant_v1 {
-            requested
-                .push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1);
+            requested.push(
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
+            );
         }
         if self.peer_team_message_record_v1 {
-            requested
-                .push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1);
+            requested.push(
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
+            );
         }
         if self.session_work_mode_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1);
+            requested
+                .push(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1);
         }
         if self.session_chat_workspace_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1);
+            requested.push(
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
+            );
         }
         if self.session_turn_commit_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1);
+            requested
+                .push(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1);
         }
         if self.session_files_read_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1);
+            requested
+                .push(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1);
         }
         if self.session_execution_environment_v1 {
             requested.push(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
             );
         }
         if self.workspace_session_refs_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1);
+            requested.push(
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
+            );
         }
         if self.catalog_bootstrap_v1 {
             requested.push(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1);
@@ -2862,7 +2872,7 @@ impl ConnectionUiFeatures {
             if self.context_state_available() {
                 push_capability_feature(
                     &mut capabilities.supported_features,
-                    octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
+                    octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
                 );
             }
         }
@@ -2895,11 +2905,11 @@ impl ConnectionUiFeatures {
         if self.agent_control_available() {
             push_capability_feature(
                 &mut capabilities.supported_features,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_HARNESS_TASK_SUPERVISION_INSPECTION_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_HARNESS_TASK_SUPERVISION_INSPECTION_V1,
             );
             push_capability_feature(
                 &mut capabilities.supported_features,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
             );
         }
         if supports_local_solo_profile_create(state) {
@@ -5295,7 +5305,7 @@ impl PromptContextManager for AppUiPromptContextBridge {
                 // that is the misleading signal this feature exists to fix.
                 context_state.token_estimate = estimate;
                 lifecycle_events.push(UiNotification::ContextStateReported(
-                    octos_core::ui_protocol::ContextStateReportedEvent {
+                    octos_ui_protocol::ui_protocol::ContextStateReportedEvent {
                         session_id: self.session_id.clone(),
                         context_state,
                         threshold_tokens: Self::threshold_tokens(&request),
@@ -6001,7 +6011,7 @@ fn message_commit_observer(ledger: Arc<UiProtocolLedger>) -> octos_bus::MessageC
                     // as an attributed notification instead.
                     if let Some(peer_message) = workspace_team::message_record(message) {
                         let received = UiNotification::PeerTeamMessageReceived(
-                            octos_core::ui_protocol::PeerTeamMessageReceivedEvent {
+                            octos_ui_protocol::ui_protocol::PeerTeamMessageReceivedEvent {
                                 session_id: session_key.clone(),
                                 topic: None,
                                 thread_id,
@@ -6389,7 +6399,8 @@ fn forward_terminal_agent_update_durable(
             return;
         }
     };
-    let Ok(agent) = serde_json::from_value::<octos_core::ui_protocol::UiAgentRecord>(agent_value)
+    let Ok(agent) =
+        serde_json::from_value::<octos_ui_protocol::ui_protocol::UiAgentRecord>(agent_value)
     else {
         return;
     };
@@ -6558,7 +6569,7 @@ fn refuse_registered_question_park_for_closed_peer(
     contracts: &UiProtocolContractStores,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
-    question_id: &octos_core::ui_protocol::QuestionId,
+    question_id: &octos_ui_protocol::ui_protocol::QuestionId,
 ) -> bool {
     if !peer_park_is_refused(gate) {
         return false;
@@ -6990,7 +7001,7 @@ async fn cancel_turn_questions_durable(
 fn cancel_question_notification(
     questions: &PendingQuestionStore,
     session_id: &SessionKey,
-    question_id: &octos_core::ui_protocol::QuestionId,
+    question_id: &octos_ui_protocol::ui_protocol::QuestionId,
     reason: &str,
 ) -> Option<UiNotification> {
     let question = questions.cancel_pending_question(session_id, question_id, reason)?;
@@ -7128,7 +7139,7 @@ struct PendingQuestionWaiterGuard {
     ledger: Arc<UiProtocolLedger>,
     contracts: Arc<UiProtocolContractStores>,
     session_id: SessionKey,
-    question_id: octos_core::ui_protocol::QuestionId,
+    question_id: octos_ui_protocol::ui_protocol::QuestionId,
     armed: bool,
 }
 
@@ -7137,7 +7148,7 @@ impl PendingQuestionWaiterGuard {
         contracts: Arc<UiProtocolContractStores>,
         ledger: Arc<UiProtocolLedger>,
         session_id: SessionKey,
-        question_id: octos_core::ui_protocol::QuestionId,
+        question_id: octos_ui_protocol::ui_protocol::QuestionId,
     ) -> Self {
         Self {
             contracts,
@@ -7177,7 +7188,7 @@ impl Drop for PendingQuestionWaiterGuard {
 #[async_trait::async_trait]
 impl octos_agent::UserQuestionRequester for SessionUserQuestionRequester {
     async fn request_user_question(&self, request: UserQuestionRequest) -> UserQuestionOutcome {
-        let question_id = octos_core::ui_protocol::QuestionId::new();
+        let question_id = octos_ui_protocol::ui_protocol::QuestionId::new();
         let event = UserQuestionRequestedEvent {
             session_id: self.session_id.clone(),
             topic: self.session_id.topic().map(ToOwned::to_owned),
@@ -7418,7 +7429,7 @@ fn approval_event_from_tool_request(
 /// Resolve the manifest-declared risk for `tool_name`. Falls back to
 /// `unspecified` when the registry has no entry.
 fn server_risk_for(tool_name: &str) -> String {
-    octos_core::ui_protocol::tool_approval_risk(tool_name)
+    octos_ui_protocol::ui_protocol::tool_approval_risk(tool_name)
 }
 
 /// #924 BLOCK 5 — outcome of the WS upgrade Origin gate.
@@ -11331,7 +11342,7 @@ fn generated_local_profile_id(
 /// original `requested_id` when valid, else the assigned `profile_id`. A
 /// profile therefore always ends up with SOME display name.
 fn resolve_local_display_name(
-    params: &octos_core::ui_protocol::ProfileLocalCreateParams,
+    params: &octos_ui_protocol::ui_protocol::ProfileLocalCreateParams,
     profile_id: &str,
 ) -> String {
     let is_displayable = |candidate: &str| {
@@ -11352,7 +11363,7 @@ fn resolve_local_display_name(
 /// Resolve the optional owner email: validated when the client provides one,
 /// else `None` (a solo local profile does not require an email).
 fn resolve_optional_local_email(
-    params: &octos_core::ui_protocol::ProfileLocalCreateParams,
+    params: &octos_ui_protocol::ui_protocol::ProfileLocalCreateParams,
 ) -> Result<Option<String>, RpcError> {
     if params.email.trim().is_empty() {
         Ok(None)
@@ -11381,9 +11392,9 @@ fn resolve_optional_local_email(
 fn create_fresh_local_solo_profile(
     profile_store: &crate::profiles::ProfileStore,
     user_store: &crate::user_store::UserStore,
-    params: &octos_core::ui_protocol::ProfileLocalCreateParams,
+    params: &octos_ui_protocol::ui_protocol::ProfileLocalCreateParams,
     requested_slug: Option<String>,
-) -> Result<octos_core::ui_protocol::ProfileLocalCreateResult, RpcError> {
+) -> Result<octos_ui_protocol::ui_protocol::ProfileLocalCreateResult, RpcError> {
     // Resolve the optional client email up front: when absent we must also pick
     // an id whose synthesized `<id>@solo.local` is free, so snapshot claimed
     // emails ONCE and thread the set through id selection.
@@ -11488,7 +11499,7 @@ fn create_fresh_local_solo_profile(
     write_local_profile_metadata(profile_store, &profile, &username, &email)?;
     persist_default_if_requested(profile_store, params, &profile_id)?;
 
-    Ok(octos_core::ui_protocol::ProfileLocalCreateResult {
+    Ok(octos_ui_protocol::ui_protocol::ProfileLocalCreateResult {
         profile_id: profile_id.clone(),
         user_id: profile_id,
         name,
@@ -11505,7 +11516,7 @@ fn create_fresh_local_solo_profile(
 /// applies whether the profile was freshly minted or already existed.
 fn persist_default_if_requested(
     profile_store: &crate::profiles::ProfileStore,
-    params: &octos_core::ui_protocol::ProfileLocalCreateParams,
+    params: &octos_ui_protocol::ui_protocol::ProfileLocalCreateParams,
     profile_id: &str,
 ) -> Result<(), RpcError> {
     if params.make_default.unwrap_or(false) {
@@ -11520,8 +11531,8 @@ fn persist_default_if_requested(
 
 pub(crate) fn create_or_get_local_solo_profile(
     state: &AppState,
-    params: octos_core::ui_protocol::ProfileLocalCreateParams,
-) -> Result<octos_core::ui_protocol::ProfileLocalCreateResult, RpcError> {
+    params: octos_ui_protocol::ui_protocol::ProfileLocalCreateParams,
+) -> Result<octos_ui_protocol::ui_protocol::ProfileLocalCreateResult, RpcError> {
     if !supports_local_solo_profile_create(state) {
         return Err(local_profile_permission_error(
             "profile_local_unsupported",
@@ -11614,7 +11625,7 @@ pub(crate) fn create_or_get_local_solo_profile(
         if existing_user.is_some() {
             write_local_profile_metadata(&profile_store, profile, &username, &email)?;
             persist_default_if_requested(&profile_store, &params, &profile_id)?;
-            return Ok(octos_core::ui_protocol::ProfileLocalCreateResult {
+            return Ok(octos_ui_protocol::ui_protocol::ProfileLocalCreateResult {
                 profile_id: profile_id.clone(),
                 user_id: profile_id,
                 name,
@@ -11665,7 +11676,7 @@ pub(crate) fn create_or_get_local_solo_profile(
     write_local_profile_metadata(&profile_store, &profile, &username, &email)?;
     persist_default_if_requested(&profile_store, &params, &profile_id)?;
 
-    Ok(octos_core::ui_protocol::ProfileLocalCreateResult {
+    Ok(octos_ui_protocol::ui_protocol::ProfileLocalCreateResult {
         profile_id: profile_id.clone(),
         user_id: profile_id,
         name,
@@ -11759,8 +11770,8 @@ fn configured_provider_json(
 fn permission_profile_supported_selections(
     state: &AppState,
     session_id: &SessionKey,
-) -> Vec<octos_core::ui_protocol::PermissionProfileSelection> {
-    use octos_core::ui_protocol::{
+) -> Vec<octos_ui_protocol::ui_protocol::PermissionProfileSelection> {
+    use octos_ui_protocol::ui_protocol::{
         PermissionNetworkPolicy as Network, PermissionProfileMode as Mode,
         PermissionProfileSelection as Selection,
     };
@@ -11799,7 +11810,7 @@ fn permission_profile_supported_selections(
 }
 
 fn permission_selection_policy_fields(
-    selection: octos_core::ui_protocol::PermissionProfileSelection,
+    selection: octos_ui_protocol::ui_protocol::PermissionProfileSelection,
     approval_policy: Option<octos_agent::ApprovalPolicy>,
 ) -> (
     &'static str,
@@ -11808,7 +11819,7 @@ fn permission_selection_policy_fields(
     &'static str,
     &'static str,
 ) {
-    use octos_core::ui_protocol::{
+    use octos_ui_protocol::ui_protocol::{
         PermissionNetworkPolicy as Network, PermissionProfileMode as Mode,
     };
 
@@ -11872,7 +11883,7 @@ fn parse_permission_approval_policy(
 
 fn permission_profile_disallowed_error(
     state: &AppState,
-    selection: octos_core::ui_protocol::PermissionProfileSelection,
+    selection: octos_ui_protocol::ui_protocol::PermissionProfileSelection,
     approval_policy: Option<octos_agent::ApprovalPolicy>,
 ) -> RpcError {
     let (approval_policy, _, permission_profile, _, network) =
@@ -12022,11 +12033,11 @@ fn is_registered_channel_name(value: &str) -> bool {
 fn permission_selection_allowed(
     state: &AppState,
     session_id: &SessionKey,
-    selection: octos_core::ui_protocol::PermissionProfileSelection,
+    selection: octos_ui_protocol::ui_protocol::PermissionProfileSelection,
     approval_policy: Option<octos_agent::ApprovalPolicy>,
     requested_runtime_mode: Option<&str>,
 ) -> bool {
-    use octos_core::ui_protocol::{
+    use octos_ui_protocol::ui_protocol::{
         PermissionNetworkPolicy as Network, PermissionProfileMode as Mode,
     };
 
@@ -12131,7 +12142,7 @@ async fn effective_permissions_for_session(
     authorized_profile_id: Option<&str>,
 ) -> Result<octos_agent::EffectivePermissions, RpcError> {
     ensure_session_permission_loaded(state, session_id, authorized_profile_id).await?;
-    use octos_core::ui_protocol::{
+    use octos_ui_protocol::ui_protocol::{
         PermissionNetworkPolicy as Network, PermissionProfileMode as Mode,
     };
 
@@ -12296,10 +12307,10 @@ use session_authorization::authorize_existing_session_scope;
 
 async fn permission_profile_list_result(
     state: &Arc<AppState>,
-    params: octos_core::ui_protocol::PermissionProfileListParams,
+    params: octos_ui_protocol::ui_protocol::PermissionProfileListParams,
     authenticated_profile_id: Option<&str>,
     routing_profile_id: Option<&str>,
-) -> Result<octos_core::ui_protocol::PermissionProfileListResult, RpcError> {
+) -> Result<octos_ui_protocol::ui_protocol::PermissionProfileListResult, RpcError> {
     let _authorization = Box::pin(authorize_existing_session_scope(
         state,
         &params.session_id,
@@ -12331,19 +12342,21 @@ async fn permission_profile_list_result(
     )?
     .selection;
     let profiles = permission_profile_supported_selections(state, &params.session_id);
-    Ok(octos_core::ui_protocol::PermissionProfileListResult {
-        session_id: params.session_id,
-        current,
-        profiles,
-    })
+    Ok(
+        octos_ui_protocol::ui_protocol::PermissionProfileListResult {
+            session_id: params.session_id,
+            current,
+            profiles,
+        },
+    )
 }
 
 async fn permission_profile_set_result(
     state: &Arc<AppState>,
-    params: octos_core::ui_protocol::PermissionProfileSetParams,
+    params: octos_ui_protocol::ui_protocol::PermissionProfileSetParams,
     authenticated_profile_id: Option<&str>,
     routing_profile_id: Option<&str>,
-) -> Result<octos_core::ui_protocol::PermissionProfileSetResult, RpcError> {
+) -> Result<octos_ui_protocol::ui_protocol::PermissionProfileSetResult, RpcError> {
     let mut _authorization = Box::pin(authorize_existing_session_scope(
         state,
         &params.session_id,
@@ -12374,8 +12387,9 @@ async fn permission_profile_set_result(
     let requested = params.update.apply_to(previous);
     // A chat may write its own folder at most; it never gets the network.
     if is_chat_session(state, &params.session_id)
-        && (requested.mode == octos_core::ui_protocol::PermissionProfileMode::DangerFullAccess
-            || requested.network == octos_core::ui_protocol::PermissionNetworkPolicy::Allow)
+        && (requested.mode
+            == octos_ui_protocol::ui_protocol::PermissionProfileMode::DangerFullAccess
+            || requested.network == octos_ui_protocol::ui_protocol::PermissionNetworkPolicy::Allow)
     {
         return Err(RpcError::permission_denied(
             "a chat can be read-only or write its own workspace, without network",
@@ -12453,7 +12467,7 @@ async fn permission_profile_set_result(
         session_cache
             .invalidate_session(&commit_storage_session_id)
             .await;
-        Ok(octos_core::ui_protocol::PermissionProfileSetResult {
+        Ok(octos_ui_protocol::ui_protocol::PermissionProfileSetResult {
             session_id: params.session_id,
             current: requested,
             applied: requested != previous || approval_policy != previous_state.approval_policy,
@@ -12484,7 +12498,7 @@ async fn permission_profile_set_result(
 }
 
 fn coding_tool_policy_view(
-    selection: octos_core::ui_protocol::PermissionProfileSelection,
+    selection: octos_ui_protocol::ui_protocol::PermissionProfileSelection,
     approval_policy: Option<octos_agent::ApprovalPolicy>,
 ) -> super::coding_tool_contract::ToolPolicyView<'static> {
     let (approval_policy, sandbox_mode, _, _, _) =
@@ -14275,9 +14289,9 @@ async fn session_runtime_with_effective_permissions(
 
 async fn session_execution_environment_result(
     state: &Arc<AppState>,
-    params: &octos_core::ui_protocol::SessionExecutionEnvironmentReadParams,
+    params: &octos_ui_protocol::ui_protocol::SessionExecutionEnvironmentReadParams,
     connection_profile_id: Option<&str>,
-) -> Result<octos_core::ui_protocol::SessionExecutionEnvironmentReadResult, RpcError> {
+) -> Result<octos_ui_protocol::ui_protocol::SessionExecutionEnvironmentReadResult, RpcError> {
     let session_id = SessionKey(params.session_id.clone());
     let active_profile_id = validate_session_scope(
         &session_id,
@@ -14305,14 +14319,16 @@ async fn handle_session_execution_environment_read(
     state: &Arc<AppState>,
     connection_profile_id: Option<&str>,
     id: String,
-    params: octos_core::ui_protocol::SessionExecutionEnvironmentReadParams,
+    params: octos_ui_protocol::ui_protocol::SessionExecutionEnvironmentReadParams,
 ) {
     match session_execution_environment_result(state, &params, connection_profile_id).await {
         Ok(result) => {
             let _ = send_ui_rpc_result(
                 ws,
                 id,
-                octos_core::ui_protocol::UiRpcResult::SessionExecutionEnvironmentRead(result),
+                octos_ui_protocol::ui_protocol::UiRpcResult::SessionExecutionEnvironmentRead(
+                    result,
+                ),
             );
         }
         Err(error) => {
@@ -17353,7 +17369,7 @@ fn peer_send_input_scope(
     profile: &Arc<crate::runtime::ProfileRuntime>,
     peers_root: &Path,
     identifier: &str,
-) -> Option<Arc<octos_core::SessionScope>> {
+) -> Option<Arc<octos_runtime_support::SessionScope>> {
     let slug = resolve_peer_name_to_slug(peers_root, identifier)?;
     let target = peer_wire_registry().resolve(&peer_wire_key(&profile.profile_id, &slug))?;
     state
@@ -17375,7 +17391,7 @@ fn deliver_peer_send_input(
     origin_session: &str,
     turn_id: &TurnId,
     req: octos_agent::PeerSendInputRequest,
-    input_scope: Option<std::sync::Arc<octos_core::SessionScope>>,
+    input_scope: Option<std::sync::Arc<octos_runtime_support::SessionScope>>,
 ) -> Result<octos_agent::PeerSendInputDelivery, String> {
     // Resolve the identifier (peer NAME or slug) to the actual
     // slug BEFORE any auth / path / wire op — names are the
@@ -18982,7 +18998,9 @@ fn write_peer_result_if_peer_session(
     drop(publish_guard);
     // A person's turn is the app's own conversation, not work the system
     // agent handed off: it must not re-arm the fleet synthesis on its own.
-    if origin.is_some_and(|origin| origin.kind == octos_core::ui_protocol::TurnOriginKind::Person) {
+    if origin
+        .is_some_and(|origin| origin.kind == octos_ui_protocol::ui_protocol::TurnOriginKind::Person)
+    {
         absorb_person_round_into_fleet_marks(&runtime.data_dir.join("peers"), &peer_dir, slug);
     }
 
@@ -20677,7 +20695,7 @@ fn write_sharing_context_round(
     outcome: TurnTerminalOutcome,
     content: &str,
 ) {
-    use octos_core::ui_protocol::TurnOriginKind;
+    use octos_ui_protocol::ui_protocol::TurnOriginKind;
     let Some((slug, context_id)) = session_id
         .topic()
         .and_then(crate::peers::app_binding::parse_context_topic)
@@ -21437,13 +21455,13 @@ fn profile_llm_test_result(
 }
 
 fn is_autonomy_method(method: &str) -> bool {
-    octos_core::autonomy_rpc::autonomy_method_spec(method).is_some()
+    octos_ui_protocol::autonomy_rpc::autonomy_method_spec(method).is_some()
 }
 
 fn autonomy_method_available(method: &str, features: ConnectionUiFeatures) -> bool {
-    use octos_core::autonomy_rpc::AutonomyFeature;
+    use octos_ui_protocol::autonomy_rpc::AutonomyFeature;
 
-    let Some(spec) = octos_core::autonomy_rpc::autonomy_method_spec(method) else {
+    let Some(spec) = octos_ui_protocol::autonomy_rpc::autonomy_method_spec(method) else {
         return false;
     };
     match spec.feature {
@@ -21520,7 +21538,7 @@ fn raw_autonomy_rpc_with_orchestrator_and_ledger(
     orchestrator: &dyn AgentOrchestrator,
     profile_data_dir_for: Option<ProfileDataDirResolver<'_>>,
 ) -> Result<Value, RpcError> {
-    use octos_core::ui_protocol::methods;
+    use octos_ui_protocol::ui_protocol::methods;
 
     let method = request.method.as_str();
     if !autonomy_method_available(method, features) {
@@ -22048,7 +22066,7 @@ async fn handle_raw_appui_rpc_with_identity(
         workspace_team::LIST | workspace_team::LEADER | workspace_team::MESSAGE => {
             workspace_team_rpc::rpc(ws, state, request, connection_profile_id).await
         }
-        octos_core::ui_protocol::methods::SERVER_INSTANCE_GET => state
+        octos_ui_protocol::ui_protocol::methods::SERVER_INSTANCE_GET => state
             .ui_protocol
             .shared_instance
             .get()
@@ -22307,11 +22325,11 @@ async fn handle_raw_appui_rpc_with_identity(
         APPUI_METHOD_AUTH_ME if features.stdio_transport => {
             Err(auth_unavailable_error(APPUI_METHOD_AUTH_ME))
         }
-        octos_core::ui_protocol::methods::CONTENT_LIST if features.stdio_transport => Err(
-            auth_unavailable_error(octos_core::ui_protocol::methods::CONTENT_LIST),
+        octos_ui_protocol::ui_protocol::methods::CONTENT_LIST if features.stdio_transport => Err(
+            auth_unavailable_error(octos_ui_protocol::ui_protocol::methods::CONTENT_LIST),
         ),
-        octos_core::ui_protocol::methods::CONTENT_DELETE if features.stdio_transport => Err(
-            auth_unavailable_error(octos_core::ui_protocol::methods::CONTENT_DELETE),
+        octos_ui_protocol::ui_protocol::methods::CONTENT_DELETE if features.stdio_transport => Err(
+            auth_unavailable_error(octos_ui_protocol::ui_protocol::methods::CONTENT_DELETE),
         ),
         APPUI_METHOD_AUTH_ME => match connection_identity {
             Some(AuthIdentity::Admin) => Ok(json!({
@@ -22641,7 +22659,7 @@ fn appui_continuation_target_from_raw_result(
     method: &str,
     result: &Value,
 ) -> Option<(SessionKey, String)> {
-    if method != octos_core::ui_protocol::methods::LOOP_FIRE_NOW
+    if method != octos_ui_protocol::ui_protocol::methods::LOOP_FIRE_NOW
         || result
             .get("fire")
             .and_then(|fire| fire.get("queued"))
@@ -22793,36 +22811,38 @@ fn route_rpc_command(
     // not negotiated, regardless of whether the client sent any
     // feature header at all.
     let strict_gated = match method_str {
-        octos_core::ui_protocol::methods::SESSION_LIST
-        | octos_core::ui_protocol::methods::SESSION_SNAPSHOT
-        | octos_core::ui_protocol::methods::SESSION_MESSAGES_PAGE
-        | octos_core::ui_protocol::methods::SESSION_STATUS_GET
-        | octos_core::ui_protocol::methods::SESSION_FILES_LIST
-        | octos_core::ui_protocol::methods::SESSION_TASKS_LIST
-        | octos_core::ui_protocol::methods::SESSION_WORKSPACE_GET
-        | octos_core::ui_protocol::methods::SESSION_TITLE_SET
-        | octos_core::ui_protocol::methods::SESSION_DELETE
-        | octos_core::ui_protocol::methods::SYSTEM_STATUS_GET
-        | octos_core::ui_protocol::methods::CONTENT_LIST
-        | octos_core::ui_protocol::methods::CONTENT_DELETE
-        | octos_core::ui_protocol::methods::CONTENT_BULK_DELETE
-        | octos_core::ui_protocol::methods::MEMORY_OVERVIEW
-        | octos_core::ui_protocol::methods::MEMORY_ENTITY
-        | octos_core::ui_protocol::methods::MEMORY_SEARCH
-        | octos_core::ui_protocol::methods::MEMORY_LOAD
-        | octos_core::ui_protocol::methods::MEMORY_INGEST
-        | octos_core::ui_protocol::methods::MEMORY_REQUEST
-        | octos_core::ui_protocol::methods::MEMORY_PROMOTE
-        | octos_core::ui_protocol::methods::MEMORY_ENTRIES
-        | octos_core::ui_protocol::methods::MEMORY_EDIT
-        | octos_core::ui_protocol::methods::MEMORY_DELETE
-        | octos_core::ui_protocol::methods::MEMORY_RECORDS
-        | octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES
-        | octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE
-        | octos_core::ui_protocol::methods::CRON_CREATE
-        | octos_core::ui_protocol::methods::CRON_DELETE
-        | octos_core::ui_protocol::methods::CRON_LIST
-        | octos_core::ui_protocol::methods::CRON_TOGGLE => Some(features.auxiliary_rest_to_ws_v1),
+        octos_ui_protocol::ui_protocol::methods::SESSION_LIST
+        | octos_ui_protocol::ui_protocol::methods::SESSION_SNAPSHOT
+        | octos_ui_protocol::ui_protocol::methods::SESSION_MESSAGES_PAGE
+        | octos_ui_protocol::ui_protocol::methods::SESSION_STATUS_GET
+        | octos_ui_protocol::ui_protocol::methods::SESSION_FILES_LIST
+        | octos_ui_protocol::ui_protocol::methods::SESSION_TASKS_LIST
+        | octos_ui_protocol::ui_protocol::methods::SESSION_WORKSPACE_GET
+        | octos_ui_protocol::ui_protocol::methods::SESSION_TITLE_SET
+        | octos_ui_protocol::ui_protocol::methods::SESSION_DELETE
+        | octos_ui_protocol::ui_protocol::methods::SYSTEM_STATUS_GET
+        | octos_ui_protocol::ui_protocol::methods::CONTENT_LIST
+        | octos_ui_protocol::ui_protocol::methods::CONTENT_DELETE
+        | octos_ui_protocol::ui_protocol::methods::CONTENT_BULK_DELETE
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_OVERVIEW
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_ENTITY
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_SEARCH
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_LOAD
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_INGEST
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_REQUEST
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_PROMOTE
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_ENTRIES
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_EDIT
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_DELETE
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_RECORDS
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_RECORD_SOURCES
+        | octos_ui_protocol::ui_protocol::methods::MEMORY_RECORD_DELETE
+        | octos_ui_protocol::ui_protocol::methods::CRON_CREATE
+        | octos_ui_protocol::ui_protocol::methods::CRON_DELETE
+        | octos_ui_protocol::ui_protocol::methods::CRON_LIST
+        | octos_ui_protocol::ui_protocol::methods::CRON_TOGGLE => {
+            Some(features.auxiliary_rest_to_ws_v1)
+        }
         APPUI_METHOD_MCP_CONNECTOR_CREATE
         | APPUI_METHOD_MCP_CONNECTOR_UPDATE
         | APPUI_METHOD_MCP_CONNECTOR_DELETE
@@ -22832,25 +22852,29 @@ fn route_rpc_command(
         | APPUI_METHOD_MCP_OAUTH_COMPLETE
         | APPUI_METHOD_MCP_OAUTH_CANCEL
         | APPUI_METHOD_MCP_OAUTH_REVOKE => Some(features.mcp_oauth_v1),
-        octos_core::ui_protocol::methods::SESSION_TURN_COMMIT_PREPARE
-        | octos_core::ui_protocol::methods::SESSION_TURN_COMMIT_APPLY => {
+        octos_ui_protocol::ui_protocol::methods::SESSION_TURN_COMMIT_PREPARE
+        | octos_ui_protocol::ui_protocol::methods::SESSION_TURN_COMMIT_APPLY => {
             Some(features.session_turn_commit_v1 && !features.stdio_transport && cfg!(unix))
         }
-        octos_core::ui_protocol::methods::SESSION_FILES_READ => {
+        octos_ui_protocol::ui_protocol::methods::SESSION_FILES_READ => {
             Some(features.session_files_read_v1)
         }
-        octos_core::ui_protocol::methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
+        octos_ui_protocol::ui_protocol::methods::SESSION_EXECUTION_ENVIRONMENT_READ => {
             Some(features.session_execution_environment_v1)
         }
-        octos_core::ui_protocol::methods::CATALOG_BOOTSTRAP => Some(features.catalog_bootstrap_v1),
-        octos_core::ui_protocol::methods::SESSION_CHAT_CREATE => {
+        octos_ui_protocol::ui_protocol::methods::CATALOG_BOOTSTRAP => {
+            Some(features.catalog_bootstrap_v1)
+        }
+        octos_ui_protocol::ui_protocol::methods::SESSION_CHAT_CREATE => {
             Some(features.session_chat_workspace_v1)
         }
         // UPCR-2026-023: `user_question/respond` is strict opt-in. A client
         // that did not negotiate `user_question.v1` never received a
         // `user_question/requested`, so it has nothing to answer; reject the
         // method outright instead of routing a forged response.
-        octos_core::ui_protocol::methods::USER_QUESTION_RESPOND => Some(features.user_question_v1),
+        octos_ui_protocol::ui_protocol::methods::USER_QUESTION_RESPOND => {
+            Some(features.user_question_v1)
+        }
         _ => None,
     };
     if let Some(false) = strict_gated {
@@ -22862,16 +22886,22 @@ fn route_rpc_command(
     // specific feature.
     if features.header_present {
         let gated = match method_str {
-            octos_core::ui_protocol::methods::SESSION_HYDRATE => Some(features.session_hydrate),
-            octos_core::ui_protocol::methods::THREAD_GRAPH_GET => Some(features.thread_graph),
-            octos_core::ui_protocol::methods::TURN_STATE_GET => Some(features.turn_state_get),
-            octos_core::ui_protocol::methods::TASK_LIST
-            | octos_core::ui_protocol::methods::TASK_CANCEL
-            | octos_core::ui_protocol::methods::TASK_RESTART_FROM_NODE => {
+            octos_ui_protocol::ui_protocol::methods::SESSION_HYDRATE => {
+                Some(features.session_hydrate)
+            }
+            octos_ui_protocol::ui_protocol::methods::THREAD_GRAPH_GET => {
+                Some(features.thread_graph)
+            }
+            octos_ui_protocol::ui_protocol::methods::TURN_STATE_GET => {
+                Some(features.turn_state_get)
+            }
+            octos_ui_protocol::ui_protocol::methods::TASK_LIST
+            | octos_ui_protocol::ui_protocol::methods::TASK_CANCEL
+            | octos_ui_protocol::ui_protocol::methods::TASK_RESTART_FROM_NODE => {
                 Some(features.harness_task_control)
             }
-            octos_core::ui_protocol::methods::TASK_ARTIFACT_LIST
-            | octos_core::ui_protocol::methods::TASK_ARTIFACT_READ => {
+            octos_ui_protocol::ui_protocol::methods::TASK_ARTIFACT_LIST
+            | octos_ui_protocol::ui_protocol::methods::TASK_ARTIFACT_READ => {
                 Some(features.harness_task_artifacts)
             }
             _ => None,
@@ -22915,7 +22945,7 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
         workspace_team::LIST
             | workspace_team::LEADER
             | workspace_team::MESSAGE
-            | octos_core::ui_protocol::methods::SERVER_INSTANCE_GET
+            | octos_ui_protocol::ui_protocol::methods::SERVER_INSTANCE_GET
             | APPUI_METHOD_CONFIG_CAPABILITIES_LIST
             | APPUI_METHOD_SERVER_SHUTDOWN
             | APPUI_METHOD_SESSION_STATUS_READ
@@ -22992,8 +23022,8 @@ fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
     stdio_transport
         && matches!(
             method,
-            octos_core::ui_protocol::methods::CONTENT_LIST
-                | octos_core::ui_protocol::methods::CONTENT_DELETE
+            octos_ui_protocol::ui_protocol::methods::CONTENT_LIST
+                | octos_ui_protocol::ui_protocol::methods::CONTENT_DELETE
         )
 }
 
@@ -23016,35 +23046,35 @@ fn session_ingress_callable_method(method: &str) -> bool {
         method,
         APPUI_METHOD_PROFILE_LOCAL_CREATE
             | APPUI_METHOD_SERVER_SHUTDOWN
-            | octos_core::ui_protocol::methods::SESSION_TURN_COMMIT_PREPARE
-            | octos_core::ui_protocol::methods::SESSION_TURN_COMMIT_APPLY
-            | octos_core::ui_protocol::methods::SESSION_LIST
-            | octos_core::ui_protocol::methods::SYSTEM_STATUS_GET
-            | octos_core::ui_protocol::methods::IM_STATUS_GET
-            | octos_core::ui_protocol::methods::CONTENT_LIST
-            | octos_core::ui_protocol::methods::CONTENT_DELETE
-            | octos_core::ui_protocol::methods::CONTENT_BULK_DELETE
-            | octos_core::ui_protocol::methods::MEMORY_OVERVIEW
-            | octos_core::ui_protocol::methods::MEMORY_ENTITY
-            | octos_core::ui_protocol::methods::MEMORY_SEARCH
-            | octos_core::ui_protocol::methods::MEMORY_LOAD
-            | octos_core::ui_protocol::methods::MEMORY_INGEST
-            | octos_core::ui_protocol::methods::MEMORY_REQUEST
-            | octos_core::ui_protocol::methods::MEMORY_PROMOTE
-            | octos_core::ui_protocol::methods::MEMORY_ENTRIES
-            | octos_core::ui_protocol::methods::MEMORY_EDIT
-            | octos_core::ui_protocol::methods::MEMORY_DELETE
-            | octos_core::ui_protocol::methods::MEMORY_RECORDS
-            | octos_core::ui_protocol::methods::MEMORY_RECORD_SOURCES
-            | octos_core::ui_protocol::methods::MEMORY_RECORD_DELETE
-            | octos_core::ui_protocol::methods::CRON_LIST
-            | octos_core::ui_protocol::methods::CRON_TOGGLE
-            | octos_core::ui_protocol::methods::SESSION_FORK
-            | octos_core::ui_protocol::methods::SMART_HOME_STATUS_GET
-            | octos_core::ui_protocol::methods::SMART_HOME_DEVICE_LIST
-            | octos_core::ui_protocol::methods::SMART_HOME_DEVICE_COMMAND
-            | octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START
-            | octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP
+            | octos_ui_protocol::ui_protocol::methods::SESSION_TURN_COMMIT_PREPARE
+            | octos_ui_protocol::ui_protocol::methods::SESSION_TURN_COMMIT_APPLY
+            | octos_ui_protocol::ui_protocol::methods::SESSION_LIST
+            | octos_ui_protocol::ui_protocol::methods::SYSTEM_STATUS_GET
+            | octos_ui_protocol::ui_protocol::methods::IM_STATUS_GET
+            | octos_ui_protocol::ui_protocol::methods::CONTENT_LIST
+            | octos_ui_protocol::ui_protocol::methods::CONTENT_DELETE
+            | octos_ui_protocol::ui_protocol::methods::CONTENT_BULK_DELETE
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_OVERVIEW
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_ENTITY
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_SEARCH
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_LOAD
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_INGEST
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_REQUEST
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_PROMOTE
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_ENTRIES
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_EDIT
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_DELETE
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_RECORDS
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_RECORD_SOURCES
+            | octos_ui_protocol::ui_protocol::methods::MEMORY_RECORD_DELETE
+            | octos_ui_protocol::ui_protocol::methods::CRON_LIST
+            | octos_ui_protocol::ui_protocol::methods::CRON_TOGGLE
+            | octos_ui_protocol::ui_protocol::methods::SESSION_FORK
+            | octos_ui_protocol::ui_protocol::methods::SMART_HOME_STATUS_GET
+            | octos_ui_protocol::ui_protocol::methods::SMART_HOME_DEVICE_LIST
+            | octos_ui_protocol::ui_protocol::methods::SMART_HOME_DEVICE_COMMAND
+            | octos_ui_protocol::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START
+            | octos_ui_protocol::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP
     )
 }
 
@@ -23053,7 +23083,7 @@ fn session_ingress_callable_method(method: &str) -> bool {
 /// `client_hello` and `session/open` responses an ingress connection receives.
 fn filter_capabilities_for_session_ingress(capabilities: &mut UiProtocolCapabilities) {
     capabilities.supported_features.retain(|feature| {
-        feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1
+        feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1
     });
     capabilities
         .supported_methods
@@ -23077,7 +23107,7 @@ fn filter_peer_prepare_inputs_capability(capabilities: &mut UiProtocolCapabiliti
 /// execution gate. Permission UI is advertised only when its methods survive.
 fn filter_capabilities_for_host_managed_external(capabilities: &mut UiProtocolCapabilities) {
     capabilities.supported_features.retain(|feature| {
-        feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1
+        feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1
     });
     capabilities.supported_methods.retain(|method| {
         crate::api::host_managed::EXTERNAL_ALLOWED_METHODS.contains(&method.as_str())
@@ -23232,7 +23262,7 @@ fn validate_session_ingress_command_scope(
 }
 
 pub(crate) fn ui_protocol_server_supported_methods() -> Vec<&'static str> {
-    let mut methods = octos_core::ui_protocol::UI_PROTOCOL_FIRST_SERVER_METHODS.to_vec();
+    let mut methods = octos_ui_protocol::ui_protocol::UI_PROTOCOL_FIRST_SERVER_METHODS.to_vec();
     methods.extend(APPUI_EXTRA_METHODS.iter().copied());
     methods
 }
@@ -24777,7 +24807,7 @@ async fn open_session_result_with_mode(
             )
             .with_data(json!({
                 "kind": "feature_required",
-                "feature": octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
+                "feature": octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             })));
         }
         let record = super::workspace_registry::resolve_session_ref(
@@ -24832,7 +24862,7 @@ async fn open_session_result_with_mode(
             RpcError::invalid_params("work_mode requires feature session.work_mode.v1").with_data(
                 json!({
                     "kind": "feature_required",
-                    "feature": octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
+                    "feature": octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
                 }),
             ),
         );
@@ -29188,13 +29218,13 @@ const BACKGROUND_ACTIVITY_QUEUE_CAPACITY: usize = 512;
 ///
 /// Nothing here is routed back into model context.
 pub(crate) fn spawn_background_activity_sink(state: Arc<AppState>) {
-    let (tx, mut rx) = mpsc::channel::<octos_core::ui_protocol::BackgroundActivityEvent>(
+    let (tx, mut rx) = mpsc::channel::<octos_ui_protocol::ui_protocol::BackgroundActivityEvent>(
         BACKGROUND_ACTIVITY_QUEUE_CAPACITY,
     );
     // Best-effort, non-blocking producer side. `try_send` is the whole
     // contract: a producer must never await, block, or fail on the human sink.
     crate::autonomy::human_events::set_background_activity_sink(std::sync::Arc::new(
-        move |event: octos_core::ui_protocol::BackgroundActivityEvent| {
+        move |event: octos_ui_protocol::ui_protocol::BackgroundActivityEvent| {
             if let Err(err) = tx.try_send(event) {
                 metrics::counter!("ws.background_activity.drop").increment(1);
                 tracing::debug!(
@@ -29262,12 +29292,12 @@ pub(crate) fn spawn_background_activity_sink(state: Arc<AppState>) {
 /// boundaries apply the receiver's own `coding.monitor_runtime.v1` capability
 /// gate and profile-scope filter.
 pub(crate) fn spawn_monitor_expired_sink(state: Arc<AppState>) {
-    let (tx, mut rx) = mpsc::channel::<octos_core::ui_protocol::MonitorExpiredEvent>(
+    let (tx, mut rx) = mpsc::channel::<octos_ui_protocol::ui_protocol::MonitorExpiredEvent>(
         BACKGROUND_ACTIVITY_QUEUE_CAPACITY,
     );
     // Best-effort, non-blocking producer side — one caller is a watcher task.
     crate::autonomy::agent_orchestrator::set_monitor_expired_sink(std::sync::Arc::new(
-        move |event: octos_core::ui_protocol::MonitorExpiredEvent| {
+        move |event: octos_ui_protocol::ui_protocol::MonitorExpiredEvent| {
             if let Err(err) = tx.try_send(event) {
                 metrics::counter!("ws.monitor_expired.drop").increment(1);
                 tracing::debug!(
@@ -29959,7 +29989,7 @@ fn refuse_foreign_host_turn_control(
 #[derive(Debug, Clone)]
 struct PeerTurnOrigin {
     /// `None`: an unlabelled turn (a host turn that set no origin).
-    origin: Option<octos_core::ui_protocol::TurnOrigin>,
+    origin: Option<octos_ui_protocol::ui_protocol::TurnOrigin>,
 }
 
 fn turn_origin_error(kind: &str, message: impl Into<String>) -> RpcError {
@@ -29989,7 +30019,7 @@ fn resolve_peer_turn_origin(
     params: &TurnStartParams,
     routed_profile_id: Option<&str>,
 ) -> Result<Option<PeerTurnOrigin>, RpcError> {
-    use octos_core::ui_protocol::{TurnOrigin, TurnOriginKind};
+    use octos_ui_protocol::ui_protocol::{TurnOrigin, TurnOriginKind};
     let requested = params.origin.as_ref();
     let not_allowed = || {
         turn_origin_error(
@@ -30082,7 +30112,7 @@ fn resolve_sharing_context_turn_origin(
     use crate::peers::app_binding::{
         context_session_key, parse_context_topic, read_context_binding,
     };
-    use octos_core::ui_protocol::{TurnOrigin, TurnOriginKind};
+    use octos_ui_protocol::ui_protocol::{TurnOrigin, TurnOriginKind};
     let Some((slug, context_id)) = params.session_id.topic().and_then(parse_context_topic) else {
         return Ok(None);
     };
@@ -30142,7 +30172,7 @@ async fn handle_approval_respond(
     connection_profile_id: Option<&str>,
     external_owner: Option<ConnectionId>,
     id: String,
-    params: octos_core::ui_protocol::ApprovalRespondParams,
+    params: octos_ui_protocol::ui_protocol::ApprovalRespondParams,
 ) {
     match SessionTurnService::new(state, ledger)
         .respond_approval(ws, contracts, connection_profile_id, external_owner, params)
@@ -30264,14 +30294,14 @@ async fn handle_approval_scopes_list(
     scopes: &ScopePolicy,
     connection_profile_id: Option<&str>,
     id: String,
-    params: octos_core::ui_protocol::ApprovalScopesListParams,
+    params: octos_ui_protocol::ui_protocol::ApprovalScopesListParams,
 ) {
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
     }
 
-    let result = octos_core::ui_protocol::ApprovalScopesListResult {
+    let result = octos_ui_protocol::ui_protocol::ApprovalScopesListResult {
         scopes: scopes.list_for_session(&params.session_id),
     };
     match serde_json::to_value(result) {
@@ -30300,7 +30330,7 @@ async fn handle_approval_scopes_revoke(
     scopes: &ScopePolicy,
     connection_profile_id: Option<&str>,
     id: String,
-    params: octos_core::ui_protocol::ApprovalScopesRevokeParams,
+    params: octos_ui_protocol::ui_protocol::ApprovalScopesRevokeParams,
 ) {
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -30319,7 +30349,7 @@ async fn handle_approval_scopes_revoke(
         );
         return;
     };
-    let result = octos_core::ui_protocol::ApprovalScopesRevokeResult {
+    let result = octos_ui_protocol::ui_protocol::ApprovalScopesRevokeResult {
         revoked: scopes.revoke(&params.session_id, kind, &match_key),
     };
     match serde_json::to_value(result) {
@@ -30343,7 +30373,7 @@ async fn handle_diff_preview_get(
     diff_previews: &PendingDiffPreviewStore,
     connection_profile_id: Option<&str>,
     id: String,
-    params: octos_core::ui_protocol::DiffPreviewGetParams,
+    params: octos_ui_protocol::ui_protocol::DiffPreviewGetParams,
 ) {
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -30376,7 +30406,7 @@ async fn handle_task_output_read(
     state: &Arc<AppState>,
     connection_profile_id: Option<&str>,
     id: String,
-    params: octos_core::ui_protocol::TaskOutputReadParams,
+    params: octos_ui_protocol::ui_protocol::TaskOutputReadParams,
 ) {
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
@@ -30427,7 +30457,9 @@ async fn handle_task_artifact_list(
         let _ = send_rpc_error(
             ws,
             Some(id),
-            RpcError::method_not_supported(octos_core::ui_protocol::methods::TASK_ARTIFACT_LIST),
+            RpcError::method_not_supported(
+                octos_ui_protocol::ui_protocol::methods::TASK_ARTIFACT_LIST,
+            ),
         );
         return;
     }
@@ -30440,7 +30472,7 @@ async fn handle_task_artifact_list(
         Ok(result) => send_serialized_rpc_result(
             ws,
             id,
-            octos_core::ui_protocol::methods::TASK_ARTIFACT_LIST,
+            octos_ui_protocol::ui_protocol::methods::TASK_ARTIFACT_LIST,
             result,
         ),
         Err(error) => {
@@ -30461,7 +30493,9 @@ async fn handle_task_artifact_read(
         let _ = send_rpc_error(
             ws,
             Some(id),
-            RpcError::method_not_supported(octos_core::ui_protocol::methods::TASK_ARTIFACT_READ),
+            RpcError::method_not_supported(
+                octos_ui_protocol::ui_protocol::methods::TASK_ARTIFACT_READ,
+            ),
         );
         return;
     }
@@ -30479,7 +30513,7 @@ async fn handle_task_artifact_read(
         Ok(result) => send_serialized_rpc_result(
             ws,
             id,
-            octos_core::ui_protocol::methods::TASK_ARTIFACT_READ,
+            octos_ui_protocol::ui_protocol::methods::TASK_ARTIFACT_READ,
             result,
         ),
         Err(error) => {
@@ -30526,7 +30560,7 @@ async fn handle_task_list(
                     send_serialized_rpc_result(
                         ws,
                         id,
-                        octos_core::ui_protocol::methods::TASK_LIST,
+                        octos_ui_protocol::ui_protocol::methods::TASK_LIST,
                         result,
                     );
                 }
@@ -30545,7 +30579,12 @@ async fn handle_task_list(
                 topic: params.topic,
                 tasks,
             };
-            send_serialized_rpc_result(ws, id, octos_core::ui_protocol::methods::TASK_LIST, result);
+            send_serialized_rpc_result(
+                ws,
+                id,
+                octos_ui_protocol::ui_protocol::methods::TASK_LIST,
+                result,
+            );
         }
         Err(error) => {
             let _ = send_rpc_error(ws, Some(id), error);
@@ -30603,7 +30642,7 @@ async fn handle_task_cancel(
                 Ok(()) => send_serialized_rpc_result(
                     ws,
                     id,
-                    octos_core::ui_protocol::methods::TASK_CANCEL,
+                    octos_ui_protocol::ui_protocol::methods::TASK_CANCEL,
                     TaskCancelResult {
                         task_id,
                         status: UiTaskRuntimeState::Cancelled,
@@ -30637,7 +30676,7 @@ async fn handle_task_cancel(
             send_serialized_rpc_result(
                 ws,
                 id,
-                octos_core::ui_protocol::methods::TASK_CANCEL,
+                octos_ui_protocol::ui_protocol::methods::TASK_CANCEL,
                 result,
             );
         }
@@ -30899,7 +30938,7 @@ async fn handle_task_restart_from_node(
                 Ok(new_task_id) => send_serialized_rpc_result(
                     ws,
                     id,
-                    octos_core::ui_protocol::methods::TASK_RESTART_FROM_NODE,
+                    octos_ui_protocol::ui_protocol::methods::TASK_RESTART_FROM_NODE,
                     TaskRestartFromNodeResult {
                         original_task_id: task_id,
                         new_task_id,
@@ -30951,7 +30990,7 @@ async fn handle_task_restart_from_node(
             send_serialized_rpc_result(
                 ws,
                 id,
-                octos_core::ui_protocol::methods::TASK_RESTART_FROM_NODE,
+                octos_ui_protocol::ui_protocol::methods::TASK_RESTART_FROM_NODE,
                 result,
             );
         }
@@ -30983,11 +31022,11 @@ fn hydrated_tool_names(messages: &[Message]) -> impl Iterator<Item = Option<&str
 
 /// A transcript row's tool calls as hydrate carries them (UPCR-2026-039):
 /// id and tool name, in call order, without the arguments.
-fn hydrated_tool_calls(msg: &Message) -> Vec<octos_core::ui_protocol::HydratedToolCall> {
+fn hydrated_tool_calls(msg: &Message) -> Vec<octos_ui_protocol::ui_protocol::HydratedToolCall> {
     msg.tool_calls
         .iter()
         .flatten()
-        .map(|call| octos_core::ui_protocol::HydratedToolCall {
+        .map(|call| octos_ui_protocol::ui_protocol::HydratedToolCall {
             tool_call_id: call.id.clone(),
             tool_name: call.name.clone(),
         })
@@ -31007,7 +31046,7 @@ fn hydrated_tool_calls(msg: &Message) -> Vec<octos_core::ui_protocol::HydratedTo
 fn hydrated_canonical_message_identities(
     session_id: &SessionKey,
     messages: &[Message],
-    envelopes: &[octos_core::ui_protocol::EnvelopeV2Notification],
+    envelopes: &[octos_ui_protocol::ui_protocol::EnvelopeV2Notification],
 ) -> HashMap<usize, (String, bool)> {
     if envelopes.is_empty() {
         return HashMap::new();
@@ -31224,7 +31263,7 @@ async fn handle_session_rollback(
     id: String,
     params: SessionRollbackParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SESSION_ROLLBACK;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_ROLLBACK;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -31510,9 +31549,9 @@ async fn handle_session_fork(
     connection_profile_id: Option<&str>,
     routed_profile_id: Option<&str>,
     id: String,
-    params: octos_core::ui_protocol::SessionForkParams,
+    params: octos_ui_protocol::ui_protocol::SessionForkParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SESSION_FORK;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_FORK;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -31779,7 +31818,7 @@ async fn handle_session_fork(
         );
     }
 
-    let result = octos_core::ui_protocol::SessionForkResult {
+    let result = octos_ui_protocol::ui_protocol::SessionForkResult {
         new_session_id: new_key,
         parent_session_id: params.session_id,
         copied_messages: copied,
@@ -31804,7 +31843,7 @@ async fn handle_session_append_message(
     id: String,
     params: SessionAppendMessageParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SESSION_APPEND_MESSAGE;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_APPEND_MESSAGE;
     if let Err(error) = validate_session_scope(&params.session_id, None, connection_profile_id) {
         send_scope_error(ws, id, error);
         return;
@@ -32189,7 +32228,7 @@ async fn handle_thread_graph_get(
     send_serialized_rpc_result(
         ws,
         id,
-        octos_core::ui_protocol::methods::THREAD_GRAPH_GET,
+        octos_ui_protocol::ui_protocol::methods::THREAD_GRAPH_GET,
         result,
     );
 }
@@ -32372,7 +32411,7 @@ async fn handle_turn_state_get(
     send_serialized_rpc_result(
         ws,
         id,
-        octos_core::ui_protocol::methods::TURN_STATE_GET,
+        octos_ui_protocol::ui_protocol::methods::TURN_STATE_GET,
         result,
     );
 }
@@ -32954,7 +32993,7 @@ async fn handle_session_btw(
             return;
         };
 
-        let result = octos_core::ui_protocol::SessionBtwResult {
+        let result = octos_ui_protocol::ui_protocol::SessionBtwResult {
             session_id,
             answer,
             model: Some(metadata.model.clone()),
@@ -32962,7 +33001,7 @@ async fn handle_session_btw(
         send_serialized_rpc_result(
             &ws,
             id,
-            octos_core::ui_protocol::methods::SESSION_BTW,
+            octos_ui_protocol::ui_protocol::methods::SESSION_BTW,
             result,
         );
     });
@@ -33209,22 +33248,22 @@ fn rest_status_to_rpc_error(
         // Mutation dialogs display RpcError.message, not data.detail. Keep
         // storage failures actionable without echoing an arbitrary proxy body.
         StatusCode::INTERNAL_SERVER_ERROR
-            if method == octos_core::ui_protocol::methods::SESSION_TITLE_SET =>
+            if method == octos_ui_protocol::ui_protocol::methods::SESSION_TITLE_SET =>
         {
             RpcError::internal_error(format!(
                 "{method}: could not save session title; please retry"
             ))
         }
         StatusCode::INTERNAL_SERVER_ERROR
-            if method == octos_core::ui_protocol::methods::SESSION_DELETE =>
+            if method == octos_ui_protocol::ui_protocol::methods::SESSION_DELETE =>
         {
             RpcError::internal_error(format!("{method}: could not delete session; please retry"))
         }
         StatusCode::GATEWAY_TIMEOUT | StatusCode::BAD_GATEWAY
             if matches!(
                 method,
-                octos_core::ui_protocol::methods::SESSION_TITLE_SET
-                    | octos_core::ui_protocol::methods::SESSION_DELETE
+                octos_ui_protocol::ui_protocol::methods::SESSION_TITLE_SET
+                    | octos_ui_protocol::ui_protocol::methods::SESSION_DELETE
             ) =>
         {
             RpcError::runtime_not_ready(format!(
@@ -33234,8 +33273,8 @@ fn rest_status_to_rpc_error(
         StatusCode::SERVICE_UNAVAILABLE
             if matches!(
                 method,
-                octos_core::ui_protocol::methods::SESSION_TITLE_SET
-                    | octos_core::ui_protocol::methods::SESSION_DELETE
+                octos_ui_protocol::ui_protocol::methods::SESSION_TITLE_SET
+                    | octos_ui_protocol::ui_protocol::methods::SESSION_DELETE
             ) =>
         {
             RpcError::runtime_not_ready(format!(
@@ -33330,7 +33369,7 @@ async fn handle_session_status_get(
     let result = super::handlers::SessionQueryService::new(state.clone())
         .status(headers, identity, &params.session_id, params.topic.clone())
         .await;
-    let method = octos_core::ui_protocol::methods::SESSION_STATUS_GET;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_STATUS_GET;
     let context = RestResourceContext::session(session_id_str);
     match result {
         Ok(mut status) => {
@@ -33400,7 +33439,7 @@ async fn handle_session_files_list(
     let result = super::handlers::SessionQueryService::new(state.clone())
         .files(headers, identity, &params)
         .await;
-    let method = octos_core::ui_protocol::methods::SESSION_FILES_LIST;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_FILES_LIST;
     let context = RestResourceContext::session(session_id_str);
     match result {
         Ok(files) => {
@@ -33453,7 +33492,7 @@ async fn handle_session_tasks_list(
     let result = super::handlers::SessionQueryService::new(state.clone())
         .tasks(headers, identity, &params.session_id, params.topic.clone())
         .await;
-    let method = octos_core::ui_protocol::methods::SESSION_TASKS_LIST;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_TASKS_LIST;
     let context = RestResourceContext::session(session_id_str);
     match result {
         Ok(tasks) => {
@@ -33481,7 +33520,7 @@ async fn handle_session_workspace_get(
     let result = super::handlers::SessionQueryService::new(state.clone())
         .workspace(headers, identity, &params.session_id)
         .await;
-    let method = octos_core::ui_protocol::methods::SESSION_WORKSPACE_GET;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_WORKSPACE_GET;
     let context = RestResourceContext::session(session_id_str);
     match result {
         Ok(contracts) => {
@@ -33508,12 +33547,12 @@ async fn handle_session_snapshot(
     // Snapshot is a single round trip that collapses the three REST
     // bootstrap calls (status, files, tasks). Run them concurrently
     // and surface the first error.
-    let method = octos_core::ui_protocol::methods::SESSION_SNAPSHOT;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_SNAPSHOT;
     let session_id_str = params.session_id.clone();
     let service = super::handlers::SessionQueryService::new(state.clone());
     let status_fut = service.status(headers, identity, &params.session_id, params.topic.clone());
     // Snapshot keeps the legacy flat files shape: no tree params.
-    let snapshot_files_params = octos_core::ui_protocol::SessionFilesListParams {
+    let snapshot_files_params = octos_ui_protocol::ui_protocol::SessionFilesListParams {
         session_id: params.session_id.clone(),
         prefix: None,
         depth: None,
@@ -33579,7 +33618,7 @@ async fn handle_session_messages_page(
     id: String,
     params: SessionMessagesPageParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SESSION_MESSAGES_PAGE;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_MESSAGES_PAGE;
     let limit = params
         .limit
         .unwrap_or(SESSION_MESSAGES_PAGE_DEFAULT_LIMIT)
@@ -33643,7 +33682,7 @@ async fn handle_system_status_get(
     id: String,
     _params: SystemStatusGetParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SYSTEM_STATUS_GET;
+    let method = octos_ui_protocol::ui_protocol::methods::SYSTEM_STATUS_GET;
     let axum::Json(status) = super::handlers::status(State(state.clone())).await;
     match serde_json::to_value(&status) {
         Ok(value) => send_aux_rpc_result(ws, id, method, json!({ "status": value })),
@@ -33666,7 +33705,7 @@ async fn handle_content_list(
     id: String,
     params: ContentListParams,
 ) {
-    let method = octos_core::ui_protocol::methods::CONTENT_LIST;
+    let method = octos_ui_protocol::ui_protocol::methods::CONTENT_LIST;
     let Some(identity) = identity.cloned() else {
         // Web PR #114 contract: SPA bridge listens for close-code 1008 to
         // trigger `crew:auth_expired` (clears token, routes to /login). The
@@ -33757,7 +33796,7 @@ async fn handle_content_delete(
     id: String,
     params: ContentDeleteParams,
 ) {
-    let method = octos_core::ui_protocol::methods::CONTENT_DELETE;
+    let method = octos_ui_protocol::ui_protocol::methods::CONTENT_DELETE;
     let Some(identity) = identity.cloned() else {
         // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
         // BLOCK (2026-05-13): close before error so it survives writer
@@ -33811,7 +33850,7 @@ async fn handle_content_bulk_delete(
     id: String,
     params: ContentBulkDeleteParams,
 ) {
-    let method = octos_core::ui_protocol::methods::CONTENT_BULK_DELETE;
+    let method = octos_ui_protocol::ui_protocol::methods::CONTENT_BULK_DELETE;
     let Some(identity) = identity.cloned() else {
         // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
         // BLOCK (2026-05-13): close before error so it survives writer
@@ -33828,17 +33867,17 @@ async fn handle_content_bulk_delete(
     // single oversized request from monopolizing the catalog for
     // even a small bounded window. Mirrored in
     // `octos-core::ui_protocol::CONTENT_BULK_DELETE_MAX_IDS`.
-    if params.ids.len() > octos_core::ui_protocol::CONTENT_BULK_DELETE_MAX_IDS {
+    if params.ids.len() > octos_ui_protocol::ui_protocol::CONTENT_BULK_DELETE_MAX_IDS {
         let _ = send_rpc_error(
             ws,
             Some(id),
             RpcError::invalid_params(format!(
                 "{method}: ids count {} exceeds maximum of {}",
                 params.ids.len(),
-                octos_core::ui_protocol::CONTENT_BULK_DELETE_MAX_IDS,
+                octos_ui_protocol::ui_protocol::CONTENT_BULK_DELETE_MAX_IDS,
             ))
             .with_data(json!({
-                "max_ids": octos_core::ui_protocol::CONTENT_BULK_DELETE_MAX_IDS,
+                "max_ids": octos_ui_protocol::ui_protocol::CONTENT_BULK_DELETE_MAX_IDS,
                 "requested_ids": params.ids.len(),
             })),
         );
@@ -33978,7 +34017,7 @@ async fn handle_memory_overview(
     id: String,
     params: MemoryOverviewParams,
 ) {
-    let method = octos_core::ui_protocol::methods::MEMORY_OVERVIEW;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_OVERVIEW;
     let Some(identity) = identity.cloned() else {
         // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
         // BLOCK (2026-05-13): close before error so it survives writer
@@ -34049,7 +34088,7 @@ async fn handle_memory_entity(
     id: String,
     params: MemoryEntityParams,
 ) {
-    let method = octos_core::ui_protocol::methods::MEMORY_ENTITY;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_ENTITY;
     let Some(identity) = identity.cloned() else {
         // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
         // BLOCK (2026-05-13): close before error so it survives writer
@@ -34175,7 +34214,7 @@ fn parse_memory_time_bound(
 fn memory_search_filter(
     params: &MemorySearchParams,
 ) -> Result<octos_memory::SearchFilter, RpcError> {
-    let method = octos_core::ui_protocol::methods::MEMORY_SEARCH;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_SEARCH;
     if params.query.trim().is_empty() {
         return Err(RpcError::invalid_params(format!(
             "{method}: `query` must not be empty"
@@ -34243,7 +34282,7 @@ async fn handle_memory_search(
     id: String,
     params: MemorySearchParams,
 ) {
-    let method = octos_core::ui_protocol::methods::MEMORY_SEARCH;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_SEARCH;
     let Some(identity) = identity.cloned() else {
         // Web PR #114 contract: see `close_ws_with_code` doc-comment —
         // close before error so it survives writer backpressure.
@@ -34336,7 +34375,7 @@ async fn handle_memory_load(
     id: String,
     params: MemoryLoadParams,
 ) {
-    let method = octos_core::ui_protocol::methods::MEMORY_LOAD;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_LOAD;
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -34483,7 +34522,7 @@ struct ValidatedMemoryIngest {
 /// the stored copy. Pure — unit-tested directly.
 fn validate_memory_ingest(params: MemoryIngestParams) -> Result<ValidatedMemoryIngest, RpcError> {
     use octos_memory::{Record, RecordKind, Trust};
-    let method = octos_core::ui_protocol::methods::MEMORY_INGEST;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_INGEST;
     let requested = params.records.len();
     if requested == 0 {
         return Err(RpcError::invalid_params(format!(
@@ -34605,7 +34644,7 @@ async fn handle_memory_ingest(
     id: String,
     params: MemoryIngestParams,
 ) {
-    let method = octos_core::ui_protocol::methods::MEMORY_INGEST;
+    let method = octos_ui_protocol::ui_protocol::methods::MEMORY_INGEST;
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -34789,7 +34828,7 @@ async fn handle_cron_list(
     id: String,
     params: CronListParams,
 ) {
-    let method = octos_core::ui_protocol::methods::CRON_LIST;
+    let method = octos_ui_protocol::ui_protocol::methods::CRON_LIST;
     let Some(identity) = identity.cloned() else {
         // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
         // BLOCK (2026-05-13): close before error so it survives writer
@@ -34845,9 +34884,9 @@ async fn handle_cron_create(
     identity: Option<&AuthIdentity>,
     close_on_auth_unavailable: bool,
     id: String,
-    params: octos_core::ui_protocol::CronCreateParams,
+    params: octos_ui_protocol::ui_protocol::CronCreateParams,
 ) {
-    let method = octos_core::ui_protocol::methods::CRON_CREATE;
+    let method = octos_ui_protocol::ui_protocol::methods::CRON_CREATE;
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -34881,9 +34920,9 @@ async fn handle_cron_delete(
     identity: Option<&AuthIdentity>,
     close_on_auth_unavailable: bool,
     id: String,
-    params: octos_core::ui_protocol::CronDeleteParams,
+    params: octos_ui_protocol::ui_protocol::CronDeleteParams,
 ) {
-    let method = octos_core::ui_protocol::methods::CRON_DELETE;
+    let method = octos_ui_protocol::ui_protocol::methods::CRON_DELETE;
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -34920,7 +34959,7 @@ async fn handle_cron_toggle(
     id: String,
     params: CronToggleParams,
 ) {
-    let method = octos_core::ui_protocol::methods::CRON_TOGGLE;
+    let method = octos_ui_protocol::ui_protocol::methods::CRON_TOGGLE;
     let Some(identity) = identity.cloned() else {
         // Web PR #114 contract: see `close_ws_with_code` doc-comment. Codex
         // BLOCK (2026-05-13): close before error so it survives writer
@@ -35588,9 +35627,9 @@ async fn handle_router_set_mode(
     connection_profile_id: Option<&str>,
     routed_profile_id: Option<&str>,
     id: String,
-    params: octos_core::ui_protocol::RouterSetModeParams,
+    params: octos_ui_protocol::ui_protocol::RouterSetModeParams,
 ) {
-    let method = octos_core::ui_protocol::methods::ROUTER_SET_MODE;
+    let method = octos_ui_protocol::ui_protocol::methods::ROUTER_SET_MODE;
     let mode = match params.mode.as_str() {
         "off" => octos_llm::AdaptiveMode::Off,
         "hedge" => octos_llm::AdaptiveMode::Hedge,
@@ -35632,7 +35671,7 @@ async fn handle_router_set_mode(
         }
     };
     router.set_mode(mode);
-    let result = octos_core::ui_protocol::RouterSetModeResult { mode: params.mode };
+    let result = octos_ui_protocol::ui_protocol::RouterSetModeResult { mode: params.mode };
     let value = match serde_json::to_value(&result) {
         Ok(v) => v,
         Err(error) => {
@@ -35656,9 +35695,9 @@ async fn handle_router_get_metrics(
     connection_profile_id: Option<&str>,
     routed_profile_id: Option<&str>,
     id: String,
-    params: octos_core::ui_protocol::RouterGetMetricsParams,
+    params: octos_ui_protocol::ui_protocol::RouterGetMetricsParams,
 ) {
-    let method = octos_core::ui_protocol::methods::ROUTER_GET_METRICS;
+    let method = octos_ui_protocol::ui_protocol::methods::ROUTER_GET_METRICS;
     let router = match resolve_router_for_session(
         state,
         &params.session_id,
@@ -35685,7 +35724,7 @@ async fn handle_router_get_metrics(
         }
     };
     let status = router.adaptive_status();
-    let result = octos_core::ui_protocol::RouterGetMetricsResult {
+    let result = octos_ui_protocol::ui_protocol::RouterGetMetricsResult {
         provider_name: router.current_lane_key(),
         mode: status.mode.to_string(),
         qos_ranking: status.qos_ranking,
@@ -35715,9 +35754,9 @@ async fn handle_smart_home_status_get(
     identity: Option<&AuthIdentity>,
     close_on_auth_unavailable: bool,
     id: String,
-    _params: octos_core::ui_protocol::SmartHomeStatusGetParams,
+    _params: octos_ui_protocol::ui_protocol::SmartHomeStatusGetParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SMART_HOME_STATUS_GET;
+    let method = octos_ui_protocol::ui_protocol::methods::SMART_HOME_STATUS_GET;
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -35749,9 +35788,9 @@ async fn handle_smart_home_device_list(
     identity: Option<&AuthIdentity>,
     close_on_auth_unavailable: bool,
     id: String,
-    _params: octos_core::ui_protocol::SmartHomeDeviceListParams,
+    _params: octos_ui_protocol::ui_protocol::SmartHomeDeviceListParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SMART_HOME_DEVICE_LIST;
+    let method = octos_ui_protocol::ui_protocol::methods::SMART_HOME_DEVICE_LIST;
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -35783,9 +35822,9 @@ async fn handle_smart_home_device_command(
     identity: Option<&AuthIdentity>,
     close_on_auth_unavailable: bool,
     id: String,
-    params: octos_core::ui_protocol::SmartHomeDeviceCommandParams,
+    params: octos_ui_protocol::ui_protocol::SmartHomeDeviceCommandParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SMART_HOME_DEVICE_COMMAND;
+    let method = octos_ui_protocol::ui_protocol::methods::SMART_HOME_DEVICE_COMMAND;
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -35826,9 +35865,9 @@ async fn handle_smart_home_camera_stream_start(
     identity: Option<&AuthIdentity>,
     close_on_auth_unavailable: bool,
     id: String,
-    params: octos_core::ui_protocol::SmartHomeCameraStreamStartParams,
+    params: octos_ui_protocol::ui_protocol::SmartHomeCameraStreamStartParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START;
+    let method = octos_ui_protocol::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START;
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -35861,9 +35900,9 @@ async fn handle_smart_home_camera_stream_stop(
     identity: Option<&AuthIdentity>,
     close_on_auth_unavailable: bool,
     id: String,
-    params: octos_core::ui_protocol::SmartHomeCameraStreamStopParams,
+    params: octos_ui_protocol::ui_protocol::SmartHomeCameraStreamStopParams,
 ) {
-    let method = octos_core::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP;
+    let method = octos_ui_protocol::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP;
     let Some(identity) = identity.cloned() else {
         if close_on_auth_unavailable {
             let _ = close_ws_with_code(ws, 1008, "auth_expired");
@@ -35919,7 +35958,7 @@ impl AppUiSupervisorEventSink for WsSupervisorEventSink {
         // live broadcast forwarder both observe them. Non-terminal updates
         // (spawned/running/heartbeats) stay ephemeral — appending each would
         // bloat replay history with redundant in-flight states.
-        if method == octos_core::ui_protocol::methods::AGENT_UPDATED {
+        if method == octos_ui_protocol::ui_protocol::methods::AGENT_UPDATED {
             if let Some(event) = terminal_agent_updated_event(&params) {
                 let _ = send_notification_durable(
                     &self.ws,
@@ -36182,7 +36221,7 @@ async fn run_native_code_review_turn(
     mut interrupt_rx: mpsc::Receiver<()>,
 ) {
     let session_id = params.session_id.clone();
-    let started = UiNotification::TurnStarted(octos_core::ui_protocol::TurnStartedEvent {
+    let started = UiNotification::TurnStarted(octos_ui_protocol::ui_protocol::TurnStartedEvent {
         session_id: session_id.clone(),
         turn_id: turn_id.clone(),
         timestamp: Utc::now(),
@@ -36509,7 +36548,7 @@ async fn run_native_code_review_turn(
                     ) {
                         let _ = send_raw_notification_ephemeral(
                             &ws,
-                            octos_core::ui_protocol::methods::AGENT_UPDATED,
+                            octos_ui_protocol::ui_protocol::methods::AGENT_UPDATED,
                             json!({
                                 "session_id": session_id,
                                 "agent": agent,
@@ -37128,10 +37167,10 @@ fn appui_loop_assistant_reply_for_self_paced(
 
 /// Map the wire-level reasoning effort (octos-core) to octos-llm's enum.
 fn reasoning_effort_from_wire(
-    level: octos_core::ui_protocol::ReasoningEffortLevel,
+    level: octos_ui_protocol::ui_protocol::ReasoningEffortLevel,
 ) -> octos_llm::ReasoningEffort {
-    use octos_core::ui_protocol::ReasoningEffortLevel as L;
     use octos_llm::ReasoningEffort as E;
+    use octos_ui_protocol::ui_protocol::ReasoningEffortLevel as L;
     match level {
         L::Low => E::Low,
         L::Medium => E::Medium,
@@ -37358,7 +37397,7 @@ fn goal_verifier_warning_event(
     session_id: &SessionKey,
     outcome: &crate::autonomy::goal_loop_runtime::GoalVerifierOutcome,
 ) -> UiNotification {
-    UiNotification::Warning(octos_core::ui_protocol::WarningEvent {
+    UiNotification::Warning(octos_ui_protocol::ui_protocol::WarningEvent {
         session_id: session_id.clone(),
         turn_id: None,
         code: format!(
@@ -37382,7 +37421,7 @@ fn goal_verifier_failure_warning(
     // `\0~cwd-…` scope suffix, so every caller (the interactive sentinel
     // consumer in `run_standalone_turn` and the tests) routes through the
     // SAME normalization.
-    UiNotification::Warning(octos_core::ui_protocol::WarningEvent {
+    UiNotification::Warning(octos_ui_protocol::ui_protocol::WarningEvent {
         session_id: crate::autonomy::agent_orchestrator::wire_key_from_goal_key(session_id),
         turn_id: None,
         code: format!("goal_verifier_{kind}"),
@@ -37793,7 +37832,7 @@ async fn run_standalone_turn(
 ) {
     let session_id = params.session_id.clone();
     let turn_id = params.turn_id.clone();
-    let started = UiNotification::TurnStarted(octos_core::ui_protocol::TurnStartedEvent {
+    let started = UiNotification::TurnStarted(octos_ui_protocol::ui_protocol::TurnStartedEvent {
         session_id: session_id.clone(),
         turn_id: turn_id.clone(),
         timestamp: Utc::now(),
@@ -42813,7 +42852,7 @@ async fn run_standalone_turn(
             // ledger under the (profile-checked) owning profile's data dir.
             Some(session_runtime.profile.data_dir.as_path()),
         ) {
-            match serde_json::from_value::<octos_core::ui_protocol::SessionGoalUpdatedEvent>(
+            match serde_json::from_value::<octos_ui_protocol::ui_protocol::SessionGoalUpdatedEvent>(
                 goal_event_json,
             ) {
                 Ok(event) => {
@@ -43899,7 +43938,7 @@ async fn run_standalone_turn(
         if let Some(goal_event_json) =
             orchestrator.session_goal_updated_event_json(goal_key, &goal_ctx.profile_id)
         {
-            match serde_json::from_value::<octos_core::ui_protocol::SessionGoalUpdatedEvent>(
+            match serde_json::from_value::<octos_ui_protocol::ui_protocol::SessionGoalUpdatedEvent>(
                 goal_event_json,
             ) {
                 Ok(event) => {
@@ -43950,7 +43989,7 @@ async fn run_standalone_turn(
         if let Some(goal_event_json) = default_agent_orchestrator()
             .session_goal_updated_event_json(&turn_pinned_goal_key, &usage_profile_id)
         {
-            match serde_json::from_value::<octos_core::ui_protocol::SessionGoalUpdatedEvent>(
+            match serde_json::from_value::<octos_ui_protocol::ui_protocol::SessionGoalUpdatedEvent>(
                 goal_event_json,
             ) {
                 Ok(event) => {
@@ -44398,7 +44437,7 @@ async fn try_emit_terminal(
 /// `Skipped` and `Aborted` variants require future signal sources
 /// (deadline-skip plumbing, interrupt propagation) and are NOT
 /// Compact preview of a tool call's arguments for envelope display, bounded
-/// to [`octos_core::ui_protocol::ENVELOPE_TOOL_ARGUMENTS_PREVIEW_MAX`].
+/// to [`octos_ui_protocol::ui_protocol::ENVELOPE_TOOL_ARGUMENTS_PREVIEW_MAX`].
 /// Object arguments render as `key: value` pairs (`command: "cargo test",
 /// timeout: 30`) — the human `shell(…)` reading, not raw JSON braces. This is
 /// display fidelity only; the full arguments stay on the live
@@ -44414,7 +44453,7 @@ fn envelope_tool_arguments_preview(arguments: &Value) -> String {
     };
     octos_core::truncated_utf8(
         &rendered,
-        octos_core::ui_protocol::ENVELOPE_TOOL_ARGUMENTS_PREVIEW_MAX,
+        octos_ui_protocol::ui_protocol::ENVELOPE_TOOL_ARGUMENTS_PREVIEW_MAX,
         "…",
     )
 }
@@ -44450,7 +44489,7 @@ fn emit_progress_envelope(
     notification: &UiNotification,
     iteration: Option<u32>,
 ) {
-    use octos_core::ui_protocol::EnvelopeToolEndStatus;
+    use octos_ui_protocol::ui_protocol::EnvelopeToolEndStatus;
     let (thread_id, payload): (String, PayloadV2) = match notification {
         UiNotification::MessageDelta(event) => {
             let thread = event.turn_id.0.to_string();
@@ -44520,7 +44559,7 @@ fn emit_progress_envelope(
                 EnvelopeToolEndStatus::Error => event.output_preview.as_deref().map(|s| {
                     octos_core::truncated_utf8(
                         s,
-                        octos_core::ui_protocol::ENVELOPE_TOOL_OUTPUT_PREVIEW_MAX,
+                        octos_ui_protocol::ui_protocol::ENVELOPE_TOOL_OUTPUT_PREVIEW_MAX,
                         "…",
                     )
                 }),
@@ -44537,7 +44576,7 @@ fn emit_progress_envelope(
                     output_preview: event.output_preview.as_deref().map(|preview| {
                         octos_core::truncated_utf8(
                             preview,
-                            octos_core::ui_protocol::ENVELOPE_TOOL_OUTPUT_PREVIEW_MAX,
+                            octos_ui_protocol::ui_protocol::ENVELOPE_TOOL_OUTPUT_PREVIEW_MAX,
                             "…",
                         )
                     }),
@@ -45879,8 +45918,8 @@ fn set_field_at_path(value: &mut Value, path: &[PathSeg], new_value: Value) -> b
 /// the evidence writer and (Codex P2) by the production dispatch so clients
 /// receive the protocol frames even when no soak evidence dir is set.
 fn autonomy_rpc_notifications(method: &str, result: &Value) -> Vec<UiNotification> {
-    use octos_core::ui_protocol::methods;
-    use octos_core::ui_protocol::{
+    use octos_ui_protocol::ui_protocol::methods;
+    use octos_ui_protocol::ui_protocol::{
         LoopUpdatedEvent, MonitorUpdatedEvent, SessionGoalClearedEvent, SessionGoalUpdatedEvent,
     };
     let mut notifications = Vec::new();
@@ -45954,7 +45993,7 @@ fn monitor_fired_notification(
     profile_id: &str,
     continuation: &QueuedMasterContinuation,
 ) -> Option<UiNotification> {
-    use octos_core::ui_protocol::MonitorFiredEvent;
+    use octos_ui_protocol::ui_protocol::MonitorFiredEvent;
     match &continuation.reason {
         MasterContinuationReason::External(kind)
             if kind == crate::autonomy::agent_orchestrator::MONITOR_FIRED_EXTERNAL_KIND => {}
@@ -46016,7 +46055,7 @@ fn scheduled_continuation_to_dir(
     loop_id: Option<&str>,
     goal_id: Option<&str>,
 ) -> Vec<UiNotification> {
-    use octos_core::ui_protocol::{LoopFiredEvent, UiLoopFire};
+    use octos_ui_protocol::ui_protocol::{LoopFiredEvent, UiLoopFire};
     let _ = (dir, goal_id);
     let mut notifications = Vec::new();
     match reason {
@@ -46076,7 +46115,7 @@ fn send_raw_notification_ephemeral(
     method: &'static str,
     params: Value,
 ) -> Result<(), SendError> {
-    use octos_core::ui_protocol::methods as ui_methods;
+    use octos_ui_protocol::ui_protocol::methods as ui_methods;
     // Envelope-superseded legacy methods are off-limits to the raw
     // helper — they MUST flow through the typed `UiNotification` path
     // so `send_notification_ephemeral` / `send_notification_durable` /
@@ -46101,7 +46140,7 @@ fn send_raw_notification_ephemeral(
         );
         return Err(SendError::BackpressureDrop);
     }
-    let notification = octos_core::ui_protocol::RpcNotification::new(method, params);
+    let notification = octos_ui_protocol::ui_protocol::RpcNotification::new(method, params);
     let frame = frame_for(&notification).ok_or(SendError::BackpressureDrop)?;
     ws.send_ephemeral(frame, method)
 }
@@ -46248,9 +46287,9 @@ async fn send_turn_error_with_details_offloaded(
 pub(crate) fn build_router_status_event(
     session_id: &SessionKey,
     router: &Arc<octos_llm::AdaptiveRouter>,
-) -> octos_core::ui_protocol::RouterStatusEvent {
+) -> octos_ui_protocol::ui_protocol::RouterStatusEvent {
     let status = router.adaptive_status();
-    octos_core::ui_protocol::RouterStatusEvent {
+    octos_ui_protocol::ui_protocol::RouterStatusEvent {
         session_id: session_id.clone(),
         provider_name: router.current_lane_key(),
         mode: status.mode.to_string(),
@@ -46349,7 +46388,7 @@ fn spawn_router_failover_forwarder(
                         }
                     }
                     let notif = UiNotification::RouterFailover(
-                        octos_core::ui_protocol::RouterFailoverEvent {
+                        octos_ui_protocol::ui_protocol::RouterFailoverEvent {
                             session_id: session_id.clone(),
                             from_provider: event.from_provider,
                             to_provider: event.to_provider,
@@ -46431,7 +46470,7 @@ const RPC_RESPONSE_TOO_LARGE_MESSAGE: &str = "response payload too large to deli
 /// wrong-id reply.
 fn minimal_rpc_error_frame(id: Option<String>, message: &'static str) -> Option<WsMessage> {
     let error = RpcError::new(
-        octos_core::ui_protocol::rpc_error_codes::INTERNAL_ERROR,
+        octos_ui_protocol::ui_protocol::rpc_error_codes::INTERNAL_ERROR,
         message,
     );
     match app_ui_codec::to_compact_json(&RpcErrorResponse::new(id, error)) {
@@ -47032,7 +47071,9 @@ fn frame_from_ledger(event: UiProtocolLedgerEvent) -> Option<WsMessage> {
 fn ledger_event_method(event: &UiProtocolLedgerEvent) -> &'static str {
     match event {
         UiProtocolLedgerEvent::Notification(n) => n.method(),
-        UiProtocolLedgerEvent::Progress(_) => octos_core::ui_protocol::methods::PROGRESS_UPDATED,
+        UiProtocolLedgerEvent::Progress(_) => {
+            octos_ui_protocol::ui_protocol::methods::PROGRESS_UPDATED
+        }
     }
 }
 
@@ -47175,7 +47216,7 @@ fn emit_replay_lossy_opportunistic(
             return;
         }
     };
-    let method = octos_core::ui_protocol::methods::REPLAY_LOSSY.to_string();
+    let method = octos_ui_protocol::ui_protocol::methods::REPLAY_LOSSY.to_string();
     let frame = match frame_from_ledger(event.event) {
         Some(frame) => frame,
         None => return,

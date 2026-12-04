@@ -24,7 +24,7 @@ pub struct ToolApprovalRequest {
     pub once_only: bool,
     /// A host-routed app tool's call (UPCR-2026-035): the owning app, the
     /// tool, the exact arguments and the caller, for the host's own sheet.
-    pub host_tool: Option<octos_core::ui_protocol::ApprovalHostToolDetails>,
+    pub host_tool: Option<octos_ui_protocol::ui_protocol::ApprovalHostToolDetails>,
 }
 
 /// Decision returned to a blocked tool after client approval handling.
@@ -55,7 +55,7 @@ tokio::task_local! {
 /// mandatory generic fallback text a non-structured client renders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserQuestionRequest {
-    pub questions: Vec<octos_core::ui_protocol::UserQuestion>,
+    pub questions: Vec<octos_ui_protocol::ui_protocol::UserQuestion>,
     pub title: String,
     pub body: String,
 }
@@ -67,7 +67,7 @@ pub struct UserQuestionRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserQuestionOutcome {
     /// The client answered; one entry per question, in question order.
-    Answered(Vec<octos_core::ui_protocol::UserQuestionAnswer>),
+    Answered(Vec<octos_ui_protocol::ui_protocol::UserQuestionAnswer>),
     /// The turn was interrupted / the pending question drained before an
     /// answer arrived. The tool returns a cancelled result.
     Cancelled,

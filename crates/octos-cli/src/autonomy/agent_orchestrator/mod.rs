@@ -32,10 +32,6 @@ use super::workspace_scope::WorkspaceScope;
 use chrono::Utc;
 use octos_agent::tools::mcp_agent::DispatchContextContract;
 use octos_agent::{Agent, AgentConfig, RoleTemplate, SpawnOnlyFailureSignal, ToolRegistry};
-use octos_core::ui_protocol::{
-    MonitorExpiredEvent, OutputCursor, RpcError, autonomy_error_kinds as kinds, methods,
-    rpc_error_codes,
-};
 use octos_core::{AgentId, MAIN_PROFILE_ID, SessionKey, TaskId};
 use octos_fleet::{
     AcceptanceVerdict, CompleteOutcome, DenyEscalationOutcome, Fleet, FleetBudget,
@@ -44,6 +40,10 @@ use octos_fleet::{
 use octos_fleet_worker::FleetWorkerPool;
 use octos_llm::LlmProvider;
 use octos_memory::EpisodeStore;
+use octos_ui_protocol::ui_protocol::{
+    MonitorExpiredEvent, OutputCursor, RpcError, autonomy_error_kinds as kinds, methods,
+    rpc_error_codes,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 

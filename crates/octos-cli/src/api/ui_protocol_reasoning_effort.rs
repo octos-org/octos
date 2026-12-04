@@ -26,7 +26,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use octos_core::SessionKey;
-use octos_core::ui_protocol::ReasoningEffortLevel;
+use octos_ui_protocol::ui_protocol::ReasoningEffortLevel;
 use serde::{Deserialize, Serialize};
 
 /// On-disk record. A struct (rather than a bare enum) so future per-session

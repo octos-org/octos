@@ -1,7 +1,7 @@
 //! File images recorded by native tools during a writable Code turn.
 use super::*;
 use octos_agent::progress::{FileImage, TurnWriteSink};
-use octos_core::ui_protocol::{TurnCommitApplyParams, TurnCommitPrepareParams};
+use octos_ui_protocol::ui_protocol::{TurnCommitApplyParams, TurnCommitPrepareParams};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Component;
 
@@ -283,7 +283,8 @@ async fn execute(
     let permission = effective_session_permission_state(state, &session, Some(&profile_id))
         .map_err(|_| error(DENIED))?;
     if !writable(state, &session, &runtime)
-        || permission.selection.mode == octos_core::ui_protocol::PermissionProfileMode::ReadOnly
+        || permission.selection.mode
+            == octos_ui_protocol::ui_protocol::PermissionProfileMode::ReadOnly
         || !permission_selection_allowed(
             state,
             &session,
@@ -399,7 +400,7 @@ pub(super) fn publishing(session: &SessionKey) -> bool {
 }
 
 pub(super) fn hide_capability(caps: &mut UiProtocolCapabilities) {
-    use octos_core::ui_protocol::{UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1, methods};
+    use octos_ui_protocol::ui_protocol::{UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1, methods};
     caps.supported_features
         .retain(|f| f != UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1);
     caps.supported_methods.retain(|m| {

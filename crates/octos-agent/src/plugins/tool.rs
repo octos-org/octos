@@ -11,8 +11,8 @@ use eyre::Result;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use octos_core::{PathClassification, SessionScope};
 use octos_llm::vertex_auth::TokenSource;
+use octos_runtime_support::{PathClassification, SessionScope};
 
 use crate::harness_errors::HarnessError;
 use crate::harness_events::{
@@ -1504,7 +1504,7 @@ fn lexically_within(root: &std::path::Path, candidate: &std::path::Path) -> bool
 /// Order:
 ///
 /// 1. Try the shared
-///    [`octos_core::file_handle::resolve_tool_path`] resolver — the same
+///    [`octos_runtime_support::file_handle::resolve_tool_path`] resolver — the same
 ///    table that powers the file tools. This handles `up/...` /
 ///    `pf/...` handles (with both 3-segment and LLM-truncated
 ///    2-segment forms), and absolute paths inside the upload tmpdir.
@@ -1526,7 +1526,7 @@ fn resolve_plugin_input_path(
     raw_path: &str,
     work_dir: &std::path::Path,
 ) -> Result<String, eyre::Report> {
-    use octos_core::file_handle::ToolPathScope;
+    use octos_runtime_support::file_handle::ToolPathScope;
     // Codex round-3 BLOCKER fix (PR #1186 review): FAIL CLOSED on raw
     // `..` (`ParentDir`) components. The previous revision returned
     // `raw_path.to_string()` unchanged for unsafe inputs, but the
@@ -1564,14 +1564,16 @@ fn resolve_plugin_input_path(
     let stripped = strip_redundant_skill_output_prefix(raw_path, work_dir);
     if let Some(ref stripped_path) = stripped {
         if let Ok(resolved) =
-            octos_core::file_handle::resolve_tool_path(work_dir, None, stripped_path)
+            octos_runtime_support::file_handle::resolve_tool_path(work_dir, None, stripped_path)
         {
             if matches!(resolved.scope, ToolPathScope::Workspace) && resolved.absolute.exists() {
                 return Ok(resolved.absolute.to_string_lossy().into_owned());
             }
         }
     }
-    if let Ok(resolved) = octos_core::file_handle::resolve_tool_path(work_dir, None, raw_path) {
+    if let Ok(resolved) =
+        octos_runtime_support::file_handle::resolve_tool_path(work_dir, None, raw_path)
+    {
         let accept = match resolved.scope {
             // Upload / profile scopes go through `canonicalize_under`,
             // so existence is already guaranteed.

@@ -1250,7 +1250,7 @@ pub(crate) async fn populate_worktree(
     checkout: &Path,
     deadline: Duration,
 ) -> Option<String> {
-    let cmd = octos_core::worktree_populate_command();
+    let cmd = octos_runtime_support::worktree_populate_command();
     // require_success = true (fix 4): a non-zero `git reset --hard` left the tree
     // unpopulated — FAIL the attempt rather than run the agent in an empty tree.
     match run_sandboxed_git(sandbox, checkout, &cmd, deadline, true).await {

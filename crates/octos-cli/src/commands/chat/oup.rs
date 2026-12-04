@@ -3,7 +3,7 @@
 use super::*;
 use crate::commands::oup_text::AssistantTextProjection;
 
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ApprovalDecision, ApprovalRespondParams, PayloadV2, TurnInterruptParams, UiCommand,
     UiNotification, UserQuestionRespondParams,
 };
@@ -258,7 +258,7 @@ impl ChatCommand {
         };
         let change_mode = self.sandbox.is_some() || self.dangerously_bypass_approvals_and_sandbox;
         let update = (change_mode || self.ask_for_approval.is_some()).then(|| {
-            use octos_core::ui_protocol::{
+            use octos_ui_protocol::ui_protocol::{
                 PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileUpdate,
             };
             let mode = match permissions.permission_profile {

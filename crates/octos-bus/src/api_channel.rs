@@ -25,9 +25,10 @@ use eyre::{Result, eyre};
 use futures::stream::{self, StreamExt};
 use metrics::counter;
 use octos_core::{
-    EventEnvelope, InboundMessage, MAIN_PROFILE_ID, Message, MessageRole, OutboundMessage,
-    SessionKey, ThreadId, TurnContext, constant_time_eq,
+    InboundMessage, MAIN_PROFILE_ID, Message, MessageRole, OutboundMessage, SessionKey, ThreadId,
+    constant_time_eq,
 };
+use octos_ui_protocol::{EventEnvelope, TurnContext};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{info, warn};

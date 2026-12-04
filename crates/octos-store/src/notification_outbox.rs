@@ -4,7 +4,7 @@
 //! never makes it eligible for a second write.
 use chrono::{DateTime, Utc};
 use eyre::Result;
-pub use octos_core::notifications::{DeliveryState, EventKind, Subscription};
+pub use octos_ui_protocol::notifications::{DeliveryState, EventKind, Subscription};
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::path::Path;

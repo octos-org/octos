@@ -113,7 +113,7 @@ pub fn account_skill_read_zones(data_dir: &Path, plugin_dirs: &[PathBuf]) -> Vec
     let loader = build_account_skills_loader(data_dir);
     let mut dirs = plugin_dirs.to_vec();
     dirs.extend_from_slice(loader.skill_directories());
-    octos_core::canonicalize_skill_read_zones(&dirs)
+    octos_runtime_support::canonicalize_skill_read_zones(&dirs)
 }
 
 /// Return plugin/skill package directories for the current account only.

@@ -672,7 +672,7 @@ pub fn clean_checkout_path(stem: &Path, label: &str) -> Result<PathBuf> {
 /// `stem` (`<work_root>/<fleet>/<task>`) plus a dot-suffix:
 /// `<stem>.<anything>` ([`new_work_checkout`], [`clean_checkout_path`]). The
 /// stem's own name never contains a dot (it comes from
-/// [`crate::safe_filename`]), so the dot-suffix can only match THIS task's
+/// [`octos_core::safe_filename`]), so the dot-suffix can only match THIS task's
 /// directories — never another task whose id merely starts the same way, and
 /// never the bare `<stem>` directory itself.
 ///
@@ -1130,7 +1130,7 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// Defensive validation of a fleet branch name. The pool derives it from
-/// [`crate::safe_filename`] (only `[A-Za-z0-9_-]` and `%XX`), so this is a
+/// [`octos_core::safe_filename`] (only `[A-Za-z0-9_-]` and `%XX`), so this is a
 /// belt-and-suspenders guard against argument injection or a traversal segment.
 fn validate_fleet_branch(branch: &str) -> Result<()> {
     if branch.is_empty() || branch.len() > 200 {

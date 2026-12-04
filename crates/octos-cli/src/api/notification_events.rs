@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use eyre::Result;
 use octos_core::SessionKey;
-use octos_core::notifications::Source;
-use octos_core::ui_protocol::{TurnId, UiNotification};
 use octos_store::notification_outbox::{EventKind, NotificationOutbox, Observation};
+use octos_ui_protocol::notifications::Source;
+use octos_ui_protocol::ui_protocol::{TurnId, UiNotification};
 
 use super::ui_protocol_ledger::{LedgeredUiProtocolEvent, UiProtocolLedgerEvent};
 use super::{AppState, workspace_registry};
@@ -263,7 +263,7 @@ pub(crate) trait PrivateRecipient: Send + Sync {
 }
 
 pub(crate) struct DestinationBinding {
-    pub info: octos_core::notifications::Destination,
+    pub info: octos_ui_protocol::notifications::Destination,
     pub recipient: Arc<dyn PrivateRecipient>,
     pub profile: String,
     pub owner_key: String,

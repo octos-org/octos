@@ -190,7 +190,11 @@ impl FleetWorkerPool {
     async fn rollback_prepared_checkout(cleanup: Option<WorktreeCleanup>) {
         if let Some(wt) = cleanup {
             let _ = tokio::task::spawn_blocking(move || {
-                octos_core::remove_checkout_keep_branch(&wt.repo_root, &wt.work_root, &wt.checkout);
+                octos_runtime_support::remove_checkout_keep_branch(
+                    &wt.repo_root,
+                    &wt.work_root,
+                    &wt.checkout,
+                );
             })
             .await;
         }
@@ -312,7 +316,7 @@ impl FleetWorkerPool {
         let is_repo = match &repo_root {
             Some(root) => {
                 let root = root.clone();
-                tokio::task::spawn_blocking(move || octos_core::probe_git_repo(&root))
+                tokio::task::spawn_blocking(move || octos_runtime_support::probe_git_repo(&root))
                     .await
                     .map_err(|e| eyre!("preflight: repo probe join failed: {e}"))?
                     .map_err(|e| {
@@ -385,7 +389,7 @@ impl FleetWorkerPool {
                             && bound.branch == branch
                     })
                     .map(|bound| PathBuf::from(&bound.checkout))
-                    .filter(|dead| octos_core::is_work_checkout(&stem, dead));
+                    .filter(|dead| octos_runtime_support::is_work_checkout(&stem, dead));
                 // The worktree helpers shell out to git several times; run them
                 // on the blocking pool. A git failure returns Err with NO
                 // durable attempt (nothing launched yet).
@@ -396,10 +400,12 @@ impl FleetWorkerPool {
                     // This is decided before anything of the task is removed.
                     let recover_from = match recorded {
                         Some(dead) => {
-                            match octos_core::inspect_recorded_checkout(&root, &work_root, &dead)? {
-                                octos_core::RecordedCheckout::Recoverable => Some(dead),
-                                octos_core::RecordedCheckout::Gone => None,
-                                octos_core::RecordedCheckout::Unrecoverable(why) => {
+                            match octos_runtime_support::inspect_recorded_checkout(
+                                &root, &work_root, &dead,
+                            )? {
+                                octos_runtime_support::RecordedCheckout::Recoverable => Some(dead),
+                                octos_runtime_support::RecordedCheckout::Gone => None,
+                                octos_runtime_support::RecordedCheckout::Unrecoverable(why) => {
                                     return Err(eyre!(
                                         "the directory recorded as holding this task's work, {}, \
                                          cannot be recovered from: {why}. Nothing was removed. \
@@ -418,7 +424,7 @@ impl FleetWorkerPool {
                     // recover: an empty checkout a launch never ran in, a clean
                     // checkout a verification left behind, a retired directory
                     // something kept writing into.
-                    octos_core::sweep_task_checkouts(
+                    octos_runtime_support::sweep_task_checkouts(
                         &root,
                         &work_root,
                         &task_stem,
@@ -426,9 +432,10 @@ impl FleetWorkerPool {
                     );
                     // This attempt's own directory: one no attempt has used, so
                     // nothing an earlier attempt left running can write into it.
-                    let checkout = octos_core::new_work_checkout(&task_stem)?;
-                    let prepared =
-                        octos_core::prepare_fleet_worktree(&root, &work_root, &branch, &checkout)?;
+                    let checkout = octos_runtime_support::new_work_checkout(&task_stem)?;
+                    let prepared = octos_runtime_support::prepare_fleet_worktree(
+                        &root, &work_root, &branch, &checkout,
+                    )?;
                     Ok((prepared, recover_from))
                 })
                 .await
@@ -659,7 +666,7 @@ impl FleetWorkerPool {
                 ) {
                     if let Some(wt) = worktree {
                         let _ = tokio::task::spawn_blocking(move || {
-                            octos_core::sweep_task_checkouts(
+                            octos_runtime_support::sweep_task_checkouts(
                                 &wt.repo_root,
                                 &wt.work_root,
                                 &wt.stem,

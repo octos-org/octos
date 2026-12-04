@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use octos_agent::{TaskCancelError, TaskSupervisor};
-use octos_core::{SessionKey, ui_protocol::TurnId};
+use octos_core::SessionKey;
+use octos_ui_protocol::ui_protocol::TurnId;
 
 type Scope = (SessionKey, String);
 

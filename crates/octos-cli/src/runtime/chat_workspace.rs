@@ -130,7 +130,7 @@ pub(crate) fn chats_root(data_dir: &Path) -> PathBuf {
 }
 
 fn canonical_dir(path: &Path) -> PathBuf {
-    octos_core::canonicalize_lossy(path)
+    octos_runtime_support::canonicalize_lossy(path)
 }
 
 fn registered_path(path: &Path) -> PathBuf {
@@ -974,8 +974,9 @@ pub(crate) fn overlaps_chat_folders(data_dir: &Path, path: &Path) -> bool {
 /// The chats folders of the profiles this process serves, shared by every
 /// scope and `send_file` of a session that is not a chat, so a profile that
 /// starts later still keeps its chats from sessions already running.
-pub(crate) fn reserved_folders() -> octos_core::HiddenFolders {
-    static RESERVED: std::sync::OnceLock<octos_core::HiddenFolders> = std::sync::OnceLock::new();
+pub(crate) fn reserved_folders() -> octos_runtime_support::HiddenFolders {
+    static RESERVED: std::sync::OnceLock<octos_runtime_support::HiddenFolders> =
+        std::sync::OnceLock::new();
     RESERVED.get_or_init(Default::default).clone()
 }
 

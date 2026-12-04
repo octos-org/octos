@@ -1,4 +1,4 @@
-use octos_core::ui_protocol::{MAX_TEXT_FRAME_BYTES, RpcError, RpcResponse};
+use octos_ui_protocol::ui_protocol::{MAX_TEXT_FRAME_BYTES, RpcError, RpcResponse};
 use serde_json::{Value, json};
 
 use crate::commands::skills::SkillEntry;

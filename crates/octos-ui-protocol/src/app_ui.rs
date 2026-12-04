@@ -12,7 +12,7 @@ use crate::ui_protocol::{
     TaskRuntimeState, TurnId, TurnInterruptParams, TurnStartParams, UiCommand, UiNotification,
     UiProgressEvent, methods,
 };
-use crate::{Message, SessionKey, TaskId};
+use octos_core::{Message, SessionKey, TaskId};
 
 /// Stable app UI API identifier.
 pub const APP_UI_API_V1: &str = "octos-app-ui/v1alpha1";

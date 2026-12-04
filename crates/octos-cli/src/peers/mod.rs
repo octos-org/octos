@@ -37,7 +37,7 @@ use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use octos_core::SessionKey;
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ApprovalDecidedEvent, ApprovalDecision, ApprovalId, PeerStagedEvent, RpcError,
     UserQuestionRespondParams,
 };
@@ -759,7 +759,7 @@ pub(crate) const PEER_SLUG_MAX_BYTES: usize = 64;
 /// percent-escaped handles remain readable. Called at the TOP of
 /// the `peer_close` / `peer_send_input` callbacks (after resolving a name to a
 /// slug) before any path join or wire-key op. Mirrors
-/// `octos_core::session_scope::is_safe_session_id`, hardened for cross-platform.
+/// `octos_runtime_support::session_scope::is_safe_session_id`, hardened for cross-platform.
 pub(crate) fn peer_slug_is_safe(slug: &str) -> bool {
     if slug.is_empty() || slug.len() > PEER_SLUG_MAX_BYTES {
         return false;
@@ -1803,7 +1803,7 @@ pub(crate) struct BuildCacheSlotRegistry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BuildCacheTurnOwner {
     pub session: SessionKey,
-    pub turn: octos_core::ui_protocol::TurnId,
+    pub turn: octos_ui_protocol::ui_protocol::TurnId,
     /// Server dispatch identity; transport pins its state allocation while referenced.
     pub generation: usize,
 }
@@ -2384,7 +2384,7 @@ pub(crate) fn stage_peer_with_inputs(
     token_budget: Option<u64>,
     host_binding: Option<&app_binding::PeerHostBinding>,
     inputs: &[octos_core::task_inputs::DeclaredInput],
-    session_scope: Option<std::sync::Arc<octos_core::SessionScope>>,
+    session_scope: Option<std::sync::Arc<octos_runtime_support::SessionScope>>,
 ) -> Result<StagedPeer, RpcError> {
     if token_budget == Some(0) {
         return Err(RpcError::invalid_params(
@@ -3144,7 +3144,7 @@ pub(crate) fn build_peer_handoff_callback(
     workspace_root: PathBuf,
     originating_session: SessionKey,
     profile_id: String,
-    session_scope: Option<std::sync::Arc<octos_core::SessionScope>>,
+    session_scope: Option<std::sync::Arc<octos_runtime_support::SessionScope>>,
     // #peer-model — the KEYS of the profile's configured `sub_providers`
     // (model lanes). A `peer_handoff` naming a matching lane records it beside
     // the brief so the peer runs its turns on that provider; an unknown lane
@@ -3547,8 +3547,8 @@ pub(crate) fn peer_trusted_session(profile_id: &str, slug: &str) -> Option<Sessi
 /// resolving incorrectly.
 pub(crate) fn peer_respond_build_answers(
     req_answers: &[octos_agent::PeerRespondAnswer],
-    questions: &[octos_core::ui_protocol::UserQuestion],
-) -> Vec<octos_core::ui_protocol::UserQuestionAnswer> {
+    questions: &[octos_ui_protocol::ui_protocol::UserQuestion],
+) -> Vec<octos_ui_protocol::ui_protocol::UserQuestionAnswer> {
     req_answers
         .iter()
         .enumerate()
@@ -3561,14 +3561,14 @@ pub(crate) fn peer_respond_build_answers(
                             .iter()
                             .find(|option| option.label.eq_ignore_ascii_case(text))
                     }) {
-                        return octos_core::ui_protocol::UserQuestionAnswer {
+                        return octos_ui_protocol::ui_protocol::UserQuestionAnswer {
                             selected_labels: vec![option.label.clone()],
                             free_text: None,
                         };
                     }
                 }
             }
-            octos_core::ui_protocol::UserQuestionAnswer {
+            octos_ui_protocol::ui_protocol::UserQuestionAnswer {
                 selected_labels: answer.selected_labels.clone(),
                 free_text: answer.free_text.clone(),
             }
@@ -3689,7 +3689,7 @@ pub(crate) fn peer_respond_resolve(
             let approval_id: ApprovalId =
                 serde_json::from_value(serde_json::Value::String(target.id.clone()))
                     .map_err(|_| format!("peer '{slug}' pending id is malformed"))?;
-            let params = octos_core::ui_protocol::ApprovalRespondParams {
+            let params = octos_ui_protocol::ui_protocol::ApprovalRespondParams {
                 session_id: peer_session,
                 approval_id,
                 decision: ApprovalDecision::from(decision.to_owned()),
@@ -3741,7 +3741,7 @@ pub(crate) fn peer_respond_resolve(
                     .collect::<Vec<_>>()
                     .join("; ")
             );
-            let question_id: octos_core::ui_protocol::QuestionId =
+            let question_id: octos_ui_protocol::ui_protocol::QuestionId =
                 serde_json::from_value(serde_json::Value::String(target.id.clone()))
                     .map_err(|_| format!("peer '{slug}' pending id is malformed"))?;
             // #new-P2-#2 — map each answer against the STORED request's questions

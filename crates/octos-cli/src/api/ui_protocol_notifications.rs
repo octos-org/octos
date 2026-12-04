@@ -3,11 +3,13 @@ use super::*;
 use crate::api::notification_events::{
     DestinationBinding, NotificationEvents, owner_key, source_key,
 };
-use octos_core::notifications as wire;
-use octos_core::ui_protocol::rpc_error_codes;
 use octos_store::notification_outbox::{Delivery, NotificationOutbox, SendResult, SetResult};
+use octos_ui_protocol::notifications as wire;
+use octos_ui_protocol::ui_protocol::rpc_error_codes;
 
-use octos_core::ui_protocol::methods::{NOTIFICATION_GET, NOTIFICATION_RESOLVE, NOTIFICATION_SET};
+use octos_ui_protocol::ui_protocol::methods::{
+    NOTIFICATION_GET, NOTIFICATION_RESOLVE, NOTIFICATION_SET,
+};
 
 pub(super) const METHODS: [&str; 3] = [NOTIFICATION_GET, NOTIFICATION_SET, NOTIFICATION_RESOLVE];
 
@@ -333,7 +335,7 @@ async fn resolve(
                     "Notification expired",
                 ));
             }
-            let id = octos_core::ui_protocol::ApprovalId(
+            let id = octos_ui_protocol::ui_protocol::ApprovalId(
                 uuid::Uuid::parse_str(approval).map_err(|_| not_found())?,
             );
             let contracts = contract_stores();
@@ -381,7 +383,7 @@ pub(super) async fn approval_link(
     ledger: &UiProtocolLedger,
     identity: Option<&AuthIdentity>,
     scope: Option<&str>,
-    params: &octos_core::ui_protocol::ApprovalRespondParams,
+    params: &octos_ui_protocol::ui_protocol::ApprovalRespondParams,
 ) -> Result<Option<ApprovalLink>, RpcError> {
     let Some(id) = params.notification_event_id else {
         return Ok(None);
@@ -414,7 +416,7 @@ impl ApprovalLink {
     pub(super) fn check(
         &self,
         state: &AppState,
-        turn: Option<&octos_core::ui_protocol::TurnId>,
+        turn: Option<&octos_ui_protocol::ui_protocol::TurnId>,
     ) -> Result<(), RpcError> {
         let (owner, _) = serde_json::from_str::<(String, wire::Source)>(&self.source)
             .map_err(|_| not_found())?;

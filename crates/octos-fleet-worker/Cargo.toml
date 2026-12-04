@@ -11,6 +11,7 @@ async-trait.workspace = true
 eyre.workspace = true
 octos-agent.workspace = true
 octos-core.workspace = true
+octos-runtime-support.workspace = true
 octos-fleet.workspace = true
 octos-llm.workspace = true
 octos-memory.workspace = true

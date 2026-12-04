@@ -659,7 +659,8 @@ fn materialize_one(
     // ABSOLUTE path so the encoder can read it (a bare `up/` handle isn't a real
     // file path). A non-tmpdir image (workspace/external) already returned
     // Passthrough above via `resolve_upload_reference` == None.
-    if matches!(image_mode, ImageMaterializeMode::VisionPath) && crate::media::is_image(entry) {
+    if matches!(image_mode, ImageMaterializeMode::VisionPath) && octos_core::media::is_image(entry)
+    {
         return match src.to_str() {
             Some(abs) => MaterializeOutcome::Rewritten(abs.to_string()),
             None => MaterializeOutcome::Passthrough,

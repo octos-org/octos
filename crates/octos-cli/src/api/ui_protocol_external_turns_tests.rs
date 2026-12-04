@@ -93,7 +93,7 @@ impl ExternalTurns {
     ) -> tokio::task::JoinHandle<ToolApprovalDecision> {
         use octos_agent::ToolApprovalRequester;
         let tool = format!("im-fixture-{risk}");
-        octos_core::ui_protocol::register_tool_approval_risk(&tool, risk);
+        octos_ui_protocol::ui_protocol::register_tool_approval_risk(&tool, risk);
         let requester = UiProtocolApprovalRequester {
             ws: self.connection.clone(),
             ledger: self.ledger.clone(),

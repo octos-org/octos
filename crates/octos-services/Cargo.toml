@@ -8,6 +8,7 @@ description = "Self-contained support services extracted from octos-cli (persona
 
 [dependencies]
 octos-core = { workspace = true }
+octos-runtime-support = { workspace = true }
 octos-agent = { workspace = true }
 octos-memory = { workspace = true }
 octos-llm = { workspace = true }

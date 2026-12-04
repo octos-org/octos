@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use globset::{GlobBuilder, GlobSetBuilder};
 use ignore::WalkBuilder;
-use octos_core::{PathClassification, SessionScope};
+use octos_runtime_support::{PathClassification, SessionScope};
 use serde::Deserialize;
 
 use super::{Tool, ToolContext, ToolResult};

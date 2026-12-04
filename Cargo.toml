@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/octos-core",
+    "crates/octos-ui-protocol",
+    "crates/octos-runtime-support",
     "crates/octos-diagnostics",
     "crates/octos-research",
     "crates/octos-memory",
@@ -41,6 +43,8 @@ unsafe_code = "deny"
 rpassword = "7"
 # Internal crates
 octos-core = { path = "crates/octos-core" }
+octos-ui-protocol = { path = "crates/octos-ui-protocol" }
+octos-runtime-support = { path = "crates/octos-runtime-support" }
 octos-diagnostics = { path = "crates/octos-diagnostics" }
 octos-research = { path = "crates/octos-research" }
 octos-memory = { path = "crates/octos-memory" }

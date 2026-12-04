@@ -26,7 +26,7 @@ async fn handle_session_list(
             Ok(result) => send_aux_rpc_result(
                 ws,
                 id,
-                octos_core::ui_protocol::methods::SESSION_LIST,
+                octos_ui_protocol::ui_protocol::methods::SESSION_LIST,
                 result,
             ),
             Err(error) => {
@@ -64,7 +64,7 @@ async fn handle_session_list(
             )
             .with_data(json!({
                 "kind": "feature_required",
-                "feature": octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
+                "feature": octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             })),
         );
         return;
@@ -104,7 +104,7 @@ async fn handle_session_list(
             &busy_sessions,
         )
         .await;
-    let method = octos_core::ui_protocol::methods::SESSION_LIST;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_LIST;
     // Collection endpoint — no addressable session id. Treat any
     // (unexpected) 404 as a generic resource-not-found rather than
     // an `UNKNOWN_SESSION` miss.
@@ -146,7 +146,7 @@ async fn handle_session_ref_list(
     let result = super::handlers::SessionQueryService::new(state.clone())
         .list(headers, identity, connection_profile_id, None, &busy_sessions)
         .await;
-    let method = octos_core::ui_protocol::methods::SESSION_LIST;
+    let method = octos_ui_protocol::ui_protocol::methods::SESSION_LIST;
     let context = RestResourceContext::resource("session", "");
     let global = match result {
         Ok(value) => match serde_json::from_value::<Vec<super::handlers::SessionInfo>>(value) {
@@ -215,7 +215,7 @@ async fn handle_session_create(
     pinned_profile_id: Option<&str>,
     features: ConnectionUiFeatures,
     id: String,
-    params: octos_core::ui_protocol::SessionCreateParams,
+    params: octos_ui_protocol::ui_protocol::SessionCreateParams,
 ) -> bool {
     let params = match super::workspace_registry::session_open_params_for_create(
         state,
@@ -404,7 +404,7 @@ fn stamp_session_work_modes(sessions: &mut Value, negotiated: bool) {
 /// listing stays the byte-identical `{ sessions }` it always was, which is
 /// how a client tells the two apart for the same `{cwd}` request.
 fn session_list_result_value(sessions: Value, scope: Option<&SessionListScope>) -> Value {
-    serde_json::to_value(octos_core::ui_protocol::SessionListResult {
+    serde_json::to_value(octos_ui_protocol::ui_protocol::SessionListResult {
         sessions,
         workspace_root: scope.map(|scope| scope.workspace_root.to_string_lossy().into_owned()),
         profile_id: scope.map(|scope| scope.profile_id.clone()),

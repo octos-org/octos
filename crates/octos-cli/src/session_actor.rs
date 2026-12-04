@@ -42,13 +42,14 @@ use octos_bus::{
 use octos_core::AgentId;
 use octos_core::{
     InboundMessage, MAIN_PROFILE_ID, METADATA_SENDER_USER_ID, Message, MessageRole,
-    OutboundMessage, SessionKey, SessionScope,
+    OutboundMessage, SessionKey,
 };
 use octos_llm::{
     AdaptiveMode, AdaptiveRouter, EmbeddingProvider, FailoverEvent, LlmProvider, ProviderRouter,
     ResponsivenessObserver, pricing::model_pricing,
 };
 use octos_memory::{EpisodeStore, MemoryStore};
+use octos_runtime_support::SessionScope;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -3462,10 +3463,11 @@ pub(crate) fn build_gateway_session_scope(
     let encoded_base = octos_bus::session::encode_path_component(&session_id_raw);
     let workspace = data_dir.join("users").join(&encoded_base).join("workspace");
     let scope_session_id = crate::runtime::session::sanitize_scope_session_id(&session_id_raw);
-    let shared_zones: Vec<std::path::PathBuf> = octos_core::DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES
-        .iter()
-        .map(|name| data_dir.join(name))
-        .collect();
+    let shared_zones: Vec<std::path::PathBuf> =
+        octos_runtime_support::DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES
+            .iter()
+            .map(|name| data_dir.join(name))
+            .collect();
     let build = || {
         SessionScope::multi_tenant_at_workspace(
             data_dir.to_path_buf(),
@@ -6012,7 +6014,7 @@ impl SessionActor {
         decision: ApprovalDecision,
         decided_by: &str,
     ) {
-        use octos_core::ui_protocol as uip;
+        use octos_ui_protocol::ui_protocol as uip;
         let mut event = uip::ApprovalDecidedEvent::manual(
             self.session_key.clone(),
             uip::ApprovalId::new(),

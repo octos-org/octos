@@ -21,9 +21,10 @@ use octos_agent::task_inputs::{
 use octos_core::task_inputs::{
     DeclaredInput, InputOutcome, InputReport, OmitReason, parse_declared_inputs,
 };
-use octos_core::ui_protocol::RpcError;
-use octos_core::{Message, SessionKey, SessionScope};
+use octos_core::{Message, SessionKey};
 use octos_llm::LlmProvider;
+use octos_runtime_support::SessionScope;
+use octos_ui_protocol::ui_protocol::RpcError;
 use tracing::{info, warn};
 
 use super::peer_io;

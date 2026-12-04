@@ -4,9 +4,21 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-// Re-export `TurnId` (the protocol identity) so consumers of the typed
-// `Message` constructors can pull all three identity newtypes from one place.
-pub use crate::ui_protocol::TurnId;
+/// Stable identity for one client-visible turn.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TurnId(pub Uuid);
+
+impl TurnId {
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for TurnId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Client-supplied message correlation token.
 ///

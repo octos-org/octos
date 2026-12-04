@@ -1,4 +1,4 @@
-use octos_core::ui_protocol::{HydrateMessageChunk, HydrateMessageCursor};
+use octos_ui_protocol::ui_protocol::{HydrateMessageChunk, HydrateMessageCursor};
 
 async fn send_hydrate_result(
     ws: &WsConnection,
@@ -203,7 +203,7 @@ fn hydrate_frame(
     let cursor = message_range(latest, &result.cursor).ok_or_else(hydrate_budget_error)?;
     Err(RpcError::new(app_ui_codec::FRAME_TOO_LARGE, "Latest transcript rows require chunked reading")
         .with_data(json!({"kind":"hydrate_message_content_required","truncated":true,
-                          "method":octos_core::ui_protocol::methods::SESSION_HYDRATE,"message_cursor":cursor})))
+                          "method":octos_ui_protocol::ui_protocol::methods::SESSION_HYDRATE,"message_cursor":cursor})))
 }
 
 fn hydrate_message_chunk(
@@ -311,7 +311,7 @@ fn deliver_message_chunk(
 #[cfg(test)]
 mod hydrate_response_security_tests {
     use super::*;
-    use octos_core::ui_protocol::{SessionHydrateResult, UiFileMutationNotice};
+    use octos_ui_protocol::ui_protocol::{SessionHydrateResult, UiFileMutationNotice};
 
     #[test]
     fn bounded_hydrate_preserves_the_newest_turn_and_marks_whole_omitted_rows() {

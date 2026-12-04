@@ -40,8 +40,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use octos_core::ui_protocol::TurnId;
 use octos_core::{Message, MessageRole, SessionKey};
+use octos_ui_protocol::ui_protocol::TurnId;
 use serde::{Deserialize, Serialize};
 
 use super::app_binding::{

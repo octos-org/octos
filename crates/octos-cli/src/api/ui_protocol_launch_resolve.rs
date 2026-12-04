@@ -9,7 +9,7 @@ async fn handle_launch_resolve(
     connection_profile_id: Option<&str>,
     features: ConnectionUiFeatures,
     id: String,
-    params: octos_core::ui_protocol::LaunchResolveParams,
+    params: octos_ui_protocol::ui_protocol::LaunchResolveParams,
 ) {
     handle_launch_resolve_with_sticky_policy(
         ws,
@@ -29,7 +29,7 @@ async fn handle_ws_launch_resolve(
     connection_identity: Option<&AuthIdentity>,
     features: ConnectionUiFeatures,
     id: String,
-    params: octos_core::ui_protocol::LaunchResolveParams,
+    params: octos_ui_protocol::ui_protocol::LaunchResolveParams,
 ) {
     handle_launch_resolve(
         ws,
@@ -48,7 +48,7 @@ async fn handle_stdio_launch_resolve(
     _previous_binding: Option<&str>,
     features: ConnectionUiFeatures,
     id: String,
-    params: octos_core::ui_protocol::LaunchResolveParams,
+    params: octos_ui_protocol::ui_protocol::LaunchResolveParams,
 ) {
     handle_launch_resolve_with_sticky_policy(ws, state, None, false, features, id, params).await
 }
@@ -60,7 +60,7 @@ async fn handle_launch_resolve_with_sticky_policy(
     admin_owned_sticky: bool,
     features: ConnectionUiFeatures,
     id: String,
-    params: octos_core::ui_protocol::LaunchResolveParams,
+    params: octos_ui_protocol::ui_protocol::LaunchResolveParams,
 ) {
     match resolve_launch_result_with_sticky_policy(
         state,
@@ -74,7 +74,7 @@ async fn handle_launch_resolve_with_sticky_policy(
             send_aux_rpc_result(
                 ws,
                 id,
-                octos_core::ui_protocol::methods::LAUNCH_RESOLVE,
+                octos_ui_protocol::ui_protocol::methods::LAUNCH_RESOLVE,
                 body,
             );
         }
@@ -90,13 +90,13 @@ fn resolve_launch_result_with_sticky_policy(
     connection_profile_id: Option<&str>,
     admin_owned_sticky: bool,
     features: ConnectionUiFeatures,
-    params: &octos_core::ui_protocol::LaunchResolveParams,
-) -> Result<octos_core::ui_protocol::LaunchResolveResult, RpcError> {
+    params: &octos_ui_protocol::ui_protocol::LaunchResolveParams,
+) -> Result<octos_ui_protocol::ui_protocol::LaunchResolveResult, RpcError> {
     use crate::runtime::launch::{
         LaunchDecision, resolve_admin_launch_decision, resolve_launch_decision,
         scan_folder_sessions,
     };
-    use octos_core::ui_protocol::{LaunchDecisionKind, LaunchResolveResult};
+    use octos_ui_protocol::ui_protocol::{LaunchDecisionKind, LaunchResolveResult};
 
     // The method is advertised only when `session.workspace_cwd.v1` is
     // negotiated; reject a client that calls it without the feature.
@@ -175,7 +175,7 @@ fn resolve_launch_result_with_sticky_policy(
         // open sessions (see `ensure_session_profile_runtime`). Nothing here
         // suspends an account; there is intentionally no user-suspension
         // mechanism today.
-        return Ok(octos_core::ui_protocol::LaunchResolveResult {
+        return Ok(octos_ui_protocol::ui_protocol::LaunchResolveResult {
             decision: LaunchDecisionKind::NoProfile,
             resolved_profile: None,
             existing_profiles: Vec::new(),

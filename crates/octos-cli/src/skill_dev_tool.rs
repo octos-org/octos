@@ -29,7 +29,7 @@ use octos_agent::tools::{
     ConcurrencyClass, TOOL_APPROVAL_CTX, TOOL_CTX, Tool, ToolApprovalDecision, ToolApprovalRequest,
     ToolResult,
 };
-use octos_core::session_scope::{PathClassification, SessionScope};
+use octos_runtime_support::session_scope::{PathClassification, SessionScope};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};

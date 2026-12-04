@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use octos_agent::{ProgressEvent, ProgressReporter};
 use octos_core::SessionKey;
-use octos_core::ui_protocol::{ToolProgressEvent, TurnId, UiNotification};
+use octos_ui_protocol::ui_protocol::{ToolProgressEvent, TurnId, UiNotification};
 
 use super::ui_protocol_ledger::UiProtocolLedger;
 

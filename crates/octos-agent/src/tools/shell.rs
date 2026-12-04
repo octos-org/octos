@@ -679,8 +679,8 @@ pub(crate) fn tree_sovereignty_denial(
     ctx: &MainTreeSovereigntyContext,
 ) -> Option<String> {
     // Main-tree scope only: a fenced peer's clone is a DIFFERENT directory.
-    let cwd = octos_core::session_scope::canonicalize_lossy(effective_cwd);
-    let root = octos_core::session_scope::canonicalize_lossy(&ctx.main_tree_root);
+    let cwd = octos_runtime_support::session_scope::canonicalize_lossy(effective_cwd);
+    let root = octos_runtime_support::session_scope::canonicalize_lossy(&ctx.main_tree_root);
     if cwd != root {
         return None;
     }
@@ -1660,7 +1660,7 @@ impl ChangeReceipt {
 pub(crate) fn snapshot_dirty_paths(cwd: &Path) -> Option<Vec<String>> {
     // The agent can write this repo's `.git/config`; never let it choose
     // what the kernel's own `git status` runs (fsmonitor, filters, hooks).
-    let out = octos_core::agent_repo_git::agent_repo_git(cwd)
+    let out = octos_runtime_support::agent_repo_git::agent_repo_git(cwd)
         .args([
             "--no-optional-locks",
             "status",

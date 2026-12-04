@@ -16,8 +16,8 @@ pub use git::{
     UiGitStatusItem,
 };
 
-use crate::{SessionKey, TaskId, ThreadId};
 use chrono::{DateTime, Utc};
+use octos_core::{SessionKey, TaskId, ThreadId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -371,7 +371,7 @@ pub const UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1: &str =
 /// record existed.
 pub const UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1: &str = "peer.team_message_record.v1";
 
-/// UPCR-2026-RF506E103: [`crate::Message::source`] of the history row that
+/// UPCR-2026-RF506E103: [`octos_core::Message::source`] of the history row that
 /// records a delivered workspace peer message. Its `participant` is the
 /// sending agent. The row is agent-generated input and is never something
 /// the session's user typed.
@@ -744,21 +744,9 @@ pub struct UiCursor {
     pub seq: u64,
 }
 
-/// Stable identity for one client-visible turn.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TurnId(pub Uuid);
-
-impl TurnId {
-    pub fn new() -> Self {
-        Self(Uuid::now_v7())
-    }
-}
-
-impl Default for TurnId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// Re-exported from [`octos_core::TurnId`] so UI protocol consumers can import
+/// `TurnId` directly from `ui_protocol`.
+pub use octos_core::TurnId;
 
 /// Stable identity for an approval request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -3617,7 +3605,7 @@ pub struct SessionAppendMessageParams {
     /// UPCR-2026-053 — who spoke, when several participants share one side
     /// of the conversation (e.g. two preset tutors answering one person).
     /// `user` and `assistant` rows only; one line, no brackets or control
-    /// characters, at most [`crate::MESSAGE_PARTICIPANT_MAX_BYTES`] bytes.
+    /// characters, at most [`octos_core::MESSAGE_PARTICIPANT_MAX_BYTES`] bytes.
     /// Persisted on the row and shown to memory extraction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub participant: Option<String>,
@@ -5077,7 +5065,7 @@ pub struct TurnSpawnCompleteEvent {
 /// Token usage carried on canonical v2 `turn_terminal` projection envelopes
 /// and historical v1 `turn_completed` envelopes.
 ///
-/// Mirrors [`crate::TokenUsage`] but is wire-stable for the M9-γ
+/// Mirrors [`octos_core::TokenUsage`] but is wire-stable for the M9-γ
 /// projection: all fields default to zero, and the field set is frozen
 /// for the v1 envelope. Future fields require a follow-up UPCR.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -8765,3 +8753,7 @@ impl UiNotification {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ui_protocol_tests.rs"]
+mod tests;

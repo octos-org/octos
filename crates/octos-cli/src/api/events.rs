@@ -113,7 +113,7 @@ pub(crate) fn event_to_json(event: &ProgressEvent, thread_id: Option<&str>) -> s
             if !output_preview.is_empty() {
                 value["output_preview"] = serde_json::json!(octos_core::truncated_utf8(
                     output_preview,
-                    octos_core::ui_protocol::ENVELOPE_TOOL_OUTPUT_PREVIEW_MAX,
+                    octos_ui_protocol::ui_protocol::ENVELOPE_TOOL_OUTPUT_PREVIEW_MAX,
                     "…",
                 ));
             }

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use octos_agent::Sandbox;
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ExecutionEnvironmentBackend, ExecutionEnvironmentProbeStatus, ExecutionToolAvailability,
     SessionExecutionEnvironmentReadResult,
 };

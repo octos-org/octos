@@ -62,7 +62,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use octos_core::SessionKey;
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     EnvelopeV2, EnvelopeV2Notification, PayloadV2, RpcError, RpcNotification, SessionOpened,
     TaskRuntimeState, TurnCompletedEvent, TurnErrorEvent, TurnId, UiCursor, UiFileMutationNotice,
     UiNotification, UiProgressEvent, methods,
@@ -1482,7 +1482,7 @@ impl UiProtocolLedger {
         };
         let mut tasks: std::collections::HashMap<
             String,
-            octos_core::ui_protocol::TaskUpdatedEvent,
+            octos_ui_protocol::ui_protocol::TaskUpdatedEvent,
         > = std::collections::HashMap::new();
         let mut started_turns: std::collections::HashMap<
             String,
@@ -1492,7 +1492,7 @@ impl UiProtocolLedger {
             std::collections::HashSet::new();
         let mut agents: std::collections::HashMap<
             String,
-            octos_core::ui_protocol::AgentUpdatedEvent,
+            octos_ui_protocol::ui_protocol::AgentUpdatedEvent,
         > = std::collections::HashMap::new();
         for event in &events {
             let UiProtocolLedgerEvent::Notification(notification) = &event.event else {
@@ -1955,7 +1955,7 @@ impl UiProtocolLedger {
     pub(crate) fn forget_answered_external_question(
         &self,
         session_id: &SessionKey,
-        question_id: &octos_core::ui_protocol::QuestionId,
+        question_id: &octos_ui_protocol::ui_protocol::QuestionId,
     ) {
         let storage_id = self.storage_session_id(session_id);
         if let Some(shard) = self.get_shard(&storage_id) {
@@ -2877,7 +2877,7 @@ impl UiProtocolLedger {
                     _ => self.recover_thread_seq_state(session_id, &thread, &shard.ledger)?,
                 },
             };
-            file.attachment_owner = Some(octos_core::ui_protocol::AttachmentOwnerV2 {
+            file.attachment_owner = Some(octos_ui_protocol::ui_protocol::AttachmentOwnerV2 {
                 assistant_segment_id: state
                     .assistant_segment_id
                     .or_else(|| legacy_attachment_owner(shard, &thread)),
@@ -4701,7 +4701,7 @@ mod t09_ledger_concurrency_tests {
                         turn_id: "t1".into(),
                         client_message_id: None,
                         payload: PayloadV2::TurnTerminal {
-                            outcome: octos_core::ui_protocol::TurnTerminalOutcome::Completed,
+                            outcome: octos_ui_protocol::ui_protocol::TurnTerminalOutcome::Completed,
                             error: None,
                             token_usage: None,
                         },

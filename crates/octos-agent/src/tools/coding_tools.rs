@@ -1156,8 +1156,11 @@ macro_rules! simple_codex_tool {
 /// typed [`UiPlanRecord`]. Accepts item text under `step` / `title` / `content`
 /// and tolerates a few status spellings; assigns a stable 1-based `id` when the
 /// caller doesn't supply one so downstream clients can re-render in place.
-pub(crate) fn normalize_plan(args: &Value, now_ms: i64) -> octos_core::ui_protocol::UiPlanRecord {
-    use octos_core::ui_protocol::{PlanItemStatus, UiPlanItem, UiPlanRecord};
+pub(crate) fn normalize_plan(
+    args: &Value,
+    now_ms: i64,
+) -> octos_ui_protocol::ui_protocol::UiPlanRecord {
+    use octos_ui_protocol::ui_protocol::{PlanItemStatus, UiPlanItem, UiPlanRecord};
     let items = args
         .get("plan")
         .or_else(|| args.get("items"))
@@ -4051,7 +4054,7 @@ fn catalog_score(entry: &ToolCatalogEntry, query: &str, tokens: &[String]) -> i3
 mod tests {
     use super::*;
     use crate::sandbox::NoSandbox;
-    use octos_core::SessionScope;
+    use octos_runtime_support::SessionScope;
 
     fn ctx_for_tenant(root: &Path, tenant: &str, session_key: &str) -> ToolContext {
         let scope = SessionScope::multi_tenant(

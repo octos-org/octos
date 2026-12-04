@@ -19,6 +19,8 @@ office = { path = "../app-skills/office" }
 # `embed-llama` is enabled.
 octos-embed-llama = { workspace = true, optional = true }
 octos-core = { workspace = true }
+octos-ui-protocol = { workspace = true }
+octos-runtime-support = { workspace = true }
 # `github` feature on for Stage 2: enables the shared GitHub Releases client so
 # `octos update --check` + `octos doctor`'s Network category can reach the public
 # Releases API. Self-update mutation stays on the existing `updater.rs` (Stage 3).

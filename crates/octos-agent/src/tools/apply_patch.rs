@@ -25,7 +25,7 @@
 //! Envelope paths must be workspace-relative: absolute paths and `..`
 //! components are rejected outright, then every path goes through the same
 //! workspace-scoping resolution the other file tools use (session-scope-aware
-//! when a [`SessionScope`](octos_core::SessionScope) is threaded through the
+//! when a [`SessionScope`](octos_runtime_support::SessionScope) is threaded through the
 //! [`ToolContext`]). All file I/O uses the shared `O_NOFOLLOW` helpers so
 //! symlinks are rejected atomically.
 //!

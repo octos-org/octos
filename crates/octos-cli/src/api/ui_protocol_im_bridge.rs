@@ -836,7 +836,7 @@ impl<I: PlatformId> ServeImBridge<I> {
                 "d" => ApprovalDecision::Deny,
                 _ => break 'checks "This approval is no longer valid.",
             };
-            let params = octos_core::ui_protocol::ApprovalRespondParams {
+            let params = octos_ui_protocol::ui_protocol::ApprovalRespondParams {
                 session_id: entry.session_id.clone(),
                 approval_id: entry.approval_id.clone(),
                 decision: decision.clone(),
@@ -880,7 +880,7 @@ impl<I: PlatformId> ServeImBridge<I> {
                         error = %error.message,
                         "IM approval answer refused by the server"
                     );
-                    use octos_core::ui_protocol::rpc_error_codes;
+                    use octos_ui_protocol::ui_protocol::rpc_error_codes;
                     if !matches!(
                         error.code,
                         rpc_error_codes::UNKNOWN_APPROVAL_ID
