@@ -1,6 +1,6 @@
 # UPCR-2026-R86FDE405 — Discover installed models on the Octos machine
 
-Status: proposed
+Status: accepted in [#3422](https://github.com/octos-org/octos/pull/3422) on 2026-12-01.
 
 ## Decision record
 
