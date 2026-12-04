@@ -342,13 +342,10 @@ impl EmbedInner {
         // Preserve the old eager API: one context exists before the first
         // synchronous embed. Additional contexts remain demand-allocated.
         let _initial = pool.acquire_blocking()?;
-        let cell = tokio::sync::OnceCell::new();
-        cell.set(pool)
-            .map_err(|_| eyre!("initialize eager llama context once"))?;
         Ok(Arc::new(Self {
             model_path: path.to_path_buf(),
             n_gpu_layers,
-            pool: cell,
+            pool: tokio::sync::OnceCell::new_with(Some(pool)),
         }))
     }
 
@@ -360,26 +357,17 @@ impl EmbedInner {
         })
     }
 
-    fn is_initialized(&self) -> bool {
-        self.pool.get().is_some()
-    }
-
-    async fn ensure_initialized(self: &Arc<Self>) -> Result<()> {
-        if self.is_initialized() {
-            return Ok(());
-        }
+    async fn context_pool(self: &Arc<Self>) -> Result<&Arc<ContextPool>> {
         self.pool
             .get_or_try_init(|| async {
                 let this = self.clone();
-                let pool = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     shared_model(&this.model_path, this.n_gpu_layers).map(ContextPool::new)
                 })
                 .await
-                .map_err(|error| eyre!("join llama model loader: {error}"))??;
-                Ok::<Arc<ContextPool>, eyre::Report>(pool)
+                .map_err(|error| eyre!("join llama model loader: {error}"))?
             })
-            .await?;
-        Ok(())
+            .await
     }
 }
 
@@ -542,8 +530,6 @@ pub struct LlamaEmbedder {
     output_dim: usize,
     default_query: bool,
     max_batch: usize,
-    max_tokens: usize,
-    token_budget: usize,
 }
 
 impl LlamaEmbedder {
@@ -578,14 +564,12 @@ impl LlamaEmbedder {
             output_dim: native_dim,
             default_query: false,
             max_batch: DEFAULT_MAX_BATCH,
-            max_tokens: MAX_TOKENS_PER_SEQ,
-            token_budget: DEFAULT_N_BATCH as usize,
         }
     }
 
     /// Whether model weights and the context have actually been materialized.
     pub fn is_initialized(&self) -> bool {
-        self.inner.is_initialized()
+        self.inner.pool.initialized()
     }
 
     /// Make [`EmbeddingProvider::embed`] treat inputs as queries (default: docs).
@@ -629,15 +613,7 @@ impl LlamaEmbedder {
             .get()
             .ok_or_else(|| eyre!("lazy llama embedder is not initialized; use async embed"))?;
         let checkout = pool.acquire_blocking()?;
-        decode_texts_blocking(
-            &checkout,
-            texts,
-            is_query,
-            self.max_batch,
-            self.max_tokens,
-            self.token_budget,
-            self.output_dim,
-        )
+        decode_texts_blocking(&checkout, texts, is_query, self.max_batch, self.output_dim)
     }
 
     async fn embed_prioritized(
@@ -651,26 +627,15 @@ impl LlamaEmbedder {
         // Admit before lazy initialization too: otherwise the first model
         // load is an unbounded queue of background tasks outside the gate.
         let _permit = self.gate.acquire(priority).await?;
-        self.inner.ensure_initialized().await?;
-        let pool = self.inner.pool.get().expect("initialized above").clone();
+        let pool = self.inner.context_pool().await?;
         let checkout = pool.acquire_async().await?;
         let owned: Vec<String> = texts.iter().map(|text| (*text).to_owned()).collect();
         let max_batch = self.max_batch;
-        let max_tokens = self.max_tokens;
-        let token_budget = self.token_budget;
         let output_dim = self.output_dim;
         let is_query = self.default_query;
         tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            decode_texts_blocking(
-                &checkout,
-                &refs,
-                is_query,
-                max_batch,
-                max_tokens,
-                token_budget,
-                output_dim,
-            )
+            decode_texts_blocking(&checkout, &refs, is_query, max_batch, output_dim)
         })
         .await
         .map_err(|error| eyre!("join llama decode worker: {error}"))?
@@ -682,8 +647,6 @@ fn decode_texts_blocking(
     texts: &[&str],
     is_query: bool,
     max_batch: usize,
-    max_tokens: usize,
-    token_budget: usize,
     output_dim: usize,
 ) -> Result<Vec<Vec<f32>>> {
     if texts.is_empty() {
@@ -705,7 +668,7 @@ fn decode_texts_blocking(
             .borrow_owner()
             .str_to_token(&prompted, AddBos::Always)
             .map_err(|e| eyre!("tokenizing: {e}"))?;
-        t.truncate(max_tokens);
+        t.truncate(MAX_TOKENS_PER_SEQ);
         if t.is_empty() {
             return Err(eyre!("text tokenized to zero tokens"));
         }
@@ -714,7 +677,7 @@ fn decode_texts_blocking(
     let lens: Vec<usize> = tokens.iter().map(Vec::len).collect();
 
     let mut out: Vec<Vec<f32>> = vec![Vec::new(); texts.len()];
-    for group in batch_plan(&lens, max_batch, token_budget) {
+    for group in batch_plan(&lens, max_batch, DEFAULT_N_BATCH as usize) {
         let total: usize = group.iter().map(|&i| lens[i]).sum();
         let mut batch = LlamaBatch::new(total, group.len() as i32);
 
