@@ -158,9 +158,7 @@ pub use snapshot::{
     DEFAULT_SNAPSHOT_KEEP_LAST, SnapshotConfig, SnapshotEditConflict, SnapshotId, SnapshotInfo,
     SnapshotManager,
 };
-pub use steering::{
-    SharedSteerBuffer, SteerBuffer, SteerDrainedCallback,
-};
+pub use steering::{SharedSteerBuffer, SteerBuffer, SteerDrainedCallback};
 pub use subagent_output::{AppendResult, SubAgentOutputRouter};
 pub use subagent_summary::{
     AgentSummaryGenerator, SubAgentSummaryRegistry, SubAgentSummaryWatcher,
