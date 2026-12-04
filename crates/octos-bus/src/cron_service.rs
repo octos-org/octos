@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 use eyre::{Result, WrapErr};
-use octos_core::InboundMessage;
+use octos_core::{InboundMessage, OutboundMessage};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -19,6 +19,17 @@ use crate::cron_types::{CronJob, CronMode, CronOrigin, CronPayload, CronSchedule
 #[async_trait::async_trait]
 pub trait CronDelivery: Send + Sync {
     async fn deliver(&self, job: &CronJob) -> Result<(), String>;
+
+    /// Whether this delivery adapter can deliver `CronMode::Notify` jobs
+    /// verbatim without triggering an LLM turn.
+    fn supports_notify(&self) -> bool {
+        false
+    }
+
+    /// Deliver a `CronMode::Notify` job verbatim without invoking a model turn.
+    async fn deliver_notify(&self, _job: &CronJob) -> Result<(), String> {
+        Err("notify_delivery_unsupported".to_owned())
+    }
 }
 
 const MAX_DELIVERY_ATTEMPTS: u32 = 5;
@@ -29,6 +40,7 @@ pub struct CronService {
     store_path: PathBuf,
     store: Mutex<CronStore>,
     inbound_tx: mpsc::Sender<InboundMessage>,
+    outbound_tx: Option<mpsc::Sender<OutboundMessage>>,
     delivery: Option<std::sync::Arc<dyn CronDelivery>>,
     delivery_in_flight: Mutex<std::collections::HashSet<(String, i64)>>,
     running: AtomicBool,
@@ -71,6 +83,7 @@ impl CronService {
             store_path,
             store: Mutex::new(store),
             inbound_tx,
+            outbound_tx: None,
             delivery: None,
             delivery_in_flight: Mutex::new(std::collections::HashSet::new()),
             running: AtomicBool::new(false),
@@ -89,6 +102,22 @@ impl CronService {
         let mut service = Self::new(store_path, inbound_tx);
         service.delivery = Some(delivery);
         service
+    }
+
+    /// Attach an outbound message sink for verbatim `CronMode::Notify` delivery
+    /// without invoking an LLM turn.
+    pub fn with_outbound(mut self, outbound_tx: mpsc::Sender<OutboundMessage>) -> Self {
+        self.outbound_tx = Some(outbound_tx);
+        self
+    }
+
+    /// Whether this cron service can deliver `CronMode::Notify` jobs verbatim.
+    pub fn supports_notify_delivery(&self) -> bool {
+        self.outbound_tx.is_some()
+            || self
+                .delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.supports_notify())
     }
 
     /// Start the cron service: recompute next runs and arm the timer.
@@ -458,10 +487,18 @@ impl CronService {
             if invalid && let Err(error) = persist_store_locked(&self.store_path, &store) {
                 warn!(%error, "failed to persist invalid cron timestamps; restart will retry quarantine");
             }
+            let in_flight = self
+                .delivery_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             store
                 .jobs
                 .iter()
                 .filter(|j| j.enabled)
+                .filter(|j| {
+                    let occurrence = (j.id.clone(), j.state.next_run_at_ms.unwrap_or(0));
+                    !in_flight.contains(&occurrence)
+                })
                 .filter_map(|j| j.state.next_run_at_ms)
                 .min()
         };
@@ -630,49 +667,30 @@ impl CronService {
             let due_jobs: Vec<CronJob> = tokio::task::spawn_blocking(move || {
                 let mut store = reserve.store.lock().unwrap_or_else(|e| e.into_inner());
                 let mut due = Vec::new();
-                let mut to_delete = Vec::new();
 
                 for stored_job in &mut store.jobs {
                     if !stored_job.is_due(now_ms) {
                         continue;
                     }
-                    if reserve.delivery.is_some() {
-                        let occurrence = (
-                            stored_job.id.clone(),
-                            stored_job.state.next_run_at_ms.unwrap_or(0),
-                        );
-                        if !reserve
-                            .delivery_in_flight
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(occurrence)
-                        {
-                            continue;
-                        }
-                        stored_job.state.delivery_fire_at_ms = stored_job.state.next_run_at_ms;
+                    let occurrence = (
+                        stored_job.id.clone(),
+                        stored_job.state.next_run_at_ms.unwrap_or(0),
+                    );
+                    if !reserve
+                        .delivery_in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(occurrence)
+                    {
+                        continue;
                     }
+                    // Defer advancing `next_run_at_ms` and deleting
+                    // `delete_after_run` one-shot jobs until delivery/send
+                    // succeeds, so crashes or send errors never lose a fire.
+                    stored_job.state.delivery_fire_at_ms = stored_job.state.next_run_at_ms;
                     due.push(stored_job.clone());
-
-                    if reserve.delivery.is_none() {
-                        stored_job.state.last_run_at_ms = Some(now_ms);
-                        stored_job.state.last_status = Some("ok".into());
-                        stored_job.state.last_error = None;
-
-                        if stored_job.delete_after_run {
-                            to_delete.push(stored_job.id.clone());
-                        } else {
-                            stored_job.compute_next_run(now_ms);
-                        }
-                    }
                 }
 
-                store.jobs.retain(|j| !to_delete.contains(&j.id));
-                // A failed write is logged and the tick proceeds —
-                // next_run stays advanced in memory, so no double-fire;
-                // the file catches up on the next successful persist.
-                if let Err(e) = persist_store_locked(&reserve.store_path, &store) {
-                    tracing::warn!("failed to save cron store: {e}");
-                }
                 due
             })
             .await
@@ -686,25 +704,118 @@ impl CronService {
         });
     }
 
-    /// Fire a single job by sending an InboundMessage into the bus.
+    /// Fire a single job, committing schedule advancement or one-shot deletion
+    /// only after delivery succeeds, and always releasing the in-flight slot.
     async fn execute_job(self: &std::sync::Arc<Self>, job: &CronJob) {
+        self.execute_job_inner(job).await;
+        self.finish_delivery(job);
+    }
+
+    async fn execute_job_inner(self: &std::sync::Arc<Self>, job: &CronJob) {
         info!(job_id = %job.id, name = %job.name, mode = ?job.payload.mode, "executing cron job");
 
-        // Notify jobs never reach the bus. The bus is what turns a cron fire
-        // into an `InboundMessage` the gateway answers with a model turn, so
-        // sending one here would spend a turn restating text the job already
-        // holds. Returning before the send is the whole saving: a 60s notify job
-        // costs 1440 deliveries a day and zero tokens.
+        // Notify jobs never enter the inbound agent bus: they deliver
+        // `job.payload.message` verbatim to the outbound channel sink (or a
+        // notify-capable `CronDelivery`), costing zero LLM tokens.
         if job.payload.mode == CronMode::Notify {
-            debug!(
+            if let Some(outbound_tx) = self.outbound_tx.clone() {
+                let channel = job
+                    .payload
+                    .channel
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let chat_id = job
+                    .payload
+                    .chat_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (Some(channel), Some(chat_id)) = (channel, chat_id) else {
+                    warn!(
+                        job_id = %job.id,
+                        channel = ?job.payload.channel,
+                        chat_id = ?job.payload.chat_id,
+                        "cron notify job missing channel or chat_id target"
+                    );
+                    self.record_delivery_failure(job, "notify_target_missing".to_owned())
+                        .await;
+                    return;
+                };
+                let outbound = OutboundMessage {
+                    channel: channel.to_owned(),
+                    chat_id: chat_id.to_owned(),
+                    content: job.payload.message.clone(),
+                    reply_to: None,
+                    media: vec![],
+                    metadata: serde_json::json!({
+                        "cron_job_id": job.id,
+                        "cron_mode": "notify",
+                    }),
+                };
+                let notified = self.shutdown_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.running.load(Ordering::Relaxed) {
+                    warn!(job_id = %job.id, "cron service stopped; deferring notify delivery");
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        warn!(job_id = %job.id, "cron service shut down during notify delivery");
+                    }
+                    res = outbound_tx.send(outbound) => {
+                        match res {
+                            Ok(()) => {
+                                debug!(
+                                    job_id = %job.id,
+                                    channel = %channel,
+                                    "cron notify delivered verbatim without model turn"
+                                );
+                                self.complete_delivery(job).await;
+                            }
+                            Err(e) => {
+                                warn!(error = %e, job_id = %job.id, "failed to send cron notify message to outbound bus");
+                                self.record_delivery_failure(job, "outbound_channel_closed".to_owned()).await;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            if let Some(delivery) = self.delivery.clone() {
+                let notified = self.shutdown_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.running.load(Ordering::Relaxed) {
+                    self.record_delivery_failure(job, "delivery_unavailable".to_owned())
+                        .await;
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        self.record_delivery_failure(job, "delivery_unavailable".to_owned()).await;
+                    }
+                    outcome = delivery.deliver_notify(job) => {
+                        match outcome {
+                            Ok(()) => self.complete_delivery(job).await,
+                            Err(reason) => self.record_delivery_failure(job, reason).await,
+                        }
+                    }
+                }
+                return;
+            }
+
+            warn!(
                 job_id = %job.id,
                 channel = ?job.payload.channel,
-                "cron notify: delivering message verbatim, no model turn"
+                "cron notify job fired without an outbound delivery channel"
             );
-            if self.delivery.is_some() {
-                self.complete_delivery(job).await;
-                self.finish_delivery(job);
-            }
+            self.record_delivery_failure(job, "notify_delivery_unconfigured".to_owned())
+                .await;
             return;
         }
 
@@ -745,7 +856,6 @@ impl CronService {
                     }
                 }
             }
-            self.finish_delivery(job);
             return;
         }
 
@@ -758,32 +868,34 @@ impl CronService {
         // caught by the flag and one that fires after wakes the select.
         // Without this, a full bus channel whose receiver stopped
         // draining at shutdown would park the send forever, pinning the
-        // service Arc. Dropping the delivery on shutdown matches the
-        // old abort semantics: the reservation stays advanced, so the
-        // occurrence is skipped, never double-fired.
+        // service Arc.
         //
         // `biased` with the notify arm FIRST (codex #1612 r6 P2): when
         // shutdown lands between the `running` check and the select's
         // first poll, BOTH arms are ready (the bus may have capacity).
-        // An unbiased select! randomizes the winner, so the send could
-        // deliver a cron message after the service stopped — the old
-        // abort semantics never allowed that. Biased polling makes
-        // cancellation take precedence deterministically.
+        // Biased polling makes cancellation take precedence deterministically.
+        // Because reservation no longer deletes or advances the job before the
+        // send succeeds, a failed send preserves `delete_after_run` one-shots
+        // for retry instead of silently dropping them.
         let notified = self.shutdown_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         if !self.running.load(Ordering::Relaxed) {
-            warn!(job_id = %job.id, "cron service stopped; dropping cron delivery");
+            warn!(job_id = %job.id, "cron service stopped; deferring cron delivery");
             return;
         }
         tokio::select! {
             biased;
             _ = &mut notified => {
-                warn!(job_id = %job.id, "cron service shut down during delivery; dropping cron message");
+                warn!(job_id = %job.id, "cron service shut down during delivery; deferring cron message");
             }
             res = self.inbound_tx.send(msg) => {
-                if let Err(e) = res {
-                    warn!(error = %e, job_id = %job.id, "failed to send cron message to bus");
+                match res {
+                    Ok(()) => self.complete_delivery(job).await,
+                    Err(e) => {
+                        warn!(error = %e, job_id = %job.id, "failed to send cron message to bus");
+                        self.record_delivery_failure(job, "inbound_channel_closed".to_owned()).await;
+                    }
                 }
             }
         }
@@ -1028,4 +1140,207 @@ fn short_id() -> String {
     let id = uuid::Uuid::now_v7();
     let hex = format!("{:032x}", id.as_u128());
     hex[hex.len() - 8..].to_string()
+}
+
+#[cfg(test)]
+mod t08_cron_tests {
+    use super::*;
+
+    fn temp_store_path(label: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "octos-cron-t08-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = dir.join("cron.json");
+        (dir, store)
+    }
+
+    #[tokio::test]
+    async fn t08_oneshot_delete_after_run_preserved_on_bus_send_failure() {
+        let (dir, store_path) = temp_store_path("oneshot-fail");
+        let (inbound_tx, inbound_rx) = mpsc::channel(1);
+        // Drop receiver so bus delivery fails.
+        drop(inbound_rx);
+
+        let service = std::sync::Arc::new(CronService::new(&store_path, inbound_tx));
+        let due_at = Utc::now().timestamp_millis() + 50;
+        let job = service
+            .add_job_with_tz(
+                "one-shot".into(),
+                CronSchedule::At { at_ms: due_at },
+                CronPayload {
+                    message: "fire once".into(),
+                    deliver: true,
+                    channel: Some("telegram".into()),
+                    chat_id: Some("chat-1".into()),
+                    mode: CronMode::Agent,
+                },
+                None,
+            )
+            .expect("add one-shot job");
+        assert!(job.delete_after_run);
+
+        service.start();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        service.stop().await;
+
+        let remaining = service.list_all_jobs();
+        let saved: CronStore =
+            serde_json::from_str(&std::fs::read_to_string(&store_path).expect("read cron.json"))
+                .expect("parse cron.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            remaining.len(),
+            1,
+            "one-shot job must be preserved in memory when bus send fails"
+        );
+        assert_eq!(remaining[0].id, job.id);
+        assert_eq!(remaining[0].state.last_status.as_deref(), Some("error"));
+        assert!(remaining[0].state.delivery_attempts >= 1);
+        assert_eq!(
+            saved.jobs.len(),
+            1,
+            "one-shot job must be preserved on disk when bus send fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn t08_notify_mode_fails_loudly_without_outbound_sink() {
+        let (dir, store_path) = temp_store_path("notify-no-sink");
+        let (inbound_tx, mut inbound_rx) = mpsc::channel(4);
+
+        let service = std::sync::Arc::new(CronService::new(&store_path, inbound_tx));
+        let due_at = Utc::now().timestamp_millis() + 50;
+        let job = service
+            .add_job_with_tz(
+                "notify-no-sink".into(),
+                CronSchedule::At { at_ms: due_at },
+                CronPayload {
+                    message: "standup".into(),
+                    deliver: true,
+                    channel: Some("telegram".into()),
+                    chat_id: Some("chat-1".into()),
+                    mode: CronMode::Notify,
+                },
+                None,
+            )
+            .expect("add notify job");
+
+        service.start();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        service.stop().await;
+
+        let inbound = inbound_rx.try_recv();
+        let remaining = service.list_all_jobs();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            inbound.is_err(),
+            "Notify mode must never send an InboundMessage (LLM turn)"
+        );
+        assert_eq!(
+            remaining.len(),
+            1,
+            "Notify job without outbound sink must not silently vanish as ok"
+        );
+        assert_eq!(remaining[0].id, job.id);
+        assert_eq!(remaining[0].state.last_status.as_deref(), Some("error"));
+    }
+
+    #[tokio::test]
+    async fn t08_notify_mode_delivers_verbatim_outbound_without_inbound_llm_turn() {
+        let (dir, store_path) = temp_store_path("notify-ok");
+        let (inbound_tx, mut inbound_rx) = mpsc::channel(4);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(4);
+
+        let service = std::sync::Arc::new(
+            CronService::new(&store_path, inbound_tx).with_outbound(outbound_tx),
+        );
+        assert!(service.supports_notify_delivery());
+
+        let due_at = Utc::now().timestamp_millis() + 50;
+        let job = service
+            .add_job_with_tz(
+                "standup-reminder".into(),
+                CronSchedule::At { at_ms: due_at },
+                CronPayload {
+                    message: "Daily standup starts now".into(),
+                    deliver: true,
+                    channel: Some("telegram".into()),
+                    chat_id: Some("chat-42".into()),
+                    mode: CronMode::Notify,
+                },
+                None,
+            )
+            .expect("add notify job");
+
+        service.start();
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("timed out waiting for notify outbound message")
+            .expect("outbound message");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        service.stop().await;
+
+        let inbound = inbound_rx.try_recv();
+        let remaining = service.list_all_jobs();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(delivered.channel, "telegram");
+        assert_eq!(delivered.chat_id, "chat-42");
+        assert_eq!(delivered.content, "Daily standup starts now");
+        assert_eq!(delivered.metadata["cron_job_id"], job.id);
+        assert_eq!(delivered.metadata["cron_mode"], "notify");
+        assert!(
+            inbound.is_err(),
+            "Notify mode must never invoke an agent LLM turn via inbound_tx"
+        );
+        assert!(
+            remaining.is_empty(),
+            "one-shot Notify job should be removed once outbound delivery succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn t08_oneshot_delete_after_run_removed_after_bus_send_succeeds() {
+        let (dir, store_path) = temp_store_path("oneshot-ok");
+        let (inbound_tx, mut inbound_rx) = mpsc::channel(4);
+
+        let service = std::sync::Arc::new(CronService::new(&store_path, inbound_tx));
+        let due_at = Utc::now().timestamp_millis() + 50;
+        service
+            .add_job_with_tz(
+                "one-shot-ok".into(),
+                CronSchedule::At { at_ms: due_at },
+                CronPayload {
+                    message: "run once".into(),
+                    deliver: true,
+                    channel: Some("telegram".into()),
+                    chat_id: Some("chat-1".into()),
+                    mode: CronMode::Agent,
+                },
+                None,
+            )
+            .expect("add one-shot job");
+
+        service.start();
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), inbound_rx.recv())
+            .await
+            .expect("timed out waiting for inbound message")
+            .expect("inbound message");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        service.stop().await;
+
+        let remaining = service.list_all_jobs();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(msg.content, "run once");
+        assert!(
+            remaining.is_empty(),
+            "one-shot job should be removed after bus send succeeds"
+        );
+    }
 }

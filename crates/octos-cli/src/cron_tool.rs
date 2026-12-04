@@ -842,6 +842,29 @@ impl CronTool {
             _ => CronMode::Agent,
         };
 
+        if mode == CronMode::Notify {
+            if !self.service.supports_notify_delivery() {
+                return Ok(ToolResult {
+                    output: "Cron mode 'notify' is unavailable because no outbound delivery \
+                             channel is configured on this cron service. Use mode='agent' instead."
+                        .into(),
+                    success: false,
+                    ..Default::default()
+                });
+            }
+            let has_channel = channel.as_deref().is_some_and(|c| !c.trim().is_empty());
+            let has_chat_id = chat_id.as_deref().is_some_and(|c| !c.trim().is_empty());
+            if !has_channel || !has_chat_id {
+                return Ok(ToolResult {
+                    output: "Cron mode 'notify' requires both non-empty 'channel' and 'chat_id' \
+                             delivery targets."
+                        .into(),
+                    success: false,
+                    ..Default::default()
+                });
+            }
+        }
+
         let payload = CronPayload {
             message,
             deliver: channel.is_some(),
@@ -1000,5 +1023,96 @@ fn truncate(s: &str, max: usize) -> String {
     } else {
         let end: String = s.chars().take(max).collect();
         format!("{end}...")
+    }
+}
+
+#[cfg(test)]
+mod t08_cron_tool_tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn t08_cron_tool_rejects_notify_mode_when_no_outbound_sink_configured() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (inbound_tx, _inbound_rx) = mpsc::channel(4);
+        let service = Arc::new(CronService::new(tmp.path().join("cron.json"), inbound_tx));
+        let tool = CronTool::with_context(service.clone(), "telegram", "chat-1");
+
+        let res = tool
+            .execute(&serde_json::json!({
+                "action": "add",
+                "mode": "notify",
+                "message": "hello",
+                "after_seconds": 60
+            }))
+            .await
+            .expect("execute");
+
+        assert!(
+            !res.success,
+            "notify mode must be rejected when no outbound sink is configured; got: {}",
+            res.output
+        );
+        assert!(service.list_all_jobs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn t08_cron_tool_rejects_notify_mode_when_target_missing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (inbound_tx, _inbound_rx) = mpsc::channel(4);
+        let (outbound_tx, _outbound_rx) = mpsc::channel(4);
+        let service = Arc::new(
+            CronService::new(tmp.path().join("cron.json"), inbound_tx).with_outbound(outbound_tx),
+        );
+        let tool = CronTool::with_context(service.clone(), "", "");
+
+        let res = tool
+            .execute(&serde_json::json!({
+                "action": "add",
+                "mode": "notify",
+                "message": "hello",
+                "after_seconds": 60
+            }))
+            .await
+            .expect("execute");
+
+        assert!(
+            !res.success,
+            "notify mode must require channel and chat_id; got: {}",
+            res.output
+        );
+        assert!(service.list_all_jobs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn t08_cron_tool_accepts_notify_mode_when_outbound_and_target_configured() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (inbound_tx, _inbound_rx) = mpsc::channel(4);
+        let (outbound_tx, _outbound_rx) = mpsc::channel(4);
+        let service = Arc::new(
+            CronService::new(tmp.path().join("cron.json"), inbound_tx).with_outbound(outbound_tx),
+        );
+        let tool = CronTool::with_context(service.clone(), "telegram", "chat-99");
+
+        let res = tool
+            .execute(&serde_json::json!({
+                "action": "add",
+                "mode": "notify",
+                "message": "ping",
+                "after_seconds": 60
+            }))
+            .await
+            .expect("execute");
+
+        assert!(
+            res.success,
+            "expected notify creation to succeed: {}",
+            res.output
+        );
+        let jobs = service.list_all_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].payload.mode, CronMode::Notify);
+        assert_eq!(jobs[0].payload.channel.as_deref(), Some("telegram"));
+        assert_eq!(jobs[0].payload.chat_id.as_deref(), Some("chat-99"));
     }
 }

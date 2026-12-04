@@ -182,18 +182,24 @@ impl MonitorSpec {
     }
 }
 
-/// Stable 64-bit hex hash of one filtered batch — the `<line-hash>`
+/// Stable 64-bit FNV-1a hex hash of one filtered batch — the `<line-hash>`
 /// component of the `monitor:<id>:<line-hash>` dedupe key (#1977) and the
-/// persisted poll-mode change baseline (`last_emit_hash`).
+/// persisted poll-mode change baseline (`last_emit_hash`). Deterministic
+/// across Rust toolchain upgrades (unlike `DefaultHasher`).
 pub(crate) fn monitor_batch_hash(lines: &[String]) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x00000100000001B3;
+    let mut hash = FNV_OFFSET;
     for line in lines {
-        line.hash(&mut hasher);
+        for &byte in line.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
         // Delimit so ["ab","c"] never collides with ["a","bc"].
-        0xffu8.hash(&mut hasher);
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV_PRIME);
     }
-    format!("{:016x}", hasher.finish())
+    format!("{hash:016x}")
 }
 
 /// FIXED (tumbling) one-hour event-rate accountant for flood control.

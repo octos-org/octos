@@ -23,31 +23,36 @@ pub(crate) mod supervisor_store;
 pub(crate) mod workspace_scope;
 
 /// Stable, collision-resistant filename-safe hash of a session id.
-/// Renders as 16 hex chars (64 bits) from `DefaultHasher` (SipHash-1-3).
+/// Renders as 16 lowercase hex chars (64 bits) from `sha2::Sha256`,
+/// matching `session_actor::hashed_session_sidecar_path` and deterministic
+/// across Rust toolchain upgrades.
 ///
 /// Lives here (rather than in `api::ui_protocol`, where it was defined)
 /// because `monitor_runtime`'s durable note channel derives its filenames
 /// from the SAME hash as the goal-notes channel, and `monitor_runtime` is no
 /// longer `api`-gated. `api::ui_protocol` re-exports it so its own call sites
 /// keep resolving unchanged.
-///
-/// # Caveats
-///
-/// - NOT cryptographic. SipHash's collision resistance is adequate for a
-///   profile-private inbox dir under a single-process trust boundary, but
-///   an adversary who can choose session ids AND access the inbox dir
-///   could force collisions. If that threat model changes, swap to a
-///   cryptographic hash (sha2::Sha256) or a collision-free encoding
-///   (percent-encoding the raw session id).
-/// - `DefaultHasher`'s algorithm is NOT guaranteed stable across Rust
-///   releases. A pending `.notes` file written under release N may become
-///   orphaned (unfindable by release N+1). The wake is best-effort (the
-///   goal ledger is the source of truth), so this is acceptable — but do
-///   NOT rely on this filename for anything durable.
 pub(crate) fn hash_session_for_inbox(session_id: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    session_id.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(session_id.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+#[cfg(test)]
+mod t08_hash_tests {
+    use super::*;
+
+    #[test]
+    fn t08_hash_session_for_inbox_matches_sha256_prefix() {
+        use sha2::{Digest, Sha256};
+        let input = "octos:local:tui#coding";
+        let digest = Sha256::digest(input.as_bytes());
+        let expected: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hash_session_for_inbox(input), expected);
+        assert_eq!(hash_session_for_inbox(input).len(), 16);
+    }
 }

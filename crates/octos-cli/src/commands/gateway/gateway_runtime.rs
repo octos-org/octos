@@ -706,10 +706,10 @@ impl GatewayRuntime {
         let out_tx = agent_handle.outbound_sender();
 
         // Initialize cron service
-        let cron_service = Arc::new(CronService::new(
-            data_dir.join("cron.json"),
-            cron_inbound_tx,
-        ));
+        let cron_service = Arc::new(
+            CronService::new(data_dir.join("cron.json"), cron_inbound_tx)
+                .with_outbound(out_tx.clone()),
+        );
         cron_service.start();
 
         // Initialize heartbeat service
