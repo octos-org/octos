@@ -21,6 +21,26 @@ pub fn create_provider_with_api_type(
     base_url: Option<String>,
     api_type: Option<&str>,
 ) -> Result<Arc<dyn LlmProvider>> {
+    let provider = build_provider(name, config, model, base_url, api_type)?;
+    if config
+        .spend_limits
+        .as_ref()
+        .is_some_and(|limits| limits.capped())
+    {
+        return Ok(Arc::new(
+            octos_llm::middleware::MiddlewareStack::new(provider).require_turn_billing(),
+        ));
+    }
+    Ok(provider)
+}
+
+fn build_provider(
+    name: &str,
+    config: &Config,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_type: Option<&str>,
+) -> Result<Arc<dyn LlmProvider>> {
     if name == "custom" {
         return create_custom_provider(config, model, base_url, api_type);
     }

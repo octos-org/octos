@@ -1,7 +1,7 @@
 //! OpenAI (GPT) provider implementation.
 
 mod billing;
-pub use billing::OpenAiBilling;
+pub use billing::{OpenAiBilling, has_turn_billing, with_turn_billing};
 
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
@@ -816,16 +816,19 @@ impl OpenAIProvider {
                 _ => (None, None),
             };
 
+        let max_tokens = config.max_tokens.or_else(|| {
+            billing::has_turn_billing().then(|| crate::context::max_output_tokens(&self.model))
+        });
         OpenAIRequest {
             model: &self.model,
             messages: openai_messages,
             max_tokens: if self.hints.uses_completion_tokens {
                 None
             } else {
-                config.max_tokens
+                max_tokens
             },
             max_completion_tokens: if self.hints.uses_completion_tokens {
-                config.max_tokens.or(Some(4096))
+                max_tokens.or(Some(4096))
             } else {
                 None
             },
@@ -1722,7 +1725,7 @@ pub(crate) fn parse_openai_sse_events(event: &SseEvent) -> Vec<StreamEvent> {
 
 fn parse_openai_sse_with_usage(
     event: &SseEvent,
-    final_usage: Option<&mut Option<serde_json::Value>>,
+    final_usage: Option<(&mut Option<serde_json::Value>, bool)>,
 ) -> Vec<StreamEvent> {
     if event.data == "[DONE]" {
         return vec![];
@@ -1830,14 +1833,16 @@ fn parse_openai_sse_with_usage(
         }));
     }
 
-    if let Some(slot) = final_usage {
-        // include_usage sends the total in a choices-empty frame after finish_reason.
-        *slot =
-            if data["choices"].as_array().is_some_and(Vec::is_empty) && data["usage"].is_object() {
-                Some(data["usage"].take())
-            } else {
-                None
-            };
+    if let Some((slot, finished)) = final_usage
+        && data["usage"].is_object()
+        && data["choices"].as_array().is_some_and(|choices| {
+            (finished && choices.is_empty())
+                || choices
+                    .iter()
+                    .any(|choice| choice["finish_reason"].is_string())
+        })
+    {
+        *slot = Some(data["usage"].take());
     }
 
     events

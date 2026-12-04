@@ -206,9 +206,14 @@ pub struct RefreshKnobs {
     pub pending_confirm_days: u32,
 }
 
+mod model_spend;
+pub use model_spend::{ConfiguredModelPrice, ModelSpendConfig};
+
 /// LLM provider configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limits: Option<ModelSpendConfig>,
     /// Config version for migration.
     #[serde(default)]
     pub version: Option<u32>,

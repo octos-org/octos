@@ -44,6 +44,7 @@ pub trait LlmMiddleware: Send + Sync {
 pub struct MiddlewareStack {
     inner: Arc<dyn LlmProvider>,
     layers: Vec<Arc<dyn LlmMiddleware>>,
+    requires_billing: bool,
 }
 
 impl MiddlewareStack {
@@ -52,7 +53,28 @@ impl MiddlewareStack {
         Self {
             inner: provider,
             layers: Vec::new(),
+            requires_billing: false,
         }
+    }
+
+    /// Require a priced physical send even if another runtime uses this provider.
+    pub fn require_turn_billing(mut self) -> Self {
+        self.requires_billing = true;
+        self
+    }
+
+    fn check_billing(&self) -> Result<()> {
+        if self.requires_billing {
+            eyre::ensure!(
+                crate::openai::has_turn_billing(),
+                "Spend limit active: this model call has no attributed turn"
+            );
+            eyre::ensure!(
+                self.inner.api_style() == Some(crate::provider::ApiStyle::OpenAiChatCompletions),
+                "Spend limit active: this adapter cannot reserve priced requests; configure an OpenAI-compatible route with input and output prices"
+            );
+        }
+        Ok(())
     }
 
     /// Add a middleware layer. Layers execute in insertion order.
@@ -70,6 +92,7 @@ impl LlmProvider for MiddlewareStack {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
+        self.check_billing()?;
         // Run before hooks — any can short-circuit
         for layer in &self.layers {
             if let Some(cached) = layer.before(messages, tools, config).await? {
@@ -104,6 +127,7 @@ impl LlmProvider for MiddlewareStack {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
+        self.check_billing()?;
         if !self.layers.is_empty() {
             tracing::debug!(
                 layer_count = self.layers.len(),
@@ -112,6 +136,18 @@ impl LlmProvider for MiddlewareStack {
             );
         }
         self.inner.chat_stream(messages, tools, config).await
+    }
+
+    async fn ensure_ready(&self) {
+        self.inner.ensure_ready().await
+    }
+
+    fn max_output_tokens(&self) -> u32 {
+        self.inner.max_output_tokens()
+    }
+
+    fn estimate_request_tokens(&self, messages: &[Message], tools: &[ToolSpec]) -> u32 {
+        self.inner.estimate_request_tokens(messages, tools)
     }
 
     fn accepts_image_input(&self) -> bool {
