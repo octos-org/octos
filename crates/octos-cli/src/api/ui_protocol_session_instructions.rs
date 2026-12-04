@@ -3,7 +3,7 @@ use super::*;
 use crate::runtime::SessionRuntime;
 use octos_bus::session::delivery::DeliveryWorkspace;
 use octos_core::gateway::DeliveryFileStamp;
-use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
@@ -267,7 +267,8 @@ fn publish(
         .into();
     let result = (|| {
         if let Some(bits) = current.mode {
-            fchmod(&file, Mode::from_bits_truncate(bits)).map_err(|err| unavailable(err.into()))?;
+            file.set_permissions(std::fs::Permissions::from_mode(bits))
+                .map_err(unavailable)?;
         }
         file.write_all(content.as_bytes()).map_err(unavailable)?;
         file.sync_all().map_err(unavailable)?;
