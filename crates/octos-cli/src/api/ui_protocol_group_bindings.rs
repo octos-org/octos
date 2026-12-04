@@ -42,15 +42,9 @@ pub(super) async fn dispatch(
     let record = workspace_registry::resolve_session_ref(state, profile_scope, &p.session_ref)
         .map_err(|_| not_found())?;
     let profile = &record.profile_id;
-    let generation = notification_rpc::check_owner(state, identity, profile_scope, profile)
-        .map_err(|_| not_found())?;
-    if let AuthIdentity::User {
-        account_created_at, ..
-    } = identity
-        && generation != *account_created_at
-    {
-        return Err(not_found());
-    }
+    let generation =
+        notification_rpc::check_owner_generation(state, identity, profile_scope, profile)
+            .map_err(|_| not_found())?;
     let data_dir = super::super::handlers::resolve_profile_data_dir_by_id(state, profile)
         .map_err(|_| not_found())?;
     let workspace = record
@@ -106,6 +100,7 @@ pub(super) async fn dispatch(
         .as_deref()
         .filter(|id| !id.is_empty() && id.len() <= 256)
         .ok_or_else(invalid)?;
+    let _admission = ledger.group_admission.lock().await;
     let mutation = match request.method.as_str() {
         wire::PAIR => {
             let id = p.destination_id.as_deref().ok_or_else(invalid)?;

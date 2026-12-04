@@ -30,6 +30,13 @@ use crate::prompt_context::PromptContextPhase;
 use crate::session::SessionLimits;
 use crate::tools::{TURN_ATTACHMENT_CTX, TurnAttachmentContext};
 
+pub type InlineToolApproval = Arc<
+    dyn Fn(crate::approval::PendingApprovalDraft) -> futures::future::BoxFuture<'static, bool>
+        + Send
+        + Sync,
+>;
+tokio::task_local! { static INLINE_TOOL_APPROVAL: Option<InlineToolApproval>; }
+
 const MAX_PARALLEL_TOOL_CALLS_PER_BATCH: usize = 8;
 /// #27d (R4) — per-TURN budget for feeding a malformed-tool-call diagnostic
 /// back to the model as a user message (self-correction buffer). Cumulative
@@ -431,6 +438,13 @@ impl Drop for PersistentRetryStateGuard {
 }
 
 impl Agent {
+    pub async fn with_inline_tool_approval<T>(
+        approve: Option<InlineToolApproval>,
+        future: impl Future<Output = T>,
+    ) -> T {
+        INLINE_TOOL_APPROVAL.scope(approve, future).await
+    }
+
     /// Classify a raw error escaping the agent loop into a `HarnessError`,
     /// increment the `octos_loop_error_total{variant, recovery}` counter, and
     /// emit a structured error event via the local harness event sink (if
@@ -3518,7 +3532,7 @@ impl Agent {
         // executed non-matching peers): not executing anything around a
         // gated call is simpler and strictly safer.
         if let Some(rules) = self.config.human_approval_rules.as_ref() {
-            let matched = response.tool_calls.iter().find_map(|tc| {
+            let mut candidates = response.tool_calls.iter().filter_map(|tc| {
                 self.tools.get(&tc.name)?;
                 let outer = wire_response
                     .tool_calls
@@ -3536,6 +3550,22 @@ impl Agent {
                 rule.tools = vec![tc.name.clone()];
                 Some((tc.name.clone(), tc.id.clone(), tc.arguments.clone(), rule))
             });
+            let mut matched = candidates.next();
+            if let Ok(Some(approve)) = INLINE_TOOL_APPROVAL.try_with(Clone::clone) {
+                while let Some((name, id, args, rule)) = matched.as_mut() {
+                    let draft = crate::approval::HumanApprovalRules::new(vec![rule.clone()])
+                        .draft_for_tool_call(name, id, args.clone(), chrono::Utc::now());
+                    let approved = match draft {
+                        Ok(Some(draft)) => approve(draft).await,
+                        _ => false,
+                    };
+                    if !approved {
+                        rule.action = crate::approval::ApprovalRuleAction::Deny;
+                        break;
+                    }
+                    matched = candidates.next();
+                }
+            }
             if let Some((matched_name, matched_id, matched_args, rule)) = matched {
                 let matched_action = rule.action;
                 let rules = crate::approval::HumanApprovalRules::new(vec![rule]);

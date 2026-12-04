@@ -52,6 +52,13 @@ pub struct Observation {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupApproval {
+    pub group: crate::im_group_bindings::Group,
+    pub claim: crate::im_group_bindings::Claim,
+    pub destination_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Delivery {
     pub event_id: Uuid,
@@ -62,6 +69,8 @@ pub struct Delivery {
     pub state: DeliveryState,
     pub outcome: Option<SendResult>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupApproval>,
 }
 
 pub enum SetResult {
@@ -162,14 +171,30 @@ impl NotificationOutbox {
         source: &str,
         mut event: Observation,
         now: DateTime<Utc>,
+        direct: Option<GroupApproval>,
     ) -> Result<Option<Uuid>> {
         let tx = self.0.begin_write()?;
         let settings = tx.open_table(SETTINGS)?;
+        let (group, setting) = match direct {
+            Some(group) if event.kind == EventKind::ApprovalRequested => {
+                let setting = Setting {
+                    revision: group.claim.revision,
+                    since: Some(event.occurred_at),
+                    subscription: Some(Subscription {
+                        destination_id: group.destination_id.clone(),
+                        events: [EventKind::ApprovalRequested].into(),
+                    }),
+                };
+                (Some(group), Some(setting))
+            }
+            Some(_) => return Ok(None),
+            None => (None, read_json(&settings, source)?),
+        };
         let Some(Setting {
             subscription: Some(subscription),
             revision,
             since,
-        }) = read_json(&settings, source)?
+        }) = setting
         else {
             return Ok(None);
         };
@@ -214,6 +239,7 @@ impl NotificationOutbox {
             state: DeliveryState::Queued,
             outcome: None,
             updated_at: now,
+            group,
         };
         occurrences.insert(key.as_str(), id.as_str())?;
         drop(occurrences);
@@ -277,9 +303,12 @@ impl NotificationOutbox {
         let mut events = tx.open_table(EVENTS)?;
         let mut row: Delivery =
             read_json(&events, &id)?.ok_or_else(|| eyre::eyre!("queued notification missing"))?;
-        let setting: Setting = read_json(&tx.open_table(SETTINGS)?, &row.source)?
-            .ok_or_else(|| eyre::eyre!("notification setting missing"))?;
-        row.state = if row.revision != setting.revision {
+        let revoked = row.group.is_none()
+            && read_json::<Setting>(&tx.open_table(SETTINGS)?, &row.source)?
+                .ok_or_else(|| eyre::eyre!("notification setting missing"))?
+                .revision
+                != row.revision;
+        row.state = if revoked {
             DeliveryState::Revoked
         } else if row.event.expires_at.is_some_and(|expiry| expiry <= now) {
             DeliveryState::Expired

@@ -70,7 +70,6 @@ struct Callback {
     key: String,
     token: String,
     bridge: Arc<ServeImBridge<String>>,
-    ledger: Arc<super::UiProtocolLedger>,
     shutdown: CancellationToken,
 }
 
@@ -79,7 +78,6 @@ pub(super) fn router(
     key: String,
     token: String,
     bridge: Arc<ServeImBridge<String>>,
-    ledger: Arc<super::UiProtocolLedger>,
     shutdown: CancellationToken,
 ) -> Router {
     Router::new()
@@ -90,7 +88,6 @@ pub(super) fn router(
             key,
             token,
             bridge,
-            ledger,
             shutdown,
         }))
 }
@@ -138,14 +135,18 @@ impl Callback {
                             bot: app.into(),
                             tenant: Some(tenant),
                         };
-                        if let Err(error) = super::group_bindings::handle_pairing(
-                            &self.ledger,
-                            installation,
-                            message,
-                        )
-                        .await
+                        let bot = self.bot.clone();
+                        let parent = message.message_id.clone();
+                        let thread = message.topic_id.is_some();
+                        if let Err(error) = self
+                            .bridge
+                            .turns
+                            .receive_group(installation, message, move |text| async move {
+                                bot.api.reply_group_text(&parent, &text, thread).await
+                            })
+                            .await
                         {
-                            tracing::error!(%error, "Feishu group pairing storage unavailable");
+                            tracing::warn!(%error, "Feishu group message unavailable");
                             return StatusCode::SERVICE_UNAVAILABLE.into_response();
                         }
                     }

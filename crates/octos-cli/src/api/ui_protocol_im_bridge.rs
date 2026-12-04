@@ -338,7 +338,7 @@ pub(crate) enum Delivery {
 }
 
 pub(crate) struct ServeImBridge<I = i64> {
-    turns: ExternalTurns,
+    pub(super) turns: ExternalTurns,
     channel: Arc<dyn ImChannel<I>>,
     /// UPCR-2026-R0181A057: where received/sent/unconfirmed counts go.
     status: super::im_status::ImStatusRegistry,

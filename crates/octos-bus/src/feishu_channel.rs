@@ -807,8 +807,12 @@ impl FeishuChannel {
 
     /// A Feishu reply is confirmed only when the platform returns its new message id.
     pub async fn reply_text(&self, parent: &str, text: &str) -> Result<()> {
+        self.reply_group_text(parent, text, false).await
+    }
+
+    pub async fn reply_group_text(&self, parent: &str, text: &str, in_thread: bool) -> Result<()> {
         let content = serde_json::json!({ "text": text }).to_string();
-        self.reply_message_returning_id(parent, "text", &content)
+        self.reply_message_returning_id(parent, "text", &content, in_thread)
             .await?
             .filter(|id| !id.is_empty())
             .ok_or_else(|| eyre::eyre!("Feishu did not confirm the reply"))?;
@@ -1139,7 +1143,7 @@ impl FeishuChannel {
         msg_type: &str,
         content: &str,
     ) -> Result<()> {
-        self.reply_message_returning_id(parent_message_id, msg_type, content)
+        self.reply_message_returning_id(parent_message_id, msg_type, content, false)
             .await?;
         Ok(())
     }
@@ -1150,13 +1154,17 @@ impl FeishuChannel {
         parent_message_id: &str,
         msg_type: &str,
         content: &str,
+        in_thread: bool,
     ) -> Result<Option<String>> {
         let token = self.get_token().await?;
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "msg_type": msg_type,
             "content": content,
         });
+        if in_thread {
+            body["reply_in_thread"] = serde_json::json!(true);
+        }
 
         let resp: serde_json::Value = self
             .http
@@ -1753,7 +1761,7 @@ impl Channel for FeishuChannel {
         });
         let card_str = card.to_string();
         if let Some(parent_id) = msg.reply_to.as_deref() {
-            self.reply_message_returning_id(parent_id, "interactive", &card_str)
+            self.reply_message_returning_id(parent_id, "interactive", &card_str, false)
                 .await
         } else {
             self.send_message_returning_id(&msg.chat_id, "interactive", &card_str)

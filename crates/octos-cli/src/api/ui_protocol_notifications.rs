@@ -103,6 +103,23 @@ pub(super) fn check_owner(
     }
 }
 
+pub(super) fn check_owner_generation(
+    state: &AppState,
+    identity: &AuthIdentity,
+    scope: Option<&str>,
+    profile: &str,
+) -> Result<Option<chrono::DateTime<Utc>>, RpcError> {
+    let current = check_owner(state, identity, scope, profile)?;
+    if let AuthIdentity::User {
+        account_created_at, ..
+    } = identity
+        && current != *account_created_at
+    {
+        return Err(not_found());
+    }
+    Ok(current)
+}
+
 struct Resource {
     data_dir: PathBuf,
     key: String,
@@ -236,7 +253,7 @@ pub(super) async fn rpc(
     if request.method == NOTIFICATION_RESOLVE {
         let p: wire::ResolveParams = serde_json::from_value(request.params.clone())
             .map_err(|_| RpcError::invalid_params("Expected an event ID"))?;
-        return resolve(state, events, identity, connection_profile, p.event_id)
+        return resolve(state, ledger, identity, connection_profile, p.event_id)
             .await
             .map(|(r, _)| json!(r));
     }
@@ -311,7 +328,7 @@ pub(super) async fn rpc(
 
 async fn resolve(
     state: &Arc<AppState>,
-    events: &NotificationEvents,
+    ledger: &UiProtocolLedger,
     identity: &AuthIdentity,
     scope: Option<&str>,
     id: uuid::Uuid,
@@ -324,12 +341,25 @@ async fn resolve(
         else {
             continue;
         };
-        let Some(store) = events.store(&dir, false).map_err(storage)? else {
+        let Some(store) = ledger.notifications.store(&dir, false).map_err(storage)? else {
             continue;
         };
         let Some(row) = store.get(id).map_err(storage)? else {
             continue;
         };
+        if let Some(group) = &row.group {
+            check_owner_generation(state, identity, scope, &profile)?;
+            if !super::super::notification_events::group_delivery_current(
+                state,
+                ledger,
+                group,
+                row.event.approval_id.as_deref(),
+            )
+            .await
+            {
+                return Err(not_found());
+            }
+        }
         let Ok((_, source)) = serde_json::from_str::<(String, wire::Source)>(&row.source) else {
             return Err(not_found());
         };
@@ -410,7 +440,7 @@ pub(super) async fn approval_link(
         return Ok(None);
     };
     let identity = identity.ok_or_else(not_found)?;
-    let (resolved, row) = resolve(state, &ledger.notifications, identity, scope, id).await?;
+    let (resolved, row) = resolve(state, ledger, identity, scope, id).await?;
     if resolved.session_id.as_deref() != Some(params.session_id.0.as_str())
         || row.event.kind != wire::EventKind::ApprovalRequested
         || row
