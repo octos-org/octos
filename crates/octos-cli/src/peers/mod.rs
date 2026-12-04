@@ -246,36 +246,6 @@ pub(crate) fn peer_task_registry() -> &'static PeerTaskRegistry {
     PEER_TASK_REGISTRY.get_or_init(PeerTaskRegistry::default)
 }
 
-/// #1868 Phase 1 — bind a staged peer to a supervised task.
-///
-/// The task is registered against the MASTER's session, not the peer's: it
-/// represents "this master has a peer working for it", which is exactly the
-/// question liveness asks.
-///
-/// Returns `None` when the supervisor refuses the registration — `register`
-/// signals that with an EMPTY-STRING sentinel, and binding it would make the
-/// close path try to retire a task that never existed. The peer then runs
-/// UNSUPERVISED (no task row, no cancel token); callers should say so loudly.
-///
-/// Production registration goes through the strict variant
-/// ([`bind_peer_supervised_task_with_workspace_strict`]); only tests bind
-/// this legacy shape, so the api-gated `allow(dead_code)` is load-bearing
-/// (rustc-verified: without it, an api lib build warns "never used").
-#[cfg(any(feature = "api", test))]
-#[cfg_attr(feature = "api", allow(dead_code))]
-pub(crate) fn bind_peer_supervised_task(
-    supervisor: &octos_agent::TaskSupervisor,
-    registry_key: String,
-    master_session: &str,
-) -> Option<String> {
-    let task_id = supervisor.register("peer_handoff", &registry_key, Some(master_session));
-    if task_id.is_empty() {
-        return None;
-    }
-    peer_task_registry().bind(registry_key, task_id.clone());
-    Some(task_id)
-}
-
 /// #21 (round-4, codex #17 B3) — STRICT workspace-scoped binding: the FIRST
 /// durable task row already carries the workspace stamp, and a failed first
 /// write rolls the whole registration back (no half-bound task, no registry
@@ -488,9 +458,8 @@ pub(crate) fn bind_staged_peer_supervised_task(
 /// naturally idempotent: an already-adopted (Completed) row is skipped on any
 /// later restore instead of re-marking a terminal task. Returns the number of
 /// tasks adopted. A parked peer WITHOUT a result stays `Parked` (debug log
-/// only) — the client may still adopt it. Ungated (unlike
-/// [`bind_peer_supervised_task`]): the gateway session actor wires it without
-/// the `api` feature.
+/// only) — the client may still adopt it. The gateway session actor wires
+/// this without the `api` feature.
 ///
 /// #15 RA-4 — ORIGINATOR-LESS FALLBACK contract: when the staged dir carries
 /// no `originator` leaf (legacy staging predating #14's binding files), the

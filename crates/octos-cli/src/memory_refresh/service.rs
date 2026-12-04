@@ -28,7 +28,6 @@ const MAX_EXTRACT_INPUT_BYTES: usize = 512 * 1024;
 /// Per-session consecutive failure cap before the session is skipped.
 const MAX_SESSION_FAILURES: u32 = 3;
 const BACKOFF_BASE: Duration = Duration::from_secs(5 * 60);
-const BACKOFF_MAX: Duration = Duration::from_secs(80 * 60);
 
 /// One file's read snapshot: the exact bytes-state the sweep consumed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -115,7 +114,7 @@ impl RefreshState {
 /// Exponential scheduler backoff: 5 → 10 → 20 → 40 → 80 min (capped).
 pub(crate) fn backoff_after(consecutive_failures: u32) -> Duration {
     let exp = consecutive_failures.saturating_sub(1).min(4);
-    BACKOFF_MAX.min(BACKOFF_BASE * 2u32.pow(exp))
+    BACKOFF_BASE * 2u32.pow(exp)
 }
 
 /// Handle to a running refresh service; dropping it stops the loop and
@@ -909,32 +908,16 @@ async fn extract_one_session(
     let parsed = parse_extraction_response(&raw)
         .map_err(|e| eyre::eyre!("extraction output was not valid JSON: {e}"))?;
     let items = validate_items(parsed, &lines, &session_date.format("%Y-%m-%d").to_string());
-    if items.is_empty() {
-        // The no-op gate firing is the expected common case — the delta
-        // was consumed (nothing worth staging), so advance the cursor or
-        // these turns would be re-fed and re-charged every later sweep.
-        state.extracted_counts.insert(
-            key.0.clone(),
-            (
-                transcript.len(),
-                transcript_prefix_fingerprint(&transcript, transcript.len()),
-            ),
-        );
-        return Ok(ExtractOutcome {
-            called_provider: true,
-            wrote: false,
-        });
-    }
-    let wrote = memory_store
-        .write_staging_extraction(Some(&key.0), provider.model_id(), &items)
-        .await?
-        .is_some();
-    // `None` means the content guard dropped every item — count it like an
-    // empty extraction (wrote: false) but still advance the cursor below:
-    // re-extracting the same poisoned turns would loop forever.
-    // Only now is the extraction durable — advancing earlier would let a
-    // failed write mark these turns consumed and the retry would skip
-    // them forever.
+    let wrote = if items.is_empty() {
+        false
+    } else {
+        memory_store
+            .write_staging_extraction(Some(&key.0), provider.model_id(), &items)
+            .await?
+            .is_some()
+    };
+    // A successful pass consumes the delta even if all items were filtered
+    // out. A failed staging write returns above so the next pass can retry.
     state.extracted_counts.insert(
         key.0.clone(),
         (
