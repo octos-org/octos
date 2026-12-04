@@ -1259,156 +1259,89 @@ impl WebSearchTool {
     // --- Tavily (AI-optimized search) ---
 
     async fn tavily_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
-        let body = serde_json::json!({
-            "query": query,
-            "max_results": count,
-            "include_answer": false,
-        });
-
-        let response = self
+        let req = self
             .client
             .post("https://api.tavily.com/search")
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {api_key}"))
-            .json(&body)
-            .send()
-            .await
-            .wrap_err("failed to call Tavily API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult::fail(format!(
-                "Tavily API error ({status}): {body}"
-            )));
-        }
-
-        let tavily: TavilyResponse = response
-            .json()
-            .await
-            .wrap_err("failed to parse Tavily response")?;
-
-        let results = tavily.results.unwrap_or_default();
-
-        if results.is_empty() {
-            return Ok(ToolResult::ok(format!("No results found for: {query}")));
-        }
-
-        let mut output = format!("Results for: {query}\n\n");
-        for (i, r) in results.iter().enumerate() {
-            output.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title, r.url));
-            let snippet = octos_core::truncated_utf8(&r.content, 300, "...");
-            output.push_str(&format!("   {snippet}\n\n"));
-        }
-
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+            .json(&serde_json::json!({
+                "query": query,
+                "max_results": count,
+                "include_answer": false,
+            }));
+        let tavily: TavilyResponse = match send_provider(req, "Tavily").await? {
+            Ok(parsed) => parsed,
+            Err(failure) => return Ok(failure),
+        };
+        Ok(results_output(
+            query,
+            tavily.results.unwrap_or_default().iter().map(|r| {
+                let snippet = octos_core::truncated_utf8(&r.content, 300, "...");
+                format!("{}\n   {}\n   {snippet}\n\n", r.title, r.url)
+            }),
+        ))
     }
 
     // --- Exa (neural search) ---
 
     async fn exa_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
-        let body = serde_json::json!({
-            "query": query,
-            "type": "auto",
-            "numResults": count,
-            "contents": {
-                "highlights": {
-                    "numSentences": 3
-                }
-            }
-        });
-
-        let response = self
+        let req = self
             .client
             .post("https://api.exa.ai/search")
             .header("x-api-key", api_key)
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .wrap_err("failed to call Exa API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult::fail(format!(
-                "Exa API error ({status}): {body}"
-            )));
-        }
-
-        let exa: ExaResponse = response
-            .json()
-            .await
-            .wrap_err("failed to parse Exa response")?;
-
-        let results = exa.results.unwrap_or_default();
-
-        if results.is_empty() {
-            return Ok(ToolResult::ok(format!("No results found for: {query}")));
-        }
-
-        let mut output = format!("Results for: {query}\n\n");
-        for (i, r) in results.iter().enumerate() {
-            let title = r.title.as_deref().unwrap_or("(untitled)");
-            output.push_str(&format!("{}. {}\n   {}\n", i + 1, title, r.url));
-
-            if let Some(ref date) = r.published_date {
-                output.push_str(&format!("   Published: {date}\n"));
-            }
-
-            for highlight in &r.highlights {
-                let trimmed = highlight.trim();
-                if !trimmed.is_empty() {
-                    output.push_str(&format!("   {trimmed}\n"));
+            .json(&serde_json::json!({
+                "query": query,
+                "type": "auto",
+                "numResults": count,
+                "contents": {
+                    "highlights": {
+                        "numSentences": 3
+                    }
                 }
-            }
-
-            output.push('\n');
-        }
-
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+            }));
+        let exa: ExaResponse = match send_provider(req, "Exa").await? {
+            Ok(parsed) => parsed,
+            Err(failure) => return Ok(failure),
+        };
+        Ok(results_output(
+            query,
+            exa.results.unwrap_or_default().iter().map(|r| {
+                let title = r.title.as_deref().unwrap_or("(untitled)");
+                let mut entry = format!("{}\n   {}\n", title, r.url);
+                if let Some(ref date) = r.published_date {
+                    entry.push_str(&format!("   Published: {date}\n"));
+                }
+                for highlight in &r.highlights {
+                    let trimmed = highlight.trim();
+                    if !trimmed.is_empty() {
+                        entry.push_str(&format!("   {trimmed}\n"));
+                    }
+                }
+                entry.push('\n');
+                entry
+            }),
+        ))
     }
 
     // --- Perplexity Sonar ---
 
     async fn perplexity_search(&self, query: &str, api_key: &str) -> Result<ToolResult> {
-        let body = serde_json::json!({
-            "model": "sonar",
-            "messages": [{"role": "user", "content": query}]
-            // No max_tokens: output size is left to the provider (standing
-            // decision: no hard-coded output caps on model calls).
-        });
-
-        let response = self
+        let req = self
             .client
             .post("https://api.perplexity.ai/chat/completions")
             .header("Authorization", format!("Bearer {api_key}"))
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .wrap_err("failed to call Perplexity API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult::fail(format!(
-                "Perplexity API error ({status}): {body}"
-            )));
-        }
-
-        let pplx: PerplexityResponse = response
-            .json()
-            .await
-            .wrap_err("failed to parse Perplexity response")?;
+            .json(&serde_json::json!({
+                "model": "sonar",
+                "messages": [{"role": "user", "content": query}]
+                // No max_tokens: output size is left to the provider (standing
+                // decision: no hard-coded output caps on model calls).
+            }));
+        let pplx: PerplexityResponse = match send_provider(req, "Perplexity").await? {
+            Ok(parsed) => parsed,
+            Err(failure) => return Ok(failure),
+        };
 
         let answer = pplx
             .choices
@@ -1430,63 +1363,41 @@ impl WebSearchTool {
             }
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     // --- You.com ---
 
     async fn you_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
-        let response = self
+        let req = self
             .client
             .get("https://ydc-index.io/v1/search")
             .header("X-API-Key", api_key)
-            .query(&[("query", query), ("count", &count.to_string())])
-            .send()
-            .await
-            .wrap_err("failed to call You.com Search API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult::fail(format!(
-                "You.com API error ({status}): {body}"
-            )));
-        }
-
-        let you: YouResponse = response
-            .json()
-            .await
-            .wrap_err("failed to parse You.com response")?;
-
-        let results = you.results.and_then(|r| r.web).unwrap_or_default();
-
-        if results.is_empty() {
-            return Ok(ToolResult::ok(format!("No results found for: {query}")));
-        }
-
-        let mut output = format!("Results for: {query}\n\n");
-        for (i, r) in results.iter().enumerate() {
-            output.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title, r.url));
-            if !r.description.is_empty() {
-                output.push_str(&format!("   {}\n", r.description));
-            }
-            // Include first snippet if available (richer than description)
-            if let Some(snippet) = r.snippets.first() {
-                let truncated = octos_core::truncated_utf8(snippet, 300, "...");
-                output.push_str(&format!("   {truncated}\n"));
-            }
-            output.push('\n');
-        }
-
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+            .query(&[("query", query), ("count", &count.to_string())]);
+        let you: YouResponse = match send_provider(req, "You.com").await? {
+            Ok(parsed) => parsed,
+            Err(failure) => return Ok(failure),
+        };
+        Ok(results_output(
+            query,
+            you.results
+                .and_then(|r| r.web)
+                .unwrap_or_default()
+                .iter()
+                .map(|r| {
+                    let mut entry = format!("{}\n   {}\n", r.title, r.url);
+                    if !r.description.is_empty() {
+                        entry.push_str(&format!("   {}\n", r.description));
+                    }
+                    // Include first snippet if available (richer than description)
+                    if let Some(snippet) = r.snippets.first() {
+                        let truncated = octos_core::truncated_utf8(snippet, 300, "...");
+                        entry.push_str(&format!("   {truncated}\n"));
+                    }
+                    entry.push('\n');
+                    entry
+                }),
+        ))
     }
 
     // --- Keenable ---
@@ -1522,51 +1433,25 @@ impl WebSearchTool {
     // --- Brave Search ---
 
     async fn brave_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
-        let response = self
+        let req = self
             .client
             .get("https://api.search.brave.com/res/v1/web/search")
             .header("X-Subscription-Token", api_key)
             .header("Accept", "application/json")
-            .query(&[("q", query), ("count", &count.to_string())])
-            .send()
-            .await
-            .wrap_err("failed to call Brave Search API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult::fail(format!(
-                "Brave Search API error ({status}): {body}"
-            )));
-        }
-
-        let brave: BraveResponse = response
-            .json()
-            .await
-            .wrap_err("failed to parse Brave Search response")?;
-
-        let results = brave.web.map(|w| w.results).unwrap_or_default();
-
-        if results.is_empty() {
-            return Ok(ToolResult::ok(format!("No results found for: {query}")));
-        }
-
-        let mut output = format!("Results for: {query}\n\n");
-        for (i, r) in results.iter().enumerate() {
-            output.push_str(&format!(
-                "{}. {}\n   {}\n   {}\n\n",
-                i + 1,
-                r.title,
-                r.url,
-                r.description
-            ));
-        }
-
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+            .query(&[("q", query), ("count", &count.to_string())]);
+        let brave: BraveResponse = match send_provider(req, "Brave Search").await? {
+            Ok(parsed) => parsed,
+            Err(failure) => return Ok(failure),
+        };
+        Ok(results_output(
+            query,
+            brave
+                .web
+                .map(|w| w.results)
+                .unwrap_or_default()
+                .iter()
+                .map(|r| format!("{}\n   {}\n   {}\n\n", r.title, r.url, r.description)),
+        ))
     }
 
     // --- DuckDuckGo HTML fallback ---
@@ -2009,6 +1894,45 @@ fn keenable_error_output(status: reqwest::StatusCode, body: &str) -> String {
         Some(code) => format!("Keenable API error ({status}, {code})"),
         None => format!("Keenable API error ({status})"),
     }
+}
+
+/// Send a paid search provider request. A non-2xx reply becomes the
+/// `"{label} API error ({status}): {body}"` failure result; a transport or
+/// decode error is an `Err`.
+async fn send_provider<T: serde::de::DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+    label: &str,
+) -> Result<std::result::Result<T, ToolResult>> {
+    let response = req
+        .send()
+        .await
+        .wrap_err_with(|| format!("failed to call {label} API"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Ok(Err(ToolResult::fail(format!(
+            "{label} API error ({status}): {body}"
+        ))));
+    }
+    Ok(Ok(response
+        .json()
+        .await
+        .wrap_err_with(|| format!("failed to parse {label} response"))?))
+}
+
+/// `Results for: {query}` followed by numbered entries, or the
+/// `No results found` message when there are none.
+fn results_output(query: &str, entries: impl Iterator<Item = String>) -> ToolResult {
+    let mut output = format!("Results for: {query}\n\n");
+    let mut any = false;
+    for (i, entry) in entries.enumerate() {
+        any = true;
+        output.push_str(&format!("{}. {entry}", i + 1));
+    }
+    if !any {
+        return ToolResult::ok(format!("No results found for: {query}"));
+    }
+    ToolResult::ok(output)
 }
 
 /// Formats Keenable hits like the other keyed providers. `description` is
