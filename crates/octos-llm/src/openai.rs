@@ -538,13 +538,14 @@ impl OpenAIProvider {
         config: &'a ChatConfig,
         force_text_only: bool,
     ) -> OpenAIRequest<'a> {
-        self.build_request_stripping(messages, tools, config, force_text_only, false)
+        self.build_request_stripping(messages, tools, config, force_text_only, false, false)
     }
 
     /// `build_request` with the retry legs spelled out: `force_text_only`
     /// strips images (and video), `force_no_video` strips only the video
     /// parts — the leg for an endpoint that takes images but answered a
-    /// `video_url` part with a refusal.
+    /// `video_url` part with a refusal — and `force_current_images_only`
+    /// omits older retained tool images while keeping the current batch.
     fn build_request_stripping<'a>(
         &'a self,
         messages: &'a [Message],
@@ -552,12 +553,15 @@ impl OpenAIProvider {
         config: &'a ChatConfig,
         force_text_only: bool,
         force_no_video: bool,
+        force_current_images_only: bool,
     ) -> OpenAIRequest<'a> {
         // Effective content hints: honour the configured `lacks_vision` /
-        // `lacks_video`, and additionally strip on the retry legs.
+        // `lacks_video` / `retain_tool_images`, and additionally strip on retry legs.
         let mut content_hints = self.hints.clone();
         content_hints.lacks_vision = content_hints.lacks_vision || force_text_only;
         content_hints.lacks_video = content_hints.lacks_video || force_text_only || force_no_video;
+        content_hints.retain_tool_images =
+            content_hints.retain_tool_images && !force_current_images_only;
         // #2480: re-run the tool's symlink-ancestor walk at request build for
         // media paths inside the validated workspace.
         let scope_root = config.media_scope_root.as_deref();
@@ -1003,6 +1007,21 @@ impl LlmProvider for OpenAIProvider {
         // `video_url` (DeepSeek answers 422 naming the part) gets the request
         // again with the video parts replaced by a note, so the turn proceeds
         // and the model is told what it did not get to see.
+        if response.status().as_u16() == 413
+            && !self.hints.lacks_vision
+            && self.hints.retain_tool_images
+            && crate::current_llm_call_policy() != crate::LlmCallPolicy::FailFast
+            && crate::tool_media::has_retained_historical_images(messages)
+        {
+            tracing::warn!(
+                provider = %self.provider_label,
+                model = %self.model,
+                "endpoint rejected request payload size (413); retrying with current-batch images only"
+            );
+            let retry = self.build_request_stripping(messages, tools, config, false, false, true);
+            (response, attempt) = self.post_chat(&retry).await?;
+        }
+
         let status = response.status().as_u16();
         if (status == 400 || status == 422)
             && (request
@@ -1026,7 +1045,7 @@ impl LlmProvider for OpenAIProvider {
                     status,
                     "endpoint rejected video content; retrying without video"
                 );
-                Some(self.build_request_stripping(messages, tools, config, false, true))
+                Some(self.build_request_stripping(messages, tools, config, false, true, false))
             } else if !fail_fast
                 && !keeps_images
                 && request_has_user_images(messages, &self.hints)
@@ -1213,6 +1232,21 @@ impl LlmProvider for OpenAIProvider {
 
         // Graceful image-modality fallback (see `chat()`): retry once
         // text-only if the endpoint rejected the image content parts.
+        if response.status().as_u16() == 413
+            && !self.hints.lacks_vision
+            && self.hints.retain_tool_images
+            && crate::current_llm_call_policy() != crate::LlmCallPolicy::FailFast
+            && crate::tool_media::has_retained_historical_images(messages)
+        {
+            tracing::warn!(
+                provider = %self.provider_label,
+                model = %self.model,
+                "endpoint rejected request payload size (413); retrying with current-batch images only (stream)"
+            );
+            let retry = self.build_request_stripping(messages, tools, config, false, false, true);
+            (response, attempt) = self.post_chat_stream(&retry).await?;
+        }
+
         let status = response.status().as_u16();
         if (status == 400 || status == 422)
             && (request
@@ -1236,7 +1270,7 @@ impl LlmProvider for OpenAIProvider {
                     status,
                     "endpoint rejected video content; retrying without video (stream)"
                 );
-                Some(self.build_request_stripping(messages, tools, config, false, true))
+                Some(self.build_request_stripping(messages, tools, config, false, true, false))
             } else if !fail_fast
                 && !keeps_images
                 && request_has_user_images(messages, &self.hints)
@@ -2090,5 +2124,204 @@ mod gpt6_model_hints_tests {
                 Some(if resized { 450 } else { 700 })
             );
         }
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).await.expect("read socket");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let end = pos + 4;
+                    let headers = String::from_utf8_lossy(&buf[..end]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    header_end = Some(end);
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+        let end = header_end.unwrap_or(buf.len());
+        let first_line = String::from_utf8_lossy(&buf[..end])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        (
+            first_line,
+            String::from_utf8_lossy(&buf[end..]).into_owned(),
+        )
+    }
+
+    fn make_two_batch_image_messages(dir: &std::path::Path) -> Vec<Message> {
+        let make_png = |name: &str, fill: u8| -> String {
+            let path = dir.join(name);
+            let mut data = vec![fill; 64];
+            data[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            std::fs::write(&path, &data).expect("write png");
+            path.to_string_lossy().into_owned()
+        };
+        let old_img = make_png("old.png", 1);
+        let cur_img = make_png("cur.png", 2);
+
+        let mut messages = vec![Message::user("compare slides")];
+        for (idx, img) in [old_img, cur_img].into_iter().enumerate() {
+            let mut assistant = Message::assistant("inspect");
+            assistant.tool_calls = Some(vec![octos_core::ToolCall {
+                id: format!("call_{idx}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": img}),
+                metadata: None,
+            }]);
+            messages.push(assistant);
+            let mut tool = Message::tool_with_thread(
+                "ok",
+                format!("call_{idx}"),
+                octos_core::ThreadId::from("t".to_string()),
+            );
+            tool.media = vec![img];
+            messages.push(tool);
+        }
+        messages
+    }
+
+    #[tokio::test]
+    async fn chat_retries_413_dropping_historical_tool_images() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let messages = make_two_batch_image_messages(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let mut image_counts = Vec::new();
+            while image_counts.len() < 2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let (req_line, body) = read_http_request(&mut stream).await;
+                if !req_line.starts_with("POST ") {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).await.expect("write");
+                    continue;
+                }
+                let attempt = image_counts.len();
+                image_counts.push(body.matches("data:image/png;base64,").count());
+                let resp = if attempt == 0 {
+                    let payload = r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"payload_too_large_error"}}"#;
+                    format!(
+                        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                } else {
+                    let payload = r#"{"choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                };
+                stream.write_all(resp.as_bytes()).await.expect("write");
+            }
+            image_counts
+        });
+
+        let provider = OpenAIProvider::new("test-key", "deepseek-flash")
+            .with_base_url(format!("http://{addr}/v1"));
+        let resp = provider
+            .chat(&messages, &[], &ChatConfig::default())
+            .await
+            .expect("chat should recover from 413");
+        assert_eq!(resp.content.as_deref(), Some("recovered"));
+        let image_counts = server.await.expect("server");
+        assert_eq!(image_counts, vec![2, 1]);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_retries_413_dropping_historical_tool_images() {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let messages = make_two_batch_image_messages(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let mut image_counts = Vec::new();
+            while image_counts.len() < 2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let (req_line, body) = read_http_request(&mut stream).await;
+                if !req_line.starts_with("POST ") {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream.write_all(resp.as_bytes()).await.expect("write");
+                    continue;
+                }
+                let attempt = image_counts.len();
+                image_counts.push(body.matches("data:image/png;base64,").count());
+                let resp = if attempt == 0 {
+                    let payload = r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"payload_too_large_error"}}"#;
+                    format!(
+                        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                } else {
+                    let sse = concat!(
+                        r#"data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":null}]}"#,
+                        "\n\n",
+                        r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                        "\n\n",
+                        "data: [DONE]\n\n",
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                };
+                stream.write_all(resp.as_bytes()).await.expect("write");
+            }
+            image_counts
+        });
+
+        let provider = OpenAIProvider::new("test-key", "deepseek-flash")
+            .with_base_url(format!("http://{addr}/v1"));
+        let mut stream = provider
+            .chat_stream(&messages, &[], &ChatConfig::default())
+            .await
+            .expect("chat_stream should recover from 413");
+        let mut collected = String::new();
+        while let Some(chunk) = stream.next().await {
+            if let crate::StreamEvent::TextDelta(t) = chunk {
+                collected.push_str(&t);
+            }
+        }
+        assert_eq!(collected, "recovered");
+        let image_counts = server.await.expect("server");
+        assert_eq!(image_counts, vec![2, 1]);
     }
 }

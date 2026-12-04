@@ -279,8 +279,21 @@ impl LlmError {
             404 => LlmErrorKind::ModelNotFound {
                 model: String::new(),
             },
+            // 413 Payload Too Large (e.g. DeepSeek `payload_too_large_error` or
+            // gateway body-limit exceeded) is a request-size overflow rather
+            // than an unavailable provider; route to ContextOverflow so callers
+            // can compact context or fail over to a larger lane.
+            413 => LlmErrorKind::ContextOverflow {
+                limit: None,
+                used: None,
+            },
             400 => {
-                if body.contains("context_length") || body.contains("max_tokens") {
+                if body_lower.contains("context_length")
+                    || body_lower.contains("max_tokens")
+                    || body_lower.contains("payload_too_large")
+                    || body_lower.contains("request entity too large")
+                    || body_lower.contains("length limit exceeded")
+                {
                     LlmErrorKind::ContextOverflow {
                         limit: None,
                         used: None,
@@ -532,5 +545,46 @@ mod tests {
                 retry_after_secs: Some(9)
             }
         );
+    }
+
+    #[test]
+    fn http_413_and_payload_too_large_classify_as_context_overflow() {
+        let deepseek_413 = LlmError::from_status_with_label(
+            413,
+            r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"payload_too_large_error"}}"#,
+            "deepseek/deepseek-flash",
+        );
+        assert_eq!(
+            deepseek_413.kind,
+            LlmErrorKind::ContextOverflow {
+                limit: None,
+                used: None,
+            }
+        );
+
+        let bare_413 = LlmError::from_status(413, "");
+        assert_eq!(
+            bare_413.kind,
+            LlmErrorKind::ContextOverflow {
+                limit: None,
+                used: None,
+            }
+        );
+
+        let body_400_too_large =
+            LlmError::from_status(400, "Request Entity Too Large: length limit exceeded");
+        assert_eq!(
+            body_400_too_large.kind,
+            LlmErrorKind::ContextOverflow {
+                limit: None,
+                used: None,
+            }
+        );
+
+        let ordinary_400 = LlmError::from_status(400, "invalid parameter: temperature");
+        assert!(matches!(
+            ordinary_400.kind,
+            LlmErrorKind::InvalidRequest { .. }
+        ));
     }
 }
