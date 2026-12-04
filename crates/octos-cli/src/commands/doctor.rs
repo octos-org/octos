@@ -374,7 +374,7 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
 fn installations_checks(octos: &ProductSpec) -> Vec<Check> {
     let mut checks = vec![
         installs_check("octos", &locate_with_octos_bin(octos)),
-        installs_check("octoscode", &locate(&octoscode_spec())),
+        installs_check("octoscode", &locate(&client_spec("octoscode"))),
     ];
     // The client was renamed octos-tui -> octoscode. Enumerating only the new
     // name would report "none found" to anyone who has not upgraded yet —
@@ -382,35 +382,18 @@ fn installations_checks(octos: &ProductSpec) -> Vec<Check> {
     // things. Look for the old binary too, and surface it ONLY when a copy is
     // actually present so the section does not grow a permanent empty row.
     // Drop this once the rename has settled.
-    let legacy = locate(&octoscode_legacy_spec());
+    let legacy = locate(&client_spec("octos-tui"));
     if !install_rows(&legacy).is_empty() {
         checks.push(installs_check("octos-tui (legacy name)", &legacy));
     }
     checks
 }
 
-/// Minimal spec for LOCATING the octoscode client binary — only `binary_name`
-/// matters for enumeration; the rest are placeholders.
-fn octoscode_spec() -> ProductSpec {
-    ProductSpec::new(
-        "octoscode",
-        "octoscode",
-        "0.0.0",
-        "octos-org/octoscode",
-        "octoscode",
-    )
-}
-
-/// Pre-rename spec, so a not-yet-upgraded `octos-tui` copy is still found.
-/// See the note in [`installations_checks`].
-fn octoscode_legacy_spec() -> ProductSpec {
-    ProductSpec::new(
-        "octos-tui",
-        "octos-tui",
-        "0.0.0",
-        "octos-org/octos-tui",
-        "octos-tui",
-    )
+/// Minimal spec for LOCATING a client binary — only `binary_name` matters
+/// for enumeration; the rest are placeholders. `octos-tui` is the pre-rename
+/// name of `octoscode` (see the note in [`installations_checks`]).
+fn client_spec(name: &str) -> ProductSpec {
+    ProductSpec::new(name, name, "0.0.0", format!("octos-org/{name}"), name)
 }
 
 /// deploy.ps1's default RemoteRoot\bin on Windows hosts. The remote deploy
