@@ -747,13 +747,11 @@ impl CompactionRunner {
         if total > threshold { Some(total) } else { None }
     }
 
-    /// Run a compaction pass in-place.
-    ///
-    /// Emits `octos.harness.event.v1 { kind: phase }` events for `start` and
-    /// `complete` so operators can observe the policy in action. Compaction is
-    /// idempotent: calling it a second time on the already-compacted history
-    /// is a no-op when the conversation already fits under the token budget.
-    pub fn run(&self, messages: &mut Vec<Message>, phase: CompactionPhase) -> CompactionOutcome {
+    /// Run a compaction pass in-place. Compaction is idempotent: calling it a
+    /// second time on the already-compacted history is a no-op when the
+    /// conversation already fits under the token budget. `_phase` is kept for
+    /// callers; the pass itself does not depend on it.
+    pub fn run(&self, messages: &mut Vec<Message>, _phase: CompactionPhase) -> CompactionOutcome {
         let tokens_before: u32 = messages.iter().map(estimate_message_tokens).sum();
 
         let prune = self.prune_tool_results(messages);
