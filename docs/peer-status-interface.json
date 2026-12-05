@@ -1,8 +1,8 @@
 {
   "contract": "octos peer list / peer_list tool — 完成状态绑定生命周期、当前轮次与执行结果",
-  "version": 2,
+  "version": 3,
   "spec": "specs/task-evo-peer-turn-status.spec.md",
-  "change_note": "v2 依外层复核：删除并行 turn-state.json 设计，current 执行/身份改为 lifetime.json 只读安全投影；outcome 恒取 turns.txt 终止证据；closed 表现为 execution=closed 而非 idle；身份含 task/generation/turn_id；契约文件移入 tracked docs/。",
+  "change_note": "v3：CLI 的 JSON 和表格新增只读 token 预算状态。",
   "producer": {
     "cli_command": "octos peer list [--json] [--data-dir DIR] [--profile ID]",
     "tool": "peer_list (serve)",
@@ -16,6 +16,7 @@
   "identity_fields_note": "master_session_id/task_id/generation/turn_id 来自可信 lifetime 投影（master_session_id=lifetime.master）。消费端以 runtime/master_session_id/slug/task_id/generation/turn_id 关联，防跨 runtime/同 slug 串线。不可信或缺失时为 null；closed 分支同样走同一完整信任校验（registry_key/writer 形状/非空身份/Idle digest 重算）——通过则保留身份供终止事件关联，未通过则 null，closed 标记不绕过校验。",
   "output_fields": {
     "slug": "String",
+    "token_budget": "仅 CLI。未配置预算为 null；已配置时为 {state, used, limit}（token 数为 u64）。used < limit 为 healthy，used >= limit 为 capped。存在待核对记录或无法读取可信数值时为 blocked，used 为 null；可读取的 limit 保留，否则为 null。",
     "status": "running | done | closed — 不变：目录交付语义（done=result 文件存在）",
     "execution": "queued | running | idle | failed | closed | unknown — 当前执行状态（新）",
     "last_outcome": "completed | errored | interrupted | rate_limited | null — 最近终止 outcome（新，恒取 turns.txt）",
@@ -43,8 +44,8 @@
     "closed+errored": "合法（终态 + 保留的终止证据）",
     "unknown": "磁盘面无法证明时的显式值，非错误"
   },
-  "human_table": "列：SLUG STATUS CURRENT OUTCOME ROUNDS NAME — CURRENT=execution，OUTCOME=last_outcome；表渲染映射：unknown→?、null→-（json_and_table 场景断言覆盖）",
-  "breaking_changes": "status 语义不变；人类表新增 CURRENT/OUTCOME/ROUNDS 列（脚本解析注意列数）；JSON 仅新增字段",
+  "human_table": "列：SLUG STATUS CURRENT OUTCOME ROUNDS BUDGET (USED/LIMIT) NAME；预算列显示状态和已用/上限，未配置为 -，未知数值为 ? — CURRENT=execution，OUTCOME=last_outcome；表渲染映射：unknown→?、null→-（json_and_table 场景断言覆盖）",
+  "breaking_changes": "status 语义不变；人类表新增 BUDGET (USED/LIMIT) 列（脚本解析注意列数）；JSON 仅新增字段",
   "known_limitations": {
     "gateway_inbox_path": "session_actor.rs 的 gateway in-process inbox 直投路径无 begin_peer_lifetime_turn（代码事实核实 2026-09-09）：该路径 round2 从 queued 直达 terminal，无 running 中间态。呈现按投影如实输出。",
     "crash_window": "真实写序（ui_protocol_transport.rs）：result.md → lifetime(finish_peer_lifetime_turn) → result-<n>.md → turns.txt。各点崩溃呈现：finish 前崩溃 → 投影仍 Running（孤儿 Running 语义见 begin_crash_orphan_running）；finish 后、turns append 前崩溃 → phase 已 Idle/Pending/Failed，呈现 idle/queued/failed，last_outcome 取决于 turns 尾行与最高 result-<n>.md 互证结果——尾行尚未更新时可能为旧 outcome 或 null（双侧不一致即 null），不绝对保留旧值。不用时间戳裁决。",
@@ -59,6 +60,6 @@
     "legacy_bare_only_outcome": "last_outcome 需要 result-<n>.md 印证（Side B）；bare-only（仅 result.md+turns.txt）legacy 盘面为 null——保守方向，不 assert 无印证的 outcome。（GLM 首审 LOW#4 裁决采纳）"
   },
   "spec_revision": "v3.1（冻结合约代次；与 schema version 不同维度）",
-  "versioning_note": "schema \"version\" 是输出字段集版本（新增/变更字段才 bump，当前 2）；\"spec_revision\" 是冻结合约代次（当前 v3.1）。两者独立演进：行为语义澄清（如 closed 身份保留）不改字段集，故不 bump version。",
+  "versioning_note": "schema \"version\" 是输出字段集版本（新增/变更字段才 bump，当前 3）；\"spec_revision\" 是冻结合约代次（当前 v3.1）。两者独立演进：行为语义澄清（如 closed 身份保留）不改字段集，故不 bump version。",
   "serve_text_note": "serve 的 peer_list 索引文本（compose_peer_list_text）实际对全部列表行（done/awaiting_input/running 等）附 `exec=<execution|?>` 与 `outcome=<last_outcome>` 后缀（closed 且无 outcome 的行除外）——是 spec 94 行'done 行追加'描述的实际超集；行形状对既有读者稳定。"
 }

@@ -17,6 +17,41 @@ pub(crate) struct PeerTokenBudgetStatus {
     pub(crate) used: u64,
 }
 
+/// The limit can still be reported when the usage records cannot be trusted.
+#[derive(Debug)]
+pub(in crate::peers) struct BudgetStatusError {
+    limit: Option<u64>,
+    pub(in crate::peers) message: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct PeerListBudget {
+    pub(crate) state: &'static str,
+    pub(crate) limit: Option<u64>,
+    pub(crate) used: Option<u64>,
+}
+
+impl PeerListBudget {
+    pub(crate) fn read(root: &Path, slug: &str) -> Option<Self> {
+        match peer_token_budget_status(root, slug) {
+            Ok(status) => status.map(|budget| Self {
+                state: if budget.used >= budget.limit {
+                    "capped"
+                } else {
+                    "healthy"
+                },
+                limit: Some(budget.limit),
+                used: Some(budget.used),
+            }),
+            Err(error) => Some(Self {
+                state: "blocked",
+                limit: error.limit,
+                used: None,
+            }),
+        }
+    }
+}
+
 // A charge, recovery, and final purge must not interleave on this directory.
 fn with_budget<T>(
     root: &Path,
@@ -108,10 +143,10 @@ fn usage(text: &str) -> Result<HashMap<&str, u64>, String> {
     Ok(turns)
 }
 
-pub(crate) fn peer_token_budget_status(
+pub(in crate::peers) fn peer_token_budget_status(
     root: &Path,
     slug: &str,
-) -> Result<Option<PeerTokenBudgetStatus>, String> {
+) -> Result<Option<PeerTokenBudgetStatus>, BudgetStatusError> {
     status(root, slug, false)
 }
 
@@ -119,13 +154,19 @@ pub(crate) fn admit_peer_token_budget(
     root: &Path,
     slug: &str,
 ) -> Result<Option<PeerTokenBudgetStatus>, String> {
-    status(root, slug, true)
+    status(root, slug, true).map_err(|error| error.message)
 }
 
 const MANUAL: &str = "unverifiable token_budget_error; an administrator must reconcile usage before manually clearing it";
 
-fn status(root: &Path, slug: &str, recover: bool) -> Result<Option<PeerTokenBudgetStatus>, String> {
+fn status(
+    root: &Path,
+    slug: &str,
+    recover: bool,
+) -> Result<Option<PeerTokenBudgetStatus>, BudgetStatusError> {
+    let mut configured_limit = None;
     with_budget(root, slug, |dir, limit| {
+        configured_limit = Some(limit);
         persist_unwritten(dir, None, recover)?;
         let pending = read(dir, PENDING)?;
         let recorded = read(dir, USAGE)?;
@@ -165,6 +206,10 @@ fn status(root: &Path, slug: &str, recover: bool) -> Result<Option<PeerTokenBudg
         }
         let used = turns.values().copied().fold(0_u64, u64::saturating_add);
         Ok(PeerTokenBudgetStatus { limit, used })
+    })
+    .map_err(|message| BudgetStatusError {
+        limit: configured_limit,
+        message,
     })
 }
 
@@ -230,16 +275,16 @@ mod tests {
         assert!(charge("first", 4).is_err());
         assert!(admit().is_err());
         std::thread::scope(|scope| {
-            let other = scope.spawn(|| charge("second", 5));
+            scope.spawn(|| assert!(charge("second", 5).is_err()));
             assert!(charge("first", 4).is_err());
-            assert!(other.join().unwrap().is_err());
         });
         if saved.exists() {
             fs::remove_dir(&file).unwrap();
             fs::rename(saved, &file).unwrap();
         }
         fs::set_permissions(&file, original).unwrap();
-        assert!(peer_token_budget_status(root.path(), "worker").is_err());
+        let row = PeerListBudget::read(root.path(), "worker").unwrap();
+        assert_eq!((row.state, row.used), ("blocked", None));
         assert_eq!(fs::read_to_string(&file).unwrap(), "earlier 3\n");
         let status = admit().unwrap().unwrap();
         assert_eq!((status.used, status.limit), (12, 12));

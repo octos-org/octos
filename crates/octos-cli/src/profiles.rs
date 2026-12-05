@@ -1333,11 +1333,15 @@ impl ProfileStore {
                 data_profiles_dir.display()
             )
         })?;
-        let defaults = Self::load_defaults(registry_root)?;
+        Self::open_read_only(registry_root, data_root)
+    }
+
+    /// Look up existing profiles without initializing either directory.
+    pub(crate) fn open_read_only(registry_root: &Path, data_root: &Path) -> Result<Self> {
         Ok(Self {
-            registry_dir,
-            data_profiles_dir,
-            defaults,
+            registry_dir: registry_root.join("profiles"),
+            data_profiles_dir: data_root.join("profiles"),
+            defaults: Self::load_defaults(registry_root)?,
         })
     }
 
