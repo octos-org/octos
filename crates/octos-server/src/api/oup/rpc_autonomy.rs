@@ -1,6 +1,8 @@
 //! Autonomy RPC dispatch, raw AppUI router, `client/hello` negotiation, and command routing.
 
 use super::*;
+#[path = "approval_rules.rs"]
+pub(super) mod approval_rules;
 
 pub(super) fn is_autonomy_method(method: &str) -> bool {
     octos_ui_protocol::autonomy_rpc::autonomy_method_spec(method).is_some()
@@ -596,6 +598,9 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         }
         method if crate::api::snapshot_sharing::METHODS.contains(&method) => {
             crate::api::snapshot_sharing::rpc(state, ws.snapshot_owner.as_deref(), request).await
+        }
+        method if approval_rules::is_method(method) => {
+            approval_rules::dispatch(ws, state, connection_profile_id, request).await
         }
         method if octos_ui_protocol::im_group_bindings::METHODS.contains(&method) => {
             group_bindings::dispatch(ws, state, ledger, connection_profile_id, request).await
@@ -1572,7 +1577,8 @@ pub(super) fn string_session_with_optional_topic(
 /// adding it here without a matching arm panics the `unreachable!`. Both point
 /// back to this one function.
 pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
-    if matches!(method, spend_rpc::GET | spend_rpc::SET | SAMPLE_PREPARE)
+    if approval_rules::is_method(method)
+        || matches!(method, spend_rpc::GET | spend_rpc::SET | SAMPLE_PREPARE)
         || notification_rpc::METHODS.contains(&method)
         || crate::api::snapshot_sharing::METHODS.contains(&method)
         || octos_ui_protocol::im_group_bindings::METHODS.contains(&method)

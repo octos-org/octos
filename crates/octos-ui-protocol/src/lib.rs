@@ -9,6 +9,7 @@ pub mod app_ui_codec;
 pub mod autonomy_rpc;
 pub mod im_group_bindings;
 pub mod notifications;
+pub mod resource_rules;
 pub mod snapshot_shares;
 pub mod ui_protocol;
 
