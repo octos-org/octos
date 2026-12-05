@@ -2291,6 +2291,7 @@ pub(crate) struct StagedPeer {
     pub(crate) inputs: Option<octos_core::task_inputs::InputReport>,
 }
 
+pub(crate) use peer_io::budget::PeerListBudget;
 pub(crate) use peer_io::budget::admit_peer_token_budget;
 #[cfg(feature = "api")]
 pub(crate) use peer_io::budget::charge_peer_token_budget;
@@ -4564,7 +4565,9 @@ pub(crate) fn fork_staged_peer(
         .unwrap_or_else(|| format!("{source_name}-fork"));
     // Inherit the task-contract budget LIMIT (never the usage ledger): a
     // capped source forks a capped peer, not an uncapped one.
-    let token_budget = peer_token_budget_status(peers_root, &slug)?.map(|status| status.limit);
+    let token_budget = peer_token_budget_status(peers_root, &slug)
+        .map_err(|error| error.message)?
+        .map(|status| status.limit);
     let workspace_root = peer_io::read_peer_file(
         &source_dir,
         "workspace-root",
