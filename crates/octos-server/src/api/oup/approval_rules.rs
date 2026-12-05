@@ -60,6 +60,7 @@ pub(in super::super) struct Ticket {
 }
 
 struct Workspace {
+    ledger: Arc<UiProtocolLedger>,
     root: PathBuf,
     settings: WorkspaceRules,
     owner: String,
@@ -120,6 +121,7 @@ impl Workspace {
         let settings = WorkspaceRules::bind(&profiles.resolve_data_dir(&config), &owner, &root)
             .map_err(storage)?;
         Ok(Self {
+            ledger: Arc::clone(&opened.ledger),
             root,
             settings,
             owner,
