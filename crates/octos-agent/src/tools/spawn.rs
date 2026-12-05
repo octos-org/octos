@@ -1594,16 +1594,6 @@ impl SpawnTool {
         self
     }
 
-    /// Set an authoritative native-child iteration policy. Zero requires
-    /// unlimited iterations even when a model supplies a finite request;
-    /// a positive value is a ceiling the model cannot raise or disable.
-    /// Overrides the construction-time `OCTOS_SPAWN_MAX_ITERATIONS` setting.
-    /// Token/cost budgets, cancellation, tool policies and permissions are unchanged.
-    pub fn with_host_max_iterations(mut self, limit: u32) -> Self {
-        self.host_max_iterations = Ok(Some(limit));
-        self
-    }
-
     fn effective_worker_config(&self, requested: Option<u32>) -> Result<AgentConfig> {
         let host_limit = self
             .host_max_iterations
@@ -1636,9 +1626,7 @@ impl SpawnTool {
     }
 
     /// #714: wire a pre-dispatch policy gate for the `agent_mcp` spawn
-    /// branch. Mirrors
-    /// [`octos_swarm::SwarmBuilder::with_dispatch_policy`] so both
-    /// dispatch surfaces fail closed on the same shape of gates
+    /// branch, failing closed on the shared gates
     /// ([`ToolPolicy`], env denylist / allowlist, approval,
     /// `require_sandboxed`). Session permissions apply independently.
     pub fn with_dispatch_policy(mut self, policy: crate::dispatch_policy::DispatchPolicy) -> Self {
@@ -3627,7 +3615,7 @@ impl Tool for SpawnTool {
                 Ok(r) => {
                     // Review A F-004: run declared completion-phase validators
                     // against the child's artifacts before surfacing success.
-                    // Matches `enforce_spawn_task_contract`'s gating for
+                    // Matches the workspace contract's gating for
                     // spawn-only tools and closes the "vacuous pass" hole in
                     // `contract_failure_summary` (which only reads the ledger).
                     let mut output = r.output;

@@ -226,7 +226,7 @@ pub(super) async fn run_standalone_turn(
     // UPCR-2026-035: a request context's turns spend the OWNING peer's budget.
     if let Some(slug) = crate::peers::budget_peer_slug(&session_id) {
         let peer_budget_root = profile_runtime.data_dir.join("peers");
-        match peer_token_budget_status(&peer_budget_root, slug) {
+        match admit_peer_token_budget(&peer_budget_root, slug) {
             Ok(Some(status)) if status.used >= status.limit => {
                 let message = format!(
                     "peer '{slug}' token budget exhausted ({} used / {} limit)",
@@ -453,7 +453,8 @@ pub(super) async fn run_standalone_turn(
     // registered it already for the normal flow; re-registering here is an
     // idempotent no-op that also covers turns whose runtime re-materialized
     // (e.g. after cache eviction) without a fresh open.
-    register_session_ledger_scope(&state, &ledger, &session_runtime);
+    let scope = register_session_ledger_scope(&state, &ledger, &session_runtime);
+    let ledger = ledger.bound(&session_id, scope);
     // Peer-goal soak fix (codex High #3): PIN this turn's cwd-scoped goal store
     // key now, right after the scope was (re-)registered above, instead of
     // re-resolving it at turn completion. `goal_scopes` is a process-global

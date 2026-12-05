@@ -386,7 +386,8 @@ pub(super) async fn run_native_code_review_turn(
     // task/turn events for this session — same idempotent registration as
     // `run_standalone_turn`, covering runtimes that re-materialized without
     // a fresh `session/open`.
-    register_session_ledger_scope(&state, &ledger, &session_runtime);
+    let scope = register_session_ledger_scope(&state, &ledger, &session_runtime);
+    let ledger = ledger.bound(&session_id, scope);
 
     let profile_id = session_id
         .profile_id()

@@ -3622,7 +3622,7 @@ impl TaskSupervisor {
             }
             HarnessEventPayload::SwarmDispatch { .. } => {
                 // Swarm dispatch events are observational from the
-                // supervisor's perspective — the `octos-swarm` primitive
+                // supervisor's perspective — the (former) `octos-swarm` primitive
                 // owns its own redb-backed session state and drives the
                 // retry loop. We just surface the aggregate detail so
                 // operators can see fan-out progress.

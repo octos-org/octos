@@ -105,8 +105,8 @@ struct LoadedPluginTool {
 /// Optional knobs for plugin loading beyond `extra_env` and `work_dir`.
 ///
 /// Add new fields here when introducing host→plugin config injection so the
-/// existing `load_into` and `load_into_with_work_dir` signatures stay stable
-/// for callers that don't need the new functionality.
+/// loader signatures stay stable for callers that don't need the new
+/// functionality.
 #[derive(Debug, Default, Clone)]
 pub struct PluginLoadOptions<'a> {
     /// Per-process working directory for plugin executions.
@@ -172,8 +172,7 @@ impl PluginLoader {
     /// Full-featured loader that accepts arbitrary [`PluginLoadOptions`].
     ///
     /// New host-controlled config (e.g. `synthesis_config`) is plumbed
-    /// through here so older `load_into` callers keep working without
-    /// signature churn.
+    /// through here without signature churn for existing callers.
     pub fn load_into_with_options(
         registry: &mut ToolRegistry,
         dirs: &[PathBuf],

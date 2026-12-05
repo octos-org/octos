@@ -163,11 +163,7 @@ impl Tool for WorkspaceLogTool {
 
         octos_core::truncate_utf8(&mut output, MAX_OUTPUT, "\n... (truncated)");
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 
@@ -269,11 +265,7 @@ impl Tool for WorkspaceShowTool {
 
         octos_core::truncate_utf8(&mut output, MAX_OUTPUT, "\n... (truncated)");
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 
@@ -395,10 +387,6 @@ impl Tool for WorkspaceDiffTool {
 
         octos_core::truncate_utf8(&mut output, MAX_OUTPUT, "\n... (truncated)");
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }

@@ -228,7 +228,8 @@ impl WsConnection {
         self.live_forwarder_sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(session_id)
+            .values()
+            .any(|entry| &entry.store.wire_id == session_id)
     }
 
     /// Ordinary WebSocket turns belong to the server. Session ingress, stdio,
@@ -632,16 +633,26 @@ impl SessionWorkspaceStore {
         session_id: SessionKey,
         root: PathBuf,
         runtime_hint: Option<PathBuf>,
-    ) {
+        shared_transcript: bool,
+    ) -> Result<(), RpcError> {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let key = (profile_id.to_owned(), session_id);
+        if shared_transcript
+            && entries
+                .get(&key)
+                .is_some_and(|existing| existing.value.root != root)
+        {
+            return Err(shared_transcript_error());
+        }
         session_side_insert(
             &mut entries,
-            (profile_id.to_owned(), session_id),
+            key,
             SessionWorkspaceBinding { root, runtime_hint },
         );
+        Ok(())
     }
 
     pub(super) fn get(&self, profile_id: &str, session_id: &SessionKey) -> Option<PathBuf> {
@@ -1087,6 +1098,7 @@ impl DispatchedTurnPrompt {
 
 #[derive(Clone)]
 pub(crate) struct ActiveTurn {
+    pub(super) store: SessionKey,
     pub(super) turn_id: TurnId,
     /// Resolved profile the turn was admitted under (canonical: absent maps
     /// to `MAIN_PROFILE_ID`). `session/btw` verifies it before injecting the

@@ -674,11 +674,7 @@ impl ConfigureToolTool {
             output.push('\n');
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     async fn action_get(&self, tool: Option<&str>) -> Result<ToolResult> {
@@ -720,11 +716,7 @@ impl ConfigureToolTool {
             ));
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     async fn action_set(

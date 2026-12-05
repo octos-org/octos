@@ -2718,11 +2718,22 @@ pub(super) fn is_metadata_only_assistant_row(message: &octos_core::Message) -> b
 pub(super) fn message_commit_observer(
     ledger: Arc<UiProtocolLedger>,
 ) -> octos_bus::MessageCommitObserver {
+    scoped_message_observer(Arc::downgrade(&ledger), None)
+}
+
+pub(super) fn scoped_message_observer(
+    ledger: std::sync::Weak<UiProtocolLedger>,
+    scope: Option<String>,
+) -> octos_bus::MessageCommitObserver {
     let observer: octos_bus::MessageCommitObserver =
         Arc::new(move |session_key, message, committed_seq| {
             if is_metadata_only_assistant_row(message) {
                 return;
             }
+            let Some(ledger) = ledger.upgrade() else {
+                return;
+            };
+            let ledger = ledger.bound(session_key, scope.clone());
             let projection_override = MESSAGE_PROJECTION_OVERRIDE
                 .try_with(|value| value.clone())
                 .ok()

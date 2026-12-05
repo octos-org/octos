@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::runtime::session_permissions::{gateway_session_permissions, gateway_session_sandbox};
 use crate::runtime::turn_engine::{
     AgentRuntimeDeps, load_retry_state, retry_state_sidecar_path, save_retry_state,
-    turn_ledger_sidecar_path, verifier_flag_enabled,
+    verifier_flag_enabled,
 };
 use metrics::counter;
 use octos_agent::compaction::CompactionRunner;
@@ -4341,7 +4341,6 @@ impl ActorFactory {
             let model_label = std::env::var("OCTOS_AGENT_VERIFIER_MODEL")
                 .unwrap_or_else(|_| "session-cheap-verifier".to_string());
             AgentVerifierConfig::with_provider(self.llm_for_compaction.clone(), model_label)
-                .with_ledger_path(turn_ledger_sidecar_path(&self.data_dir, &session_key))
         });
 
         // Session-cumulative usage base: the agent READS it when emitting

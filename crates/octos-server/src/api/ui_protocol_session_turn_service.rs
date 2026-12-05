@@ -28,12 +28,12 @@ pub(super) trait TurnCaller {
         None
     }
 
-    fn opened_workspace(
+    fn opened_store(
         &self,
         _state: &AppState,
         _profile: &str,
         _key: &SessionKey,
-    ) -> Result<Option<SessionWorkspaceBinding>, RpcError> {
+    ) -> Result<Option<OpenedStore>, RpcError> {
         Ok(None)
     }
 
@@ -94,41 +94,13 @@ impl TurnCaller for WsConnection {
     fn notification_identity(&self) -> Option<&AuthIdentity> {
         self.notification_identity.as_ref()
     }
-    fn opened_workspace(
+    fn opened_store(
         &self,
         state: &AppState,
         profile: &str,
         key: &SessionKey,
-    ) -> Result<Option<SessionWorkspaceBinding>, RpcError> {
-        let selected = self
-            .live_forwarder_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .and_then(|opened| Some((opened.reference.clone()?, opened.workspace.clone()?)));
-        let Some((reference, workspace)) = selected else {
-            return Ok(None);
-        };
-        let row = super::super::workspace_registry::resolve_session_ref(
-            state,
-            Some(profile),
-            &reference,
-        )?;
-        if row.session_id != key.0
-            || row.workspace_id.is_some()
-                && !row.workspace.as_ref().is_some_and(|w| {
-                    !w.archived
-                        && w.available
-                        && Path::new(&w.canonical_path) == workspace.root
-                        && super::super::workspace_registry::workspace_allowed(
-                            state,
-                            &workspace.root,
-                        )
-                })
-        {
-            return Err(RpcError::unknown_session(key.0.clone()));
-        }
-        Ok(Some(workspace))
+    ) -> Result<Option<OpenedStore>, RpcError> {
+        self.resolve_open_store(state, Some(profile), key, None)
     }
 
     type Runner = WsConnection;
@@ -319,30 +291,6 @@ impl<'a> SessionTurnService<'a> {
         Self { state, ledger }
     }
 
-    /// The session a `session/open` targets: a `session_ref` resolved
-    /// read-only, else the raw `session_id`.
-    pub(super) fn open_target(
-        &self,
-        connection_profile_id: Option<&str>,
-        params: &SessionOpenParams,
-    ) -> SessionKey {
-        let state = self.state;
-        if let Some(reference) = params.session_ref.as_deref() {
-            crate::api::workspace_registry::resolve_session_ref(
-                state,
-                connection_profile_id,
-                reference,
-            )
-            .map(|record| SessionKey(record.session_id))
-            .unwrap_or_else(|_| params.session_id.clone())
-        } else {
-            params.session_id.clone()
-        }
-    }
-
-    /// Open `params` for `caller`: the session/open result, replay and
-    /// pending prompts, and the workspace team join. `target` is
-    /// [`Self::open_target`] of the same params.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn open(
         &self,
@@ -355,12 +303,13 @@ impl<'a> SessionTurnService<'a> {
         params: SessionOpenParams,
         session_ingress: bool,
         session_create: bool,
-        target: &SessionKey,
+        forwarders: &SharedLiveForwarders,
     ) -> Result<SessionOpenOutcome, Refused> {
         let (state, ledger) = (self.state, self.ledger);
         let mut outcome = match open_session_result_with_mode(
             state,
             ledger,
+            forwarders,
             approvals,
             questions,
             caller.connection_id(),
@@ -377,7 +326,7 @@ impl<'a> SessionTurnService<'a> {
         };
         // A successful coding-session open joins its canonical workspace team.
         // App peers/context sessions keep their host-owned lifecycle and authority.
-        if !session_ingress && peer_handoff_allowed_for_session(target) {
+        if !session_ingress && peer_handoff_allowed_for_session(&outcome.store.wire_id) {
             let opened = &outcome.result.opened;
             if let (Some(runtime), Some(workspace)) = (
                 resolve_session_profile_runtime(state, opened.active_profile_id.as_deref()),
@@ -636,9 +585,14 @@ impl<'a> SessionTurnService<'a> {
                 ),
             )));
         };
-        let opened_workspace = caller
-            .opened_workspace(state, &profile_runtime.profile_id, &params.session_id)
+        let opened = caller
+            .opened_store(state, &profile_runtime.profile_id, &params.session_id)
             .map_err(Refused::Error)?;
+        if opened.is_none() && ledger.ambiguous(&params.session_id) {
+            return Err(Refused::Error(ambiguous_open_session()));
+        }
+        let opened_workspace = opened.as_ref().and_then(|s| s.workspace.clone());
+        let ledger = opened.as_ref().map_or(ledger, |s| &s.ledger);
         let background_profile = Some(profile_runtime.profile_id.clone());
         let notification_profile = (state.host_managed.is_none()
             && caller.ingress_generation().is_none()
@@ -660,6 +614,7 @@ impl<'a> SessionTurnService<'a> {
 
         let state_for_turn = state.clone();
         let ledger_for_turn = ledger.clone();
+        let storage_key = ledger.storage_session_id(&params.session_id);
         let contracts_for_turn = contracts.clone();
         let session_id = params.session_id.clone();
         let turn_id = params.turn_id.clone();
@@ -853,6 +808,7 @@ impl<'a> SessionTurnService<'a> {
                     ActiveTurn {
                         dispatched_prompt: None,
                         turn_id: turn_id.clone(),
+                        store: storage_key,
                         profile_id: profile_for_stamp.clone(),
                         state: turn_state.clone(),
                         interrupt_tx,
@@ -880,6 +836,7 @@ impl<'a> SessionTurnService<'a> {
         // but session/list must already be able to title and sort this admitted
         // turn while it is live (including the approval wait before that commit).
         if let Some(error) = note_first_turn_discovery(
+            opened.as_ref().map(|s| s.sessions.clone()),
             state,
             connection_profile_id,
             routed_profile_id,

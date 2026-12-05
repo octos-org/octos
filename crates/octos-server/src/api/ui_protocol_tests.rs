@@ -588,12 +588,17 @@ async fn t19_server_runtime_isolates_concurrent_app_states() {
     let turn_id = TurnId::new();
 
     // Mutate every key registry on state_a and confirm state_b sees none of it.
-    state_a.server_runtime().session_workspaces.set_resolved(
-        MAIN_PROFILE_ID,
-        session.clone(),
-        tmp_a.path().to_path_buf(),
-        Some(tmp_a.path().to_path_buf()),
-    );
+    state_a
+        .server_runtime()
+        .session_workspaces
+        .set_resolved(
+            MAIN_PROFILE_ID,
+            session.clone(),
+            tmp_a.path().to_path_buf(),
+            Some(tmp_a.path().to_path_buf()),
+            false,
+        )
+        .unwrap();
     state_a
         .server_runtime()
         .session_open_profiles
@@ -1169,6 +1174,7 @@ async fn polish_peer_close_awaits_turn_abort_before_reclaiming_wt_and_retains_wt
     runtime.active_turns.lock().await.insert(
         peer_session_ok.clone(),
         ActiveTurn {
+            store: peer_session_ok.clone(),
             dispatched_prompt: None,
             turn_id: TurnId::new(),
             profile_id: profile_id.to_string(),
@@ -1246,6 +1252,7 @@ async fn polish_peer_close_awaits_turn_abort_before_reclaiming_wt_and_retains_wt
     runtime.active_turns.lock().await.insert(
         peer_session_stuck.clone(),
         ActiveTurn {
+            store: peer_session_stuck.clone(),
             dispatched_prompt: None,
             turn_id: TurnId::new(),
             profile_id: profile_id.to_string(),
@@ -1308,6 +1315,7 @@ async fn polish_autonomous_peer_kickoff_refuses_admission_after_close_marker() {
         let (interrupt_tx, _interrupt_rx) = mpsc::channel::<()>(1);
         let dummy = tokio::spawn(async {});
         ActiveTurn {
+            store: SessionKey("test-turn".to_string()),
             dispatched_prompt: None,
             turn_id: TurnId::new(),
             profile_id: MAIN_PROFILE_ID.to_string(),
@@ -1375,6 +1383,7 @@ async fn polish_peer_purge_close_leaves_active_turn_for_purge_to_stop_and_report
     runtime.active_turns.lock().await.insert(
         peer_session.clone(),
         ActiveTurn {
+            store: peer_session.clone(),
             dispatched_prompt: None,
             turn_id: TurnId::new(),
             profile_id: profile_id.to_string(),
@@ -1758,4 +1767,30 @@ async fn busy_writer_sends_due_ping_before_more_queued_data() {
     assert!(matches!(sent[1], WsMessage::Ping(_)));
     assert!(matches!(&sent[2], WsMessage::Text(text) if text.contains("server/heartbeat")));
     assert_eq!(sent[3], WsMessage::text("second"));
+}
+
+#[test]
+fn workspace_events_keep_their_committing_store() {
+    let ledger = UiProtocolLedger::with_config(LedgerConfig::ephemeral(8));
+    let wire = SessionKey("fixture:api:shared".into());
+    let open = |scope: &str| {
+        ledger.set_session_scope(&wire, Some(scope.to_owned()));
+        let bound = ledger.bound(&wire, Some(scope.to_owned()));
+        let receiver = ledger.subscribe(&bound.storage_session_id(&wire));
+        (bound, receiver)
+    };
+    let (alpha, mut first) = open("alpha");
+    let (beta, second) = open("beta");
+    let payload = PayloadV2::UserMessage {
+        text: "alpha marker".into(),
+        files: vec![],
+    };
+    let event = alpha
+        .try_emit_envelope_v2(&wire, "thread".into(), payload, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.try_recv().unwrap(), event);
+    assert_eq!(alpha.snapshot_with_cursor(&wire, None).unwrap().0, [event]);
+    assert!(second.is_empty());
+    assert!(beta.snapshot_with_cursor(&wire, None).unwrap().0.is_empty());
 }

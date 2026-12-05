@@ -2612,7 +2612,7 @@ impl HostToolRouter for TurnHostToolRouter {
         // #2500: an app whose peer budget is spent (or unreadable) cannot keep
         // working through its tools mid-turn, from any of its sessions.
         if let ToolHost::Peer(slug) = &self.host {
-            match super::peer_token_budget_status(&self.peers_root, slug) {
+            match super::admit_peer_token_budget(&self.peers_root, slug) {
                 Ok(Some(status)) if status.used >= status.limit => {
                     return Self::error(
                         "budget_exhausted",

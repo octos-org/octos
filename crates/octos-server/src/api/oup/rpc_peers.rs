@@ -225,11 +225,12 @@ pub(super) fn spawn_autonomous_peer_session(
             .session_open_profiles
             .record(peer_session_id.clone(), &profile_id);
     }
-    state.server_runtime().session_workspaces.set_resolved(
+    let _ = state.server_runtime().session_workspaces.set_resolved(
         &profile_id,
         peer_session_id.clone(),
         cwd.clone(),
         Some(cwd.clone()),
+        false,
     );
     register_peer_wire_session(&state, &peer_session_id);
 
@@ -459,6 +460,7 @@ pub(super) fn spawn_autonomous_peer_session(
         });
 
         let active_turn = ActiveTurn {
+            store: ledger.storage_session_id(&peer_session_for_task),
             dispatched_prompt: None,
             turn_id: turn_id.clone(),
             profile_id: profile_id.clone(),

@@ -116,6 +116,8 @@ keyring = { workspace = true, features = ["linux-native"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { workspace = true, features = ["windows-native"] }
+fs_at = "0.2.1"
+windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 # #1976 — safe openat/mkdirat for the write-grant component-wise confined walk
 # (closes the ancestor-symlink TOCTOU under the workspace-wide

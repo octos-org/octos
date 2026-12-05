@@ -174,10 +174,6 @@ pub(crate) fn retry_state_sidecar_path(data_dir: &Path, session_key: &SessionKey
 }
 
 /// Resolve the JSONL sidecar path for a session's verifier turn ledger.
-pub(crate) fn turn_ledger_sidecar_path(data_dir: &Path, session_key: &SessionKey) -> PathBuf {
-    hashed_session_sidecar_path(data_dir, session_key, "turn_ledger", "jsonl")
-}
-
 fn hashed_session_sidecar_path(
     data_dir: &Path,
     session_key: &SessionKey,

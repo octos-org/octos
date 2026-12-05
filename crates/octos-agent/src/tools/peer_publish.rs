@@ -51,16 +51,8 @@ impl Tool for PeerPublishTool {
             return Ok(ToolResult::fail("message must contain 1..8192 UTF-8 bytes"));
         }
         Ok(match (self.publish)(input.message) {
-            Ok(output) => ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            },
-            Err(output) => ToolResult {
-                output,
-                success: false,
-                ..Default::default()
-            },
+            Ok(output) => ToolResult::ok(output),
+            Err(output) => ToolResult::fail(output),
         })
     }
 }

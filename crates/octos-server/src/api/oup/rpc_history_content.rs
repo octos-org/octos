@@ -203,7 +203,7 @@ pub(super) async fn handle_session_rollback(
         .iter()
         .map(|entry| entry.thread_id.as_str())
         .collect();
-    let turns = collect_session_turns(&params.session_id, active_turns, &replayed, &threads)
+    let turns = collect_session_turns(&params.session_id, None, active_turns, &replayed, &threads)
         .await
         .into_iter()
         .filter(|turn| {

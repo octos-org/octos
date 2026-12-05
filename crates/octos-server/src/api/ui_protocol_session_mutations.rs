@@ -107,28 +107,28 @@ async fn handle_session_delete(
         // session/open may have qualified the key with a topic suffix
         // (`session_key_with_optional_topic`); a delete addressed at the
         // bare id must still find that forwarder.
-        let (forwarder, forwarder_key) = {
-            let mut map = live_forwarders.lock().await;
-            let bare = SessionKey(session_id_str.clone());
-            let key = if map.contains_key(&bare) {
-                bare
-            } else {
-                map.keys()
-                    .find(|key| key.base_key() == session_id_str)
-                    .cloned()
-                    .unwrap_or(bare)
-            };
-            let same_store = reference.as_ref().is_none_or(|requested| {
-                ws.live_forwarder_sessions.lock().unwrap_or_else(|e| e.into_inner())
-                    .get(&key).and_then(|opened| opened.reference.as_ref()) == Some(requested)
-            });
-            (if same_store { map.remove(&key) } else { None }, key)
-        };
-        if let Some(forwarder) = forwarder {
-            forwarder.abort();
-            let _ = forwarder.await;
+        let keys: Vec<_> = ws
+            .live_forwarder_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, entry)| {
+                let store = &entry.store;
+                (store.wire_id.0 == session_id_str || store.wire_id.base_key() == session_id_str)
+                    && reference
+                        .as_ref()
+                        .is_none_or(|r| store.reference.as_ref() == Some(r))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            let forwarder = live_forwarders.lock().await.remove(&key);
+            if let Some(forwarder) = forwarder {
+                forwarder.abort();
+                let _ = forwarder.await;
+            }
+            ledger.prune_subscriber_if_idle(&key);
         }
-        ledger.prune_subscriber_if_idle(&forwarder_key);
         send_aux_rpc_result(ws, id, method, json!({}));
     } else {
         let detail = axum::body::to_bytes(response.into_body(), AUX_REST_TO_WS_MAX_BODY_BYTES)

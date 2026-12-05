@@ -487,7 +487,7 @@ pub(super) async fn run_connection_housekeeping_tick(
     contracts: &Arc<UiProtocolContractStores>,
     active_turns: &SharedActiveTurns,
     connection_turns: &SharedConnectionTurns,
-    live_forwarders: &SharedLiveForwarders,
+    _live_forwarders: &SharedLiveForwarders,
     profile_filter: Option<&str>,
     drain_continuations: bool,
     restrict_to_open_sessions: bool,
@@ -495,8 +495,7 @@ pub(super) async fn run_connection_housekeeping_tick(
     last_session_keepalive: &mut Option<std::time::Instant>,
     last_orchestration: &mut HashMap<SessionKey, SessionOrchestrationEvent>,
 ) {
-    let open_sessions: std::collections::HashSet<SessionKey> =
-        live_forwarders.lock().await.keys().cloned().collect();
+    let open_sessions: std::collections::HashSet<SessionKey> = ws.open_wire_ids();
     if appui_keepalive_due(
         last_session_keepalive,
         std::time::Instant::now(),
@@ -519,14 +518,7 @@ pub(super) async fn run_connection_housekeeping_tick(
         )
         .await;
     }
-    emit_session_orchestration_updates(
-        ws,
-        ledger,
-        active_turns,
-        live_forwarders,
-        last_orchestration,
-    )
-    .await;
+    emit_session_orchestration_updates(ws, ledger, active_turns, last_orchestration).await;
 }
 
 /// Unified typed `UiCommand` dispatcher shared by both WebSocket

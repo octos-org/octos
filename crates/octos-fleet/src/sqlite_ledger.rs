@@ -264,7 +264,7 @@ impl GoalLedger {
                 .and_then(|ledger| {
                     {
                         let mut conn = ledger.conn.lock().unwrap();
-                        Self::migrate_tasks_authority_column(&mut conn, path)?;
+                        Self::migrate_tasks_authority_column(&mut conn)?;
                         Self::migrate_goals_time_column(&mut conn)?;
                         Self::migrate_reconcile_candidate_index(&conn)?;
                     }
@@ -461,23 +461,6 @@ impl GoalLedger {
         Ok(())
     }
 
-    /// #2055 review round 7 (W3 test hook) — a test-only hook invoked INSIDE
-    /// the migration transaction, between the schema statements and the
-    /// commit, keyed by ledger path so parallel tests' migrations pass
-    /// through untouched. `None` in production builds by construction
-    /// (`cfg(test)` — zero cost). The callback is cloned out of the slot
-    /// before invocation so a blocking hook cannot stall other migrations
-    /// on the slot lock.
-    #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    fn migration_mid_transaction_hook()
-    -> &'static Mutex<Option<(std::path::PathBuf, Arc<dyn Fn() + Send + Sync>)>> {
-        static HOOK: std::sync::OnceLock<
-            Mutex<Option<(std::path::PathBuf, Arc<dyn Fn() + Send + Sync>)>>,
-        > = std::sync::OnceLock::new();
-        HOOK.get_or_init(|| Mutex::new(None))
-    }
-
     /// Whether the `tasks` table currently carries `column` — schema
     /// inspection via `pragma_table_info`, which never references the column
     /// itself and returns an empty set for a missing table, so it is safe on
@@ -538,9 +521,7 @@ impl GoalLedger {
     /// fully-migrated database; the checks are REPEATED inside the
     /// transaction because two blocking-context openers can race the fast
     /// path, and only the in-transaction view is serialized.
-    fn migrate_tasks_authority_column(conn: &mut Connection, path: &Path) -> Result<()> {
-        #[cfg(not(test))]
-        let _ = path;
+    fn migrate_tasks_authority_column(conn: &mut Connection) -> Result<()> {
         if Self::tasks_has_column(conn, "authority")?
             && !Self::tasks_has_column(conn, "correctable")?
         {
@@ -559,21 +540,6 @@ impl GoalLedger {
         }
         if Self::tasks_has_column(&tx, "correctable")? {
             tx.execute("ALTER TABLE tasks DROP COLUMN correctable", [])?;
-        }
-        // W3 test hook: lets a test hold THIS transaction provably open
-        // while it fires concurrent creation attempts. Path-keyed; absent
-        // in production builds.
-        #[cfg(test)]
-        {
-            let hook = Self::migration_mid_transaction_hook()
-                .lock()
-                .unwrap()
-                .as_ref()
-                .filter(|(hook_path, _)| hook_path == path)
-                .map(|(_, callback)| Arc::clone(callback));
-            if let Some(callback) = hook {
-                callback();
-            }
         }
         tx.commit()?;
         Ok(())
@@ -1724,74 +1690,5 @@ impl GoalLedger {
             |row| row.get(0),
         )?;
         Ok(u64::try_from(total).unwrap_or(0))
-    }
-}
-// Conversion from sqlite_ledger::Finding to records::Finding (the canonical type digest uses).
-// This allows digest() to consume findings from the SQLite ledger.
-impl From<&Finding> for crate::records::Finding {
-    fn from(f: &Finding) -> Self {
-        Self {
-            schema_version: crate::records::SCHEMA_VERSION,
-            id: f.finding_id.clone(),
-            seq: f.seq,
-            fleet_id: f.goal_id.clone(),
-            task_id: f.task_id.clone(),
-            claim: f.assertion.clone(),
-            status: match f.lifecycle.as_str() {
-                // Verified states
-                "verified" => crate::records::FindingStatus::Confirmed,
-                "reproduced" => crate::records::FindingStatus::Confirmed, // Stronger than verified
-                // Predicted states
-                "proposed" | "observed" => crate::records::FindingStatus::Predicted,
-                // Ruled out states
-                "refuted" => crate::records::FindingStatus::RuledOut,
-                "superseded" | "retracted" => crate::records::FindingStatus::RuledOut,
-                // Unknown lifecycle → Predicted (conservative default)
-                _ => {
-                    tracing::warn!(
-                        lifecycle = %f.lifecycle,
-                        "unknown lifecycle in From conversion, defaulting to Predicted"
-                    );
-                    crate::records::FindingStatus::Predicted
-                }
-            },
-            component: f.kind.clone(),
-            evidence: {
-                let parsed = f
-                    .evidence
-                    .as_ref()
-                    .and_then(|e| serde_json::from_str(e).ok());
-                if f.evidence.is_some() && parsed.is_none() {
-                    tracing::warn!(
-                        finding_id = %f.finding_id,
-                        "evidence JSON parse failed in From conversion, using empty vec"
-                    );
-                }
-                parsed.unwrap_or_default()
-            },
-            config: {
-                let parsed = f
-                    .config_version
-                    .as_ref()
-                    .and_then(|c| serde_json::from_str(c).ok());
-                if f.config_version.is_some() && parsed.is_none() {
-                    tracing::warn!(
-                        finding_id = %f.finding_id,
-                        "config_version JSON parse failed in From conversion, using empty map"
-                    );
-                }
-                parsed.unwrap_or_default()
-            },
-            supersedes: f.supersedes.clone(),
-            cost_tokens: f.cost_tokens,
-            by: f.created_by.clone(),
-            at_ms: f.created_at_ms,
-            kind: Some(f.kind.clone()),
-            lifecycle: Some(f.lifecycle.clone()),
-            confidence: Some(f.confidence.clone()),
-            review_state: Some(f.review_state.clone()),
-            rowid: f.rowid,
-            derived_from: f.derived_from.clone(),
-        }
     }
 }

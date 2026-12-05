@@ -60,6 +60,31 @@ async fn handle_session_hydrate(
         return;
     }
 
+    let store = match ws.resolve_open_store(
+        state,
+        connection_profile_id,
+        &params.session_id,
+        params.session_ref.as_deref(),
+    ) {
+        Ok(store) => store,
+        Err(error) => {
+            let _ = send_rpc_error(ws, Some(id), error);
+            return;
+        }
+    };
+    if store.is_none()
+        && (ledger.storage_session_id(&params.session_id) != params.session_id
+            || ledger.has_recovered_scoped_history(&params.session_id))
+    {
+        let _ = send_rpc_error(
+            ws,
+            Some(id),
+            RpcError::invalid_request("Open the workspace session before hydrating it"),
+        );
+        return;
+    }
+    let ledger = store.as_ref().map(|store| &store.ledger).unwrap_or(ledger);
+    let storage_key = ledger.storage_session_id(&params.session_id);
     // Atomic snapshot of (events ≥ after, head cursor) — closes the
     // codex-flagged gap where reading events and head separately could
     // miss any event committed in between.
@@ -72,7 +97,7 @@ async fn handle_session_hydrate(
             );
             return;
         }
-        if cursor.snapshot.stream != ledger.storage_session_id(&params.session_id).0 {
+        if cursor.snapshot.stream != storage_key.0 {
             let _ = send_rpc_error(
                 ws,
                 Some(id),
@@ -82,7 +107,7 @@ async fn handle_session_hydrate(
         }
         // Body-only pages retain the original resume point and need no event replay.
         ledger
-            .replay_after_with_head_async(params.session_id.clone(), None)
+            .replay_for_store_async(storage_key.clone(), None)
             .await
             .and_then(|(events, head)| {
                 if cursor.snapshot.seq > head {
@@ -94,7 +119,7 @@ async fn handle_session_hydrate(
             })
     } else {
         ledger
-            .snapshot_with_cursor_async(params.session_id.clone(), params.after.clone())
+            .snapshot_for_store_async(storage_key.clone(), params.after.clone())
             .await
     };
     let (mut replayed, head_cursor) = match snapshot {
@@ -113,14 +138,19 @@ async fn handle_session_hydrate(
     // has a profile scope. Turn persistence writes to
     // `SessionRuntime.sessions`; reads must hit the same handle or we'd
     // report `unknown_session` on reconnect-hydrate.
-    let Some(sessions) = resolve_sessions_for_lookup(
-        state,
-        connection_profile_id,
-        routed_profile_id,
-        &params.session_id,
-    )
-    .await
-    else {
+    let sessions = match &store {
+        Some(store) => Some(store.sessions.clone()),
+        None => {
+            resolve_sessions_for_lookup(
+                state,
+                connection_profile_id,
+                routed_profile_id,
+                &params.session_id,
+            )
+            .await
+        }
+    };
+    let Some(sessions) = sessions else {
         let _ = send_rpc_error(
             ws,
             Some(id),
@@ -613,6 +643,7 @@ async fn handle_session_hydrate(
         let registry = active_turns.lock().await;
         registry
             .get(&params.session_id)
+            .filter(|entry| entry.store == storage_key)
             .map(|entry| entry.turn_id.clone())
     };
     let turns = if include_set.turns {
@@ -623,6 +654,7 @@ async fn handle_session_hydrate(
         Some(
             collect_session_turns(
                 &params.session_id,
+                Some(&storage_key),
                 active_turns,
                 &replayed,
                 &projected_threads,
@@ -655,6 +687,7 @@ async fn handle_session_hydrate(
         let mut events: Vec<_> = approvals
             .pending_for_session(&params.session_id)
             .into_iter()
+            .filter(|approval| approval_in_store(ledger, approval))
             .filter(|approval| {
                 pending_approval_visible_to_connection(approvals, approval, ws.connection_id.0)
             })
@@ -682,6 +715,7 @@ async fn handle_session_hydrate(
             questions
                 .pending_for_session(&params.session_id)
                 .into_iter()
+                .filter(|question| question_in_store(ledger, question))
                 .filter(|question| {
                     pending_question_visible_to_connection(questions, question, ws.connection_id.0)
                 })

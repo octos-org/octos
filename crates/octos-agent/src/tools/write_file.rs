@@ -362,11 +362,7 @@ impl WriteFileTool {
                     octos_core::tool_output_limit("write_file"),
                     "",
                 );
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         }
 

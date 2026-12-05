@@ -144,6 +144,7 @@ pub(super) async fn handle_review_start(
             active.insert(
                 session_id.clone(),
                 ActiveTurn {
+                    store: ledger.storage_session_id(&session_id),
                     dispatched_prompt: None,
                     turn_id: turn_id.clone(),
                     profile_id: profile_for_stamp.clone(),
@@ -1532,6 +1533,7 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
     active.insert(
         session_id.clone(),
         ActiveTurn {
+            store: ledger.storage_session_id(&session_id),
             dispatched_prompt: None,
             turn_id: turn_id.clone(),
             profile_id: profile_id.clone(),
@@ -1837,7 +1839,6 @@ pub(super) async fn emit_session_orchestration_updates(
     ws: &WsConnection,
     ledger: &Arc<UiProtocolLedger>,
     active_turns: &SharedActiveTurns,
-    live_forwarders: &SharedLiveForwarders,
     last: &mut std::collections::HashMap<SessionKey, SessionOrchestrationEvent>,
 ) {
     // Scope to THIS connection's open/subscribed sessions so we don't (a) emit
@@ -1846,8 +1847,7 @@ pub(super) async fn emit_session_orchestration_updates(
     // session (the redundant N× the per-connection design otherwise produces).
     // A session enters `live_forwarders` only via a scope-validated
     // `session/open`, so this is the connection's authorized session set.
-    let subscribed: std::collections::HashSet<SessionKey> =
-        live_forwarders.lock().await.keys().cloned().collect();
+    let subscribed: std::collections::HashSet<SessionKey> = ws.open_wire_ids();
     if subscribed.is_empty() {
         // Still drain `last` to idle so a connection that closed its sessions
         // doesn't leave a stale active indicator on its own dedup map.
@@ -1858,7 +1858,8 @@ pub(super) async fn emit_session_orchestration_updates(
     let orchestrator = default_agent_orchestrator();
     let mut candidates = orchestrator.sessions_with_active_orchestration();
     candidates.extend(turn_sessions.iter().cloned());
-    candidates.retain(|session_id| subscribed.contains(session_id));
+    candidates
+        .retain(|session_id| subscribed.contains(session_id) && !ledger.ambiguous(session_id));
 
     let mut current: std::collections::HashMap<SessionKey, SessionOrchestrationEvent> =
         std::collections::HashMap::new();

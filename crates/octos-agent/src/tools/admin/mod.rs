@@ -25,21 +25,25 @@ pub struct AdminApiContext {
 }
 
 impl AdminApiContext {
-    /// Make an authenticated GET request.
-    pub(crate) async fn get(&self, path: &str) -> Result<serde_json::Value> {
-        let url = format!("{}{}", self.serve_url, path);
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.admin_token)
-            .send()
-            .await?;
+    /// Send an authenticated request and decode the JSON reply; a non-2xx
+    /// status becomes `API error {status}: {body}`.
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<serde_json::Value> {
+        let resp = req.bearer_auth(&self.admin_token).send().await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             eyre::bail!("API error {}: {}", status, body);
         }
         Ok(resp.json().await?)
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.serve_url, path)
+    }
+
+    /// Make an authenticated GET request.
+    pub(crate) async fn get(&self, path: &str) -> Result<serde_json::Value> {
+        self.send(self.http.get(self.url(path))).await
     }
 
     /// Make an authenticated POST request.
@@ -48,37 +52,17 @@ impl AdminApiContext {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        let url = format!("{}{}", self.serve_url, path);
-        let mut req = self.http.post(&url).bearer_auth(&self.admin_token);
-        if let Some(b) = body {
-            req = req.json(b);
-        } else {
-            req = req.header("content-type", "application/json");
-        }
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            eyre::bail!("API error {}: {}", status, body);
-        }
-        Ok(resp.json().await?)
+        let req = self.http.post(self.url(path));
+        let req = match body {
+            Some(b) => req.json(b),
+            None => req.header("content-type", "application/json"),
+        };
+        self.send(req).await
     }
 
     /// Make an authenticated DELETE request.
     pub(crate) async fn delete(&self, path: &str) -> Result<serde_json::Value> {
-        let url = format!("{}{}", self.serve_url, path);
-        let resp = self
-            .http
-            .delete(&url)
-            .bearer_auth(&self.admin_token)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            eyre::bail!("API error {}: {}", status, body);
-        }
-        Ok(resp.json().await?)
+        self.send(self.http.delete(self.url(path))).await
     }
 
     /// Make an authenticated PUT request.
@@ -87,20 +71,7 @@ impl AdminApiContext {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let url = format!("{}{}", self.serve_url, path);
-        let resp = self
-            .http
-            .put(&url)
-            .bearer_auth(&self.admin_token)
-            .json(body)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            eyre::bail!("API error {}: {}", status, body);
-        }
-        Ok(resp.json().await?)
+        self.send(self.http.put(self.url(path)).json(body)).await
     }
 }
 
@@ -132,9 +103,9 @@ pub fn register_admin_api_tools(registry: &mut ToolRegistry, ctx: Arc<AdminApiCo
     // Profile management
     registry.register(profiles::ListProfilesTool::new(ctx.clone()));
     registry.register(profiles::ProfileStatusTool::new(ctx.clone()));
-    registry.register(profiles::StartProfileTool::new(ctx.clone()));
-    registry.register(profiles::StopProfileTool::new(ctx.clone()));
-    registry.register(profiles::RestartProfileTool::new(ctx.clone()));
+    registry.register(profiles::ProfileActionTool::start(ctx.clone()));
+    registry.register(profiles::ProfileActionTool::stop(ctx.clone()));
+    registry.register(profiles::ProfileActionTool::restart(ctx.clone()));
     registry.register(profiles::EnableProfileTool::new(ctx.clone()));
     registry.register(profiles::UpdateProfileTool::new(ctx.clone()));
 

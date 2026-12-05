@@ -291,11 +291,7 @@ impl Tool for GrepTool {
                 truncated,
                 matches.join("\n")
             );
-            Ok(ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            })
+            Ok(ToolResult::ok(output))
         }
     }
 }
