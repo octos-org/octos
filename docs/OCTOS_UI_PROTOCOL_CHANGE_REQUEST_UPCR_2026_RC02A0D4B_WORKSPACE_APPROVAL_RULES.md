@@ -1,6 +1,7 @@
 # UPCR-2026-RC02A0D4B — Workspace approval rules
 
-Status: proposed
+Status: accepted
+PR: [#3766](https://github.com/octos-org/octos/pull/3766)
 
 A workspace owner can preview, save and remove persistent rules for a resource. Clients discover `approval.resource_rules.v1` and the individual methods during the handshake. Offer the capability only on connections and execution modes where Core can enforce these decisions. A client without it continues using ordinary `approval/respond`.
 
