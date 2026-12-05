@@ -52,6 +52,7 @@
 //! See `~/home/octos/docs/M9-LEDGER-DURABILITY-ADR.md` for the full
 //! decision record and tradeoffs.
 
+use octos_store::resource_rules::PreparedChange;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -1852,6 +1853,12 @@ impl UiProtocolLedger {
                     {
                         record
                     }
+                    Ok(ParsedLedgerDiskRecord::Record(record)) if record.v == 0 => {
+                        match rule_decision::committed(line, &record)? {
+                            true => record,
+                            false => continue,
+                        }
+                    }
                     Ok(ParsedLedgerDiskRecord::LegacyMessagePersisted { v, seq })
                         if v == LEDGER_DISK_VERSION =>
                     {
@@ -2153,6 +2160,7 @@ impl UiProtocolLedger {
                 preload_snapshot,
                 None,
                 &mut guard,
+                None,
             )?;
             let cursor = append_outcome.cursor;
             let stamped = append_outcome.stamped;
@@ -2832,8 +2840,18 @@ impl UiProtocolLedger {
     fn append_with_storage_id(
         &self,
         storage_id: SessionKey,
+        event: UiProtocolLedgerEvent,
+        from_connection: Option<ConnectionId>,
+    ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
+        self.append_with_change(storage_id, event, from_connection, None)
+    }
+
+    fn append_with_change(
+        &self,
+        storage_id: SessionKey,
         mut event: UiProtocolLedgerEvent,
         from_connection: Option<ConnectionId>,
+        change: Option<PreparedChange>,
     ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
         event.stamp_topic_from_session();
         let preload_snapshot = self.snapshot_if_session_absent(&storage_id)?;
@@ -2848,6 +2866,14 @@ impl UiProtocolLedger {
             } else {
                 None
             };
+        if change.is_some() && self.config.data_dir.is_none() {
+            return Err(LedgerError::new(
+                "approval_decision",
+                &storage_id,
+                None,
+                std::io::Error::other("workspace approval requires a durable event store"),
+            ));
+        }
         let cursor;
         let stamped;
         let on_disk_delta;
@@ -2863,6 +2889,7 @@ impl UiProtocolLedger {
                 preload_snapshot,
                 preloaded_thread,
                 &mut guard,
+                change,
             )?;
             cursor = outcome.cursor;
             stamped = outcome.stamped;
@@ -2893,6 +2920,7 @@ impl UiProtocolLedger {
         preload_snapshot: Option<DiskSessionSnapshot>,
         preloaded_thread: Option<(String, ThreadSeqState)>,
         shard: &mut SessionShard,
+        change: Option<PreparedChange>,
     ) -> Result<AppendLockedOutcome, LedgerError> {
         self.check_recovery_latch(session_id)?;
         // `event.stamp_topic_from_session` is idempotent — `append`
@@ -2969,9 +2997,18 @@ impl UiProtocolLedger {
                 external_prompt,
                 recorded_at,
                 next_seq,
+                change,
             ) {
                 Ok(outcome) => outcome,
-                Err(error) => {
+                Err(rule_decision::WriteError::Unchanged(error)) => {
+                    return Err(LedgerError::new(
+                        "append_log",
+                        session_id,
+                        Some(next_seq),
+                        error,
+                    ));
+                }
+                Err(rule_decision::WriteError::Unavailable(error)) => {
                     session.unavailable = Some(error.to_string());
                     warn!(
                         target = "octos::ledger",
@@ -3171,7 +3208,8 @@ impl UiProtocolLedger {
         external_prompt: bool,
         recorded_at: chrono::DateTime<chrono::Utc>,
         candidate_seq: u64,
-    ) -> std::io::Result<(u64, u64)> {
+        change: Option<PreparedChange>,
+    ) -> Result<(u64, u64), rule_decision::WriteError> {
         let Some(dir) = &self.config.data_dir else {
             return Ok((0, 0));
         };
@@ -3181,7 +3219,7 @@ impl UiProtocolLedger {
             .join(encode_session_dir_name(session_id));
         #[cfg(test)]
         if let Some(error) = injected_ledger_write_error(&session_dir, false) {
-            return Err(error);
+            return Err(error.into());
         }
         ensure_session_directory(&session_dir, session_id)?;
         let mut reclaimed: u64 = 0;
@@ -3222,23 +3260,7 @@ impl UiProtocolLedger {
             external_prompt: record.external_prompt,
             recorded_at: record.recorded_at,
         };
-        let mut line = serde_json::to_vec(&to_write).map_err(std::io::Error::other)?;
-        line.push(b'\n');
-        #[cfg(test)]
-        notify_write_record_hook(session_id);
-        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let bytes = append_complete_record(&path, &mut file, &mut session.pending_rollback, &line)?;
-        #[cfg(test)]
-        if let Some(error) = injected_ledger_write_error(&session_dir, true) {
-            return Err(error);
-        }
-        // Durable boundary events (turn terminals, approval decisions, user
-        // questions) flush via `sync_data()` so crashes never lose state
-        // transitions; high-frequency streaming deltas remain page-cache
-        // buffered to stay within the latency budget.
-        if is_durable_barrier_event(event) {
-            file.sync_data()?;
-        }
+        let bytes = rule_decision::write_record(&path, session, to_write, change, session_id)?;
         session.active_log_bytes = session.active_log_bytes.saturating_add(bytes);
         Ok((bytes, reclaimed))
     }
@@ -4500,6 +4522,8 @@ fn list_log_files(session_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+#[path = "ui_protocol_ledger_rule_decision.rs"]
+mod rule_decision;
 include!("ui_protocol_ledger_recovery.rs");
 
 // ---------- Tests ----------
@@ -4517,6 +4541,29 @@ mod t09_ledger_concurrency_tests {
             message: msg.to_owned(),
             token_usage: None,
             partial_result: None,
+        })
+    }
+
+    fn block_session_io(
+        hook: &'static std::sync::OnceLock<Mutex<Option<SessionHook>>>,
+        session: SessionKey,
+    ) -> (std::sync::mpsc::Receiver<()>, impl FnOnce()) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let slot = hook.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |sid| {
+            if sid == &session {
+                let _ = entered_tx.send(());
+                let _ = release_rx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recv_timeout(Duration::from_secs(2));
+            }
+        }));
+        (entered_rx, move || {
+            let _ = release_tx.send(());
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
         })
     }
 
@@ -4538,31 +4585,15 @@ mod t09_ledger_concurrency_tests {
 
         // Synchronize: when session A enters `read_session_disk_snapshot`,
         // notify thread B and wait until thread B finishes appending (or times out).
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        let target_a = session_a.clone();
-        {
-            let slot = TEST_DISK_READ_HOOK.get_or_init(|| Mutex::new(None));
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |sid| {
-                if sid == &target_a {
-                    let _ = entered_tx.send(());
-                    let _ = release_rx
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .recv_timeout(Duration::from_secs(2));
-                }
-            }));
-        }
+        let (entered_rx, release) = block_session_io(&TEST_DISK_READ_HOOK, session_a.clone());
 
         let ledger_a = Arc::clone(&ledger);
-        let sid_a = session_a.clone();
         let handle_a = std::thread::spawn(move || {
             let after = UiCursor {
-                stream: sid_a.0.clone(),
+                stream: session_a.0.clone(),
                 seq: 0,
             };
-            ledger_a.replay_for_store(&sid_a, Some(&after))
+            ledger_a.replay_for_store(&session_a, Some(&after))
         });
 
         entered_rx
@@ -4570,21 +4601,15 @@ mod t09_ledger_concurrency_tests {
             .expect("session A should enter disk replay");
 
         // Now append to session B on another thread while session A is stalled in disk replay.
-        let ledger_b = Arc::clone(&ledger);
-        let sid_b = session_b.clone();
         let (done_b_tx, done_b_rx) = std::sync::mpsc::channel();
         let handle_b = std::thread::spawn(move || {
-            let res = ledger_b.try_append_notification(sample_turn_error(&sid_b, "b-during-a"));
+            let res = ledger.try_append_notification(sample_turn_error(&session_b, "b-during-a"));
             let _ = done_b_tx.send(res);
         });
 
         let b_outcome = done_b_rx.recv_timeout(Duration::from_millis(500));
         // Always release thread A and clear the global hook before asserting.
-        let _ = release_tx.send(());
-        {
-            let slot = TEST_DISK_READ_HOOK.get_or_init(|| Mutex::new(None));
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        }
+        release();
         let a_outcome = handle_a.join().expect("join a");
         let _ = handle_b.join();
 
@@ -4639,47 +4664,25 @@ mod t09_ledger_concurrency_tests {
         let session_a = SessionKey("shard-write-a".into());
         let session_b = SessionKey("shard-write-b".into());
 
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        let target_a = session_a.clone();
-        {
-            let slot = TEST_WRITE_RECORD_HOOK.get_or_init(|| Mutex::new(None));
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |sid| {
-                if sid == &target_a {
-                    let _ = entered_tx.send(());
-                    let _ = release_rx
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .recv_timeout(Duration::from_secs(2));
-                }
-            }));
-        }
+        let (entered_rx, release) = block_session_io(&TEST_WRITE_RECORD_HOOK, session_a.clone());
 
         let ledger_a = Arc::clone(&ledger);
-        let sid_a = session_a.clone();
         let handle_a = std::thread::spawn(move || {
-            ledger_a.try_append_notification(sample_turn_error(&sid_a, "slow-write-a"))
+            ledger_a.try_append_notification(sample_turn_error(&session_a, "slow-write-a"))
         });
 
         entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("session A should enter disk write");
 
-        let ledger_b = Arc::clone(&ledger);
-        let sid_b = session_b.clone();
         let (done_b_tx, done_b_rx) = std::sync::mpsc::channel();
         let handle_b = std::thread::spawn(move || {
-            let res = ledger_b.try_append_notification(sample_turn_error(&sid_b, "fast-write-b"));
+            let res = ledger.try_append_notification(sample_turn_error(&session_b, "fast-write-b"));
             let _ = done_b_tx.send(res);
         });
 
         let b_outcome = done_b_rx.recv_timeout(Duration::from_millis(500));
-        let _ = release_tx.send(());
-        {
-            let slot = TEST_WRITE_RECORD_HOOK.get_or_init(|| Mutex::new(None));
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        }
+        release();
         let a_res = handle_a.join().expect("join a");
         let _ = handle_b.join();
 
@@ -4695,44 +4698,36 @@ mod t09_ledger_concurrency_tests {
         assert!(is_durable_barrier_event(
             &UiProtocolLedgerEvent::Notification(sample_turn_error(&session, "terminal"))
         ));
-        assert!(is_durable_barrier_event(
-            &UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(
-                EnvelopeV2Notification {
+        let is_barrier = |seq, payload| {
+            is_durable_barrier_event(&UiProtocolLedgerEvent::Notification(
+                UiNotification::EnvelopeV2(EnvelopeV2Notification {
                     session_id: session.clone(),
                     topic: None,
                     envelope: EnvelopeV2 {
                         thread_id: "t1".into(),
-                        seq: 1,
+                        seq,
                         cursor: None,
                         turn_id: "t1".into(),
                         client_message_id: None,
-                        payload: PayloadV2::TurnTerminal {
-                            outcome: octos_ui_protocol::ui_protocol::TurnTerminalOutcome::Completed,
-                            error: None,
-                            token_usage: None,
-                        },
+                        payload,
                     },
-                }
+                }),
             ))
+        };
+        assert!(is_barrier(
+            1,
+            PayloadV2::TurnTerminal {
+                outcome: octos_ui_protocol::ui_protocol::TurnTerminalOutcome::Completed,
+                error: None,
+                token_usage: None,
+            }
         ));
-        assert!(!is_durable_barrier_event(
-            &UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(
-                EnvelopeV2Notification {
-                    session_id: session,
-                    topic: None,
-                    envelope: EnvelopeV2 {
-                        thread_id: "t1".into(),
-                        seq: 2,
-                        cursor: None,
-                        turn_id: "t1".into(),
-                        client_message_id: None,
-                        payload: PayloadV2::AssistantDelta {
-                            text: "chunk".into(),
-                            assistant_segment_id: "seg-1".into(),
-                        },
-                    },
-                }
-            ))
+        assert!(!is_barrier(
+            2,
+            PayloadV2::AssistantDelta {
+                text: "chunk".into(),
+                assistant_segment_id: "seg-1".into(),
+            }
         ));
     }
 
@@ -4771,5 +4766,28 @@ mod t09_ledger_concurrency_tests {
             .try_append_notification(sample_turn_error(&session_b, "sibling ok"))
             .expect("sibling session should remain healthy");
         assert_eq!(ok.cursor.seq, 1);
+
+        // After an approval log can be opened again, the same decision gets the next cursor.
+        use octos_ui_protocol::ui_protocol::{ApprovalDecidedEvent, ApprovalDecision, ApprovalId};
+        let decided = UiNotification::ApprovalDecided(ApprovalDecidedEvent::manual(
+            session_b.clone(),
+            ApprovalId::new(),
+            TurnId::new(),
+            ApprovalDecision::Approve,
+            "owner",
+        ));
+        let dir = tmp
+            .path()
+            .join("ui-protocol")
+            .join(encode_session_dir_name(&session_b));
+        let path = list_log_files(&dir).unwrap().pop().unwrap();
+        let held = dir.join("held");
+        fs::rename(&path, &held).unwrap();
+        assert!(ledger.try_append_notification(decided.clone()).is_err());
+        fs::rename(held, path).unwrap();
+        assert_eq!(
+            ledger.try_append_notification(decided).unwrap().cursor.seq,
+            2
+        );
     }
 }

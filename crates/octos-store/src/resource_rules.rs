@@ -81,6 +81,8 @@ pub enum Action {
 pub struct Applied {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_request: Option<(String, Uuid)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_record: Option<Uuid>,
     pub rule_id: Uuid,
     pub revision: u64,
     pub action: Action,
@@ -324,10 +326,15 @@ impl Rules {
         preview: Uuid,
         change: Change,
     ) -> Result<Result<Applied, Conflict>> {
-        self.commit(workspace, key, revision, preview, change, None)
+        match self.prepare(workspace, key, revision, preview, change, None)? {
+            Ok(prepared) => Ok(Ok(prepared.commit()?)),
+            Err(conflict) => Ok(Err(conflict)),
+        }
     }
 
-    pub fn approve(
+    /// Hold the policy writer until the decision for this exact request is durable.
+    /// Dropping the prepared write rolls back both the rule and the retry receipt.
+    pub fn prepare_approval(
         &self,
         workspace: &str,
         key: &str,
@@ -335,12 +342,12 @@ impl Rules {
         preview: Uuid,
         request: (String, Uuid),
         rule: ResourceRule,
-    ) -> Result<Result<Applied, Conflict>> {
+    ) -> Result<Result<PreparedChange, Conflict>> {
         let change = Change::Create(rule, Source::Approval(request.1));
-        self.commit(workspace, key, revision, preview, change, Some(request))
+        self.prepare(workspace, key, revision, preview, change, Some(request))
     }
 
-    fn commit(
+    fn prepare(
         &self,
         workspace: &str,
         key: &str,
@@ -348,11 +355,39 @@ impl Rules {
         preview: Uuid,
         change: Change,
         approved_request: Option<(String, Uuid)>,
-    ) -> Result<Result<Applied, Conflict>> {
-        let mut db = self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ) -> Result<Result<PreparedChange, Conflict>> {
+        let tx = self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        tx.execute_batch("BEGIN IMMEDIATE")?;
         if let Some(result) = prior(&tx, workspace, key, revision, preview)? {
-            return Ok(result);
+            let mut saved = match result {
+                Ok(saved) if saved.approved_request == approved_request => saved,
+                _ => return Ok(Err(Conflict::IdempotencyKey)),
+            };
+            if let Change::Create(ref rule, Source::Approval(id)) = change {
+                let policy = read_policy(&tx, workspace)?;
+                if !policy.managed
+                    || policy.revision != saved.revision
+                    || !policy.rules.get(&saved.rule_id).is_some_and(|entry| {
+                        matches!(entry.source, Source::Approval(source) if source == id)
+                            && entry.rule == *rule
+                    })
+                {
+                    return Ok(Err(Conflict::Revision));
+                }
+            }
+            let record = if approved_request.is_some() && saved.decision_record.is_none() {
+                let record = Uuid::new_v4();
+                tx.execute("UPDATE changes SET body=CAST(json_set(CAST(body AS TEXT), '$.applied.decision_record', ?3) AS BLOB) WHERE workspace=?1 AND key=?2", params![workspace, key, record.to_string()])?;
+                saved.decision_record = Some(record);
+                Some(self.decision_ref(record))
+            } else {
+                None
+            };
+            return Ok(Ok(PreparedChange {
+                tx,
+                applied: saved,
+                record,
+            }));
         }
         let mut policy = read_policy(&tx, workspace)?;
         if !policy.managed {
@@ -398,6 +433,7 @@ impl Rules {
             expected_revision: revision,
             applied_at: chrono::Utc::now(),
             applied: Applied {
+                decision_record: approved_request.as_ref().map(|_| Uuid::new_v4()),
                 approved_request,
                 rule_id,
                 revision: policy.revision,
@@ -409,7 +445,66 @@ impl Rules {
             "INSERT INTO changes(workspace,key,body) VALUES (?1,?2,?3)",
             params![workspace, key, serde_json::to_vec(&saved)?],
         )?;
-        tx.commit()?;
-        Ok(Ok(saved.applied))
+        Ok(Ok(PreparedChange {
+            tx,
+            record: saved
+                .applied
+                .decision_record
+                .map(|id| self.decision_ref(id)),
+            applied: saved.applied,
+        }))
+    }
+    fn decision_ref(&self, record_id: Uuid) -> DecisionRef {
+        DecisionRef {
+            database: self.0.clone(),
+            record_id,
+        }
+    }
+}
+
+pub struct PreparedChange {
+    tx: Connection,
+    pub applied: Applied,
+    pub record: Option<DecisionRef>,
+}
+
+impl PreparedChange {
+    pub fn commit(self) -> Result<Applied> {
+        self.tx.execute_batch("COMMIT")?;
+        Ok(self.applied)
+    }
+}
+
+/// Identifies a private, immutable approval receipt during ledger tail recovery.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DecisionRef {
+    database: PathBuf,
+    record_id: Uuid,
+}
+
+impl DecisionRef {
+    pub fn committed(&self, session: &str, approval: Uuid) -> Result<bool> {
+        ensure!(
+            self.database.file_name() == Some(FILE.as_ref()),
+            "invalid rule database name"
+        );
+        let dir = self
+            .database
+            .parent()
+            .ok_or_else(|| eyre::eyre!("missing rule database directory"))?;
+        let store =
+            Rules::existing(dir)?.ok_or_else(|| eyre::eyre!("approval database unavailable"))?;
+        // Opening the existing DB writable lets SQLite roll back a hot journal after a crash.
+        let db = store.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // Only an interrupted promotion needs this lookup. The per-attempt UUID keeps
+        // an abandoned row distinct even if the caller subsequently reuses the key.
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM changes
+             WHERE json_extract(CAST(body AS TEXT), '$.applied.decision_record')=?1
+             AND json_extract(CAST(body AS TEXT), '$.applied.approved_request[0]')=?2
+             AND json_extract(CAST(body AS TEXT), '$.applied.approved_request[1]')=?3)",
+            params![self.record_id.to_string(), session, approval.to_string()],
+            |r| r.get(0),
+        )?)
     }
 }

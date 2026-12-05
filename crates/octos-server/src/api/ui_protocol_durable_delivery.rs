@@ -124,6 +124,14 @@ pub(super) fn prepare_durable_send(
     let event = ledger
         .try_append_notification_from(notification, ws.connection_id())
         .map_err(|error| SendError::LifecycleFailure(error.to_string()))?;
+    prepare_logged_notification(ws, ledger, event)
+}
+
+fn prepare_logged_notification(
+    ws: &dyn TurnConnection,
+    ledger: &UiProtocolLedger,
+    event: crate::api::ui_protocol_ledger::LedgeredUiProtocolEvent,
+) -> Result<Option<(WsMessage, SendMeta)>, SendError> {
     let cursor = event.cursor.clone();
     // Peer close/purge may run on the host connection while the question
     // belongs to an external client. Persist it, but never direct-send it
@@ -185,4 +193,23 @@ pub(super) fn emit_session_compact_notifications(
         }
     }
     Ok(())
+}
+
+pub(super) fn emit_rule_decision(
+    ws: &WsConnection,
+    ledger: &UiProtocolLedger,
+    event: &ApprovalDecidedEvent,
+    tool_name: Option<&str>,
+    prepared: octos_store::resource_rules::PreparedChange,
+) -> Result<(), SendError> {
+    deliver_approval_decided(event, tool_name, |decision| {
+        let event = ledger
+            .append_rule_decision(decision, ws.connection_id(), prepared)
+            .map_err(|e| SendError::LifecycleFailure(e.to_string()))?;
+        let Some((frame, meta)) = prepare_logged_notification(ws, ledger, event)? else {
+            return Ok(());
+        };
+        let sent = ws.send_durable(frame, &meta.method);
+        finish_durable_send(ws, ledger, meta, sent)
+    })
 }
