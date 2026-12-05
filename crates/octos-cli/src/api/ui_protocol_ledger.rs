@@ -575,39 +575,30 @@ impl SessionLedger {
 // ---------- Ledger ----------
 
 pub(crate) struct UiProtocolLedger {
+    shared: Arc<SharedLedger>,
+    binding: Option<(SessionKey, Option<String>)>,
+}
+
+impl std::ops::Deref for UiProtocolLedger {
+    type Target = SharedLedger;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+
+enum RegisteredScope {
+    Unique(Option<String>),
+    Ambiguous,
+}
+
+pub(crate) struct SharedLedger {
     pub(super) notifications: Arc<super::notification_events::NotificationEvents>,
     groups: tokio::sync::OnceCell<octos_store::im_group_bindings::GroupBindings>,
     config: LedgerConfig,
     inner: Mutex<LedgerInner>,
-    /// Per-project (`appui.sessions_in_cwd`) storage scopes, keyed by the
-    /// WIRE session id (`SessionKey.0`). When a session's transcript store is
-    /// relocated to `<cwd>/.octos/<profile>` the API layer registers a scope
-    /// here (`set_session_scope`, a 16-hex digest of the relocated
-    /// `sessions_root`), and every ring/disk/cursor identity for that session
-    /// becomes `<key>\u{0}~cwd-<scope>` via [`Self::storage_session_id`].
-    /// Two projects reusing the same wire key then get DISTINCT ledger rings
-    /// and on-disk dirs instead of replaying each other's conversation
-    /// (#1666).
-    ///
-    /// The registry is authoritative: unregistered keys pass through
-    /// verbatim (never parsed for the marker), so a wire key that happens to
-    /// contain the marker text is never reinterpreted, and flag-OFF behavior
-    /// is byte-identical. Wire EVENT payloads and the live-subscriber map
-    /// keep the plain key — the scope exists only in storage identities.
-    ///
-    /// KNOWN RESIDUAL (documented on #1666, same class as the Phase-4
-    /// `session_workspaces()` last-wins map): the registry holds ONE scope
-    /// per wire key, so two connections using the SAME key for DIFFERENT
-    /// cwds **concurrently in one process** flip-flop the mapping
-    /// (last-writer-wins) — appends/replays can land in whichever project
-    /// registered last, and live fan-out (plain-keyed by design) crosses
-    /// projects. Pre-fix, that scenario shared ONE dir outright, so this is
-    /// no new confidentiality exposure, but full isolation needs
-    /// per-connection identity threading. Sequential use — one project at a
-    /// time per key, the shipping AppUi/stdio flow — is fully isolated.
-    ///
-    /// Guarded by its own tiny mutex (never held across `inner`).
-    scopes: Mutex<HashMap<String, String>>,
+    /// Compatibility routing for producers without an opened workspace binding.
+    scopes: Mutex<HashMap<String, RegisteredScope>>,
     /// Lazy-recovery index: storage identity → on-disk session dir. Built
     /// by [`UiProtocolLedger::recover`] by scanning `ui-protocol/` WITHOUT
     /// replaying any events; consulted by [`ensure_session_loaded`] on the
@@ -948,37 +939,41 @@ impl UiProtocolLedger {
             }
         }
         Self {
-            config,
-            notifications: Default::default(),
-            groups: Default::default(),
-            inner: Mutex::new(LedgerInner::new()),
-            scopes: Mutex::new(HashMap::new()),
-            index: Mutex::new(HashMap::new()),
-            index_scan_failed: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            lazy_replays: std::sync::atomic::AtomicUsize::new(0),
-            recovered_session_ids: Mutex::new(std::collections::HashSet::new()),
+            binding: None,
+            shared: Arc::new(SharedLedger {
+                config,
+                notifications: Default::default(),
+                groups: Default::default(),
+                inner: Mutex::new(LedgerInner::new()),
+                scopes: Mutex::new(HashMap::new()),
+                index: Mutex::new(HashMap::new()),
+                index_scan_failed: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                lazy_replays: std::sync::atomic::AtomicUsize::new(0),
+                recovered_session_ids: Mutex::new(std::collections::HashSet::new()),
+            }),
         }
     }
 
-    /// Register (or clear, with `None`) the per-project storage scope for a
-    /// session — see the `scopes` field doc. Called by the API layer whenever
-    /// a `SessionRuntime` materializes with a RELOCATED transcript store
-    /// (`sessions_root != profile.data_dir`, i.e. `appui.sessions_in_cwd`),
-    /// and always BEFORE that flow replays the session so replay and
-    /// subsequent appends agree on the storage identity. Idempotent;
-    /// re-registering the same scope is a no-op, and `None` removes a stale
-    /// entry (e.g. the flag was toggled off between restarts).
+    pub(super) fn bound(&self, wire: &SessionKey, scope: Option<String>) -> Arc<Self> {
+        Arc::new(Self {
+            shared: self.shared.clone(),
+            binding: Some((wire.clone(), scope)),
+        })
+    }
+
+    /// Track stores that have used the wire ID. Once two stores share an ID,
+    /// unbound callers cannot use it to select a store.
     pub(crate) fn set_session_scope(&self, session_id: &SessionKey, scope: Option<String>) {
         let mut scopes = self.scopes.lock().unwrap_or_else(|p| p.into_inner());
-        match scope {
-            Some(scope) => {
-                scopes.insert(session_id.0.clone(), scope);
-            }
-            None => {
-                scopes.remove(session_id.0.as_str());
-            }
-        }
+        scopes
+            .entry(session_id.0.clone())
+            .and_modify(|known| {
+                if matches!(known, RegisteredScope::Unique(previous) if *previous != scope) {
+                    *known = RegisteredScope::Ambiguous;
+                }
+            })
+            .or_insert(RegisteredScope::Unique(scope));
     }
 
     /// A recovered scoped history requires session/open before a turn without
@@ -997,23 +992,49 @@ impl UiProtocolLedger {
             })
     }
 
-    /// The STORAGE identity for a wire session id: the id itself, or
-    /// `<id>\u{0}~cwd-<scope>` when a per-project scope is registered.
-    /// Storage identities key the in-memory ring, the LRU, the on-disk
-    /// `ui-protocol/<safe_session_id>` dir, thread watermarks/seq state, and replay
-    /// cursors' `stream` — everything EXCEPT wire event payloads and the
-    /// live-subscriber map, which stay on the plain wire id.
-    ///
-    /// The NUL separator makes the encoding injective against realistic wire
-    /// ids: `SessionKey` is an unconstrained string, so a plain-ASCII marker
-    /// could be *equalled* by a hostile client naming its session
-    /// `<victim>~cwd-<hash>` and thereby sharing the victim project's dir
-    /// (codex v2 P2). A NUL pushes that collision outside anything a
-    /// legitimate client id contains; the byte is opaque to the stable dir
-    /// encoding, the HashMap keys, and JSON cursor `stream` strings.
-    pub(super) fn storage_session_id(&self, session_id: &SessionKey) -> SessionKey {
+    pub(super) fn ambiguous(&self, wire: &SessionKey) -> bool {
+        matches!(
+            self.scopes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&wire.0),
+            Some(RegisteredScope::Ambiguous)
+        )
+    }
+
+    fn resolved_store(&self, wire: &SessionKey) -> Option<SessionKey> {
+        if let Some((key, scope)) = &self.binding
+            && (wire == key || wire.0 == key.base_key())
+        {
+            return Some(Self::store_key(wire, scope.as_deref()));
+        }
         let scopes = self.scopes.lock().unwrap_or_else(|p| p.into_inner());
-        match scopes.get(session_id.0.as_str()) {
+        match scopes.get(&wire.0) {
+            None => Some(wire.clone()),
+            Some(RegisteredScope::Unique(scope)) => Some(Self::store_key(wire, scope.as_deref())),
+            Some(RegisteredScope::Ambiguous) => None,
+        }
+    }
+
+    /// Legacy read-only callers without a binding see no history on collision.
+    pub(super) fn storage_session_id(&self, wire: &SessionKey) -> SessionKey {
+        self.resolved_store(wire)
+            .unwrap_or_else(|| SessionKey(format!("{}\0unbound", wire.0)))
+    }
+
+    fn write_store(&self, wire: &SessionKey) -> Result<SessionKey, LedgerError> {
+        self.resolved_store(wire).ok_or_else(|| {
+            LedgerError::new(
+                "resolve_event_store",
+                wire,
+                None,
+                std::io::Error::other("A workspace binding is required for this session ID"),
+            )
+        })
+    }
+
+    fn store_key(session_id: &SessionKey, scope: Option<&str>) -> SessionKey {
+        match scope {
             Some(scope) => SessionKey(format!("{}\u{0}~cwd-{scope}", session_id.0)),
             None => session_id.clone(),
         }
@@ -1889,7 +1910,7 @@ impl UiProtocolLedger {
         topic: Option<String>,
     ) -> Result<Option<LedgeredUiProtocolEvent>, LedgerError> {
         let session_id_clone = session_id.clone();
-        let storage_id = self.storage_session_id(session_id);
+        let storage_id = self.write_store(session_id)?;
         let preload_snapshot = self.snapshot_if_session_absent(&storage_id)?;
         let cursor;
         let stamped;
@@ -1992,7 +2013,7 @@ impl UiProtocolLedger {
                 inner.on_disk_bytes = inner.on_disk_bytes.saturating_sub((-on_disk_delta) as u64);
             }
             inner.touch_lru(&storage_id);
-            broadcast_sender = inner.subscribers.get(&session_id_clone).cloned();
+            broadcast_sender = inner.subscribers.get(&storage_id).cloned();
             if let Some(sender) = broadcast_sender.as_ref() {
                 let _ = sender.send(ledgered.clone());
             }
@@ -2594,9 +2615,8 @@ impl UiProtocolLedger {
         event: UiProtocolLedgerEvent,
         from_connection: Option<ConnectionId>,
     ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
-        // Ring/LRU/disk are keyed by the per-project STORAGE identity; the
-        // live fan-out stays on the plain wire id (`publish_live`).
-        let storage_id = self.storage_session_id(event.session_id());
+        // Persist and publish using the same immutable store identity.
+        let storage_id = self.write_store(event.session_id())?;
         self.append_with_storage_id(storage_id, event, from_connection)
     }
 
@@ -2614,7 +2634,6 @@ impl UiProtocolLedger {
         from_connection: Option<ConnectionId>,
     ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
         event.stamp_topic_from_session();
-        let session_id = event.session_id().clone();
         let preload_snapshot = self.snapshot_if_session_absent(&storage_id)?;
         let cursor;
         let stamped;
@@ -2650,7 +2669,7 @@ impl UiProtocolLedger {
             from_connection,
             external_prompt,
         };
-        self.publish_live(&session_id, &ledgered);
+        self.publish_live(&storage_id, &ledgered);
         Ok(ledgered)
     }
 
@@ -3246,20 +3265,8 @@ impl UiProtocolLedger {
         evicted
     }
 
-    /// Atomically snapshot the session's events ≥ `after` AND the head cursor
-    /// at the moment of the snapshot. Used by `session/hydrate`
-    /// (UPCR-2026-009) and `turn/state/get` (UPCR-2026-011) to satisfy
-    /// codex's "snapshot+cursor must be atomic, or reload misses events
-    /// between them" ask: a single lock acquisition reads both, so a
-    /// concurrent appender cannot land an event with cursor ≤ snapshot.cursor
-    /// that the client did not observe.
-    ///
-    /// Falls through to `replay_after` for the bulk of the work (which has
-    /// the disk-recovery path); the difference is that this method returns
-    /// the head cursor that pairs with the returned events. Callers
-    /// (handlers) use the returned cursor in their result payload — a
-    /// follow-up `session/hydrate` with `after = result.cursor` is
-    /// guaranteed to see only events strictly after the snapshot.
+    /// Read retained events after the cursor and their head in one snapshot.
+    /// A later read from that head sees events committed after this snapshot.
     pub(crate) fn snapshot_with_cursor(
         &self,
         session_id: &SessionKey,
@@ -3399,10 +3406,18 @@ impl UiProtocolLedger {
             }
         };
 
-        let head_seq = session.next_seq;
-        // `replay_from_entries` filters in-memory ring to events with
-        // seq > after.seq; we re-derive locally so we do not call out
-        // to a sibling method that would re-acquire the lock.
+        let head = UiCursor {
+            stream: storage_id.0.clone(),
+            seq: session.next_seq,
+        };
+        // A zero cursor requests all retained events, even from a trimmed ring.
+        let oldest_cursor = session
+            .entries
+            .front()
+            .map_or(head.seq, |e| e.seq.saturating_sub(1));
+        if after.seq != 0 && !(oldest_cursor..=head.seq).contains(&after.seq) {
+            return Err(RpcError::cursor_out_of_range(after, &head));
+        }
         let events: Vec<LedgeredUiProtocolEvent> = session
             .entries
             .iter()
@@ -3419,40 +3434,8 @@ impl UiProtocolLedger {
             })
             .collect();
 
-        // Range validation echoes the existing replay_after error.
-        if let Some(oldest_seq) = session.entries.front().map(|entry| entry.seq) {
-            let min_after_seq = oldest_seq.saturating_sub(1);
-            // A from-beginning request (`after: None` -> seq 0) means "everything
-            // you still retain" and is always valid — even for a long/trimmed
-            // ledger whose oldest retained seq is > 1. Without this exemption a
-            // `session/hydrate { after: None }` against a large session
-            // (oldest_seq > 1, e.g. ledger head ~5.5k) was rejected with
-            // `cursor_out_of_range`, breaking reconnect-rehydration; the client
-            // can't supply a valid cursor for "from the beginning" of a trimmed
-            // ring. We still reject a genuine stale non-zero cursor and any
-            // future cursor.
-            let from_beginning = after.seq == 0;
-            if (!from_beginning && after.seq < min_after_seq) || after.seq > head_seq {
-                let head_cursor = UiCursor {
-                    stream: storage_id.0.clone(),
-                    seq: head_seq,
-                };
-                return Err(RpcError::cursor_out_of_range(after, &head_cursor));
-            }
-        } else if after.seq != head_seq && after.seq != 0 {
-            let head_cursor = UiCursor {
-                stream: storage_id.0.clone(),
-                seq: head_seq,
-            };
-            return Err(RpcError::cursor_out_of_range(after, &head_cursor));
-        }
-
         inner.touch_lru(storage_id);
-        let cursor = UiCursor {
-            stream: storage_id.0.clone(),
-            seq: head_seq,
-        };
-        Ok((events, cursor))
+        Ok((events, head))
     }
 
     fn read_disk_snapshot_for_replay(
@@ -3507,15 +3490,6 @@ impl UiProtocolLedger {
     /// the returned head, so a live forwarder using `head` as its baseline
     /// cannot drop events that landed between replay and forwarder
     /// install. Closes the replay/open race called out in PR #761 review.
-    pub(crate) fn replay_after_with_head(
-        &self,
-        session_id: &SessionKey,
-        after: Option<&UiCursor>,
-    ) -> Result<(Vec<LedgeredUiProtocolEvent>, u64), RpcError> {
-        self.replay_for_store(&self.storage_session_id(session_id), after)
-    }
-
-    /// The caller selects the store; a resume cursor can only select a position in it.
     pub(super) fn replay_for_store(
         &self,
         storage_id: &SessionKey,

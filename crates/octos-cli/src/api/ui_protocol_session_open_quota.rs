@@ -113,11 +113,25 @@ async fn admit_live_forwarder_with_counter(
     }
 }
 
-#[derive(Default)]
-struct ForwardedSession {
-    count: usize,
+#[derive(Clone)]
+struct OpenedStore {
+    wire_id: SessionKey,
+    profile: String,
     reference: Option<String>,
     workspace: Option<SessionWorkspaceBinding>,
+    ledger: Arc<UiProtocolLedger>,
+    sessions: Arc<TokioMutex<octos_bus::SessionManager>>,
+}
+
+impl OpenedStore {
+    fn key(&self) -> SessionKey {
+        self.ledger.storage_session_id(&self.wire_id)
+    }
+}
+
+struct ForwardedSession {
+    count: usize,
+    store: OpenedStore,
 }
 
 /// A live forwarder's entry in [`WsConnection::live_forwarder_sessions`],
@@ -143,26 +157,122 @@ impl Drop for LiveForwarderRegistration {
     }
 }
 
+fn shared_transcript_error() -> RpcError {
+    RpcError::invalid_params(
+        "This transcript already belongs to another workspace; use a different session ID",
+    )
+    .with_data(json!({"kind":"workspace_store_conflict"}))
+}
+
+fn ambiguous_open_session() -> RpcError {
+    RpcError::invalid_params("Multiple workspaces share this session ID; select a session_ref")
+        .with_data(json!({"kind":"ambiguous_session"}))
+}
+
+// The pending stores are indexed by wire id. On collision a prompt must also
+// have its own request in this workspace's history before it can be replayed.
+fn pending_in_store(
+    ledger: &UiProtocolLedger,
+    wire: &SessionKey,
+    matches: impl Fn(&UiProtocolLedgerEvent) -> bool,
+) -> bool {
+    !ledger.ambiguous(wire)
+        || ledger
+            .snapshot_for_store(&ledger.storage_session_id(wire), None, Some(&matches))
+            .is_ok_and(|(events, _)| !events.is_empty())
+}
+
+fn approval_in_store(ledger: &UiProtocolLedger, prompt: &ApprovalRequestedEvent) -> bool {
+    pending_in_store(ledger, &prompt.session_id, |event| {
+        matches!(event,
+        UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(row)) if row.approval_id == prompt.approval_id)
+    })
+}
+
+fn question_in_store(ledger: &UiProtocolLedger, prompt: &UserQuestionRequestedEvent) -> bool {
+    pending_in_store(ledger, &prompt.session_id, |event| {
+        matches!(event,
+        UiProtocolLedgerEvent::Notification(UiNotification::UserQuestionRequested(row)) if row.question_id == prompt.question_id)
+    })
+}
 
 impl WsConnection {
-    fn register_live_forwarder(
+    fn resolve_open_store(
         &self,
-        session_id: &SessionKey,
-        reference: Option<String>,
-        workspace: Option<SessionWorkspaceBinding>,
-    ) -> LiveForwarderRegistration {
+        state: &AppState,
+        profile: Option<&str>,
+        wire: &SessionKey,
+        reference: Option<&str>,
+    ) -> Result<Option<OpenedStore>, RpcError> {
+        let sessions = self
+            .live_forwarder_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut matches = sessions.values().map(|entry| &entry.store).filter(|store| {
+            &store.wire_id == wire
+                && reference.is_none_or(|r| store.reference.as_deref() == Some(r))
+        });
+        let first = matches.next().cloned();
+        if matches.next().is_some() {
+            return Err(ambiguous_open_session());
+        }
+        drop(sessions);
+        if reference.is_some() && first.is_none() {
+            return Err(RpcError::unknown_session(wire.0.clone()));
+        }
+        if let Some(store) = &first {
+            if profile.is_some_and(|profile| profile != store.profile) {
+                return Err(RpcError::unknown_session(wire.0.clone()));
+            }
+            if let Some(reference) = store.reference.as_deref() {
+                let row = super::workspace_registry::resolve_session_ref(
+                    state,
+                    Some(&store.profile),
+                    reference,
+                )?;
+                if row.session_id != wire.0
+                    || row.workspace_id.is_some()
+                        && !row.workspace.is_some_and(|w| {
+                            w.available
+                                && !w.archived
+                                && store.workspace.as_ref().is_some_and(|opened| {
+                                    opened.root == Path::new(&w.canonical_path)
+                                        && super::workspace_registry::workspace_allowed(
+                                            state,
+                                            &opened.root,
+                                        )
+                                })
+                        })
+                {
+                    return Err(RpcError::unknown_session(wire.0.clone()));
+                }
+            }
+        }
+        Ok(first)
+    }
+
+    fn open_wire_ids(&self) -> HashSet<SessionKey> {
+        self.live_forwarder_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|entry| entry.store.wire_id.clone())
+            .collect()
+    }
+
+    fn register_live_forwarder(&self, store: OpenedStore) -> LiveForwarderRegistration {
+        let key = store.key();
         let mut sessions = self
             .live_forwarder_sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = sessions.entry(session_id.clone()).or_default();
+        let entry = sessions
+            .entry(key.clone())
+            .or_insert(ForwardedSession { count: 0, store });
         entry.count += 1;
-        entry.reference = reference;
-        entry.workspace = workspace;
         LiveForwarderRegistration {
             sessions: self.live_forwarder_sessions.clone(),
-            session_id: session_id.clone(),
+            session_id: key,
         }
     }
-
 }

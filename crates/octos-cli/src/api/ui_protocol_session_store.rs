@@ -1,14 +1,23 @@
 /// MUST be called before the flow replays the session (`session/open` calls
-/// it right after the runtime cache materializes, before
-/// `replay_after_with_head`) so replay and subsequent appends agree.
+/// it right after the runtime cache materializes) so replay and subsequent appends agree.
 fn register_session_ledger_scope(
     state: &AppState,
-    ledger: &UiProtocolLedger,
+    ledger: &Arc<UiProtocolLedger>,
     runtime: &crate::runtime::SessionRuntime,
-) {
+) -> Option<String> {
     let scope = session_storage_scope(&runtime.sessions_root, &runtime.profile.data_dir);
     if let Some(observer) = state.ui_protocol.commit_observer.get() {
-        octos_bus::set_scoped_message_commit_observer(&runtime.sessions_root, observer);
+        let callback = scope.as_ref().map(|_| {
+            scoped_message_observer(
+                Arc::downgrade(state.ui_protocol.ledger.get().unwrap_or(ledger)),
+                scope.clone(),
+            )
+        });
+        octos_bus::session::set_owned_message_commit_observer(
+            &runtime.sessions_root,
+            observer,
+            callback,
+        );
     }
     ledger.set_session_scope(&runtime.session_key, scope.clone());
     // #1666 residue — mirror the SAME cwd scope into the goal/autonomy store so
@@ -31,8 +40,10 @@ fn register_session_ledger_scope(
     let base = runtime.session_key.base_key();
     if base != runtime.session_key.0 {
         ledger.set_session_scope(&SessionKey(base.to_owned()), scope.clone());
-        let _ = default_agent_orchestrator().set_goal_scope(&SessionKey(base.to_owned()), scope);
+        let _ = default_agent_orchestrator()
+            .set_goal_scope(&SessionKey(base.to_owned()), scope.clone());
     }
+    scope
 }
 
 /// Resolve the canonical `SessionManager` handle for read operations

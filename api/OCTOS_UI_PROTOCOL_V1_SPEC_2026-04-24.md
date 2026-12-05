@@ -1393,6 +1393,7 @@ Gate:
 Minimum params:
 
 - `session_id`
+- optional `session_ref` from a successful open on this connection. Include it on every page when two open workspaces share the same `session_id`. A bare ID then returns `ambiguous_session`.
 - optional `include`
 - optional `after`
 - optional `message_cursor` returned by Core for a bounded body read (UPCR-2026-R69DCBC9B)

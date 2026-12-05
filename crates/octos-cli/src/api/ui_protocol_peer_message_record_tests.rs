@@ -11,12 +11,7 @@ const SENDER: &str = "workspace-1";
 
 fn envelope(message: &str, assignment: bool) -> String {
     json!({
-        "from_session": "team:local:tui#coding-a",
         "from_agent": SENDER,
-        "to_session": "team:local:tui#coding-b",
-        "workspace": "/repo",
-        "coordinator": SENDER,
-        "revision": 3,
         "assignment": assignment,
         "message": message,
     })
@@ -55,41 +50,31 @@ async fn should_keep_record_attributed_when_interrupted_prompt_is_recovered() {
         .await;
     }
 
-    let history = octos_bus::SessionManager::open(dir.path())
-        .unwrap()
-        .get_or_create(&session)
-        .await
-        .messages
-        .clone();
+    let mut durable = octos_bus::SessionManager::open(dir.path()).unwrap();
+    let history = &durable.get_or_create(&session).await.messages;
     assert_eq!(history.len(), 1, "recovery never duplicates the record");
     assert_eq!(
         history[0].source.as_deref(),
         Some(workspace_team::MESSAGE_SOURCE)
     );
     assert_eq!(history[0].participant.as_deref(), Some(SENDER));
-    let cursor = UiCursor {
-        stream: session.to_string(),
-        seq: 0,
-    };
-    let mut received = 0;
-    let (rows, _) = ledger
-        .replay_after_with_head(&session, Some(&cursor))
-        .unwrap();
-    for row in rows {
-        if let UiProtocolLedgerEvent::Notification(event) = row.event {
-            match event {
-                UiNotification::PeerTeamMessageReceived(_) => received += 1,
-                UiNotification::EnvelopeV2(envelope) => {
-                    assert!(!matches!(
-                        envelope.envelope.payload,
-                        PayloadV2::UserMessage { .. }
-                    ));
-                }
-                _ => {}
+    let (projected, _) = ledger.snapshot_with_cursor(&session, None).unwrap();
+    let mut records = 0;
+    for row in projected {
+        match row.event {
+            UiProtocolLedgerEvent::Notification(UiNotification::PeerTeamMessageReceived(_)) => {
+                records += 1
             }
+            UiProtocolLedgerEvent::Notification(UiNotification::EnvelopeV2(envelope)) => {
+                assert!(!matches!(
+                    envelope.envelope.payload,
+                    PayloadV2::UserMessage { .. }
+                ));
+            }
+            _ => {}
         }
     }
-    assert_eq!(received, 1);
+    assert_eq!(records, 1);
 }
 
 #[test]
@@ -97,40 +82,25 @@ fn should_read_sender_and_body_back_when_prompt_wording_changes() {
     let body = "line one\nline two with {braces} and \"quotes\"";
     let envelope = envelope(body, true);
     let attribution = PromptAttribution::workspace_peer_message(&envelope);
-    let expected = PeerMessageRecord {
-        from_agent: SENDER.into(),
-        text: body.into(),
-        assignment: true,
-    };
-
-    let current = attribution.stamp(Message::user(workspace_team::message_prompt(&envelope)));
-    assert_eq!(
-        workspace_team::message_record(&current),
-        Some(expected.clone())
-    );
-
-    // Only the last line is the contract: a row written under different
-    // guidance wording still names its sender and body.
-    let reworded = attribution.stamp(Message::user(format!(
-        "[workspace-peer-message]\nGuidance from another release.\nMore guidance.\n{envelope}"
-    )));
-    assert_eq!(workspace_team::message_record(&reworded), Some(expected));
-
-    // An unreadable envelope still shows who sent it and what the model saw.
-    let damaged = attribution.stamp(Message::user("[workspace-peer-message]\nnot json"));
-    assert_eq!(
-        workspace_team::message_record(&damaged),
-        Some(PeerMessageRecord {
+    let current = workspace_team::message_prompt(&envelope);
+    let reworded = format!("[workspace-peer-message]\nOther guidance.\n{envelope}");
+    let damaged = "[workspace-peer-message]\nnot json";
+    for (prompt, text, assignment) in [
+        (current.as_str(), body, true),
+        (reworded.as_str(), body, true),
+        (damaged, damaged, false),
+    ] {
+        let row = attribution.stamp(Message::user(prompt));
+        let expected = PeerMessageRecord {
             from_agent: SENDER.into(),
-            text: "[workspace-peer-message]\nnot json".into(),
-            assignment: false,
-        })
-    );
-
+            text: text.into(),
+            assignment,
+        };
+        assert_eq!(workspace_team::message_record(&row), Some(expected));
+    }
     assert_eq!(
-        workspace_team::message_record(&Message::user(workspace_team::message_prompt(&envelope))),
-        None,
-        "a row is a record only by its source tag, never by its text"
+        workspace_team::message_record(&Message::user(current)),
+        None
     );
 }
 

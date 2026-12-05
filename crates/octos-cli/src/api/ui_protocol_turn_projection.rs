@@ -73,6 +73,7 @@ fn project_turn_from_ledger(
 /// `started_at` so consumers render turns in lifecycle order.
 async fn collect_session_turns(
     session_id: &SessionKey,
+    store: Option<&SessionKey>,
     active_turns: &SharedActiveTurns,
     events: &[LedgeredUiProtocolEvent],
     threads: &[ThreadGraphEntry],
@@ -107,7 +108,10 @@ async fn collect_session_turns(
     // if any.
     {
         let registry = active_turns.lock().await;
-        if let Some(entry) = registry.get(session_id) {
+        if let Some(entry) = registry
+            .get(session_id)
+            .filter(|entry| store.is_none_or(|key| key == &entry.store))
+        {
             let live = {
                 let state = entry.state.lock().await;
                 turn_state_to_lifecycle(&state)

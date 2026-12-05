@@ -24,3 +24,29 @@ async fn busy_writer_sends_due_ping_before_more_queued_data() {
     assert!(matches!(&sent[2], WsMessage::Text(text) if text.contains("server/heartbeat")));
     assert_eq!(sent[3], WsMessage::text("second"));
 }
+
+#[test]
+fn workspace_events_keep_their_committing_store() {
+    let ledger = UiProtocolLedger::with_config(LedgerConfig::ephemeral(8));
+    let wire = SessionKey("fixture:api:shared".into());
+    let open = |scope: &str| {
+        ledger.set_session_scope(&wire, Some(scope.to_owned()));
+        let bound = ledger.bound(&wire, Some(scope.to_owned()));
+        let receiver = ledger.subscribe(&bound.storage_session_id(&wire));
+        (bound, receiver)
+    };
+    let (alpha, mut first) = open("alpha");
+    let (beta, second) = open("beta");
+    let payload = PayloadV2::UserMessage {
+        text: "alpha marker".into(),
+        files: vec![],
+    };
+    let event = alpha
+        .try_emit_envelope_v2(&wire, "thread".into(), payload, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.try_recv().unwrap(), event);
+    assert_eq!(alpha.snapshot_with_cursor(&wire, None).unwrap().0, [event]);
+    assert!(second.is_empty());
+    assert!(beta.snapshot_with_cursor(&wire, None).unwrap().0.is_empty());
+}
