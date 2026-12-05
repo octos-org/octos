@@ -2291,7 +2291,7 @@ pub(crate) struct StagedPeer {
     pub(crate) inputs: Option<octos_core::task_inputs::InputReport>,
 }
 
-pub(crate) use peer_io::budget::PeerListBudget;
+pub use peer_io::budget::PeerListBudget;
 pub(crate) use peer_io::budget::admit_peer_token_budget;
 #[cfg(feature = "api")]
 pub(crate) use peer_io::budget::charge_peer_token_budget;

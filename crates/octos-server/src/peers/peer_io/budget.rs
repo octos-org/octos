@@ -25,14 +25,14 @@ pub(in crate::peers) struct BudgetStatusError {
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct PeerListBudget {
-    pub(crate) state: &'static str,
-    pub(crate) limit: Option<u64>,
-    pub(crate) used: Option<u64>,
+pub struct PeerListBudget {
+    pub state: &'static str,
+    pub limit: Option<u64>,
+    pub used: Option<u64>,
 }
 
 impl PeerListBudget {
-    pub(crate) fn read(root: &Path, slug: &str) -> Option<Self> {
+    pub fn read(root: &Path, slug: &str) -> Option<Self> {
         match peer_token_budget_status(root, slug) {
             Ok(status) => status.map(|budget| Self {
                 state: if budget.used >= budget.limit {
@@ -49,6 +49,19 @@ impl PeerListBudget {
                 used: None,
             }),
         }
+    }
+}
+
+impl std::fmt::Display for PeerListBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tokens = |value: Option<u64>| value.map_or_else(|| "?".to_owned(), |n| n.to_string());
+        write!(
+            f,
+            "{} {}/{}",
+            self.state,
+            tokens(self.used),
+            tokens(self.limit)
+        )
     }
 }
 

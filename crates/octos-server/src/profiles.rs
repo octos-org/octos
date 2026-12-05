@@ -1337,7 +1337,7 @@ impl ProfileStore {
     }
 
     /// Look up existing profiles without initializing either directory.
-    pub(crate) fn open_read_only(registry_root: &Path, data_root: &Path) -> Result<Self> {
+    pub fn open_read_only(registry_root: &Path, data_root: &Path) -> Result<Self> {
         Ok(Self {
             registry_dir: registry_root.join("profiles"),
             data_profiles_dir: data_root.join("profiles"),
