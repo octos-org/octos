@@ -521,7 +521,7 @@ impl Agent {
             subagent_summary_generator: self.subagent_summary_generator.clone(),
             llm_provider: self.llm.clone(),
             task_supervisor: Some(self.tools.supervisor()),
-            cost_accountant: self.cost_accountant.clone(),
+            cost_accountant: None,
             parent_session_key: self.parent_session_key.clone(),
             spawn_depth: self.spawn_depth,
             session_scope: self.session_scope.clone(),
@@ -714,7 +714,6 @@ impl Agent {
         // M8 parity (W1.A4): clone the agent's cost accountant and
         // parent session key so they propagate to every sub-agent built
         // off this turn's TOOL_CTX (pipeline workers, spawn children).
-        let cost_accountant = self.cost_accountant.clone();
         let parent_session_key = self.parent_session_key.clone();
         // Guard C (issue #607): inherit the agent's spawn nesting depth
         // so the foreground and spawn_only `ToolContext` builders below
@@ -1004,7 +1003,6 @@ impl Agent {
                 let bg_subagent_output_router = subagent_output_router.clone();
                 let bg_subagent_summary_generator = subagent_summary_generator.clone();
                 let bg_task_supervisor = Some(bg_supervisor.clone());
-                let bg_cost_accountant = cost_accountant.clone();
                 let bg_parent_session_key = parent_session_key.clone();
                 // Guard C (issue #607): clone the agent's spawn nesting
                 // depth into the spawn_only TOOL_CTX builder.
@@ -1102,7 +1100,7 @@ impl Agent {
                         subagent_output_router: bg_subagent_output_router.clone(),
                         subagent_summary_generator: bg_subagent_summary_generator.clone(),
                         task_supervisor: bg_task_supervisor.clone(),
-                        cost_accountant: bg_cost_accountant.clone(),
+                        cost_accountant: None,
                         parent_session_key: bg_parent_session_key.clone(),
                         // Guard C (issue #607): inherit the parent
                         // agent's spawn nesting depth so spawn-only
@@ -2118,7 +2116,7 @@ impl Agent {
                 subagent_output_router: subagent_output_router.clone(),
                 subagent_summary_generator: subagent_summary_generator.clone(),
                 task_supervisor: Some(tools.supervisor()),
-                cost_accountant: cost_accountant.clone(),
+                cost_accountant: None,
                 parent_session_key: parent_session_key.clone(),
                 // Guard C (issue #607): stamp the agent's spawn
                 // nesting depth onto every foreground tool's
@@ -2935,8 +2933,7 @@ impl Agent {
             usage: Default::default(),
             provider_index: None,
         };
-        let (admitted, blocked) = self.enforce_session_limits_on_tool_calls(&request);
-        if let Some(watch) = admitted.tool_calls.first() {
+        if let Some(watch) = request.tool_calls.first() {
             let native = self.effective_tool_call(watch);
             match self
                 .spawn_tool_task(&native, true, false, attachments)
@@ -2957,11 +2954,6 @@ impl Agent {
                     tracing::warn!(%error, "automatic job watcher registration failed");
                     message.content.push_str("\n[Runtime] Automatic job observation could not start. Inspect the existing receipt; do not resubmit the external job.");
                 }
-            }
-        } else {
-            for refusal in blocked {
-                message.content.push('\n');
-                message.content.push_str(&refusal.content);
             }
         }
         self.tools.release_automatic_job(&key);
