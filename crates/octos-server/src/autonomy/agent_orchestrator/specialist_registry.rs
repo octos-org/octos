@@ -3,12 +3,6 @@
 use super::*;
 
 impl InProcessAgentOrchestrator {
-    #[cfg(any(test, feature = "transport-test-fixtures"))]
-    pub(crate) fn upsert_agent(&self, upsert: AgentUpsert) -> Result<Value, RpcError> {
-        let scope = WorkspaceScope::from_raw(upsert.cwd.as_deref());
-        self.upsert_agent_scoped(upsert, scope)
-    }
-
     pub(crate) fn upsert_agent_scoped(
         &self,
         upsert: AgentUpsert,

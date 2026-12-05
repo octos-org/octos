@@ -582,7 +582,6 @@ pub(super) const APPUI_STDIO_AUTH_BOUND_UNAVAILABLE_METHODS: &[&str] = &[
     octos_ui_protocol::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_START,
     octos_ui_protocol::ui_protocol::methods::SMART_HOME_CAMERA_STREAM_STOP,
 ];
-pub(super) type WsSink = futures::stream::SplitSink<WebSocket, WsMessage>;
 pub(crate) type SharedActiveTurns = Arc<tokio::sync::Mutex<HashMap<SessionKey, ActiveTurn>>>;
 #[derive(Clone)]
 pub(super) struct ConnectionTurn {

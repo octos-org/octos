@@ -346,26 +346,7 @@ impl PendingApprovalStore {
         event
     }
 
-    #[cfg(any(test, feature = "transport-test-fixtures"))]
-    pub(crate) fn request_runtime(
-        &self,
-        event: ApprovalRequestedEvent,
-    ) -> tokio::sync::oneshot::Receiver<ApprovalDecision> {
-        self.request_runtime_owned(event, None)
-    }
-
-    /// [`Self::request_runtime`], recording the connection that owns the
-    /// approval (see [`Self::pending_owner`]).
-    #[cfg(any(test, feature = "transport-test-fixtures"))]
-    pub(crate) fn request_runtime_owned(
-        &self,
-        event: ApprovalRequestedEvent,
-        owner_connection: Option<u64>,
-    ) -> tokio::sync::oneshot::Receiver<ApprovalDecision> {
-        self.request_runtime_entry(event, owner_connection, false, None, None)
-    }
-
-    /// [`Self::request_runtime_owned`] with the UPCR-2026-035 flags: a
+    /// Register the runtime approval and its owning connection. A
     /// `once_only` approval never records a remembered scope, and a
     /// `host_route` one (a host-routed app tool's call) is answered only by
     /// its owning connection or the peer's current host connection.
