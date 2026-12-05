@@ -331,6 +331,12 @@ fn unavailable(r: &ResourceRule, p: &octos_agent::EffectivePermissions) -> Optio
     {
         return Some("Current permission mode is read-only");
     }
+    if matches!(
+        (&r.selector, r.operation),
+        (Selector::Domain { .. }, Operation::Write) | (Selector::Path { .. }, Operation::Delete)
+    ) {
+        return Some("No managed tool supports this operation");
+    }
     if matches!(r.selector, Selector::Command { .. }) {
         return Some("This workspace has no registered bounded command executor");
     }

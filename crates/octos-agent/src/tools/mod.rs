@@ -496,6 +496,11 @@ tokio::task_local! {
     pub static TOOL_CTX: ToolContext;
 }
 
+#[cfg(unix)]
+mod managed_file;
+#[cfg(unix)]
+pub mod resource_approval;
+
 mod bridges;
 
 pub use bridges::{
@@ -1645,13 +1650,34 @@ pub(crate) async fn read_confined_with_meta(
 async fn read_with_meta(path: &Path, root: Option<&Path>) -> std::io::Result<(String, ReadMeta)> {
     let path = path.to_owned();
     let root = root.map(Path::to_owned);
+    #[cfg(unix)]
+    let managed = resource_approval::APPROVAL
+        .try_with(std::sync::Arc::clone)
+        .ok();
     tokio::task::spawn_blocking(move || {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = if let Some(root) = &root {
             let relative = path.strip_prefix(root).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside workspace")
             })?;
-            write_grant::open_confined(root, relative, write_grant::ConfinedLeaf::OpenExistingRead)?
+            let ordinary = || {
+                write_grant::open_confined(
+                    root,
+                    relative,
+                    write_grant::ConfinedLeaf::OpenExistingRead,
+                )
+            };
+            #[cfg(unix)]
+            let file = if let Some(file) = managed {
+                file.file_at(&path)
+                    .and_then(managed_file::ManagedFile::reader)
+                    .map_err(std::io::Error::other)?
+            } else {
+                ordinary()?
+            };
+            #[cfg(not(unix))]
+            let file = ordinary()?;
+            file
         } else {
             open_no_follow_ro(&path)?
         };

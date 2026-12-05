@@ -63,6 +63,10 @@ struct Input {
 
 #[async_trait]
 impl Tool for WebFetchTool {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &str {
         "web_fetch"
     }
@@ -219,15 +223,21 @@ async fn ssrf_safe_fetch(
     host_allowlist: Option<&[String]>,
 ) -> Result<reqwest::Response, String> {
     let check_allowlist = move |host: &str| super::ssrf::check_host_allowlist(host, host_allowlist);
-    octos_research::net::pinned_get(
-        initial_url,
-        octos_research::net::PinnedFetch {
-            timeout: Duration::from_secs(30),
-            user_agent: "octos/0.1 (web-fetch-tool)",
-            pre_check: Some(&check_allowlist),
-        },
-    )
-    .await
+    let config = octos_research::net::PinnedFetch {
+        timeout: Duration::from_secs(30),
+        user_agent: "octos/0.1 (web-fetch-tool)",
+        pre_check: Some(&check_allowlist),
+    };
+    #[cfg(unix)]
+    if super::resource_approval::APPROVAL.try_with(|_| ()).is_ok() {
+        let check = |url: &url::Url| {
+            super::resource_approval::APPROVAL
+                .with(|dest| dest.check_url(url))
+                .map_err(|e| e.to_string())
+        };
+        return octos_research::net::pinned_get_with_destination(initial_url, config, &check).await;
+    }
+    octos_research::net::pinned_get(initial_url, config).await
 }
 
 fn extract_markdown(html: &str) -> String {

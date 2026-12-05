@@ -82,6 +82,7 @@ rand = { workspace = true, optional = true }
 sysinfo = { version = "0.34", optional = true }
 octos-fleet.workspace = true
 octos-fleet-worker.workspace = true
+psl = { version = "2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -94,6 +95,7 @@ embed-llama = ["dep:octos-embed-llama", "octos-embed-llama/embed-llama"]
 embed-llama-metal = ["embed-llama", "octos-embed-llama/metal"]
 embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda"]
 api = [
+    "dep:psl",
     "dep:axum",
     "dep:tower-http",
     "dep:tokio-util",

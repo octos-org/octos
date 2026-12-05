@@ -2,7 +2,10 @@ use super::*;
 use std::path::Component;
 
 fn invalid() -> RpcError {
-    reason("invalid_selector", "Use a bounded workspace path")
+    reason(
+        "invalid_selector",
+        "Use a bounded workspace path, executable, or HTTPS host",
+    )
 }
 pub(super) fn normalize(input: wire::Draft) -> Result<ResourceRule> {
     let wire::Draft {
@@ -29,6 +32,56 @@ pub(super) fn normalize(input: wire::Draft) -> Result<ResourceRule> {
             Selector::Path {
                 relative: value.into(),
                 subtree: scope == wire::PathScope::Subtree,
+            }
+        }
+        wire::Selector::Domain { value, scope }
+            if matches!(operation, Operation::Read | Operation::Write) =>
+        {
+            if value.is_empty()
+                || value.len() > 253
+                || value
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || "/@?#%\\*".contains(c))
+            {
+                return Err(invalid());
+            }
+            let url = url::Url::parse(&format!("https://{value}")).map_err(|_| invalid())?;
+            let Some(url::Host::Domain(host)) = url.host() else {
+                return Err(invalid());
+            };
+            let host = host.strip_suffix('.').unwrap_or(host);
+            if !host.contains('.')
+                || host.split('.').any(|part| {
+                    part.is_empty()
+                        || part.starts_with('-')
+                        || part.ends_with('-')
+                        || !part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+            {
+                return Err(invalid());
+            }
+            if url.port() == Some(0) || psl::domain_str(host).is_none() {
+                return Err(invalid());
+            }
+            Selector::Domain {
+                host: host.into(),
+                port: url.port_or_known_default().ok_or_else(invalid)?,
+                direct_subdomains: scope == wire::DomainScope::Subdomains,
+            }
+        }
+        wire::Selector::Command { value, argv, .. } if operation == Operation::Execute => {
+            if value.is_empty()
+                || value.len() > 256
+                || argv.len() > 32
+                || argv
+                    .iter()
+                    .any(|arg| arg.len() > 256 || arg.chars().any(char::is_control))
+            {
+                return Err(invalid());
+            }
+            Selector::Command {
+                program: value.into(),
+                argv_prefix: argv,
             }
         }
         _ => return Err(invalid()),

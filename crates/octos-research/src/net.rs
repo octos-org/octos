@@ -209,7 +209,16 @@ pub async fn pinned_get(
     initial_url: &str,
     cfg: PinnedFetch<'_>,
 ) -> Result<reqwest::Response, String> {
-    pinned_get_inner(initial_url, cfg, None).await
+    pinned_get_inner(initial_url, cfg, None, None).await
+}
+
+/// GET with an additional policy check on each complete destination before DNS.
+pub async fn pinned_get_with_destination(
+    initial_url: &str,
+    cfg: PinnedFetch<'_>,
+    check: &(dyn Fn(&Url) -> Result<(), String> + Send + Sync),
+) -> Result<reqwest::Response, String> {
+    pinned_get_inner(initial_url, cfg, None, Some(check)).await
 }
 
 /// Authenticated variant of [`pinned_get`]. The raw Cargo `Authorization`
@@ -220,7 +229,7 @@ pub async fn pinned_get_with_authorization(
     authorization: &str,
     cfg: PinnedFetch<'_>,
 ) -> Result<reqwest::Response, String> {
-    pinned_get_inner(initial_url, cfg, Some(authorization)).await
+    pinned_get_inner(initial_url, cfg, Some(authorization), None).await
 }
 
 fn retain_authorization_for_redirect(
@@ -244,14 +253,18 @@ async fn pinned_get_inner(
     initial_url: &str,
     cfg: PinnedFetch<'_>,
     mut authorization: Option<&str>,
+    check: Option<&(dyn Fn(&Url) -> Result<(), String> + Send + Sync)>,
 ) -> Result<reqwest::Response, String> {
     let auth_origin = Url::parse(initial_url)
         .map_err(|_| "invalid URL".to_string())?
         .origin();
     let mut current = initial_url.to_string();
     for _ in 0..MAX_REDIRECTS {
+        let parsed = Url::parse(&current).map_err(|_| "invalid URL".to_string())?;
+        if let Some(check) = check {
+            check(&parsed)?;
+        }
         if let Some(pre_check) = cfg.pre_check {
-            let parsed = Url::parse(&current).map_err(|_| "invalid URL".to_string())?;
             let host = match parsed.host() {
                 None => return Err("URL has no host".to_string()),
                 Some(Host::Domain(d)) => d.to_string(),
@@ -265,9 +278,7 @@ async fn pinned_get_inner(
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))?;
         let mut request = client.get(&current);
-        let current_origin = Url::parse(&current)
-            .map_err(|_| "invalid URL".to_string())?
-            .origin();
+        let current_origin = parsed.origin();
         if let Some(authorization) = authorization
             && current_origin == auth_origin
         {

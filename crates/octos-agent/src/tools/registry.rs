@@ -194,6 +194,8 @@ pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
     workspace_root: Option<PathBuf>,
     #[cfg(unix)]
+    resource_policy: Option<super::resource_approval::LoadPolicy>,
+    #[cfg(unix)]
     private_chat_writers: bool,
     /// Shared by per-turn snapshots. Rebinding the tools or sandbox creates a
     /// new grant so retained native workers cannot replay under stale authority.
@@ -336,6 +338,8 @@ impl ToolRegistry {
         Self {
             tools: HashMap::new(),
             workspace_root: None,
+            #[cfg(unix)]
+            resource_policy: None,
             #[cfg(unix)]
             private_chat_writers: false,
             provider_policy: None,
@@ -540,6 +544,11 @@ impl ToolRegistry {
     #[cfg(unix)]
     pub fn coordinate_chat_writes(&mut self) {
         self.private_chat_writers = true;
+    }
+
+    #[cfg(unix)]
+    pub fn set_workspace_resource_policy(&mut self, policy: super::resource_approval::LoadPolicy) {
+        self.resource_policy = Some(policy);
     }
 
     /// Root workspace path associated with this registry, if any.
@@ -1275,6 +1284,8 @@ impl ToolRegistry {
             mcp_services: self.mcp_services.clone(),
             workspace_root: self.workspace_root.clone(),
             #[cfg(unix)]
+            resource_policy: self.resource_policy.clone(),
+            #[cfg(unix)]
             private_chat_writers: self.private_chat_writers,
             effective_permissions: self.effective_permissions.clone(),
             provider_policy: self.provider_policy.clone(),
@@ -1529,16 +1540,35 @@ impl ToolRegistry {
             (None, None) => ctx,
             _ => eyre::bail!("tool context belongs to a different permission binding"),
         };
+        #[cfg(unix)]
+        let managed = super::resource_approval::authorize(
+            self.resource_policy.as_ref(),
+            self.workspace_root(),
+            ctx,
+            tool.as_ref(),
+            self.origin(name) == Some(ToolOrigin::Builtin),
+            args,
+        )
+        .await?;
         let sink = ctx.reporter.turn_write_sink();
-        if let Some(sink) = sink {
-            if !super::turn_write::accounts_for_builtin(name, tool.as_ref())
+        if let Some(sink) = sink
+            && (!super::turn_write::accounts_for_builtin(name, tool.as_ref())
                 || self.origin(name) != Some(ToolOrigin::Builtin)
-                || self.is_spawn_only(name)
-            {
-                sink.invalidate();
-            }
+                || self.is_spawn_only(name))
+        {
+            sink.invalidate();
         }
         let invocation = async {
+            #[cfg(unix)]
+            let result = match managed {
+                Some((native, guard)) => {
+                    super::resource_approval::APPROVAL
+                        .scope(guard, native.execute_with_context(ctx, args))
+                        .await?
+                }
+                None => tool.execute_with_context(ctx, args).await?,
+            };
+            #[cfg(not(unix))]
             let result = tool.execute_with_context(ctx, args).await?;
             if result.file_modified.is_some()
                 && !tool.records_turn_writes()

@@ -83,6 +83,9 @@ struct WriteFileInput {
 
 #[async_trait]
 impl Tool for WriteFileTool {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
     fn records_turn_writes(&self) -> bool {
         true
     }
@@ -367,6 +370,36 @@ impl WriteFileTool {
         }
 
         let created = !path.exists();
+        #[cfg(unix)]
+        if let Ok(managed) = super::resource_approval::APPROVAL.try_with(std::sync::Arc::clone) {
+            let file = managed.file_at(&path)?;
+            if let Some(grant) = &self.write_grant {
+                if let Err(msg) = grant.check_write(&file.root, &path, &input.path, self.name()) {
+                    return Ok(ToolResult::fail(msg));
+                }
+                if grant.create_only() && !file.is_new() {
+                    return Ok(ToolResult::fail("write grant permits only file creation"));
+                }
+            }
+            let created = file.is_new();
+            let dest = path.clone();
+            let content = input.content.into_bytes();
+            super::spawn_file_write(move || {
+                managed.file_at(&dest)?.write(&content, authorized_epoch)
+            })
+            .await??;
+            super::turn_write::unsupported(ctx);
+            if let Some(cache) = ctx.file_state_cache.as_ref() {
+                cache.invalidate(&path);
+            }
+            return Ok(ToolResult {
+                success: true,
+                output: format!("Wrote {}", input.path),
+                file_modified: Some(path),
+                structured_metadata: Some(serde_json::json!({"file_created":created})),
+                ..Default::default()
+            });
+        }
         // A fenced write must never reopen its lexical path for preview
         // bytes: O_NOFOLLOW on the leaf cannot stop an ancestor swap. Keep
         // its confined-write authority intact and omit overwrite baselines.
