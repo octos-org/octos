@@ -1,3 +1,4 @@
+use super::super::super::durable_delivery::emit_rule_decision;
 use super::*;
 use octos_ui_protocol::ui_protocol::{ApprovalRespondParams, ApprovalRespondResult};
 pub(super) const EXACT: &str = "exact";
@@ -73,35 +74,31 @@ pub(in super::super::super) async fn respond(
     let revision = c.expected_revision.parse().map_err(|_| stale())?;
     let identity = (params.session_id.to_string(), params.approval_id.0);
     let store = w.settings.database().map_err(storage)?;
-    if let Some(applied) = store
-        .applied(
-            &w.settings.key,
-            &c.idempotency_key,
-            revision,
-            c.preview_token,
-        )
-        .map_err(storage)?
-    {
-        let applied = applied.map_err(rejected)?;
-        if applied.approved_request.as_ref() != Some(&identity) {
+    let prior_receipt = || -> Result<_> {
+        let applied = store
+            .applied(
+                &w.settings.key,
+                &c.idempotency_key,
+                revision,
+                c.preview_token,
+            )
+            .map_err(storage)?
+            .transpose()
+            .map_err(rejected)?;
+        if applied
+            .as_ref()
+            .is_some_and(|a| a.approved_request.as_ref() != Some(&identity))
+        {
             return Err(rejected(Conflict::IdempotencyKey));
         }
-        let mut answer = json!(ApprovalRespondResult::accepted_with_runtime_resumed(
-            params.approval_id,
-            false
-        ));
-        answer["rule_receipt"] = receipt(&w, &c, &applied);
-        return Ok(answer);
-    }
+        Ok(applied)
+    };
     let approvals = &state.server_runtime().contracts.approvals;
-    let rule = approvals
-        .pending_rule(&params.session_id, &params.approval_id, &w.settings.key)
-        .ok_or_else(denied)?;
+    let rule = approvals.pending_rule(&params.session_id, &params.approval_id, &w.settings.key);
     let permissions = effective_permissions_for_session(state, &params.session_id, profile).await?;
-    if unavailable(&rule, &permissions).is_some() {
-        return Err(denied());
-    }
-    {
+    let mut saved = None;
+    let mut audit = None;
+    let validate_preview = |rule: &ResourceRule| -> Result<()> {
         let tickets = ws.rule_previews.lock().map_err(storage)?;
         let ticket = tickets
             .iter()
@@ -116,54 +113,78 @@ pub(in super::super::super) async fn respond(
         if ticket.revision != revision {
             return Err(stale());
         }
-        if !matches!(&ticket.change,Change::Create(r,Source::Approval(id)) if r==&rule && *id==identity.1)
+        if !matches!(&ticket.change, Change::Create(r, Source::Approval(id)) if r == rule && *id == identity.1)
         {
             return Err(denied());
         }
-    }
-    let mut saved = None;
-    let mut audit = None;
-    let outcome = approvals
-        .respond_from(params.clone(), false, |outcome| {
-            let applied = store
-                .approve(
-                    &w.settings.key,
-                    &c.idempotency_key,
-                    revision,
-                    c.preview_token,
-                    identity.clone(),
-                    rule,
-                )
-                .map_err(storage)?
-                .map_err(rejected)?;
-            if applied.approved_request.as_ref() != Some(&identity) {
-                return Err(rejected(Conflict::IdempotencyKey));
-            }
-            // The SQLite mutation contains both the rule and its originating approved request.
-            let event = crate::api::ui_protocol_approvals::build_decided_event(
-                &params,
-                outcome,
-                profile.unwrap_or_default(),
-                Utc::now(),
-            );
-            let name = outcome
-                .context
-                .as_ref()
-                .map(|context| context.tool_name.clone());
-            if let Err(error) = emit_approval_decided(ws, ledger, &event, name.as_deref()) {
-                tracing::warn!(
-                    ?error,
-                    "committed workspace approval could not be delivered"
-                );
-            }
+        Ok(())
+    };
+    let response = approvals.respond_from(params.clone(), false, |outcome| {
+        let rule = rule.ok_or_else(denied)?;
+        if unavailable(&rule, &permissions).is_some() {
+            return Err(denied());
+        }
+        if prior_receipt()?.is_none() {
+            validate_preview(&rule)?;
+        }
+        let prepared = store
+            .prepare_approval(
+                &w.settings.key,
+                &c.idempotency_key,
+                revision,
+                c.preview_token,
+                identity.clone(),
+                rule,
+            )
+            .map_err(storage)?
+            .map_err(rejected)?;
+        let event = crate::api::ui_protocol_approvals::build_decided_event(
+            &params,
+            outcome,
+            profile.unwrap_or_default(),
+            Utc::now(),
+        );
+        let name = outcome
+            .context
+            .as_ref()
+            .map(|context| context.tool_name.clone());
+        saved = Some(receipt(&w, &c, &prepared.applied));
+        if prepared.record.is_some() {
+            emit_rule_decision(ws, ledger, &event, name.as_deref(), prepared).map_err(|error| {
+                RpcError::internal_error(format!(
+                    "approval/decided durable append failed: {error:?}"
+                ))
+            })?;
             audit = Some((event, name));
-            saved = Some(receipt(&w, &c, &applied));
-            Ok(())
-        })
-        .map_err(|e| match e {
-            ApprovalRespondPersistError::Rpc(error)
-            | ApprovalRespondPersistError::Persist(error) => error,
-        })?;
+        } else {
+            prepared.commit().map_err(storage)?;
+        }
+        Ok(())
+    });
+    let outcome = match response {
+        Ok(outcome) => outcome,
+        Err(ApprovalRespondPersistError::Rpc(error)) => {
+            use octos_ui_protocol::ui_protocol::rpc_error_codes::{
+                APPROVAL_NOT_PENDING, UNKNOWN_APPROVAL_ID,
+            };
+            // A terminal request (or an evicted one) can replay its committed receipt.
+            // A live pending request must pass through the persistence callback above.
+            if (error.code == UNKNOWN_APPROVAL_ID
+                || (error.code == APPROVAL_NOT_PENDING
+                    && error
+                        .data
+                        .as_ref()
+                        .is_some_and(|d| d["recorded_decision"] == "approve")))
+                && let Some(applied) = prior_receipt()?
+            {
+                let mut answer = json!(ApprovalRespondResult::accepted(params.approval_id));
+                answer["rule_receipt"] = receipt(&w, &c, &applied);
+                return Ok(answer);
+            }
+            return Err(error);
+        }
+        Err(ApprovalRespondPersistError::Persist(error)) => return Err(error),
+    };
     if let (Some((event, name)), Some(sessions)) = (audit, state.sessions.as_ref()) {
         let dir = sessions.lock().await.data_dir();
         audit_approval_decided(
