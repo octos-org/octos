@@ -263,6 +263,13 @@ pub(super) async fn handle_session_open_with_mode(
     if ws.is_external() {
         filter_capabilities_for_host_managed_external(&mut outcome.result.opened.capabilities);
     }
+    approval_rules::advertise(
+        ws,
+        state,
+        connection_profile_id,
+        &outcome.store,
+        &mut outcome.result.opened.capabilities,
+    );
     let spend_profile = pinned_profile_id
         .map(str::to_owned)
         .or_else(|| outcome.result.opened.active_profile_id.clone());
@@ -3319,6 +3326,7 @@ pub(super) async fn ensure_session_profile_runtime_inner(
             startup_template.as_ref().map(|t| &t.plugins),
             startup_template.as_ref().map(|t| &t.voice),
             state.host_memory.as_ref(),
+            state.user_store.clone(),
             &mut retired,
         ))
         .await;

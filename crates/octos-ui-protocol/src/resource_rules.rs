@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const FEATURE: &str = "approval.resource_rules.v1";
+pub const GET_MODE: &str = "workspace/approval_mode/get";
+pub const SET_MODE: &str = "workspace/approval_mode/set";
 pub const LIST: &str = "approval/rules/list";
 pub const PREVIEW: &str = "approval/rules/preview";
 pub const APPLY: &str = "approval/rules/apply";
@@ -99,4 +101,24 @@ pub struct Apply {
     pub session_ref: Option<String>,
     #[serde(flatten)]
     pub commit: Commit,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Choices {
+    pub can_persist: bool,
+    pub narrowest_scope: String,
+    pub scopes: Vec<Choice>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Choice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetMode {
+    pub workspace_id: String,
+    pub expected_revision: String,
+    pub enabled: bool,
 }

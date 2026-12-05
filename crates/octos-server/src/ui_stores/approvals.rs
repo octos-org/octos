@@ -16,7 +16,14 @@ pub(crate) struct ConnectorDecision {
     pub(crate) revoked: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
+#[derive(Clone)]
+pub(crate) struct WorkspaceRuleOffer {
+    pub workspace: String,
+    pub rule: octos_core::resource_rules::ResourceRule,
+}
+
 struct ApprovalEntry {
+    resource: Option<WorkspaceRuleOffer>,
     session_id: SessionKey,
     state: ApprovalEntryState,
     request: Option<ApprovalRequestedEvent>,
@@ -333,6 +340,7 @@ impl PendingApprovalStore {
             ApprovalEntry {
                 session_id: event.session_id.clone(),
                 state: ApprovalEntryState::Pending,
+                resource: None,
                 request: Some(event.clone()),
                 runtime_resumable: false,
                 response_tx: None,
@@ -357,6 +365,7 @@ impl PendingApprovalStore {
         once_only: bool,
         host_route: Option<String>,
         connector: Option<ConnectorDecision>,
+        resource: Option<WorkspaceRuleOffer>,
     ) -> tokio::sync::oneshot::Receiver<ApprovalDecision> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
@@ -365,6 +374,7 @@ impl PendingApprovalStore {
             ApprovalEntry {
                 session_id: event.session_id.clone(),
                 state: ApprovalEntryState::Pending,
+                resource,
                 request: Some(event),
                 runtime_resumable: true,
                 response_tx: Some(tx),
@@ -394,6 +404,23 @@ impl PendingApprovalStore {
             && entry.session_id == *session
             && entry.request.as_ref()?.turn_id == *turn)
             .then(|| entry.state.clone())
+    }
+
+    #[cfg(feature = "api")]
+    pub(crate) fn pending_rule(
+        &self,
+        session: &SessionKey,
+        id: &ApprovalId,
+        workspace: &str,
+    ) -> Option<octos_core::resource_rules::ResourceRule> {
+        let entries = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let entry = entries.get(id)?;
+        let offer = entry.resource.as_ref()?;
+        (entry.session_id == *session
+            && !entry.external
+            && offer.workspace == workspace
+            && matches!(entry.state, ApprovalEntryState::Pending))
+        .then(|| offer.rule.clone())
     }
 
     /// The owning connection of a PENDING approval of `session_id`: `None`

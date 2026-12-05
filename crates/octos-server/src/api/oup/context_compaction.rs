@@ -3444,7 +3444,16 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
             self.features,
         );
 
-        self.request_event(event, once_only, None).await
+        self.request_event(event, once_only, None, None).await
+    }
+
+    async fn request_resource_approval(
+        &self,
+        request: ToolApprovalRequest,
+        workspace: &str,
+        rule: &octos_core::resource_rules::ResourceRule,
+    ) -> ToolApprovalDecision {
+        approval_rules::request_card(self, request, workspace, rule).await
     }
 }
 
@@ -3454,6 +3463,7 @@ impl UiProtocolApprovalRequester {
         event: ApprovalRequestedEvent,
         once_only: bool,
         connector: Option<crate::ui_stores::approvals::ConnectorDecision>,
+        resource: Option<crate::ui_stores::approvals::WorkspaceRuleOffer>,
     ) -> ToolApprovalDecision {
         let approval_id = event.approval_id.clone();
         let external_turn = self.ws.is_external();
@@ -3601,6 +3611,7 @@ impl UiProtocolApprovalRequester {
             once_only,
             host_route.clone(),
             connector,
+            resource,
         );
         if let Some(route) = host_route {
             crate::peers::host_tools::register_host_approval(&approval_id.0.to_string(), route);

@@ -6729,6 +6729,8 @@ pub struct ApprovalHostToolDetails {
 /// registry so unknown future values can fall back to generic approval text.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalTypedDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_rules: Option<crate::resource_rules::Choices>,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend: Option<octos_core::spend::ApprovalSpendDetails>,

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub(in super::super) fn is_method(method: &str) -> bool {
-    wire::METHODS.contains(&method)
+    wire::METHODS.contains(&method) || matches!(method, wire::GET_MODE | wire::SET_MODE)
 }
 
 type Result<T> = std::result::Result<T, RpcError>;
@@ -60,6 +60,7 @@ pub(in super::super) struct Ticket {
 }
 
 struct Workspace {
+    root: PathBuf,
     settings: WorkspaceRules,
     owner: String,
     label: String,
@@ -74,13 +75,22 @@ impl Workspace {
         session: &SessionKey,
         reference: Option<&str>,
     ) -> Result<Self> {
+        let opened = ws
+            .resolve_open_store(state, scope, session, reference)?
+            .ok_or_else(denied)?;
+        Self::bound(ws, state, scope, &opened)
+    }
+
+    fn bound(
+        ws: &WsConnection,
+        state: &AppState,
+        scope: Option<&str>,
+        opened: &OpenedStore,
+    ) -> Result<Self> {
         let identity = ws
             .notification_identity
             .as_ref()
             .filter(|_| ws.server_owns_turns() && cfg!(unix))
-            .ok_or_else(denied)?;
-        let opened = ws
-            .resolve_open_store(state, scope, session, reference)?
             .ok_or_else(denied)?;
         let profile = &opened.profile;
         let generation =
@@ -92,7 +102,7 @@ impl Workspace {
         {
             return Err(denied());
         }
-        let root = opened.workspace.ok_or_else(denied)?.root;
+        let root = opened.workspace.as_ref().ok_or_else(denied)?.root.clone();
         let row = crate::api::workspace_registry::resolve_session_ref(
             state,
             Some(profile),
@@ -110,6 +120,7 @@ impl Workspace {
         let settings = WorkspaceRules::bind(&profiles.resolve_data_dir(&config), &owner, &root)
             .map_err(storage)?;
         Ok(Self {
+            root,
             settings,
             owner,
             label: workspace.display_name,
@@ -146,6 +157,22 @@ pub(in super::super) async fn dispatch(
     }
     let policy = w.settings.policy().map_err(storage)?;
     let revision = policy.revision.to_string();
+    if request.method == wire::GET_MODE {
+        return Ok(json!({"workspace_id":w.id,"revision":revision,"enabled":policy.managed}));
+    }
+    if request.method == wire::SET_MODE {
+        let p: wire::SetMode = parse(request)?;
+        w.check(&p.workspace_id)?;
+        if p.expected_revision != revision {
+            return Err(stale());
+        }
+        let db = w.settings.activate_database().map_err(storage)?;
+        let next = db
+            .set_workspace_mode(&w.settings.key, &w.root, policy.revision, p.enabled)
+            .map_err(storage)?
+            .map_err(rejected)?;
+        return Ok(json!({"workspace_id":w.id,"revision":next.to_string(),"enabled":p.enabled}));
+    }
     if !policy.managed {
         return Err(denied());
     }
@@ -240,6 +267,9 @@ pub(in super::super) async fn dispatch(
                 {
                     return Err(denied());
                 }
+                if matches!(t.change, Change::Create(_, Source::Approval(_))) {
+                    return Err(denied());
+                }
                 let change = t.change.clone();
                 drop(tickets);
                 store
@@ -254,9 +284,10 @@ pub(in super::super) async fn dispatch(
                     .map_err(rejected)?
             }
         };
-        return Ok(
-            json!({"workspace_id":w.id,"revision":applied.revision.to_string(),"rule_id":applied.rule_id,"action":applied.action,"idempotency_key":c.idempotency_key}),
-        );
+        if applied.approved_request.is_some() {
+            return Err(denied());
+        }
+        return Ok(receipt(&w, &c, &applied));
     }
     let p: wire::Preview = parse(request)?;
     if p.expected_revision != revision {
@@ -270,11 +301,22 @@ pub(in super::super) async fn dispatch(
         wire::Intent::Delete { rule_id } if policy.rules.contains_key(&rule_id) => {
             (Change::Delete(rule_id), Some(rule_id))
         }
-        wire::Intent::Approval { .. } => {
-            return Err(reason(
-                "not_eligible",
-                "This approval has no verified persistent scope",
-            ));
+        wire::Intent::Approval {
+            approval_id,
+            scope_id,
+        } if scope_id == card::EXACT => {
+            let rule = state
+                .server_runtime()
+                .contracts
+                .approvals
+                .pending_rule(&ctx.session_id, &ApprovalId(approval_id), &w.settings.key)
+                .ok_or_else(|| {
+                    reason(
+                        "not_eligible",
+                        "This approval has no pending rule for the opened workspace",
+                    )
+                })?;
+            (Change::Create(rule, Source::Approval(approval_id)), None)
         }
         _ => return Err(stale()),
     };
@@ -346,3 +388,33 @@ fn unavailable(r: &ResourceRule, p: &octos_agent::EffectivePermissions) -> Optio
 #[path = "approval_rules/selectors.rs"]
 mod selectors;
 use selectors::{display_selector, normalize, summary};
+
+#[path = "approval_rules/card.rs"]
+mod card;
+pub(in super::super) use card::{request_card, respond};
+
+fn receipt(
+    w: &Workspace,
+    c: &wire::Commit,
+    applied: &octos_store::resource_rules::Applied,
+) -> Value {
+    json!({"workspace_id":w.id,"revision":applied.revision.to_string(),"rule_id":applied.rule_id,"action":applied.action,"idempotency_key":c.idempotency_key})
+}
+
+pub(in super::super) fn advertise(
+    ws: &WsConnection,
+    state: &AppState,
+    scope: Option<&str>,
+    opened: &OpenedStore,
+    caps: &mut UiProtocolCapabilities,
+) {
+    if let Ok(w) = Workspace::bound(ws, state, scope, opened) {
+        caps.supported_methods
+            .extend([wire::GET_MODE.to_owned(), wire::SET_MODE.to_owned()]);
+        if w.settings.policy().is_ok_and(|p| p.managed) {
+            caps.supported_features.push(wire::FEATURE.into());
+            caps.supported_methods
+                .extend(wire::METHODS.map(str::to_string));
+        }
+    }
+}

@@ -308,7 +308,7 @@ impl octos_agent::mcp::McpChatApproval for ConnectorToolAccess {
         let decision = tokio::select! {
             biased;
             _ = self.clone().wait_for_revocation() => eyre::bail!("Chat connector access revoked before sending"),
-            decision = r.request_event(event, true, Some(consent)) => decision,
+            decision = r.request_event(event, true, Some(consent), None) => decision,
         };
         eyre::ensure!(
             matches!(decision, octos_agent::ToolApprovalDecision::Approve),
