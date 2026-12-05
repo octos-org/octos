@@ -180,9 +180,14 @@ pub(crate) fn charge_peer_token_budget(
                 return Err("outstanding usage".to_owned());
             }
             let text = read(dir, USAGE)?;
-            usage(text.as_deref().unwrap_or_default())?;
-            imp::append_peer_line(dir, USAGE, &format!("{turn_id} {tokens}\n"), true)
-                .map_err(|err| err.to_string())
+            match usage(text.as_deref().unwrap_or_default())?.get(turn_id) {
+                Some(&paid) if paid == tokens => Ok(()),
+                Some(paid) => Err(format!(
+                    "conflicting amounts for turn {turn_id}: {paid} recorded, {tokens} reported"
+                )),
+                None => imp::append_peer_line(dir, USAGE, &format!("{turn_id} {tokens}\n"), true)
+                    .map_err(|err| err.to_string()),
+            }
         });
         if let Err(cause) = result {
             let debt = format!("{slug}\t{turn_id} {tokens}");
@@ -239,7 +244,10 @@ mod tests {
         let status = admit().unwrap().unwrap();
         assert_eq!((status.used, status.limit), (12, 12));
         assert!(!dir.join(PENDING).exists());
+        charge("first", 4).unwrap();
         assert_eq!(admit().unwrap(), Some(status));
         assert_eq!(fs::read_to_string(file).unwrap().lines().count(), 3);
+        assert!(charge("first", 5).is_err());
+        assert!(admit().is_err());
     }
 }

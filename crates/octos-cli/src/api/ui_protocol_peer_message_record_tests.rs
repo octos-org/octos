@@ -25,13 +25,10 @@ async fn should_keep_record_attributed_when_interrupted_prompt_is_recovered() {
     let ledger = Arc::new(UiProtocolLedger::with_config(LedgerConfig::ephemeral(16)));
     let observer = message_commit_observer(ledger.clone());
     octos_bus::session::set_scoped_message_commit_observer(dir.path(), &observer);
-    let sessions = Arc::new(TokioMutex::new(
-        octos_bus::SessionManager::open(dir.path()).unwrap(),
-    ));
-    let context = Arc::new(StdMutex::new(ContextManager::new(
-        session.to_string(),
-        None,
-    )));
+    let open_sessions = || octos_bus::SessionManager::open(dir.path()).unwrap();
+    let sessions = Arc::new(TokioMutex::new(open_sessions()));
+    let manager = ContextManager::new(session.to_string(), None);
+    let context = Arc::new(StdMutex::new(manager));
     let envelope = envelope("Rebase onto main first.", false);
     let prompt = workspace_team::message_prompt(&envelope);
     let attribution = PromptAttribution::workspace_peer_message(&envelope);
@@ -50,7 +47,7 @@ async fn should_keep_record_attributed_when_interrupted_prompt_is_recovered() {
         .await;
     }
 
-    let mut durable = octos_bus::SessionManager::open(dir.path()).unwrap();
+    let mut durable = open_sessions();
     let history = &durable.get_or_create(&session).await.messages;
     assert_eq!(history.len(), 1, "recovery never duplicates the record");
     assert_eq!(

@@ -1009,8 +1009,7 @@ pub(crate) mod peer_io {
     }
 
     /// Append and sync a control record before another turn may be admitted.
-    /// The sync is real on Unix and best-effort on Windows (#2515) — the line
-    /// is written either way.
+    /// A flush failure is returned to the caller.
     pub(crate) fn append_peer_line_durable(
         peer_dir: &Path,
         leaf: &str,
@@ -1446,11 +1445,18 @@ pub(crate) mod peer_io {
         }
 
         pub(super) fn append_recovered_usage(peer_dir: &Path, lines: &str) -> std::io::Result<()> {
+            append_synced(&checked_leaf(peer_dir, "token_budget_usage")?, lines, false)
+        }
+
+        fn append_synced(path: &Path, lines: &str, create: bool) -> std::io::Result<()> {
             use std::io::{Seek, SeekFrom};
-            // The caller holds the peer mutation lock. A write handle, unlike an
-            // append-only handle, grants the access FlushFileBuffers requires.
-            let path = checked_leaf(peer_dir, "token_budget_usage")?;
-            let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+            // Open for writing so FlushFileBuffers has write access. The peer
+            // mutation lock serializes the seek and write.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(create)
+                .truncate(false)
+                .open(path)?;
             file.seek(SeekFrom::End(0))?;
             file.write_all(lines.as_bytes())?;
             file.sync_all()
@@ -1484,20 +1490,14 @@ pub(crate) mod peer_io {
             durable: bool,
         ) -> std::io::Result<()> {
             let path = checked_leaf(peer_dir, leaf)?;
-            let mut file = std::fs::OpenOptions::new()
+            if durable {
+                return append_synced(&path, line, true);
+            }
+            std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&path)?;
-            file.write_all(line.as_bytes())?;
-            if durable {
-                // Windows cannot sync an append handle either: an append-mode
-                // open holds FILE_APPEND_DATA without FILE_WRITE_DATA, and
-                // FlushFileBuffers requires the write right, so sync_data
-                // failed with os error 5 on every budgeted admission (#2515).
-                // The line is written either way, so Windows runs best-effort
-                // durable instead; Unix syncs for real.
-            }
-            Ok(())
+                .open(path)?
+                .write_all(line.as_bytes())
         }
 
         pub(crate) fn peer_file_mtime(
