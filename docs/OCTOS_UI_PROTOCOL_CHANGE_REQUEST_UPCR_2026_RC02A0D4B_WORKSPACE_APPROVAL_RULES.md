@@ -5,6 +5,8 @@ PR: [#3766](https://github.com/octos-org/octos/pull/3766)
 
 A workspace owner can preview, save and remove persistent rules for a resource. Clients discover `approval.resource_rules.v1` and the individual methods during the handshake. Offer the capability only on connections and execution modes where Core can enforce these decisions. A client without it continues using ordinary `approval/respond`.
 
+Managed approval mode is off by default in existing and new workspaces. An authenticated owner reads the bound workspace’s mode and revision with `workspace/approval_mode/get`, and explicitly changes it with `workspace/approval_mode/set` and the expected revision. Only an opened, managed workspace advertises `approval.resource_rules.v1`. Its executor disables opaque tools, including text-only shell and exec calls. Disabling the mode retains the rules and suspends their effect. Each mode change invalidates outstanding rule previews.
+
 ## Scope and methods
 
 Core resolves the authenticated owner, current account generation, profile and workspace from the connection and its open session. A client-supplied workspace ID is a precondition. An ambiguous bare session ID requires an explicit opened binding. Every method rechecks access. External clients, shared links and a reader of a transcript cannot change workspace policy.
