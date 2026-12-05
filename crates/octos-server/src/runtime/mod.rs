@@ -66,6 +66,8 @@ pub mod memory_namespace;
 pub mod profile;
 pub mod profile_env;
 pub mod profile_registry;
+#[cfg(feature = "api")]
+pub(crate) mod resource_rules;
 pub mod session;
 pub mod session_ownership;
 pub mod session_permissions;

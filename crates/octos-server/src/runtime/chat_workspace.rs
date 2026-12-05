@@ -137,7 +137,7 @@ fn registered_path(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-fn root_identity(path: &Path) -> std::io::Result<String> {
+pub(crate) fn root_identity(path: &Path) -> std::io::Result<String> {
     let metadata = std::fs::metadata(path)?;
     #[cfg(unix)]
     {

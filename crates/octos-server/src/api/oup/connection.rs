@@ -150,6 +150,7 @@ pub(crate) struct WsConnection {
     /// forwarder task's lifetime, so the synchronous send helpers can tell
     /// whether an untagged ledger append will reach this connection.
     pub(super) live_forwarder_sessions: Arc<StdMutex<HashMap<SessionKey, ForwardedSession>>>,
+    pub(super) rule_previews: Arc<StdMutex<Vec<approval_rules::Ticket>>>,
     pub(super) search_cursors: Arc<StdMutex<session_history_search::Cursors>>,
     pub(super) mcp_text: Arc<mcp_text::Connection>,
     pub(super) server_runtime: Arc<ServerRuntime>,
@@ -176,6 +177,7 @@ impl WsConnection {
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
+            rule_previews: Arc::default(),
             search_cursors: Arc::default(),
             mcp_text: Arc::default(),
             server_runtime,
@@ -216,6 +218,7 @@ impl WsConnection {
             ingress_generation: None,
             _ingress_scope_lifetime: None,
             live_forwarder_sessions: Arc::default(),
+            rule_previews: Arc::default(),
             search_cursors: Arc::default(),
             mcp_text: Arc::default(),
             server_runtime,
