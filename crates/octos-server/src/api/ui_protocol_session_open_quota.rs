@@ -137,7 +137,7 @@ struct ForwardedSession {
 /// A live forwarder's entry in [`WsConnection::live_forwarder_sessions`],
 /// released when the forwarder task ends — including on abort, which drops
 /// the task's future.
-struct LiveForwarderRegistration {
+pub(crate) struct LiveForwarderRegistration {
     sessions: Arc<StdMutex<HashMap<SessionKey, ForwardedSession>>>,
     session_id: SessionKey,
 }

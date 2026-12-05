@@ -245,6 +245,9 @@ mod context_compaction;
 mod driver;
 #[path = "oup/rpc_autonomy.rs"]
 mod rpc_autonomy;
+#[path = "oup/rpc_history_append.rs"]
+mod rpc_history_append;
+
 #[path = "oup/rpc_history_content.rs"]
 mod rpc_history_content;
 #[path = "oup/rpc_peers.rs"]
@@ -376,6 +379,10 @@ mod peer_purge;
 #[cfg_attr(not(test), allow(dead_code))]
 #[path = "ui_protocol_test_support.rs"]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+#[path = "ui_protocol_append_ref_isolation_tests.rs"]
+mod append_ref_isolation_tests;
 
 #[cfg(test)]
 #[path = "ui_protocol_tests.rs"]
