@@ -3,7 +3,6 @@ use std::sync::atomic::AtomicBool;
 
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
-use octos_bus::ChannelManager;
 use tracing::warn;
 
 #[cfg(feature = "matrix")]

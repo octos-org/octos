@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use eyre::WrapErr;
 use octos_bus::ChannelManager;
-use octos_core::{InboundMessage, OutboundMessage};
+use octos_core::InboundMessage;
 use tracing::warn;
 
 const MAX_SCANNED_PDF_FALLBACK_BYTES: u64 = 25 * 1024 * 1024;
