@@ -494,7 +494,7 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
     if request.method == octos_ui_protocol::ui_protocol::methods::APPROVAL_RESPOND
         && request.params.get("rule_commit").is_some()
     {
-        match approval_rules::respond(ws, state, ledger, connection_profile_id, request).await {
+        match approval_rules::respond(ws, state, connection_profile_id, request).await {
             Ok(value) => {
                 let _ = send_rpc_result(ws, id, value);
             }

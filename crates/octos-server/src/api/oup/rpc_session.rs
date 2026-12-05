@@ -1916,7 +1916,9 @@ pub(super) async fn open_session_result_with_mode(
     let pending_approvals = approvals
         .pending_for_session(&params.session_id)
         .into_iter()
-        .filter(|approval| approval_in_store(ledger, approval))
+        .filter(|approval| {
+            PromptId::Approval(&approval.approval_id).in_store(ledger, &approval.session_id)
+        })
         .filter(|approval| {
             let event = UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(
                 approval.clone(),
@@ -1948,7 +1950,9 @@ pub(super) async fn open_session_result_with_mode(
     let pending_questions = questions
         .pending_for_session(&params.session_id)
         .into_iter()
-        .filter(|question| question_in_store(ledger, question))
+        .filter(|question| {
+            PromptId::Question(&question.question_id).in_store(ledger, &question.session_id)
+        })
         .filter(|question| {
             let event = UiProtocolLedgerEvent::Notification(UiNotification::UserQuestionRequested(
                 question.clone(),

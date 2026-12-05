@@ -182,21 +182,68 @@ fn pending_in_store(
             .is_ok_and(|(events, _)| !events.is_empty())
 }
 
-fn approval_in_store(ledger: &UiProtocolLedger, prompt: &ApprovalRequestedEvent) -> bool {
-    pending_in_store(ledger, &prompt.session_id, |event| {
-        matches!(event,
-        UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(row)) if row.approval_id == prompt.approval_id)
-    })
+#[derive(Clone, Copy)]
+enum PromptId<'a> {
+    Approval(&'a ApprovalId),
+    Question(&'a octos_ui_protocol::ui_protocol::QuestionId),
 }
 
-fn question_in_store(ledger: &UiProtocolLedger, prompt: &UserQuestionRequestedEvent) -> bool {
-    pending_in_store(ledger, &prompt.session_id, |event| {
-        matches!(event,
-        UiProtocolLedgerEvent::Notification(UiNotification::UserQuestionRequested(row)) if row.question_id == prompt.question_id)
-    })
+impl PromptId<'_> {
+    fn in_store(self, ledger: &UiProtocolLedger, wire: &SessionKey) -> bool {
+        pending_in_store(ledger, wire, |event| match (self, event) {
+            (
+                Self::Approval(id),
+                UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(row)),
+            ) => row.approval_id == *id,
+            (
+                Self::Question(id),
+                UiProtocolLedgerEvent::Notification(UiNotification::UserQuestionRequested(row)),
+            ) => row.question_id == *id,
+            _ => false,
+        })
+    }
 }
 
 impl WsConnection {
+    fn store_for_prompt_response(
+        &self,
+        state: &AppState,
+        profile: Option<&str>,
+        ledger: &UiProtocolLedger,
+        contracts: &UiProtocolContractStores,
+        command: &UiCommand,
+    ) -> Result<Option<OpenedStore>, RpcError> {
+        let (wire, prompt, owner) = match command {
+            UiCommand::ApprovalRespond(p) => (
+                &p.session_id,
+                PromptId::Approval(&p.approval_id),
+                contracts
+                    .approvals
+                    .pending_owner(&p.session_id, &p.approval_id),
+            ),
+            UiCommand::UserQuestionRespond(p) => (
+                &p.session_id,
+                PromptId::Question(&p.question_id),
+                contracts
+                    .user_questions
+                    .pending_owner(&p.session_id, &p.question_id),
+            ),
+            _ => return Ok(None),
+        };
+        // Spend approvals and late replies have their own handlers.
+        let Some(owner) = owner else { return Ok(None) };
+        if !self.server_owns_turns() {
+            return Ok(None);
+        }
+        let store = self.resolve_matching_store(state, profile, wire, None, Some(prompt))?;
+        let reconnect_needs_workspace =
+            owner != Some(self.connection_id.0) && ledger.storage_session_id(wire) != *wire;
+        if store.is_none() && (ledger.ambiguous(wire) || reconnect_needs_workspace) {
+            return Err(RpcError::unknown_session(wire.0.clone()));
+        }
+        Ok(store)
+    }
+
     fn resolve_open_store(
         &self,
         state: &AppState,
@@ -204,19 +251,36 @@ impl WsConnection {
         wire: &SessionKey,
         reference: Option<&str>,
     ) -> Result<Option<OpenedStore>, RpcError> {
-        let sessions = self
+        self.resolve_matching_store(state, profile, wire, reference, None)
+    }
+
+    fn resolve_matching_store(
+        &self,
+        state: &AppState,
+        profile: Option<&str>,
+        wire: &SessionKey,
+        reference: Option<&str>,
+        prompt: Option<PromptId<'_>>,
+    ) -> Result<Option<OpenedStore>, RpcError> {
+        // Check durable request membership outside the forwarder registry lock.
+        let candidates: Vec<_> = self
             .live_forwarder_sessions
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut matches = sessions.values().map(|entry| &entry.store).filter(|store| {
-            &store.wire_id == wire
-                && reference.is_none_or(|r| store.reference.as_deref() == Some(r))
-        });
-        let first = matches.next().cloned();
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|entry| &entry.store)
+            .filter(|s| {
+                &s.wire_id == wire && reference.is_none_or(|r| s.reference.as_deref() == Some(r))
+            })
+            .cloned()
+            .collect();
+        let mut matches = candidates
+            .into_iter()
+            .filter(|s| prompt.is_none_or(|id| id.in_store(&s.ledger, wire)));
+        let first = matches.next();
         if matches.next().is_some() {
             return Err(ambiguous_open_session());
         }
-        drop(sessions);
         if reference.is_some() && first.is_none() {
             return Err(RpcError::unknown_session(wire.0.clone()));
         }

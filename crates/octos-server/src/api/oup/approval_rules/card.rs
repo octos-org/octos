@@ -46,7 +46,6 @@ pub(in super::super::super) async fn request_card(
 pub(in super::super::super) async fn respond(
     ws: &WsConnection,
     state: &Arc<AppState>,
-    ledger: &UiProtocolLedger,
     profile: Option<&str>,
     request: &RpcRequest<Value>,
 ) -> Result<Value> {
@@ -150,11 +149,13 @@ pub(in super::super::super) async fn respond(
             .map(|context| context.tool_name.clone());
         saved = Some(receipt(&w, &c, &prepared.applied));
         if prepared.record.is_some() {
-            emit_rule_decision(ws, ledger, &event, name.as_deref(), prepared).map_err(|error| {
-                RpcError::internal_error(format!(
-                    "approval/decided durable append failed: {error:?}"
-                ))
-            })?;
+            emit_rule_decision(ws, &w.ledger, &event, name.as_deref(), prepared).map_err(
+                |error| {
+                    RpcError::internal_error(format!(
+                        "approval/decided durable append failed: {error:?}"
+                    ))
+                },
+            )?;
             audit = Some((event, name));
         } else {
             prepared.commit().map_err(storage)?;

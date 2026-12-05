@@ -687,7 +687,9 @@ async fn handle_session_hydrate(
         let mut events: Vec<_> = approvals
             .pending_for_session(&params.session_id)
             .into_iter()
-            .filter(|approval| approval_in_store(ledger, approval))
+            .filter(|approval| {
+                PromptId::Approval(&approval.approval_id).in_store(ledger, &approval.session_id)
+            })
             .filter(|approval| {
                 pending_approval_visible_to_connection(approvals, approval, ws.connection_id.0)
             })
@@ -715,7 +717,9 @@ async fn handle_session_hydrate(
             questions
                 .pending_for_session(&params.session_id)
                 .into_iter()
-                .filter(|question| question_in_store(ledger, question))
+                .filter(|question| {
+                    PromptId::Question(&question.question_id).in_store(ledger, &question.session_id)
+                })
                 .filter(|question| {
                     pending_question_visible_to_connection(questions, question, ws.connection_id.0)
                 })
