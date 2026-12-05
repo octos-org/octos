@@ -793,10 +793,6 @@ impl LlmProvider for LocalContextProbe {
         self.inner.supports_semantic_checkpoint_hints()
     }
 
-    fn api_style(&self) -> Option<crate::provider::ApiStyle> {
-        self.inner.api_style()
-    }
-
     fn export_metrics(&self) -> Option<serde_json::Value> {
         self.inner.export_metrics()
     }
