@@ -141,12 +141,18 @@ fn scrub_secret(mut s: String, secret: Option<&str>) -> String {
 /// so would double-apply on the C path and perturb `octos_last_error`'s
 /// byte-for-byte output.
 pub fn sanitize_error_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len().min(MAX_ERROR_LEN + 16));
-    for (i, word) in input.split_whitespace().enumerate() {
+    // Route through the canonical workspace secret redactor first (PEM keys,
+    // JWTs, URL credentials, query tokens, provider key prefixes) and map its
+    // marker to FFI's `<redacted>` placeholder before applying FFI's generic
+    // long-token backstop and length cap.
+    let canonical = octos_core::secret_redaction::redact_secrets_in_text(input)
+        .replace("[REDACTED]", "<redacted>");
+    let mut out = String::with_capacity(canonical.len().min(MAX_ERROR_LEN + 16));
+    for (i, word) in canonical.split_whitespace().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        if looks_secretish(word) {
+        if looks_long_opaque_token(word) {
             out.push_str("<redacted>");
         } else {
             out.push_str(word);
@@ -163,20 +169,14 @@ pub fn sanitize_error_text(input: &str) -> String {
     out
 }
 
-/// Heuristic: does this token look like an API key / bearer token?
-fn looks_secretish(word: &str) -> bool {
-    const PREFIXES: [&str; 8] = [
-        "sk-", "sk-ant", "AIza", "xoxb-", "xoxp-", "ghp_", "gho_", "pk-",
-    ];
-    // Strip surrounding quotes/punctuation before judging.
+/// Backstop heuristic for generic opaque API/bearer token runs not matched by
+/// named prefix rules in `octos_core::secret_redaction`.
+fn looks_long_opaque_token(word: &str) -> bool {
     let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
     if w.len() < 8 {
         return false;
     }
-    if PREFIXES
-        .iter()
-        .any(|p| w.len() > p.len() + 2 && w.starts_with(p))
-    {
+    if w.starts_with("pk-") && w.len() > 5 {
         return true;
     }
     // Long, token-shaped run containing a digit (base64/hex-ish secrets).

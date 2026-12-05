@@ -35,7 +35,7 @@ pub struct BwrapSandbox {
     /// UPCR-2026-034 `read_parent` (see `SandboxConfig::read_only_view`).
     pub(crate) read_only_view: Option<Box<super::SandboxReadOnlyView>>,
     /// UPCR-2026-R1EFC56A3 (see `SandboxConfig::hidden_folders`).
-    pub(crate) hidden_folders: Option<octos_core::HiddenFolders>,
+    pub(crate) hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// How the sandbox hides `hidden`: each existing folder inside a `bound`
@@ -46,7 +46,7 @@ pub struct BwrapSandbox {
 /// mount point cannot be renamed or removed, so the shell cannot move a
 /// hidden folder out from under the next command's mounts.
 fn hidden_mounts(
-    hidden: &octos_core::HiddenFolders,
+    hidden: &octos_runtime_support::HiddenFolders,
     cwd: &Path,
     view_root: Option<&Path>,
     cwd_writable: bool,
@@ -269,10 +269,43 @@ impl Sandbox for BwrapSandbox {
         }
 
         cmd.arg("--unshare-pid");
+        cmd.arg("--unshare-ipc");
+        cmd.arg("--unshare-uts");
+        cmd.arg("--new-session");
         cmd.arg("--die-with-parent");
         cmd.arg("--chdir").arg(&*cwd_str);
         cmd.arg("--").arg("sh").arg("-c").arg(shell_command);
 
         cmd
+    }
+}
+
+#[cfg(test)]
+mod t13_bwrap_tests {
+    use super::*;
+
+    #[test]
+    fn t13_bwrap_includes_new_session_and_ipc_uts_unshare() {
+        let temp = tempfile::tempdir().unwrap();
+        let sb = BwrapSandbox {
+            allow_network: false,
+            workspace_write: true,
+            deliverable_root: None,
+            repo_git_write: None,
+            read_only_view: None,
+            hidden_folders: None,
+        };
+        let args: Vec<String> = sb
+            .wrap_command("true", temp.path())
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for flag in ["--new-session", "--unshare-ipc", "--unshare-uts"] {
+            assert!(
+                args.iter().any(|a| a == flag),
+                "missing bwrap hardening flag {flag}: {args:?}"
+            );
+        }
     }
 }

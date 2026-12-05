@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use ignore::WalkBuilder;
-use octos_core::{PathClassification, SessionScope};
+use octos_runtime_support::{PathClassification, SessionScope};
 use regex::RegexBuilder;
 use serde::Deserialize;
 
@@ -307,7 +307,7 @@ fn run_grep(
 ) -> Result<(Vec<String>, usize)> {
     // Canonical form of the resolved search root. Used by the per-entry scope
     // guard to exempt the legitimately-rooted upload file (see below).
-    let canonical_search_root = octos_core::canonicalize_lossy(&search_root);
+    let canonical_search_root = octos_runtime_support::canonicalize_lossy(&search_root);
     // The exemption is for a search root that is itself outside the scope
     // (the resolved upload file). A search root inside the scope never
     // exempts an out-of-scope entry below it: a request context searching
@@ -399,7 +399,8 @@ fn run_grep(
                 scope.classify_canonical_path(path),
                 PathClassification::OutOfScope
             ) && !(search_root_out_of_scope
-                && octos_core::canonicalize_lossy(path).starts_with(&canonical_search_root))
+                && octos_runtime_support::canonicalize_lossy(path)
+                    .starts_with(&canonical_search_root))
             {
                 continue;
             }

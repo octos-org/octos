@@ -8,6 +8,7 @@ description = "Shared, product-agnostic diagnostics + update-planning for octos 
 
 [dependencies]
 octos-core = { workspace = true }
+octos-ui-protocol = { workspace = true }
 serde_json = { workspace = true }
 eyre = { workspace = true }
 # Stage 2: blocking GitHub Releases client. OPTIONAL — pulled in ONLY when the

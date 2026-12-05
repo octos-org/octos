@@ -244,7 +244,7 @@ impl DispatchResponse {
 pub struct SessionDispatchPermissions {
     pub effective: crate::EffectivePermissions,
     pub workspace: PathBuf,
-    pub scope: Option<Arc<octos_core::SessionScope>>,
+    pub scope: Option<Arc<octos_runtime_support::SessionScope>>,
     pub sandbox: crate::SandboxConfig,
     pub active_sandbox: Arc<dyn crate::Sandbox>,
     pub tools: super::ToolPermissions,

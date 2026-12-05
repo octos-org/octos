@@ -462,10 +462,15 @@ pub fn model_pricing(model_id: &str) -> Option<ModelPricing> {
         });
     }
 
-    // Kimi / Moonshot — NOTE: kimi-k3 MUST be checked before the generic
-    // kimi-k2/moonshot branch: the full provider key ("moonshot/kimi-k3")
-    // contains both substrings. K3 official rates: $3.00/M input (cache
-    // miss) / $15.00/M output.
+    // Kimi / Moonshot — NOTE: kimi-k3.1 MUST be checked before kimi-k3, and
+    // both before the generic kimi-k2/moonshot branch: the full provider key
+    // ("moonshot/kimi-k3.1-pro") contains all three substrings.
+    if m.contains("kimi-k3.1") {
+        return Some(ModelPricing {
+            input_per_million: 2.00,
+            output_per_million: 10.0,
+        });
+    }
     if m.contains("kimi-k3") {
         return Some(ModelPricing {
             input_per_million: 3.00,
@@ -486,6 +491,12 @@ pub fn model_pricing(model_id: &str) -> Option<ModelPricing> {
     }
 
     // MiniMax
+    if m.contains("minimax-m4") {
+        return Some(ModelPricing {
+            input_per_million: 0.80,
+            output_per_million: 3.10,
+        });
+    }
     if m.contains("minimax-m1") || m.contains("minimax-m2") {
         return Some(ModelPricing {
             input_per_million: 0.50,

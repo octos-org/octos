@@ -4,7 +4,7 @@
 use std::{future::pending, sync::Arc, time::Duration};
 
 use eyre::{Result, WrapErr, bail, ensure};
-use octos_core::ui_protocol::mcp_text::{Action, MAX_TEXT_BYTES};
+use octos_ui_protocol::ui_protocol::mcp_text::{Action, MAX_TEXT_BYTES};
 use rmcp::model::{CallToolResult, ClientRequest, ProtocolVersion};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};

@@ -20,7 +20,7 @@
 
 use async_trait::async_trait;
 use eyre::{Result, eyre};
-use octos_core::ui_protocol::{UserQuestion, UserQuestionOption};
+use octos_ui_protocol::ui_protocol::{UserQuestion, UserQuestionOption};
 use serde_json::{Value, json};
 
 use super::{

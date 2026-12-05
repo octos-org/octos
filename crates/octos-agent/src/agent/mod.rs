@@ -33,9 +33,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
-use octos_core::{AgentId, Message, SessionScope, TokenUsage};
+use octos_core::{AgentId, Message, TokenUsage};
 use octos_llm::{EmbeddingProvider, LlmProvider, ProviderMetadata};
 use octos_memory::EpisodeStore;
+use octos_runtime_support::SessionScope;
 
 pub use prompt_segments::PromptSegmentProvider;
 
@@ -1242,11 +1243,21 @@ impl Agent {
         self
     }
 
+    /// Returns the attached embedding provider, if any.
+    pub fn embedder(&self) -> Option<&Arc<dyn EmbeddingProvider>> {
+        self.embedder.as_ref()
+    }
+
     /// Attach the Recall/Knowledge index so saved episodes are mirrored
     /// into it (and memory prompt segments can rank bank pages).
     pub fn with_recall(mut self, recall: Arc<octos_memory::RecallStore>) -> Self {
         self.recall = Some(recall);
         self
+    }
+
+    /// Returns the attached Recall/Knowledge index, if any.
+    pub fn recall(&self) -> Option<&Arc<octos_memory::RecallStore>> {
+        self.recall.as_ref()
     }
 
     /// Set lifecycle hooks executor.
@@ -1520,6 +1531,9 @@ impl Agent {
     /// the request.
     ///
     pub fn with_workspace_root(mut self, cwd: PathBuf) -> Self {
+        if self.tools.workspace_root() == Some(cwd.as_path()) {
+            return self;
+        }
         if let Some(tools) = Arc::get_mut(&mut self.tools) {
             tools.set_workspace_root(cwd);
         } else {
@@ -1532,6 +1546,11 @@ impl Agent {
             self.tools = Arc::new(copy);
         }
         self
+    }
+
+    /// Returns the workspace root anchored on the agent's tool registry, if any.
+    pub fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.tools.workspace_root()
     }
 
     /// Get a snapshot of the current system prompt.
@@ -1590,5 +1609,92 @@ pub(crate) fn tool_message(tool_call_id: String, content: impl Into<String>) -> 
         role: octos_core::MessageRole::Tool,
         tool_call_id: Some(tool_call_id),
         ..Message::system(content)
+    }
+}
+
+#[cfg(test)]
+mod workspace_root_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use octos_core::Message;
+    use octos_llm::{ChatConfig, ChatResponse, LlmProvider, ToolSpec};
+
+    struct InertProvider;
+
+    #[async_trait]
+    impl LlmProvider for InertProvider {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            _config: &ChatConfig,
+        ) -> eyre::Result<ChatResponse> {
+            unreachable!("unit test does not call LLM")
+        }
+
+        fn model_id(&self) -> &str {
+            "inert"
+        }
+
+        fn provider_name(&self) -> &str {
+            "inert"
+        }
+    }
+
+    #[tokio::test]
+    async fn with_workspace_root_preserves_shared_registry_and_supervisor_when_cwd_matches() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_a = tmp.path().join("ws-a");
+        let dir_b = tmp.path().join("ws-b");
+        std::fs::create_dir_all(&dir_a).expect("mkdir a");
+        std::fs::create_dir_all(&dir_b).expect("mkdir b");
+
+        let memory = Arc::new(
+            EpisodeStore::open(&tmp.path().join("episodes.redb"))
+                .await
+                .expect("episode store"),
+        );
+        let mut registry = ToolRegistry::new();
+        registry.set_workspace_root(dir_a.clone());
+        registry.set_session_key("cli:shared-ws".to_string());
+        let supervisor = registry.supervisor();
+        let task_id = supervisor.register("audit", "call-1", Some("cli:shared-ws"));
+        let shared = Arc::new(registry);
+
+        // Hold a second Arc reference (mirroring turn_service.rs -> build_turn_agent).
+        let agent = Agent::new_shared(
+            AgentId::new("shared-ws-agent"),
+            Arc::new(InertProvider),
+            Arc::clone(&shared),
+            Arc::clone(&memory),
+        )
+        .with_workspace_root(dir_a.clone());
+
+        assert!(
+            Arc::ptr_eq(agent.tool_registry(), &shared),
+            "matching workspace_root must keep the shared ToolRegistry without snapshotting"
+        );
+        assert!(
+            Arc::ptr_eq(&agent.tool_registry().supervisor(), &supervisor),
+            "matching workspace_root must preserve the TaskSupervisor bound to SpawnTool"
+        );
+        assert!(
+            agent
+                .tool_registry()
+                .supervisor()
+                .get_task(&task_id)
+                .is_some()
+        );
+
+        // Passing a DIFFERENT cwd on a shared registry still re-anchors workspace_root.
+        let reanchored = Agent::new_shared(
+            AgentId::new("reanchored-ws-agent"),
+            Arc::new(InertProvider),
+            Arc::clone(&shared),
+            memory,
+        )
+        .with_workspace_root(dir_b.clone());
+        assert_eq!(reanchored.workspace_root(), Some(dir_b.as_path()));
+        assert_eq!(shared.workspace_root(), Some(dir_a.as_path()));
     }
 }

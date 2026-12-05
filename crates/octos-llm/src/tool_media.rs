@@ -13,15 +13,16 @@
 //! matching: a repeat of the same bytes points at the earlier copy instead of
 //! attaching it again, and a changed image is new bytes attached as new.
 //! Pixels leave only in bulk — when the images kept since the last drop would
-//! pass [`MAX_RETAINED_IMAGES`], or when compaction summarizes the rows — so a
-//! long task rebuilds its prefix once per drop, not once per image read.
+//! pass [`MAX_RETAINED_IMAGES`] or [`MAX_RETAINED_IMAGE_BYTES`], or when
+//! compaction summarizes the rows — so a long task rebuilds its prefix once
+//! per drop, not once per image read.
 //!
 //! This module is the one place that decides which rows render and what the
 //! notes say, so the four builders agree.
 use octos_core::{Message, MessageRole};
 
 use crate::vision;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Most distinct images one request keeps. When a new tool batch would pass
 /// it, every image before that batch is dropped together and the count starts
@@ -31,27 +32,47 @@ use std::collections::HashSet;
 /// one batch alone returns more.
 pub(crate) const MAX_RETAINED_IMAGES: usize = 20;
 
+/// Most raw image bytes one request keeps across retained tool batches.
+/// Base64 expands raw bytes by ~4/3 (12 MiB raw ≈ 16 MiB base64), staying
+/// safely under provider HTTP request-body caps (Gemini 20 MiB, Anthropic
+/// 32 MiB, DeepSeek/OpenAI gateways) with headroom for text and tool schemas.
+/// Uses the same bulk-drop rule as [`MAX_RETAINED_IMAGES`].
+pub(crate) const MAX_RETAINED_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+
 /// Start of the rows whose images may still render: the first row of the
-/// batch that last pushed the kept count past [`MAX_RETAINED_IMAGES`]. It
-/// moves only forward and only when a batch crosses the cap, so between drops
-/// every earlier row renders the same bytes.
+/// batch that last pushed the kept set past [`MAX_RETAINED_IMAGES`] or
+/// [`MAX_RETAINED_IMAGE_BYTES`]. It moves only forward and only when a batch
+/// crosses a cap, so between drops every earlier row renders the same bytes.
 fn image_floor(messages: &[Message]) -> usize {
     fn close(
         start: usize,
-        batch: &mut HashSet<String>,
+        batch: &mut HashMap<String, u64>,
         floor: &mut usize,
-        kept: &mut HashSet<String>,
+        kept: &mut HashMap<String, u64>,
     ) {
-        let new = batch.iter().filter(|id| !kept.contains(*id)).count();
-        if new > 0 && kept.len() + new > MAX_RETAINED_IMAGES {
+        let mut new_count = 0usize;
+        let mut new_bytes = 0u64;
+        for (id, size) in batch.iter() {
+            if !kept.contains_key(id) {
+                new_count += 1;
+                new_bytes = new_bytes.saturating_add(*size);
+            }
+        }
+        let kept_bytes = kept.values().copied().fold(0u64, u64::saturating_add);
+        if new_count > 0
+            && (kept.len() + new_count > MAX_RETAINED_IMAGES
+                || kept_bytes.saturating_add(new_bytes) > MAX_RETAINED_IMAGE_BYTES)
+        {
             *floor = start;
             *kept = std::mem::take(batch);
         } else {
-            kept.extend(batch.drain());
+            for (id, size) in batch.drain() {
+                kept.entry(id).or_insert(size);
+            }
         }
     }
     let (mut floor, mut batch_start) = (0, 0);
-    let (mut kept, mut batch) = (HashSet::new(), HashSet::new());
+    let (mut kept, mut batch) = (HashMap::new(), HashMap::new());
     for (i, message) in messages.iter().enumerate() {
         if message.role == MessageRole::Assistant
             && message.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
@@ -60,11 +81,27 @@ fn image_floor(messages: &[Message]) -> usize {
             batch_start = i + 1;
         }
         if message.role == MessageRole::Tool {
-            batch.extend(image_ids(message));
+            for (id, size) in image_entries(message) {
+                batch
+                    .entry(id)
+                    .and_modify(|existing| *existing = (*existing).max(size))
+                    .or_insert(size);
+            }
         }
     }
     close(batch_start, &mut batch, &mut floor, &mut kept);
     floor
+}
+
+fn image_entries(message: &Message) -> impl Iterator<Item = (String, u64)> + '_ {
+    message
+        .media
+        .iter()
+        .filter(|p| vision::is_image(p))
+        .map(|p| {
+            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            (vision::image_identity(p), size)
+        })
 }
 
 fn image_ids(message: &Message) -> impl Iterator<Item = String> + '_ {
@@ -73,6 +110,17 @@ fn image_ids(message: &Message) -> impl Iterator<Item = String> + '_ {
         .iter()
         .filter(|p| vision::is_image(p))
         .map(|p| vision::image_identity(p))
+}
+
+/// Whether this transcript has at least one tool-returned image from an
+/// earlier batch that `retain_images = true` would currently inline.
+pub(crate) fn has_retained_historical_images(messages: &[Message]) -> bool {
+    let floor = image_floor(messages);
+    messages.iter().enumerate().skip(floor).any(|(i, message)| {
+        message.role == MessageRole::Tool
+            && !is_current(messages, i)
+            && message.media.iter().any(|p| vision::is_image(p))
+    })
 }
 
 fn names(paths: &[String]) -> String {
@@ -98,12 +146,17 @@ pub(crate) struct ToolMedia {
 impl ToolMedia {}
 
 /// Index of the assistant row whose tool calls the transcript's trailing
-/// tool rows answer: the last assistant row carrying tool calls. Tool rows
-/// after it are the batch the model is about to see for the first time.
+/// tool rows answer. A later user or non-calling assistant closes the batch;
+/// looking backwards for any historical call would resend its images on a
+/// resumed turn even with current-batch-only media explicitly selected.
 pub(crate) fn current_batch_start(messages: &[Message]) -> Option<usize> {
-    messages.iter().rposition(|m| {
-        m.role == MessageRole::Assistant && m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
-    })
+    let boundary = messages
+        .iter()
+        .rposition(|m| !matches!(m.role, MessageRole::Tool | MessageRole::System))?;
+    let message = &messages[boundary];
+    (message.role == MessageRole::Assistant
+        && message.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()))
+    .then_some(boundary)
 }
 
 /// Whether the tool row at `idx` belongs to the current batch.
@@ -284,4 +337,147 @@ pub(crate) fn estimate_media_tokens(paths: &[String]) -> u32 {
             }
         })
         .sum()
+}
+
+#[cfg(test)]
+mod batch_boundary_tests {
+    use super::*;
+
+    fn push_image_batch(messages: &mut Vec<Message>, paths: &[&str]) {
+        let mut assistant = Message::assistant("inspect");
+        assistant.tool_calls = Some(vec![octos_core::ToolCall {
+            id: format!("call_{}", messages.len()),
+            name: "view_image".into(),
+            arguments: serde_json::json!({}),
+            metadata: None,
+        }]);
+        messages.push(assistant);
+        let mut tool = Message::tool_with_thread(
+            "ok",
+            format!("call_{}", messages.len() - 1),
+            octos_core::ThreadId("t1".into()),
+        );
+        tool.media = paths.iter().map(|p| (*p).to_string()).collect();
+        messages.push(tool);
+    }
+
+    #[test]
+    fn current_batch_only_does_not_resend_images_after_a_user_resume() {
+        let mut messages = vec![];
+        push_image_batch(&mut messages, &["source.png", "current.png"]);
+        assert_eq!(
+            for_tool_row_with_image_history(&messages, 1, false, true, false).images,
+            ["source.png", "current.png"]
+        );
+        messages.push(Message::user("Continue from the recorded findings."));
+        let shown = for_tool_row_with_image_history(&messages, 1, false, true, false);
+        assert!(shown.images.is_empty());
+        assert!(shown.note.is_some());
+        // The default retained-image mode keeps images in place for prefix caching.
+        assert_eq!(
+            for_tool_row_with_image_history(&messages, 1, false, true, true).images,
+            ["source.png", "current.png"]
+        );
+    }
+
+    #[test]
+    fn completed_assistant_closes_current_batch_but_system_note_does_not() {
+        let mut messages = vec![];
+        push_image_batch(&mut messages, &["source.png", "current.png"]);
+        let mut note = Message::assistant("Runtime guidance.");
+        note.role = MessageRole::System;
+        messages.push(note);
+        assert_eq!(
+            for_tool_row_with_image_history(&messages, 1, false, true, false)
+                .images
+                .len(),
+            2
+        );
+        messages.push(Message::assistant("Recorded the observations."));
+        assert!(
+            for_tool_row_with_image_history(&messages, 1, false, true, false)
+                .images
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn retained_images_bulk_drop_when_raw_bytes_exceed_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let make_png = |name: &str, bytes: usize| -> String {
+            let path = dir.path().join(name);
+            let mut data = vec![0u8; bytes];
+            data[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            std::fs::write(&path, &data).expect("write png");
+            path.to_string_lossy().into_owned()
+        };
+        let five_mib = 5 * 1024 * 1024;
+        let a = make_png("a.png", five_mib);
+        let b = make_png("b.png", five_mib);
+        let c = make_png("c.png", five_mib);
+        let d = make_png("d.png", five_mib);
+
+        let mut messages = vec![];
+        // Batch 1 (5 MiB) + Batch 2 (5 MiB) = 10 MiB <= 12 MiB: both stay retained.
+        push_image_batch(&mut messages, &[&a]);
+        let b1_tool = messages.len() - 1;
+        assert!(!has_retained_historical_images(&messages));
+
+        push_image_batch(&mut messages, &[&b]);
+        let b2_tool = messages.len() - 1;
+        assert_eq!(
+            for_tool_row(&messages, b1_tool, false, true).images,
+            [a.clone()]
+        );
+        assert_eq!(
+            for_tool_row(&messages, b2_tool, false, true).images,
+            [b.clone()]
+        );
+        assert!(has_retained_historical_images(&messages));
+
+        // Re-reading an already-kept image must not double-count bytes or trigger a drop.
+        push_image_batch(&mut messages, &[&a]);
+        let b2_repeat = messages.len() - 1;
+        assert_eq!(
+            for_tool_row(&messages, b1_tool, false, true).images,
+            [a.clone()]
+        );
+        assert_eq!(
+            for_tool_row(&messages, b2_tool, false, true).images,
+            [b.clone()]
+        );
+        assert!(
+            for_tool_row(&messages, b2_repeat, false, true)
+                .images
+                .is_empty()
+        );
+
+        // Batch 3 adds 5 MiB (total 15 MiB > 12 MiB with only 3 distinct images):
+        // earlier batches drop together while the new batch stays attached.
+        push_image_batch(&mut messages, &[&c]);
+        let b3_tool = messages.len() - 1;
+        assert!(
+            for_tool_row(&messages, b1_tool, false, true)
+                .images
+                .is_empty()
+        );
+        assert!(for_tool_row(&messages, b1_tool, false, true).note.is_some());
+        assert!(
+            for_tool_row(&messages, b2_tool, false, true)
+                .images
+                .is_empty()
+        );
+        assert_eq!(
+            for_tool_row(&messages, b3_tool, false, true).images,
+            [c.clone()]
+        );
+        assert!(!has_retained_historical_images(&messages));
+
+        // Batch 4 adds another 5 MiB (c + d = 10 MiB <= 12 MiB): both stay retained.
+        push_image_batch(&mut messages, &[&d]);
+        let b4_tool = messages.len() - 1;
+        assert_eq!(for_tool_row(&messages, b3_tool, false, true).images, [c]);
+        assert_eq!(for_tool_row(&messages, b4_tool, false, true).images, [d]);
+        assert!(has_retained_historical_images(&messages));
+    }
 }

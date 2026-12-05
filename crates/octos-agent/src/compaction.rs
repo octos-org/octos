@@ -1135,9 +1135,9 @@ fn render_plan_checklist(args: &serde_json::Value) -> Option<String> {
         }
         octos_core::truncate_utf8(&mut title, PLAN_TITLE_MAX_BYTES, "…");
         let marker = match item.status {
-            octos_core::ui_protocol::PlanItemStatus::Completed => "[x]",
-            octos_core::ui_protocol::PlanItemStatus::InProgress => "[>]",
-            octos_core::ui_protocol::PlanItemStatus::Pending => "[ ]",
+            octos_ui_protocol::ui_protocol::PlanItemStatus::Completed => "[x]",
+            octos_ui_protocol::ui_protocol::PlanItemStatus::InProgress => "[>]",
+            octos_ui_protocol::ui_protocol::PlanItemStatus::Pending => "[ ]",
         };
         body.push_str("- ");
         body.push_str(marker);

@@ -227,19 +227,39 @@ async fn run_reindex(dry_run: bool, data_dir: Option<PathBuf>) -> Result<()> {
         );
     };
     let dimension = embedder.dimension();
+    let provenance =
+        crate::runtime::profile::episode_embedding_provenance(&config, Some(embedder.as_ref()));
 
     // Strict open: this needs the writer lock. `octos serve` holds it in the
     // normal fleet, so say that plainly instead of surfacing redb's
     // "Database already open" — the operator's next action is to stop serve.
-    let store = octos_memory::EpisodeStore::open_with_dimension(&data_dir, dimension)
-        .await
-        .wrap_err_with(|| {
-            format!(
-                "failed to open the episode store at {} — if `octos serve` (or a gateway) is \
-                 running it holds the writer lock; stop it and retry",
-                data_dir.display()
-            )
-        })?;
+    let store = match provenance.clone() {
+        Some(prov) => octos_memory::EpisodeStore::open_with_provenance(&data_dir, prov).await,
+        None => octos_memory::EpisodeStore::open_with_dimension(&data_dir, dimension).await,
+    }
+    .wrap_err_with(|| {
+        format!(
+            "failed to open the episode store at {} — if `octos serve` (or a gateway) is \
+             running it holds the writer lock; stop it and retry",
+            data_dir.display()
+        )
+    })?;
+
+    if let (Some(prov), Some(mismatch)) = (provenance, store.provenance_mismatch()) {
+        println!(
+            "  {}  embedding provenance changed ({}/{} dim {} -> {}/{} dim {})",
+            "mismatch".yellow(),
+            mismatch.stored.provider,
+            mismatch.stored.model,
+            mismatch.stored.dimension,
+            mismatch.active.provider,
+            mismatch.active.model,
+            mismatch.active.dimension,
+        );
+        if !dry_run {
+            store.reset_embedding_provenance(prov).await?;
+        }
+    }
 
     let before = store.vector_coverage();
     let pending = store.episodes_needing_vectors().await?;
@@ -699,12 +719,16 @@ async fn run_refresh(data_dir: Option<PathBuf>) -> Result<()> {
         "octos memory refresh".cyan().bold(),
         provider.model_id()
     );
-    let report = crate::memory_refresh::run_once(
+    let report = crate::memory_refresh::run_once_with_filter(
         &data_dir,
         &memory_store,
         provider.as_ref(),
         consolidate_provider,
         &knobs,
+        Some(Arc::new(|peers_root, key| {
+            crate::peers::app_binding::resolve_session_app_binding(peers_root, key)
+                .is_bound_or_refused()
+        })),
     )
     .await?;
     println!(

@@ -1,6 +1,6 @@
 //! Generic, product-agnostic local checks: terminal environment, config/data
 //! directory writability, and the protocol-skew **adapter** over the pure
-//! `octos_core::ui_protocol` comparator.
+//! `octos_ui_protocol::ui_protocol` comparator.
 //!
 //! No network here (Stage 1). The terminal checks are ported from octoscode's
 //! `doctor.rs`; the writability checks take their directories as parameters so
@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ProtocolCompat, UI_PROTOCOL_SCHEMA_VERSION, UI_PROTOCOL_V1, UiProtocolCapabilities,
     compare_protocol,
 };

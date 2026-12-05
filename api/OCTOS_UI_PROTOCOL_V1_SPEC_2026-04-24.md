@@ -704,6 +704,10 @@ Runtime, auth, profile, and onboarding inspection (server-handled
 - `config/capabilities/list` (accepted `UPCR-2026-017`)
 - `client_hello` (accepted `UPCR-2026-016`)
 - `profile/local/create` (accepted `UPCR-2026-018`)
+- `profile/list`, `profile/set_default`, `profile/delete` (gate
+  `profile.manage.v1`; server-owned profile listing, default pointer
+  selection, and non-`_main` profile deletion with live runtime invalidation,
+  replacing direct client mutations of `~/.octos/profiles/*`)
 - `server/shutdown` (accepted `UPCR-2026-032`; stops the serving process
   through the same graceful path as SIGINT; advertised and callable only on a
   local `--solo` HTTP serve, never to session-scoped connections, otherwise
@@ -1993,6 +1997,33 @@ Clients must use that method list to enable or disable slash commands.
   `cron/*`, and `smart_home/*` from `supported_methods` and list them under
   `unsupported` with a reason; direct calls to those methods still return the
   typed `auth_unavailable` error with code `-32120`
+
+`profile/list`, `profile/set_default`, `profile/delete`:
+
+- server-owned profile management RPCs (gated by `profile.manage.v1`; never
+  exposed to session-ingress connections)
+- `profile/list`: lists accessible profiles from `ProfileStore` along with
+  `default_profile_id` (`include_sub_accounts` optional, default `false`).
+  Host-scoped or non-admin profile-bound connections see only their own
+  authorized profile scope
+- `profile/set_default`: requires local solo mode or admin identity; validates
+  that `profile_id` exists and persists it as the machine's global default
+- `profile/delete`: requires local solo mode or admin identity; refuses
+  deleting `_main` or a host-scoped profile; deletes the profile from
+  `ProfileStore`, invalidates cached `ProfileRuntime` and `SessionRuntime`
+  entries immediately, and clears the default pointer if it pointed to the
+  deleted profile
+
+`peer/updated` (gate `peer.autonomous.v1`):
+
+- durable server-to-client passive lifecycle notification emitted when the
+  server opens and runs a staged peer session autonomously via
+  `SessionRuntimeCache` (`status`: `staged`, `started`, `completed`, `failed`,
+  `closed`), routed on the originating `session_id` while carrying the peer's
+  `peer_session_id`, `topic`, `slug`, `profile_id`, and optional `turn_id`
+- `peer/staged` continues to be emitted for legacy client compatibility with
+  optional `server_autonomous: true` so autonomous-aware clients avoid sending
+  duplicate `session/open` + `turn/start` requests
 
 `profile/local/create`:
 

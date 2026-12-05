@@ -5643,6 +5643,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oasp-sdk"
+version = "0.1.0"
+source = "git+https://github.com/OminiX-ai/oasp-sdk-rs.git?tag=v0.1.0#9324d8340cffd0cc1b971487db69647e9bb674dd"
+dependencies = [
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "oauth2"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5751,6 +5766,8 @@ dependencies = [
  "octos-memory",
  "octos-plugin",
  "octos-research",
+ "octos-runtime-support",
+ "octos-ui-protocol",
  "pdf-extract",
  "portable-pty",
  "redb",
@@ -5780,6 +5797,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "url",
+ "uuid",
  "walkdir",
  "webbrowser",
  "which 7.0.3",
@@ -5809,6 +5827,8 @@ dependencies = [
  "mailparse",
  "metrics",
  "octos-core",
+ "octos-runtime-support",
+ "octos-ui-protocol",
  "reqwest 0.12.28",
  "rustix",
  "rustls",
@@ -5870,8 +5890,11 @@ dependencies = [
  "octos-llm",
  "octos-memory",
  "octos-plugin",
+ "octos-runtime-support",
+ "octos-server",
  "octos-services",
  "octos-store",
+ "octos-ui-protocol",
  "octos-workflows",
  "office",
  "open",
@@ -5915,9 +5938,7 @@ dependencies = [
 name = "octos-core"
 version = "2.1.0"
 dependencies = [
- "base64 0.22.1",
  "chrono",
- "eyre",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5932,6 +5953,7 @@ version = "2.1.0"
 dependencies = [
  "eyre",
  "octos-core",
+ "octos-ui-protocol",
  "reqwest 0.12.28",
  "serde_json",
 ]
@@ -5996,6 +6018,7 @@ dependencies = [
  "octos-fleet",
  "octos-llm",
  "octos-memory",
+ "octos-runtime-support",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -6016,6 +6039,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "metrics",
+ "oasp-sdk",
  "octos-core",
  "redb",
  "reqwest 0.12.28",
@@ -6038,8 +6062,10 @@ dependencies = [
  "fs2",
  "hnsw_rs",
  "octos-core",
+ "octos-llm",
  "redb",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6115,6 +6141,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "octos-runtime-support"
+version = "2.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "eyre",
+ "octos-core",
+ "serde",
+ "serde_json",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "octos-sandbox"
 version = "0.1.0"
 dependencies = [
@@ -6129,25 +6168,114 @@ dependencies = [
 ]
 
 [[package]]
+name = "octos-server"
+version = "2.1.0"
+dependencies = [
+ "argon2",
+ "async-imap",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "cap-primitives",
+ "chacha20poly1305",
+ "chrono",
+ "chrono-tz",
+ "colored 2.2.0",
+ "dirs",
+ "dunce",
+ "eyre",
+ "flate2",
+ "fs2",
+ "futures",
+ "getrandom 0.2.17",
+ "hmac 0.12.1",
+ "hyper-util",
+ "iana-time-zone",
+ "image",
+ "lettre",
+ "libc",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "oauth2",
+ "octos-agent",
+ "octos-bus",
+ "octos-core",
+ "octos-diagnostics",
+ "octos-embed-llama",
+ "octos-fleet",
+ "octos-fleet-worker",
+ "octos-llm",
+ "octos-memory",
+ "octos-plugin",
+ "octos-runtime-support",
+ "octos-sandbox",
+ "octos-services",
+ "octos-store",
+ "octos-ui-protocol",
+ "octos-workflows",
+ "office",
+ "open",
+ "percent-encoding",
+ "qrcode",
+ "quick-xml 0.37.5",
+ "rand 0.8.8",
+ "regex",
+ "reqwest 0.12.28",
+ "rmcp",
+ "rusqlite",
+ "rustix",
+ "rustls",
+ "rustls-native-certs",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2 0.10.9",
+ "subtle",
+ "sysinfo",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.26.2",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "octos-services"
 version = "2.1.0"
 dependencies = [
  "async-trait",
+ "cap-primitives",
  "chrono",
+ "colored 2.2.0",
  "dirs",
  "eyre",
  "flate2",
+ "fs2",
  "futures",
  "octos-agent",
  "octos-bus",
  "octos-core",
  "octos-llm",
  "octos-memory",
+ "octos-plugin",
+ "octos-runtime-support",
  "octos-store",
+ "regex",
  "reqwest 0.12.28",
  "rustix",
  "serde",
  "serde_json",
+ "serde_norway",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -6156,6 +6284,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wiremock",
+ "zip",
 ]
 
 [[package]]
@@ -6169,6 +6298,7 @@ dependencies = [
  "fs2",
  "getrandom 0.2.17",
  "octos-core",
+ "octos-ui-protocol",
  "redb",
  "rusqlite",
  "serde",
@@ -6176,6 +6306,17 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "octos-ui-protocol"
+version = "2.1.0"
+dependencies = [
+ "chrono",
+ "octos-core",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 
@@ -6209,11 +6350,18 @@ dependencies = [
 name = "office"
 version = "1.0.0"
 dependencies = [
+ "chrono",
+ "colored 2.2.0",
+ "dirs",
  "eyre",
  "image",
+ "octos-core",
+ "octos-runtime-support",
  "quick-xml 0.37.5",
+ "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "zip",
 ]
 

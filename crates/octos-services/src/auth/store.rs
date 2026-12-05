@@ -139,8 +139,13 @@ impl AuthStore {
         self.data.credentials.iter().map(|(k, v)| (k.as_str(), v))
     }
 
-    /// Save to disk with restrictive permissions.
+    /// Save to disk atomically with restrictive (`0600`) permissions set at creation time.
     fn save(&self) -> Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         let dir = self
             .path
             .parent()
@@ -148,26 +153,73 @@ impl AuthStore {
         std::fs::create_dir_all(dir)?;
 
         let json = serde_json::to_string_pretty(&self.data)?;
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("auth.json");
+        let tmp_path = dir.join(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
 
-        // Create file with 0600 permissions atomically (no race window)
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&self.path)?;
+        let write_result = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
             file.write_all(json.as_bytes())?;
-        }
+            file.sync_all()?;
+            Ok(())
+        })();
 
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&self.path, &json)?;
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_save_auth_store_atomically_with_0600_mode() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json");
+        let mut store = AuthStore::at(tmp.path()).expect("open");
+        store
+            .set(
+                "openai",
+                AuthCredential {
+                    access_token: "sk-test-t06".into(),
+                    refresh_token: None,
+                    expires_at: None,
+                    provider: "openai".into(),
+                    auth_method: "paste_token".into(),
+                },
+            )
+            .expect("set");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let reloaded = AuthStore::at(tmp.path()).expect("reload");
+        assert!(reloaded.get("openai").is_some());
     }
 }

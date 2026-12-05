@@ -6,7 +6,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use octos_core::{Message, MessageRole, ui_protocol::SessionForkOrigin};
+use octos_core::{Message, MessageRole};
+use octos_ui_protocol::ui_protocol::SessionForkOrigin;
 
 use super::{
     SessionManager, StoredForkOrigin, assemble_session_messages, content_display_text,

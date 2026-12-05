@@ -164,7 +164,7 @@ fn canonical_paths(workspace: &Path, paths: &[String]) -> Result<Vec<PathBuf>, C
                 }
             }
         }
-        let path = octos_core::canonicalize_lossy(&joined);
+        let path = octos_runtime_support::canonicalize_lossy(&joined);
         if path == root || !path.starts_with(&root) {
             return Err(ClaimError::invalid(
                 "Claim must name an output below the workspace, not its root or an outside symlink target",

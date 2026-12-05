@@ -1997,35 +1997,49 @@ fn input_arg(input_args: Option<&serde_json::Value>, key: &str) -> Option<String
     }
 }
 
+/// Maximum response body size read by [`probe_http`] (256 KiB).
+const MAX_HTTP_PROBE_BODY_BYTES: usize = 256 * 1024;
+
 /// Perform an HTTP GET probe and assert the response shape.
+///
+/// Validates the URL through `octos_research::net::pinned_client` (http/https
+/// only, SSRF private/metadata/Teredo/NAT64 blocking, DNS pinning, no proxy,
+/// no redirects) and caps response body reads to [`MAX_HTTP_PROBE_BODY_BYTES`].
 async fn probe_http(
     url: &str,
     timeout_ms: u64,
     expected_status: u16,
     expected_contains: Option<&str>,
 ) -> Result<String, HttpProbeFailure> {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms))
-        .build()
-    {
-        Ok(client) => client,
-        Err(err) => {
-            return Err(HttpProbeFailure::Error(format!(
-                "build http client failed: {err}"
-            )));
-        }
+    let budget = Duration::from_millis(timeout_ms);
+    let fut = async {
+        let client = match octos_research::net::pinned_client(url, budget).await {
+            Ok(client) => client,
+            Err(err) => {
+                return Err(HttpProbeFailure::Error(format!(
+                    "http probe blocked or invalid for {url}: {err}"
+                )));
+            }
+        };
+        let response = match client.get(url).send().await {
+            Ok(response) => response,
+            Err(err) if err.is_timeout() => return Err(HttpProbeFailure::Timeout),
+            Err(err) => {
+                return Err(HttpProbeFailure::Error(format!(
+                    "http probe request failed for {url}: {err}"
+                )));
+            }
+        };
+        let actual = response.status().as_u16();
+        let body = octos_research::net::read_capped(response, MAX_HTTP_PROBE_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        Ok((actual, body))
     };
-    let response = match client.get(url).send().await {
-        Ok(response) => response,
-        Err(err) if err.is_timeout() => return Err(HttpProbeFailure::Timeout),
-        Err(err) => {
-            return Err(HttpProbeFailure::Error(format!(
-                "http probe request failed for {url}: {err}"
-            )));
-        }
+    let (actual, body) = match tokio::time::timeout(budget, fut).await {
+        Ok(res) => res?,
+        Err(_) => return Err(HttpProbeFailure::Timeout),
     };
-    let actual = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
     if actual != expected_status {
         let preview = preview_body(&body);
         return Err(HttpProbeFailure::Fail(format!(
@@ -2047,6 +2061,37 @@ async fn probe_http(
             None => String::new(),
         }
     ))
+}
+
+#[cfg(test)]
+mod t13_validator_ssrf_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn t13_probe_http_blocks_ssrf_targets() {
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:9/",
+            "http://[::1]:9/",
+            "file:///etc/passwd",
+        ] {
+            let err = probe_http(url, 1000, 200, None)
+                .await
+                .expect_err(&format!("SSRF target must be blocked: {url}"));
+            match err {
+                HttpProbeFailure::Error(msg) => assert!(
+                    msg.contains("blocked") || msg.contains("invalid"),
+                    "expected SSRF block error for {url}, got: {msg}"
+                ),
+                HttpProbeFailure::Fail(msg) => {
+                    panic!("expected HttpProbeFailure::Error for {url}, got Fail({msg})")
+                }
+                HttpProbeFailure::Timeout => {
+                    panic!("expected HttpProbeFailure::Error for {url}, got Timeout")
+                }
+            }
+        }
+    }
 }
 
 fn preview_body(body: &str) -> String {

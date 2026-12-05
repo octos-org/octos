@@ -31,7 +31,7 @@ pub struct SendFileTool {
     base_dir_only: Option<PathBuf>,
     /// Folders nothing is delivered from, wherever else they lie (e.g. the
     /// chat folders, for any session that is not a chat).
-    hidden: octos_core::HiddenFolders,
+    hidden: octos_runtime_support::HiddenFolders,
     /// Only the gateway API consumer rejects messages without a turn thread.
     /// Serve's API consumers retain their existing thread-optional behavior.
     require_turn_scope: bool,
@@ -131,7 +131,7 @@ impl SendFileTool {
     /// Deliver nothing from the folders of `hidden`, as they are when a file
     /// is sent, even where `base_dir` or an extra allowed directory holds
     /// them.
-    pub fn with_hidden_folders(mut self, hidden: octos_core::HiddenFolders) -> Self {
+    pub fn with_hidden_folders(mut self, hidden: octos_runtime_support::HiddenFolders) -> Self {
         self.hidden = hidden;
         self
     }
@@ -260,6 +260,30 @@ impl Tool for SendFileTool {
     }
 
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
+        let ctx = super::TOOL_CTX
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| super::ToolContext::zero());
+        self.execute_inner(&ctx, args).await
+    }
+
+    async fn execute_with_context(
+        &self,
+        ctx: &super::ToolContext,
+        args: &serde_json::Value,
+    ) -> Result<ToolResult> {
+        let thread_id = ctx.reporter.thread_id().map(str::to_string);
+        SEND_FILE_THREAD_ID
+            .scope(thread_id, self.execute_inner(ctx, args))
+            .await
+    }
+}
+
+impl SendFileTool {
+    async fn execute_inner(
+        &self,
+        ctx: &super::ToolContext,
+        args: &serde_json::Value,
+    ) -> Result<ToolResult> {
         let input: Input =
             serde_json::from_value(args.clone()).wrap_err("invalid send_file tool input")?;
 
@@ -287,7 +311,7 @@ impl Tool for SendFileTool {
                 // hint. Subsequent extras still get covered by the
                 // legacy allowlist below.
                 let profile_hint = self.extra_allowed_dirs.first().map(PathBuf::as_path);
-                match octos_core::file_handle::resolve_tool_path(
+                match octos_runtime_support::file_handle::resolve_tool_path(
                     base_dir,
                     profile_hint,
                     &input.file_path,
@@ -331,8 +355,9 @@ impl Tool for SendFileTool {
                     "Error: the workspace folder is no longer available",
                 ));
             }
-            let upload_root = std::fs::canonicalize(octos_core::file_handle::temp_upload_root())
-                .unwrap_or_else(|_| octos_core::file_handle::temp_upload_root());
+            let upload_root =
+                std::fs::canonicalize(octos_runtime_support::file_handle::temp_upload_root())
+                    .unwrap_or_else(|_| octos_runtime_support::file_handle::temp_upload_root());
             let extra_canonical: Vec<PathBuf> = self
                 .extra_allowed_dirs
                 .iter()
@@ -344,10 +369,26 @@ impl Tool for SendFileTool {
                         canonical_path
                             .starts_with(std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
                     });
+                    let multi_tenant = ctx
+                        .session_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.tenant_id().is_some());
+                    let is_turn_attachment = ctx
+                        .attachment_paths
+                        .iter()
+                        .chain(ctx.file_attachment_paths.iter())
+                        .chain(ctx.audio_attachment_paths.iter())
+                        .any(|att| {
+                            std::fs::canonicalize(att)
+                                .ok()
+                                .is_some_and(|canon| canon == canonical_path)
+                        });
+                    let upload_allowed = canonical_path.starts_with(&upload_root)
+                        && (!multi_tenant || is_turn_attachment);
                     let allowed = !hidden
                         && (canonical_path.starts_with(&canonical_base)
                             || (self.base_dir_only.is_none()
-                                && (canonical_path.starts_with(&upload_root)
+                                && (upload_allowed
                                     || extra_canonical
                                         .iter()
                                         .any(|d| canonical_path.starts_with(d)))));
@@ -425,17 +466,18 @@ impl Tool for SendFileTool {
             return Ok(ToolResult::fail("Error: No target channel/chat specified."));
         }
 
-        if channel == "api" && explicit_chat_id.is_some() {
-            let bound_chat_id = self
-                .default_chat_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if chat_id != bound_chat_id {
-                return Ok(ToolResult::fail(format!(
-                    "Error: send_file chat_id must match the current API turn ({bound_chat_id})"
-                )));
-            }
+        let bound_chat_id = self
+            .default_chat_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ref requested_chat) = explicit_chat_id
+            && !bound_chat_id.is_empty()
+            && *requested_chat != bound_chat_id
+        {
+            return Ok(ToolResult::fail(format!(
+                "Error: send_file chat_id must match the current conversation ({bound_chat_id}), not {requested_chat}"
+            )));
         }
 
         // T-0247 P2: model-supplied routing must not redirect the attachment
@@ -564,15 +606,84 @@ impl Tool for SendFileTool {
         }
         Ok(ToolResult::ok(output))
     }
+}
 
-    async fn execute_with_context(
-        &self,
-        ctx: &super::ToolContext,
-        args: &serde_json::Value,
-    ) -> Result<ToolResult> {
-        let thread_id = ctx.reporter.thread_id().map(str::to_string);
-        SEND_FILE_THREAD_ID
-            .scope(thread_id, self.execute(args))
+#[cfg(test)]
+mod t07_send_file_security_tests {
+    use super::*;
+    use octos_runtime_support::SessionScope;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn should_reject_chat_id_override_on_non_api_channels() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("report.txt");
+        std::fs::write(&file, "hello").expect("write");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let tool =
+            SendFileTool::with_context(tx, "telegram", "chat-owner").with_base_dir(tmp.path());
+
+        let res = tool
+            .execute_with_context(
+                &super::super::ToolContext::zero(),
+                &json!({
+                    "file_path": "report.txt",
+                    "channel": "telegram",
+                    "chat_id": "chat-victim"
+                }),
+            )
             .await
+            .expect("result");
+        assert!(
+            !res.success,
+            "send_file must reject cross-chat_id override on non-api channels: {}",
+            res.output
+        );
+        assert!(rx.try_recv().is_err(), "no message should be sent");
+    }
+
+    #[tokio::test]
+    async fn should_reject_unattached_global_upload_in_multi_tenant_scope() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let scope = SessionScope::multi_tenant(
+            tmp.path().to_path_buf(),
+            "tenant-a".to_string(),
+            "sess-a".to_string(),
+            Vec::new(),
+        )
+        .expect("scope");
+        std::fs::create_dir_all(scope.workspace()).expect("mkdir ws");
+
+        let upload_dir = octos_runtime_support::file_handle::temp_upload_root();
+        std::fs::create_dir_all(&upload_dir).expect("mkdir upload root");
+        let other_tenant_file =
+            upload_dir.join(format!("t07-other-tenant-{}.txt", std::process::id()));
+        std::fs::write(&other_tenant_file, "OTHER_TENANT_SECRET").expect("write upload");
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let tool =
+            SendFileTool::with_context(tx, "telegram", "chat-a").with_base_dir(scope.workspace());
+        let ctx = super::super::ToolContext {
+            session_scope: Some(Arc::new(scope)),
+            ..super::super::ToolContext::zero()
+        };
+
+        let res = tool
+            .execute_with_context(
+                &ctx,
+                &json!({
+                    "file_path": other_tenant_file.to_string_lossy()
+                }),
+            )
+            .await
+            .expect("result");
+        let _ = std::fs::remove_file(&other_tenant_file);
+        assert!(
+            !res.success,
+            "multi-tenant send_file must not read unattached files from global temp_upload_root: {}",
+            res.output
+        );
     }
 }

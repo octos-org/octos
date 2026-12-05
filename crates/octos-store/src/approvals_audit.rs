@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
-use octos_core::ui_protocol::ApprovalDecidedEvent;
+use octos_ui_protocol::ui_protocol::ApprovalDecidedEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 

@@ -300,7 +300,7 @@ fn content_display_text(content: &str) -> String {
 /// person's prompt: it never titles the session, is never the `last_prompt`
 /// preview, and never roots a rollback turn.
 pub(crate) fn is_peer_message_record(message: &Message) -> bool {
-    message.source.as_deref() == Some(octos_core::ui_protocol::WORKSPACE_PEER_MESSAGE_SOURCE)
+    message.source.as_deref() == Some(octos_ui_protocol::ui_protocol::WORKSPACE_PEER_MESSAGE_SOURCE)
 }
 
 fn derive_title_from_message(content: &str) -> String {
@@ -1458,7 +1458,7 @@ fn inherited_media_grants(
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct StoredForkOrigin {
     #[serde(flatten)]
-    origin: octos_core::ui_protocol::SessionForkOrigin,
+    origin: octos_ui_protocol::ui_protocol::SessionForkOrigin,
     parent_created_at: DateTime<Utc>,
 }
 
@@ -3257,7 +3257,7 @@ impl SessionManager {
             }
         };
         let fork_origin = StoredForkOrigin {
-            origin: octos_core::ui_protocol::SessionForkOrigin {
+            origin: octos_ui_protocol::ui_protocol::SessionForkOrigin {
                 parent_session_id: parent_key.0.clone(),
                 copied_messages: u32::try_from(messages.len())?,
                 after_turn,
@@ -3812,29 +3812,59 @@ struct PersistState {
 
 struct PersistLockEntry {
     lock: std::sync::Weak<tokio::sync::Mutex<PersistState>>,
-    /// Keep only the small committed watermark when no writer owns the lock.
-    /// Dropping it would force the next handle to reparse the active JSONL and
-    /// regress the shared-watermark fast path; entries without either a live
-    /// lock or a watermark are reclaimed on every lookup.
+    /// Keep only the small committed watermark when no writer owns the lock,
+    /// bounded by [`MAX_IDLE_PERSIST_WATERMARKS`] via LRU eviction so idle
+    /// sessions cannot grow `PERSIST_LOCK_MAP` without bound.
     watermark: Option<CommittedWatermark>,
+    last_access: u64,
 }
+
+/// Cap idle (no active strong lock) watermark-only entries in `PERSIST_LOCK_MAP`
+/// so long-lived daemons never leak unbounded memory across closed sessions
+/// while preserving the zero-reparse fast path for the hottest active sessions.
+const MAX_IDLE_PERSIST_WATERMARKS: usize = 1024;
+static WATERMARK_LRU_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 type PersistLock = std::sync::Arc<tokio::sync::Mutex<PersistState>>;
 type PersistLockMap = std::sync::Mutex<std::collections::HashMap<String, PersistLockEntry>>;
 
 static PERSIST_LOCK_MAP: std::sync::OnceLock<PersistLockMap> = std::sync::OnceLock::new();
 
+fn prune_persist_lock_map(guard: &mut std::collections::HashMap<String, PersistLockEntry>) {
+    guard.retain(|_, entry| entry.lock.strong_count() > 0 || entry.watermark.is_some());
+    let idle_count = guard
+        .values()
+        .filter(|entry| entry.lock.strong_count() == 0 && entry.watermark.is_some())
+        .count();
+    if idle_count <= MAX_IDLE_PERSIST_WATERMARKS {
+        return;
+    }
+    let excess = idle_count - MAX_IDLE_PERSIST_WATERMARKS;
+    let mut idle_keys: Vec<(u64, String)> = guard
+        .iter()
+        .filter(|(_, entry)| entry.lock.strong_count() == 0 && entry.watermark.is_some())
+        .map(|(key, entry)| (entry.last_access, key.clone()))
+        .collect();
+    idle_keys.sort_unstable_by_key(|(seq, _)| *seq);
+    for (_, key) in idle_keys.into_iter().take(excess) {
+        guard.remove(&key);
+    }
+}
+
 fn persist_lock_for(key: &SessionKey) -> PersistLock {
     let map =
         PERSIST_LOCK_MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.retain(|_, entry| entry.lock.strong_count() > 0 || entry.watermark.is_some());
+    prune_persist_lock_map(&mut guard);
+    let access_seq = WATERMARK_LRU_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let entry = guard
         .entry(key.0.clone())
         .or_insert_with(|| PersistLockEntry {
             lock: std::sync::Weak::new(),
             watermark: None,
+            last_access: access_seq,
         });
+    entry.last_access = access_seq;
     if let Some(lock) = entry.lock.upgrade() {
         return lock;
     }
@@ -3855,6 +3885,58 @@ fn persist_watermark_checkpoint(key: &SessionKey, watermark: Option<CommittedWat
     let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(entry) = guard.get_mut(&key.0) {
         entry.watermark = watermark;
+        entry.last_access = WATERMARK_LRU_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    prune_persist_lock_map(&mut guard);
+}
+
+#[cfg(test)]
+mod t11_persist_lock_map_tests {
+    use super::*;
+
+    #[test]
+    fn t11_persist_lock_map_bounds_idle_watermark_entries() {
+        let tmp_file = std::env::temp_dir().join(format!(
+            "octos-t11-wm-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::write(&tmp_file, b"{}\n").expect("create dummy file");
+        let fp = ActiveFileFingerprint::capture(&tmp_file).expect("fingerprint");
+        let prefix = format!("t11-wm-{}-", uuid::Uuid::now_v7());
+
+        for i in 0..1400 {
+            let key = SessionKey(format!("{prefix}{i}"));
+            let lock = persist_lock_for(&key);
+            persist_watermark_checkpoint(
+                &key,
+                Some(CommittedWatermark {
+                    next_seq: i + 1,
+                    fingerprint: fp.clone(),
+                }),
+            );
+            drop(lock);
+        }
+        // Trigger one more lookup (with an unrelated key) so pruning runs after
+        // all prefix locks have dropped.
+        let trigger = SessionKey("t11-trigger-prune".into());
+        let _lock = persist_lock_for(&trigger);
+        drop(_lock);
+
+        let retained_for_prefix = PERSIST_LOCK_MAP
+            .get()
+            .expect("map initialized")
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .count();
+        let _ = std::fs::remove_file(&tmp_file);
+
+        assert!(
+            retained_for_prefix <= 1024,
+            "PERSIST_LOCK_MAP leaked {retained_for_prefix} idle watermark entries (expected <= 1024)"
+        );
     }
 }
 

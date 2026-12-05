@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use eyre::{Result, WrapErr};
 use octos_core::SessionKey;
-use octos_core::ui_protocol::*;
+use octos_ui_protocol::ui_protocol::*;
 use serde_json::json;
 use tokio::sync::Mutex;
 

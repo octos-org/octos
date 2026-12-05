@@ -62,6 +62,8 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
                     .is_some_and(|v4| is_private_ip(&IpAddr::V4(v4)))
                 // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215).
                 || v6.segments()[..3] == [0x64, 0xff9b, 1]
+                // Teredo tunneling prefix 2001:0000::/32 (RFC 4380).
+                || v6.segments()[..2] == [0x2001, 0x0000]
                 || embedded_v4(v6).is_some_and(|v4| is_private_ip(&IpAddr::V4(v4)))
         }
     }
@@ -176,6 +178,7 @@ fn pinned_builder(
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .user_agent(user_agent)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none());
     // Pin all validated addresses at once (a looped `resolve()` would keep
     // only the last one). IP literals need no pinning.
@@ -385,5 +388,19 @@ mod tests {
                 .unwrap()
                 .is_sensitive()
         );
+    }
+
+    #[tokio::test]
+    async fn t13_blocks_teredo_ipv6_addresses() {
+        for url in [
+            "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",
+            "http://[2001::4136:e378:0:0:80ff:fffe]/",
+            "http://[2001::4136:e378:0:0:5601:5601]/",
+        ] {
+            let err = check_url(url)
+                .await
+                .expect_err(&format!("Teredo URL must be blocked: {url}"));
+            assert!(err.contains("blocked"), "{url}: {err}");
+        }
     }
 }

@@ -62,14 +62,14 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use eyre::Result;
-use octos_core::ui_protocol::{
-    UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
-    UI_PROTOCOL_KNOWN_FEATURES, UI_PROTOCOL_V1, UiProtocolCapabilities,
-};
 use octos_diagnostics::{
     Check, CheckStatus, InstallMethod, LocatedBinaries, ProductSpec, Reachability, Report,
     UpdatePlan, config_writability_check, data_writability_check, detect, locate, on_path_check,
     protocol_skew_check, reachability, shadow_check, terminal_checks, update_check,
+};
+use octos_ui_protocol::ui_protocol::{
+    UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
+    UI_PROTOCOL_KNOWN_FEATURES, UI_PROTOCOL_V1, UiProtocolCapabilities,
 };
 
 use super::Executable;
@@ -146,7 +146,7 @@ impl Executable for DoctorCommand {
                 "octos",
                 env!("CARGO_PKG_VERSION"),
                 UI_PROTOCOL_V1,
-                octos_core::ui_protocol::UI_PROTOCOL_SCHEMA_VERSION,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_SCHEMA_VERSION,
             );
             println!("{}", serde_json::to_string_pretty(&bundle)?);
         } else {
@@ -332,30 +332,30 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
             // a notification legacy clients cannot decode, so the baseline
             // never claims it.
             .filter(|feature| {
-                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1
+                *feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1
             })
             // Full-history retry is acknowledged only when requested, too.
             // Its absence from the no-header baseline is not protocol skew.
             .filter(|feature| {
                 *feature
-                    != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1
+                    != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1
             })
             // Same for the participant field (UPCR-2026-053).
             .filter(|feature| {
                 *feature
-                    != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1
+                    != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1
             })
             // And for `work_mode` replies (UPCR-2026-R6982BEFC).
             .filter(|feature| {
-                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1
+                *feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1
             })
             .filter(|feature| {
-                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1
+                *feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1
             })
             // And for the workspace peer message record (UPCR-2026-RF506E103).
             .filter(|feature| {
                 *feature
-                    != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1
+                    != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1
             }),
     ));
 

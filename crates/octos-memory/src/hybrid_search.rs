@@ -16,6 +16,8 @@ pub struct HybridIndex {
     avg_dl: f64,
     /// Episode IDs in insertion order
     ids: Vec<String>,
+    /// O(1) lookup from live episode ID -> slot index in `ids`/`doc_lengths`/`has_embedding`.
+    id_to_slot: HashMap<String, usize>,
     /// HNSW vector index (None when no embeddings stored)
     hnsw: Option<Hnsw<'static, f32, DistCosine>>,
     /// Which docs have embeddings (by index)
@@ -192,6 +194,20 @@ fn vector_fetch_count(limit: usize, min_best_modality: Option<f32>) -> usize {
     bm25_fetch_count(limit, min_best_modality).min(HNSW_CAPACITY)
 }
 
+/// Minimum tombstones before automatic index compaction is recommended.
+const COMPACT_MIN_TOMBSTONES: usize = 64;
+/// Minimum HNSW `ef_search` floor for small candidate pools.
+const HNSW_MIN_EF_SEARCH: usize = 30;
+
+/// Compute dynamic HNSW `ef_search` scaled to the requested candidate pool `k`,
+/// floored at [`HNSW_MIN_EF_SEARCH`] and bounded by the live vector count and
+/// [`HNSW_CAPACITY`].
+fn hnsw_ef_search(requested_k: usize, live_vectors: usize) -> usize {
+    requested_k
+        .min(live_vectors.max(HNSW_MIN_EF_SEARCH))
+        .clamp(HNSW_MIN_EF_SEARCH, HNSW_CAPACITY)
+}
+
 impl HybridIndex {
     /// Create a new hybrid index with the given vector dimension.
     pub fn new(dimension: usize) -> Self {
@@ -201,6 +217,7 @@ impl HybridIndex {
             total_len: 0,
             avg_dl: 0.0,
             ids: Vec::new(),
+            id_to_slot: HashMap::new(),
             hnsw: None,
             has_embedding: Vec::new(),
             dimension,
@@ -211,6 +228,25 @@ impl HybridIndex {
             tombstoned_vectors: 0,
             tombstoned_docs: 0,
         }
+    }
+
+    fn recompute_avg_dl(&mut self) {
+        let live = self.live_docs();
+        self.avg_dl = if live == 0 {
+            0.0
+        } else {
+            self.total_len as f64 / live as f64
+        };
+    }
+
+    /// True when tombstones have accumulated past the compaction threshold
+    /// (at least 64 tombstones and >25% of live vectors or live docs).
+    pub fn needs_compaction(&self) -> bool {
+        let vectors_bloated = self.tombstoned_vectors >= COMPACT_MIN_TOMBSTONES
+            && self.tombstoned_vectors * 4 > self.live_vector_points().max(1);
+        let postings_bloated = self.tombstoned_docs >= COMPACT_MIN_TOMBSTONES
+            && self.tombstoned_docs * 4 > self.live_docs().max(1);
+        vectors_bloated || postings_bloated
     }
 
     /// Returns true if no documents have been indexed.
@@ -260,8 +296,8 @@ impl HybridIndex {
 
     /// Insert a document with optional embedding.
     pub fn insert(&mut self, episode_id: &str, text: &str, embedding: Option<&[f32]>) {
-        // Dedup: skip if already indexed (#110)
-        if self.ids.contains(&episode_id.to_string()) {
+        // O(1) dedup: skip if already indexed (#110)
+        if self.id_to_slot.contains_key(episode_id) {
             return; // Already indexed
         }
 
@@ -295,14 +331,15 @@ impl HybridIndex {
 
         let doc_idx = self.ids.len();
         self.ids.push(episode_id.to_string());
+        self.id_to_slot.insert(episode_id.to_string(), doc_idx);
 
         // Tokenize and build inverted index
         let tokens = tokenize(text);
         self.doc_lengths.push(tokens.len());
 
-        // Update avg_dl incrementally (O(1) instead of O(n))
+        // Update avg_dl incrementally over live documents only (O(1))
         self.total_len += tokens.len();
-        self.avg_dl = self.total_len as f64 / self.doc_lengths.len() as f64;
+        self.recompute_avg_dl();
 
         // Count term frequencies (store raw counts for BM25, #101)
         let mut tf_map: HashMap<&str, u32> = HashMap::new();
@@ -359,10 +396,9 @@ impl HybridIndex {
 
     /// Whether `id` is indexed (not tombstoned) and carries a vector.
     pub(crate) fn has_vector(&self, id: &str) -> bool {
-        self.ids
-            .iter()
-            .position(|x| x == id)
-            .is_some_and(|i| self.has_embedding[i])
+        self.id_to_slot
+            .get(id)
+            .is_some_and(|&i| self.has_embedding[i])
     }
 
     /// Points currently held by the HNSW graph (tombstones included).
@@ -458,24 +494,24 @@ impl HybridIndex {
             let idx = self.ids.len() - 1;
             self.has_embedding[idx] = *has_vector;
         }
-        self.avg_dl = if self.doc_lengths.is_empty() {
-            0.0
-        } else {
-            self.total_len as f64 / self.doc_lengths.len() as f64
-        };
+        self.recompute_avg_dl();
         self.hnsw = Some(hnsw);
         Ok(())
     }
 
-    /// Tombstone an entry by clearing its ID so search skips it.
+    /// Tombstone an entry by clearing its ID so search skips it, and update
+    /// BM25 `doc_lengths`/`total_len`/`avg_dl` over the remaining live docs.
     /// Returns true if the episode was found and removed.
     pub fn remove(&mut self, episode_id: &str) -> bool {
-        if let Some(pos) = self.ids.iter().position(|id| id == episode_id) {
+        if let Some(pos) = self.id_to_slot.remove(episode_id) {
             self.ids[pos].clear(); // tombstone — HNSW indices stay stable
+            self.total_len = self.total_len.saturating_sub(self.doc_lengths[pos]);
+            self.doc_lengths[pos] = 0;
             self.tombstoned_docs += 1;
             if self.has_embedding[pos] {
                 self.tombstoned_vectors += 1;
             }
+            self.recompute_avg_dl();
             true
         } else {
             false
@@ -495,7 +531,7 @@ impl HybridIndex {
             return false;
         }
 
-        let Some(doc_idx) = self.ids.iter().position(|id| id == episode_id) else {
+        let Some(&doc_idx) = self.id_to_slot.get(episode_id) else {
             return false;
         };
 
@@ -564,7 +600,8 @@ impl HybridIndex {
             .and_then(l2_normalize);
         let vector_scores: HashMap<usize, f32> = match (&valid_query_emb, &self.hnsw) {
             (Some(normalized), Some(hnsw)) => {
-                let neighbors = hnsw.search(normalized, fetch_count, 30);
+                let ef = hnsw_ef_search(fetch_count, self.live_vector_points());
+                let neighbors = hnsw.search(normalized, fetch_count, ef);
                 let mut scores: HashMap<usize, f32> = HashMap::new();
                 for n in neighbors {
                     // DistCosine returns 1 - cos_sim, so similarity = 1 - distance
@@ -684,7 +721,8 @@ impl HybridIndex {
             .and_then(l2_normalize);
         let vector_scores: HashMap<usize, f32> = match (&valid_query_emb, &self.hnsw) {
             (Some(normalized), Some(hnsw)) => {
-                let neighbors = hnsw.search(normalized, vector_pool, 30);
+                let ef = hnsw_ef_search(vector_pool, self.live_vector_points());
+                let neighbors = hnsw.search(normalized, vector_pool, ef);
                 let mut scores: HashMap<usize, f32> = HashMap::new();
                 for n in neighbors {
                     let sim: f32 = 1.0 - n.distance;
@@ -748,11 +786,12 @@ impl HybridIndex {
 
     /// Compute BM25 scores for a query, returning top candidates.
     fn bm25_score(&self, query: &str, limit: usize) -> HashMap<usize, f32> {
-        if limit == 0 {
+        let live_docs = self.live_docs();
+        if limit == 0 || live_docs == 0 || self.avg_dl <= 0.0 {
             return HashMap::new();
         }
         let query_tokens = tokenize(query);
-        let n = self.ids.len() as f64;
+        let n = live_docs as f64;
 
         // How many postings this query will walk. Drives both the accumulator
         // strategy below and its pre-sizing.
@@ -787,9 +826,18 @@ impl HybridIndex {
             let mut touched: Vec<usize> = Vec::with_capacity(matched_postings.min(n_docs));
             for token in &query_tokens {
                 if let Some(postings) = self.inverted.get(token.as_str()) {
-                    let df = postings.len() as f64;
+                    let df = postings
+                        .iter()
+                        .filter(|&&(idx, _)| !self.ids[idx].is_empty())
+                        .count() as f64;
+                    if df == 0.0 {
+                        continue;
+                    }
                     let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
                     for &(doc_idx, raw_tf) in postings {
+                        if self.ids[doc_idx].is_empty() {
+                            continue;
+                        }
                         if acc[doc_idx] == 0.0 {
                             touched.push(doc_idx);
                         }
@@ -803,9 +851,18 @@ impl HybridIndex {
                 HashMap::with_capacity(matched_postings.min(n_docs));
             for token in &query_tokens {
                 if let Some(postings) = self.inverted.get(token.as_str()) {
-                    let df = postings.len() as f64;
+                    let df = postings
+                        .iter()
+                        .filter(|&&(idx, _)| !self.ids[idx].is_empty())
+                        .count() as f64;
+                    if df == 0.0 {
+                        continue;
+                    }
                     let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
                     for &(doc_idx, raw_tf) in postings {
+                        if self.ids[doc_idx].is_empty() {
+                            continue;
+                        }
                         *scores.entry(doc_idx).or_default() += contribution(doc_idx, raw_tf, idf);
                     }
                 }
@@ -858,4 +915,70 @@ fn l2_normalize(v: &[f32]) -> Option<Vec<f32>> {
         return None;
     }
     Some(v.iter().map(|x| x / norm).collect())
+}
+
+#[cfg(test)]
+mod t14_hybrid_index_tests {
+    use super::*;
+
+    #[test]
+    fn t14_remove_restores_exact_bm25_avg_dl_and_excludes_tombstones() {
+        let mut idx = HybridIndex::new(4);
+        idx.insert("doc-a", "alpha beta", None);
+        idx.insert("doc-b", "gamma delta epsilon zeta eta theta", None);
+        assert!(
+            (idx.avg_dl - 4.0).abs() < 1e-9,
+            "initial avg_dl={}",
+            idx.avg_dl
+        );
+
+        assert!(idx.remove("doc-b"));
+        assert_eq!(idx.live_docs(), 1);
+        assert!(
+            (idx.avg_dl - 2.0).abs() < 1e-9,
+            "avg_dl must reflect only live docs after remove, got {}",
+            idx.avg_dl
+        );
+        assert_eq!(idx.total_len, 2);
+
+        // Removing the last doc must yield avg_dl == 0.0 and safe empty search.
+        assert!(idx.remove("doc-a"));
+        assert_eq!(idx.live_docs(), 0);
+        assert_eq!(idx.avg_dl, 0.0);
+        assert!(idx.search("alpha", None, 5).is_empty());
+    }
+
+    #[test]
+    fn t14_linear_insert_2000_docs_dedups_and_flags_compaction() {
+        let mut idx = HybridIndex::new(4);
+        for i in 0..2000 {
+            idx.insert(
+                &format!("ep-{i}"),
+                &format!("episode body number {i}"),
+                None,
+            );
+        }
+        // Duplicate inserts are ignored in O(1) via id_to_slot.
+        for i in 0..500 {
+            idx.insert(&format!("ep-{i}"), "duplicate body ignored", None);
+        }
+        assert_eq!(idx.len(), 2000);
+        assert_eq!(idx.live_docs(), 2000);
+        assert!(!idx.needs_compaction());
+
+        // Tombstone >25% of live docs (>= 64) and verify needs_compaction trips.
+        for i in 0..500 {
+            assert!(idx.remove(&format!("ep-{i}")));
+        }
+        assert_eq!(idx.live_docs(), 1500);
+        assert!(idx.needs_compaction());
+    }
+
+    #[test]
+    fn t14_hnsw_ef_search_scales_with_candidate_pool() {
+        assert_eq!(hnsw_ef_search(12, 100), 30);
+        assert_eq!(hnsw_ef_search(200, 500), 200);
+        assert_eq!(hnsw_ef_search(10_000, 120), 120);
+        assert_eq!(hnsw_ef_search(50_000, 10_000), HNSW_CAPACITY);
+    }
 }

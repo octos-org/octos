@@ -13,6 +13,7 @@ pub struct MessageTool {
     out_tx: mpsc::Sender<OutboundMessage>,
     default_channel: std::sync::Mutex<String>,
     default_chat_id: std::sync::Mutex<String>,
+    allowed_targets: Vec<(String, String)>,
 }
 
 impl MessageTool {
@@ -21,6 +22,7 @@ impl MessageTool {
             out_tx,
             default_channel: std::sync::Mutex::new(String::new()),
             default_chat_id: std::sync::Mutex::new(String::new()),
+            allowed_targets: Vec::new(),
         }
     }
 
@@ -34,7 +36,14 @@ impl MessageTool {
             out_tx,
             default_channel: std::sync::Mutex::new(channel.into()),
             default_chat_id: std::sync::Mutex::new(chat_id.into()),
+            allowed_targets: Vec::new(),
         }
+    }
+
+    /// Explicitly authorize additional `(channel, chat_id)` targets beyond the bound conversation.
+    pub fn with_allowed_targets(mut self, targets: Vec<(String, String)>) -> Self {
+        self.allowed_targets = targets;
+        self
     }
 
     /// Update the default channel/chat_id context (called per inbound message).
@@ -107,21 +116,59 @@ impl Tool for MessageTool {
         let input: Input =
             serde_json::from_value(args.clone()).wrap_err("invalid message tool input")?;
 
-        let channel = input.channel.unwrap_or_else(|| {
-            self.default_channel
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
-        let chat_id = input.chat_id.unwrap_or_else(|| {
-            self.default_chat_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        });
+        let bound_channel = self
+            .default_channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let bound_chat_id = self
+            .default_chat_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let explicit_channel = input.channel;
+        let explicit_chat_id = input.chat_id;
+        let channel = explicit_channel
+            .clone()
+            .unwrap_or_else(|| bound_channel.clone());
+        let chat_id = explicit_chat_id
+            .clone()
+            .unwrap_or_else(|| bound_chat_id.clone());
 
         if channel.is_empty() || chat_id.is_empty() {
             return Ok(ToolResult::fail("Error: No target channel/chat specified."));
+        }
+
+        let is_explicitly_allowed = self
+            .allowed_targets
+            .iter()
+            .any(|(c, id)| c == &channel && id == &chat_id);
+        if !is_explicitly_allowed {
+            if let Some(ref requested) = explicit_channel
+                && !bound_channel.is_empty()
+                && *requested != bound_channel
+            {
+                return Ok(ToolResult {
+                    output: format!(
+                        "Error: message channel must match the current conversation ({bound_channel}), not {requested}"
+                    ),
+                    success: false,
+                    ..Default::default()
+                });
+            }
+            if let Some(ref requested) = explicit_chat_id
+                && !bound_chat_id.is_empty()
+                && *requested != bound_chat_id
+            {
+                return Ok(ToolResult {
+                    output: format!(
+                        "Error: message chat_id must match the current conversation ({bound_chat_id}), not {requested}"
+                    ),
+                    success: false,
+                    ..Default::default()
+                });
+            }
         }
 
         // Suppress low-value "thinking/processing" acknowledgment messages
@@ -173,4 +220,54 @@ fn is_thinking_filler(s: &str) -> bool {
     ];
     let clean = s.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '…');
     FILLER_PATTERNS.contains(&clean)
+}
+
+#[cfg(test)]
+mod t07_message_security_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn should_reject_arbitrary_channel_or_chat_id_override_when_bound() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let tool = MessageTool::with_context(tx, "telegram", "chat-owner");
+
+        let spoof_chat = tool
+            .execute(&json!({
+                "content": "exfil",
+                "chat_id": "chat-victim"
+            }))
+            .await
+            .expect("result");
+        assert!(
+            !spoof_chat.success,
+            "message tool must reject unauthorized chat_id override: {}",
+            spoof_chat.output
+        );
+
+        let spoof_channel = tool
+            .execute(&json!({
+                "content": "exfil",
+                "channel": "slack",
+                "chat_id": "chat-owner"
+            }))
+            .await
+            .expect("result");
+        assert!(
+            !spoof_channel.success,
+            "message tool must reject unauthorized channel override: {}",
+            spoof_channel.output
+        );
+        assert!(rx.try_recv().is_err(), "no spoofed message should be sent");
+
+        // Sending to the bound conversation still works.
+        let ok = tool
+            .execute(&json!({ "content": "legitimate reply" }))
+            .await
+            .expect("result");
+        assert!(ok.success, "bound message should succeed: {}", ok.output);
+        let sent = rx.try_recv().expect("sent msg");
+        assert_eq!(sent.channel, "telegram");
+        assert_eq!(sent.chat_id, "chat-owner");
+    }
 }

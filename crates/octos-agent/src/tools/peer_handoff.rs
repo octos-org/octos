@@ -267,7 +267,14 @@ impl Tool for PeerHandoffTool {
             token_budget: input.token_budget,
             inputs,
         };
-        match (self.stage)(request) {
+        let stage = Arc::clone(&self.stage);
+        let staged = match tokio::task::spawn_blocking(move || stage(request)).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                return Ok(failure(format!("peer_handoff staging task failed: {err}")));
+            }
+        };
+        match staged {
             Ok(staged) => {
                 let mut output = format!(
                     "Staged peer '{name}' (slug {slug}, brief at {brief_path}, cwd {cwd}). \

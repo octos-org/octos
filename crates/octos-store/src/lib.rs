@@ -15,6 +15,7 @@ pub mod background_runs;
 pub mod im_group_bindings;
 pub mod login_allowlist;
 pub mod notification_outbox;
+pub mod private_file;
 pub mod setup_state_store;
 pub mod smtp_secret_store;
 pub mod snapshot_share_auth;

@@ -350,8 +350,8 @@ fn apply_linux_landlock(
 ) -> eyre::Result<Option<PathBuf>> {
     use eyre::{WrapErr, bail};
     use landlock::{
-        ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
-        make_bitflags, path_beneath_rules,
+        ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr,
+        RulesetStatus, make_bitflags, path_beneath_rules,
     };
 
     const SYSTEM_READ_PATHS: &[&str] = &[
@@ -375,7 +375,7 @@ fn apply_linux_landlock(
         "/lib64",
     ];
 
-    let abi = ABI::V1;
+    let abi = ABI::V5;
     let read_access = make_bitflags!(AccessFs::{ReadFile | ReadDir});
     let exec_access = read_access | AccessFs::Execute;
     let write_access = read_access | AccessFs::from_write(abi);
@@ -418,6 +418,7 @@ fn apply_linux_landlock(
     };
 
     let mut created = Ruleset::default()
+        .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::from_all(abi))?
         .create()?
         .add_rules(path_beneath_rules(SYSTEM_READ_PATHS, read_access))?
@@ -437,19 +438,26 @@ fn apply_linux_landlock(
     }
 
     let status = created.restrict_self()?;
-    if status.ruleset != RulesetStatus::FullyEnforced {
-        bail!(
-            "Landlock ruleset was not fully enforced: {:?}",
-            status.ruleset
-        );
+    if status.ruleset == RulesetStatus::NotEnforced {
+        bail!("Landlock ruleset was not enforced: {:?}", status.ruleset);
     }
 
     Ok(scratch_created)
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_seccomp(allow_network: bool) -> eyre::Result<()> {
-    use eyre::WrapErr;
+fn disallowed_socket_families() -> [i32; 5] {
+    [
+        libc::AF_INET,
+        libc::AF_INET6,
+        libc::AF_UNIX,
+        libc::AF_PACKET,
+        libc::AF_VSOCK,
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_seccomp_filter(allow_network: bool) -> eyre::Result<seccompiler::BpfProgram> {
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
         SeccompRule,
@@ -463,21 +471,16 @@ fn apply_linux_seccomp(allow_network: bool) -> eyre::Result<()> {
         .collect();
 
     if !allow_network {
-        let internet_socket_rules = vec![
-            SeccompRule::new(vec![SeccompCondition::new(
+        let mut socket_rules = Vec::new();
+        for family in disallowed_socket_families() {
+            socket_rules.push(SeccompRule::new(vec![SeccompCondition::new(
                 0,
                 SeccompCmpArgLen::Dword,
                 SeccompCmpOp::Eq,
-                libc::AF_INET as u64,
-            )?])?,
-            SeccompRule::new(vec![SeccompCondition::new(
-                0,
-                SeccompCmpArgLen::Dword,
-                SeccompCmpOp::Eq,
-                libc::AF_INET6 as u64,
-            )?])?,
-        ];
-        rules.insert(libc::SYS_socket, internet_socket_rules);
+                family as u64,
+            )?])?);
+        }
+        rules.insert(libc::SYS_socket, socket_rules);
     }
 
     let filter: BpfProgram = SeccompFilter::new(
@@ -487,7 +490,14 @@ fn apply_linux_seccomp(allow_network: bool) -> eyre::Result<()> {
         std::env::consts::ARCH.try_into()?,
     )?
     .try_into()?;
+    Ok(filter)
+}
 
+#[cfg(target_os = "linux")]
+fn apply_linux_seccomp(allow_network: bool) -> eyre::Result<()> {
+    use eyre::WrapErr;
+
+    let filter = build_linux_seccomp_filter(allow_network)?;
     seccompiler::apply_filter(&filter).wrap_err("seccomp filter installation failed")?;
     Ok(())
 }
@@ -498,16 +508,55 @@ fn blocked_syscalls() -> Vec<i64> {
         libc::SYS_bpf,
         libc::SYS_finit_module,
         libc::SYS_init_module,
+        libc::SYS_io_uring_setup,
         libc::SYS_kexec_load,
+        libc::SYS_keyctl,
         libc::SYS_mount,
         libc::SYS_open_by_handle_at,
         libc::SYS_perf_event_open,
         libc::SYS_pivot_root,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
         libc::SYS_ptrace,
         libc::SYS_reboot,
         libc::SYS_umount2,
+        libc::SYS_unshare,
         libc::SYS_userfaultfd,
     ]
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod t13_linux_sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn t13_blocked_syscalls_include_io_uring_vm_unshare_keyctl() {
+        let blocked = blocked_syscalls();
+        for sc in [
+            libc::SYS_io_uring_setup,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_unshare,
+            libc::SYS_keyctl,
+        ] {
+            assert!(
+                blocked.contains(&sc),
+                "blocked_syscalls missing hardened syscall {sc}"
+            );
+        }
+        let families = disallowed_socket_families();
+        for fam in [
+            libc::AF_INET,
+            libc::AF_INET6,
+            libc::AF_UNIX,
+            libc::AF_PACKET,
+            libc::AF_VSOCK,
+        ] {
+            assert!(families.contains(&fam));
+        }
+        let filter = build_linux_seccomp_filter(false).expect("seccomp BPF must compile");
+        assert!(!filter.is_empty());
+    }
 }
 
 /// Minimal `LocalFree` binding. Mirrors `rappct`'s own private binding

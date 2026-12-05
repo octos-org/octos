@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, path::Path};
 use uuid::Uuid;
 
-pub use octos_core::im_group_bindings::{Platform, Role};
+pub use octos_ui_protocol::im_group_bindings::{Platform, Role};
 
 const ROWS: TableDefinition<&str, &str> = TableDefinition::new("im_group_bindings_v1");
 const EXPIRY: TableDefinition<(i64, &str), ()> = TableDefinition::new("im_group_expiry_v1");

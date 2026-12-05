@@ -84,19 +84,6 @@ pub(crate) struct PeerListRow {
     pub turn_id: Option<String>,
 }
 
-impl std::fmt::Display for PeerListBudget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let tokens = |value: Option<u64>| value.map_or_else(|| "?".to_owned(), |n| n.to_string());
-        write!(
-            f,
-            "{} {}/{}",
-            self.state,
-            tokens(self.used),
-            tokens(self.limit)
-        )
-    }
-}
-
 /// Assemble the peer list straight from the `peers/` directory. Symlinked
 /// or unstaged entries are skipped (same safety gate as serve's scans).
 /// `profile_id` validates the lifetime projection's registry_key — supplied
