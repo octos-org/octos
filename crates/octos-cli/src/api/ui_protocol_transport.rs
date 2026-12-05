@@ -37880,7 +37880,7 @@ async fn run_standalone_turn(
     // UPCR-2026-035: a request context's turns spend the OWNING peer's budget.
     if let Some(slug) = crate::peers::budget_peer_slug(&session_id) {
         let peer_budget_root = profile_runtime.data_dir.join("peers");
-        match peer_token_budget_status(&peer_budget_root, slug) {
+        match admit_peer_token_budget(&peer_budget_root, slug) {
             Ok(Some(status)) if status.used >= status.limit => {
                 let message = format!(
                     "peer '{slug}' token budget exhausted ({} used / {} limit)",

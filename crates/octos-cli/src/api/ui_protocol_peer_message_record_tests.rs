@@ -4,7 +4,7 @@
 //! `tests/serve_workspace_team.rs`; these are the cases that test cannot reach.
 use super::*;
 
-use octos_core::ui_protocol::{PeerMessageRecord, PeerTeamMessageReceivedEvent};
+use octos_core::ui_protocol::PeerMessageRecord;
 use postturn_context_batch::PromptAttribution;
 
 const SENDER: &str = "workspace-1";
@@ -23,92 +23,20 @@ fn envelope(message: &str, assignment: bool) -> String {
     .to_string()
 }
 
-/// A session store whose commits project through the real commit observer.
-struct Store {
-    dir: tempfile::TempDir,
-    ledger: Arc<UiProtocolLedger>,
-    /// Registration is weak: the store must keep the observer alive.
-    _observer: octos_bus::MessageCommitObserver,
-    sessions: Arc<TokioMutex<octos_bus::SessionManager>>,
-    context: Arc<StdMutex<ContextManager>>,
-    session: SessionKey,
-}
-
-impl Store {
-    fn open(session: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let session = SessionKey(session.into());
-        let ledger = Arc::new(UiProtocolLedger::new(16));
-        let observer = message_commit_observer(ledger.clone());
-        octos_bus::session::set_scoped_message_commit_observer(dir.path(), &observer);
-        let sessions = Arc::new(TokioMutex::new(
-            octos_bus::SessionManager::open(dir.path()).unwrap(),
-        ));
-        let context = Arc::new(StdMutex::new(ContextManager::new(
-            session.to_string(),
-            None,
-        )));
-        Self {
-            dir,
-            ledger,
-            _observer: observer,
-            sessions,
-            context,
-            session,
-        }
-    }
-
-    async fn history(&self) -> Vec<Message> {
-        octos_bus::SessionManager::open(self.dir.path())
-            .unwrap()
-            .get_or_create(&self.session)
-            .await
-            .messages
-            .clone()
-    }
-
-    fn projected(&self) -> Vec<UiNotification> {
-        self.ledger
-            .replay_after(
-                &self.session,
-                Some(&UiCursor {
-                    stream: self.session.to_string(),
-                    seq: 0,
-                }),
-            )
-            .unwrap()
-            .into_iter()
-            .filter_map(|row| match row.event {
-                UiProtocolLedgerEvent::Notification(notification) => Some(notification),
-                UiProtocolLedgerEvent::Progress(_) => None,
-            })
-            .collect()
-    }
-}
-
-fn records(projected: &[UiNotification]) -> Vec<&PeerTeamMessageReceivedEvent> {
-    projected
-        .iter()
-        .filter_map(|notification| match notification {
-            UiNotification::PeerTeamMessageReceived(event) => Some(event),
-            _ => None,
-        })
-        .collect()
-}
-
-fn typed_user_echoes(projected: &[UiNotification]) -> usize {
-    projected
-        .iter()
-        .filter(|notification| {
-            matches!(notification, UiNotification::EnvelopeV2(envelope)
-                if matches!(envelope.envelope.payload, PayloadV2::UserMessage { .. }))
-        })
-        .count()
-}
-
 #[tokio::test]
 async fn should_keep_record_attributed_when_interrupted_prompt_is_recovered() {
-    let store = Store::open("local:record-recovery");
+    let dir = tempfile::tempdir().unwrap();
+    let session = SessionKey("local:record-recovery".into());
+    let ledger = Arc::new(UiProtocolLedger::with_config(LedgerConfig::ephemeral(16)));
+    let observer = message_commit_observer(ledger.clone());
+    octos_bus::session::set_scoped_message_commit_observer(dir.path(), &observer);
+    let sessions = Arc::new(TokioMutex::new(
+        octos_bus::SessionManager::open(dir.path()).unwrap(),
+    ));
+    let context = Arc::new(StdMutex::new(ContextManager::new(
+        session.to_string(),
+        None,
+    )));
     let envelope = envelope("Rebase onto main first.", false);
     let prompt = workspace_team::message_prompt(&envelope);
     let attribution = PromptAttribution::workspace_peer_message(&envelope);
@@ -116,27 +44,52 @@ async fn should_keep_record_attributed_when_interrupted_prompt_is_recovered() {
 
     for _ in 0..2 {
         postturn_context_batch::persist_interrupted_turn_prompt(
-            &store.sessions,
-            &store.session,
+            &sessions,
+            &session,
             &thread,
             &prompt,
             Some(&attribution),
-            store.dir.path(),
-            &store.context,
+            dir.path(),
+            &context,
         )
         .await;
     }
 
-    let history = store.history().await;
+    let history = octos_bus::SessionManager::open(dir.path())
+        .unwrap()
+        .get_or_create(&session)
+        .await
+        .messages
+        .clone();
     assert_eq!(history.len(), 1, "recovery never duplicates the record");
     assert_eq!(
         history[0].source.as_deref(),
         Some(workspace_team::MESSAGE_SOURCE)
     );
     assert_eq!(history[0].participant.as_deref(), Some(SENDER));
-    let projected = store.projected();
-    assert_eq!(typed_user_echoes(&projected), 0);
-    assert_eq!(records(&projected).len(), 1);
+    let cursor = UiCursor {
+        stream: session.to_string(),
+        seq: 0,
+    };
+    let mut received = 0;
+    let (rows, _) = ledger
+        .replay_after_with_head(&session, Some(&cursor))
+        .unwrap();
+    for row in rows {
+        if let UiProtocolLedgerEvent::Notification(event) = row.event {
+            match event {
+                UiNotification::PeerTeamMessageReceived(_) => received += 1,
+                UiNotification::EnvelopeV2(envelope) => {
+                    assert!(!matches!(
+                        envelope.envelope.payload,
+                        PayloadV2::UserMessage { .. }
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(received, 1);
 }
 
 #[test]

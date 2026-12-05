@@ -485,7 +485,9 @@ pub(crate) fn remove_tree_within(root: &Path, path: &Path) -> std::io::Result<bo
     // hides a real removal error or allows a token tombstone before success.
     let lock = peer_io::mutation_lock(&path);
     let _mutation = lock.lock().unwrap_or_else(|p| p.into_inner());
-    remove_tree(&path)
+    let removed = remove_tree(&path)?;
+    peer_io::budget::forget_unwritten(&path);
+    Ok(removed)
 }
 
 /// Whether `path` is its own canonical form (no symlink re-roots it).

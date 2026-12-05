@@ -833,6 +833,7 @@ pub(crate) fn staged_peer_dir(peers_root: &Path, slug: &str) -> Option<PathBuf> 
 /// bound the read to a cap. This mirrors the anchored pattern already used by
 /// `api::memory_panel` for the memory-panel reads.
 pub(crate) mod peer_io {
+    pub(super) mod budget;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -843,19 +844,16 @@ pub(crate) mod peer_io {
     /// This is separate from the round-publication lock (whose holders call
     /// these helpers). Idle entries retain only weak references and are reaped.
     pub(crate) fn mutation_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+        lock_for_key(mutation_key(path))
+    }
+
+    fn lock_for_key(key: std::path::PathBuf) -> std::sync::Arc<std::sync::Mutex<()>> {
         use std::{
             collections::HashMap,
             path::PathBuf,
             sync::{Arc, Mutex, OnceLock, Weak},
         };
         static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
-        // Normalize parent aliases without following a replaced final leaf.
-        // The actual I/O still performs its own fd-anchored no-follow checks.
-        let key = path
-            .parent()
-            .zip(path.file_name())
-            .and_then(|(parent, leaf)| dunce::canonicalize(parent).ok().map(|p| p.join(leaf)))
-            .unwrap_or_else(|| path.to_owned());
         let mut locks = LOCKS
             .get_or_init(Default::default)
             .lock()
@@ -867,6 +865,15 @@ pub(crate) mod peer_io {
         let lock = Arc::new(Mutex::new(()));
         locks.insert(key, Arc::downgrade(&lock));
         lock
+    }
+
+    fn mutation_key(path: &Path) -> std::path::PathBuf {
+        // Normalize parent aliases without following a replaced final leaf.
+        // The actual I/O still performs its own fd-anchored no-follow checks.
+        path.parent()
+            .zip(path.file_name())
+            .and_then(|(parent, leaf)| dunce::canonicalize(parent).ok().map(|p| p.join(leaf)))
+            .unwrap_or_else(|| path.to_owned())
     }
 
     /// Read cap for the large peer files (`brief.md`, `result.md`). Over-cap
@@ -1148,12 +1155,40 @@ pub(crate) mod peer_io {
             Ok(())
         }
 
+        pub(super) fn clear_budget_error(peer_dir: &Path) -> std::io::Result<()> {
+            unlinkat(
+                open_peer_dir(peer_dir)?,
+                "token_budget_error",
+                AtFlags::empty(),
+            )?;
+            Ok(())
+        }
+
+        pub(super) fn append_recovered_usage(peer_dir: &Path, lines: &str) -> std::io::Result<()> {
+            let mut file = open_append(peer_dir, "token_budget_usage", OFlags::empty())?;
+            file.write_all(lines.as_bytes())?;
+            file.sync_all()
+        }
+
         pub(crate) fn append_peer_line(
             peer_dir: &Path,
             leaf: &str,
             line: &str,
             durable: bool,
         ) -> std::io::Result<()> {
+            let mut file = open_append(peer_dir, leaf, OFlags::CREATE)?;
+            file.write_all(line.as_bytes())?;
+            if durable {
+                file.sync_data()?;
+            }
+            Ok(())
+        }
+
+        fn open_append(
+            peer_dir: &Path,
+            leaf: &str,
+            create: OFlags,
+        ) -> std::io::Result<std::fs::File> {
             let dir = open_peer_dir(peer_dir)?;
             // O_APPEND create; O_NOFOLLOW refuses a symlinked leaf; O_NONBLOCK
             // makes a planted FIFO fail fast (ENXIO, no reader) instead of
@@ -1162,7 +1197,7 @@ pub(crate) mod peer_io {
                 &dir,
                 leaf,
                 OFlags::WRONLY
-                    | OFlags::CREATE
+                    | create
                     | OFlags::APPEND
                     | OFlags::NOFOLLOW
                     | OFlags::CLOEXEC
@@ -1170,7 +1205,7 @@ pub(crate) mod peer_io {
                 Mode::RUSR | Mode::WUSR,
             )
             .map_err(std::io::Error::from)?;
-            let mut file = std::fs::File::from(fd);
+            let file = std::fs::File::from(fd);
             // Regular files only: refuse a device/FIFO leaf that slipped past
             // the open (e.g. a FIFO with a live reader).
             if !file.metadata()?.is_file() {
@@ -1179,11 +1214,7 @@ pub(crate) mod peer_io {
                     "peer leaf is not a regular file",
                 ));
             }
-            file.write_all(line.as_bytes())?;
-            if durable {
-                file.sync_data()?;
-            }
-            Ok(())
+            Ok(file)
         }
 
         pub(crate) fn peer_file_mtime(
@@ -1410,12 +1441,22 @@ pub(crate) mod peer_io {
             Ok(())
         }
 
-        pub(crate) fn append_peer_line(
-            peer_dir: &Path,
-            leaf: &str,
-            line: &str,
-            durable: bool,
-        ) -> std::io::Result<()> {
+        pub(super) fn clear_budget_error(peer_dir: &Path) -> std::io::Result<()> {
+            std::fs::remove_file(checked_leaf(peer_dir, "token_budget_error")?)
+        }
+
+        pub(super) fn append_recovered_usage(peer_dir: &Path, lines: &str) -> std::io::Result<()> {
+            use std::io::{Seek, SeekFrom};
+            // The caller holds the peer mutation lock. A write handle, unlike an
+            // append-only handle, grants the access FlushFileBuffers requires.
+            let path = checked_leaf(peer_dir, "token_budget_usage")?;
+            let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+            file.seek(SeekFrom::End(0))?;
+            file.write_all(lines.as_bytes())?;
+            file.sync_all()
+        }
+
+        fn checked_leaf(peer_dir: &Path, leaf: &str) -> std::io::Result<std::path::PathBuf> {
             if !peer_dir_ok(peer_dir) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -1423,14 +1464,26 @@ pub(crate) mod peer_io {
                 ));
             }
             let path = peer_dir.join(leaf);
-            if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if meta.file_type().is_symlink() || !meta.is_file() {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "peer leaf is not a regular file",
                     ));
                 }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                _ => {}
             }
+            Ok(path)
+        }
+
+        pub(crate) fn append_peer_line(
+            peer_dir: &Path,
+            leaf: &str,
+            line: &str,
+            durable: bool,
+        ) -> std::io::Result<()> {
+            let path = checked_leaf(peer_dir, leaf)?;
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -2238,100 +2291,10 @@ pub(crate) struct StagedPeer {
     pub(crate) inputs: Option<octos_core::task_inputs::InputReport>,
 }
 
-/// A peer budget is independent of the master's goal budget. Usage is keyed
-/// by the staged slug, so reopening the peer under a new OUP session id does
-/// not reset its allowance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PeerTokenBudgetStatus {
-    pub(crate) limit: u64,
-    pub(crate) used: u64,
-}
-
-pub(crate) fn peer_token_budget_status(
-    peers_root: &Path,
-    slug: &str,
-) -> Result<Option<PeerTokenBudgetStatus>, String> {
-    use peer_io::PeerFileRead;
-
-    let Some(dir) = staged_peer_dir(peers_root, slug) else {
-        return Ok(None);
-    };
-    let limit = match peer_io::read_peer_identity_file(&dir, "token_budget") {
-        PeerFileRead::Missing => return Ok(None),
-        PeerFileRead::Valid(text) => text
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|limit| *limit > 0)
-            .ok_or_else(|| format!("peer '{slug}' has an invalid token budget"))?,
-        PeerFileRead::Invalid(error) => {
-            return Err(format!("cannot read peer '{slug}' token budget: {error}"));
-        }
-    };
-    match peer_io::read_peer_control_file(&dir, "token_budget_error", 1024) {
-        Ok(None) => {}
-        Ok(Some(_)) => {
-            return Err(format!(
-                "peer '{slug}' token budget accounting is unavailable"
-            ));
-        }
-        Err(error) => {
-            return Err(format!("cannot check peer '{slug}' token budget: {error}"));
-        }
-    }
-    let mut turns = HashMap::<String, u64>::new();
-    match peer_io::read_peer_control_file(&dir, "token_budget_usage", 1024 * 1024) {
-        Ok(None) => {}
-        Ok(Some(text)) => {
-            for line in text.lines() {
-                let mut fields = line.split_whitespace();
-                let (Some(turn_id), Some(tokens), None) =
-                    (fields.next(), fields.next(), fields.next())
-                else {
-                    return Err(format!("peer '{slug}' has invalid token usage records"));
-                };
-                let tokens = tokens
-                    .parse::<u64>()
-                    .map_err(|_| format!("peer '{slug}' has invalid token usage records"))?;
-                if turns
-                    .insert(turn_id.to_owned(), tokens)
-                    .is_some_and(|old| old != tokens)
-                {
-                    return Err(format!("peer '{slug}' has conflicting token usage records"));
-                }
-            }
-        }
-        Err(error) => {
-            return Err(format!("cannot read peer '{slug}' token usage: {error}"));
-        }
-    }
-    let used = turns.values().copied().fold(0_u64, u64::saturating_add);
-    Ok(Some(PeerTokenBudgetStatus { limit, used }))
-}
-
-/// Append one turn's spend. Duplicate terminal delivery is safe: the reader
-/// counts each turn id once. This is a turn-boundary budget, like goal budgets.
-pub(crate) fn charge_peer_token_budget(
-    peers_root: &Path,
-    slug: &str,
-    turn_id: &str,
-    tokens: u64,
-) -> Result<(), String> {
-    if peer_token_budget_status(peers_root, slug)?.is_none() {
-        return Ok(());
-    }
-    let dir = staged_peer_dir(peers_root, slug)
-        .ok_or_else(|| format!("peer '{slug}' is no longer staged"))?;
-    if let Err(error) = peer_io::append_peer_line_durable(
-        &dir,
-        "token_budget_usage",
-        &format!("{turn_id} {tokens}\n"),
-    ) {
-        let _ = peer_io::write_peer_file_durable(&dir, "token_budget_error", &error.to_string());
-        return Err(format!("cannot record peer '{slug}' token usage: {error}"));
-    }
-    Ok(())
-}
+pub(crate) use peer_io::budget::admit_peer_token_budget;
+#[cfg(feature = "api")]
+pub(crate) use peer_io::budget::charge_peer_token_budget;
+use peer_io::budget::peer_token_budget_status;
 
 /// Stage a peer with a budget and any declared files its first model request
 /// must bring ([`first_inputs`]). The files are checked against
