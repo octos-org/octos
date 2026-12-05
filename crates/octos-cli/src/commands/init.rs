@@ -865,8 +865,8 @@ pub struct InitCommand {
     #[arg(long)]
     pub custom_model: Option<String>,
 
-    /// API protocol to write with --custom-base-url: openai or anthropic.
-    #[arg(long, value_parser = ["openai", "anthropic"])]
+    /// API protocol to write with --custom-base-url: openai, anthropic, responses, or responses_ws.
+    #[arg(long, value_parser = ["openai", "anthropic", "responses", "responses_ws"])]
     pub custom_api_type: Option<String>,
 
     /// Environment variable containing the API key for --custom-base-url.

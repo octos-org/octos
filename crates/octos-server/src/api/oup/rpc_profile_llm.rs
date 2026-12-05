@@ -381,12 +381,12 @@ pub(super) fn llm_selection_activation_error(
         ))
         .with_data(json!({ "kind": "llm_provider_unresolved" })));
     };
-    // Key requirement mirrors `create_provider_with_api_type`: the
-    // `anthropic`/`responses` protocol overrides always need a key (even on
-    // registry-keyless families), `custom` always needs one, otherwise the
-    // registry entry decides. A family the registry doesn't know cannot be
-    // constructed at all — reject rather than persist a guaranteed
-    // bootstrap failure (codex P1).
+    // Key requirement mirrors `create_provider_with_api_type`: the `anthropic`
+    // protocol override always needs a key (even on registry-keyless families),
+    // `custom` always needs one, and `responses` / `responses_ws` honor the
+    // registry entry so keyless local/vllm/ollama lanes work without a dummy
+    // key. A family the registry doesn't know cannot be constructed at all —
+    // reject rather than persist a guaranteed bootstrap failure (codex P1).
     let api_type = selection
         .route
         .as_ref()
@@ -409,7 +409,8 @@ pub(super) fn llm_selection_activation_error(
             .with_data(json!({ "kind": "llm_provider_unresolved", "family": family })));
         };
         match api_type {
-            Some("anthropic") | Some("responses") => true,
+            Some("anthropic") => true,
+            Some("responses" | "responses_ws") => entry.requires_api_key,
             _ => entry.requires_api_key,
         }
     };

@@ -46,7 +46,8 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
         .as_deref()
         .is_none_or(|url| Some(url.trim_end_matches('/')) == ENTRY.default_base_url);
     if is_openai_direct && is_responses_capable(&model) {
-        let mut provider = OpenAIResponsesProvider::new(&key, &model);
+        let mut provider =
+            OpenAIResponsesProvider::new(&key, &model).with_response_continuation(true);
         if let Some((t, c)) = http_timeout {
             provider = provider.with_http_timeout(t, c);
         }

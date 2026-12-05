@@ -202,7 +202,7 @@ pub fn resolve_model_discovery(
     // rewrite. A family that declares discovery Unsupported (vertex) stays
     // manual-only: no protocol override conjures up a listing endpoint it
     // does not have.
-    if matches!(api_type, Some("responses" | "oasp")) {
+    if matches!(api_type, Some("responses" | "responses_ws" | "oasp")) {
         return match entry {
             Some(entry) => match entry.model_discovery {
                 unsupported @ ModelDiscovery::Unsupported(_) => unsupported.into(),
