@@ -236,13 +236,13 @@ fn migrate_legacy_redb_if_needed(db: &EpisodeSqliteDb, data_dir: &Path) -> Resul
 /// dimension)` lets the store detect same-dimension switches at boot rather
 /// than silently mixing vectors from different spaces.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct EmbeddingProvenance {
+pub struct EmbeddingSpace {
     pub provider: String,
     pub model: String,
     pub dimension: usize,
 }
 
-impl EmbeddingProvenance {
+impl EmbeddingSpace {
     pub fn new(provider: impl Into<String>, model: impl Into<String>, dimension: usize) -> Self {
         Self {
             provider: provider.into(),
@@ -255,9 +255,9 @@ impl EmbeddingProvenance {
 /// Recorded when an `EpisodeStore` is opened with an active embedding space
 /// that disagrees with the provenance persisted in `episodes.redb`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EmbeddingProvenanceMismatch {
-    pub stored: EmbeddingProvenance,
-    pub active: EmbeddingProvenance,
+pub struct EmbeddingSpaceMismatch {
+    pub stored: EmbeddingSpace,
+    pub active: EmbeddingSpace,
 }
 
 /// Default embedding dimension (OpenAI text-embedding-3-small), used when the
@@ -608,13 +608,13 @@ pub struct EpisodeStore {
     index_write_gate: Arc<tokio::sync::Mutex<()>>,
     dimension: std::sync::atomic::AtomicUsize,
     /// Active embedding provenance this handle was opened or reset with, if any.
-    active_provenance: RwLock<Option<EmbeddingProvenance>>,
+    active_provenance: RwLock<Option<EmbeddingSpace>>,
     /// Persisted embedding provenance loaded from `episodes.redb`.
-    stored_provenance: RwLock<Option<EmbeddingProvenance>>,
+    stored_provenance: RwLock<Option<EmbeddingSpace>>,
     /// Set when the store was opened with an active embedding model/provider
     /// that disagrees with the persisted provenance (including same-dimension
     /// model switches), flagging that stored embeddings must be re-embedded.
-    provenance_mismatch: RwLock<Option<EmbeddingProvenanceMismatch>>,
+    provenance_mismatch: RwLock<Option<EmbeddingSpaceMismatch>>,
     /// Per-episode OS locks and durable completion markers used by
     /// `store_if_absent`. Unlike the locked redb, these files are shared by
     /// canonical and degraded processes and make crash/restart handoffs
@@ -633,7 +633,7 @@ fn sqlite_data_version(db: &EpisodeSqliteDb) -> Result<i64> {
     Ok(version)
 }
 
-fn read_stored_provenance(conn: &Connection) -> Result<Option<EmbeddingProvenance>> {
+fn read_stored_provenance(conn: &Connection) -> Result<Option<EmbeddingSpace>> {
     let stored = conn
         .query_row(
             "SELECT value FROM metadata WHERE key = ?1",
@@ -641,16 +641,16 @@ fn read_stored_provenance(conn: &Connection) -> Result<Option<EmbeddingProvenanc
             |row| row.get::<_, String>(0),
         )
         .optional()?
-        .and_then(|v| serde_json::from_str::<EmbeddingProvenance>(&v).ok());
+        .and_then(|v| serde_json::from_str::<EmbeddingSpace>(&v).ok());
     Ok(stored)
 }
 
 fn compute_provenance_mismatch(
-    active: Option<&EmbeddingProvenance>,
-    stored: Option<&EmbeddingProvenance>,
-) -> Option<EmbeddingProvenanceMismatch> {
+    active: Option<&EmbeddingSpace>,
+    stored: Option<&EmbeddingSpace>,
+) -> Option<EmbeddingSpaceMismatch> {
     match (active, stored) {
-        (Some(active), Some(stored)) if stored != active => Some(EmbeddingProvenanceMismatch {
+        (Some(active), Some(stored)) if stored != active => Some(EmbeddingSpaceMismatch {
             stored: stored.clone(),
             active: active.clone(),
         }),
@@ -660,8 +660,8 @@ fn compute_provenance_mismatch(
 
 struct HybridIndexSnapshot {
     index: HybridIndex,
-    stored_provenance: Option<EmbeddingProvenance>,
-    provenance_mismatch: Option<EmbeddingProvenanceMismatch>,
+    stored_provenance: Option<EmbeddingSpace>,
+    provenance_mismatch: Option<EmbeddingSpaceMismatch>,
     data_version: i64,
 }
 
@@ -671,7 +671,7 @@ struct HybridIndexSnapshot {
 fn rebuild_hybrid_index_snapshot(
     db: &EpisodeSqliteDb,
     dimension: usize,
-    active_provenance: Option<&EmbeddingProvenance>,
+    active_provenance: Option<&EmbeddingSpace>,
 ) -> Result<HybridIndexSnapshot> {
     let mut conn = db.lock();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
@@ -775,7 +775,7 @@ impl EpisodeStore {
     /// `(provider, model, dimension)` embedding provenance in `episodes.redb`.
     pub async fn open_with_provenance(
         data_dir: impl AsRef<Path>,
-        provenance: EmbeddingProvenance,
+        provenance: EmbeddingSpace,
     ) -> Result<Self> {
         let dim = provenance.dimension;
         Self::open_inner(data_dir.as_ref(), false, dim, Some(provenance)).await
@@ -813,7 +813,7 @@ impl EpisodeStore {
     /// [`Self::open_or_degraded`] with persisted embedding provenance checking.
     pub async fn open_or_degraded_with_provenance(
         data_dir: impl AsRef<Path>,
-        provenance: EmbeddingProvenance,
+        provenance: EmbeddingSpace,
     ) -> Result<Self> {
         let dim = provenance.dimension;
         Self::open_inner(data_dir.as_ref(), true, dim, Some(provenance)).await
@@ -823,7 +823,7 @@ impl EpisodeStore {
         data_dir: &Path,
         _allow_degraded: bool,
         dimension: usize,
-        active_provenance: Option<EmbeddingProvenance>,
+        active_provenance: Option<EmbeddingSpace>,
     ) -> Result<Self> {
         let data_dir = data_dir.to_path_buf();
         tokio::fs::create_dir_all(&data_dir)
@@ -948,7 +948,7 @@ impl EpisodeStore {
     }
 
     /// Persisted embedding provenance stored in `episodes.redb`, if recorded.
-    pub fn stored_embedding_provenance(&self) -> Option<EmbeddingProvenance> {
+    pub fn stored_embedding_provenance(&self) -> Option<EmbeddingSpace> {
         self.stored_provenance
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -958,7 +958,7 @@ impl EpisodeStore {
     /// Present when the active embedding model/provider disagreed with the
     /// stored provenance at open time (including same-dimension model switches),
     /// signaling that stored embeddings need reindexing.
-    pub fn provenance_mismatch(&self) -> Option<EmbeddingProvenanceMismatch> {
+    pub fn provenance_mismatch(&self) -> Option<EmbeddingSpaceMismatch> {
         self.provenance_mismatch
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -967,7 +967,7 @@ impl EpisodeStore {
 
     /// Clear stale embeddings after a provenance change, persist `active`,
     /// rebuild the BM25-only in-memory index, and clear the mismatch flag.
-    pub async fn reset_embedding_provenance(&self, active: EmbeddingProvenance) -> Result<()> {
+    pub async fn reset_embedding_provenance(&self, active: EmbeddingSpace) -> Result<()> {
         use std::sync::atomic::Ordering;
 
         let Some(db) = self.db.clone() else {
@@ -1577,7 +1577,7 @@ impl EpisodeStore {
         enum WriteOutcome {
             Written,
             ProvenanceMismatch {
-                mismatch: EmbeddingProvenanceMismatch,
+                mismatch: EmbeddingSpaceMismatch,
                 snapshot: Box<HybridIndexSnapshot>,
             },
             DimensionMismatch {
@@ -2035,8 +2035,8 @@ mod t14_store_tests {
     async fn t14_same_dimension_model_switch_triggers_provenance_mismatch_and_blocks_mixed_vectors()
     {
         let dir = tempfile::tempdir().unwrap();
-        let prov_a = EmbeddingProvenance::new("openai", "text-embedding-3-small", 4);
-        let prov_b = EmbeddingProvenance::new("cohere", "embed-v4-1536", 4);
+        let prov_a = EmbeddingSpace::new("openai", "text-embedding-3-small", 4);
+        let prov_b = EmbeddingSpace::new("cohere", "embed-v4-1536", 4);
 
         {
             let store = EpisodeStore::open_with_provenance(dir.path(), prov_a.clone())
@@ -2116,7 +2116,7 @@ mod t14_store_tests {
     async fn t22_episode_store_migrates_legacy_redb_to_sqlite_wal_and_creates_bak() {
         let dir = tempfile::tempdir().unwrap();
         let legacy_path = dir.path().join(LEGACY_REDB_FILENAME);
-        let prov = EmbeddingProvenance::new("openai", "text-embedding-3-small", 4);
+        let prov = EmbeddingSpace::new("openai", "text-embedding-3-small", 4);
         let ep = make_episode("legacy-ep-1", "migrated legacy episode from redb");
         let ep_json = serde_json::to_string(&ep).unwrap();
         let cwd_str = ep.working_dir.to_string_lossy().to_string();
@@ -2261,8 +2261,8 @@ mod t14_store_tests {
     #[tokio::test]
     async fn polish_wal_multi_handle_same_dimension_reindex_preserves_provenance_safety() {
         let dir = tempfile::tempdir().unwrap();
-        let prov_a = EmbeddingProvenance::new("openai", "text-embedding-model-a", 4);
-        let prov_b = EmbeddingProvenance::new("voyage", "voyage-model-b", 4);
+        let prov_a = EmbeddingSpace::new("openai", "text-embedding-model-a", 4);
+        let prov_b = EmbeddingSpace::new("voyage", "voyage-model-b", 4);
 
         // Two handles opened with model A (same 4-d space) before handle B reindexes.
         let handle_a_reader = EpisodeStore::open_with_provenance(dir.path(), prov_a.clone())

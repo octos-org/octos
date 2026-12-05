@@ -1,6 +1,6 @@
 //! Pending structured-user-question store (UPCR-2026-023).
 //!
-//! Mirrors [`crate::contracts::approvals::PendingApprovalStore`] for the
+//! Mirrors [`crate::ui_stores::approvals::PendingApprovalStore`] for the
 //! `ask_user_question` flow: a per-`question_id` map holding the originating
 //! [`UserQuestionRequestedEvent`] and a oneshot `Sender` the
 //! `user_question/respond` handler resolves. The blocked

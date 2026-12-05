@@ -230,7 +230,6 @@ pub(super) fn native_review_tools(
     (Arc::new(tools), external_permissions)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_native_code_review_turn(
     ws: WsConnection,
     state: Arc<AppState>,
@@ -845,7 +844,6 @@ pub(super) fn native_review_task(
 // The specialist spawn needs the join set, connection/ledger handles, the
 // review's session/profile/workspace scope, and the dispatch policy as
 // separate pieces — a flat dependency list, not a missing struct.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_spawn_cli_review_specialist(
     joins: &mut tokio::task::JoinSet<NativeCodeReviewResult>,
     ws: &WsConnection,
@@ -1419,7 +1417,7 @@ impl ChildStreamCoalescer {
 /// `failure` carries the structured verifier outcome line when the agent
 /// CLAIMED completion but verification refused it — previously the kind was
 /// dropped at this station entirely.
-pub(super) struct InteractiveSentinelOutcome {
+pub(super) struct InteractiveCompletionOutcome {
     /// Old bool contract preserved: did the goal actually flip to complete?
     pub(super) completed: bool,
     /// Canonical Display line (`verifier {kind} (attempt n/2): …`) plus the
@@ -1451,7 +1449,7 @@ pub(super) fn goal_verifier_warning_event(
 }
 
 /// Same wire shape for the interactive consumer, which holds the already-
-/// rendered canonical (kind, line) pair from `InteractiveSentinelOutcome`.
+/// rendered canonical (kind, line) pair from `InteractiveCompletionOutcome`.
 pub(super) fn goal_verifier_failure_warning(
     session_id: &SessionKey,
     kind: &str,
@@ -1479,11 +1477,11 @@ pub(super) async fn run_interactive_sentinel_completion(
     bound_goal_id: &str,
     reply: &str,
     ledger_data_dir: Option<&Path>,
-) -> InteractiveSentinelOutcome {
+) -> InteractiveCompletionOutcome {
     // Loop-engineering completion gate: only spend the INDEPENDENT verifier
     // LLM call when the agent actually CLAIMS completion.
     if !orchestrator.goal_completion_claimed(reply) {
-        return InteractiveSentinelOutcome {
+        return InteractiveCompletionOutcome {
             completed: false,
             failure: None,
         };
@@ -1492,7 +1490,7 @@ pub(super) async fn run_interactive_sentinel_completion(
     // objective); no goal / wrong profile ⇒ nothing to verify.
     let Some(snapshot) = orchestrator.goal_verification_snapshot(pinned_goal_key, charge_profile)
     else {
-        return InteractiveSentinelOutcome {
+        return InteractiveCompletionOutcome {
             completed: false,
             failure: None,
         };
@@ -1507,7 +1505,7 @@ pub(super) async fn run_interactive_sentinel_completion(
             current_goal_id = %snapshot.goal_id,
             "interactive sentinel: goal changed since dispatch — stale claim refused"
         );
-        return InteractiveSentinelOutcome {
+        return InteractiveCompletionOutcome {
             completed: false,
             failure: None,
         };
@@ -1542,7 +1540,7 @@ pub(super) async fn run_interactive_sentinel_completion(
         // #1957 (codex #1) — sync a sentinel completion into the ledger.
         ledger_data_dir,
     );
-    InteractiveSentinelOutcome {
+    InteractiveCompletionOutcome {
         completed,
         failure: if completed || outcome.is_done() {
             None

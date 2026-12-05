@@ -405,7 +405,7 @@ impl ExternalTurns {
         chat: &BoundChat,
         turn: &TurnId,
         id: &ApprovalId,
-    ) -> Option<crate::contracts::approvals::ApprovalEntryState> {
+    ) -> Option<crate::ui_stores::approvals::ApprovalEntryState> {
         self.contracts.approvals.external_state(
             chat.session_id(),
             turn,

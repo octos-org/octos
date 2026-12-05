@@ -2,7 +2,7 @@
 //!
 //! Lifted VERBATIM out of the `api`-gated `api::ui_protocol` tree (Phase 3 of
 //! bringing peer-agent goal into `octos chat`, mirroring the Phase 0 autonomy
-//! extraction and the Phase 3 `crate::contracts` extraction). No logic changed:
+//! extraction and the Phase 3 `crate::ui_stores` extraction). No logic changed:
 //! only module placement and item visibility (`pub(crate)`), so the serve/WS
 //! path keeps calling the exact same functions through a glob re-import.
 //!
@@ -25,7 +25,7 @@
 //! * the process-global [`peer_wire_registry`] mapping `"{profile}:peer:{slug}"`
 //!   to the peer's live `SessionKey`
 //!
-//! The wire registry and `crate::contracts::contract_stores()` are BOTH
+//! The wire registry and `crate::ui_stores::contract_stores()` are BOTH
 //! process-global `OnceLock`s. That is the whole reason a single-process
 //! `octos chat --peers` can work: the peer's own approval/question requester
 //! registers its oneshot in the same registry the master's `peer_respond`
@@ -45,7 +45,7 @@ use tracing::{debug, info, warn};
 
 use crate::autonomy::agent_orchestrator::default_agent_orchestrator;
 use crate::build_cache::pool::{BuildCacheConfig, Slot, SlotOutcome};
-use crate::contracts::UiProtocolContractStores;
+use crate::ui_stores::UiProtocolContractStores;
 
 pub mod app_binding;
 pub(crate) mod first_inputs;
@@ -3638,7 +3638,7 @@ pub(crate) fn peer_respond_resolve(
                     // #P1-5 — publish the canonical `approval/decided` + audit,
                     // attributing the master, before waking the approved runtime.
                     let tool_name = outcome.context.as_ref().map(|ctx| ctx.tool_name.clone());
-                    let event = crate::contracts::approvals::build_decided_event(
+                    let event = crate::ui_stores::approvals::build_decided_event(
                         &params,
                         outcome,
                         origin_session,
@@ -3647,10 +3647,10 @@ pub(crate) fn peer_respond_resolve(
                     on_approval_decided(&event, tool_name.as_deref())
                 })
                 .map_err(|err| match err {
-                    crate::contracts::approvals::ApprovalRespondPersistError::Rpc(err) => {
+                    crate::ui_stores::approvals::ApprovalRespondPersistError::Rpc(err) => {
                         format!("could not resolve peer '{slug}' approval: {}", err.message)
                     }
-                    crate::contracts::approvals::ApprovalRespondPersistError::Persist(err) => {
+                    crate::ui_stores::approvals::ApprovalRespondPersistError::Persist(err) => {
                         format!("could not persist peer '{slug}' approval decision: {err}")
                     }
                 })?;

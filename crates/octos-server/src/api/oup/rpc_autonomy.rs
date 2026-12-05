@@ -444,7 +444,6 @@ pub(super) fn raw_autonomy_rpc_with_orchestrator_and_ledger(
 // Raw-dispatch entry point: it threads the full per-request dispatch context
 // (connection, stores, negotiated features, profile scope, rpc id) through to
 // every raw method arm, so the wide flat parameter list is intentional.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_raw_appui_rpc(
     ws: &WsConnection,
     state: &Arc<AppState>,
@@ -475,7 +474,6 @@ pub(super) async fn handle_raw_appui_rpc(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_raw_appui_rpc_with_identity(
     ws: &WsConnection,
     state: &Arc<AppState>,

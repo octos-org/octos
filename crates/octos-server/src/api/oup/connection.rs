@@ -144,7 +144,7 @@ pub(crate) struct WsConnection {
     /// mode, so closing a revoked grant also stops its admitted work.
     pub(super) session_ingress: bool,
     pub(super) ingress_generation: Option<u64>,
-    pub(super) _ingress_scope_lifetime: Option<crate::contracts::background_work::ScopeLease>,
+    pub(super) _ingress_scope_lifetime: Option<crate::ui_stores::background_work::ScopeLease>,
     /// Sessions with a live ledger forwarder running for this connection,
     /// counted per session. Held by [`LiveForwarderRegistration`] for the
     /// forwarder task's lifetime, so the synchronous send helpers can tell
@@ -603,7 +603,7 @@ impl FrameSink for WsConnection {
 }
 
 // `UiProtocolContractStores` + `contract_stores()` moved VERBATIM to the
-// non-`api` `crate::contracts` (Phase 3 of goal-in-chat), so `octos chat
+// non-`api` `crate::ui_stores` (Phase 3 of goal-in-chat), so `octos chat
 // --peers` shares the identical process-global pending-prompt registry. Used
 // here through the `use` at the top of this file; no logic changed.
 

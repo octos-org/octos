@@ -3453,7 +3453,7 @@ impl UiProtocolApprovalRequester {
         &self,
         event: ApprovalRequestedEvent,
         once_only: bool,
-        connector: Option<crate::contracts::approvals::ConnectorDecision>,
+        connector: Option<crate::ui_stores::approvals::ConnectorDecision>,
     ) -> ToolApprovalDecision {
         let approval_id = event.approval_id.clone();
         let external_turn = self.ws.is_external();

@@ -307,19 +307,6 @@ impl InProcessAgentOrchestrator {
         None
     }
 
-    /// The default keeper profile's data dir for fleet-driven ledger syncs (see
-    /// [`Self::set_fleet_ledger_data_dir`]); `None` when never wired.
-    #[allow(dead_code)]
-    pub(crate) fn fleet_ledger_data_dir(&self) -> Option<std::path::PathBuf> {
-        let state = self.state();
-        if let Some(default_id) = state.default_fleet_profile_id.as_deref()
-            && let Some(dir) = state.fleet_ledger_data_dirs.get(default_id)
-        {
-            return Some(dir.clone());
-        }
-        state.fleet_ledger_data_dir.clone()
-    }
-
     /// #1857 PR 4a — drain the fleet outbox once against this orchestrator's
     /// continuation scheduler. Thin wrapper over the singleton-free core
     /// [`crate::autonomy::fleet_wake::drain_fleet_outbox_once`]: it supplies a

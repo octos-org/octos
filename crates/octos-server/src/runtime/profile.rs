@@ -2284,11 +2284,11 @@ pub async fn open_recall_store_strict(
 pub fn episode_embedding_provenance(
     config: &Config,
     embedder: Option<&dyn octos_llm::EmbeddingProvider>,
-) -> Option<octos_memory::EmbeddingProvenance> {
+) -> Option<octos_memory::EmbeddingSpace> {
     let provider = embedder.filter(|e| e.is_ready())?;
     let dim = provider.dimension();
     match config.embedding.as_ref() {
-        None => Some(octos_memory::EmbeddingProvenance::new(
+        None => Some(octos_memory::EmbeddingSpace::new(
             "bundled",
             crate::embed_model::DEFAULT_MODEL_ID,
             dim,
@@ -2299,7 +2299,7 @@ pub fn episode_embedding_provenance(
                 .clone()
                 .or_else(|| e.model_path.clone())
                 .unwrap_or_else(|| crate::embed_model::DEFAULT_MODEL_ID.to_string());
-            Some(octos_memory::EmbeddingProvenance::new(
+            Some(octos_memory::EmbeddingSpace::new(
                 e.provider.clone(),
                 model,
                 dim,

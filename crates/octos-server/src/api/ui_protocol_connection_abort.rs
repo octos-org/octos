@@ -246,7 +246,7 @@ fn observe_background_grant_read(
     profile: &str,
     expected_hash: Option<&str>,
     fail_closed_on_error: bool,
-) -> Result<crate::contracts::background_work::Observation, RpcError> {
+) -> Result<crate::ui_stores::background_work::Observation, RpcError> {
     let grants = match read {
         Ok(snapshot) => snapshot.records().to_vec(),
         Err(error) if !fail_closed_on_error => {
@@ -288,11 +288,11 @@ fn observe_background_grant_snapshot(
     grants: Vec<octos_agent::bridge::work_secret::WorkSecretGrantRecord>,
     expected_hash: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<crate::contracts::background_work::Observation, RpcError> {
+) -> Result<crate::ui_stores::background_work::Observation, RpcError> {
     let stamp = grants
         .into_iter()
         .find(|grant| grant.session_id == session.0)
-        .map(|grant| crate::contracts::background_work::GrantStamp {
+        .map(|grant| crate::ui_stores::background_work::GrantStamp {
             active: grant.active(now),
             token_hash: grant.token_hash,
             created_at: grant.created_at,
@@ -425,7 +425,7 @@ async fn bind_ingress_generation(
     scope: &SessionIngressScope,
     profile: &str,
     turn_profile: &str,
-) -> Result<(u64, crate::contracts::background_work::ScopeLease), (u16, &'static str)> {
+) -> Result<(u64, crate::ui_stores::background_work::ScopeLease), (u16, &'static str)> {
     // Complete the blocking read before taking the global admission lock. The
     // same snapshot and timestamp still drive validation and observation.
     await_ingress_bind_read_gate(&scope.session_id).await;

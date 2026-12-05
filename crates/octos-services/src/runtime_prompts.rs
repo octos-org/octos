@@ -27,11 +27,6 @@ pub const CLIENT_HANDLED_COMMANDS: &[&str] = &["status", "thinking"];
 /// daily notes + bank summary combined); use
 /// [`crate::config::MemoryConfig::effective_max_inject_tokens`] to resolve it
 /// from config.
-// These are the cohesive set of bootstrap inputs a system prompt is composed
-// from (persona base, data/project dirs, memory + skills sources, and the two
-// resolved memory knobs); they don't group into a smaller, meaningful sub-type,
-// so the arg count is expected here.
-#[allow(clippy::too_many_arguments)]
 /// The base system prompt split at the memory slot. Memory is injected as
 /// a NAMED per-agent prompt segment BETWEEN these halves (the pre-refactor
 /// order was `…bootstrap/soul → memory → skills/tool prefs`; keeping the

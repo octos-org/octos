@@ -16,7 +16,7 @@ pub(super) async fn run_standalone_turn(
     state: Arc<AppState>,
     ledger: Arc<UiProtocolLedger>,
     contracts: Arc<UiProtocolContractStores>,
-    background_work: Arc<crate::contracts::background_work::BackgroundWork>,
+    background_work: Arc<crate::ui_stores::background_work::BackgroundWork>,
     features: ConnectionUiFeatures,
     params: TurnStartParams,
     // Voice (语音轮): made `mut` so the serve/WS turn/start path can merge

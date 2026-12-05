@@ -75,11 +75,11 @@ macro_rules! meta {
     };
 }
 
-mod contract;
-// The contract split must not ripple: every historical
+mod spec;
+// The spec split must not ripple: every historical
 // `crate::autonomy::agent_orchestrator::…` path (≈150 fan-in sites) keeps
 // resolving via this re-export.
-pub(crate) use contract::*;
+pub(crate) use spec::*;
 
 mod prompts;
 mod types;
@@ -100,18 +100,20 @@ use loop_engine::*;
 use monitor_bridge::*;
 use specialist_registry::*;
 
-#[allow(unused_imports)]
 pub(crate) use goal_engine::{
     GoalDispatchInFlightGuard, VERIFIER_MAX_ATTEMPTS,
-    install_goal_task_row_observers_resolving_at_callback, install_peer_restore_observers_composed,
     install_peer_restore_observers_resolving_at_callback, verifier_evidence_digest,
+};
+#[cfg(feature = "api")]
+pub(crate) use goal_engine::{
+    install_goal_task_row_observers_resolving_at_callback, install_peer_restore_observers_composed,
     wire_key_from_goal_key,
 };
-#[allow(unused_imports)]
+#[cfg(feature = "api")]
 pub(crate) use loop_engine::route_terminal_event_to_continuation_queue;
-#[allow(unused_imports)]
+#[cfg(feature = "api")]
 pub(crate) use monitor_bridge::{OrchestratorMonitorSink, set_monitor_expired_sink};
-#[allow(unused_imports)]
+#[cfg(feature = "api")]
 pub(crate) use specialist_registry::upsert_background_task_agent;
 
 /// #1865 — `Clone` is shallow (an `Arc` bump over [`OrchestratorShared`]):
@@ -412,7 +414,6 @@ fn session_controls_target(requested: &SessionKey, target: &SessionKey) -> bool 
 
 /// Reject access to an entity owned by another profile or by a session the
 /// requester does not control.
-#[allow(clippy::too_many_arguments)]
 fn ensure_entity_scope(
     kind: &'static str,
     noun: &str,

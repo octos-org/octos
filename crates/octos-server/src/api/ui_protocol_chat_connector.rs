@@ -301,7 +301,7 @@ impl octos_agent::mcp::McpChatApproval for ConnectorToolAccess {
         }));
         let remember = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let revoked = self.revoked.clone();
-        let consent = crate::contracts::approvals::ConnectorDecision {
+        let consent = crate::ui_stores::approvals::ConnectorDecision {
             remember: remember.clone(),
             revoked: Arc::new(move || revoked.is_cancelled()),
         };

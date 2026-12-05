@@ -26,7 +26,6 @@ pub use octos_server::config_watcher;
 #[cfg(feature = "api")]
 pub use octos_server::content_catalog;
 pub use octos_server::context_manager;
-pub use octos_server::contracts;
 pub use octos_server::conversation_episode;
 pub use octos_server::conversation_outcome;
 pub use octos_server::cron_tool;
@@ -73,6 +72,7 @@ pub use octos_server::tenant;
 pub use octos_server::tools;
 pub use octos_server::turn_loop;
 pub use octos_server::turn_trace;
+pub use octos_server::ui_stores;
 #[cfg(feature = "api")]
 pub use octos_server::updater;
 pub use octos_server::usage_ledger;

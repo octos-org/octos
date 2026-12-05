@@ -76,7 +76,7 @@ pub(super) struct TurnRun {
     pub(super) state: Arc<AppState>,
     pub(super) ledger: Arc<UiProtocolLedger>,
     pub(super) contracts: Arc<UiProtocolContractStores>,
-    pub(super) background_work: Arc<crate::contracts::background_work::BackgroundWork>,
+    pub(super) background_work: Arc<crate::ui_stores::background_work::BackgroundWork>,
     pub(super) features: ConnectionUiFeatures,
     pub(super) params: TurnStartParams,
     pub(super) prompt: String,
@@ -222,8 +222,8 @@ pub(super) struct AdmittedTurn {
     turn_id: TurnId,
     turn_state: Arc<TokioMutex<TurnState>>,
     abort: AbortHandle,
-    start: oneshot::Sender<Arc<crate::contracts::background_work::BackgroundWork>>,
-    background_work: Arc<crate::contracts::background_work::BackgroundWork>,
+    start: oneshot::Sender<Arc<crate::ui_stores::background_work::BackgroundWork>>,
+    background_work: Arc<crate::ui_stores::background_work::BackgroundWork>,
 }
 
 impl AdmittedTurn {
@@ -1169,10 +1169,10 @@ impl<'a> SessionTurnService<'a> {
             },
         ) {
             Ok(outcome) => outcome,
-            Err(crate::contracts::approvals::ApprovalRespondPersistError::Rpc(error)) => {
+            Err(crate::ui_stores::approvals::ApprovalRespondPersistError::Rpc(error)) => {
                 return Err(Refused::Error(error));
             }
-            Err(crate::contracts::approvals::ApprovalRespondPersistError::Persist(error)) => {
+            Err(crate::ui_stores::approvals::ApprovalRespondPersistError::Persist(error)) => {
                 return Err(Refused::Error(error));
             }
         };

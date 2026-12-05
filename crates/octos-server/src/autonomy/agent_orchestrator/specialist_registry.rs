@@ -530,7 +530,6 @@ impl InProcessAgentOrchestrator {
 
     // The ping payload mirrors the wire contract field-for-field; bundling
     // the optional fields into a struct would drift from the RPC surface.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_agent_ping(
         &self,
         agent_id: &str,
@@ -1200,7 +1199,6 @@ pub(super) fn persist_agent_terminal(state: &AutonomyRuntimeState, agent: &Auton
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn persist_agent_heartbeat_detached(
     store: SupervisorStore,
     agent: AutonomyAgentRecord,

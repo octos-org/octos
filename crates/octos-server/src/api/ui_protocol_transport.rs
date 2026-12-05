@@ -223,13 +223,13 @@ use crate::context_manager::{
     load_or_rebuild_context_manager, persist_context_manager_snapshot, prompt_message_matches,
     record_prompt_messages_not_covered_by_context,
 };
-use crate::contracts::UiProtocolContractStores;
-use crate::contracts::approvals::PendingApprovalStore;
-use crate::contracts::diff::PendingDiffPreviewStore;
-use crate::contracts::questions::PendingQuestionStore;
-use crate::contracts::scope::{MatchKey, ScopePolicy};
-use crate::contracts::voice_admission::VoiceAdmissionClaim;
 use crate::peers::*;
+use crate::ui_stores::UiProtocolContractStores;
+use crate::ui_stores::approvals::PendingApprovalStore;
+use crate::ui_stores::diff::PendingDiffPreviewStore;
+use crate::ui_stores::questions::PendingQuestionStore;
+use crate::ui_stores::scope::{MatchKey, ScopePolicy};
+use crate::ui_stores::voice_admission::VoiceAdmissionClaim;
 use crate::usage_ledger::{
     PersistentUsageLedger, USAGE_LEDGER_FILE, UsageCostSource, UsageEvent, UsageTotals,
 };

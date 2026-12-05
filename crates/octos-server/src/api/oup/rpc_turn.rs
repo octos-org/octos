@@ -2582,7 +2582,7 @@ pub(super) fn record_approval_scope(
     contracts: &UiProtocolContractStores,
     session_id: &SessionKey,
     scope_string: Option<&str>,
-    context: Option<&crate::contracts::approvals::RespondedApprovalContext>,
+    context: Option<&crate::ui_stores::approvals::RespondedApprovalContext>,
     decision: ApprovalDecision,
 ) -> bool {
     let (Some(scope_string), Some(context)) = (scope_string, context) else {

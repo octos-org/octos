@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use super::external_turns::{BoundChat, ExternalTurns, Started, TurnRecord};
 use super::*;
-use crate::contracts::approvals::ApprovalEntryState;
+use crate::ui_stores::approvals::ApprovalEntryState;
 
 /// Telegram accounts that speak for many people: the service account that
 /// forwards channel posts (777000), the anonymous group admin

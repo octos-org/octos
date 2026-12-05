@@ -1047,58 +1047,6 @@ impl SupervisorState {
     }
 }
 
-// This fingerprint follows normal atomic snapshot replacement. It is not a
-// content hash: arbitrary external edits preserving identity/length/timestamps
-// are outside the filesystem cache contract. Missing modification timestamps
-// disable reuse conservatively.
-#[derive(Debug, PartialEq, Eq)]
-struct SnapshotFingerprint {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    identity: (u64, u64),
-}
-
-#[allow(dead_code)]
-#[derive(Debug)]
-struct ContinuationIndex {
-    // Only continuations, global event IDs and last_sequence are retained.
-    state: SupervisorState,
-    snapshot_cutoff: u64,
-    snapshot: Option<SnapshotFingerprint>,
-    offset: u64,
-    boundary_sequence: Option<u64>,
-    extendable: bool,
-}
-
-#[allow(dead_code)]
-impl ContinuationIndex {
-    fn project(state: SupervisorState) -> SupervisorState {
-        SupervisorState {
-            continuations: state.continuations,
-            applied_event_ids: state.applied_event_ids,
-            last_sequence: state.last_sequence,
-            ..SupervisorState::default()
-        }
-    }
-
-    fn apply(&mut self, row: &SupervisorEventLedgerRow) {
-        // Keep the snapshot cutoff fixed, even for out-of-order raw rows.
-        if row.sequence <= self.snapshot_cutoff || !self.state.accept_ledger_row(row) {
-            return;
-        }
-        if matches!(
-            row.event,
-            SupervisorEvent::ContinuationQueued { .. }
-                | SupervisorEvent::ContinuationStarted { .. }
-                | SupervisorEvent::ContinuationCompleted { .. }
-        ) {
-            self.state.apply_event(&row.event, row.recorded_at_ms);
-            self.state.groups.clear();
-        }
-    }
-}
-
 /// In-memory cursor over the on-disk ledger, shared by every clone of a store
 /// (the orchestrator clones its store into drain loops and tasks). It is only
 /// read or written while the cross-process append file-lock is held; the
@@ -1117,9 +1065,6 @@ struct SeqCache {
     ledger_rows: u64,
     /// Appends since the events file was last fsynced (batched-fsync mode).
     appends_since_fsync: u64,
-    /// Independent validity: refreshing this projection never changes the
-    /// sequence cursor or fsync debt, including AlreadyCompleted returns.
-    continuations: Option<ContinuationIndex>,
 }
 
 #[derive(Debug, Clone)]
@@ -1992,10 +1937,6 @@ impl SupervisorStore {
             return Ok(());
         };
         let row_count = u64::try_from(rows.len()).unwrap_or(u64::MAX);
-        // Move, never clone the growing index. Keep its old checkpoint after
-        // success so the next guard consumes local AND foreign suffix rows in
-        // order. Any uncertain write/sync/metadata failure leaves it invalid.
-        let continuations = cache.continuations.take();
         cache.seeded = false;
         // Count conservatively before I/O: even a failed write/flush may
         // leave rows on disk. Keep their fsync debt until a successful sync
@@ -2024,7 +1965,6 @@ impl SupervisorStore {
         cache.events_len = events_len;
         cache.ledger_rows = cache.ledger_rows.saturating_add(row_count);
         cache.seeded = true;
-        cache.continuations = continuations;
         Ok(())
     }
 
@@ -2117,7 +2057,6 @@ impl SupervisorStore {
     /// failure the cursor is left stale, which the next append detects and
     /// repairs by reseeding from disk.
     fn snapshot_and_compact_locked(&self, cache: &mut SeqCache) -> io::Result<SupervisorSnapshot> {
-        cache.continuations = None;
         let snapshot = self.write_snapshot_locked()?;
         if self.events_path.exists() {
             // #34g — rename_replace handles the previous generation
@@ -2140,19 +2079,6 @@ impl SupervisorStore {
         cache.ledger_rows = 0;
         // The snapshot fsync covered everything the ledger held.
         cache.appends_since_fsync = 0;
-        cache.continuations = Some(ContinuationIndex {
-            state: SupervisorState {
-                continuations: snapshot.state.continuations.clone(),
-                applied_event_ids: snapshot.state.applied_event_ids.clone(),
-                last_sequence: snapshot.state.last_sequence,
-                ..SupervisorState::default()
-            },
-            snapshot_cutoff: snapshot.last_sequence,
-            snapshot: self.snapshot_fingerprint()?,
-            offset: 0,
-            boundary_sequence: None,
-            extendable: true,
-        });
         Ok(snapshot)
     }
 
@@ -2164,87 +2090,9 @@ impl SupervisorStore {
                 // half-updated cursor; force a reseed from disk on next use.
                 let mut guard = poisoned.into_inner();
                 guard.seeded = false;
-                guard.continuations = None;
                 guard
             }
         }
-    }
-
-    fn snapshot_fingerprint(&self) -> io::Result<Option<SnapshotFingerprint>> {
-        let metadata = match fs::metadata(&self.snapshot_path) {
-            Ok(metadata) => metadata,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Ok(Some(SnapshotFingerprint {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            identity: (metadata.dev(), metadata.ino()),
-        }))
-    }
-
-    // The append lock is held throughout validation, catch-up, check and write.
-    // Take the index before fallible reads; never publish partial replay after
-    // an error and never clone the whole index on the ordinary warm path.
-    #[allow(dead_code)]
-    fn refresh_continuations_locked(&self, cache: &mut SeqCache) -> io::Result<()> {
-        let previous = cache.continuations.take();
-        let snapshot = self.snapshot_fingerprint()?;
-        let disk_len = match fs::metadata(&self.events_path) {
-            Ok(metadata) => metadata.len(),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
-            Err(err) => return Err(err),
-        };
-        let mut index = match previous {
-            Some(mut index)
-                if index.snapshot == snapshot
-                    && snapshot
-                        .as_ref()
-                        .is_none_or(|stamp| stamp.modified.is_some())
-                    && index.extendable
-                    && disk_len >= index.offset
-                    && (index.offset == 0
-                        || (index.boundary_sequence.is_some()
-                            && self.read_last_row_sequence(index.offset)?
-                                == index.boundary_sequence)) =>
-            {
-                if disk_len == index.offset {
-                    cache.continuations = Some(index);
-                    return Ok(());
-                }
-                for row in self.read_ledger_rows_from(index.offset)? {
-                    index.apply(&row);
-                }
-                index
-            }
-            _ => {
-                let (state, snapshot_cutoff) = self.load_state_with_cutoff()?;
-                ContinuationIndex {
-                    state: ContinuationIndex::project(state),
-                    snapshot_cutoff,
-                    snapshot,
-                    offset: 0,
-                    boundary_sequence: None,
-                    extendable: false,
-                }
-            }
-        };
-        index.offset = disk_len;
-        index.boundary_sequence = self.read_last_row_sequence(disk_len)?;
-        index.extendable = if disk_len == 0 {
-            true
-        } else {
-            let mut file = File::open(&self.events_path)?;
-            file.seek(SeekFrom::Start(disk_len - 1))?;
-            let mut byte = [0];
-            file.read_exact(&mut byte)?;
-            byte[0] == b'\n'
-        };
-        cache.continuations = Some(index);
-        Ok(())
     }
 
     /// Bring the in-memory cursor in line with the on-disk ledger. Must be

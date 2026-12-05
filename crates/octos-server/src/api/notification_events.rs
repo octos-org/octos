@@ -12,7 +12,7 @@ use octos_ui_protocol::ui_protocol::{TurnId, UiNotification};
 
 use super::ui_protocol_ledger::{LedgeredUiProtocolEvent, UiProtocolLedgerEvent};
 use super::{AppState, workspace_registry};
-use crate::contracts::UiProtocolContractStores;
+use crate::ui_stores::UiProtocolContractStores;
 
 #[derive(Default)]
 pub(crate) struct NotificationEvents {

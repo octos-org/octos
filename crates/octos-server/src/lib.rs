@@ -30,8 +30,6 @@ pub mod config_watcher;
 pub mod content_catalog;
 #[path = "api/context_manager.rs"]
 pub mod context_manager;
-#[cfg_attr(not(feature = "api"), allow(dead_code))]
-pub mod contracts;
 #[path = "api/conversation_episode.rs"]
 pub mod conversation_episode;
 pub mod conversation_outcome;
@@ -39,6 +37,8 @@ pub mod cron_tool;
 pub mod embed_model;
 pub mod gateway_dispatcher;
 pub mod goal_tool;
+#[cfg_attr(not(feature = "api"), allow(dead_code))]
+pub mod ui_stores;
 pub use octos_memory::consolidate as memory_consolidate;
 pub use octos_services::memory_refresh;
 #[cfg(feature = "api")]
@@ -77,6 +77,5 @@ pub mod tools;
 #[cfg(feature = "api")]
 pub use octos_services::updater;
 pub use octos_store::usage_ledger;
-#[cfg(feature = "api")]
 pub use octos_store::user_store;
 pub use octos_workflows::workflows;

@@ -897,7 +897,7 @@ fn preview_from_file_mutation(
         .map(|files| files.into_iter().map(sanitize_preview_file).collect())
         .unwrap_or_else(|| vec![file_from_mutation_notice(notice)]);
 
-    let safe_path = crate::contracts::sanitize::sanitize_display_path(&notice.path);
+    let safe_path = crate::ui_stores::sanitize::sanitize_display_path(&notice.path);
     DiffPreview {
         session_id,
         preview_id,
@@ -908,7 +908,7 @@ fn preview_from_file_mutation(
 
 fn file_from_mutation_notice(notice: &UiFileMutationNotice) -> DiffPreviewFile {
     DiffPreviewFile {
-        path: crate::contracts::sanitize::sanitize_display_path(&notice.path),
+        path: crate::ui_stores::sanitize::sanitize_display_path(&notice.path),
         old_path: None,
         status: status_from_operation(&notice.operation),
         hunks: Vec::new(),
@@ -916,10 +916,10 @@ fn file_from_mutation_notice(notice: &UiFileMutationNotice) -> DiffPreviewFile {
 }
 
 fn sanitize_preview_file(mut file: DiffPreviewFile) -> DiffPreviewFile {
-    file.path = crate::contracts::sanitize::sanitize_display_path(&file.path);
+    file.path = crate::ui_stores::sanitize::sanitize_display_path(&file.path);
     file.old_path = file
         .old_path
-        .map(|path| crate::contracts::sanitize::sanitize_display_path(&path));
+        .map(|path| crate::ui_stores::sanitize::sanitize_display_path(&path));
     file
 }
 

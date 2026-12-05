@@ -182,18 +182,6 @@ impl SqliteTable<'_> {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub(super) fn remove(&mut self, key: &str) -> Result<Option<KvValue>> {
-        let existing = self.get(key)?;
-        if existing.is_some() {
-            let sql = format!("DELETE FROM {} WHERE k = ?1", self.table);
-            self.conn
-                .execute(&sql, params![key])
-                .wrap_err_with(|| format!("delete from {}", self.table))?;
-        }
-        Ok(existing)
-    }
-
     pub(super) fn iter(&self) -> Result<std::vec::IntoIter<Result<(KvValue, KvValue)>>> {
         let sql = format!("SELECT k, v FROM {} ORDER BY k ASC", self.table);
         let mut stmt = self
