@@ -11,6 +11,7 @@ pub mod bounded_read;
 pub mod gateway;
 pub mod media;
 mod message;
+pub mod resource_rules;
 pub mod resume;
 pub mod secret_redaction;
 pub mod spend;
