@@ -43,7 +43,7 @@ pub struct DoraToolMapping {
     #[serde(default)]
     pub bridge_base_url: String,
     /// Required safety tier for this tool. Strict: unknown tiers fail
-    /// `BridgeConfig::from_json` rather than silently defaulting to `Observe`.
+    /// deserialization rather than silently defaulting to `Observe`.
     #[serde(default)]
     pub safety_tier: SafetyTier,
     /// Optional explicit override of the bridge tool's concurrency class.

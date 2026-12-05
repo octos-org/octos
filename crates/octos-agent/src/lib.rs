@@ -84,16 +84,13 @@ pub use agent::{
     Agent, AgentConfig, AssistantSegmentProvenance, ConversationResponse,
     DEFAULT_SESSION_TIMEOUT_SECS, DEFAULT_TOOL_TIMEOUT_SECS, DEFAULT_WORKER_PROMPT,
     FailedConversationProgress, IncompleteResponseError, PartialTurnUsage, PromptSegmentProvider,
-    RealtimeController, TASK_REPORTER, TokenTracker,
+    TASK_REPORTER, TokenTracker,
     loop_state::{
         LoopDecision, LoopRetryCounters, LoopRetryLimits, LoopRetryState, OCTOS_LOOP_RETRY_TOTAL,
     },
     memory::MIN_EPISODE_SIMILARITY,
     normalize_tool_call_id,
-    realtime::{
-        Heartbeat, HeartbeatState, RealtimeConfig, RealtimeHookEnricher, SensorContextInjector,
-        SensorSnapshot, SensorSource,
-    },
+    realtime::RealtimeConfig,
     rich_output,
     turn_failure::TurnFailure,
     verifier::{AgentVerifierConfig, ErrorClass, VerifierVerdict},

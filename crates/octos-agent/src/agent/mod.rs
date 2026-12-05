@@ -47,7 +47,6 @@ use crate::tools::ToolRegistry;
 use verifier::AgentVerifierConfig;
 
 pub use message_repair::normalize_tool_call_id;
-pub use realtime::RealtimeController;
 pub use turn_state::PartialTurnUsage;
 
 tokio::task_local! {
@@ -487,10 +486,6 @@ pub struct Agent {
     /// by a terminal error so the loop cannot keep emitting identical noise.
     pub(super) loop_detected_recently: Arc<AtomicBool>,
     interactive_failure_budget: bool,
-    /// Optional realtime controller (heartbeat + sensor context injector) for
-    /// robotics operators. Absent by default -- the agent loop behaves exactly
-    /// as before when this is `None`.
-    pub(super) realtime: Option<Arc<RealtimeController>>,
     /// Harness M6.3 compaction contract. When present, the loop performs
     /// preflight compaction before the first LLM call, swaps the summarizer
     /// flavour declared in policy, prunes old tool results to typed
@@ -706,7 +701,6 @@ impl Agent {
             shutdown: Arc::new(AtomicBool::new(false)),
             turn_cancel: tokio_util::sync::CancellationToken::new(),
             loop_detected_recently: Arc::new(AtomicBool::new(false)),
-            realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
             interactive_failure_budget: false,
@@ -792,7 +786,6 @@ impl Agent {
             shutdown: Arc::new(AtomicBool::new(false)),
             turn_cancel: tokio_util::sync::CancellationToken::new(),
             loop_detected_recently: Arc::new(AtomicBool::new(false)),
-            realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
             interactive_failure_budget: false,
@@ -1307,14 +1300,6 @@ impl Agent {
         self.snapshot_manager.clone()
     }
 
-    /// Attach a realtime controller so each loop iteration beats the
-    /// heartbeat, checks for stalls, and (if configured) injects a bounded
-    /// sensor summary into the system prompt.
-    pub fn with_realtime(mut self, controller: Arc<RealtimeController>) -> Self {
-        self.realtime = Some(controller);
-        self
-    }
-
     /// Wire the declarative compaction runner (harness M6.3). Optional — when
     /// absent, the loop falls back to the legacy extractive trim path.
     pub fn with_compaction_runner(
@@ -1369,49 +1354,6 @@ impl Agent {
         &self,
     ) -> Option<Arc<std::sync::Mutex<crate::agent::loop_state::LoopRetryState>>> {
         self.persistent_retry_state.clone()
-    }
-
-    /// Beat the heartbeat once (if a realtime controller is attached) and
-    /// return `Err(AgentError::HeartbeatStalled)` when the controller reports
-    /// a stall. Callers invoke this at the top of each loop iteration so that
-    /// a hung LLM or I/O call can surface a typed error instead of silently
-    /// freezing the robot.
-    pub(super) fn beat_heartbeat(&self, iteration: u32) -> eyre::Result<()> {
-        use realtime::{AgentError, HeartbeatState};
-
-        let Some(controller) = self.realtime.as_ref() else {
-            return Ok(());
-        };
-        if !controller.config().enabled {
-            return Ok(());
-        }
-        match controller.beat_and_check() {
-            HeartbeatState::Alive => Ok(()),
-            HeartbeatState::Stalled => {
-                let timeout_ms = controller.config().heartbeat_timeout_ms;
-                tracing::warn!(
-                    iteration,
-                    timeout_ms,
-                    "realtime heartbeat stalled, aborting iteration"
-                );
-                Err(eyre::Report::new(AgentError::HeartbeatStalled {
-                    iteration,
-                    timeout_ms,
-                }))
-            }
-        }
-    }
-
-    /// Render the sensor context summary (bounded by the configured token
-    /// budget) for the current system prompt, if the realtime controller is
-    /// enabled and has an injector. Returns `None` when realtime is off, the
-    /// injector has no data, or the source is empty.
-    pub(super) fn realtime_sensor_summary(&self) -> Option<String> {
-        let controller = self.realtime.as_ref()?;
-        if !controller.config().enabled {
-            return None;
-        }
-        controller.sensor_summary()
     }
 
     /// Get a snapshot of the current hook context.

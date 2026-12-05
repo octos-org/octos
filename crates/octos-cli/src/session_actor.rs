@@ -284,13 +284,6 @@ fn retry_state_sidecar_path(
     hashed_session_sidecar_path(data_dir, session_key, "retry_state", "json")
 }
 
-fn turn_ledger_sidecar_path(
-    data_dir: &std::path::Path,
-    session_key: &SessionKey,
-) -> std::path::PathBuf {
-    hashed_session_sidecar_path(data_dir, session_key, "turn_ledger", "jsonl")
-}
-
 fn hashed_session_sidecar_path(
     data_dir: &std::path::Path,
     session_key: &SessionKey,
@@ -4489,10 +4482,10 @@ impl ActorFactory {
         if verifier_flag_enabled() {
             let model_label = std::env::var("OCTOS_AGENT_VERIFIER_MODEL")
                 .unwrap_or_else(|_| "session-cheap-verifier".to_string());
-            agent = agent.with_verifier_config(
-                AgentVerifierConfig::with_provider(self.llm_for_compaction.clone(), model_label)
-                    .with_ledger_path(turn_ledger_sidecar_path(&self.data_dir, &session_key)),
-            );
+            agent = agent.with_verifier_config(AgentVerifierConfig::with_provider(
+                self.llm_for_compaction.clone(),
+                model_label,
+            ));
         }
 
         // RFC-1 (issue #1290): wire the mofa_make dispatcher's
