@@ -370,11 +370,7 @@ impl Tool for SendFileTool {
                                 " (deliver the requested file from the current workspace)",
                             );
                         }
-                        return Ok(ToolResult {
-                            output,
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(output));
                     }
                 }
                 Err(_) => {
@@ -566,11 +562,7 @@ impl Tool for SendFileTool {
                  refer to the attachment.",
             );
         }
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     async fn execute_with_context(

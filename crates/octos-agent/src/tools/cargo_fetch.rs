@@ -572,16 +572,8 @@ impl Tool for CargoFetchTool {
             Err(e) => Err(format!("invalid cargo_fetch input: {e}")),
         };
         Ok(match result {
-            Ok(output) => ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            },
-            Err(output) => ToolResult {
-                output,
-                success: false,
-                ..Default::default()
-            },
+            Ok(output) => ToolResult::ok(output),
+            Err(output) => ToolResult::fail(output),
         })
     }
 }

@@ -470,7 +470,7 @@ pub struct HarnessFailureEvent {
     pub extra: HashMap<String, Value>,
 }
 
-/// Typed payload emitted when the `octos-swarm` primitive dispatches a
+/// Typed payload emitted when a swarm dispatcher (formerly `octos-swarm`) dispatches a
 /// batch of contracts to MCP-backed sub-agents. Supervisors consume
 /// these events to render live swarm state and drive re-dispatch on
 /// partial failure.

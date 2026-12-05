@@ -704,20 +704,12 @@ impl Tool for CheckTool {
 
 /// Successful tool result (the check produced an answer).
 fn ok(output: String) -> ToolResult {
-    ToolResult {
-        output,
-        success: true,
-        ..Default::default()
-    }
+    ToolResult::ok(output)
 }
 
 /// Failed tool result (infrastructure error: args/spawn/timeout).
 fn fail(output: String) -> ToolResult {
-    ToolResult {
-        output,
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(output)
 }
 
 /// Last `max_chars` characters of `text` (UTF-8 safe).

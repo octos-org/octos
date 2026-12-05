@@ -235,10 +235,6 @@ impl ToolRegistry {
                 ..Default::default()
             });
         }
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
