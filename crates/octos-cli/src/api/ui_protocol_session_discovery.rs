@@ -49,15 +49,20 @@ async fn deleted_session_state(
 }
 
 async fn note_first_turn_discovery(
+    opened: Option<Arc<TokioMutex<octos_bus::SessionManager>>>,
     state: &Arc<AppState>,
     connection_profile_id: Option<&str>,
     routed_profile_id: Option<&str>,
     session_id: &SessionKey,
     prompt: &str,
 ) -> Option<RpcError> {
-    let sessions =
-        resolve_sessions_for_lookup(state, connection_profile_id, routed_profile_id, session_id)
-            .await?;
+    let sessions = match opened {
+        Some(sessions) => sessions,
+        None => {
+            resolve_sessions_for_lookup(state, connection_profile_id, routed_profile_id, session_id)
+                .await?
+        }
+    };
     sessions
         .lock()
         .await

@@ -1024,7 +1024,8 @@ impl WsConnection {
         self.live_forwarder_sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(session_id)
+            .values()
+            .any(|entry| &entry.store.wire_id == session_id)
     }
 
     /// Ordinary WebSocket turns belong to the server. Session ingress, stdio,
@@ -1409,16 +1410,26 @@ impl SessionWorkspaceStore {
         session_id: SessionKey,
         root: PathBuf,
         runtime_hint: Option<PathBuf>,
-    ) {
+        shared_transcript: bool,
+    ) -> Result<(), RpcError> {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let key = (profile_id.to_owned(), session_id);
+        if shared_transcript
+            && entries
+                .get(&key)
+                .is_some_and(|existing| existing.value.root != root)
+        {
+            return Err(shared_transcript_error());
+        }
         session_side_insert(
             &mut entries,
-            (profile_id.to_owned(), session_id),
+            key,
             SessionWorkspaceBinding { root, runtime_hint },
         );
+        Ok(())
     }
 
     fn get(&self, profile_id: &str, session_id: &SessionKey) -> Option<PathBuf> {
@@ -1858,6 +1869,7 @@ impl DispatchedTurnPrompt {
 
 #[derive(Clone)]
 struct ActiveTurn {
+    store: SessionKey,
     turn_id: TurnId,
     /// Resolved profile the turn was admitted under (canonical: absent maps
     /// to `MAIN_PROFILE_ID`). `session/btw` verifies it before injecting the
@@ -5202,11 +5214,22 @@ fn is_metadata_only_assistant_row(message: &octos_core::Message) -> bool {
 }
 
 fn message_commit_observer(ledger: Arc<UiProtocolLedger>) -> octos_bus::MessageCommitObserver {
+    scoped_message_observer(Arc::downgrade(&ledger), None)
+}
+
+fn scoped_message_observer(
+    ledger: std::sync::Weak<UiProtocolLedger>,
+    scope: Option<String>,
+) -> octos_bus::MessageCommitObserver {
     let observer: octos_bus::MessageCommitObserver =
         Arc::new(move |session_key, message, committed_seq| {
             if is_metadata_only_assistant_row(message) {
                 return;
             }
+            let Some(ledger) = ledger.upgrade() else {
+                return;
+            };
+            let ledger = ledger.bound(session_key, scope.clone());
             let projection_override = MESSAGE_PROJECTION_OVERRIDE
                 .try_with(|value| value.clone())
                 .ok()
@@ -7282,7 +7305,7 @@ async fn ui_protocol_connection(
                     .or(routed_profile_id)
                     .or(session_open_profile_id.as_deref());
                 let open_sessions: std::collections::HashSet<SessionKey> =
-                    live_forwarders.lock().await.keys().cloned().collect();
+                    ws.open_wire_ids();
                 if appui_keepalive_due(
                     &mut last_session_keepalive,
                     std::time::Instant::now(),
@@ -7313,7 +7336,6 @@ async fn ui_protocol_connection(
                     &ws,
                     &ledger,
                     &active_turns,
-                    &live_forwarders,
                     &mut last_orchestration,
                 ).await;
                 continue;
@@ -8586,7 +8608,7 @@ where
                         continue;
                     }
                     let open_sessions: std::collections::HashSet<SessionKey> =
-                        live_forwarders.lock().await.keys().cloned().collect();
+                        ws.open_wire_ids();
                     if appui_keepalive_due(
                         &mut last_session_keepalive,
                         std::time::Instant::now(),
@@ -8610,7 +8632,6 @@ where
                         &ws,
                         &ledger,
                         &active_turns,
-                        &live_forwarders,
                         &mut last_orchestration,
                     ).await;
                     continue;
@@ -22530,6 +22551,9 @@ pub(crate) fn validate_session_scope(
     requested_profile_id: Option<&str>,
     connection_profile_id: Option<&str>,
 ) -> Result<Option<String>, RpcError> {
+    if session_id.0.contains('\0') {
+        return Err(RpcError::invalid_params("Invalid session ID"));
+    }
     if requested_profile_id.is_some_and(str::is_empty) {
         return Err(RpcError::invalid_params("profile_id cannot be empty"));
     }
@@ -22658,88 +22682,7 @@ async fn handle_session_open_with_mode(
     normalize_session_open_params_topic(&mut params);
     let topic_scope = params.topic.clone();
 
-    // Subscribe to the live ledger broadcast BEFORE the replay query so any
-    // event that lands while we're still computing replay/opened sits in the
-    // broadcast buffer and gets emitted by the forwarder once we hand it off
-    // (filtered to seq > replay snapshot head to avoid duplicating replay).
-    // Issue #760: without this, late background-task artifacts (deep_research
-    // result, mofa podcast, run_pipeline output, TTS audio) reach the ledger
-    // but never push to the live WS.
-    // #2890 follow-up: a `session_ref` open arrives with an EMPTY
-    // `session_id`; subscribing to that empty key would bind the live
-    // forwarder to a channel no real event is ever published on, so the
-    // ref-opened connection never receives title/status/message/terminal
-    // events. Resolve the ref up front (read-only lookup) and subscribe to
-    // the RESOLVED session identity instead. Legacy `session_id` opens are
-    // unchanged; an unresolvable ref falls through to the raw id and the
-    // open's own not_found error path below.
     let service = SessionTurnService::new(state, ledger);
-    let session_id_for_subscribe = service.open_target(connection_profile_id, &params);
-    let live_rx = ledger.subscribe(&session_id_for_subscribe);
-
-    // #2065 — retire the PREVIOUS forwarder for this session BEFORE
-    // `open_session_result` computes the replay baseline (order: subscribe
-    // new receiver → retire old lane → baseline → replay → response →
-    // pump). With the old order the previous pump stayed live through the
-    // new replay window and could deliver a post-baseline event
-    // CONCURRENTLY with the replay that also carries it. abort+join fully
-    // retires the lane:
-    // every await point in the forwarder (recv, the offloaded send's
-    // capacity park) is cancellable, and an enqueue is an atomic
-    // `try_send` — there is no detached in-flight segment for the join to
-    // miss (see `send_durable_offloaded`).
-    //
-    // Delivery semantics across the handover are AT-LEAST-ONCE, not
-    // exactly-once (#2065, tracked): a durable frame the
-    // old lane already delivered may be re-delivered by this open's replay
-    // (the client's `after` cursor lags what was enqueued), and the client
-    // merges durable frames by id/cursor — the normal reconnect-replay
-    // overlap every reopen already has. What the retire-before-baseline
-    // order guarantees is the absence of CONCURRENT old-pump/new-replay
-    // delivery, not global dedupe.
-    let previous_forwarder = live_forwarders
-        .lock()
-        .await
-        .remove(&session_id_for_subscribe);
-    let reopening = previous_forwarder.is_some();
-    if let Some(previous) = previous_forwarder {
-        previous.abort();
-        let _ = previous.await;
-    }
-
-    // R-05 (robust audit): admit before doing any open work — a connection
-    // could otherwise install one forwarder task + map entry + ledger
-    // subscription per distinct session forever. Refusal drops the fresh
-    // broadcast receiver and prunes the idle subscriber slot, mirroring the
-    // scope-error path below.
-    let forwarder_permit = match admit_live_forwarder(
-        live_forwarders,
-        &session_id_for_subscribe,
-        reopening,
-    )
-    .await
-    {
-        ForwarderAdmission::Admitted(permit) => Some(permit),
-        ForwarderAdmission::Refused(scope) => {
-            drop(live_rx);
-            ledger.prune_subscriber_if_idle(&session_id_for_subscribe);
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                RpcError::internal_error(format!(
-                    "session/open refused: the {scope} live-session limit ({} per connection, {} process-wide) is reached; close or delete unused sessions first",
-                    MAX_LIVE_FORWARDERS_PER_CONNECTION,
-                    MAX_LIVE_FORWARDERS_GLOBAL,
-                ))
-                .with_data(serde_json::json!({
-                    "kind": "session_open_limit_reached",
-                    "scope": scope,
-                })),
-            );
-            return false;
-        }
-    };
-
     let mut outcome = match service
         .open(
             ws,
@@ -22751,22 +22694,19 @@ async fn handle_session_open_with_mode(
             params,
             session_ingress,
             session_create,
-            &session_id_for_subscribe,
+            live_forwarders,
         )
         .await
     {
         Ok(outcome) => outcome,
         Err(refused) => {
-            // Drop the receiver, then opportunistically reclaim the
-            // broadcast sender slot if no other connection is subscribed
-            // (codex MUST-FIX-3: failure paths previously leaked one
-            // sender per failed open).
-            drop(live_rx);
-            ledger.prune_subscriber_if_idle(&session_id_for_subscribe);
+            ledger.prune_idle_subscribers();
             refused.send(ws, id);
             return false;
         }
     };
+    let session_id_for_subscribe = outcome.store.wire_id.clone();
+    let ledger = &outcome.store.ledger.clone();
     // #2067 (H2) — this session's resolved profile, captured for the live
     // forwarder installed at the end of this function. It is deliberately a
     // per-forwarder value and NOT connection-wide state: a connection keeps one
@@ -22826,7 +22766,6 @@ async fn handle_session_open_with_mode(
     let spend_profile = pinned_profile_id
         .map(str::to_owned)
         .or_else(|| outcome.result.opened.active_profile_id.clone());
-    let opened_ref = outcome.result.session_ref.clone();
     let result = match serde_json::to_value(outcome.result) {
         Ok(result) => result,
         Err(error) => {
@@ -22928,7 +22867,9 @@ async fn handle_session_open_with_mode(
     // in session history. Any historical durable `task/updated` events were
     // already shipped by the replay loop above; the client merges by `task_id`
     // (last-write-wins), so a duplicate is harmless and the latest state wins.
-    if let Some(store) = state.task_query_store.as_ref() {
+    if !ledger.ambiguous(&session_id)
+        && let Some(store) = state.task_query_store.as_ref()
+    {
         for (task, _data_dir) in store.raw_tasks_for_session(&session_id.0) {
             if let Some(notification) = replay_task_updated_notification(&session_id, &task) {
                 let _ = send_notification_ephemeral(ws, ledger, notification);
@@ -22963,16 +22904,15 @@ async fn handle_session_open_with_mode(
         ws.clone(),
         ledger_for_forwarder,
         session_id,
-        opened_ref,
-        outcome.workspace,
+        outcome.store,
         baseline_seq,
         ws.connection_id,
         features,
         topic_scope,
         live_profile_scope,
-        live_rx,
+        outcome.live_rx,
         live_forwarders.clone(),
-        forwarder_permit,
+        outcome.permit,
     )
     .await;
     true
@@ -23524,8 +23464,7 @@ async fn spawn_live_forwarder(
     ws: WsConnection,
     ledger: Arc<UiProtocolLedger>,
     session_id: SessionKey,
-    opened_ref: Option<String>,
-    opened_workspace: Option<SessionWorkspaceBinding>,
+    store: OpenedStore,
     baseline_seq: u64,
     self_connection_id: ConnectionId,
     features: ConnectionUiFeatures,
@@ -23535,7 +23474,7 @@ async fn spawn_live_forwarder(
     forwarders: SharedLiveForwarders,
     // R-05: the process-wide slot this forwarder holds; `None` for direct
     // test callers that predate the quota. Dropped when the task ends.
-    permit: Option<GlobalLiveForwarderPermit>,
+    permit: GlobalLiveForwarderPermit,
 ) {
     use tokio::sync::broadcast::error::RecvError;
 
@@ -23562,7 +23501,8 @@ async fn spawn_live_forwarder(
     // an idempotent second line of defense for direct callers. abort+join
     // is a full retirement: cancellation lands at a recv/park await and
     // enqueues are atomic, so nothing detached survives the join.
-    let previous = forwarders.lock().await.remove(&session_id);
+    let store_key = store.key();
+    let previous = forwarders.lock().await.remove(&store_key);
     if let Some(previous) = previous {
         previous.abort();
         let _ = previous.await;
@@ -23571,7 +23511,7 @@ async fn spawn_live_forwarder(
     let session_for_log = session_id.clone();
     // Registered before the pump can run and owned by its task, so the entry
     // lasts exactly as long as the forwarder (finished or aborted).
-    let registration = ws.register_live_forwarder(&session_id, opened_ref, opened_workspace);
+    let registration = ws.register_live_forwarder(store);
     let task = tokio::spawn(async move {
         let _registration = registration;
         let _permit = permit;
@@ -23610,7 +23550,7 @@ async fn spawn_live_forwarder(
     // Any previous forwarder was retired ABOVE (and, on the open path,
     // before the replay baseline), so this insert never displaces a live
     // task.
-    forwarders.lock().await.insert(session_id, task);
+    forwarders.lock().await.insert(store_key, task);
 }
 
 /// Project one durable ledger event onto the canonical v2 wire envelope.
@@ -23966,9 +23906,10 @@ fn live_event_passes_capability_filter(
     true
 }
 
-#[derive(Debug)]
 struct SessionOpenOutcome {
-    workspace: Option<SessionWorkspaceBinding>,
+    store: OpenedStore,
+    live_rx: tokio::sync::broadcast::Receiver<LedgeredUiProtocolEvent>,
+    permit: GlobalLiveForwarderPermit,
     result: SessionOpenResult,
     replay: Vec<LedgeredUiProtocolEvent>,
     pending_approvals: Vec<ApprovalRequestedEvent>,
@@ -23992,7 +23933,8 @@ struct SessionOpenOutcome {
 #[allow(clippy::too_many_arguments)]
 async fn open_session_result_with_mode(
     state: &Arc<AppState>,
-    ledger: &UiProtocolLedger,
+    ledger: &Arc<UiProtocolLedger>,
+    forwarders: &SharedLiveForwarders,
     approvals: &PendingApprovalStore,
     questions: &PendingQuestionStore,
     connection_id: ConnectionId,
@@ -24095,6 +24037,12 @@ async fn open_session_result_with_mode(
     //    `workspace_hint`. `validate_workspace_hint` runs the same
     //    safety check on it as on a client-supplied cwd (canonicalize,
     //    reject banned system roots).
+    if requested_workspace.is_none()
+        && session_ref.is_none()
+        && ledger.ambiguous(&params.session_id)
+    {
+        return Err(ambiguous_open_session());
+    }
     let effective_workspace_hint: Option<PathBuf> = requested_workspace
         .clone()
         .or_else(|| state.appui_default_session_cwd.clone())
@@ -24131,6 +24079,9 @@ async fn open_session_result_with_mode(
     // the workspace root. It stores both the effective root and the provenance
     // of the runtime hint: a derived Tier-3 root remains available to tools and
     // UI without being mistaken for an explicit cwd on a later cache lookup.
+    let mut runtime_sessions = None;
+    let mut shared_transcript = true;
+    let mut store_scope = None;
     let mut effective_workspace_root: Option<PathBuf> = None;
     let mut effective_runtime_hint: Option<PathBuf> = None;
     // The provider the open-time context snapshot derives its compaction
@@ -24182,10 +24133,19 @@ async fn open_session_result_with_mode(
                 commit_writable = permissions.file_access.allows_write()
                     && turn_commit::writable(state, &params.session_id, &runtime);
                 // Per-project ledger isolation (#1666): registered BEFORE the
-                // `replay_after_with_head` below, so this open replays (and
+                // taking the replay snapshot below, so this open replays (and
                 // this session's turns later append) under the per-cwd
                 // storage identity. No-op when the store wasn't relocated.
-                register_session_ledger_scope(state, ledger, &runtime);
+                if requested_workspace
+                    .as_ref()
+                    .is_some_and(|requested| requested != &runtime.workspace_root)
+                {
+                    return Err(shared_transcript_error());
+                }
+                shared_transcript = runtime.sessions_root == profile_runtime.data_dir
+                    || profile_runtime.session_store_root.is_some();
+                store_scope = register_session_ledger_scope(state, ledger, &runtime);
+                runtime_sessions = Some(runtime.sessions.clone());
                 // Every open re-declares: a client that omits the field must
                 // not inherit commands another client declared earlier.
                 let accepted = runtime.apply_client_commands(
@@ -24266,12 +24226,23 @@ async fn open_session_result_with_mode(
         effective_runtime_hint = Some(workspace_root.clone());
     }
     if let Some(root) = effective_workspace_root.as_ref() {
+        if shared_transcript
+            && super::workspace_registry::has_different_workspace(
+                state,
+                &ledger_profile_id,
+                &params.session_id,
+                root,
+            )?
+        {
+            return Err(shared_transcript_error());
+        }
         session_workspaces().set_resolved(
             &ledger_profile_id,
             params.session_id.clone(),
             root.clone(),
             effective_runtime_hint.clone(),
-        );
+            shared_transcript,
+        )?;
     }
     // #436 — record a `peer-<slug>` session's wire key so `peer_send_input`
     // (wired on the master's turn, which cannot know the peer's client-chosen
@@ -24287,15 +24258,25 @@ async fn open_session_result_with_mode(
     // of event the UPCR-2026-026 surface exists for. Feature-gating is the
     // replay filter's job (`ContextCompaction*` events are dropped for
     // connections without `context_lifecycle`).
-    let Some(sessions) = resolve_sessions_for_lookup(
-        state,
-        connection_profile_id,
-        active_profile_id.as_deref(),
-        &params.session_id,
-    )
-    .await
-    else {
-        return Err(runtime_unavailable_error("Sessions not available"));
+    let ledger = &ledger.bound(&params.session_id, store_scope);
+    let store_key = ledger.storage_session_id(&params.session_id);
+    let sessions = runtime_sessions
+        .or_else(|| state.sessions.clone())
+        .ok_or_else(|| runtime_unavailable_error("Sessions not available"))?;
+    // Capture live events before taking the replay head. Retire only the pump
+    // for this store, including any already enqueued replay handover.
+    let live_rx = ledger.subscribe(&store_key);
+    let previous = forwarders.lock().await.remove(&store_key);
+    let reopening = previous.is_some();
+    if let Some(previous) = previous {
+        previous.abort();
+        let _ = previous.await;
+    }
+    let permit = match admit_live_forwarder(forwarders, &store_key, reopening).await {
+        ForwarderAdmission::Admitted(permit) => permit,
+        ForwarderAdmission::Refused(scope) => return Err(RpcError::internal_error(format!(
+            "session/open refused: the {scope} live-session limit is reached; close or delete unused sessions first"
+        )).with_data(json!({"kind":"session_open_limit_reached","scope":scope}))),
     };
     if params.session_id.profile_id().is_none()
         && let Some(owner_profile_id) = connection_profile_id
@@ -24334,7 +24315,7 @@ async fn open_session_result_with_mode(
         ledger.try_append_notification_from(notification, connection_id)?;
     }
     let (mut replay, replay_baseline_seq) =
-        ledger.replay_after_with_head(&params.session_id, params.after.as_ref())?;
+        ledger.replay_for_store(&store_key, params.after.as_ref())?;
     // Only a successful open creates discovery state. In particular, an
     // invalid replay cursor must not leave a new session visible in
     // session/list. Persist through the SAME owning manager before the opened
@@ -24372,6 +24353,7 @@ async fn open_session_result_with_mode(
     let pending_approvals = approvals
         .pending_for_session(&params.session_id)
         .into_iter()
+        .filter(|approval| approval_in_store(ledger, approval))
         .filter(|approval| {
             let event = UiProtocolLedgerEvent::Notification(UiNotification::ApprovalRequested(
                 approval.clone(),
@@ -24403,6 +24385,7 @@ async fn open_session_result_with_mode(
     let pending_questions = questions
         .pending_for_session(&params.session_id)
         .into_iter()
+        .filter(|question| question_in_store(ledger, question))
         .filter(|question| {
             let event = UiProtocolLedgerEvent::Notification(UiNotification::UserQuestionRequested(
                 question.clone(),
@@ -24538,7 +24521,16 @@ async fn open_session_result_with_mode(
         None
     };
     Ok(SessionOpenOutcome {
-        workspace,
+        store: OpenedStore {
+            wire_id: result.opened.session_id.clone(),
+            profile: ledger_profile_id,
+            reference: result.session_ref.clone(),
+            workspace,
+            ledger: ledger.clone(),
+            sessions,
+        },
+        live_rx,
+        permit,
         result,
         replay,
         pending_approvals,
@@ -26667,6 +26659,7 @@ async fn handle_review_start(
             active.insert(
                 session_id.clone(),
                 ActiveTurn {
+                    store: ledger.storage_session_id(&session_id),
                     dispatched_prompt: None,
                     turn_id: turn_id.clone(),
                     profile_id: profile_for_stamp.clone(),
@@ -28030,6 +28023,7 @@ async fn maybe_spawn_appui_master_continuation_runner(
     active.insert(
         session_id.clone(),
         ActiveTurn {
+            store: ledger.storage_session_id(&session_id),
             dispatched_prompt: None,
             turn_id: turn_id.clone(),
             profile_id: profile_id.clone(),
@@ -28331,7 +28325,6 @@ async fn emit_session_orchestration_updates(
     ws: &WsConnection,
     ledger: &Arc<UiProtocolLedger>,
     active_turns: &SharedActiveTurns,
-    live_forwarders: &SharedLiveForwarders,
     last: &mut std::collections::HashMap<SessionKey, SessionOrchestrationEvent>,
 ) {
     // Scope to THIS connection's open/subscribed sessions so we don't (a) emit
@@ -28340,8 +28333,7 @@ async fn emit_session_orchestration_updates(
     // session (the redundant N× the per-connection design otherwise produces).
     // A session enters `live_forwarders` only via a scope-validated
     // `session/open`, so this is the connection's authorized session set.
-    let subscribed: std::collections::HashSet<SessionKey> =
-        live_forwarders.lock().await.keys().cloned().collect();
+    let subscribed: std::collections::HashSet<SessionKey> = ws.open_wire_ids();
     if subscribed.is_empty() {
         // Still drain `last` to idle so a connection that closed its sessions
         // doesn't leave a stale active indicator on its own dedup map.
@@ -28352,7 +28344,8 @@ async fn emit_session_orchestration_updates(
     let orchestrator = default_agent_orchestrator();
     let mut candidates = orchestrator.sessions_with_active_orchestration();
     candidates.extend(turn_sessions.iter().cloned());
-    candidates.retain(|session_id| subscribed.contains(session_id));
+    candidates
+        .retain(|session_id| subscribed.contains(session_id) && !ledger.ambiguous(session_id));
 
     let mut current: std::collections::HashMap<SessionKey, SessionOrchestrationEvent> =
         std::collections::HashMap::new();
@@ -30624,7 +30617,7 @@ async fn handle_session_rollback(
         .iter()
         .map(|entry| entry.thread_id.as_str())
         .collect();
-    let turns = collect_session_turns(&params.session_id, active_turns, &replayed, &threads)
+    let turns = collect_session_turns(&params.session_id, None, active_turns, &replayed, &threads)
         .await
         .into_iter()
         .filter(|turn| {
@@ -35540,7 +35533,8 @@ async fn run_native_code_review_turn(
     // task/turn events for this session — same idempotent registration as
     // `run_standalone_turn`, covering runtimes that re-materialized without
     // a fresh `session/open`.
-    register_session_ledger_scope(&state, &ledger, &session_runtime);
+    let scope = register_session_ledger_scope(&state, &ledger, &session_runtime);
+    let ledger = ledger.bound(&session_id, scope);
 
     let profile_id = session_id
         .profile_id()
@@ -37356,7 +37350,8 @@ async fn run_standalone_turn(
     // registered it already for the normal flow; re-registering here is an
     // idempotent no-op that also covers turns whose runtime re-materialized
     // (e.g. after cache eviction) without a fresh open.
-    register_session_ledger_scope(&state, &ledger, &session_runtime);
+    let scope = register_session_ledger_scope(&state, &ledger, &session_runtime);
+    let ledger = ledger.bound(&session_id, scope);
     // Peer-goal soak fix (codex High #3): PIN this turn's cwd-scoped goal store
     // key now, right after the scope was (re-)registered above, instead of
     // re-resolving it at turn completion. `goal_scopes` is a process-global
@@ -46499,3 +46494,7 @@ mod peer_purge;
 #[cfg(test)]
 #[path = "ui_protocol_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "ui_protocol_peer_message_record_tests.rs"]
+mod peer_message_record_tests;

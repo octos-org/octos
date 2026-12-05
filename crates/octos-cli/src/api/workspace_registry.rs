@@ -794,6 +794,25 @@ pub(super) fn finish_delete(
     Ok(())
 }
 
+/// A profile-global transcript has no workspace discriminator on disk.
+pub(super) fn has_different_workspace(
+    state: &AppState,
+    profile: &str,
+    wire: &SessionKey,
+    root: &Path,
+) -> Result<bool, RpcError> {
+    let Some(dir) = try_profile_data_dir(state, profile) else {
+        return Ok(false);
+    };
+    let catalog: SessionFile = read_json(&session_path(&dir))?;
+    let workspace = workspace_id(root);
+    Ok(catalog.sessions.iter().any(|row| {
+        row.session_id == wire.0
+            && row.profile_id == profile
+            && row.workspace_id.as_ref().is_some_and(|id| id != &workspace)
+    }))
+}
+
 pub fn catalog_records(
     state: &AppState,
     profile_id: &str,

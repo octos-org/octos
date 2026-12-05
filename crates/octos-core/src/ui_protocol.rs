@@ -3132,6 +3132,9 @@ pub const SESSION_HYDRATE_INCLUDE_MAX: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHydrateParams {
     pub session_id: SessionKey,
+    /// Select one of this connection's opened workspace bindings for the wire id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<String>,
     /// Read the next complete UTF-8 slice of a bounded transcript range advertised by hydrate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_cursor: Option<HydrateMessageCursor>,

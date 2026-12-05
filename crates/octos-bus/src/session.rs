@@ -94,10 +94,12 @@ fn current_message_commit_observer() -> Option<MessageCommitObserver> {
         .clone()
 }
 
-type ScopedCommitObservers = std::collections::HashMap<
-    PathBuf,
-    std::sync::Weak<dyn Fn(&SessionKey, &Message, usize) + Send + Sync>,
->;
+type ScopedCommitObservers = std::collections::HashMap<PathBuf, ScopedCommitObserver>;
+
+struct ScopedCommitObserver {
+    owner: std::sync::Weak<dyn Fn(&SessionKey, &Message, usize) + Send + Sync>,
+    callback: Option<MessageCommitObserver>,
+}
 
 fn scoped_commit_observers() -> &'static std::sync::Mutex<ScopedCommitObservers> {
     static OBSERVERS: std::sync::OnceLock<std::sync::Mutex<ScopedCommitObservers>> =
@@ -108,10 +110,25 @@ fn scoped_commit_observers() -> &'static std::sync::Mutex<ScopedCommitObservers>
 /// Bind an observer to a runtime's storage root. The runtime must retain the
 /// supplied Arc; weak registration never keeps a closed runtime alive.
 pub fn set_scoped_message_commit_observer(data_dir: &Path, observer: &MessageCommitObserver) {
+    set_owned_message_commit_observer(data_dir, observer, None);
+}
+
+/// Use a store-specific callback while its runtime's observer is alive.
+pub fn set_owned_message_commit_observer(
+    data_dir: &Path,
+    owner: &MessageCommitObserver,
+    callback: Option<MessageCommitObserver>,
+) {
     let root = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_owned());
     let mut observers = scoped_commit_observers().lock().unwrap();
-    observers.retain(|_, observer| observer.strong_count() > 0);
-    observers.insert(root, std::sync::Arc::downgrade(observer));
+    observers.retain(|_, observer| observer.owner.strong_count() > 0);
+    observers.insert(
+        root,
+        ScopedCommitObserver {
+            owner: std::sync::Arc::downgrade(owner),
+            callback,
+        },
+    );
 }
 
 /// Fire the observer if installed. Panics inside the observer are caught
@@ -129,9 +146,14 @@ fn notify_message_commit(
         .lock()
         .unwrap()
         .get(&root)
-        .cloned();
+        .map(|entry| {
+            entry
+                .owner
+                .upgrade()
+                .map(|owner| entry.callback.clone().unwrap_or(owner))
+        });
     let observer = match scoped {
-        Some(observer) => observer.upgrade(),
+        Some(observer) => observer,
         None => current_message_commit_observer(),
     };
     let Some(observer) = observer else {
