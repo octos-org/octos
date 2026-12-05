@@ -53,14 +53,6 @@ pub(super) async fn handle_session_rollback(
 
     // Snapshot the ledger once for the trimmed-thread projection's cursor +
     // turn overlay (mirrors the hydrate handler).
-    let (replayed, head_cursor) = match ledger.snapshot_with_cursor(&params.session_id, None) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
-
     let Some(sessions) = resolve_sessions_for_lookup(
         state,
         connection_profile_id,
@@ -76,6 +68,14 @@ pub(super) async fn handle_session_rollback(
         );
         return;
     };
+    let (replayed, head_cursor) = match ledger.snapshot_with_cursor(&params.session_id, None) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let _ = send_rpc_error(ws, Some(id), error);
+            return;
+        }
+    };
+
 
     // Guard: refuse to rewind while a turn is in flight for this session.
     // Detected via the same process-global active-turn registry the
@@ -617,6 +617,7 @@ pub(super) async fn handle_session_fork(
 pub(super) async fn handle_session_append_message(
     ws: &WsConnection,
     state: &Arc<AppState>,
+    ledger: &Arc<UiProtocolLedger>,
     connection_profile_id: Option<&str>,
     routed_profile_id: Option<&str>,
     id: String,
@@ -791,20 +792,54 @@ pub(super) async fn handle_session_append_message(
         MessageRole::System | MessageRole::Tool => None,
     };
 
-    let Some(sessions) = resolve_sessions_for_lookup(
+// r11 F-01: the write must follow the binding THIS connection opened
+    // (like turn/start, subscribe and hydrate), never the last-opened
+    // workspace's global hint. A `session_ref` that this connection never
+    // opened is `unknown_session` (no fabricated success); a bare id with
+    // no opened binding here that is ambiguous server-side is refused
+    // instead of landing on the last-opened workspace.
+    let opened = match ws.resolve_open_store(
         state,
         connection_profile_id,
-        routed_profile_id,
         &params.session_id,
-    )
-    .await
-    else {
+        params.session_ref.as_deref(),
+    ) {
+        Ok(opened) => opened,
+        Err(error) => {
+            let _ = send_rpc_error(ws, Some(id), error);
+            return;
+        }
+    };
+    if opened.is_none() && ledger.ambiguous(&params.session_id) {
         let _ = send_rpc_error(
             ws,
             Some(id),
-            runtime_unavailable_error("Sessions not available"),
+            RpcError::invalid_params(
+                "Multiple workspaces share this session ID; select a session_ref",
+            )
+            .with_data(json!({ "kind": "ambiguous_session" })),
         );
         return;
+    }
+    let sessions = if let Some(store) = opened {
+        store.sessions
+    } else {
+        let Some(sessions) = resolve_sessions_for_lookup(
+            state,
+            connection_profile_id,
+            routed_profile_id,
+            &params.session_id,
+        )
+        .await
+        else {
+            let _ = send_rpc_error(
+                ws,
+                Some(id),
+                runtime_unavailable_error("Sessions not available"),
+            );
+            return;
+        };
+        sessions
     };
 
     enum AppendOutcome {

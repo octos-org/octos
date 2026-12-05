@@ -910,6 +910,7 @@ pub(super) async fn dispatch_ui_command(
             handle_session_append_message(
                 ws,
                 state,
+                ledger,
                 connection_profile_id,
                 routed_profile_id,
                 id,
