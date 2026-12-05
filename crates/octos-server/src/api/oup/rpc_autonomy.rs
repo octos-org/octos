@@ -491,6 +491,19 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
     id: String,
     request: &RpcRequest<Value>,
 ) -> bool {
+    if request.method == octos_ui_protocol::ui_protocol::methods::APPROVAL_RESPOND
+        && request.params.get("rule_commit").is_some()
+    {
+        match approval_rules::respond(ws, state, ledger, connection_profile_id, request).await {
+            Ok(value) => {
+                let _ = send_rpc_result(ws, id, value);
+            }
+            Err(error) => {
+                let _ = send_rpc_error(ws, Some(id), error);
+            }
+        }
+        return true;
+    }
     // SINGLE SOURCE OF TRUTH: `raw_method_is_dispatched` decides the raw surface.
     // Anything it rejects is NOT dispatched here (it flows to the typed surface),
     // which lets the match default below be `unreachable!` and guarantees the

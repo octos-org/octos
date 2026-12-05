@@ -959,12 +959,25 @@ impl ToolRegistry {
         self.specs_shared().as_slice().to_vec()
     }
 
+    fn managed_workspace(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(lookup) = &self.resource_policy {
+            return self.workspace_root().is_none_or(|root| {
+                lookup(root).map_or(true, |value| {
+                    value.is_some_and(|(_, policy)| policy.managed)
+                })
+            });
+        }
+        false
+    }
+
     /// Return the immutable, fully authorized RFC-0 tool list without deep
     /// cloning every schema. Cache artifacts are tied to this exact Arc and
     /// invalidated by every existing registry/policy/filter mutation.
     pub fn specs_shared(&self) -> Arc<SharedToolSpecs> {
+        let managed = self.managed_workspace();
         let mut cache = self.cached_specs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref specs) = *cache {
+        if !managed && let Some(ref specs) = *cache {
             return specs.clone();
         }
         let allowlist = self.host_tool_allowlist_snapshot();
@@ -994,7 +1007,16 @@ impl ToolRegistry {
                 })
             })
             .filter(|t| self.active_context_allows(t.as_ref()))
-            .filter(|t| self.dispatch_surface_includes(t.name()))
+            .filter(|t| {
+                if managed {
+                    self.origin(t.name()) == Some(ToolOrigin::Builtin)
+                        && (t.as_any().is::<ReadFileTool>()
+                            || t.as_any().is::<WriteFileTool>()
+                            || t.as_any().is::<WebFetchTool>())
+                } else {
+                    self.dispatch_surface_includes(t.name())
+                }
+            })
             .map(|t| ToolSpec {
                 name: t.name().to_string(),
                 description: t.description().to_string(),
@@ -1019,7 +1041,9 @@ impl ToolRegistry {
                 octos_llm::context::estimate_request_tokens_base(&[], specs.as_slice());
             octos_llm::register_tool_spec_cache(&specs, segments, estimated_context_tokens);
         }
-        *cache = Some(specs.clone());
+        if !managed {
+            *cache = Some(specs.clone());
+        }
         specs
     }
 
@@ -1452,6 +1476,10 @@ impl ToolRegistry {
             (name, args)
         };
         if name == "discover_tools" && self.is_dispatch_gateway(name) {
+            eyre::ensure!(
+                !self.managed_workspace(),
+                "managed tools are listed directly"
+            );
             return self.discover_tools(args, &ctx.permissions);
         }
         if !self.host_tool_allowlist_permits(name) {

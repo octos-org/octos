@@ -1209,6 +1209,7 @@ impl ProfileRuntime {
             host_plugins,
             host_voice,
             host_memory,
+            None,
             &mut None,
         )
         .await
@@ -1232,6 +1233,7 @@ impl ProfileRuntime {
         host_plugins: Option<&crate::config::PluginsConfig>,
         host_voice: Option<&crate::config::VoiceConfig>,
         host_memory: Option<&crate::config::MemoryConfig>,
+        users: Option<Arc<crate::user_store::UserStore>>,
         previous: &mut Option<RetiredProfileRuntime>,
     ) -> Result<Arc<Self>> {
         // Step 1: derive the per-profile Config. Apply the host plugin
@@ -1259,7 +1261,7 @@ impl ProfileRuntime {
             }
         };
         Self::bootstrap_resolved_sharing(
-            profile, data_dir, octos_home, role, config, host_voice, false, None, shared,
+            profile, data_dir, octos_home, role, config, host_voice, false, None, shared, users,
         )
         .await
     }
@@ -1312,6 +1314,7 @@ impl ProfileRuntime {
             no_retry,
             provider_override,
             None,
+            None,
         )
         .await
     }
@@ -1327,6 +1330,7 @@ impl ProfileRuntime {
         no_retry: bool,
         provider_override: Option<Arc<dyn LlmProvider>>,
         shared: Option<SharedProfileResources>,
+        users: Option<Arc<crate::user_store::UserStore>>,
     ) -> Result<Arc<Self>> {
         if super::host_scope::active() {
             config.hooks.clear();
@@ -1537,6 +1541,15 @@ impl ProfileRuntime {
         // root — sessions rebind cwd via `SessionRuntime::bootstrap`
         // before any actual tool call runs.
         let mut tools = ToolRegistry::with_builtins_and_sandbox(data_dir, sandbox);
+        #[cfg(unix)]
+        tools.set_workspace_resource_policy(super::resource_rules::resolver(
+            data_dir,
+            &effective_octos_home,
+            profile,
+            users,
+        ));
+        #[cfg(not(unix))]
+        let _ = users;
         tools.set_output_dir_hint(data_dir.join("skill-output").to_string_lossy().into_owned());
         tools.inject_tool_config(tool_config.clone());
 

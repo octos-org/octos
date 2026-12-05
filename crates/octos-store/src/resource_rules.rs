@@ -79,6 +79,8 @@ pub enum Action {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Applied {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_request: Option<(String, Uuid)>,
     pub rule_id: Uuid,
     pub revision: u64,
     pub action: Action,
@@ -157,6 +159,24 @@ fn prior(
         .transpose()
 }
 
+fn managed_at(db: &Connection, root: &Path) -> Result<Option<(String, Policy)>> {
+    let mut stmt = db.prepare("SELECT workspace, body FROM policies WHERE json_valid(workspace)
+            AND json_extract(workspace,'$[1]')=?1 AND json_extract(CAST(body AS TEXT),'$.managed')=1 LIMIT 2")?;
+    let mut rows = stmt.query([root
+        .to_str()
+        .ok_or_else(|| eyre::eyre!("invalid workspace path"))?])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let key = row.get(0)?;
+    let policy = serde_json::from_slice(&row.get::<_, Vec<u8>>(1)?)?;
+    ensure!(
+        rows.next()?.is_none(),
+        "workspace has multiple managed bindings"
+    );
+    Ok(Some((key, policy)))
+}
+
 impl Rules {
     /// A read or preview must never initialize durable policy.
     pub fn existing(private_dir: &Path) -> Result<Option<Self>> {
@@ -227,14 +247,46 @@ impl Rules {
         read_policy(&self.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?, workspace)
     }
 
+    /// A replaced directory or account must not silently revert a managed workspace to ordinary mode.
+    /// Server workspace keys contain (owner, canonical root, directory identity).
+    pub fn managed_at(&self, root: &Path) -> Result<Option<(String, Policy)>> {
+        managed_at(&self.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?, root)
+    }
+
     pub fn set_managed(
         &self,
         workspace: &str,
         expected: u64,
         enabled: bool,
     ) -> Result<Result<u64, Conflict>> {
+        self.change_mode(workspace, expected, enabled, None)
+    }
+
+    pub fn set_workspace_mode(
+        &self,
+        workspace: &str,
+        root: &Path,
+        expected: u64,
+        enabled: bool,
+    ) -> Result<Result<u64, Conflict>> {
+        self.change_mode(workspace, expected, enabled, Some(root))
+    }
+
+    fn change_mode(
+        &self,
+        workspace: &str,
+        expected: u64,
+        enabled: bool,
+        root: Option<&Path>,
+    ) -> Result<Result<u64, Conflict>> {
         let mut db = self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(root) = root
+            && let Some((active, _)) = managed_at(&tx, root)?
+            && active != workspace
+        {
+            return Ok(Err(Conflict::Unmanaged));
+        }
         let mut policy = read_policy(&tx, workspace)?;
         if policy.revision != expected {
             return Ok(Err(Conflict::Revision));
@@ -271,6 +323,31 @@ impl Rules {
         revision: u64,
         preview: Uuid,
         change: Change,
+    ) -> Result<Result<Applied, Conflict>> {
+        self.commit(workspace, key, revision, preview, change, None)
+    }
+
+    pub fn approve(
+        &self,
+        workspace: &str,
+        key: &str,
+        revision: u64,
+        preview: Uuid,
+        request: (String, Uuid),
+        rule: ResourceRule,
+    ) -> Result<Result<Applied, Conflict>> {
+        let change = Change::Create(rule, Source::Approval(request.1));
+        self.commit(workspace, key, revision, preview, change, Some(request))
+    }
+
+    fn commit(
+        &self,
+        workspace: &str,
+        key: &str,
+        revision: u64,
+        preview: Uuid,
+        change: Change,
+        approved_request: Option<(String, Uuid)>,
     ) -> Result<Result<Applied, Conflict>> {
         let mut db = self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -321,6 +398,7 @@ impl Rules {
             expected_revision: revision,
             applied_at: chrono::Utc::now(),
             applied: Applied {
+                approved_request,
                 rule_id,
                 revision: policy.revision,
                 action,
