@@ -124,6 +124,7 @@ windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_F
 # deny(unsafe_code) lint). Unix only; the Windows path uses the symlink-check
 # fallback documented in `tools::write_grant`.
 [target.'cfg(unix)'.dependencies]
+octos-store.workspace = true
 rustix = { workspace = true }
 
 [features]

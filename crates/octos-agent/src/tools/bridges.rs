@@ -41,6 +41,15 @@ pub trait ToolApprovalRequester: Send + Sync {
         None
     }
 
+    async fn request_resource_approval(
+        &self,
+        request: ToolApprovalRequest,
+        _workspace: &str,
+        _scope: &octos_core::resource_rules::ResourceRule,
+    ) -> ToolApprovalDecision {
+        self.request_approval(request).await
+    }
+
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApprovalDecision;
 }
 

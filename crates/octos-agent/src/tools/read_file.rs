@@ -110,6 +110,9 @@ fn resolve_line_range(
 
 #[async_trait]
 impl Tool for ReadFileTool {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
     fn name(&self) -> &str {
         "read_file"
     }
@@ -353,7 +356,10 @@ impl ReadFileTool {
             },
         };
 
-        let confined_root = if self.confined_reads {
+        let confined = self.confined_reads;
+        #[cfg(unix)]
+        let confined = confined || super::resource_approval::APPROVAL.try_with(|_| ()).is_ok();
+        let confined_root = if confined {
             let Some(scope) = ctx.session_scope.as_ref() else {
                 return Ok(ToolResult::fail("workspace scope unavailable"));
             };
@@ -375,7 +381,7 @@ impl ReadFileTool {
             .unwrap_or("")
             .to_ascii_lowercase();
         if octos_llm::vision::is_image(&path.to_string_lossy()) || extension == "bmp" {
-            if self.confined_reads {
+            if confined {
                 return Ok(ToolResult::fail(
                     "image reads are unavailable in this confined workspace",
                 ));
@@ -406,7 +412,7 @@ impl ReadFileTool {
         // the tool-output limit anyway, and reading a multi-GB file just to
         // slice a few lines is wasteful).
         const MAX_FILE_BYTES: u64 = 10_000_000;
-        let (current_mtime, file_size) = if self.confined_reads {
+        let (current_mtime, file_size) = if confined {
             (None, 0)
         } else {
             match tokio::fs::metadata(&path).await {
