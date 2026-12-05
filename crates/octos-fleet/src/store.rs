@@ -51,7 +51,6 @@ const FLEETS: TableDefinition<&str, &str> = TableDefinition::new("fleets");
 const FLEET_CHILDREN: TableDefinition<&str, &str> = TableDefinition::new("fleet_children");
 const ATTEMPTS: TableDefinition<&str, &str> = TableDefinition::new("attempts");
 const PLANS: TableDefinition<&str, &str> = TableDefinition::new("plans");
-const DECISION_LOG: TableDefinition<&str, &str> = TableDefinition::new("decision_log");
 const OUTBOX: TableDefinition<&str, &str> = TableDefinition::new("outbox");
 
 const DB_FILENAME: &str = "fleet-kernel.redb";
@@ -282,7 +281,6 @@ impl FleetKernelStore {
                 wtx.open_table(FLEET_CHILDREN)?;
                 wtx.open_table(ATTEMPTS)?;
                 wtx.open_table(PLANS)?;
-                wtx.open_table(DECISION_LOG)?;
                 wtx.open_table(OUTBOX)?;
             }
             wtx.commit().wrap_err("commit fleet-kernel init")?;
@@ -304,55 +302,6 @@ impl FleetKernelStore {
     }
 
     // ---- creation helpers -------------------------------------------------
-
-    /// Create a fresh fleet (generation 0, `Active`, soft/hard budget).
-    /// Rejects a duplicate `fleet_id` rather than clobbering live state.
-    #[allow(clippy::too_many_arguments)] // fleet identity + controller + budget columns are irreducible here
-    pub async fn create_fleet(
-        &self,
-        fleet_id: &str,
-        controller_session_key: SessionKey,
-        controller_workspace_root: Option<String>,
-        profile_id: &str,
-        token_budget: u64,
-        hard: bool,
-        now_ms: u64,
-    ) -> Result<()> {
-        ensure_key_safe(&[fleet_id])?;
-        let fleet_id = fleet_id.to_string();
-        let profile_id = profile_id.to_string();
-        self.with_db("create_fleet", move |db| -> Result<()> {
-            let wtx = db.begin_write()?;
-            {
-                let mut fleets = wtx.open_table(FLEETS)?;
-                if fleets.get(fleet_id.as_str())?.is_some() {
-                    bail!("fleet {fleet_id} already exists");
-                }
-                let record = FleetRecord {
-                    schema_version: SCHEMA_VERSION,
-                    fleet_id: fleet_id.clone(),
-                    controller_session_key,
-                    controller_workspace_root,
-                    controller_workspace_has_runtime_hint: None,
-                    profile_id,
-                    budget: FleetBudget {
-                        token_budget,
-                        tokens_reserved: 0,
-                        tokens_committed: 0,
-                        hard,
-                    },
-                    status: FleetStatus::Active,
-                    generation: 0,
-                    created_at_ms: now_ms,
-                    updated_at_ms: now_ms,
-                };
-                fleets.insert(fleet_id.as_str(), serde_json::to_string(&record)?.as_str())?;
-            }
-            wtx.commit()?;
-            Ok(())
-        })
-        .await
-    }
 
     /// Like [`Self::create_fleet_with_plan`], while also persisting whether the
     /// controller root is a genuine runtime cwd hint. New callers should pass
@@ -447,95 +396,6 @@ impl FleetKernelStore {
             }
             wtx.commit()?;
             Ok(())
-        })
-        .await
-    }
-
-    /// Re-evaluate a `Planned` child's readiness: if every dependency
-    /// child is `Succeeded`, promote it to `Ready` and return `true`.
-    /// A no-op (returns `false`) for a child that is not `Planned` or
-    /// whose deps are not all met.
-    pub(crate) async fn mark_ready(
-        &self,
-        fleet_id: &str,
-        child_id: &str,
-        now_ms: u64,
-    ) -> Result<bool> {
-        ensure_key_safe(&[fleet_id, child_id])?;
-        let fleet_id = fleet_id.to_string();
-        let child_id = child_id.to_string();
-        self.with_db("mark_ready", move |db| -> Result<bool> {
-            let wtx = db.begin_write()?;
-            let promoted = {
-                let fleets = wtx.open_table(FLEETS)?;
-                let mut children = wtx.open_table(FLEET_CHILDREN)?;
-                // #1973 fix-round — terminal-fleet fence: a cancelled fleet's
-                // Planned children must not promote to Ready (they would look
-                // launchable to any direct reader). A missing/newer-schema/
-                // mismatched fleet row counts as not-live — promotion requires
-                // a live owner; a real decode error still propagates.
-                let fleet_live = match fleets
-                    .get(fleet_id.as_str())?
-                    .map(|g| g.value().to_string())
-                {
-                    Some(fj) => decode_row::<FleetRecord>(&fj)?
-                        .is_some_and(|fleet| fleet.fleet_id == fleet_id && fleet_is_live(&fleet)),
-                    None => false,
-                };
-                if !fleet_live {
-                    return Ok(false);
-                }
-                let ckey = child_key(&fleet_id, &child_id);
-                let Some(cj) = children.get(ckey.as_str())?.map(|g| g.value().to_string()) else {
-                    bail!("mark_ready: unknown child {child_id} in fleet {fleet_id}");
-                };
-                let Some(mut child) = decode_row::<FleetChildRecord>(&cj)? else {
-                    bail!("child {child_id} is a newer schema");
-                };
-                // Defense in depth (P1-4): the decoded row must own the key.
-                if child.fleet_id != fleet_id || child.child_id != child_id {
-                    bail!("mark_ready: child identity mismatch");
-                }
-                if child.status != ChildStatus::Planned {
-                    false
-                } else {
-                    let deps = child.deps.clone();
-                    let mut all_met = true;
-                    for dep in &deps {
-                        let dkey = child_key(&fleet_id, dep);
-                        // A dep counts only if its own ids match the key it
-                        // was read under AND it Succeeded (don't trust a
-                        // tampered/corrupt dependency row).
-                        let dep_ok =
-                            match children.get(dkey.as_str())?.map(|g| g.value().to_string()) {
-                                Some(dj) => decode_row::<FleetChildRecord>(&dj)?
-                                    .map(|d| {
-                                        d.fleet_id == fleet_id
-                                            && d.child_id.as_str() == dep.as_str()
-                                            && d.status == ChildStatus::Succeeded
-                                    })
-                                    .unwrap_or(false),
-                                None => false,
-                            };
-                        if !dep_ok {
-                            all_met = false;
-                            break;
-                        }
-                    }
-                    if all_met {
-                        child.status = ChildStatus::Ready;
-                        child.updated_at_ms = now_ms;
-                        children.insert(ckey.as_str(), serde_json::to_string(&child)?.as_str())?;
-                        true
-                    } else {
-                        false
-                    }
-                }
-            };
-            if promoted {
-                wtx.commit()?;
-            }
-            Ok(promoted)
         })
         .await
     }
@@ -2199,54 +2059,7 @@ impl FleetKernelStore {
         .await
     }
 
-    /// List a fleet's children, sorted by `child_id`.
-    pub(crate) async fn list_children(&self, fleet_id: &str) -> Result<Vec<FleetChildRecord>> {
-        ensure_key_safe(&[fleet_id])?;
-        let fleet_id = fleet_id.to_string();
-        self.with_db(
-            "list_children",
-            move |db| -> Result<Vec<FleetChildRecord>> {
-                let rtx = db.begin_read()?;
-                let table = rtx.open_table(FLEET_CHILDREN)?;
-                let mut out = Vec::new();
-                for item in table.iter()? {
-                    let (_, v) = item?;
-                    if let Some(rec) = decode_row::<FleetChildRecord>(v.value())? {
-                        if rec.fleet_id == fleet_id {
-                            out.push(rec);
-                        }
-                    }
-                }
-                out.sort_by(|a, b| a.child_id.cmp(&b.child_id));
-                Ok(out)
-            },
-        )
-        .await
-    }
-
     // ---- outbox -----------------------------------------------------------
-
-    /// Append an outbox event, assigning the next monotonic sequence.
-    /// Returns the assigned sequence.
-    pub async fn append_event(&self, event: OutboxEvent) -> Result<u64> {
-        ensure_key_safe(&[event.fleet_id.as_str(), event.event_id.as_str()])?;
-        if let Some(c) = &event.child_id {
-            ensure_key_safe(&[c.as_str()])?;
-        }
-        if let Some(a) = &event.attempt_id {
-            ensure_key_safe(&[a.as_str()])?;
-        }
-        self.with_db("append_event", move |db| -> Result<u64> {
-            let wtx = db.begin_write()?;
-            let seq = {
-                let mut outbox = wtx.open_table(OUTBOX)?;
-                append_outbox(&mut outbox, event)?
-            };
-            wtx.commit()?;
-            Ok(seq)
-        })
-        .await
-    }
 
     /// Claim the lowest-sequence unacked event whose claim is free or
     /// expired, stamping `claimed_by` + a fresh unique `claim_token` +
@@ -2343,74 +2156,6 @@ impl FleetKernelStore {
     }
 
     // ---- decision log -----------------------------------------------------
-
-    /// Append an entry to a fleet's append-only decision log, assigning
-    /// the next per-fleet sequence. Returns the assigned sequence.
-    pub async fn append_decision(
-        &self,
-        fleet_id: &str,
-        actor: &str,
-        kind: DecisionKind,
-        note: &str,
-        now_ms: u64,
-    ) -> Result<u64> {
-        ensure_key_safe(&[fleet_id])?;
-        let fleet_id = fleet_id.to_string();
-        let actor = actor.to_string();
-        let note = note.to_string();
-        self.with_db("append_decision", move |db| -> Result<u64> {
-            let wtx = db.begin_write()?;
-            let seq = {
-                let mut log = wtx.open_table(DECISION_LOG)?;
-                let mut max = 0u64;
-                for item in log.iter()? {
-                    let (k, _) = item?;
-                    if let Some(s) = decision_seq(k.value(), &fleet_id) {
-                        max = max.max(s);
-                    }
-                }
-                let next = max
-                    .checked_add(1)
-                    .ok_or_else(|| eyre::eyre!("decision sequence overflow for {fleet_id}"))?;
-                let entry = DecisionEntry {
-                    schema_version: SCHEMA_VERSION,
-                    seq: next,
-                    at_ms: now_ms,
-                    actor,
-                    kind,
-                    note,
-                };
-                let key = decision_key(&fleet_id, next);
-                log.insert(key.as_str(), serde_json::to_string(&entry)?.as_str())?;
-                next
-            };
-            wtx.commit()?;
-            Ok(seq)
-        })
-        .await
-    }
-
-    /// List a fleet's decision log in sequence order.
-    pub async fn list_decisions(&self, fleet_id: &str) -> Result<Vec<DecisionEntry>> {
-        ensure_key_safe(&[fleet_id])?;
-        let fleet_id = fleet_id.to_string();
-        self.with_db("list_decisions", move |db| -> Result<Vec<DecisionEntry>> {
-            let rtx = db.begin_read()?;
-            let table = rtx.open_table(DECISION_LOG)?;
-            let mut out = Vec::new();
-            for item in table.iter()? {
-                let (k, v) = item?;
-                if decision_seq(k.value(), &fleet_id).is_some() {
-                    if let Some(entry) = decode_row::<DecisionEntry>(v.value())? {
-                        out.push(entry);
-                    }
-                }
-            }
-            out.sort_by_key(|e| e.seq);
-            Ok(out)
-        })
-        .await
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2454,19 +2199,8 @@ fn attempt_key(child_id: &str, attempt_id: &str) -> String {
     format!("{child_id}\0{attempt_id}")
 }
 
-fn decision_key(fleet_id: &str, seq: u64) -> String {
-    format!("{fleet_id}\0{seq:020}")
-}
-
 fn outbox_key(seq: u64) -> String {
     format!("{seq:020}")
-}
-
-/// Parse the per-fleet sequence out of a `decision_log` key, if it
-/// belongs to `fleet_id`.
-fn decision_seq(key: &str, fleet_id: &str) -> Option<u64> {
-    let prefix = format!("{fleet_id}\0");
-    key.strip_prefix(&prefix)?.parse::<u64>().ok()
 }
 
 /// Build a fresh, unclaimed outbox event (sequence assigned on append).
