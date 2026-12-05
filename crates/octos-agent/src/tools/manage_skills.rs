@@ -454,11 +454,7 @@ fn do_install(
     let spec = match parse_repo_spec(repo) {
         Ok(spec) => spec,
         Err(output) => {
-            return Ok(ToolResult {
-                output,
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(output));
         }
     };
     let clone_url = format!("https://github.com/{}/{}.git", spec.owner, spec.repository);

@@ -539,11 +539,7 @@ impl BrowserTool {
                             MAX_OUTPUT_CHARS,
                             "\n\n... (truncated)",
                         );
-                        Ok(ToolResult {
-                            output,
-                            success: true,
-                            ..Default::default()
-                        })
+                        Ok(ToolResult::ok(output))
                     }
                     Err(e) => Ok(ToolResult::fail(format!("JavaScript error: {e}"))),
                 }
@@ -580,11 +576,7 @@ impl BrowserTool {
                             MAX_OUTPUT_CHARS,
                             "\n\n... (truncated)",
                         );
-                        Ok(ToolResult {
-                            output,
-                            success: true,
-                            ..Default::default()
-                        })
+                        Ok(ToolResult::ok(output))
                     }
                     Err(e) => Ok(ToolResult::fail(format!("Find elements failed: {e}"))),
                 }
@@ -626,11 +618,7 @@ impl BrowserTool {
                             MAX_OUTPUT_CHARS,
                             "\n\n... (truncated)",
                         );
-                        Ok(ToolResult {
-                            output,
-                            success: true,
-                            ..Default::default()
-                        })
+                        Ok(ToolResult::ok(output))
                     }
                     Err(e) => Ok(ToolResult::fail(format!("Get links failed: {e}"))),
                 }

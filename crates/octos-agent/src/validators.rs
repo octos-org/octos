@@ -2564,10 +2564,19 @@ fn record_counter(outcome: &ValidatorOutcome, kind_label: &'static str) {
 /// the real containment there; this reaps the common tree.
 pub async fn kill_child_process(pid: u32) {
     debug!(pid, "killing validator child on timeout");
+    kill_process_tree(pid, KILL_GRACE_PERIOD, false).await;
+}
 
+/// [`kill_child_process`] with a caller-chosen SIGTERM→SIGKILL grace period.
+/// `always_group` signals the process group `-pid` unconditionally (callers
+/// that spawned the child with `process_group(0)` and may run after the leader
+/// was already reaped); otherwise the group is signalled only while `pid`
+/// still leads it.
+pub(crate) async fn kill_process_tree(pid: u32, grace: Duration, always_group: bool) {
     #[cfg(unix)]
     {
-        let has_own_process_group = process_group_id(pid).is_some_and(|pgid| pgid == pid);
+        let has_own_process_group =
+            always_group || process_group_id(pid).is_some_and(|pgid| pgid == pid);
         let mut descendants = collect_descendant_pids(pid);
 
         if has_own_process_group {
@@ -2576,7 +2585,7 @@ pub async fn kill_child_process(pid: u32) {
         signal_pids(&descendants, "-15");
         signal_process(pid, "-15");
 
-        tokio::time::sleep(KILL_GRACE_PERIOD).await;
+        tokio::time::sleep(grace).await;
 
         descendants.extend(collect_descendant_pids(pid));
         descendants.sort_unstable();
@@ -2633,7 +2642,7 @@ fn resolve_system_binary(candidates: &[&str], fallback: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn signal_process_group(pid: u32, signal: &str) -> bool {
+pub(crate) fn signal_process_group(pid: u32, signal: &str) -> bool {
     use std::process::Command as StdCommand;
 
     let group = format!("-{pid}");
@@ -2646,7 +2655,7 @@ fn signal_process_group(pid: u32, signal: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn signal_process(pid: u32, signal: &str) -> bool {
+pub(crate) fn signal_process(pid: u32, signal: &str) -> bool {
     use std::process::Command as StdCommand;
 
     StdCommand::new(&*KILL_BIN)

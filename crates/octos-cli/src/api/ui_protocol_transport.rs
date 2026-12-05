@@ -1895,537 +1895,152 @@ struct ActiveTurn {
     owner: Option<ConnectionId>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ConnectionUiFeatures {
-    notification_access: bool,
-    spend_access: bool,
-    snapshot_sharing: bool,
-    background_runs: bool,
-    typed_approvals: bool,
-    pane_snapshots: bool,
-    session_workspace_cwd: bool,
-    session_sandbox: bool,
-    harness_task_control: bool,
-    harness_task_artifacts: bool,
-    /// UPCR-2026-009 `state.session_hydrate.v1` negotiated.
-    session_hydrate: bool,
-    /// UPCR-2026-010 `state.thread_graph.v1` negotiated.
-    thread_graph: bool,
-    /// UPCR-2026-011 `state.turn_state_get.v1` negotiated.
-    turn_state_get: bool,
-    /// M10 Phase 1 `event.spawn_complete.v1` negotiated. Retained solely for
-    /// historic durable-record compatibility; new background completions use
-    /// unconditional canonical v2 child envelopes.
-    spawn_complete: bool,
-    /// UPCR-2026-014 M9-α-9 `event.file_attached.v1` negotiated. When
-    /// set, the connection receives one `file/attached` envelope per
-    /// artefact delivered by a `spawn_only` background tool — a
-    /// dedicated wire signal that runs alongside the canonical v2 child
-    /// payload's media.
-    /// Defensive against the slides soak (2026-05-24) failure mode
-    /// where the richer envelopes' placement logic dropped PPTX
-    /// deliveries on the SPA's chat thread.
-    file_attached: bool,
-    /// `event.voice_audio.v1` negotiated. When set, the voice turn streams
-    /// reply audio as `voice/audio_chunk` notifications (base64 frames) for
-    /// progressive MSE playback; otherwise it falls back to whole-file
-    /// `file/attached` audio.
-    voice_audio: bool,
-    /// Two-phase ASR admission. Strictly opt-in so older clients keep using
-    /// the legacy `turn/start` voice path unchanged.
-    voice_asr_admission_v1: bool,
-    /// `plan.todos.v1` negotiated. When set, the server streams the
-    /// `update_plan` tool's checklist as `plan/updated` notifications and
-    /// replays the latest snapshot on `session/open`. Otherwise the plan rides
-    /// out only on the legacy `tool/completed` `structured_metadata` path.
-    plan_todos: bool,
-    /// #2019 `event.background_activity.v1`: the HUMAN sink over background
-    /// events that today only wake the model (monitor event lines, claimed
-    /// fleet outbox events). Not negotiated → the connection never receives
-    /// `background/activity`, so a client that cannot render it never sees an
-    /// "unknown notification" (the ui-protocol v2 migration trap).
-    background_activity: bool,
-    /// Stage 1 `projection.envelope.v2` negotiated. This is deliberately
-    /// independent from the v1 flag and defaults to false on every transport.
-    /// When set, the connection receives the cursor-stamped v2 projection
-    /// wire shape and neither legacy nor v1 projection frames.
-    projection_envelope_v2: bool,
-    /// M12 Phase D-1 `auxiliary.rest_to_ws.v1` negotiated. Unlocks the
-    /// thirteen auxiliary JSON-RPC methods (`session/list`,
-    /// `session/snapshot`, `session/messages_page`, `session/status.get`,
-    /// `session/files.list`, `session/tasks.list`,
-    /// `session/workspace.get`, `session/title.set`, `session/delete`,
-    /// `system/status.get`, `content/list`, `content/delete`,
-    /// `content/bulk_delete`) on the existing WS connection.
-    /// Capability-gated per ADR
-    /// `docs/adr/m12-phase-d-auxiliary-rest-to-ws.md`. REST endpoints
-    /// remain available for clients that do not negotiate this feature.
-    /// **Strict opt-in (codex review):** the gate fires for these methods
-    /// regardless of whether `header_present` is true, so a client that
-    /// sends no feature header at all still receives
-    /// `method_not_supported` and falls back to REST. This is what makes
-    /// Phase D-1 truly additive — pre-existing clients cannot trip into
-    /// the new methods without explicit negotiation.
-    auxiliary_rest_to_ws_v1: bool,
-    cron_management: bool,
-    memory_session_scope_v1: bool,
-    /// UPCR-2026-021 M15 autonomy capability root. Optional agent, goal,
-    /// and loop groups are honoured only when this base capability is
-    /// negotiated too.
-    coding_autonomy_v1: bool,
-    /// UPCR-2026-021 M15 agent lifecycle inspection/control group.
-    coding_agent_control_v1: bool,
-    /// UPCR-2026-021 M15 persisted goal runtime group.
-    coding_goal_runtime_v1: bool,
-    /// UPCR-2026-021 M15 recurring loop runtime group.
-    coding_loop_runtime_v1: bool,
-    /// #1977 zero-token monitor runtime group.
-    coding_monitor_runtime_v1: bool,
-    /// UPCR-2026-019 typed backend-owned product review workflow.
-    review_start_v1: bool,
-    /// M16 backend-owned context generation/checkpoint/compaction lifecycle.
-    context_lifecycle_v1: bool,
-    /// UPCR-2026-029 additive semantic-context/provider-cache diagnostics.
-    /// Meaningful only alongside the parent context lifecycle capability.
-    context_semantic_cache_v1: bool,
-    /// `context.state.v1`: push `context/state_reported` with the live token
-    /// estimate as a turn's prompt grows. Meaningful only alongside the
-    /// parent context lifecycle capability; strictly opt-in because it adds
-    /// a notification kind older clients cannot decode.
-    context_state_v1: bool,
-    /// UPCR-2026-023 `user_question.v1` negotiated. When set, the connection's
-    /// turn task installs a [`SessionUserQuestionRequester`] so the agent's
-    /// `ask_user_question` tool blocks on `user_question/respond`. When unset,
-    /// the requester is not installed and the tool degrades to its
-    /// structured-metadata fallback.
-    user_question_v1: bool,
-    /// Generic UI-callable skill action discovery and invocation.
-    skill_actions_v1: bool,
-    /// Persisted background skill action jobs and their update events.
-    skill_action_jobs_v1: bool,
-    /// UPCR-2026-R48CB467B `profile.skills.reviewed_install.v1` negotiated.
-    /// Strictly opt-in (unlike the legacy header-absent allowances): the
-    /// reviewed-install method did not exist before this feature, so no
-    /// legacy client can be relying on header-absent access.
-    skill_reviewed_install_v1: bool,
-    /// task-return-unconsumed-steer-inputs: client asked for the
-    /// dropped-before-terminal steer settlement guarantee.
-    turn_steer_dropped_v1: bool,
-    /// Opt-in active-turn-only steer precondition.
-    turn_steer_active_only_v1: bool,
-    /// Explicit acknowledgement of complete-live-history append retries.
-    session_append_full_history_retry_v1: bool,
-    /// UPCR-2026-053: client asked whether `participant` is persisted.
-    session_append_participant_v1: bool,
-    /// UPCR-2026-RF506E103: client renders the record of a delivered
-    /// workspace peer message. Strictly opt-in on every transport: without
-    /// it the connection gets neither `peer/team/message_received` nor the
-    /// hydrated row.
-    peer_team_message_record_v1: bool,
-    /// UPCR-2026-R6982BEFC: durable Chat / Code `work_mode` on sessions.
-    session_work_mode_v1: bool,
-    /// UPCR-2026-R1EFC56A3: `session/chat/create` and chat listings.
-    session_chat_workspace_v1: bool,
-    session_turn_commit_v1: bool,
-    /// UPCR-2026-057: bounded read-only chunks from a session workspace.
-    session_files_read_v1: bool,
-    delivered_text_edit: bool,
-    delivered_html: bool,
-    /// UPCR-2026-067: actual backend/image/tool facts from one session runtime.
-    session_execution_environment_v1: bool,
-    /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
-    workspace_session_refs_v1: bool,
-    browser_view: bool,
-    /// UPCR-2026-R9631FCFB: bounded authenticated catalog bootstrap.
-    catalog_bootstrap_v1: bool,
-    /// UPCR-2026-062: profile-scoped MCP connector management.
-    mcp_connector_manage_v1: bool,
-    chat_connector_consent: bool,
-    mcp_text: bool,
-    /// UPCR-2026-062: OAuth authorization for MCP connectors.
-    mcp_oauth_v1: bool,
-    /// `true` when the client sent at least one feature token via the
-    /// `X-Octos-Ui-Features` header or the `ui_feature` / `ui_features`
-    /// query parameter (UPCR-2026-007). Distinguishes "no header at all"
-    /// (where the server falls back to advertising the full first-slice in
-    /// `SessionOpened.capabilities`) from "header sent with all-unknown
-    /// tokens" (where the negotiated `supported_features` is empty).
-    header_present: bool,
-    /// True for `octos serve --stdio`. Stdio shares AppUI where possible,
-    /// but WebSocket-routed methods must be removed from advertised
-    /// capabilities and rejected with typed transport reasons if called.
-    stdio_transport: bool,
-    /// Set from the authenticated server-side connection only, never from feature tokens.
-    local_model_operator: bool,
+/// One row per negotiable feature: the struct field, the wire token, the value
+/// a stdio connection assumes before `client_hello`, whether the token echoes
+/// back in `negotiated_capabilities`, and the parent feature it echoes under.
+macro_rules! connection_ui_features {
+    ($($field:ident: $token:expr, stdio $stdio:literal, echo $echo:literal $(, under $parent:ident)?;)*) => {
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+        pub(crate) struct ConnectionUiFeatures {
+            $($field: bool,)*
+            /// Set after the handshake for an authenticated owner connection;
+            /// never negotiated by a feature token.
+            notification_access: bool,
+            spend_access: bool,
+            snapshot_sharing: bool,
+            header_present: bool,
+            stdio_transport: bool,
+            /// Set from the authenticated server-side connection only, never from feature tokens.
+            local_model_operator: bool,
+        }
+
+        impl ConnectionUiFeatures {
+            fn from_headers_and_query(headers: &HeaderMap, query: Option<&str>) -> Self {
+                Self {
+                    $($field: has_ui_feature(headers, query, $token),)*
+                    notification_access: false,
+                    spend_access: false,
+                    snapshot_sharing: false,
+                    header_present: has_any_ui_feature_token(headers, query),
+                    stdio_transport: false,
+                    local_model_operator: false,
+                }
+            }
+
+            fn stdio_defaults() -> Self {
+                Self {
+                    $($field: $stdio,)*
+                    notification_access: false,
+                    spend_access: false,
+                    snapshot_sharing: false,
+                    header_present: true,
+                    stdio_transport: true,
+                    local_model_operator: false,
+                }
+            }
+
+            fn from_requested_feature_tokens<I, S>(features: I, stdio_transport: bool) -> Self
+            where
+                I: IntoIterator<Item = S>,
+                S: AsRef<str>,
+            {
+                let requested: HashSet<String> = features
+                    .into_iter()
+                    .map(|feature| feature.as_ref().trim().to_owned())
+                    .filter(|feature| !feature.is_empty())
+                    .collect();
+                let mut features = Self {
+                    $($field: requested.contains($token),)*
+                    notification_access: false,
+                    spend_access: false,
+                    snapshot_sharing: false,
+                    header_present: true,
+                    stdio_transport,
+                    local_model_operator: false,
+                };
+                // These are never negotiated over stdio.
+                features.chat_connector_consent &= !stdio_transport;
+                features.browser_view &= !stdio_transport;
+                features.background_runs &= !stdio_transport;
+                features.mcp_text &= !stdio_transport;
+                // Cron management is only honored from the HTTP feature header.
+                features.cron_management = false;
+                features
+            }
+
+            /// Features this connection negotiated, as wire tokens.
+            fn requested_feature_tokens(self) -> Vec<&'static str> {
+                let mut requested = Vec::new();
+                $(
+                    if $echo && self.$field $(&& self.$parent)?
+                    {
+                        requested.push($token);
+                    }
+                )*
+                requested
+            }
+        }
+    };
+}
+
+use octos_core::ui_protocol as core_ui;
+
+connection_ui_features! {
+    typed_approvals: UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1, stdio true, echo true;
+    pane_snapshots: UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1, stdio true, echo true;
+    session_workspace_cwd: UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1, stdio true, echo true;
+    session_sandbox: UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1, stdio true, echo true;
+    harness_task_control: UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1, stdio true, echo true;
+    harness_task_artifacts: UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1, stdio true, echo true;
+    session_hydrate: UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1, stdio true, echo true;
+    thread_graph: UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1, stdio true, echo true;
+    turn_state_get: UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1, stdio true, echo true;
+    spawn_complete: UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1, stdio true, echo true;
+    file_attached: UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1, stdio true, echo true;
+    voice_audio: UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1, stdio true, echo true;
+    voice_asr_admission_v1: APPUI_FEATURE_VOICE_ASR_ADMISSION_V1, stdio true, echo true;
+    plan_todos: UI_PROTOCOL_FEATURE_PLAN_TODOS_V1, stdio true, echo true;
+    background_activity: UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1, stdio true, echo true;
+    projection_envelope_v2: UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2, stdio false, echo true;
+    cron_management: CRON_MANAGEMENT_FEATURE, stdio false, echo true;
+    auxiliary_rest_to_ws_v1: UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1, stdio true, echo true;
+    memory_session_scope_v1: UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1, stdio true, echo true, under auxiliary_rest_to_ws_v1;
+    coding_autonomy_v1: UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1, stdio true, echo true;
+    coding_agent_control_v1: UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1, stdio true, echo true, under coding_autonomy_v1;
+    coding_goal_runtime_v1: UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1, stdio true, echo true, under coding_autonomy_v1;
+    coding_loop_runtime_v1: UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1, stdio true, echo true, under coding_autonomy_v1;
+    coding_monitor_runtime_v1: UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1, stdio true, echo true, under coding_autonomy_v1;
+    review_start_v1: UI_PROTOCOL_FEATURE_REVIEW_START_V1, stdio true, echo true;
+    context_lifecycle_v1: UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1, stdio true, echo true;
+    context_semantic_cache_v1: UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1, stdio false, echo true, under context_lifecycle_v1;
+    context_state_v1: core_ui::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1, stdio false, echo true, under context_lifecycle_v1;
+    user_question_v1: UI_PROTOCOL_FEATURE_USER_QUESTION_V1, stdio true, echo true;
+    skill_actions_v1: APPUI_FEATURE_SKILL_ACTIONS_V1, stdio true, echo true;
+    skill_action_jobs_v1: APPUI_FEATURE_SKILL_ACTION_JOBS_V1, stdio true, echo true;
+    skill_reviewed_install_v1: APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1, stdio true, echo true;
+    turn_steer_dropped_v1: UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1, stdio true, echo true;
+    turn_steer_active_only_v1: UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1, stdio false, echo true;
+    session_append_full_history_retry_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1, stdio false, echo true;
+    session_append_participant_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1, stdio false, echo true;
+    peer_team_message_record_v1: core_ui::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1, stdio false, echo true;
+    session_work_mode_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1, stdio false, echo true;
+    session_chat_workspace_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1, stdio false, echo true;
+    session_turn_commit_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1, stdio false, echo true;
+    session_files_read_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1, stdio true, echo true;
+    delivered_text_edit: EDIT_FEATURE, stdio false, echo false;
+    delivered_html: HTML_FEATURE, stdio false, echo false;
+    session_execution_environment_v1: core_ui::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1, stdio true, echo true;
+    browser_view: browser_view::FEATURE, stdio false, echo false;
+    workspace_session_refs_v1: core_ui::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1, stdio false, echo true;
+    catalog_bootstrap_v1: UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1, stdio false, echo true;
+    chat_connector_consent: chat_connector::FEATURE, stdio false, echo false;
+    mcp_text: mcp_text::FEATURE, stdio false, echo false;
+    mcp_connector_manage_v1: core_ui::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1, stdio true, echo false;
+    mcp_oauth_v1: core_ui::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1, stdio true, echo false;
+    background_runs: background_run_rpc::FEATURE, stdio false, echo false;
 }
 
 impl ConnectionUiFeatures {
-    fn from_headers_and_query(headers: &HeaderMap, query: Option<&str>) -> Self {
-        Self {
-            mcp_text: has_ui_feature(headers, query, mcp_text::FEATURE),
-            typed_approvals: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1),
-            pane_snapshots: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1),
-            session_workspace_cwd: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
-            ),
-            session_sandbox: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1),
-            harness_task_control: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1,
-            ),
-            harness_task_artifacts: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
-            ),
-            session_hydrate: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1),
-            thread_graph: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1),
-            turn_state_get: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1),
-            spawn_complete: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1),
-            file_attached: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1),
-            voice_audio: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1),
-            voice_asr_admission_v1: has_ui_feature(
-                headers,
-                query,
-                APPUI_FEATURE_VOICE_ASR_ADMISSION_V1,
-            ),
-            plan_todos: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_PLAN_TODOS_V1),
-            background_activity: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1,
-            ),
-            projection_envelope_v2: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
-            ),
-            memory_session_scope_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
-            ),
-            cron_management: has_ui_feature(headers, query, CRON_MANAGEMENT_FEATURE),
-            auxiliary_rest_to_ws_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
-            ),
-            coding_autonomy_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1,
-            ),
-            coding_agent_control_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1,
-            ),
-            coding_goal_runtime_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1,
-            ),
-            coding_loop_runtime_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1,
-            ),
-            coding_monitor_runtime_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1,
-            ),
-            review_start_v1: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_REVIEW_START_V1),
-            context_lifecycle_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1,
-            ),
-            context_semantic_cache_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1,
-            ),
-            context_state_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
-            ),
-            user_question_v1: has_ui_feature(headers, query, UI_PROTOCOL_FEATURE_USER_QUESTION_V1),
-            skill_actions_v1: has_ui_feature(headers, query, APPUI_FEATURE_SKILL_ACTIONS_V1),
-            skill_action_jobs_v1: has_ui_feature(
-                headers,
-                query,
-                APPUI_FEATURE_SKILL_ACTION_JOBS_V1,
-            ),
-            skill_reviewed_install_v1: has_ui_feature(
-                headers,
-                query,
-                APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1,
-            ),
-            turn_steer_dropped_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1,
-            ),
-            turn_steer_active_only_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1,
-            ),
-            session_append_full_history_retry_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
-            ),
-            session_append_participant_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
-            ),
-            peer_team_message_record_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
-            ),
-            session_work_mode_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
-            ),
-            session_chat_workspace_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
-            ),
-            delivered_text_edit: has_ui_feature(headers, query, EDIT_FEATURE),
-            delivered_html: has_ui_feature(headers, query, HTML_FEATURE),
-            session_turn_commit_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
-            ),
-            session_files_read_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
-            ),
-            session_execution_environment_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
-            ),
-            browser_view: has_ui_feature(headers, query, browser_view::FEATURE),
-            workspace_session_refs_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
-            ),
-            catalog_bootstrap_v1: has_ui_feature(
-                headers,
-                query,
-                UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1,
-            ),
-            chat_connector_consent: has_ui_feature(headers, query, chat_connector::FEATURE),
-            mcp_connector_manage_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
-            ),
-            mcp_oauth_v1: has_ui_feature(
-                headers,
-                query,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
-            ),
-            notification_access: false,
-            spend_access: false,
-            snapshot_sharing: false,
-            background_runs: has_ui_feature(headers, query, background_run_rpc::FEATURE),
-            header_present: has_any_ui_feature_token(headers, query),
-            stdio_transport: false,
-            local_model_operator: false,
-        }
-    }
-
-    fn stdio_defaults() -> Self {
-        Self {
-            mcp_text: false,
-            typed_approvals: true,
-            pane_snapshots: true,
-            session_workspace_cwd: true,
-            session_sandbox: true,
-            harness_task_control: true,
-            harness_task_artifacts: true,
-            session_hydrate: true,
-            thread_graph: true,
-            turn_state_get: true,
-            spawn_complete: true,
-            file_attached: true,
-            voice_audio: true,
-            voice_asr_admission_v1: true,
-            plan_todos: true,
-            background_activity: true,
-            projection_envelope_v2: false,
-            auxiliary_rest_to_ws_v1: true,
-            cron_management: false,
-            memory_session_scope_v1: true,
-            coding_autonomy_v1: true,
-            coding_agent_control_v1: true,
-            coding_goal_runtime_v1: true,
-            coding_loop_runtime_v1: true,
-            coding_monitor_runtime_v1: true,
-            review_start_v1: true,
-            context_lifecycle_v1: true,
-            // Cache diagnostics are strictly opt-in. Stdio sends a server
-            // capability slice before `client_hello`, so enabling this by
-            // default would advertise fields the client never negotiated.
-            context_semantic_cache_v1: false,
-            // Same rule: a client that never sent `client_hello` features
-            // cannot be assumed to decode `context/state_reported`.
-            context_state_v1: false,
-            user_question_v1: true,
-            skill_actions_v1: true,
-            skill_action_jobs_v1: true,
-            skill_reviewed_install_v1: true,
-            turn_steer_dropped_v1: true,
-            turn_steer_active_only_v1: false,
-            session_append_full_history_retry_v1: false,
-            session_append_participant_v1: false,
-            // A client that never negotiated cannot be assumed to render the
-            // record, so stdio defaults keep it off like every other opt-in.
-            peer_team_message_record_v1: false,
-            // Adds `work_mode` to replies; a stdio client must ask for it.
-            session_work_mode_v1: false,
-            session_chat_workspace_v1: false,
-            delivered_text_edit: false,
-            delivered_html: false,
-            session_turn_commit_v1: false,
-            session_files_read_v1: true,
-            session_execution_environment_v1: true,
-            // The negotiated session/list result shape is opt-in; legacy stdio
-            // clients without a feature list must keep the legacy listing.
-            browser_view: false,
-            workspace_session_refs_v1: false,
-            catalog_bootstrap_v1: false,
-            chat_connector_consent: false,
-            mcp_connector_manage_v1: true,
-            mcp_oauth_v1: true,
-            notification_access: false,
-            spend_access: false,
-            snapshot_sharing: false,
-            background_runs: false,
-            header_present: true,
-            stdio_transport: true,
-            local_model_operator: false,
-        }
-    }
-
-    fn from_requested_feature_tokens<I, S>(features: I, stdio_transport: bool) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let requested: HashSet<String> = features
-            .into_iter()
-            .map(|feature| feature.as_ref().trim().to_owned())
-            .filter(|feature| !feature.is_empty())
-            .collect();
-        let has = |feature: &str| requested.contains(feature);
-        Self {
-            typed_approvals: has(UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1),
-            pane_snapshots: has(UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1),
-            session_workspace_cwd: has(UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1),
-            session_sandbox: has(UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1),
-            harness_task_control: has(UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1),
-            harness_task_artifacts: has(UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1),
-            session_hydrate: has(UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1),
-            thread_graph: has(UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1),
-            turn_state_get: has(UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1),
-            spawn_complete: has(UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1),
-            file_attached: has(UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1),
-            voice_audio: has(UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1),
-            voice_asr_admission_v1: has(APPUI_FEATURE_VOICE_ASR_ADMISSION_V1),
-            plan_todos: has(UI_PROTOCOL_FEATURE_PLAN_TODOS_V1),
-            background_activity: has(UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1),
-            projection_envelope_v2: has(UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2),
-            auxiliary_rest_to_ws_v1: has(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1),
-            cron_management: false,
-            memory_session_scope_v1: has(UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1),
-            coding_autonomy_v1: has(UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1),
-            coding_agent_control_v1: has(UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1),
-            coding_goal_runtime_v1: has(UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1),
-            coding_loop_runtime_v1: has(UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1),
-            coding_monitor_runtime_v1: has(UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1),
-            review_start_v1: has(UI_PROTOCOL_FEATURE_REVIEW_START_V1),
-            context_lifecycle_v1: has(UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1),
-            context_semantic_cache_v1: has(UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1),
-            context_state_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1),
-            user_question_v1: has(UI_PROTOCOL_FEATURE_USER_QUESTION_V1),
-            skill_actions_v1: has(APPUI_FEATURE_SKILL_ACTIONS_V1),
-            skill_action_jobs_v1: has(APPUI_FEATURE_SKILL_ACTION_JOBS_V1),
-            skill_reviewed_install_v1: has(APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1),
-            turn_steer_dropped_v1: has(UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1),
-            turn_steer_active_only_v1: has(UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1),
-            session_append_full_history_retry_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
-            ),
-            session_append_participant_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
-            ),
-            peer_team_message_record_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
-            ),
-            session_work_mode_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
-            ),
-            session_chat_workspace_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
-            ),
-            delivered_text_edit: has(EDIT_FEATURE),
-            delivered_html: has(HTML_FEATURE),
-            session_turn_commit_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
-            ),
-            session_files_read_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
-            ),
-            session_execution_environment_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
-            ),
-            browser_view: !stdio_transport && has(browser_view::FEATURE),
-            workspace_session_refs_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
-            ),
-            catalog_bootstrap_v1: has(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1),
-            chat_connector_consent: !stdio_transport && has(chat_connector::FEATURE),
-            mcp_text: !stdio_transport && has(mcp_text::FEATURE),
-            mcp_connector_manage_v1: has(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_CONNECTOR_MANAGE_V1,
-            ),
-            mcp_oauth_v1: has(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
-            notification_access: false,
-            spend_access: false,
-            snapshot_sharing: false,
-            background_runs: !stdio_transport && has(background_run_rpc::FEATURE),
-            header_present: true,
-            stdio_transport,
-            local_model_operator: false,
-        }
-    }
-
-    /// Build the `UiProtocolCapabilities` payload to advertise on
-    /// `SessionOpened` per UPCR-2026-007 § 4 capability negotiation. When
-    /// the client sent no feature header at all, the server returns the
-    /// `first_server_slice` default so clients can still discover the
-    /// surface in-band. When the client sent at least one feature token,
-    /// the server returns the intersection of requested features with the
-    /// known feature registry — clients see exactly which of their
-    /// requests were honoured and never receive a flag they did not ask
-    /// for.
     fn negotiated_capabilities(self) -> UiProtocolCapabilities {
         if !self.header_present {
             let mut capabilities = UiProtocolCapabilities::first_server_slice();
@@ -2438,146 +2053,7 @@ impl ConnectionUiFeatures {
             });
             return capabilities;
         }
-        let mut requested: Vec<&str> = Vec::with_capacity(8);
-        if self.typed_approvals {
-            requested.push(UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1);
-        }
-        if self.pane_snapshots {
-            requested.push(UI_PROTOCOL_FEATURE_PANE_SNAPSHOTS_V1);
-        }
-        if self.session_workspace_cwd {
-            requested.push(UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1);
-        }
-        if self.session_sandbox {
-            requested.push(UI_PROTOCOL_FEATURE_SESSION_SANDBOX_V1);
-        }
-        if self.harness_task_control {
-            requested.push(UI_PROTOCOL_FEATURE_HARNESS_TASK_CONTROL_V1);
-        }
-        if self.harness_task_artifacts {
-            requested.push(UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1);
-        }
-        if self.session_hydrate {
-            requested.push(UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1);
-        }
-        if self.thread_graph {
-            requested.push(UI_PROTOCOL_FEATURE_THREAD_GRAPH_V1);
-        }
-        if self.turn_state_get {
-            requested.push(UI_PROTOCOL_FEATURE_TURN_STATE_GET_V1);
-        }
-        if self.spawn_complete {
-            requested.push(UI_PROTOCOL_FEATURE_SPAWN_COMPLETE_V1);
-        }
-        if self.file_attached {
-            requested.push(UI_PROTOCOL_FEATURE_FILE_ATTACHED_V1);
-        }
-        if self.voice_audio {
-            requested.push(UI_PROTOCOL_FEATURE_VOICE_AUDIO_V1);
-        }
-        if self.voice_asr_admission_v1 {
-            requested.push(APPUI_FEATURE_VOICE_ASR_ADMISSION_V1);
-        }
-        if self.plan_todos {
-            requested.push(UI_PROTOCOL_FEATURE_PLAN_TODOS_V1);
-        }
-        if self.background_activity {
-            requested.push(UI_PROTOCOL_FEATURE_BACKGROUND_ACTIVITY_V1);
-        }
-        if self.projection_envelope_v2 {
-            requested.push(UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2);
-        }
-        if self.cron_management {
-            requested.push(CRON_MANAGEMENT_FEATURE);
-        }
-        if self.auxiliary_rest_to_ws_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1);
-            if self.memory_session_scope_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1);
-            }
-        }
-        if self.coding_autonomy_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_CODING_AUTONOMY_V1);
-            if self.coding_agent_control_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_CODING_AGENT_CONTROL_V1);
-            }
-            if self.coding_goal_runtime_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_CODING_GOAL_RUNTIME_V1);
-            }
-            if self.coding_loop_runtime_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_CODING_LOOP_RUNTIME_V1);
-            }
-            if self.coding_monitor_runtime_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_CODING_MONITOR_RUNTIME_V1);
-            }
-        }
-        if self.context_lifecycle_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1);
-            if self.context_semantic_cache_v1 {
-                requested.push(UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1);
-            }
-            if self.context_state_v1 {
-                requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1);
-            }
-        }
-        if self.review_start_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_REVIEW_START_V1);
-        }
-        if self.user_question_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_USER_QUESTION_V1);
-        }
-        if self.skill_actions_v1 {
-            requested.push(APPUI_FEATURE_SKILL_ACTIONS_V1);
-        }
-        if self.skill_action_jobs_v1 {
-            requested.push(APPUI_FEATURE_SKILL_ACTION_JOBS_V1);
-        }
-        if self.skill_reviewed_install_v1 {
-            requested.push(APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1);
-        }
-        if self.turn_steer_dropped_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_TURN_STEER_DROPPED_V1);
-        }
-        if self.turn_steer_active_only_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_TURN_STEER_ACTIVE_ONLY_V1);
-        }
-        if self.session_append_full_history_retry_v1 {
-            requested.push(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
-            );
-        }
-        if self.session_append_participant_v1 {
-            requested
-                .push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1);
-        }
-        if self.peer_team_message_record_v1 {
-            requested
-                .push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1);
-        }
-        if self.session_work_mode_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1);
-        }
-        if self.session_chat_workspace_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1);
-        }
-        if self.session_turn_commit_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1);
-        }
-        if self.session_files_read_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1);
-        }
-        if self.session_execution_environment_v1 {
-            requested.push(
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
-            );
-        }
-        if self.workspace_session_refs_v1 {
-            requested.push(octos_core::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1);
-        }
-        if self.catalog_bootstrap_v1 {
-            requested.push(UI_PROTOCOL_FEATURE_CATALOG_BOOTSTRAP_V1);
-        }
-        UiProtocolCapabilities::for_negotiated_features(requested)
+        UiProtocolCapabilities::for_negotiated_features(self.requested_feature_tokens())
     }
 
     fn coding_autonomy_available(self) -> bool {
@@ -2657,51 +2133,36 @@ impl ConnectionUiFeatures {
         if self.browser_view && self.workspace_session_refs_v1 && !self.stdio_transport {
             browser_view::advertise(&mut capabilities);
         }
-        if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
-            push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
+        let edit = cfg!(unix) && self.delivered_text_edit && !self.stdio_transport;
+        let solo = supports_local_solo_profile_create(state);
+        let skills = state.profile_store.is_some();
+        let mut features: Vec<&str> = Vec::new();
+        if edit {
+            features.push(EDIT_FEATURE);
             if self.delivered_html {
-                push_capability_feature(&mut capabilities.supported_features, HTML_FEATURE);
+                features.push(HTML_FEATURE);
             }
         }
         if self.stdio_transport || state.host_managed.is_some() || !cfg!(unix) {
             turn_commit::hide_capability(&mut capabilities);
         }
         if crate::runtime::host_scope::active() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
+            features.extend([
                 "runtime.host_scoped_profile.v1",
-            );
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 "runtime.host_scoped_workspace_io.v1",
-            );
-            #[cfg(unix)]
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                "runtime.host_scoped_search.v1",
-            );
-            #[cfg(unix)]
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                "runtime.host_scoped_vision.v1",
-            );
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                "runtime.host_patch_worker.v1",
-            );
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                "runtime.host_scoped_web.v1",
-            );
+            ]);
+            if cfg!(unix) {
+                features.extend([
+                    "runtime.host_scoped_search.v1",
+                    "runtime.host_scoped_vision.v1",
+                ]);
+            }
+            features.extend(["runtime.host_patch_worker.v1", "runtime.host_scoped_web.v1"]);
         }
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            workspace_team::FEATURE,
-        );
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            APPUI_FEATURE_PEER_PREPARE_INPUTS,
-        );
+        features.extend([workspace_team::FEATURE, APPUI_FEATURE_PEER_PREPARE_INPUTS]);
+        for feature in features.drain(..) {
+            push_capability_feature(&mut capabilities.supported_features, feature);
+        }
         if self.snapshot_sharing {
             super::snapshot_sharing::advertise(&mut capabilities);
         }
@@ -2784,156 +2245,59 @@ impl ConnectionUiFeatures {
                 capabilities.supported_methods.push((*method).into());
             }
         }
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            APPUI_FEATURE_PERMISSION_PROFILE_V1,
-        );
+        features.push(APPUI_FEATURE_PERMISSION_PROFILE_V1);
         if self.voice_asr_admission_v1 {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                APPUI_FEATURE_VOICE_ASR_ADMISSION_V1,
-            );
+            features.push(APPUI_FEATURE_VOICE_ASR_ADMISSION_V1);
         }
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            APPUI_FEATURE_RUNTIME_POLICY_STAMP_V1,
-        );
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_TOOL_CONTRACT_FEATURE_V1,
-        );
-        // #972 / M14-B P1: advertise the optional Codex-parity capabilities
-        // now that the underlying tools (`view_image`, `tool_search`,
-        // `tool_suggest`) are wired through the profile runtime. UPCR-2026-020
-        // §3 lets capability-gated fields ride alongside the canonical
-        // contract; we omit `image_generation` because no native or skill
-        // backend is bound to it.
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_IMAGE_VIEW_CAPABILITY_V1,
-        );
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_DYNAMIC_TOOL_SEARCH_CAPABILITY_V1,
-        );
-        // #1172 — Codex naming-parity aliases. The underlying capabilities
-        // ride on `shell` / `exec_command` (for `bash`), `spawn_agent` +
-        // `wait_agent` (for `delegate`), and the compile-time browser tool
-        // (for `browser`). Advertising them lets a Codex-trained client
-        // skip the `tool not found` -> `tool_search` round trip on first
-        // call.
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_BASH_CAPABILITY_V1,
-        );
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_DELEGATE_CAPABILITY_V1,
-        );
-        push_capability_feature(
-            &mut capabilities.supported_features,
-            super::coding_tool_contract::CODING_BROWSER_CAPABILITY_V1,
-        );
+        {
+            use super::coding_tool_contract as tc;
+            features.extend([
+                APPUI_FEATURE_RUNTIME_POLICY_STAMP_V1,
+                tc::CODING_TOOL_CONTRACT_FEATURE_V1,
+                tc::CODING_IMAGE_VIEW_CAPABILITY_V1,
+                tc::CODING_DYNAMIC_TOOL_SEARCH_CAPABILITY_V1,
+                tc::CODING_BASH_CAPABILITY_V1,
+                tc::CODING_DELEGATE_CAPABILITY_V1,
+                tc::CODING_BROWSER_CAPABILITY_V1,
+            ]);
+        }
         if self.context_lifecycle_available() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                APPUI_FEATURE_CONTEXT_LIFECYCLE_V1,
-            );
+            features.push(APPUI_FEATURE_CONTEXT_LIFECYCLE_V1);
             if self.context_semantic_cache_available() {
-                push_capability_feature(
-                    &mut capabilities.supported_features,
-                    UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1,
-                );
+                features.push(UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1);
             }
             if self.context_state_available() {
-                push_capability_feature(
-                    &mut capabilities.supported_features,
-                    octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
-                );
+                features.push(core_ui::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1);
             }
         }
-        if state.profile_store.is_some() && self.skill_actions_available() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                APPUI_FEATURE_SKILL_ACTIONS_V1,
-            );
+        if skills && self.skill_actions_available() {
+            features.push(APPUI_FEATURE_SKILL_ACTIONS_V1);
         }
-        if state.profile_store.is_some() && self.skill_action_jobs_available() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                APPUI_FEATURE_SKILL_ACTION_JOBS_V1,
-            );
+        if skills && self.skill_action_jobs_available() {
+            features.push(APPUI_FEATURE_SKILL_ACTION_JOBS_V1);
         }
-        // UPCR-2026-R48CB467B: ANNOUNCED wherever the skills surface exists
-        // so clients can discover it; CALLING the method still requires the
-        // strict per-connection negotiation below.
-        if state.profile_store.is_some() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1,
-            );
+        if skills {
+            features.push(APPUI_FEATURE_PROFILE_SKILLS_REVIEWED_INSTALL_V1);
         }
-        // #965 / UPCR-2026-019 — advertise the M13-A canonical capability
-        // names alongside the consolidated `coding.agent_control.v1` so
-        // clients that look for the spec strings find them. The methods
-        // themselves still gate on `coding.agent_control.v1`, so older
-        // clients negotiating only that flag keep working unchanged.
         if self.agent_control_available() {
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_HARNESS_TASK_SUPERVISION_INSPECTION_V1,
-            );
-            push_capability_feature(
-                &mut capabilities.supported_features,
-                octos_core::ui_protocol::UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
-            );
+            features.extend([
+                core_ui::UI_PROTOCOL_FEATURE_HARNESS_TASK_SUPERVISION_INSPECTION_V1,
+                core_ui::UI_PROTOCOL_FEATURE_HARNESS_TASK_ARTIFACTS_V1,
+            ]);
         }
-        if supports_local_solo_profile_create(state) {
-            push_capability_feature(
-                &mut capabilities.supported_features,
+        if solo {
+            features.extend([
                 APPUI_FEATURE_PROFILE_LOCAL_CREATE_V1,
-            );
-            // Nameable profiles: advertise that this server honors the optional
-            // `requested_id` field (and optional username/email). Additive on
-            // top of the v1 flag, so older clients that negotiate only v1 keep
-            // working with the legacy `{name, username, email}` shape.
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_PROFILE_LOCAL_CREATE_REQUESTED_ID_V1,
-            );
-            // Nameable profiles: advertise that this server honors the optional
-            // `make_default` field, recording the created profile as the global
-            // default. Additive; gates the onboarding make-default prompt.
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_PROFILE_LOCAL_CREATE_DEFAULT_V1,
-            );
-            // #1057: workspace probe ships next to local-solo onboarding so
-            // the TUI can advertise the recovery UX only when the backend
-            // can answer canonical-path / workspace-policy questions.
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_ONBOARDING_WORKSPACE_PROBE_V1,
-            );
-            // WEB-WORKSPACE-BROWSER-CONTRACT-5000: the folder browser ships
-            // beside the probe so the web onboarding form only shows Browse /
-            // New folder when the backend can actually answer for the
-            // server's filesystem.
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_ONBOARDING_WORKSPACE_BROWSE_V1,
-            );
-            // UPCR-2026-R9F618644: storage accounting and plan-bound
-            // cleanup are advertised independently — a server can ship
-            // reads without mutation by withholding the cleanup flag.
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_STORAGE_USAGE_V1,
-            );
-            push_capability_feature(
-                &mut capabilities.supported_features,
                 APPUI_FEATURE_STORAGE_CLEANUP_V1,
-            );
+            ]);
+        }
+        for feature in features {
+            push_capability_feature(&mut capabilities.supported_features, feature);
         }
         if self.stdio_transport {
             apply_stdio_auth_bound_capability_policy(&mut capabilities);
@@ -2977,19 +2341,10 @@ fn ui_protocol_delivery_metric(event: &UiProtocolLedgerEvent) -> Option<UiProtoc
     }
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static UI_PROTOCOL_DELIVERY_METRICS_FOR_TEST: std::cell::RefCell<Vec<UiProtocolDeliveryMetric>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
 fn record_ui_protocol_delivery_metric(metric: Option<UiProtocolDeliveryMetric>) {
     let Some(metric) = metric else {
         return;
     };
-
-    #[cfg(test)]
-    UI_PROTOCOL_DELIVERY_METRICS_FOR_TEST.with(|metrics| metrics.borrow_mut().push(metric));
 
     match metric {
         UiProtocolDeliveryMetric::V2Envelope => {
@@ -9137,16 +8492,7 @@ async fn drain_connection_turns_for_shutdown(
 }
 
 pub(crate) async fn stdio_connection(state: Arc<AppState>) -> eyre::Result<()> {
-    stdio_connection_with_io(
-        state,
-        tokio::io::stdin(),
-        tokio::io::stdout(),
-        #[cfg(test)]
-        new_stdio_dispatch_count_for_test(),
-        #[cfg(test)]
-        None,
-    )
-    .await
+    stdio_connection_with_io_policy(state, tokio::io::stdin(), tokio::io::stdout(), None).await
 }
 
 /// Lifecycle owned by a local frontend, not a second execution policy.
@@ -9168,41 +8514,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    stdio_connection_with_io_policy(
-        state,
-        stdin_reader,
-        stdout_writer,
-        Some(control),
-        #[cfg(test)]
-        new_stdio_dispatch_count_for_test(),
-        #[cfg(test)]
-        None,
-    )
-    .await
-}
-
-pub(crate) async fn stdio_connection_with_io<R, W>(
-    state: Arc<AppState>,
-    stdin_reader: R,
-    stdout_writer: W,
-    #[cfg(test)] dispatch_count: StdioDispatchCountForTest,
-    #[cfg(test)] writer_exit: Option<StdioWriterExitNotifyForTest>,
-) -> eyre::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    stdio_connection_with_io_policy(
-        state,
-        stdin_reader,
-        stdout_writer,
-        None,
-        #[cfg(test)]
-        dispatch_count,
-        #[cfg(test)]
-        writer_exit,
-    )
-    .await
+    stdio_connection_with_io_policy(state, stdin_reader, stdout_writer, Some(control)).await
 }
 
 async fn stdio_connection_with_io_policy<R, W>(
@@ -9210,8 +8522,6 @@ async fn stdio_connection_with_io_policy<R, W>(
     stdin_reader: R,
     stdout_writer: W,
     embedded: Option<EmbeddedStdioControl>,
-    #[cfg(test)] dispatch_count: StdioDispatchCountForTest,
-    #[cfg(test)] writer_exit: Option<StdioWriterExitNotifyForTest>,
 ) -> eyre::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -9227,14 +8537,6 @@ where
         .spawn(move || {
             let result = stdio_writer_loop_sync_to(writer_rx, stdout_writer, writer_failure_signal);
             let _ = writer_done_tx.send(result);
-            // Tests observe the failure latch through this notify, so fire it
-            // only once the loop has fully finished: `mark_failed` (which the
-            // dispatch loop's `is_failed` checks read) has run by then, while
-            // at the failing write itself it has not.
-            #[cfg(test)]
-            if let Some(writer_exit) = writer_exit {
-                writer_exit.notify_waiters();
-            }
         })
         .map_err(|error| eyre::eyre!("failed to spawn AppUI stdio writer: {error}"))?;
     let active_turns = active_turns_registry();
@@ -9354,8 +8656,6 @@ where
                     continue;
                 }
             };
-            #[cfg(test)]
-            record_stdio_dispatch_for_test(&dispatch_count);
             let id = request.id.clone();
             // stdio transport is never a session-ingress socket.
             if handle_client_hello_rpc(
@@ -10220,29 +9520,6 @@ where
         Err(error) => return Err(eyre::eyre!("AppUI stdio writer thread failed: {error}")),
     }
     dispatch_result
-}
-
-// Per-connection dispatch count: every stdio connection counts its own
-// requests, so tests running in parallel cannot observe each other's
-// traffic through a process-global counter (#2336).
-#[cfg(test)]
-type StdioDispatchCountForTest = Arc<std::sync::atomic::AtomicUsize>;
-
-#[cfg(test)]
-fn new_stdio_dispatch_count_for_test() -> StdioDispatchCountForTest {
-    Arc::new(std::sync::atomic::AtomicUsize::new(0))
-}
-
-// Writer-thread exit signal: fired only after the stdio writer loop has
-// finished, so a test waiting on it knows the failure latch is visible to
-// the connection loop. The failing write itself carries no such guarantee —
-// `mark_failed` runs after the writer helper's error returns.
-#[cfg(test)]
-type StdioWriterExitNotifyForTest = Arc<tokio::sync::Notify>;
-
-#[cfg(test)]
-fn record_stdio_dispatch_for_test(count: &StdioDispatchCountForTest) {
-    count.fetch_add(1, Ordering::SeqCst);
 }
 
 enum StdioFrameRead {
@@ -32357,24 +31634,6 @@ impl Drop for BtwInFlightGuard {
     }
 }
 
-/// Test-only provider override so handler tests can exercise the full
-/// `session/btw` flow without constructing a `ProfileRuntime`.
-#[cfg(test)]
-fn btw_test_provider_slot() -> &'static StdMutex<Option<Arc<dyn octos_llm::LlmProvider>>> {
-    static SLOT: OnceLock<StdMutex<Option<Arc<dyn octos_llm::LlmProvider>>>> = OnceLock::new();
-    SLOT.get_or_init(|| StdMutex::new(None))
-}
-
-fn btw_test_provider() -> Option<Arc<dyn octos_llm::LlmProvider>> {
-    #[cfg(test)]
-    if let Ok(slot) = btw_test_provider_slot().lock() {
-        if let Some(llm) = slot.as_ref() {
-            return Some(llm.clone());
-        }
-    }
-    None
-}
-
 /// Live in-flight assistant draft per TURN, fed at the ephemeral send choke
 /// point (`message/delta` is non-durable per spec § 9 — the ledger can never
 /// replay it) so `session/btw` can describe the answer being written RIGHT
@@ -32772,33 +32031,23 @@ async fn handle_session_btw(
             .unwrap_or_default();
 
         // The profile's shared provider chain — same profile the transcript
-        // came from. `profile_runtime` also carries the data dir for the
-        // usage ledger; the test override provides a bare provider only.
-        let (llm, profile_runtime): (
-            Arc<dyn octos_llm::LlmProvider>,
-            Option<Arc<crate::runtime::ProfileRuntime>>,
-        ) = match btw_test_provider() {
-            Some(llm) => (llm, None),
-            None => {
-                match ensure_session_profile_runtime(&state, active_profile_id.as_deref()).await {
-                    Ok(Some(runtime)) => (runtime.llm.clone(), Some(runtime)),
-                    Ok(None) => {
-                        let _ = send_rpc_error(
-                            &ws,
-                            Some(id),
-                            RpcError::runtime_not_ready(
-                                "no LLM provider available for this session",
-                            ),
-                        );
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = send_rpc_error(&ws, Some(id), error);
-                        return;
-                    }
+        // came from; `profile_runtime` also carries the usage-ledger data dir.
+        let (llm, profile_runtime) =
+            match ensure_session_profile_runtime(&state, active_profile_id.as_deref()).await {
+                Ok(Some(runtime)) => (runtime.llm.clone(), Some(runtime)),
+                Ok(None) => {
+                    let _ = send_rpc_error(
+                        &ws,
+                        Some(id),
+                        RpcError::runtime_not_ready("no LLM provider available for this session"),
+                    );
+                    return;
                 }
-            }
-        };
+                Err(error) => {
+                    let _ = send_rpc_error(&ws, Some(id), error);
+                    return;
+                }
+            };
 
         let messages = build_btw_messages(
             &transcript_tail,
@@ -37880,7 +37129,7 @@ async fn run_standalone_turn(
     // UPCR-2026-035: a request context's turns spend the OWNING peer's budget.
     if let Some(slug) = crate::peers::budget_peer_slug(&session_id) {
         let peer_budget_root = profile_runtime.data_dir.join("peers");
-        match peer_token_budget_status(&peer_budget_root, slug) {
+        match admit_peer_token_budget(&peer_budget_root, slug) {
             Ok(Some(status)) if status.used >= status.limit => {
                 let message = format!(
                     "peer '{slug}' token budget exhausted ({} used / {} limit)",

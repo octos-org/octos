@@ -439,25 +439,6 @@ pub const DEFAULT_COOLDOWN_US: u64 = 60 * 1_000_000;
 /// Callers that root their data directory in `~/.octos/` should join this
 /// constant onto that path to match the spec-documented location.
 pub const DEFAULT_CREDENTIAL_POOL_DB_FILENAME: &str = "credential_pool.redb";
-fn dirs_home() -> Option<std::path::PathBuf> {
-    // Avoid a hard dependency on the `dirs` crate at this layer; the CLI
-    // passes the resolved path in explicitly. We still check the env vars
-    // for parity with dirs's lookup so tests + unit callers can override.
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return Some(std::path::PathBuf::from(home));
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(home) = std::env::var("USERPROFILE") {
-            if !home.is_empty() {
-                return Some(std::path::PathBuf::from(home));
-            }
-        }
-    }
-    None
-}
 
 /// redb-backed implementation of [`CredentialPool`].
 ///
@@ -828,36 +809,6 @@ impl PersistentCredentialPool {
                 best.map(|(idx, _, _)| inner.credentials[idx].id.clone())
             }
         }
-    }
-    fn repair_credential_state_with_persist<F>(&self, credential_id: &str, persist: F) -> Result<()>
-    where
-        F: FnOnce(&PoolInner, &CredentialState) -> Result<()>,
-    {
-        let mut inner = self.lock();
-        if !inner.credentials.iter().any(|c| c.id == credential_id) {
-            bail!(
-                "credential `{credential_id}` not in pool `{}` (operation=repair)",
-                self.name
-            );
-        }
-        if !inner.corrupt_state.contains(credential_id) {
-            bail!(
-                "credential `{credential_id}` state is not corrupt (operation=repair); refusing to reset healthy state"
-            );
-        }
-        let fresh = CredentialState::new(credential_id);
-        persist(&inner, &fresh).wrap_err_with(|| {
-            format!("credential `{credential_id}` state repair failed (operation=repair)")
-        })?;
-        inner.state.insert(credential_id.to_string(), fresh);
-        inner.corrupt_state.remove(credential_id);
-        info!(
-            pool = %self.name,
-            credential_id,
-            operation = "repair",
-            "corrupt credential state explicitly repaired"
-        );
-        Ok(())
     }
 }
 

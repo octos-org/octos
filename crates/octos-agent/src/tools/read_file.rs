@@ -520,11 +520,7 @@ impl ReadFileTool {
                 tainted,
                 read_meta.transformed,
             );
-            return Ok(ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(output));
         }
 
         // #2131 part 4: budget-aware reads. An UNBOUNDED read of a file larger
@@ -837,11 +833,7 @@ impl ReadFileTool {
             );
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 

@@ -135,10 +135,6 @@ impl Tool for MemoryLoadTool {
             output =
                 octos_core::truncated_utf8(&output, limit.saturating_sub(64), "\n\n[truncated]");
         }
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }

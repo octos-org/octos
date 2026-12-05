@@ -409,11 +409,7 @@ impl Tool for ExecCommandTool {
         ) {
             Ok(cwd) => cwd,
             Err(output) => {
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         };
         if let Some(result) = request_command_approval(
@@ -2090,11 +2086,7 @@ impl Tool for BashTool {
         ) {
             Ok(cwd) => cwd,
             Err(output) => {
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         };
 
@@ -2169,8 +2161,8 @@ impl Drop for ChildGroupGuard {
             Err(_) => {
                 #[cfg(unix)]
                 {
-                    signal_process_group(pid, "-9");
-                    signal_process(pid, "-9");
+                    crate::validators::signal_process_group(pid, "-9");
+                    crate::validators::signal_process(pid, "-9");
                 }
                 #[cfg(windows)]
                 {
@@ -2190,122 +2182,9 @@ impl Drop for ChildGroupGuard {
 /// Errors are swallowed because the call is best-effort cleanup —
 /// the timeout result has already been returned to the caller.
 pub(super) async fn kill_timed_out_child(child_pid: Option<u32>) {
-    let Some(pid) = child_pid else {
-        return;
-    };
-    #[cfg(unix)]
-    {
-        let descendants = collect_descendant_pids(pid);
-        signal_process_group(pid, "-15");
-        signal_pids(&descendants, "-15");
-        signal_process(pid, "-15");
-
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let mut remaining = descendants;
-        remaining.extend(collect_descendant_pids(pid));
-        remaining.sort_unstable();
-        remaining.dedup();
-
-        if process_group_exists(pid)
-            || process_exists(pid)
-            || remaining
-                .iter()
-                .any(|descendant| process_exists(*descendant))
-        {
-            signal_process_group(pid, "-9");
-            signal_pids(&remaining, "-9");
-            signal_process(pid, "-9");
-        }
+    if let Some(pid) = child_pid {
+        crate::validators::kill_process_tree(pid, Duration::from_millis(500), true).await;
     }
-    #[cfg(windows)]
-    {
-        use std::process::Command as StdCommand;
-        let _ = StdCommand::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .status();
-    }
-}
-
-#[cfg(unix)]
-fn signal_process_group(pid: u32, signal: &str) -> bool {
-    use std::process::Command as StdCommand;
-
-    let group = format!("-{pid}");
-    StdCommand::new("kill")
-        .args([signal, "--", &group])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(unix)]
-fn signal_process(pid: u32, signal: &str) -> bool {
-    use std::process::Command as StdCommand;
-
-    StdCommand::new("kill")
-        .args([signal, &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(unix)]
-fn signal_pids(pids: &[u32], signal: &str) {
-    for pid in pids {
-        signal_process(*pid, signal);
-    }
-}
-
-#[cfg(unix)]
-fn process_group_exists(pid: u32) -> bool {
-    signal_process_group(pid, "-0")
-}
-
-#[cfg(unix)]
-fn process_exists(pid: u32) -> bool {
-    signal_process(pid, "-0")
-}
-
-#[cfg(unix)]
-fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
-    use std::process::Command as StdCommand;
-
-    let output = match StdCommand::new("ps").args(["-eo", "pid=,ppid="]).output() {
-        Ok(output) if output.status.success() => output,
-        _ => return Vec::new(),
-    };
-
-    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(pid), Some(ppid)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
-            continue;
-        };
-        children_by_parent.entry(ppid).or_default().push(pid);
-    }
-
-    let mut descendants = Vec::new();
-    let mut seen = HashSet::new();
-    let mut stack = children_by_parent
-        .get(&root_pid)
-        .cloned()
-        .unwrap_or_default();
-    while let Some(pid) = stack.pop() {
-        if !seen.insert(pid) {
-            continue;
-        }
-        descendants.push(pid);
-        if let Some(children) = children_by_parent.get(&pid) {
-            stack.extend(children.iter().copied());
-        }
-    }
-    descendants
 }
 
 #[derive(Debug, Deserialize)]
