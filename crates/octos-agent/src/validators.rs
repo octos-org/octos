@@ -50,8 +50,6 @@ const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
 /// stalling the whole contract gate.
 const DEFAULT_HTTP_PROBE_TIMEOUT_MS: u64 = 5_000;
 const MAX_EVIDENCE_BYTES: usize = 512 * 1024;
-#[cfg(unix)]
-const KILL_GRACE_PERIOD: Duration = Duration::from_millis(300);
 
 /// Default ominix-api URL when the `OMINIX_API_URL` env override is absent.
 const DEFAULT_OMINIX_API_URL: &str = "http://127.0.0.1:8081";
@@ -2564,7 +2562,7 @@ fn record_counter(outcome: &ValidatorOutcome, kind_label: &'static str) {
 /// the real containment there; this reaps the common tree.
 pub async fn kill_child_process(pid: u32) {
     debug!(pid, "killing validator child on timeout");
-    kill_process_tree(pid, KILL_GRACE_PERIOD, false).await;
+    kill_process_tree(pid, Duration::from_millis(300), false).await;
 }
 
 /// [`kill_child_process`] with a caller-chosen SIGTERM→SIGKILL grace period.
@@ -2607,6 +2605,9 @@ pub(crate) async fn kill_process_tree(pid: u32, grace: Duration, always_group: b
 
     #[cfg(windows)]
     {
+        // Grace/always_group only apply to the Unix SIGTERM→SIGKILL ladder;
+        // Windows taskkill is immediate (/F) and tree-wide (/T).
+        let _ = (grace, always_group);
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .status();
