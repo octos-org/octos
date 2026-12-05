@@ -27,10 +27,10 @@ use tokio::process::Command;
 /// Environment variables blocked inside sandboxes (code injection vectors).
 ///
 /// Shared between sandbox backends and MCP server spawning. The canonical list
-/// lives in [`octos_core::env_hygiene`] (the bottom crate) so octos-core's own
+/// lives in [`octos_runtime_support::env_hygiene`] (the bottom crate) so octos-core's own
 /// controller-side git ops sanitize against the SAME set; re-exported here so
 /// every existing `octos_agent::sandbox::BLOCKED_ENV_VARS` reference is unchanged.
-pub use octos_core::env_hygiene::BLOCKED_ENV_VARS;
+pub use octos_runtime_support::env_hygiene::BLOCKED_ENV_VARS;
 
 /// Sandbox configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -221,7 +221,7 @@ pub struct SandboxConfig {
     /// - No sandbox grants every path for the command's whole run: every
     ///   command refuses while any folder is hidden, empty or not.
     #[serde(skip)]
-    pub hidden_folders: Option<octos_core::HiddenFolders>,
+    pub hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// See [`SandboxConfig::read_only_view`]. `root` and `excluded` are
@@ -1299,7 +1299,7 @@ pub fn create_sandbox(config: &SandboxConfig) -> Box<dyn Sandbox> {
 /// backend runs it.
 struct HiddenFolderGuard {
     inner: Box<dyn Sandbox>,
-    hidden: octos_core::HiddenFolders,
+    hidden: octos_runtime_support::HiddenFolders,
     read_allow_paths: Vec<String>,
 }
 

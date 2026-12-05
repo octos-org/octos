@@ -1,6 +1,6 @@
 //! Generic, product-agnostic local checks: terminal environment, config/data
 //! directory writability, and the protocol-skew **adapter** over the pure
-//! `octos_core::ui_protocol` comparator.
+//! `octos_ui_protocol::ui_protocol` comparator.
 //!
 //! No network here (Stage 1). The terminal checks are ported from octoscode's
 //! `doctor.rs`; the writability checks take their directories as parameters so
@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ProtocolCompat, UI_PROTOCOL_SCHEMA_VERSION, UI_PROTOCOL_V1, UiProtocolCapabilities,
     compare_protocol,
 };
@@ -51,10 +51,6 @@ pub enum TerminfoProbe {
 }
 
 fn term_check(term: Option<&str>) -> Check {
-    term_check_with(term, probe_terminfo)
-}
-
-fn term_check_with(term: Option<&str>, probe: impl Fn(&str) -> TerminfoProbe) -> Check {
     match term {
         Some("dumb") => Check::warn(
             CAT_TERM,
@@ -62,9 +58,9 @@ fn term_check_with(term: Option<&str>, probe: impl Fn(&str) -> TerminfoProbe) ->
             "TERM=dumb has no terminfo capabilities",
             "export TERM=xterm-256color",
         ),
-        Some(t) if !t.is_empty() => match probe(t) {
+        Some(t) if !t.is_empty() => match probe_terminfo(t) {
             TerminfoProbe::Found | TerminfoProbe::ProberAbsent => {
-                Check::pass(CAT_TERM, "TERM set", t.to_string()).with_value(t.to_string())
+                Check::pass(CAT_TERM, "TERM set", t).with_value(t)
             }
             TerminfoProbe::Missing => Check::warn(
                 CAT_TERM,
@@ -72,7 +68,7 @@ fn term_check_with(term: Option<&str>, probe: impl Fn(&str) -> TerminfoProbe) ->
                 format!("TERM=`{t}` has no terminfo entry (the TUI will report 'can't find terminfo database')"),
                 "set TERM=xterm-256color or install the terminfo package for your terminal",
             )
-            .with_value(t.to_string()),
+            .with_value(t),
         },
         _ => Check::warn(
             CAT_TERM,
@@ -105,7 +101,7 @@ fn locale_check(lang: Option<&str>, lc_all: Option<&str>, lc_ctype: Option<&str>
             if v.to_ascii_uppercase().contains("UTF-8")
                 || v.to_ascii_uppercase().contains("UTF8") =>
         {
-            Check::pass(CAT_TERM, "UTF-8 locale", v.to_string()).with_value(v.to_string())
+            Check::pass(CAT_TERM, "UTF-8 locale", v).with_value(v)
         }
         Some(v) => Check::warn(
             CAT_TERM,

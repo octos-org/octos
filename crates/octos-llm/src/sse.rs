@@ -46,7 +46,7 @@ pub fn parse_sse_response(response: reqwest::Response) -> impl Stream<Item = Sse
                         tracing::warn!("SSE stream error: {e}");
                         let error = SseEvent {
                             event: Some("error".to_string()),
-                            data: format!("{{\"error\":\"Stream error: {e}\"}}"),
+                            data: format_sse_error_json(&format!("Stream error: {e}")),
                         };
                         return Some((error, (stream, buffer)));
                     }
@@ -70,31 +70,33 @@ pub fn parse_sse_response(response: reqwest::Response) -> impl Stream<Item = Sse
     )
 }
 
+fn format_sse_error_json(message: &str) -> String {
+    serde_json::json!({ "error": message }).to_string()
+}
+
 /// Try to extract one complete SSE event from a byte buffer.
 ///
-/// Searches for event delimiters (`\n\n` or `\r\n\r\n`) in raw bytes, then
-/// converts only the extracted block to a UTF-8 string. This prevents
-/// multi-byte characters (e.g. CJK) split across HTTP chunks from being
-/// corrupted by premature `from_utf8_lossy` calls.
+/// Searches for the earliest event delimiter (`\n\n` or `\r\n\r\n`) in raw
+/// bytes, then converts only the extracted block to a UTF-8 string. This
+/// prevents multi-byte characters (e.g. CJK) split across HTTP chunks from
+/// being corrupted by premature `from_utf8_lossy` calls.
 fn try_extract_event_bytes(buffer: &mut Vec<u8>) -> Option<SseEvent> {
     loop {
-        let mut found = false;
-        for sep in [b"\n\n".as_slice(), b"\r\n\r\n".as_slice()] {
-            if let Some(pos) = find_bytes(buffer, sep) {
-                let event_bytes = buffer[..pos].to_vec();
-                let rest_start = pos + sep.len();
-                *buffer = buffer[rest_start..].to_vec();
+        let next_sep = [b"\n\n".as_slice(), b"\r\n\r\n".as_slice()]
+            .into_iter()
+            .filter_map(|sep| find_bytes(buffer, sep).map(|pos| (pos, sep.len())))
+            .min_by_key(|&(pos, _)| pos);
 
-                let event_block = String::from_utf8_lossy(&event_bytes);
-                if let Some(event) = parse_event_block(&event_block) {
-                    return Some(event);
-                }
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            return None;
+        let (pos, sep_len) = next_sep?;
+
+        let parsed = {
+            let event_block = String::from_utf8_lossy(&buffer[..pos]);
+            parse_event_block(&event_block)
+        };
+        buffer.drain(..pos + sep_len);
+
+        if let Some(event) = parsed {
+            return Some(event);
         }
     }
 }
@@ -114,7 +116,10 @@ fn parse_event_block(block: &str) -> Option<SseEvent> {
         if let Some(val) = line.strip_prefix("event:") {
             event_type = Some(val.trim().to_string());
         } else if let Some(val) = line.strip_prefix("data:") {
-            data_lines.push(val.trim_start().to_string());
+            // Per the W3C Server-Sent Events specification, strip at most one
+            // leading ASCII space after `data:`.
+            let val = val.strip_prefix(' ').unwrap_or(val);
+            data_lines.push(val.to_string());
         }
     }
 
@@ -126,4 +131,35 @@ fn parse_event_block(block: &str) -> Option<SseEvent> {
         event: event_type,
         data: data_lines.join("\n"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t12_sse_picks_earliest_delimiter_when_crlf_precedes_lf() {
+        let mut buf = b"data: first\r\n\r\ndata: second\n\n".to_vec();
+        let first = try_extract_event_bytes(&mut buf).expect("first event");
+        assert_eq!(first.data, "first");
+        let second = try_extract_event_bytes(&mut buf).expect("second event");
+        assert_eq!(second.data, "second");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn t12_sse_strips_at_most_one_leading_space_per_w3c_spec() {
+        let mut buf = b"data:   two_leading_spaces\n\n".to_vec();
+        let ev = try_extract_event_bytes(&mut buf).expect("event");
+        assert_eq!(ev.data, "  two_leading_spaces");
+    }
+
+    #[test]
+    fn t12_sse_error_payload_escapes_quotes_and_backslashes_into_valid_json() {
+        let raw_err = "broken \"quoted\" \\ path\nline2";
+        let payload = format_sse_error_json(&format!("Stream error: {raw_err}"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&payload).expect("stream error payload must be valid JSON");
+        assert!(parsed["error"].as_str().unwrap().contains(raw_err));
+    }
 }

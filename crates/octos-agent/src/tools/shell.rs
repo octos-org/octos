@@ -187,11 +187,7 @@ impl ShellTool {
         let usage_guard = match begin_build_cache_use(ctx) {
             Ok(guard) => guard,
             Err(message) => {
-                return ToolResult {
-                    output: message.to_owned(),
-                    success: false,
-                    ..Default::default()
-                };
+                return ToolResult::fail(message.to_owned());
             }
         };
         let slot = resolve_build_cache_slot(ctx);
@@ -212,6 +208,41 @@ impl ShellTool {
             .clone()
             .or_else(|| ctx.parent_session_key.clone());
 
+        let label = background_label(&command);
+        // Reserve the supervisor slot BEFORE spawning the OS process so a
+        // fan-out cap rejection fails closed without leaking an untracked
+        // background process.
+        let task_id = if let Some(sup) = supervisor.as_ref() {
+            let tool_call_id = if ctx.tool_id.is_empty() {
+                let seq = SHELL_BG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("shell-bg-{seq}")
+            } else {
+                ctx.tool_id.clone()
+            };
+            let ledger = self
+                .task_ledger_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned());
+            let id = sup.register_with_lineage(
+                &label,
+                &tool_call_id,
+                session_key.as_deref(),
+                ledger.as_deref(),
+            );
+            if id.is_empty() {
+                return ToolResult {
+                    output: format!(
+                        "Refused background command: active background task fan-out limit reached ({label})"
+                    ),
+                    success: false,
+                    ..Default::default()
+                };
+            }
+            Some(id)
+        } else {
+            None
+        };
+
         let stream = || {
             if supervisor.is_some() {
                 Stdio::piped()
@@ -226,39 +257,21 @@ impl ShellTool {
         sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
         apply_build_cache_env(&mut cmd, slot.as_deref());
         apply_harness_event_sink_env(&mut cmd, ctx);
+        // Place background child in its own process group so cancelling or
+        // killing it can terminate its entire descendant tree cleanly.
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                return ToolResult {
-                    output: format!("Failed to start background command: {e}"),
-                    success: false,
-                    ..Default::default()
-                };
+                if let (Some(sup), Some(id)) = (supervisor.as_ref(), task_id.as_deref()) {
+                    sup.mark_failed(id, format!("Failed to start background command: {e}"));
+                }
+                return ToolResult::fail(format!("Failed to start background command: {e}"));
             }
         };
         let child_pid = child.id();
-        let label = background_label(&command);
-
-        // Register a tracked task (mirrors spawn's `register_with_lineage`).
-        let task_id = supervisor.as_ref().map(|sup| {
-            let tool_call_id = if ctx.tool_id.is_empty() {
-                let seq = SHELL_BG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                format!("shell-bg-{seq}")
-            } else {
-                ctx.tool_id.clone()
-            };
-            let ledger = self
-                .task_ledger_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned());
-            sup.register_with_lineage(
-                &label,
-                &tool_call_id,
-                session_key.as_deref(),
-                ledger.as_deref(),
-            )
-        });
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -308,16 +321,12 @@ impl ShellTool {
                         ),
                     }
                 });
-                ToolResult {
-                    output: format!(
-                        "Started background task {id} (pid {}): {label}",
-                        child_pid
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| "?".to_string())
-                    ),
-                    success: true,
-                    ..Default::default()
-                }
+                ToolResult::ok(format!(
+                    "Started background task {id} (pid {}): {label}",
+                    child_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "?".to_string())
+                ))
             }
             // Untracked (no supervisor, or fan-out cap refused the register):
             // still run detached, but reap the child so it doesn't zombie.
@@ -329,16 +338,12 @@ impl ShellTool {
                     }
                     let _ = child.wait().await;
                 });
-                ToolResult {
-                    output: format!(
-                        "Started background command (untracked, pid {}): {label}",
-                        child_pid
-                            .map(|p| p.to_string())
-                            .unwrap_or_else(|| "?".to_string())
-                    ),
-                    success: true,
-                    ..Default::default()
-                }
+                ToolResult::ok(format!(
+                    "Started background command (untracked, pid {}): {label}",
+                    child_pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "?".to_string())
+                ))
             }
         }
     }
@@ -658,8 +663,8 @@ pub(crate) fn tree_sovereignty_denial(
     ctx: &MainTreeSovereigntyContext,
 ) -> Option<String> {
     // Main-tree scope only: a fenced peer's clone is a DIFFERENT directory.
-    let cwd = octos_core::session_scope::canonicalize_lossy(effective_cwd);
-    let root = octos_core::session_scope::canonicalize_lossy(&ctx.main_tree_root);
+    let cwd = octos_runtime_support::session_scope::canonicalize_lossy(effective_cwd);
+    let root = octos_runtime_support::session_scope::canonicalize_lossy(&ctx.main_tree_root);
     if cwd != root {
         return None;
     }
@@ -837,7 +842,6 @@ fn apply_git_tool_env(cmd: &mut tokio::process::Command, command: &str) {
 }
 
 fn apply_harness_event_sink_env(cmd: &mut tokio::process::Command, ctx: &ToolContext) {
-    apply_continuation_owner_env(cmd, ctx);
     if let Some(sink) = ctx.harness_event_sink.as_deref() {
         cmd.env("OCTOS_EVENT_SINK", sink);
         return;
@@ -847,25 +851,6 @@ fn apply_harness_event_sink_env(cmd: &mut tokio::process::Command, ctx: &ToolCon
     // task-local `TOOL_CTX` that older executor paths populate.
     if let Ok(Some(sink)) = TOOL_CTX.try_with(|inner| inner.harness_event_sink.clone()) {
         cmd.env("OCTOS_EVENT_SINK", sink);
-    }
-}
-
-/// Native CLI helpers launched by an agent need the same evidence identity
-/// as plugin calls. Never inherit a process-wide identity from another session.
-pub(super) fn apply_continuation_owner_env(cmd: &mut tokio::process::Command, ctx: &ToolContext) {
-    cmd.env_remove("OCTOS_CONTINUATION_OWNER");
-    let owner = ctx
-        .continuation_owner
-        .clone()
-        .or_else(|| {
-            TOOL_CTX
-                .try_with(|ctx| ctx.continuation_owner.clone())
-                .ok()
-                .flatten()
-        })
-        .or_else(|| super::CONTINUATION_OWNER.try_with(Clone::clone).ok());
-    if let Some(owner) = owner {
-        cmd.env("OCTOS_CONTINUATION_OWNER", owner);
     }
 }
 
@@ -1087,11 +1072,7 @@ impl Tool for ShellTool {
             && !command_allows_write_explicitly(&input.command)
             && command_looks_like_file_write(&input.command)
         {
-            return Ok(ToolResult {
-                output: "Command refused by tool_policy.bash_file_writes=deny (it looks like a file-writing shell command). Use the edit_file / diff_edit tools for code changes instead. If this refusal is a false positive, append the comment `# octos:allow-write` to the command line to run it explicitly. Command: ".to_owned() + &input.command,
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("Command refused by tool_policy.bash_file_writes=deny (it looks like a file-writing shell command). Use the edit_file / diff_edit tools for code changes instead. If this refusal is a false positive, append the comment `# octos:allow-write` to the command line to run it explicitly. Command: ".to_owned() + &input.command));
         }
         // #28a — BEFORE snapshot for the file-change receipt (git-status
         // level; None on non-git/fail-open omits the receipt entirely).
@@ -1113,11 +1094,10 @@ impl Tool for ShellTool {
                     tree_sovereignty_denial(&input.command, effective_cwd, &sovereignty)
                 {
                     tracing::warn!(command = %input.command, "command refused by main-tree sovereignty");
-                    return Ok(ToolResult {
-                        output: format!("{denial}\n\nCommand: {}", input.command),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "{denial}\n\nCommand: {}",
+                        input.command
+                    )));
                 }
             }
         }
@@ -1127,14 +1107,10 @@ impl Tool for ShellTool {
         match decision {
             Decision::Deny => {
                 tracing::warn!(command = %input.command, "command denied by policy");
-                return Ok(ToolResult {
-                    output: format!(
-                        "Command denied by security policy: {}\n\nThis command was blocked because it matches a dangerous pattern.",
-                        input.command
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Command denied by security policy: {}\n\nThis command was blocked because it matches a dangerous pattern.",
+                    input.command
+                )));
             }
             Decision::Ask => {
                 if !self.approval_policy.allows_prompt() {
@@ -1142,27 +1118,19 @@ impl Tool for ShellTool {
                         command = %input.command,
                         "command requires approval but approval policy is never"
                     );
-                    return Ok(ToolResult {
-                        output: format!(
-                            "Command requires approval but approval_policy is never: {}",
-                            input.command
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Command requires approval but approval_policy is never: {}",
+                        input.command
+                    )));
                 }
 
                 let requester = TOOL_APPROVAL_CTX.try_with(Clone::clone).ok();
                 let Some(requester) = requester else {
                     tracing::warn!(command = %input.command, "command requires approval — denied (no interactive approval available)");
-                    return Ok(ToolResult {
-                        output: format!(
-                            "Command requires approval and was denied: {}\n\nThis command matches a potentially dangerous pattern (e.g. sudo, rm -rf, git push --force). It cannot be executed without interactive approval.",
-                            input.command
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Command requires approval and was denied: {}\n\nThis command matches a potentially dangerous pattern (e.g. sudo, rm -rf, git push --force). It cannot be executed without interactive approval.",
+                        input.command
+                    )));
                 };
 
                 let tool_id = if ctx.tool_id.is_empty() {
@@ -1186,11 +1154,10 @@ impl Tool for ShellTool {
                     .await;
                 if matches!(decision, ToolApprovalDecision::Deny) {
                     tracing::warn!(command = %input.command, "command denied by interactive approval");
-                    return Ok(ToolResult {
-                        output: format!("Command denied by user approval: {}", input.command),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Command denied by user approval: {}",
+                        input.command
+                    )));
                 }
             }
             Decision::Allow => {}
@@ -1209,14 +1176,10 @@ impl Tool for ShellTool {
                 command = %input.command,
                 "background/detached shell execution is disabled for this worker",
             );
-            return Ok(ToolResult {
-                output: format!(
-                    "background/detached execution is disabled for this worker: {}",
-                    input.command
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "background/detached execution is disabled for this worker: {}",
+                input.command
+            )));
         }
 
         // Background execution: a trailing `&` or an explicit `background: true`
@@ -1231,11 +1194,7 @@ impl Tool for ShellTool {
         // its stderr, and the model deserves the full refusal text, not a
         // truncated stderr line.
         if let Some(refusal) = self.sandbox.refusal() {
-            return Ok(ToolResult {
-                output: refusal.to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(refusal.to_string()));
         }
 
         if is_background_command(&input.command, input.background) {
@@ -1267,11 +1226,7 @@ impl Tool for ShellTool {
         let usage_guard = match begin_build_cache_use(ctx) {
             Ok(guard) => guard,
             Err(message) => {
-                return Ok(ToolResult {
-                    output: message.to_owned(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(message.to_owned()));
             }
         };
         let slot = resolve_build_cache_slot(ctx);
@@ -1311,11 +1266,7 @@ impl Tool for ShellTool {
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("Failed to execute command: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("Failed to execute command: {e}")));
             }
         };
         let child_pid = child.id();
@@ -1475,7 +1426,7 @@ impl Tool for ShellTool {
 async fn terminate_process_tree(child_pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = child_pid {
-        use std::process::Command as StdCommand;
+        use tokio::process::Command as AsyncCommand;
 
         // 1. Send SIGTERM to process group for graceful shutdown.
         // `--` is required before the negative PID: GNU/procps
@@ -1483,10 +1434,15 @@ async fn terminate_process_tree(child_pid: Option<u32>) {
         // group signal is silently never delivered (macOS
         // accepted the bare form, Linux did not).
         let group = format!("-{pid}");
-        let _ = StdCommand::new("kill").args(["-15", "--", &group]).status();
-        let _ = StdCommand::new("kill")
-            .args(["-15", &pid.to_string()])
-            .status();
+        let pid_str = pid.to_string();
+        let _ = AsyncCommand::new("kill")
+            .args(["-15", "--", &group])
+            .status()
+            .await;
+        let _ = AsyncCommand::new("kill")
+            .args(["-15", &pid_str])
+            .status()
+            .await;
 
         // 2. Brief grace period, then SIGKILL gated on a probe of
         // the GROUP — a leader-only probe skipped the escalation
@@ -1496,32 +1452,39 @@ async fn terminate_process_tree(child_pid: Option<u32>) {
         // recycled group while a member remains.
         tokio::time::sleep(Duration::from_millis(500)).await;
 
-        let group_alive = StdCommand::new("kill")
+        let group_alive = AsyncCommand::new("kill")
             .args(["-0", "--", &group])
             .status()
+            .await
             .is_ok_and(|s| s.success());
         if group_alive {
-            let _ = StdCommand::new("kill").args(["-9", "--", &group]).status();
+            let _ = AsyncCommand::new("kill")
+                .args(["-9", "--", &group])
+                .status()
+                .await;
         }
-        let leader_alive = StdCommand::new("kill")
-            .args(["-0", &pid.to_string()])
+        let leader_alive = AsyncCommand::new("kill")
+            .args(["-0", &pid_str])
             .status()
+            .await
             .is_ok_and(|s| s.success());
         if leader_alive {
-            let _ = StdCommand::new("kill")
-                .args(["-9", &pid.to_string()])
-                .status();
+            let _ = AsyncCommand::new("kill")
+                .args(["-9", &pid_str])
+                .status()
+                .await;
         }
     }
     #[cfg(windows)]
     if let Some(pid) = child_pid {
-        use std::process::Command as StdCommand;
+        use tokio::process::Command as AsyncCommand;
         // `/T` kills the whole process tree — the Windows equivalent of the
         // Unix process-group signal. There is no graceful-then-forced two
         // step without extra Win32 plumbing; `/F` is documented behavior.
-        let _ = StdCommand::new("taskkill")
+        let _ = AsyncCommand::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
-            .status();
+            .status()
+            .await;
     }
 }
 
@@ -1647,7 +1610,7 @@ impl ChangeReceipt {
 pub(crate) fn snapshot_dirty_paths(cwd: &Path) -> Option<Vec<String>> {
     // The agent can write this repo's `.git/config`; never let it choose
     // what the kernel's own `git status` runs (fsmonitor, filters, hooks).
-    let out = octos_core::agent_repo_git::agent_repo_git(cwd)
+    let out = octos_runtime_support::agent_repo_git::agent_repo_git(cwd)
         .args([
             "--no-optional-locks",
             "status",
@@ -1720,4 +1683,48 @@ pub(crate) fn diff_to_receipt(
         }
         .render(),
     )
+}
+
+#[cfg(test)]
+mod t11_shell_bg_tests {
+    use super::*;
+    use crate::task_supervisor::{MAX_CHILDREN_PER_PARENT, TaskSupervisor};
+    use crate::tools::ToolContext;
+
+    #[tokio::test]
+    async fn t11_background_shell_refuses_before_spawn_when_fanout_cap_exceeded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("must-not-exist.txt");
+        let sup = Arc::new(TaskSupervisor::new());
+        let parent_session = "t11-capped-session";
+        for i in 0..MAX_CHILDREN_PER_PARENT {
+            let id = sup.register_with_lineage(
+                "fill",
+                &format!("tc-fill-{i}"),
+                Some(parent_session),
+                None,
+            );
+            assert!(!id.is_empty(), "slot {i} should register");
+        }
+
+        let tool = ShellTool::new(dir.path().to_path_buf()).with_task_supervisor(
+            Arc::clone(&sup),
+            parent_session,
+            dir.path().join("tasks.jsonl"),
+        );
+        let ctx = ToolContext::zero();
+        let cmd = format!("touch {}", marker.display());
+        let result = tool.execute_background(&ctx, &cmd, dir.path()).await;
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !result.success,
+            "background shell must refuse when fanout cap is reached; got: {}",
+            result.output
+        );
+        assert!(
+            !marker.exists(),
+            "background shell spawned process BEFORE checking fanout cap (marker file created)"
+        );
+    }
 }

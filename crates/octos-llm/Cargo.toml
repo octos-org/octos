@@ -16,6 +16,7 @@ test-utils = []
 
 [dependencies]
 libc = { workspace = true }
+oasp-sdk = { workspace = true }
 octos-core = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }

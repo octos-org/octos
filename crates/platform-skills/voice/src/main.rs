@@ -213,6 +213,17 @@ fn require_api_base_url() -> String {
     }
 }
 
+/// Resolve ominix-api and verify its health; the four model-management
+/// tools share this startup path and have no fallback when it fails.
+fn ready_model_client() -> (String, reqwest::blocking::Client) {
+    let base_url = require_api_base_url();
+    let client = http_client();
+    if let Err(e) = check_health(&client, &base_url) {
+        fail(&e);
+    }
+    (base_url, client)
+}
+
 /// Wrap raw PCM bytes (16-bit signed LE, mono) in a WAV header.
 fn pcm_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     let data_len = pcm.len() as u32;
@@ -277,7 +288,6 @@ fn fetch_tts_wav(
     if is_streaming_pcm {
         // Pseudo-streaming: ominix-api sends PCM chunks (one per text segment).
         // Read in small increments so we can report progress as segments arrive.
-        use std::io::Read;
         let mut reader = resp;
         let mut chunk_buf = [0u8; 32768]; // 32KB read buffer (~0.34s of 24kHz 16-bit mono)
         let mut segments = 0u32;
@@ -311,7 +321,6 @@ fn fetch_tts_wav(
             );
         }
     } else {
-        use std::io::Read;
         let mut reader = resp;
         reader
             .read_to_end(&mut buf)
@@ -326,7 +335,7 @@ fn fetch_tts_wav(
 
     // If server returned WAV already (e.g. voice clone path), pass through
     if content_type.contains("wav") || (bytes.len() >= 4 && &bytes[..4] == b"RIFF") {
-        return Ok(bytes.to_vec());
+        return Ok(bytes);
     }
 
     // Otherwise it's raw PCM — wrap in WAV header (24kHz, 16-bit, mono)
@@ -614,6 +623,21 @@ fn synthesize_with_say(
     Err(last_error.unwrap_or_else(|| "macOS Say failed".to_string()))
 }
 
+/// Shared success tail for both synthesis paths: convert to MP3 and print
+/// the result. `Generated: <path>` on its own line is the marker
+/// `PluginTool::detect_output_file` parses to populate `files_to_send`
+/// (it splits on lines and treats the entire rest-of-line as the path).
+/// octos #1038: replaced the legacy `Generated audio: …` single-line text
+/// which the detector did not match.
+fn finish_synthesized(output_path: &str, size: u64, via: &str, hint: &str) -> ! {
+    let duration_secs = size.saturating_sub(44) as f64 / 48000.0;
+    eprintln!("Converting to MP3...");
+    let final_path = try_convert_to_mp3(output_path);
+    succeed(&format!(
+        "Generated: {final_path}\nSynthesized audio{via} ({duration_secs:.1}s, {size} bytes).{hint} Use send_file to deliver it to the user."
+    ));
+}
+
 // ── voice_synthesize ─────────────────────────────────────────────────
 
 fn handle_synthesize(input_json: &str) {
@@ -685,22 +709,7 @@ fn handle_synthesize(input_json: &str) {
                     fail(&format!("Failed to write {output_path}: {e}"));
                 }
                 match validate_synthesized_audio(&output_path) {
-                    Ok(size) => {
-                        let duration_secs = size.saturating_sub(44) as f64 / 48000.0;
-                        eprintln!("Converting to MP3...");
-                        let final_path = try_convert_to_mp3(&output_path);
-                        // `Generated: <path>` on its own line is the marker
-                        // `PluginTool::detect_output_file` parses to populate
-                        // `files_to_send` (it splits on lines and treats the
-                        // entire rest-of-line as the path). The user-readable
-                        // summary stays on the next line so the LLM still
-                        // sees the duration/size/follow-up hint.
-                        // octos #1038: replaced legacy `Generated audio: …`
-                        // single-line text which the detector did not match.
-                        succeed(&format!(
-                            "Generated: {final_path}\nSynthesized audio ({duration_secs:.1}s, {size} bytes). Use send_file to deliver it to the user."
-                        ));
-                    }
+                    Ok(size) => finish_synthesized(&output_path, size, "", ""),
                     Err(e) => {
                         // Qwen3-TTS succeeded but wrote invalid audio (often
                         // indicates an unsupported speaker name like a custom
@@ -738,20 +747,12 @@ fn handle_synthesize(input_json: &str) {
     // file is guaranteed non-empty.
     match synthesize_with_say(&input.text, &language, input.speed, &output_path) {
         Ok(()) => match validate_synthesized_audio(&output_path) {
-            Ok(size) => {
-                let duration_secs = size.saturating_sub(44) as f64 / 48000.0;
-                eprintln!("Converting to MP3...");
-                let final_path = try_convert_to_mp3(&output_path);
-                // octos #1038: `Generated: <path>` on its own line is the
-                // marker `PluginTool::detect_output_file` parses to populate
-                // `files_to_send`. See the Qwen3 site above for the rationale.
-                succeed(&format!(
-                    "Generated: {final_path}\n\
-                     Synthesized audio with macOS Say ({duration_secs:.1}s, {size} bytes). \
-                     Note: using built-in macOS voice — install ominix-api for higher-quality Qwen3-TTS. \
-                     Use send_file to deliver it to the user."
-                ));
-            }
+            Ok(size) => finish_synthesized(
+                &output_path,
+                size,
+                " with macOS Say",
+                " Note: using built-in macOS voice — install ominix-api for higher-quality Qwen3-TTS.",
+            ),
             Err(e) => fail(&format!("TTS failed: macOS Say output invalid: {e}")),
         },
         Err(e) => fail(&format!(
@@ -973,11 +974,7 @@ fn try_convert_to_mp3(wav_path: &str) -> String {
 // ── list_models ──────────────────────────────────────────────────────
 
 fn handle_list_models(_input_json: &str) {
-    let base_url = require_api_base_url();
-    let client = http_client();
-    if let Err(e) = check_health(&client, &base_url) {
-        fail(&e);
-    }
+    let (base_url, client) = ready_model_client();
 
     // Get loaded models
     let loaded = match client.get(format!("{base_url}/v1/models")).send() {
@@ -1040,11 +1037,7 @@ fn handle_download_model(input_json: &str) {
         Err(e) => fail(&format!("Invalid input: {e}")),
     };
 
-    let base_url = require_api_base_url();
-    let client = http_client();
-    if let Err(e) = check_health(&client, &base_url) {
-        fail(&e);
-    }
+    let (base_url, client) = ready_model_client();
 
     let resp = match client
         .post(format!("{base_url}/v1/models/download"))
@@ -1090,11 +1083,7 @@ fn handle_load_model(input_json: &str) {
         Err(e) => fail(&format!("Invalid input: {e}")),
     };
 
-    let base_url = require_api_base_url();
-    let client = http_client();
-    if let Err(e) = check_health(&client, &base_url) {
-        fail(&e);
-    }
+    let (base_url, client) = ready_model_client();
 
     let resp = match client
         .post(format!("{base_url}/v1/models/load"))
@@ -1132,11 +1121,7 @@ fn handle_unload_model(input_json: &str) {
         Err(e) => fail(&format!("Invalid input: {e}")),
     };
 
-    let base_url = require_api_base_url();
-    let client = http_client();
-    if let Err(e) = check_health(&client, &base_url) {
-        fail(&e);
-    }
+    let (base_url, client) = ready_model_client();
 
     let resp = match client
         .post(format!("{base_url}/v1/models/unload"))

@@ -293,16 +293,9 @@ impl RecallStore {
         let now = Utc::now();
         let (records, vectors, stored_embedder, generation) = {
             let txn = self.db.begin_read()?;
-            let rt = txn.open_table(RECORDS_TABLE)?;
+            let records = Self::records_from_snapshot(&txn)?;
             let vt = txn.open_table(VECTORS_TABLE)?;
             let mt = txn.open_table(META_TABLE)?;
-            let mut records: Vec<Record> = Vec::new();
-            for entry in rt.iter()? {
-                let (_, v) = entry?;
-                if let Ok(r) = serde_json::from_str::<Record>(v.value()) {
-                    records.push(r);
-                }
-            }
             let mut vectors: HashMap<String, QuantizedVector> = HashMap::new();
             for entry in vt.iter()? {
                 let (k, v) = entry?;

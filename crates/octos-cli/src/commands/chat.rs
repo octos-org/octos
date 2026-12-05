@@ -1,24 +1,18 @@
 //! Chat command: interactive multi-turn conversation with an agent.
 
-#[cfg(feature = "api")]
 use std::io::IsTerminal;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(feature = "api")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::{Args, ValueEnum};
 use colored::Colorize;
 use eyre::{Result, WrapErr, eyre};
-#[cfg(feature = "api")]
 use octos_agent::{ToolApprovalDecision, ToolApprovalRequest, ToolApprovalRequester};
-#[cfg(feature = "api")]
 use octos_agent::{UserQuestionOutcome, UserQuestionRequest, UserQuestionRequester};
-#[cfg(feature = "api")]
-use octos_core::ui_protocol::UserQuestionAnswer;
-use octos_llm::{EmbeddingProvider, LlmProvider, OpenAIEmbedder};
-#[cfg(feature = "api")]
+use octos_llm::LlmProvider;
+use octos_ui_protocol::ui_protocol::UserQuestionAnswer;
 use rustyline::DefaultEditor;
 
 use super::Executable;
@@ -60,7 +54,7 @@ pub struct ChatCommand {
     pub base_url: Option<String>,
 
     /// API wire protocol to speak to `--base-url` (overrides config's
-    /// `api_type`): `anthropic`, `openai`, or `responses`. Use this for a
+    /// `api_type`): `anthropic`, `openai`, `responses`, or `oasp`. Use this for a
     /// custom endpoint that speaks a known protocol (e.g. a z.ai/GLM Anthropic
     /// endpoint) instead of overloading `--provider` with a vendor name.
     #[arg(long = "api-type", visible_alias = "api-style")]
@@ -254,7 +248,6 @@ impl From<ChatEffort> for octos_llm::ReasoningEffort {
 /// are two spellings of the same one-shot prompt, so supplying both is
 /// contradictory — fail closed. Returns the single effective one-shot message,
 /// or `None` for interactive mode (neither given).
-#[cfg(feature = "api")]
 fn reconcile_one_shot_prompt(
     message: Option<String>,
     prompt: Option<String>,
@@ -285,7 +278,6 @@ fn reconcile_one_shot_prompt(
 /// required (`create_provider_with_api_type` bails when it is missing), so
 /// blanking it would turn a provider swap into a hard error. Callers complete a
 /// cross-provider switch by also passing `--model`.
-#[cfg(feature = "api")]
 pub(crate) fn detach_route_on_provider_override(config: &mut Config, cli_provider: Option<&str>) {
     let detaches = matches!(
         (cli_provider, config.provider.as_deref()),
@@ -365,7 +357,6 @@ pub fn resolve_chat_permissions(
 }
 
 /// Exit commands.
-#[cfg(feature = "api")]
 const EXIT_COMMANDS: &[&str] = &["exit", "quit", "/exit", "/quit", ":q"];
 
 /// Serializes ALL interactive stdin prompts (approvals AND user questions):
@@ -375,14 +366,12 @@ const EXIT_COMMANDS: &[&str] = &["exit", "quit", "/exit", "/quit", ":q"];
 /// meant. One module-level lock shared by both requesters — a function-local
 /// `static` would be a *distinct* mutex per function and not serialize an
 /// approval against a question (codex review).
-#[cfg(feature = "api")]
 static CHAT_PROMPT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What the user answered at the CLI approval prompt. `ApproveSession`
 /// mirrors the TUI's `s` action / the serve `approval_scope: "session"`
 /// (`ApprovalScopeKind::ApproveForSession`): every later approval-gated
 /// request in this chat process auto-resolves without prompting.
-#[cfg(feature = "api")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliApprovalAnswer {
     ApproveOnce,
@@ -392,7 +381,6 @@ enum CliApprovalAnswer {
 
 /// Parse the `[y/s/N]` answer line. Empty / unrecognized input denies —
 /// same fail-closed default as the old `[y/N]` prompt.
-#[cfg(feature = "api")]
 fn parse_cli_approval_answer(line: &str) -> CliApprovalAnswer {
     match line.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => CliApprovalAnswer::ApproveOnce,
@@ -401,7 +389,6 @@ fn parse_cli_approval_answer(line: &str) -> CliApprovalAnswer {
     }
 }
 
-#[cfg(feature = "api")]
 #[derive(Default)]
 struct CliApprovalRequester {
     /// Set once the user answers `s` — the CLI-chat equivalent of the serve
@@ -411,7 +398,6 @@ struct CliApprovalRequester {
     session_approved: std::sync::atomic::AtomicBool,
 }
 
-#[cfg(feature = "api")]
 impl CliApprovalRequester {
     fn session_approved(&self) -> bool {
         self.session_approved
@@ -419,7 +405,6 @@ impl CliApprovalRequester {
     }
 }
 
-#[cfg(feature = "api")]
 #[async_trait::async_trait]
 impl ToolApprovalRequester for CliApprovalRequester {
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApprovalDecision {
@@ -474,7 +459,6 @@ impl ToolApprovalRequester for CliApprovalRequester {
     }
 }
 
-#[cfg(feature = "api")]
 fn prompt_for_cli_approval(request: ToolApprovalRequest) -> CliApprovalAnswer {
     eprintln!();
     eprintln!("{}", "Approval required".yellow().bold());
@@ -498,10 +482,8 @@ fn prompt_for_cli_approval(request: ToolApprovalRequest) -> CliApprovalAnswer {
     }
 }
 
-#[cfg(feature = "api")]
 struct CliUserQuestionRequester;
 
-#[cfg(feature = "api")]
 #[async_trait::async_trait]
 impl UserQuestionRequester for CliUserQuestionRequester {
     async fn request_user_question(&self, request: UserQuestionRequest) -> UserQuestionOutcome {
@@ -514,7 +496,6 @@ impl UserQuestionRequester for CliUserQuestionRequester {
     }
 }
 
-#[cfg(feature = "api")]
 fn prompt_for_cli_user_question(request: UserQuestionRequest) -> UserQuestionOutcome {
     // No terminal to prompt on → let the tool degrade to its structured
     // fallback (the model re-asks in plain text) rather than block forever.
@@ -598,9 +579,8 @@ fn prompt_for_cli_user_question(request: UserQuestionRequest) -> UserQuestionOut
 /// first valid pick. The "Other" row is index `options.len() + 1` and is only
 /// honoured when the question allows free text. Pure so it can be unit-tested
 /// without stdin.
-#[cfg(feature = "api")]
 fn parse_question_selection(
-    question: &octos_core::ui_protocol::UserQuestion,
+    question: &octos_ui_protocol::ui_protocol::UserQuestion,
     line: &str,
 ) -> (Vec<String>, bool) {
     let other_index = question.options.len() + 1;
@@ -641,7 +621,6 @@ fn parse_question_selection(
 
 /// The goal tools `octos chat --goals` registers. Also the exact set added to
 /// an allow-list profile surface so `filter_by_profile` keeps them.
-#[cfg(feature = "api")]
 const CHAT_GOAL_TOOLS: &[&str] = &["goal_get", "goal_create", "goal_update"];
 
 /// The peer tools `octos chat --peers` registers, and the exact set added to an
@@ -649,7 +628,6 @@ const CHAT_GOAL_TOOLS: &[&str] = &["goal_get", "goal_create", "goal_update"];
 ///
 /// Preserve the lean default surface. The OUP backend also implements gather,
 /// close and follow-up input for profiles that explicitly allow those tools.
-#[cfg(feature = "api")]
 const CHAT_PEER_TOOLS: &[&str] = &["peer_handoff", "peer_list", "peer_respond"];
 
 /// Add `wanted` to an ALLOW-LIST profile surface, in place, without duplicates.
@@ -660,7 +638,6 @@ const CHAT_PEER_TOOLS: &[&str] = &["peer_handoff", "peer_list", "peer_respond"];
 /// identical with and without `--goals`). A deny list and the pass-through
 /// `Default` mode need no change (none of these names appear in either), and an
 /// EMPTY allow list is already pass-through, so both are left alone.
-#[cfg(feature = "api")]
 fn widen_allow_list(surface: &mut octos_agent::profile::ProfileTools, wanted: &[&str]) {
     if let octos_agent::profile::ProfileTools::AllowList { tools } = surface {
         if !tools.is_empty() {
@@ -680,7 +657,6 @@ fn widen_allow_list(surface: &mut octos_agent::profile::ProfileTools, wanted: &[
 /// makes a chat goal outlive the process. Scoped by profile so two profiles
 /// don't share one goal; the `cli` segment keeps it from colliding with a
 /// `serve` wire session (`<profile>:local:<name>` / `<profile>:api:<name>`).
-#[cfg(feature = "api")]
 fn chat_goal_session_key(profile_id: &str) -> String {
     format!("{profile_id}:cli:chat")
 }
@@ -689,7 +665,6 @@ fn chat_goal_session_key(profile_id: &str) -> String {
 ///
 /// Text, answering model and token usage come from OUP's terminal and
 /// canonical persisted answer, never an inferred completion summary.
-#[cfg(feature = "api")]
 #[derive(Debug, serde::Serialize)]
 struct ChatJsonResult {
     /// Final assistant text for this turn.
@@ -704,7 +679,6 @@ struct ChatJsonResult {
     output_tokens: u32,
 }
 
-#[cfg(feature = "api")]
 impl ChatJsonResult {
     /// Serialize to a single-line JSON string (nice for piping). This fixed
     /// string/number-only struct cannot realistically fail to serialize; if it
@@ -783,10 +757,259 @@ impl ChatCommand {
         }
         #[cfg(not(feature = "api"))]
         {
-            eyre::bail!(
-                "octos chat requires the OUP runtime; rebuild with default features or --features api"
-            )
+            self.run_turn_engine().await
         }
+    }
+
+    /// T-20: direct in-process `octos chat` execution via [`crate::runtime::TurnEngine`]
+    /// when built without `--features api` (no HTTP/WebSocket stack or duplex
+    /// NDJSON pipes required).
+    #[cfg(not(feature = "api"))]
+    async fn run_turn_engine(mut self) -> Result<()> {
+        use crate::runtime::SessionRuntime;
+        use crate::runtime::turn_engine::{
+            LocalProfileBootstrapOptions, TurnEngine, TurnRequest, bootstrap_local_profile_runtime,
+            local_profile, resolve_stored_profile,
+        };
+        use octos_agent::{CancellationToken, ProgressEvent, ProgressReporter};
+        use octos_core::SessionKey;
+
+        struct DirectTerminalReporter {
+            json: bool,
+            verbose: bool,
+            streamed_any: AtomicBool,
+        }
+
+        impl ProgressReporter for DirectTerminalReporter {
+            fn report(&self, event: ProgressEvent) {
+                if self.json {
+                    return;
+                }
+                match event {
+                    ProgressEvent::StreamChunk { text, .. } => {
+                        if !text.is_empty() {
+                            self.streamed_any.store(true, Ordering::Release);
+                            print!("{text}");
+                            let _ = io::stdout().flush();
+                        }
+                    }
+                    ProgressEvent::ReasoningChunk { text, .. } if self.verbose => {
+                        eprint!("{text}");
+                    }
+                    ProgressEvent::ToolStarted { name, .. } if self.verbose => {
+                        eprintln!("\nTool: {name}");
+                    }
+                    ProgressEvent::ToolCompleted {
+                        success: false,
+                        output_preview,
+                        ..
+                    } => {
+                        eprintln!("\nTool error: {output_preview}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        self.message = reconcile_one_shot_prompt(self.message.take(), self.prompt.take())?;
+        if self.json && self.message.is_none() {
+            eyre::bail!("--json requires --message (interactive --json is not supported)");
+        }
+        let cwd = self
+            .cwd
+            .clone()
+            .unwrap_or(std::env::current_dir()?)
+            .canonicalize()
+            .wrap_err("resolve chat workspace")?;
+        let ctx = super::resolve_command_context(self.data_dir.clone())?;
+        let stored_profile = resolve_stored_profile(self.profile.as_deref(), &ctx.data_dir)?;
+        let mut config = if let Some(file) = &self.config {
+            Config::from_file(file)?
+        } else if let Some(profile) = &stored_profile {
+            crate::profiles::config_from_profile(profile, None)
+        } else {
+            Config::load_with_context(&cwd, &ctx)?
+        };
+        detach_route_on_provider_override(&mut config, self.provider.as_deref());
+        config.provider = self.provider.clone().or(config.provider);
+        config.model = self.model.clone().or(config.model);
+        config.base_url = self.base_url.clone().or(config.base_url);
+        config.api_type = self.api_type.clone().or(config.api_type);
+        config.max_iterations = Some(self.max_iterations);
+        if let Some(effort) = self.effort {
+            config
+                .gateway
+                .get_or_insert_with(Default::default)
+                .reasoning_effort = Some(effort.into());
+        }
+        let mut tool_profile = match resolve_profile(&self.profile) {
+            Ok((profile, _)) => profile,
+            Err(_) if stored_profile.is_some() => resolve_profile(&None)?.0,
+            Err(error) => return Err(error),
+        };
+        if self.goals {
+            let mut wanted = CHAT_GOAL_TOOLS.to_vec();
+            if self.peers {
+                wanted.extend_from_slice(CHAT_PEER_TOOLS);
+            }
+            widen_allow_list(&mut tool_profile.tools, &wanted);
+        }
+        let permissions = resolve_chat_permissions(
+            self.dangerously_bypass_approvals_and_sandbox,
+            self.sandbox,
+            self.ask_for_approval,
+        )?;
+        if permissions.is_dangerous() {
+            eprintln!(
+                "{}",
+                "⚠ full access — host writes and network without approval"
+                    .red()
+                    .bold()
+            );
+        }
+
+        let ephemeral = self
+            .no_session_persistence
+            .then(|| {
+                tempfile::Builder::new()
+                    .prefix("octos-chat-direct-")
+                    .tempdir()
+            })
+            .transpose()?;
+        let data_dir = ephemeral
+            .as_ref()
+            .map(|dir| dir.path().to_owned())
+            .unwrap_or_else(|| ctx.data_dir.clone());
+        let mut profile =
+            stored_profile.unwrap_or_else(|| local_profile(octos_core::MAIN_PROFILE_ID, &config));
+        profile.config.env_vars = config.env_vars.clone();
+        profile.config.gateway.max_iterations = config.max_iterations;
+        let profile_id = profile.id.clone();
+
+        let runtime = bootstrap_local_profile_runtime(
+            LocalProfileBootstrapOptions {
+                config,
+                profile,
+                data_dir,
+                config_home: ctx.data_dir.clone(),
+                no_retry: self.no_retry,
+                provider: None,
+                tool_profile: Some(tool_profile),
+                save_episodes: !self.no_session_persistence,
+            },
+            &ctx.data_dir,
+            self.no_session_persistence,
+        )
+        .await?;
+
+        if !self.json {
+            eprintln!("Model: {}", runtime.primary_model_id);
+        }
+
+        let session_key = if self.goals {
+            SessionKey(chat_goal_session_key(&profile_id))
+        } else {
+            SessionKey::new("cli", &format!("chat-{}", uuid::Uuid::now_v7()))
+        };
+        let session = SessionRuntime::bootstrap_with_permissions(
+            &runtime,
+            session_key,
+            Some(cwd),
+            permissions,
+        )
+        .await?;
+        let engine = TurnEngine::from_session(session);
+        let approvals: Arc<dyn ToolApprovalRequester> = Arc::new(CliApprovalRequester::default());
+        let questions: Arc<dyn UserQuestionRequester> = Arc::new(CliUserQuestionRequester);
+
+        if let Some(prompt) = self.message {
+            let reporter = Arc::new(DirectTerminalReporter {
+                json: self.json,
+                verbose: self.verbose,
+                streamed_any: AtomicBool::new(false),
+            });
+            let cancel = CancellationToken::new();
+            let outcome = engine
+                .execute_turn(TurnRequest {
+                    prompt,
+                    media: Vec::new(),
+                    reporter: Some(reporter.clone()),
+                    approval_requester: Some(approvals),
+                    user_question_requester: Some(questions),
+                    turn_cancel: Some(cancel),
+                })
+                .await?;
+            if self.json {
+                let result = ChatJsonResult {
+                    text: outcome.response.content,
+                    model: outcome.model,
+                    input_tokens: outcome.response.token_usage.input_tokens,
+                    output_tokens: outcome.response.token_usage.output_tokens,
+                };
+                println!("{}", result.to_json_line());
+            } else {
+                if !reporter.streamed_any.load(Ordering::Acquire) {
+                    print!("{}", outcome.response.content);
+                }
+                println!();
+            }
+            return Ok(());
+        }
+
+        let mut editor = DefaultEditor::new().wrap_err("initialize terminal line editor")?;
+        loop {
+            match editor.readline("you> ") {
+                Ok(line) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if EXIT_COMMANDS.contains(&trimmed) {
+                        break;
+                    }
+                    let _ = editor.add_history_entry(trimmed);
+                    let reporter = Arc::new(DirectTerminalReporter {
+                        json: false,
+                        verbose: self.verbose,
+                        streamed_any: AtomicBool::new(false),
+                    });
+                    let cancel = CancellationToken::new();
+                    let cancel_sig = cancel.clone();
+                    let sig_task = tokio::spawn(async move {
+                        if tokio::signal::ctrl_c().await.is_ok() {
+                            cancel_sig.cancel();
+                        }
+                    });
+                    let outcome = engine
+                        .execute_turn(TurnRequest {
+                            prompt: trimmed.to_string(),
+                            media: Vec::new(),
+                            reporter: Some(reporter.clone()),
+                            approval_requester: Some(Arc::clone(&approvals)),
+                            user_question_requester: Some(Arc::clone(&questions)),
+                            turn_cancel: Some(cancel),
+                        })
+                        .await;
+                    sig_task.abort();
+                    match outcome {
+                        Ok(outcome) => {
+                            if !reporter.streamed_any.load(Ordering::Acquire) {
+                                print!("{}", outcome.response.content);
+                            }
+                            println!();
+                        }
+                        Err(error) => {
+                            eprintln!("Error: {error}");
+                        }
+                    }
+                }
+                Err(rustyline::error::ReadlineError::Interrupted) => continue,
+                Err(rustyline::error::ReadlineError::Eof) => break,
+                Err(error) => return Err(eyre!("readline failed: {error}")),
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -802,7 +1025,6 @@ impl ChatCommand {
 /// Returns the resolved [`octos_agent::profile::ProfileDefinition`] plus a
 /// human-readable source label (`cli`, `symlink`, or `default`) suitable for
 /// inclusion in the `profile resolved: ...` log line.
-#[cfg(feature = "api")]
 pub(crate) fn resolve_profile(
     cli_arg: &Option<String>,
 ) -> Result<(octos_agent::profile::ProfileDefinition, &'static str)> {
@@ -874,230 +1096,7 @@ pub(crate) fn resolve_provider_policy(
     None
 }
 
-/// Create an embedding provider from config, if configured.
-///
-/// With the default build (feature `embed-llama`) and no `embedding` section,
-/// the bundled in-process embedder is used: EmbeddingGemma-300M under
-/// `<data_dir>/models/`, fetched on first use unless downloads are disabled
-/// (`embedding.auto_download = false` / `OCTOS_NO_MODEL_DOWNLOAD`). Without
-/// the model the runtime stays keyword-only.
-pub(crate) fn create_embedder(config: &Config) -> Option<Arc<dyn EmbeddingProvider>> {
-    let data_dir = octos_services::config_context::resolve_config_context(None).data_dir;
-    create_embedder_in(config, &data_dir)
-}
-
-/// Async-runtime wrapper for provider construction. The bundled model is lazy,
-/// but an explicit custom GGUF still needs eager native-dimension discovery;
-/// keep that llama load/context creation off Tokio's async workers.
-pub(crate) async fn create_embedder_async(config: &Config) -> Option<Arc<dyn EmbeddingProvider>> {
-    let config = config.clone();
-    match tokio::task::spawn_blocking(move || create_embedder(&config)).await {
-        Ok(provider) => provider,
-        Err(error) => {
-            tracing::error!(%error, "failed to join embedding provider construction");
-            None
-        }
-    }
-}
-
-/// [`create_embedder`] for an explicit data dir (where the default model lives).
-pub(crate) fn create_embedder_in(
-    config: &Config,
-    data_dir: &std::path::Path,
-) -> Option<Arc<dyn EmbeddingProvider>> {
-    let bundled_default;
-    let cfg = match config.embedding.as_ref() {
-        Some(cfg) => cfg,
-        None => {
-            if !cfg!(feature = "embed-llama") {
-                return None;
-            }
-            bundled_default = crate::config::EmbeddingConfig {
-                provider: "llamacpp".to_string(),
-                api_key_env: None,
-                base_url: None,
-                model: None,
-                dimensions: None,
-                model_path: None,
-                auto_download: None,
-            };
-            &bundled_default
-        }
-    };
-
-    // In-process llama.cpp GGUF provider (every platform, feature `embed-llama`).
-    // `provider = "llamacpp"` + `model_path = "<file.gguf>"`; `dimensions`
-    // truncates the output via Matryoshka (MRL). Unlike the MLX provider below
-    // this is NOT Apple-only, and it runs any GGUF embedding model rather than
-    // one hand-ported architecture — with a CPU backend that is a legitimate
-    // choice, not a fallback.
-    if cfg.provider.eq_ignore_ascii_case("llamacpp") || cfg.provider.eq_ignore_ascii_case("llama") {
-        #[cfg(feature = "embed-llama")]
-        {
-            // Explicit path wins; otherwise the bundled default model,
-            // provisioned under the data dir on first use.
-            let configured = cfg.model_path.as_deref().or(cfg.model.as_deref());
-            let resolved: String = match configured {
-                Some(p) => p.to_string(),
-                None => {
-                    let download = crate::embed_model::downloads_allowed(cfg.auto_download);
-                    let status = crate::embed_model::model_status(data_dir);
-                    if status.complete {
-                        status.path.to_string_lossy().into_owned()
-                    } else if download {
-                        // Session/profile bootstrap must not wait for the 334 MB
-                        // model. Recall starts keyword-only and backfills when ready.
-                        crate::embed_model::spawn_default_model_download(data_dir, true);
-                        return Some(Arc::new(
-                            crate::embed_model::DeferredEmbeddingProvider::new(
-                                data_dir.to_path_buf(),
-                            ),
-                        ));
-                    } else {
-                        tracing::warn!(
-                            path = %status.path.display(),
-                            "default embedding model unavailable; memory search runs keyword-only"
-                        );
-                        return None;
-                    }
-                }
-            };
-            let path = resolved.as_str();
-            // Offload everything when built with an accelerator; the CPU build
-            // ignores this.
-            let n_gpu_layers = if cfg!(any(
-                feature = "embed-llama-metal",
-                feature = "embed-llama-cuda"
-            )) {
-                99
-            } else {
-                0
-            };
-            // The bundled model has a known native width, so profile bootstrap
-            // can size its index without loading 334 MiB of weights. Explicit
-            // custom GGUFs retain eager construction because their native width
-            // is not knowable from this config; both paths share cached weights.
-            let mut e = if configured.is_none() {
-                octos_embed_llama::LlamaEmbedder::from_model_file_lazy(
-                    path,
-                    n_gpu_layers,
-                    crate::embed_model::DEFAULT_MODEL_NATIVE_DIM,
-                )
-            } else {
-                match octos_embed_llama::LlamaEmbedder::from_model_file(path, n_gpu_layers) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        tracing::error!(%err, model_path = %path, "failed to load llama.cpp embedder");
-                        return None;
-                    }
-                }
-            };
-            if let Some(d) = cfg.dimensions {
-                e = e.with_output_dim(d as usize);
-            }
-            tracing::info!(
-                model_path = %path,
-                dimension = e.dimension(),
-                n_gpu_layers,
-                initialized = e.is_initialized(),
-                "configured in-process llama.cpp embedder"
-            );
-            return Some(Arc::new(e));
-        }
-        #[cfg(not(feature = "embed-llama"))]
-        {
-            let _ = data_dir;
-            tracing::warn!(
-                "embedding.provider=\"llamacpp\" needs a build with `--features embed-llama`; \
-                 ignoring and disabling embeddings"
-            );
-            return None;
-        }
-    }
-
-    // `provider = "mlx"` was the Apple-Silicon-only in-process backend. It has
-    // been replaced by `"llamacpp"` above, which is cross-platform and measured
-    // at parity or better. Fail LOUDLY rather than falling through to the
-    // remote-provider path below, where "mlx" would be treated as an API
-    // provider name and produce a baffling credential error.
-    if cfg.provider.eq_ignore_ascii_case("mlx") {
-        tracing::error!(
-            "embedding.provider=\"mlx\" has been removed — use \"llamacpp\" with a \
-             .gguf `model_path`. NOTE: the two backends' vectors are not \
-             interchangeable (~0.96-0.99 cosine), so stored episode embeddings \
-             must be regenerated after switching; until then recall degrades to \
-             BM25-only for those episodes."
-        );
-        return None;
-    }
-
-    // `api_key_env` was declared on EmbeddingConfig but never honored —
-    // it wins over the provider-default var name, resolving through the
-    // SAME credential chain as every other key (auth store, env_vars +
-    // keychain, process env), so `octos auth login` / config-stored keys
-    // keep working (codex P2).
-    let key = config
-        .get_api_key_with_env(&cfg.provider, cfg.api_key_env.as_deref())
-        .ok()?;
-    let mut e = OpenAIEmbedder::new(key);
-    if let Some(ref url) = cfg.base_url {
-        e = e.with_base_url(url);
-    } else if !cfg.provider.eq_ignore_ascii_case("openai") {
-        // A non-openai provider without an explicit base_url falls back to
-        // the registry's default endpoint — otherwise the request goes to
-        // api.openai.com with the other provider's key/model (codex R8).
-        if let Some(url) =
-            octos_llm::registry::lookup(&cfg.provider).and_then(|e| e.default_base_url)
-        {
-            e = e.with_base_url(url);
-        }
-    }
-    if let Some(ref model) = cfg.model {
-        e = e.with_model(model);
-    }
-    if let Some(dimensions) = cfg.dimensions {
-        if dimensions as usize != octos_memory::EPISODIC_INDEX_DIMENSION {
-            tracing::warn!(
-                dimensions,
-                index = octos_memory::EPISODIC_INDEX_DIMENSION,
-                "embedding.dimensions differs from the episodic index dimension — \
-                 vectors will be dropped to BM25-only"
-            );
-        }
-        e = e.with_dimensions(dimensions);
-    } else if let Some(model) = cfg.model.as_deref() {
-        // Auto-pin to the index dimension ONLY for families known to
-        // accept the OpenAI-standard `dimensions` field (OpenAI 3-series;
-        // DashScope text-embedding-v3/v4, natively 1024-d). Models that
-        // reject the field (ada-002) keep the legacy request shape; for
-        // families we can't classify, warn loudly instead of degrading
-        // silently — the native size is unknown and non-1536 vectors are
-        // dropped to BM25-only.
-        // Exactly the families verified to accept `dimensions: 1536`:
-        // OpenAI 3-series (native 1536/3072, truncation supported) and
-        // DashScope text-embedding-v4 (64–2048, verified live). v3 caps
-        // below 1536 and would error — it falls to the warn path.
-        let supports_dimensions =
-            model.starts_with("text-embedding-3") || model == "text-embedding-v4";
-        if supports_dimensions {
-            tracing::info!(
-                model = %e.model(),
-                pinned = octos_memory::EPISODIC_INDEX_DIMENSION,
-                "pinning custom embedding model to the episodic index dimension"
-            );
-            e = e.with_dimensions(octos_memory::EPISODIC_INDEX_DIMENSION as u32);
-        } else {
-            tracing::warn!(
-                model = %e.model(),
-                index = octos_memory::EPISODIC_INDEX_DIMENSION,
-                "custom embedding model without `dimensions`: native size unknown — \
-                 vectors that are not index-sized will be dropped to BM25-only; set \
-                 embedding.dimensions if the provider supports it"
-            );
-        }
-    }
-    Some(Arc::new(e))
-}
+pub(crate) use crate::runtime::embedder::create_embedder_async;
 
 /// Create an LLM provider from name and config.
 ///

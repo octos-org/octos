@@ -7,6 +7,15 @@ description: "制作或修改可编辑 PPTX，尤其适用于沿用既有插画�
 
 制作模型负责内容、设计、看图与修复；独立评审会话负责复核实际交付稿。工具负责文件、字体计算、实际渲染、测量和证据整理；工具成功或检查项全绿不等于视觉通过。普通文案、解释或只读检查不自动启动整稿重做。
 
+**强约束高效低轮次流程（还原、视觉复核与返修）：**
+1. **先查能力与参数：** 首次先调一次 `doctor`（Linux 下 `ocr.available == false`，切勿调用 `action: "ocr"`，直接使用提供的 OCR JSON）。不确定的参数先调 `{"action":"help","topic":"<action>"}`（支持 `review_sheet`/`source_lines`/`operations`/`cycle`/`patch`/`raster_overlap`/`fit`/`layout_region`）。
+2. **一次出稿 + `cycle` 自动附带对照预览：** 先算清坐标（用 `jq`/TSV 或一次 `write_file` 生成完整 spec），一次性跑一次 `cycle`（`width: 1376` 更快更清晰）。`cycle` 会自动生成并在 `model_media` 返回紧凑 JPEG 对照图 `review-overview.jpg`（有 `design` 时自动并排 `[原图 | 渲染图]`，仅 ~150–300 KB），不要再去逐张 `read_file` 3–4 MB 原始 PNG。核对无硬错后即用 `peer_publish` 交接，不要先自修几十轮。
+3. **用 `review_sheet` 批量拼图复核（顶层单次 `crop` 已禁用）：** 禁止逐张切图循环。统一用 `action: "review_sheet"` 输出 `.jpg`（自动在 `model_media` 返回）：
+   - **多页总览 1 次看完：** `{"action":"review_sheet","output":"work/overview.jpg","columns":2,"items":["delivery/P01-preview.png",...]}`
+   - **单页多处局部放大对照 1 次看完：** `{"action":"review_sheet","output":"work/p17-zoom.jpg","items":[{"label":"phone","left":"input/p17/original.png","right":"delivery/P17-preview.png","box":[0.05,0.22,0.48,0.65]}, ...]}`——`box` 用 `0..1` 归一化比例 `[x,y,w,h]` 会自动对齐不同分辨率的原图和渲染图（如 `2752x1536` 与 `1600x900`）。每页最多 **1–2 张 `review_sheet`**。
+4. **批量返修与精简 QA 预算：** 同页所有缺陷一次 `patch` + `cycle`（可用 `operations` 打包）修完，不要一轮只调一个文本框。独立 QA 子代理先做 1 张整批多页 `review_sheet` + 机械 `inspect`，仅对真正有视觉疑点的页面各出 1 张局部 `review_sheet`（目标总计 ≤ 20 轮，绝不切几十张零散 PNG）。
+5. **三条格式硬约束：** `box` 一律为 `[x, y, width, height]`（**不是** `[x1, y1, x2, y2]`）；`patch`/`cycle` 的 `output` 必须是**新路径**；`canvas.width_px / height_px` 必须与 `width_in / height_in` 比例一致。`source_lines` 的 `ocr` 文件须包含 `{source_sha256, canvas:[w,h], lines}`，否则请先规范化或改传 `additional_lines`。
+
 新环境首次制作时先按 [portable runtime](references/portable-runtime.md) 检查依赖，
 调用随包的 `pptx_tool`（`action: doctor`）；具体接口见 [Rust runtime](references/rust-runtime.md)，技能目录来自当前 catalog。
 不依赖已有评测目录，不把安装完成称为视觉验收通过。
@@ -18,8 +27,6 @@ description: "制作或修改可编辑 PPTX，尤其适用于沿用既有插画�
 制作、重做或修复 PPTX 成品时，采用“协调主会话＋制作 peer＋独立评审 peer”，Rust 提供 QC 测量与证据校验；用户明确指定其他模式时以用户要求为准。启动前读 [peer 评审与退出](references/peer-review-exit.md)。Octos 必须实际调用 `peer_handoff`，保存真实会话回执并确认制作与评审双方能直接看图；不能以同一模型自评、普通后台脚本或仅写了分工说明冒充 peer。既有两会话运行保留其真实记录，不为改变角色名称中途重启。
 
 制作 peer 独占改稿；评审者查看实际 PPTX 渲染，按证据把缺陷交回同一个 peer。先约定必修项、可选微调、停滞窗口和用户已有预算。必修项关闭且整稿复核通过就交付；连续无实质改善就退出当前修法；真实阻塞或预算耗尽时交回未完成结果。偏好性微调不能无限重开返修。
-
-Octos 制作 peer 同时按 [continuation evidence](references/continuation-evidence.md) 初始化并核验现有退出策略。**技能已安装、policy 文件存在、peer 已启动，都不证明内核已消费检查证据。** 首个完整修复检查周期后必须确认运行时状态与该证据一致；缺口要明确报告并处理，不能继续声称阈值已启用。保留已运行任务的历史，不静默改写冻结实验。
 
 ## 先确定设计路径
 
@@ -71,7 +78,6 @@ Maker 首次发布前只核对构建成功、文件存在与页数，不制作�
 | PPTX 打开失败或跨应用差异 | [PowerPoint compatibility](references/powerpoint-compatibility.md)、[PPTX-first audit](references/pptx-first-audit.md) |
 | 错字、漏标签、重复值、归属或布局错误 | [reconstruction repair](references/reconstruction-repair.md)、[text-region audit](references/text-region-audit.md)、[标签级图差与间距](references/label-comparison.md)、[text reinspection](references/text-layout-reinspection.md) |
 | 图标/连线上出现疑似 OCR 字符 | [OCR artifact sweep](references/ocr-artifact-sweep.md) |
-| Octos peer 制作/返修：退出策略初始化、证据及生效核验 | [continuation evidence](references/continuation-evidence.md) |
 | 需要可选结构检查或第二意见 | [host checks](references/host-checks.md) |
 
 无需加载所有参考、为每个对象写长报告或重新编写测量框架。技能和脚本不得包含固定稿件的页码、文案、坐标或已知答案；页面数据可以包含当前任务实际确定的内容与坐标。

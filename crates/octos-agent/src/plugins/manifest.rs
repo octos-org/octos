@@ -291,6 +291,9 @@ pub struct SkillActionDef {
     /// Whether the action runs inline or as a supervised background job.
     #[serde(default)]
     pub execution: SkillActionExecution,
+    /// An opt-in schema for the private continuation data of a single background action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_version: Option<String>,
     /// Backend binding. UI clients cannot override this at invocation time.
     pub binding: SkillActionBinding,
 }
@@ -364,6 +367,17 @@ impl SkillActionDef {
         validate_action_text_field("label", &self.label)?;
         let tool = self.binding.tool_name().unwrap_or_default();
         validate_action_text_field("binding.tool", tool)?;
+        if let Some(version) = &self.checkpoint_version {
+            validate_action_text_field("checkpoint_version", version)?;
+            if self.execution != SkillActionExecution::Background
+                || self.binding.input_mode() != SkillActionInputMode::Single
+            {
+                return Err(ManifestValidationError::InvalidActionField(
+                    "checkpoint_version",
+                    "requires a single background invocation",
+                ));
+            }
+        }
         Ok(())
     }
 }

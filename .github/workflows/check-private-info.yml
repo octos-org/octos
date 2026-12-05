@@ -1,0 +1,117 @@
+name: Check Private Info
+
+on:
+  pull_request:
+    branches: [main, octos-dev]
+  push:
+    branches: [main, octos-dev]
+
+permissions:
+  contents: read
+
+jobs:
+  screen-private-info:
+    timeout-minutes: 5
+    name: screen sensitive files, secrets, and private patterns
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Determine commit range
+        id: range
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            BASE="origin/${GITHUB_BASE_REF}"
+            git fetch origin "${GITHUB_BASE_REF}" --depth=1 || true
+            RANGE="${BASE}..${GITHUB_SHA}"
+          else
+            BEFORE="${GITHUB_EVENT_BEFORE:-}"
+            if [ -z "${BEFORE}" ] || [ "${BEFORE}" = "0000000000000000000000000000000000000000" ]; then
+              if git rev-parse --verify origin/main >/dev/null 2>&1 && [ "$(git rev-parse origin/main)" != "$(git rev-parse HEAD)" ]; then
+                RANGE="origin/main..${GITHUB_SHA}"
+              else
+                RANGE="HEAD~1..HEAD"
+              fi
+            else
+              RANGE="${BEFORE}..${GITHUB_SHA}"
+            fi
+          fi
+          echo "range=${RANGE}" >> "$GITHUB_OUTPUT"
+          echo "Scanning commit range: ${RANGE}"
+
+      - name: Block sensitive filenames and key extensions
+        shell: bash
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+        run: |
+          set -euo pipefail
+          CHANGED=$(git diff --name-only --diff-filter=ACMR "${RANGE}")
+          if [ -z "${CHANGED}" ]; then
+            echo "OK: no added or modified files."
+            exit 0
+          fi
+          OFFENDERS=$(printf "%s\n" "${CHANGED}" | grep -iE "(^|/)(\.env(\..+)?|id_rsa(\..+)?|id_ed25519(\..+)?|auth\.json|credentials\.json|secrets\.(toml|json))$|\.(pem|key|p12|pfx|jks|kdbx|env)$" | grep -viE "\.(example|sample|template)$" || true)
+          if [ -n "${OFFENDERS}" ]; then
+            echo "::error::Sensitive filenames or key files must not be committed:"
+            printf "%s\n" "${OFFENDERS}"
+            exit 1
+          fi
+          echo "OK: no sensitive filenames in range."
+
+      - name: Scan commits with gitleaks (redacted)
+        shell: bash
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          TARBALL="/tmp/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "${TARBALL}"
+          echo "${GITLEAKS_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xzf "${TARBALL}" -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --log-opts="${RANGE}" --no-banner --redact --verbose
+
+      - name: Screen custom private content patterns (vars.BLOCKED_CONTENT_PATTERNS)
+        shell: python3 {0}
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+          BLOCKED_CONTENT_PATTERNS: ${{ vars.BLOCKED_CONTENT_PATTERNS }}
+        run: |
+          import os, re, subprocess, sys
+
+          raw = os.environ.get("BLOCKED_CONTENT_PATTERNS", "").strip()
+          if not raw:
+              print("::notice::BLOCKED_CONTENT_PATTERNS is not set; skipping custom private-pattern scan.")
+              sys.exit(0)
+
+          patterns = [line.strip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("#")]
+          compiled = [(i + 1, re.compile(p, re.IGNORECASE)) for i, p in enumerate(patterns)]
+          diff = subprocess.check_output(
+              ["git", "diff", os.environ["RANGE"], "--unified=0", "--no-color"],
+              text=True,
+              errors="replace",
+          )
+
+          cur_file = "<unknown>"
+          hits = []
+          for line in diff.splitlines():
+              if line.startswith("+++ b/"):
+                  cur_file = line[6:]
+              elif line.startswith("+") and not line.startswith("+++"):
+                  added = line[1:]
+                  for idx, rx in compiled:
+                      if rx.search(added):
+                          hits.append((cur_file, idx))
+                          break
+
+          if hits:
+              print("::error::Blocked private content pattern matched (values redacted from logs):")
+              for path, idx in hits[:50]:
+                  print(f"  - {path} (matched BLOCKED_CONTENT_PATTERNS rule #{idx})")
+              sys.exit(1)
+          print(f"OK: scanned against {len(compiled)} custom private-content pattern(s) with 0 matches.")

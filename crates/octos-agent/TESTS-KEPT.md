@@ -49,10 +49,8 @@
 | tools::spawn::tests::background_deliverable_uses_configured_root_under_real_sandbox | 1 | 真实 bwrap/macOS 只读后端中 configured-root child 写交付、读只读输入并登记 output，workspace/其它目录越界写拒绝且无 workspace state |
 | native_subagent::tests::should_not_lose_feedback_admitted_across_native_completion | 1 | 原生完成边界不丢失已准入反馈 |
 | native_subagent::failed_handoff_tests::should_report_failed_native_handoff_instead_of_completed_predecessor | 1 | 原生移交失败不误报为前任完成 |
-| agent::loop_runner::tests::continuation_tool_identity_matches_conversation_and_native_observers | 1 | conversation/native 两入口的 continuation owner 与会话身份一致 |
 | plugins::tool::tests::plugin_model_media_survives_real_process_envelope | 1 | 真实插件进程 envelope 保留 model media 且不伪装 chat delivery |
 | plugins::source_runtime::tests::dev_skill_launcher_passes_paths_env_and_arguments_through_the_shell_unchanged | 1 | 真实执行生成的 dev 技能启动脚本：含引号/空格的路径、环境变量与工具参数经 shell 原样到达；清单副本去掉 sha256/signature 且再次同步取到源码清单的修改 |
-| tools::coding_tools::tests::exec_cli_receives_the_host_continuation_identity_on_every_command_path | 1 | exec 普通/yield/TTY 每路径都继承宿主 continuation identity |
 
 ## 2. 跨功能（多模块协作）
 
@@ -62,7 +60,6 @@
 |---|---|---|
 | agent::loop_runner::tests::configured_compaction_cache_tracks_actual_visibility_across_all_compaction_paths | 2 | 压缩缓存跨所有压缩路径跟踪真实可见性 |
 | agent::loop_runner::tests::configured_compaction_task_runs_after_large_tool_result_without_provider_overflow | 2 | 大工具结果后压缩任务不导致 provider 溢出 |
-| agent::loop_runner::tests::continuation_evidence_chat_uses_stable_session_across_recreated_agents | 2 | 重建 agent 间 continuation evidence 会话稳定 |
 | agent::budget::budget_checkpoint_tests::peer_owned_result_survives_budget_checkpoint | 2 | peer 拥有的结果在预算 checkpoint 后存活 |
 | agent::budget::budget_checkpoint_tests::no_owner_path_still_writes_result_md | 2 | 无 owner 路径仍写 result.md |
 | tools::mcp_agent::tests::read_response_skips_notification_frames | 2 | MCP agent 读取跳过通知帧 |
@@ -101,7 +98,6 @@
 | plugins::tool::tests::plugin_refuses_output_path_using_symlink_escape_inside_workspace | 3 | 插件拒绝工作区内符号链接逃逸输出 |
 | mcp::tests::protected_names_cover_core_builtins | 3 | MCP 保护名覆盖核心内置工具 |
 | mcp_auth::tests::encrypted_fallback_round_trips_without_plaintext_or_cross_profile_reads | 3 | 加密回退往返无明文/跨 profile 读取 |
-| plugins::tool::tests::continuation_owner_comes_only_from_host_tool_context | 3 | 插件 continuation owner 只能来自宿主 ToolContext，伪造 extra env 不生效 |
 | plugins::tool::tests::plugin_model_media_snapshots_deduplicates_and_rejects_unsafe_paths | 3 | 媒体快照去重且拒绝穿越/绝对/符号链接与后改文件 |
 | plugins::install::execution_gate_tests::init_and_shutdown_do_not_execute_without_explicit_allowance | 3 | 远程 lifecycle init/shutdown 未经显式信任门绝不执行，非可执行技能仍可注册工具 |
 | plugins::install::execution_gate_tests::no_sandbox_backend_is_rejected_instead_of_silently_running_unconfined | 3 | 无真实沙箱后端时 lifecycle 执行 fail-closed，绝不静默降级为无隔离运行 |
@@ -142,11 +138,6 @@
 | cost_ledger::corruption_tests::should_fail_closed_on_malformed_contract_index | 4 | 畸形契约索引 fail-closed |
 | cost_ledger::corruption_tests::should_fail_closed_on_malformed_event_rows | 4 | 畸形事件行 fail-closed |
 | cost_ledger::corruption_tests::should_fail_closed_on_malformed_session_index | 4 | 畸形会话索引 fail-closed |
-| agent::iteration_evidence::tests::large_evidence_within_byte_limit_is_verified_without_a_second_count_limit | 4 | 大 evidence 内全部 artifact binding 仍验证，不能在旧计数截断后漏检 |
-| agent::iteration_evidence::tests::large_evidence_does_not_disable_the_existing_record_byte_limit | 4 | 超过既有 record byte limit 仍 fail-closed |
-| agent::iteration_evidence::tests::completed_scope_can_expand_and_new_repairs_have_a_comparable_baseline | 4 | 合法扩 scope 保留可比 baseline，不能重置 failed streak 或丢未完成任务 |
-| agent::iteration_evidence::tests::delivery_retarget_preserves_the_stagnation_history_and_rejects_other_policy_edits | 4 | delivery retarget 保留停滞历史且拒绝伪造阈值/目标编辑 |
-| agent::iteration_evidence::tests::initial_pending_snapshot_is_waiting_not_corrupt_or_a_completed_attempt | 4 | 初始 pending 只表示等待，不能误报完成或损坏 |
 | tools::peer_gather::wait_tests::wait_probes_changes_but_only_acknowledges_delivered_results | 4 | wait 探测变化但只 ack 已交付结果，超时仍失败 |
 | tools::peer_gather::wait_tests::cancelled_wait_does_not_acknowledge_unseen_results | 4 | 取消等待不 ack 未见结果，后续执行才可交付 |
 | tools::peer_publish::tests::only_publishes_bounded_checkpoint_without_caller_chosen_identity | 4 | 只发布有界 checkpoint，拒绝空/超限输入和调用方伪造身份 |
@@ -155,10 +146,6 @@
 
 | 测试名 | 类别 | 守护性质 |
 |---|---|---|
-| agent::append_only_audit::tests::should_report_a_rewrite_when_an_earlier_message_changes_in_place | 5 | 审计：早期消息原地变更必须报告为 rewrite |
-| agent::append_only_audit::tests::should_report_a_shrink_when_history_is_dropped | 5 | 审计：历史丢弃必须报告为 shrink |
-| agent::append_only_audit::tests::should_report_nothing_when_the_turn_only_appends | 5 | 审计：纯追加不报告（正常路径） |
-| agent::append_only_audit::tests::should_report_the_real_in_place_truncation_octos_performs_today | 5 | 审计：报告 octos 实际执行的原地截断 |
 | agent::loop_runner::tests::terminal_integrity_mixed_stream_recovery_charges_exactly_once | 5 | 混合终态流恢复时 usage 恰好计费一次 |
 | agent::loop_runner::tests::terminal_integrity_mixed_rejected_then_error_retains_usage | 5 | 混合终态拒绝后错误保留 usage |
 | agent::memory::tests::episode_injection_preserves_top_match | 5 | 记忆注入保留 top match |

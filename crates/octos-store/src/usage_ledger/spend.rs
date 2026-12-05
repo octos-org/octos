@@ -1,16 +1,17 @@
 //! Transactional accounting for priced model attempts in a profile.
-//! Call from a blocking worker. The caller owns authorization, first-activation
-//! draining and a provider-enforced bound for the exact physical request.
+//! Call from a blocking worker. Model admission and settings share the same
+//! policy, activation time and balances.
 
 mod consent;
 pub use consent::{
-    BlockedSpend, SpendAdmission, SpendApproval, SpendDecision, SpendQuote, SpendScope,
+    BlockedSpend, SpendAdmission, SpendApproval, SpendDecision, SpendOrigin, SpendQuote, SpendScope,
 };
 
-use chrono::{NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use eyre::{Result, ensure};
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
 
 use super::PersistentUsageLedger;
 
@@ -20,7 +21,7 @@ const BALANCES: TableDefinition<&str, (u64, u64)> = TableDefinition::new("spend_
 const ATTEMPTS: TableDefinition<(&str, &str), &str> = TableDefinition::new("spend_attempts_v1");
 const MAX_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SpendLimits {
     Profile {
         daily: Option<u64>,
@@ -35,6 +36,15 @@ pub enum SpendLimits {
 struct Policy {
     revision: u64,
     limits: SpendLimits,
+    #[serde(default)]
+    deployment: Option<SpendLimits>,
+}
+
+fn deployment_limits(previous: Option<&Policy>) -> SpendLimits {
+    previous.map_or_else(
+        || ProfileSpendLimits::default().into(),
+        |p| p.deployment.unwrap_or(p.limits),
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -157,6 +167,12 @@ impl Attempt {
             (SpendScope::Job, job_limit),
         ]) {
             let (charged, reserved) = balances.get(key.as_str())?.map_or((0, 0), |v| v.value());
+            if self.maximum > 0 && limit.is_some() {
+                ensure!(
+                    !cost_unknown(tx, &key, profile, &scope)?,
+                    "Unpriced spend prevents admission for this budget"
+                );
+            }
             accounts.push(AccountFunds {
                 key,
                 scope,
@@ -226,34 +242,46 @@ impl PersistentUsageLedger {
         expected_revision: u64,
         limits: SpendLimits,
     ) -> Result<u64> {
-        let amounts = match (job, limits) {
-            (None, SpendLimits::Profile { daily, per_session }) => [daily, per_session],
-            (Some(_), SpendLimits::Job { lifetime }) => [lifetime, None],
-            _ => return Err(eyre::eyre!("spend limits do not match their target")),
-        };
-        ensure!(
-            amounts.into_iter().flatten().all(|v| v <= MAX_SAFE_INTEGER),
-            "spend limit exceeds the wire range"
-        );
+        self.write_spend_limits(profile, job, Some(expected_revision), limits)
+    }
+
+    /// Load the deployment's limits when the profile starts. Identical settings
+    /// preserve the revision and outstanding approvals across a restart.
+    pub fn configure_profile_spend(
+        &self,
+        profile: &str,
+        daily: Option<u64>,
+        per_session: Option<u64>,
+    ) -> Result<u64> {
+        self.write_spend_limits(
+            profile,
+            None,
+            None,
+            SpendLimits::Profile { daily, per_session },
+        )
+    }
+
+    fn write_spend_limits(
+        &self,
+        profile: &str,
+        job: Option<&str>,
+        expected: Option<u64>,
+        limits: SpendLimits,
+    ) -> Result<u64> {
         let db = Self::open_database(&self.path)?;
         let tx = db.begin_write()?;
         let key = limits_key(profile, job)?;
-        let revision = policy(&tx, &key)?.map_or(0, |p| p.revision);
-        ensure!(revision == expected_revision, "stale spend policy revision");
-        if amounts.into_iter().any(|amount| amount.is_some()) {
-            let mut activations = tx.open_table(ACTIVATIONS)?;
-            if activations.get(profile)?.is_none() {
-                activations.insert(profile, Utc::now().timestamp_millis())?;
-            }
+        let previous = policy(&tx, &key)?;
+        let revision = previous.as_ref().map_or(0, |p| p.revision);
+        if let Some(expected) = expected {
+            ensure!(revision == expected, "stale spend policy revision");
+        } else if deployment_limits(previous.as_ref()) == limits {
+            return Ok(revision);
         }
-        let next = Policy {
-            revision: revision + 1,
-            limits,
-        };
-        tx.open_table(POLICIES)?
-            .insert(key.as_str(), serde_json::to_string(&next)?.as_str())?;
+        let _activity =
+            self.apply_limits(&tx, profile, job, previous, limits, expected.is_none())?;
         tx.commit()?;
-        Ok(next.revision)
+        Ok(revision + 1)
     }
 
     /// Reserve once, before I/O. All matching scopes count the same attempt,
@@ -330,5 +358,275 @@ impl PersistentUsageLedger {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+const UNKNOWN: TableDefinition<&str, ()> = TableDefinition::new("spend_unpriced_scopes_v1");
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileSpendLimits {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub daily_microusd: Option<u64>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub per_session_microusd: Option<u64>,
+}
+
+impl ProfileSpendLimits {
+    pub fn valid(&self) -> bool {
+        [self.daily_microusd, self.per_session_microusd]
+            .into_iter()
+            .flatten()
+            .all(|v| v <= MAX_SAFE_INTEGER)
+    }
+}
+
+impl From<ProfileSpendLimits> for SpendLimits {
+    fn from(p: ProfileSpendLimits) -> Self {
+        Self::Profile {
+            daily: p.daily_microusd,
+            per_session: p.per_session_microusd,
+        }
+    }
+}
+
+fn profile_limits(policy: Option<&Policy>) -> Result<ProfileSpendLimits> {
+    match policy.map(|p| p.limits) {
+        None => Ok(ProfileSpendLimits::default()),
+        Some(SpendLimits::Profile { daily, per_session }) => Ok(ProfileSpendLimits {
+            daily_microusd: daily,
+            per_session_microusd: per_session,
+        }),
+        _ => Err(eyre::eyre!("invalid profile spend policy")),
+    }
+}
+
+#[derive(Serialize)]
+pub struct SpendSettings {
+    pub revision: u64,
+    pub limits: ProfileSpendLimits,
+    pub accounting_started_at: Option<DateTime<Utc>>,
+    pub balances: std::collections::BTreeMap<&'static str, SpendBalance>,
+}
+
+#[derive(Serialize)]
+pub struct SpendBalance {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    utc_date: Option<NaiveDate>,
+    charged_microusd: u64,
+    reserved_microusd: u64,
+    cost_unknown: bool,
+}
+
+pub enum SpendSettingsUpdate {
+    Denied,
+    Confirmed(SpendSettings),
+    Stale(SpendSettings),
+}
+
+fn cost_unknown(
+    tx: &WriteTransaction,
+    key: &str,
+    profile: &str,
+    scope: &SpendScope,
+) -> Result<bool> {
+    let unknown = tx.open_table(UNKNOWN)?;
+    Ok(unknown.get(key)?.is_some()
+        || (matches!(scope, SpendScope::Session)
+            && unknown
+                .get(serde_json::to_string(&("unattributed", profile))?.as_str())?
+                .is_some()))
+}
+
+impl PersistentUsageLedger {
+    fn spend_activity(&self) -> Result<File> {
+        Ok(OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("spend.lock"))?)
+    }
+
+    /// Keep unmetered provider calls (including open response streams) outside
+    /// the first capped send. Other serve/gateway processes use the same lock.
+    pub fn unmetered_model_call(
+        &self,
+        profile: &str,
+        session: Option<&str>,
+        priced: bool,
+    ) -> Result<Option<impl FnOnce() -> Result<File> + use<>>> {
+        let activity = self.spend_activity()?;
+        fs2::FileExt::lock_shared(&activity)?;
+        let db = Self::open_database(&self.path)?;
+        let tx = db.begin_write()?;
+        let policy = policy(&tx, &limits_key(profile, None)?)?;
+        if profile_limits(policy.as_ref())? != ProfileSpendLimits::default() {
+            return Ok(None);
+        }
+        let pending = if tx.open_table(ACTIVATIONS)?.get(profile)?.is_some() {
+            if session.is_some() && priced {
+                return Ok(None);
+            }
+            let mut unknown = tx.open_table(UNKNOWN)?;
+            let day = serde_json::to_string(&("day", profile, Utc::now().date_naive()))?;
+            let scope = match session {
+                Some(s) => serde_json::to_string(&("session", profile, s))?,
+                None => serde_json::to_string(&("unattributed", profile))?,
+            };
+            unknown.insert(day.as_str(), ())?;
+            unknown.insert(scope.as_str(), ())?;
+            drop(unknown);
+            Some((tx, db))
+        } else {
+            None
+        };
+        // Only the caller about to invoke the provider commits. Dropping a
+        // cancelled policy result aborts the transaction before closing its DB.
+        Ok(Some(move || {
+            if let Some((tx, _db)) = pending {
+                tx.commit()?;
+            }
+            Ok(activity)
+        }))
+    }
+
+    fn apply_limits(
+        &self,
+        tx: &WriteTransaction,
+        profile: &str,
+        job: Option<&str>,
+        previous: Option<Policy>,
+        limits: SpendLimits,
+        from_deployment: bool,
+    ) -> Result<Option<File>> {
+        let amounts = match (job, limits) {
+            (None, SpendLimits::Profile { daily, per_session }) => [daily, per_session],
+            (Some(_), SpendLimits::Job { lifetime }) => [lifetime, None],
+            _ => return Err(eyre::eyre!("spend limits do not match their target")),
+        };
+        ensure!(
+            amounts
+                .into_iter()
+                .flatten()
+                .all(|amount| amount <= MAX_SAFE_INTEGER),
+            "spend limit exceeds the wire range"
+        );
+        let mut activity = None;
+        if amounts.into_iter().any(|amount| amount.is_some()) {
+            if job.is_none() && profile_limits(previous.as_ref())? == ProfileSpendLimits::default()
+            {
+                let file = self.spend_activity()?;
+                fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
+                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+                        std::io::Error::from(std::io::ErrorKind::WouldBlock)
+                    } else {
+                        error
+                    }
+                })?;
+                activity = Some(file);
+            }
+            let mut activations = tx.open_table(ACTIVATIONS)?;
+            if activations.get(profile)?.is_none() {
+                activations.insert(profile, Utc::now().timestamp_millis())?;
+            }
+        }
+        let next = Policy {
+            revision: previous.as_ref().map_or(1, |p| p.revision + 1),
+            deployment: Some(if from_deployment {
+                limits
+            } else {
+                deployment_limits(previous.as_ref())
+            }),
+            limits,
+        };
+        tx.open_table(POLICIES)?.insert(
+            limits_key(profile, job)?.as_str(),
+            serde_json::to_string(&next)?.as_str(),
+        )?;
+        Ok(activity)
+    }
+
+    pub fn profile_spend_settings(
+        &self,
+        profile: &str,
+        session: Option<&str>,
+        update: Option<(u64, ProfileSpendLimits)>,
+        authorized: impl FnOnce() -> Result<bool>,
+    ) -> Result<SpendSettingsUpdate> {
+        let db = Self::open_database(&self.path)?;
+        let tx = db.begin_write()?;
+        if !authorized()? {
+            return Ok(SpendSettingsUpdate::Denied);
+        }
+        let key = limits_key(profile, None)?;
+        let previous = policy(&tx, &key)?;
+        let mut revision = previous.as_ref().map_or(0, |p| p.revision);
+        let mut limits = profile_limits(previous.as_ref())?;
+        let mut stale = false;
+        let mut activity = None;
+        if let Some((expected, replacement)) = update {
+            stale = expected != revision;
+            if !stale {
+                activity =
+                    self.apply_limits(&tx, profile, None, previous, replacement.into(), false)?;
+                revision += 1;
+                limits = replacement;
+            }
+        }
+        let mut balances = std::collections::BTreeMap::new();
+        let start = tx.open_table(ACTIVATIONS)?.get(profile)?.map(|v| v.value());
+        if start.is_some() {
+            let day = Utc::now().date_naive();
+            let table = tx.open_table(BALANCES)?;
+            let mut balance = |name, key: String, date, scope| -> Result<()> {
+                let (charged_microusd, reserved_microusd) =
+                    table.get(key.as_str())?.map_or((0, 0), |v| v.value());
+                balances.insert(
+                    name,
+                    SpendBalance {
+                        utc_date: date,
+                        charged_microusd,
+                        reserved_microusd,
+                        cost_unknown: cost_unknown(&tx, &key, profile, &scope)?,
+                    },
+                );
+                Ok(())
+            };
+            balance(
+                "daily",
+                serde_json::to_string(&("day", profile, day))?,
+                Some(day),
+                SpendScope::Day(day),
+            )?;
+            if let Some(session) = session {
+                balance(
+                    "session",
+                    serde_json::to_string(&("session", profile, session))?,
+                    None,
+                    SpendScope::Session,
+                )?;
+            }
+        }
+        let receipt = SpendSettings {
+            revision,
+            limits,
+            accounting_started_at: start
+                .map(|t| {
+                    DateTime::from_timestamp_millis(t)
+                        .ok_or_else(|| eyre::eyre!("invalid activation time"))
+                })
+                .transpose()?,
+            balances,
+        };
+        if update.is_some() && !stale {
+            tx.commit()?;
+        }
+        drop(activity);
+        Ok(if stale {
+            SpendSettingsUpdate::Stale(receipt)
+        } else {
+            SpendSettingsUpdate::Confirmed(receipt)
+        })
     }
 }

@@ -75,14 +75,10 @@ impl Tool for CodeStructureTool {
             .await
             .map_err(|e| eyre::eyre!("failed to stat file '{}': {e}", args.path))?;
         if meta.len() > MAX_PARSE_SIZE {
-            return Ok(ToolResult {
-                output: format!(
-                    "file too large for parsing: {} bytes (max 1 MB)",
-                    meta.len()
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "file too large for parsing: {} bytes (max 1 MB)",
+                meta.len()
+            )));
         }
 
         // Read file (O_NOFOLLOW atomically rejects symlinks)
@@ -104,16 +100,8 @@ impl Tool for CodeStructureTool {
             .to_string();
 
         match parse_structure(&content, &lang) {
-            Ok(structure) => Ok(ToolResult {
-                output: serde_json::to_string_pretty(&structure)?,
-                success: true,
-                ..Default::default()
-            }),
-            Err(e) => Ok(ToolResult {
-                output: format!("parse error: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Ok(structure) => Ok(ToolResult::ok(serde_json::to_string_pretty(&structure)?)),
+            Err(e) => Ok(ToolResult::fail(format!("parse error: {e}"))),
         }
     }
 }

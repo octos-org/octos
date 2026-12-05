@@ -886,6 +886,56 @@ fn error_json_response(
     )
 }
 
+/// `/rooms/{room}/send/m.room.message/{fresh txn}?user_id={sender}`.
+fn room_send_path(room_id: &str, sender: &str) -> String {
+    format!(
+        "/_matrix/client/v3/rooms/{}/send/m.room.message/{}?user_id={}",
+        percent_encode_path(room_id),
+        percent_encode_path(&uuid::Uuid::now_v7().to_string()),
+        percent_encode_path(sender),
+    )
+}
+
+/// `m.text` content with an HTML rendering of the markdown body.
+fn text_content(text: &str) -> Value {
+    json!({
+        "msgtype": MSGTYPE_TEXT,
+        "body": text,
+        "format": HTML_FORMAT,
+        "formatted_body": markdown_to_matrix_html(text),
+    })
+}
+
+/// Parse a Matrix JSON response; non-2xx statuses become an error carrying
+/// the `errcode`/`error` fields.
+async fn matrix_json(resp: reqwest::Response, parse_what: &str, fail_what: &str) -> Result<Value> {
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .wrap_err_with(|| format!("failed to parse Matrix {parse_what} response"))?;
+    if !status.is_success() {
+        let field = |k: &str| {
+            body.get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let (errcode, error) = (field("errcode"), field("error"));
+        return Err(eyre::eyre!(
+            "Matrix {fail_what} failed: status={status} errcode={errcode} error={error}"
+        ));
+    }
+    Ok(body)
+}
+
+fn event_id_of(body: &Value) -> String {
+    body.get("event_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
 /// Query parameters for Matrix Appservice endpoints. The `access_token`
 /// query parameter is a deprecated hs_token fallback (see `validate_hs_token`).
 #[derive(Deserialize)]
@@ -2300,21 +2350,8 @@ async fn send_text_to_room_as(
     text: &str,
     user_id: &str,
 ) -> Result<()> {
-    let txn_id = uuid::Uuid::now_v7().to_string();
-    let path = format!(
-        "/_matrix/client/v3/rooms/{}/send/m.room.message/{}?user_id={}",
-        percent_encode_path(room_id),
-        percent_encode_path(&txn_id),
-        percent_encode_path(user_id),
-    );
-    let url = format!("{}{}", state.homeserver, path);
-    let formatted_body = markdown_to_matrix_html(text);
-    let body = json!({
-        "msgtype": MSGTYPE_TEXT,
-        "body": text,
-        "format": HTML_FORMAT,
-        "formatted_body": formatted_body,
-    });
+    let url = format!("{}{}", state.homeserver, room_send_path(room_id, user_id));
+    let body = text_content(text);
 
     let resp = state
         .http
@@ -2738,45 +2775,26 @@ impl MatrixChannel {
         live: bool,
         metadata: &Value,
     ) -> Result<String> {
-        let txn_id = uuid::Uuid::now_v7().to_string();
-        let effective_sender_user_id = sender_user_id.unwrap_or(&self.bot_user_id);
-        let mut path = format!(
-            "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
-            percent_encode_path(room_id),
-            percent_encode_path(&txn_id),
-        );
-        path.push_str("?user_id=");
-        path.push_str(&percent_encode_path(effective_sender_user_id));
-        let url = self.make_api_url(&path);
+        let sender = sender_user_id.unwrap_or(&self.bot_user_id);
+        let url = self.make_api_url(&room_send_path(room_id, sender));
 
-        let formatted_body = markdown_to_matrix_html(content);
-        let mut body = json!({
-            "msgtype": MSGTYPE_TEXT,
-            "body": content,
-            "format": HTML_FORMAT,
-            "formatted_body": formatted_body,
-        });
+        let mut body = text_content(content);
         if live {
             body[LIVE_MARKER] = json!({});
         }
-        if let Some(app) = metadata.get(CONTENT_APP) {
-            body[CONTENT_APP] = app.clone();
-        }
-        if let Some(actions) = metadata.get(CONTENT_ACTIONS) {
-            body[CONTENT_ACTIONS] = actions.clone();
-        }
-        if let Some(action_response) = metadata.get(CONTENT_ACTION_RESPONSE) {
-            body[CONTENT_ACTION_RESPONSE] = action_response.clone();
-        }
-        // Phase 4 (docs/ROBRIX-PHASE4-APPROVAL-FLOW-ADR.md): human-approval
-        // request envelopes ride the same metadata→content projection as app
-        // cards; Robrix renders Approve/Deny buttons, other clients show the
-        // plain-text fallback body.
-        if let Some(approval_request) = metadata.get(CONTENT_APPROVAL_REQUEST) {
-            body[CONTENT_APPROVAL_REQUEST] = approval_request.clone();
-        }
-        if let Some(approval_response) = metadata.get(CONTENT_APPROVAL_RESPONSE) {
-            body[CONTENT_APPROVAL_RESPONSE] = approval_response.clone();
+        // App cards, actions and (Phase 4, docs/ROBRIX-PHASE4-APPROVAL-FLOW-ADR.md)
+        // human-approval envelopes ride the same metadata→content projection;
+        // Robrix renders them, other clients show the plain-text fallback body.
+        for key in [
+            CONTENT_APP,
+            CONTENT_ACTIONS,
+            CONTENT_ACTION_RESPONSE,
+            CONTENT_APPROVAL_REQUEST,
+            CONTENT_APPROVAL_RESPONSE,
+        ] {
+            if let Some(value) = metadata.get(key) {
+                body[key] = value.clone();
+            }
         }
 
         let resp = self
@@ -2787,34 +2805,7 @@ impl MatrixChannel {
             .send()
             .await
             .wrap_err("failed to send message to Matrix")?;
-
-        let status = resp.status();
-        let resp_body: Value = resp
-            .json()
-            .await
-            .wrap_err("failed to parse Matrix send response")?;
-
-        if !status.is_success() {
-            let errcode = resp_body
-                .get("errcode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let error = resp_body
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            return Err(eyre::eyre!(
-                "Matrix send failed: status={status} errcode={errcode} error={error}"
-            ));
-        }
-
-        let event_id = resp_body
-            .get("event_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        Ok(event_id)
+        Ok(event_id_of(&matrix_json(resp, "send", "send").await?))
     }
 
     /// Upload a file to the Matrix media repository and return the `mxc://` URI.
@@ -2853,27 +2844,7 @@ impl MatrixChannel {
             .send()
             .await
             .wrap_err("failed to upload media to Matrix")?;
-
-        let status = resp.status();
-        let resp_body: Value = resp
-            .json()
-            .await
-            .wrap_err("failed to parse Matrix upload response")?;
-
-        if !status.is_success() {
-            let errcode = resp_body
-                .get("errcode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let error = resp_body
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            return Err(eyre::eyre!(
-                "Matrix media upload failed: status={status} errcode={errcode} error={error}"
-            ));
-        }
-
+        let resp_body = matrix_json(resp, "upload", "media upload").await?;
         let content_uri = resp_body
             .get("content_uri")
             .and_then(|v| v.as_str())
@@ -2895,16 +2866,8 @@ impl MatrixChannel {
         caption: Option<&str>,
         sender_user_id: Option<&str>,
     ) -> Result<String> {
-        let txn_id = uuid::Uuid::now_v7().to_string();
-        let effective_sender = sender_user_id.unwrap_or(&self.bot_user_id);
-        let mut path = format!(
-            "/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
-            percent_encode_path(room_id),
-            percent_encode_path(&txn_id),
-        );
-        path.push_str("?user_id=");
-        path.push_str(&percent_encode_path(effective_sender));
-        let url = self.make_api_url(&path);
+        let sender = sender_user_id.unwrap_or(&self.bot_user_id);
+        let url = self.make_api_url(&room_send_path(room_id, sender));
 
         // Select msgtype by MIME type prefix.
         let msgtype = if content_type.starts_with("image/") {
@@ -2938,34 +2901,7 @@ impl MatrixChannel {
             .send()
             .await
             .wrap_err("failed to send media message to Matrix")?;
-
-        let status = resp.status();
-        let resp_body: Value = resp
-            .json()
-            .await
-            .wrap_err("failed to parse Matrix send response")?;
-
-        if !status.is_success() {
-            let errcode = resp_body
-                .get("errcode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let error = resp_body
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            return Err(eyre::eyre!(
-                "Matrix media send failed: status={status} errcode={errcode} error={error}"
-            ));
-        }
-
-        let event_id = resp_body
-            .get("event_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        Ok(event_id)
+        Ok(event_id_of(&matrix_json(resp, "send", "media send").await?))
     }
 
     /// Send `m.replace`. When `live`, includes MSC4357 marker for streaming.
@@ -2986,13 +2922,7 @@ impl MatrixChannel {
             .map(|(_, sender)| sender.clone())
             .unwrap_or_else(|| self.bot_user_id.clone());
 
-        let txn_id = uuid::Uuid::now_v7().to_string();
-        let url = self.make_api_url(&format!(
-            "/_matrix/client/v3/rooms/{}/send/m.room.message/{}?user_id={}",
-            percent_encode_path(chat_id),
-            percent_encode_path(&txn_id),
-            percent_encode_path(&sender),
-        ));
+        let url = self.make_api_url(&room_send_path(chat_id, &sender));
 
         let formatted_body = markdown_to_matrix_html(new_content);
         let mut body = json!({

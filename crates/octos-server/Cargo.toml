@@ -1,0 +1,146 @@
+[package]
+name = "octos-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Octos server, OUP runtime, autonomy orchestrator, peers, and session actor library"
+
+[dependencies]
+serde_norway = { workspace = true }
+office = { path = "../app-skills/office" }
+# In-process llama.cpp GGUF embedding provider.
+octos-embed-llama = { workspace = true, optional = true }
+octos-core = { workspace = true }
+octos-ui-protocol = { workspace = true }
+octos-runtime-support = { workspace = true }
+octos-diagnostics = { workspace = true, features = ["github"] }
+octos-agent = { workspace = true }
+octos-memory = { workspace = true }
+octos-llm = { workspace = true }
+octos-sandbox = { path = "../octos-sandbox" }
+octos-bus = { workspace = true }
+octos-workflows = { workspace = true }
+octos-store = { workspace = true }
+octos-services = { workspace = true }
+rmcp = { version = "2.1", default-features = false, features = ["client", "auth", "transport-streamable-http-client-reqwest"] }
+oauth2 = "5"
+octos-plugin = { workspace = true }
+async-trait = { workspace = true }
+dirs = { workspace = true }
+dunce = "1"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value", "preserve_order"] }
+colored = { workspace = true }
+chrono = { workspace = true }
+iana-time-zone = { workspace = true }
+tokio = { workspace = true }
+eyre = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true }
+url = { workspace = true }
+sha2 = { workspace = true }
+hmac = "0.12"
+chrono-tz = { workspace = true }
+semver = { workspace = true }
+fs2 = { workspace = true }
+cap-primitives = "4.0.3"
+subtle = { workspace = true, optional = true }
+getrandom = "0.2"
+percent-encoding = "2"
+open = { workspace = true }
+zip = { workspace = true }
+quick-xml = { workspace = true }
+image = { workspace = true }
+regex = { workspace = true }
+tempfile = { workspace = true }
+base64 = { workspace = true }
+toml = { workspace = true }
+flate2 = { workspace = true }
+qrcode = { workspace = true }
+chacha20poly1305 = { workspace = true }
+argon2 = { workspace = true }
+tar = { workspace = true }
+# Optional deps gated by feature flags (api, admin-bot, test-util)
+axum = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+tower-http = { workspace = true, optional = true }
+tokio-util = { version = "0.7", optional = true }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio"], optional = true }
+futures = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+async-imap = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+metrics = { workspace = true }
+rusqlite = { workspace = true }
+metrics-exporter-prometheus = { workspace = true, optional = true }
+lettre = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+sysinfo = { version = "0.34", optional = true }
+octos-fleet.workspace = true
+octos-fleet-worker.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+rustix = { version = "1.1", features = ["fs", "process", "net"] }
+
+[features]
+default = []
+impersonate = ["octos-agent/impersonate"]
+embed-llama = ["dep:octos-embed-llama", "octos-embed-llama/embed-llama"]
+embed-llama-metal = ["embed-llama", "octos-embed-llama/metal"]
+embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda"]
+api = [
+    "dep:axum",
+    "dep:tower-http",
+    "dep:tokio-util",
+    "dep:hyper-util",
+    "dep:futures",
+    "dep:tokio-tungstenite",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:metrics-exporter-prometheus",
+    "dep:lettre",
+    "dep:rand",
+    "dep:sysinfo",
+    "dep:subtle",
+    "dep:async-imap",
+    "dep:tokio-rustls",
+    "octos-bus/api",
+    "octos-bus/feishu",
+    "octos-bus/wecom-bot",
+    "octos-services/api",
+    "matrix",
+]
+transport-test-fixtures = ["api"]
+admin-bot = ["dep:futures", "api"]
+telegram = ["octos-bus/telegram"]
+discord = ["octos-bus/discord"]
+email = ["octos-bus/email"]
+feishu = ["octos-bus/feishu"]
+wecom = ["octos-bus/wecom"]
+matrix = ["octos-bus/matrix"]
+wecom-bot = ["octos-bus/wecom-bot"]
+git = ["octos-agent/git"]
+ast = ["octos-agent/ast"]
+audio_mp3 = ["octos-agent/audio_mp3"]
+# Test helpers exposed to `octos-cli`'s dev-dependencies so kept CI test paths
+# under `octos-cli --lib` execute the real server test bodies without shipping
+# test harnesses in production builds.
+test-util = ["dep:tower", "octos-store/test-util", "octos-services/test-util"]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+octos-core = { workspace = true, features = ["test-tracing"] }
+tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true }
+axum = { workspace = true }
+octos-store = { workspace = true, features = ["test-util"] }
+octos-services = { workspace = true, features = ["test-util"] }
+tokio-tungstenite.workspace = true
+tracing-subscriber = { workspace = true }

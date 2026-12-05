@@ -8,7 +8,7 @@
 //! Inspired by aitk's `RouterClient` pattern, adapted for octos's
 //! `Send + Sync` `LlmProvider` trait.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -54,11 +54,11 @@ pub struct SubProviderMeta {
 /// agent provider. In that mode, it delegates to whichever sub-provider
 /// is set as "active" via `set_active()`.
 pub struct ProviderRouter {
-    providers: RwLock<HashMap<String, Arc<dyn LlmProvider>>>,
+    providers: RwLock<BTreeMap<String, Arc<dyn LlmProvider>>>,
     /// The key of the currently active sub-provider (for direct LlmProvider use).
     active_key: RwLock<Option<String>>,
     /// Metadata about each registered sub-provider (for LLM-visible tool schemas).
-    metadata: RwLock<HashMap<String, SubProviderMeta>>,
+    metadata: RwLock<BTreeMap<String, SubProviderMeta>>,
     /// Cooldown timestamps: model_key → last failure time.
     /// Models in cooldown are skipped by compatible_fallbacks().
     cooldowns: RwLock<HashMap<String, std::time::Instant>>,
@@ -73,9 +73,9 @@ impl ProviderRouter {
     /// Create an empty router.
     pub fn new() -> Self {
         Self {
-            providers: RwLock::new(HashMap::new()),
+            providers: RwLock::new(BTreeMap::new()),
             active_key: RwLock::new(None),
-            metadata: RwLock::new(HashMap::new()),
+            metadata: RwLock::new(BTreeMap::new()),
             cooldowns: RwLock::new(HashMap::new()),
             cooldown_duration: std::time::Duration::from_secs(60),
             qos_scores: RwLock::new(HashMap::new()),
@@ -96,12 +96,30 @@ impl ProviderRouter {
         }
     }
 
-    /// Remove a sub-provider by key.
+    /// Remove a sub-provider by key and clean up associated metadata, cooldown,
+    /// QoS score, and active key state.
     pub fn remove(&self, key: &str) {
-        self.providers
+        let next_active = {
+            let mut providers = self.providers.write().unwrap_or_else(|e| e.into_inner());
+            providers.remove(key);
+            providers.keys().next().cloned()
+        };
+        self.metadata
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
+        self.cooldowns
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        self.qos_scores
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        let mut active = self.active_key.write().unwrap_or_else(|e| e.into_inner());
+        if active.as_deref() == Some(key) {
+            *active = next_active;
+        }
     }
 
     /// Set the active sub-provider key (used when the router is the primary provider).
@@ -172,22 +190,6 @@ impl ProviderRouter {
             .map(|(key, provider)| format!("{}/{}", key, provider.model_id()))
             .collect()
     }
-
-    /// Register a sub-provider with metadata for LLM-visible tool schemas.
-    ///
-    /// Stores the provider and auto-derives cost info from `pricing::model_pricing()`.
-    /// If `default_context_window` is set, sub-agents using this provider get that
-    /// context budget automatically (unless the LLM explicitly overrides it).
-    pub fn register_with_meta(
-        &self,
-        key: &str,
-        provider: Arc<dyn LlmProvider>,
-        description: Option<String>,
-        default_context_window: Option<u32>,
-    ) {
-        self.register_with_full_meta(key, provider, description, default_context_window, None);
-    }
-
     /// Register with all metadata fields, including optional max_output_tokens override.
     pub fn register_with_full_meta(
         &self,
@@ -241,13 +243,73 @@ impl ProviderRouter {
 
     /// Record a provider failure — puts it in cooldown for `cooldown_duration`.
     /// Called by FallbackProvider when a provider errors.
+    ///
+    /// Records cooldown under `key` directly AND, when `key` is a model ID
+    /// rather than a registration alias, any registered alias whose provider
+    /// serves that `model_id`.
     pub fn record_failure(&self, key: &str) {
+        let now = std::time::Instant::now();
+        let matched_keys: Vec<String> = {
+            let providers = self.providers.read().unwrap_or_else(|e| e.into_inner());
+            if providers.contains_key(key) {
+                Vec::new()
+            } else {
+                providers
+                    .iter()
+                    .filter(|(_, provider)| provider.model_id() == key)
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            }
+        };
         let mut cooldowns = self.cooldowns.write().unwrap_or_else(|e| e.into_inner());
-        cooldowns.insert(key.to_string(), std::time::Instant::now());
+        cooldowns.insert(key.to_string(), now);
+        for alias in matched_keys {
+            cooldowns.insert(alias, now);
+        }
         tracing::info!(
             model = key,
             cooldown_secs = self.cooldown_duration.as_secs(),
             "model entered cooldown"
+        );
+    }
+
+    /// Record a failure for a concrete provider instance, cooling down its
+    /// exact registration key(s) in this router.
+    pub fn record_provider_failure(&self, provider: &Arc<dyn LlmProvider>) {
+        let now = std::time::Instant::now();
+        let matched_keys: Vec<String> = {
+            let providers = self.providers.read().unwrap_or_else(|e| e.into_inner());
+            let by_ptr: Vec<String> = providers
+                .iter()
+                .filter(|(_, registered)| Arc::ptr_eq(registered, provider))
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !by_ptr.is_empty() {
+                by_ptr
+            } else {
+                providers
+                    .iter()
+                    .filter(|(_, registered)| {
+                        registered.provider_name() == provider.provider_name()
+                            && registered.model_id() == provider.model_id()
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            }
+        };
+        if matched_keys.is_empty() {
+            self.record_failure(provider.model_id());
+            return;
+        }
+        let mut cooldowns = self.cooldowns.write().unwrap_or_else(|e| e.into_inner());
+        for alias in &matched_keys {
+            cooldowns.insert(alias.clone(), now);
+        }
+        tracing::info!(
+            keys = ?matched_keys,
+            model = provider.model_id(),
+            cooldown_secs = self.cooldown_duration.as_secs(),
+            "provider entered cooldown"
         );
     }
 
@@ -308,8 +370,13 @@ impl ProviderRouter {
             })
             .collect();
 
-        // Sort by score ascending (lower = better, best fallback first)
-        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        // Sort by score ascending (lower = better, best fallback first),
+        // breaking ties deterministically by registration key.
+        candidates.sort_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(b.0))
+        });
 
         candidates
             .into_iter()
@@ -365,6 +432,18 @@ impl LlmProvider for ProviderRouter {
         self.active_provider()
             .map(|p| p.context_window())
             .unwrap_or(128_000)
+    }
+
+    fn max_output_tokens(&self) -> u32 {
+        self.active_provider()
+            .map(|p| p.max_output_tokens())
+            .unwrap_or(4096)
+    }
+
+    fn estimate_request_tokens(&self, messages: &[Message], tools: &[ToolSpec]) -> u32 {
+        self.active_provider()
+            .map(|p| p.estimate_request_tokens(messages, tools))
+            .unwrap_or_else(|_| crate::context::estimate_request_tokens_base(messages, tools))
     }
 
     fn accepts_image_input(&self) -> bool {
@@ -424,5 +503,119 @@ impl LlmProvider for ProviderRouter {
         if let Ok(p) = self.active_provider() {
             p.report_late_failure();
         }
+    }
+
+    fn report_stream_metrics(&self, output_tokens: u32, stream_duration_us: u64) {
+        if let Ok(p) = self.active_provider() {
+            p.report_stream_metrics(output_tokens, stream_duration_us);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fallback::FallbackProvider;
+    use crate::types::{StopReason, TokenUsage};
+
+    struct RouterMock {
+        name: &'static str,
+        model: &'static str,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl LlmProvider for RouterMock {
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolSpec],
+            _config: &ChatConfig,
+        ) -> Result<ChatResponse> {
+            if self.fail {
+                eyre::bail!("API error: 429 - rate limited");
+            }
+            Ok(ChatResponse {
+                content: Some(format!("ok-{}", self.model)),
+                reasoning_content: None,
+                tool_calls: vec![],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+                provider_index: None,
+            })
+        }
+
+        fn model_id(&self) -> &str {
+            self.model
+        }
+
+        fn provider_name(&self) -> &str {
+            self.name
+        }
+
+        fn max_output_tokens(&self) -> u32 {
+            8192
+        }
+    }
+
+    #[tokio::test]
+    async fn t12_fallback_failure_cools_down_router_registration_key() {
+        let router = Arc::new(ProviderRouter::new());
+        let p_fast: Arc<dyn LlmProvider> = Arc::new(RouterMock {
+            name: "openai",
+            model: "gpt-4o-mini",
+            fail: true,
+        });
+        let p_backup: Arc<dyn LlmProvider> = Arc::new(RouterMock {
+            name: "anthropic",
+            model: "claude-sonnet",
+            fail: false,
+        });
+        router.register_with_full_meta("cheap-alias", p_fast.clone(), None, None, None);
+        router.register_with_full_meta("smart-alias", p_backup.clone(), None, None, None);
+
+        let fb = FallbackProvider::new(p_fast, vec![p_backup]).with_router(router.clone());
+        let resp = fb.chat(&[], &[], &ChatConfig::default()).await.unwrap();
+        assert_eq!(resp.content.as_deref(), Some("ok-claude-sonnet"));
+
+        assert!(
+            router.is_cooled_down("cheap-alias"),
+            "FallbackProvider failure must cool down registered key 'cheap-alias'"
+        );
+        let remaining = router.compatible_fallbacks("smart-alias");
+        assert!(
+            remaining.is_empty(),
+            "cooled-down 'cheap-alias' must be excluded from compatible_fallbacks"
+        );
+    }
+
+    #[test]
+    fn t12_router_remove_cleans_metadata_cooldowns_qos_and_active_key() {
+        let router = ProviderRouter::new();
+        let p1: Arc<dyn LlmProvider> = Arc::new(RouterMock {
+            name: "openai",
+            model: "m1",
+            fail: false,
+        });
+        let p2: Arc<dyn LlmProvider> = Arc::new(RouterMock {
+            name: "anthropic",
+            model: "m2",
+            fail: false,
+        });
+        router.register_with_full_meta("alpha", p1, None, None, None);
+        router.register_with_full_meta("beta", p2, None, None, None);
+        router.record_failure("alpha");
+        router.seed_qos_scores(&[("alpha".into(), 1.5)]);
+
+        router.remove("alpha");
+
+        assert!(
+            router
+                .list_models_with_meta()
+                .iter()
+                .all(|m| m.key != "alpha")
+        );
+        assert!(!router.is_cooled_down("alpha"));
+        assert_eq!(router.provider_metadata().model, "m2");
     }
 }

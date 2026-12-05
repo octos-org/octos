@@ -6,7 +6,7 @@ octos 是一个 Rust 工作区（Edition 2024，rust-version 1.85.0），提供�
 
 **工作区成员**（取自 `Cargo.toml`）：
 - **分层核心**（6 个）：`octos-core`（共享类型）→ `octos-memory` + `octos-llm` → `octos-agent`（agent 循环、工具、沙箱、MCP、压缩）→ `octos-cli`（命令、配置、serve/API），外加 `octos-bus`（14 个渠道、会话、合并、cron）与 `octos-diagnostics`（支撑 `octos doctor`）。
-- **agent 周边**（3 个）：`octos-plugin`（插件/技能 SDK）、`octos-swarm`（多 agent 契约创作）、`octos-sandbox`。
+- **agent 周边**（2 个）：`octos-plugin`（插件/技能 SDK）、`octos-sandbox`。
 - **内置技能 crate**（5 个）：`crates/app-skills/` 下每个应用技能都是独立 crate——`deep-search`、`deep-crawl`、`weather`、`smart-home`——再加上 `platform-skills/voice`（ASR/TTS）。
 
 （Web SPA 与终端客户端分别位于独立的 `octos-web` 和 `octoscode` 仓库，通过 UI Protocol 与 `octos serve` 通信。）
@@ -478,10 +478,11 @@ pub struct Episode {
 - `MEMORY.md` — 长期记忆（全量覆写）
 - `YYYY-MM-DD.md` — 每日笔记（带日期头的追加）
 
-**`get_memory_context()`** 构建系统提示注入：
-1. `## Long-term Memory` — 完整的 MEMORY.md
+**`get_injectable_context(max_tokens)`** 按 token 上限构建提示词记忆块：
+1. `## Long-term Memory` — MEMORY.md，必要时截断
 2. `## Recent Activity` — 7 天滚动窗口的每日笔记
 3. `## Today's Notes` — 当天内容
+4. `## Memory Bank` — 实体摘要
 
 ### HybridIndex — BM25 + 向量搜索
 
@@ -867,7 +868,7 @@ pub struct PluginToolDef {
 pub struct PluginLoader;  // stateless, all methods are associated functions
 ```
 
-**`load_into(registry, dirs)`**：
+**`load_into_with_options(registry, dirs, extra_env, options)`**：
 1. 扫描每个目录的子目录
 2. 对每个子目录查找 `manifest.json`
 3. 解析清单，查找可执行文件（先尝试目录名，再尝试 `main`）
@@ -940,38 +941,9 @@ pub enum ProgressEvent {
 }
 ```
 
-#### 实现（3 种）
+#### 实现（2 种）
 
 **SilentReporter** — 空操作，未配置报告器时用作默认值。
-
-**ConsoleReporter** — 带 ANSI 颜色和流式支持的 CLI 输出：
-
-```rust
-pub struct ConsoleReporter {
-    use_colors: bool,
-    verbose: bool,
-    stdout: Mutex<BufWriter<Stdout>>,  // buffered for streaming chunks
-}
-```
-
-| 事件 | 输出 |
-|---|---|
-| Thinking | `\r⟳ Thinking... (iteration N)`（覆写行，黄色） |
-| Response | `◆ first 3 lines...`（青色，清除 Thinking 行） |
-| ToolStarted | `\r⚙ Running tool_name...`（覆写行，黄色） |
-| ToolCompleted | `✓ tool_name (duration)` 绿色 或 `✗ tool_name` 红色；verbose：5 行输出 + `...` |
-| FileModified | `📝 Modified: path`（绿色） |
-| TokenUsage | `Tokens: N in, N out`（仅 verbose，暗色） |
-| TaskCompleted | `✓ Completed N iterations, Xs` 或 `✗ Failed after N iterations` |
-| TaskInterrupted | `⚠ Interrupted after N iterations.`（黄色） |
-| MaxIterationsReached | `⚠ Reached max iterations limit (N).`（黄色） |
-| TokenBudgetExceeded | `⚠ Token budget exceeded (used, limit).`（黄色） |
-| StreamChunk | 写入缓冲 stdout；仅在 `\n` 时 flush（减少系统调用） |
-| StreamDone | Flush + 换行 |
-| CostUpdate | `Tokens: N in / N out \| Cost: $X.XXXX` |
-| TaskStarted | `▶ Task: id`（仅 verbose，暗色） |
-
-**持续时间格式化**：>1s → `{:.1}s`，≤1s → `{N}ms`。
 
 **EventBroadcaster**（feature：`api`，`octos-cli/src/api/events.rs:32`）— 进程级广播器，将进度事件转换为 JSON 并发布到 `tokio::sync::broadcast` 频道。聊天传输层已无任何 SSE 线路；JSON 帧供 harness/admin `/api/events/harness` 端点、swarm 事件发布器以及 UI Protocol v1 WS 桥接消费：
 
@@ -993,21 +965,9 @@ pub struct EventBroadcaster {
 
 订阅者通过 `EventBroadcaster::subscribe() -> broadcast::Receiver<String>` 接收事件。发送错误（无订阅者）静默忽略。
 
-### 执行环境（`exec_env.rs`）
-
-`ExecEnvironment` trait 包含 `exec(cmd, args, env)`、`read_file(path)`、`write_file(path, content)`、`file_exists(path)`、`list_dir(path)`。两种实现：`LocalEnvironment`（tokio::process::Command）和 `DockerEnvironment`（docker exec）。环境变量通过共享的 `BLOCKED_ENV_VARS` 清理。Docker 路径验证防止注入字符（`\0`、`\n`、`\r`、`:`）。Docker 环境变量通过 `--env` 标志转发。
-
-### 提供商工具集（`provider_tools.rs`）
-
-`ToolAdjustment`（prefer、demote、aliases、extras）按 LLM 提供商配置。`ProviderToolsets` 注册表包含 `with_defaults()` 用于 openai/anthropic/google。用于按提供商优化工具展示（例如 OpenAI 偏好 shell/read_file，降低 diff_edit）。
-
 ### 类型化回合（`turn.rs`）
 
 `Turn` 用 `TurnKind`（UserInput、AssistantResponse、ToolResult、SteeringFollowUp、SystemReminder、RetrievedContext）和迭代次数包装 `Message`。`turns_to_messages()` 转换回 `Vec<Message>` 用于 LLM 调用。支持对对话历史的语义分析。
-
-### 事件总线（`event_bus.rs`）
-
-`EventBus` 包含类型化的 `EventSubscriber`，用于 Agent 内部的发布/订阅。解耦事件生产者（工具执行、LLM 调用）与消费者（日志、指标、UI 更新）。
 
 ### 循环检测（`loop_detect.rs`）
 
@@ -1019,11 +979,7 @@ pub struct EventBroadcaster {
 
 ### 引导（`steering.rs`）
 
-`SteeringMessage` 包含 `SteeringSender`/`SteeringReceiver`（mpsc 通道）。允许在对话中途从外部控制 Agent 行为（如注入引导、改变策略）。
-
-### 提示层（`prompt_layer.rs`）
-
-`PromptLayerBuilder` 用于从多个来源组合系统提示（基础提示、人设、用户上下文、记忆、技能）。各层按顺序拼接，可配置分隔符。
+`SteerBuffer`（以 `SharedSteerBuffer` 共享）暂存回合中途到达的用户输入；Agent 循环在每轮迭代开始时按先进先出取出，作为普通用户消息追加。引导不是中断。
 
 ---
 

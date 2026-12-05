@@ -36,14 +36,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use octos_core::Message;
 use octos_core::task_inputs::{
     DeclaredInput, InputForm, InputKind, InputOutcome, InputRecord, InputReport, OmitReason,
     short_digest,
 };
-use octos_core::{Message, SessionScope};
 use octos_llm::context::estimate_tokens;
 use octos_llm::tool_media::IMAGE_TOKEN_ESTIMATE;
 use octos_llm::vision;
+use octos_runtime_support::SessionScope;
 use sha2::{Digest, Sha256};
 
 use crate::policy::FilesystemScope;

@@ -21,7 +21,7 @@
 //! - responses are bound to the originating room and validated against the
 //!   rule's `authorized_approvers` snapshot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Utc};
 use octos_llm::canonical_object_keys;
@@ -128,9 +128,12 @@ impl HumanApprovalRules {
     }
 
     pub(crate) fn matching_rule(&self, tool_name: &str) -> Option<&ApprovalRule> {
-        self.rules
-            .iter()
-            .find(|rule| rule.tools.iter().any(|tool| tool == tool_name))
+        let equivalents = crate::tools::registry::policy_equivalent_tool_names(tool_name);
+        self.rules.iter().find(|rule| {
+            rule.tools
+                .iter()
+                .any(|tool| equivalents.iter().any(|eq| tool == eq))
+        })
     }
 
     pub(crate) fn draft_for_tool_call(
@@ -264,14 +267,37 @@ pub enum ApprovalValidationError {
     DigestMismatch,
 }
 
+const MAX_PENDING_APPROVALS: usize = 1024;
+const MAX_CONSUMED_APPROVALS: usize = 4096;
+
 #[derive(Debug, Default)]
 pub struct PendingApprovalStore {
     pending: HashMap<String, PendingApproval>,
     consumed: HashSet<String>,
+    consumed_order: VecDeque<String>,
 }
 
 impl PendingApprovalStore {
+    /// Remove all pending approvals whose expiry timestamp is at or before `now`.
+    pub fn prune_expired(&mut self, now: DateTime<Utc>) {
+        self.pending.retain(|_, entry| !entry.is_expired(now));
+    }
+
     pub fn insert(&mut self, pending: PendingApproval) {
+        self.prune_expired(Utc::now());
+        while self.pending.len() >= MAX_PENDING_APPROVALS {
+            let oldest = self
+                .pending
+                .iter()
+                .min_by_key(|(_, entry)| entry.request.expires_at)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(key) => {
+                    self.pending.remove(&key);
+                }
+                None => break,
+            }
+        }
         self.pending
             .insert(pending.request.request_id.clone(), pending);
     }
@@ -285,7 +311,16 @@ impl PendingApprovalStore {
     }
 
     pub(crate) fn mark_consumed(&mut self, request_id: &str) {
-        self.consumed.insert(request_id.to_string());
+        if self.consumed.insert(request_id.to_string()) {
+            self.consumed_order.push_back(request_id.to_string());
+            while self.consumed.len() > MAX_CONSUMED_APPROVALS {
+                if let Some(evicted) = self.consumed_order.pop_front() {
+                    self.consumed.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     pub(crate) fn is_consumed(&self, request_id: &str) -> bool {
@@ -428,4 +463,83 @@ fn next_request_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!("req_{}_{}", Utc::now().timestamp_millis(), seq)
+}
+
+#[cfg(test)]
+mod t07_approval_security_tests {
+    use super::*;
+
+    #[test]
+    fn should_match_equivalent_tool_aliases_in_human_approval_rules() {
+        let rules = HumanApprovalRules::new(vec![
+            ApprovalRule {
+                tools: vec!["shell".into()],
+                action: ApprovalRuleAction::AllowOnce,
+                risk_level: ApprovalRiskLevel::Normal,
+                authorized_approvers: vec!["op-1".into()],
+                expires_in_secs: 60,
+                on_timeout: ApprovalTimeoutBehavior::Notify,
+            },
+            ApprovalRule {
+                tools: vec!["spawn".into()],
+                action: ApprovalRuleAction::Deny,
+                risk_level: ApprovalRiskLevel::Critical,
+                authorized_approvers: vec![],
+                expires_in_secs: 60,
+                on_timeout: ApprovalTimeoutBehavior::Notify,
+            },
+        ]);
+
+        assert!(
+            rules.matching_rule("write_stdin").is_some(),
+            "shell approval rule must match write_stdin"
+        );
+        assert!(
+            rules.matching_rule("bash").is_some(),
+            "shell approval rule must match bash"
+        );
+        assert!(
+            rules.matching_rule("exec_command").is_some(),
+            "shell approval rule must match exec_command"
+        );
+        assert!(
+            rules.matching_rule("delegate").is_some(),
+            "spawn approval rule must match delegate"
+        );
+        assert!(
+            rules.matching_rule("spawn_agent").is_some(),
+            "spawn approval rule must match spawn_agent"
+        );
+    }
+
+    #[test]
+    fn should_prune_expired_and_bound_pending_approval_store() {
+        let mut store = PendingApprovalStore::default();
+        let past = Utc::now() - chrono::Duration::seconds(120);
+        for i in 0..1100 {
+            let req = ApprovalRequestEnvelope {
+                request_id: format!("req-exp-{i}"),
+                tool_name: "shell".into(),
+                tool_args_digest: "sha256:abc".into(),
+                title: "Approve shell".into(),
+                summary: "run".into(),
+                risk_level: ApprovalRiskLevel::Normal,
+                authorized_approvers: vec!["op-1".into()],
+                expires_at: past,
+                on_timeout: ApprovalTimeoutBehavior::Notify,
+            };
+            store.insert(PendingApproval {
+                request: req,
+                room_id: "room-1".into(),
+                requester: "user-1".into(),
+                tool_id: format!("call-{i}"),
+                tool_args: serde_json::json!({}),
+            });
+        }
+        assert!(
+            store.pending.len() <= 1024,
+            "PendingApprovalStore must bound pending entries and prune expired ones, got {}",
+            store.pending.len()
+        );
+    }
 }

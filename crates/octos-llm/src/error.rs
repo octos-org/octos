@@ -96,6 +96,46 @@ impl LlmError {
         self
     }
 
+    /// Builder: attach a parsed `Retry-After` delay (seconds) when this error
+    /// represents a rate-limited response.
+    pub fn with_retry_after(mut self, retry_after_secs: Option<u64>) -> Self {
+        if let LlmErrorKind::RateLimited {
+            retry_after_secs: slot,
+        } = &mut self.kind
+        {
+            if retry_after_secs.is_some() {
+                *slot = retry_after_secs;
+            }
+        }
+        self
+    }
+
+    /// Parse an HTTP `Retry-After` header (delta-seconds or RFC 2822 HTTP-date)
+    /// into a non-negative delay in whole seconds.
+    pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+        let raw = headers
+            .get(reqwest::header::RETRY_AFTER)?
+            .to_str()
+            .ok()?
+            .trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(secs) = raw.parse::<u64>() {
+            return Some(secs);
+        }
+        if let Ok(secs_f) = raw.parse::<f64>() {
+            if secs_f.is_finite() && secs_f >= 0.0 {
+                return Some(secs_f.ceil() as u64);
+            }
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+            let delta = dt.with_timezone(&chrono::Utc) - chrono::Utc::now();
+            return Some(delta.num_seconds().max(0) as u64);
+        }
+        None
+    }
+
     pub fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
         self.source = Some(Box::new(source));
         self
@@ -239,8 +279,21 @@ impl LlmError {
             404 => LlmErrorKind::ModelNotFound {
                 model: String::new(),
             },
+            // 413 Payload Too Large (e.g. DeepSeek `payload_too_large_error` or
+            // gateway body-limit exceeded) is a request-size overflow rather
+            // than an unavailable provider; route to ContextOverflow so callers
+            // can compact context or fail over to a larger lane.
+            413 => LlmErrorKind::ContextOverflow {
+                limit: None,
+                used: None,
+            },
             400 => {
-                if body.contains("context_length") || body.contains("max_tokens") {
+                if body_lower.contains("context_length")
+                    || body_lower.contains("max_tokens")
+                    || body_lower.contains("payload_too_large")
+                    || body_lower.contains("request entity too large")
+                    || body_lower.contains("length limit exceeded")
+                {
                     LlmErrorKind::ContextOverflow {
                         limit: None,
                         used: None,
@@ -460,5 +513,78 @@ impl From<StreamError> for LlmError {
             StreamError::Transport { .. } => LlmErrorKind::Network,
         };
         LlmError::new(kind, message).with_source(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t12_parse_retry_after_secs_handles_integer_float_and_http_date() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "12".parse().unwrap());
+        assert_eq!(LlmError::parse_retry_after_secs(&headers), Some(12));
+
+        headers.insert(reqwest::header::RETRY_AFTER, "1.2".parse().unwrap());
+        assert_eq!(LlmError::parse_retry_after_secs(&headers), Some(2));
+
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(15)).to_rfc2822();
+        headers.insert(reqwest::header::RETRY_AFTER, future.parse().unwrap());
+        let parsed = LlmError::parse_retry_after_secs(&headers).unwrap();
+        assert!(
+            (10..=20).contains(&parsed),
+            "unexpected date delta: {parsed}"
+        );
+
+        let err = LlmError::from_status_with_label(429, "rate limited", "openai/gpt-4o")
+            .with_retry_after(Some(9));
+        assert_eq!(
+            err.kind,
+            LlmErrorKind::RateLimited {
+                retry_after_secs: Some(9)
+            }
+        );
+    }
+
+    #[test]
+    fn http_413_and_payload_too_large_classify_as_context_overflow() {
+        let deepseek_413 = LlmError::from_status_with_label(
+            413,
+            r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"payload_too_large_error"}}"#,
+            "deepseek/deepseek-flash",
+        );
+        assert_eq!(
+            deepseek_413.kind,
+            LlmErrorKind::ContextOverflow {
+                limit: None,
+                used: None,
+            }
+        );
+
+        let bare_413 = LlmError::from_status(413, "");
+        assert_eq!(
+            bare_413.kind,
+            LlmErrorKind::ContextOverflow {
+                limit: None,
+                used: None,
+            }
+        );
+
+        let body_400_too_large =
+            LlmError::from_status(400, "Request Entity Too Large: length limit exceeded");
+        assert_eq!(
+            body_400_too_large.kind,
+            LlmErrorKind::ContextOverflow {
+                limit: None,
+                used: None,
+            }
+        );
+
+        let ordinary_400 = LlmError::from_status(400, "invalid parameter: temperature");
+        assert!(matches!(
+            ordinary_400.kind,
+            LlmErrorKind::InvalidRequest { .. }
+        ));
     }
 }

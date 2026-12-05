@@ -141,12 +141,18 @@ fn scrub_secret(mut s: String, secret: Option<&str>) -> String {
 /// so would double-apply on the C path and perturb `octos_last_error`'s
 /// byte-for-byte output.
 pub fn sanitize_error_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len().min(MAX_ERROR_LEN + 16));
-    for (i, word) in input.split_whitespace().enumerate() {
+    // Route through the canonical workspace secret redactor first (PEM keys,
+    // JWTs, URL credentials, query tokens, provider key prefixes) and map its
+    // marker to FFI's `<redacted>` placeholder before applying FFI's generic
+    // long-token backstop and length cap.
+    let canonical = octos_core::secret_redaction::redact_secrets_in_text(input)
+        .replace("[REDACTED]", "<redacted>");
+    let mut out = String::with_capacity(canonical.len().min(MAX_ERROR_LEN + 16));
+    for (i, word) in canonical.split_whitespace().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        if looks_secretish(word) {
+        if looks_long_opaque_token(word) {
             out.push_str("<redacted>");
         } else {
             out.push_str(word);
@@ -163,20 +169,14 @@ pub fn sanitize_error_text(input: &str) -> String {
     out
 }
 
-/// Heuristic: does this token look like an API key / bearer token?
-fn looks_secretish(word: &str) -> bool {
-    const PREFIXES: [&str; 8] = [
-        "sk-", "sk-ant", "AIza", "xoxb-", "xoxp-", "ghp_", "gho_", "pk-",
-    ];
-    // Strip surrounding quotes/punctuation before judging.
+/// Backstop heuristic for generic opaque API/bearer token runs not matched by
+/// named prefix rules in `octos_core::secret_redaction`.
+fn looks_long_opaque_token(word: &str) -> bool {
     let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
     if w.len() < 8 {
         return false;
     }
-    if PREFIXES
-        .iter()
-        .any(|p| w.len() > p.len() + 2 && w.starts_with(p))
-    {
+    if w.starts_with("pk-") && w.len() > 5 {
         return true;
     }
     // Long, token-shaped run containing a digit (base64/hex-ish secrets).
@@ -1160,7 +1160,7 @@ fn to_owned_ptr(s: String) -> Result<*mut c_char, String> {
 /// of dropping it — a panicking `Drop` on the payload could otherwise unwind
 /// past the boundary. The whole body (including `clear_last_error`, the impl
 /// call, error conversion, and `set_last_error`) must run through here, so those
-/// are placed inside the closure at each call site. The best-effort last-error
+/// are placed inside the guarded closure. The best-effort last-error
 /// write is itself firewalled and its payload leaked too.
 fn guard<T>(default: T, ctx: &'static str, body: impl FnOnce() -> T) -> T {
     match catch_unwind(AssertUnwindSafe(body)) {
@@ -1175,6 +1175,16 @@ fn guard<T>(default: T, ctx: &'static str, body: impl FnOnce() -> T) -> T {
             default
         }
     }
+}
+
+fn ffi_ptr<T>(ctx: &'static str, body: impl FnOnce() -> Result<*mut T, String>) -> *mut T {
+    guard(ptr::null_mut(), ctx, || {
+        clear_last_error();
+        body().unwrap_or_else(|msg| {
+            set_last_error(msg);
+            ptr::null_mut()
+        })
+    })
 }
 
 #[cfg(feature = "embed-llama")]
@@ -1317,18 +1327,7 @@ pub fn embedding_model_ensure(data_dir: &Path, download: bool) -> Result<String,
 /// [`octos_runtime_free`].
 #[unsafe(no_mangle)]
 pub extern "C" fn octos_runtime_new(config_json: *const c_char) -> *mut OctosRuntime {
-    // Entire body — clear/set last-error and the build — runs inside the panic
-    // firewall so nothing can unwind across the C ABI.
-    guard(ptr::null_mut(), "octos_runtime_new", || {
-        clear_last_error();
-        match runtime_new_impl(config_json) {
-            Ok(p) => p,
-            Err(msg) => {
-                set_last_error(msg);
-                ptr::null_mut()
-            }
-        }
-    })
+    ffi_ptr("octos_runtime_new", || runtime_new_impl(config_json))
 }
 
 fn runtime_new_impl(config_json: *const c_char) -> Result<*mut OctosRuntime, String> {
@@ -1443,16 +1442,7 @@ fn task_result_json(result: &TaskResult) -> String {
 /// the last error is "no embedder configured".
 #[unsafe(no_mangle)]
 pub extern "C" fn octos_embed(runtime: *mut OctosRuntime, text: *const c_char) -> *mut c_char {
-    guard(ptr::null_mut(), "octos_embed", || {
-        clear_last_error();
-        match embed_entry(runtime, text) {
-            Ok(p) => p,
-            Err(msg) => {
-                set_last_error(msg);
-                ptr::null_mut()
-            }
-        }
-    })
+    ffi_ptr("octos_embed", || embed_entry(runtime, text))
 }
 
 fn embed_entry(runtime: *mut OctosRuntime, text: *const c_char) -> Result<*mut c_char, String> {
@@ -1475,9 +1465,7 @@ fn embed_entry(runtime: *mut OctosRuntime, text: *const c_char) -> Result<*mut c
 #[cfg(feature = "embed-llama")]
 fn embed_serialize(rt: &OctosRuntime, text: &str) -> Result<*mut c_char, String> {
     let vector = rt.embed(text).map_err(|e| e.to_string())?;
-    let serialized = serde_json::to_string(&json!({ "embedding": vector }))
-        .map_err(|e| format!("serialize embedding: {e}"))?;
-    to_owned_ptr(serialized)
+    to_owned_ptr(json!({ "embedding": vector }).to_string())
 }
 
 #[cfg(not(feature = "embed-llama"))]
@@ -1496,20 +1484,12 @@ fn model_ffi(
     ctx: &'static str,
     body: impl FnOnce(&Path) -> Result<String, CoreError>,
 ) -> *mut c_char {
-    guard(ptr::null_mut(), ctx, || {
-        clear_last_error();
+    ffi_ptr(ctx, || {
         // SAFETY: `cstr_to_str` NULL-checks and UTF-8-validates.
-        let result = unsafe { cstr_to_str(data_dir) }
+        unsafe { cstr_to_str(data_dir) }
             .map_err(|e| format!("data_dir: {e}"))
             .and_then(|dir| body(Path::new(dir)).map_err(|e| e.to_string()))
-            .and_then(to_owned_ptr);
-        match result {
-            Ok(p) => p,
-            Err(msg) => {
-                set_last_error(msg);
-                ptr::null_mut()
-            }
-        }
+            .and_then(to_owned_ptr)
     })
 }
 
@@ -1558,20 +1538,12 @@ fn memory_ffi(
     ctx: &'static str,
     body: impl FnOnce(&OctosRuntime) -> Result<String, String>,
 ) -> *mut c_char {
-    guard(ptr::null_mut(), ctx, || {
-        clear_last_error();
+    ffi_ptr(ctx, || {
         // SAFETY: NULL-checked; must be a live handle from `octos_runtime_new`.
-        let result = unsafe { runtime.as_ref() }
+        unsafe { runtime.as_ref() }
             .ok_or_else(|| "runtime pointer is null".to_string())
             .and_then(body)
-            .and_then(to_owned_ptr);
-        match result {
-            Ok(p) => p,
-            Err(msg) => {
-                set_last_error(msg);
-                ptr::null_mut()
-            }
-        }
+            .and_then(to_owned_ptr)
     })
 }
 

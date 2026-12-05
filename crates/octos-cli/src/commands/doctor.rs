@@ -62,14 +62,14 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use eyre::Result;
-use octos_core::ui_protocol::{
-    UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
-    UI_PROTOCOL_KNOWN_FEATURES, UI_PROTOCOL_V1, UiProtocolCapabilities,
-};
 use octos_diagnostics::{
     Check, CheckStatus, InstallMethod, LocatedBinaries, ProductSpec, Reachability, Report,
     UpdatePlan, config_writability_check, data_writability_check, detect, locate, on_path_check,
     protocol_skew_check, reachability, shadow_check, terminal_checks, update_check,
+};
+use octos_ui_protocol::ui_protocol::{
+    UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
+    UI_PROTOCOL_KNOWN_FEATURES, UI_PROTOCOL_V1, UiProtocolCapabilities,
 };
 
 use super::Executable;
@@ -146,7 +146,7 @@ impl Executable for DoctorCommand {
                 "octos",
                 env!("CARGO_PKG_VERSION"),
                 UI_PROTOCOL_V1,
-                octos_core::ui_protocol::UI_PROTOCOL_SCHEMA_VERSION,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_SCHEMA_VERSION,
             );
             println!("{}", serde_json::to_string_pretty(&bundle)?);
         } else {
@@ -238,14 +238,6 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
         &spec,
     ));
     report.push(shadow_check(&located, &method, &spec));
-
-    // --- Embedded web UI bundles --------------------------------------------
-    // What this binary can actually serve at /admin. The
-    // SPAs are embedded from gitignored static/ trees, so a source-clone
-    // build without the scripts/build-*.sh step 503s at every UI route
-    // (#2384) — surface that before the first serve.
-    #[cfg(feature = "api")]
-    report.push(ui_bundles_check());
 
     // --- Installations (every octos + octoscode copy, with versions) --------
     // Parity with `octoscode doctor`'s Installations section: enumerate BOTH
@@ -340,97 +332,34 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
             // a notification legacy clients cannot decode, so the baseline
             // never claims it.
             .filter(|feature| {
-                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1
+                *feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1
             })
             // Full-history retry is acknowledged only when requested, too.
             // Its absence from the no-header baseline is not protocol skew.
             .filter(|feature| {
                 *feature
-                    != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1
+                    != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1
             })
             // Same for the participant field (UPCR-2026-053).
             .filter(|feature| {
                 *feature
-                    != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1
+                    != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1
             })
             // And for `work_mode` replies (UPCR-2026-R6982BEFC).
             .filter(|feature| {
-                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1
+                *feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1
             })
             .filter(|feature| {
-                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1
+                *feature != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1
             })
             // And for the workspace peer message record (UPCR-2026-RF506E103).
             .filter(|feature| {
                 *feature
-                    != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1
+                    != octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1
             }),
     ));
 
     Ok(report)
-}
-
-/// What this binary can serve at the embedded UI routes (#2384): pass with
-/// the available bundles, warn naming the missing ones' build scripts.
-#[cfg(feature = "api")]
-fn ui_bundles_check() -> Check {
-    ui_bundles_check_from(
-        &crate::api::static_files::embedded_ui_bundles(),
-        cfg!(debug_assertions),
-    )
-}
-
-#[cfg(feature = "api")]
-fn ui_bundles_check_from(
-    bundles: &[crate::api::static_files::UiBundleStatus],
-    reads_static_from_disk: bool,
-) -> Check {
-    let missing: Vec<&crate::api::static_files::UiBundleStatus> =
-        bundles.iter().filter(|bundle| !bundle.embedded).collect();
-    if missing.is_empty() {
-        let present: Vec<&str> = bundles
-            .iter()
-            .filter(|bundle| bundle.embedded)
-            .map(|bundle| bundle.label)
-            .collect();
-        return Check::pass(CAT_BINARY, "web UI bundles", present.join(", "))
-            .with_value(embed_mode_value(reads_static_from_disk));
-    }
-    let scripts = missing
-        .iter()
-        .map(|bundle| bundle.build_script)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let rebuild = if reads_static_from_disk {
-        // A debug binary reads `static/` from disk at serve time — the
-        // scripts' output is picked up without recompiling.
-        " (debug build reads static/ from disk; no rebuild needed)"
-    } else {
-        ", then rebuild octos-cli"
-    };
-    Check::warn(
-        CAT_BINARY,
-        "web UI bundles",
-        format!(
-            "not available: {} — those UI routes serve 503",
-            missing
-                .iter()
-                .map(|bundle| bundle.label)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        format!("run {scripts}{rebuild}"),
-    )
-    .with_value(embed_mode_value(reads_static_from_disk))
-}
-
-#[cfg(feature = "api")]
-fn embed_mode_value(reads_static_from_disk: bool) -> &'static str {
-    if reads_static_from_disk {
-        "debug build: static/ read from disk at runtime"
-    } else {
-        "release build: bundles compiled in"
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -445,7 +374,7 @@ fn embed_mode_value(reads_static_from_disk: bool) -> &'static str {
 fn installations_checks(octos: &ProductSpec) -> Vec<Check> {
     let mut checks = vec![
         installs_check("octos", &locate_with_octos_bin(octos)),
-        installs_check("octoscode", &locate(&octoscode_spec())),
+        installs_check("octoscode", &locate(&client_spec("octoscode"))),
     ];
     // The client was renamed octos-tui -> octoscode. Enumerating only the new
     // name would report "none found" to anyone who has not upgraded yet —
@@ -453,35 +382,18 @@ fn installations_checks(octos: &ProductSpec) -> Vec<Check> {
     // things. Look for the old binary too, and surface it ONLY when a copy is
     // actually present so the section does not grow a permanent empty row.
     // Drop this once the rename has settled.
-    let legacy = locate(&octoscode_legacy_spec());
+    let legacy = locate(&client_spec("octos-tui"));
     if !install_rows(&legacy).is_empty() {
         checks.push(installs_check("octos-tui (legacy name)", &legacy));
     }
     checks
 }
 
-/// Minimal spec for LOCATING the octoscode client binary — only `binary_name`
-/// matters for enumeration; the rest are placeholders.
-fn octoscode_spec() -> ProductSpec {
-    ProductSpec::new(
-        "octoscode",
-        "octoscode",
-        "0.0.0",
-        "octos-org/octoscode",
-        "octoscode",
-    )
-}
-
-/// Pre-rename spec, so a not-yet-upgraded `octos-tui` copy is still found.
-/// See the note in [`installations_checks`].
-fn octoscode_legacy_spec() -> ProductSpec {
-    ProductSpec::new(
-        "octos-tui",
-        "octos-tui",
-        "0.0.0",
-        "octos-org/octos-tui",
-        "octos-tui",
-    )
+/// Minimal spec for LOCATING a client binary — only `binary_name` matters
+/// for enumeration; the rest are placeholders. `octos-tui` is the pre-rename
+/// name of `octoscode` (see the note in [`installations_checks`]).
+fn client_spec(name: &str) -> ProductSpec {
+    ProductSpec::new(name, name, "0.0.0", format!("octos-org/{name}"), name)
 }
 
 /// deploy.ps1's default RemoteRoot\bin on Windows hosts. The remote deploy

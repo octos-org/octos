@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Result, WrapErr, bail, ensure, eyre};
-use octos_core::snapshot_shares::{CreateParams, Share, Snapshot, Source};
+use octos_ui_protocol::snapshot_shares::{CreateParams, Share, Snapshot, Source};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
@@ -312,17 +312,6 @@ impl Store {
                     |r| r.get(0),
                 )
                 .optional()?)
-        })
-    }
-
-    pub fn retire_source(&self, owner: &str, session: Option<&str>) -> Result<()> {
-        self.transaction(|tx| {
-            tx.execute(
-                "UPDATE shares SET revoked_at=MIN(expiry, ?), digest=NULL, body=NULL
-                 WHERE revoked_at IS NULL AND owner=? AND (? IS NULL OR session=?)",
-                params![Utc::now().timestamp_millis(), owner, session, session],
-            )?;
-            Ok(())
         })
     }
 }

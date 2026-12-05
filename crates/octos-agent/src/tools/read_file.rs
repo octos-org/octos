@@ -266,11 +266,9 @@ impl ReadFileTool {
         // so the hook is in place before M8.3 wires real allow lists. Today
         // `ToolPermissions::default()` returns allow-all.
         if !ctx.permissions.is_tool_allowed(self.name()) {
-            return Ok(ToolResult {
-                output: "read_file is not permitted in this context".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "read_file is not permitted in this context",
+            ));
         }
 
         // #1767: fold `limit` into an effective end_line up front so every
@@ -280,11 +278,7 @@ impl ReadFileTool {
             match resolve_line_range(input.start_line, input.end_line, input.limit) {
                 Ok(range) => range,
                 Err(message) => {
-                    return Ok(ToolResult {
-                        output: message,
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(message));
                 }
             };
 
@@ -324,11 +318,7 @@ impl ReadFileTool {
                 None
             };
             if let Some(message) = message {
-                return Ok(ToolResult {
-                    output: message,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(message));
             }
         }
 
@@ -345,11 +335,7 @@ impl ReadFileTool {
             Some(scope) => match super::resolve_path_for_session_scope_read(scope, &input.path) {
                 Ok(p) => p,
                 Err(reason) => {
-                    return Ok(ToolResult {
-                        output: format!("{reason}: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!("{reason}: {}", input.path)));
                 }
             },
             None => match super::resolve_path_with_scope(
@@ -359,30 +345,21 @@ impl ReadFileTool {
             ) {
                 Ok(p) => p,
                 Err(_) => {
-                    return Ok(ToolResult {
-                        output: format!("Path outside working directory: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Path outside working directory: {}",
+                        input.path
+                    )));
                 }
             },
         };
 
         let confined_root = if self.confined_reads {
             let Some(scope) = ctx.session_scope.as_ref() else {
-                return Ok(ToolResult {
-                    output: "workspace scope unavailable".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail("workspace scope unavailable"));
             };
             if scope.workspace() != self.base_dir.as_path() || !path.starts_with(scope.workspace())
             {
-                return Ok(ToolResult {
-                    output: "path outside workspace".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail("path outside workspace"));
             }
             Some(scope.workspace())
         } else {
@@ -399,18 +376,14 @@ impl ReadFileTool {
             .to_ascii_lowercase();
         if octos_llm::vision::is_image(&path.to_string_lossy()) || extension == "bmp" {
             if self.confined_reads {
-                return Ok(ToolResult {
-                    output: "image reads are unavailable in this confined workspace".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "image reads are unavailable in this confined workspace",
+                ));
             }
             if input.byte_offset.is_some() || input.byte_limit.is_some() {
-                return Ok(ToolResult {
-                    output: "Image reads attach the whole image; byte paging applies only to text files.".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "Image reads attach the whole image; byte paging applies only to text files.",
+                ));
             }
             let ancestor_stop = if let Some(scope) = ctx.session_scope.as_ref() {
                 // Shared/granted paths were authorized by the resolver above.
@@ -438,15 +411,11 @@ impl ReadFileTool {
         } else {
             match tokio::fs::metadata(&path).await {
                 Ok(meta) if meta.len() > MAX_FILE_BYTES => {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "File too large ({} bytes, max {}). Use start_line/end_line on smaller files.",
-                            meta.len(),
-                            MAX_FILE_BYTES
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "File too large ({} bytes, max {}). Use start_line/end_line on smaller files.",
+                        meta.len(),
+                        MAX_FILE_BYTES
+                    )));
                 }
                 Ok(meta) => (meta.modified().ok(), meta.len() as usize),
                 Err(_) => (None, 0),
@@ -469,11 +438,10 @@ impl ReadFileTool {
         {
             if let Some(entry) = cache.get(&path, mtime) {
                 if cache_matches_request(&entry, requested_range) {
-                    return Ok(ToolResult {
-                        output: format_file_unchanged_stub(&path, entry.view_range),
-                        success: true,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::ok(format_file_unchanged_stub(
+                        &path,
+                        entry.view_range,
+                    )));
                 }
             }
         }
@@ -497,13 +465,9 @@ impl ReadFileTool {
             };
             let total = content.len();
             if requested_offset >= total {
-                return Ok(ToolResult {
-                    output: format!(
-                        "byte_offset {requested_offset} is beyond the end of file ({total} bytes)"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "byte_offset {requested_offset} is beyond the end of file ({total} bytes)"
+                )));
             }
             // Snap the start BACK to a UTF-8 boundary (re-serving at most 3
             // bytes; never leaving a gap), the end back likewise, and
@@ -556,11 +520,7 @@ impl ReadFileTool {
                 tainted,
                 read_meta.transformed,
             );
-            return Ok(ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(output));
         }
 
         // #2131 part 4: budget-aware reads. An UNBOUNDED read of a file larger
@@ -573,18 +533,14 @@ impl ReadFileTool {
         if start_line.is_none() && end_line.is_none() && !window_armed {
             let budget = octos_core::tool_output_limit("read_file");
             if file_size > budget {
-                return Ok(ToolResult {
-                    output: format!(
-                        "{} is {} bytes — larger than the ~{}-byte tool-output budget, so an \
+                return Ok(ToolResult::fail(format!(
+                    "{} is {} bytes — larger than the ~{}-byte tool-output budget, so an \
                          unbounded read would be truncated and then evicted from context \
                          (forcing a re-read). Read a bounded range instead: pass start_line and \
                          end_line (e.g. start_line: 1, end_line: 200), or grep for the part you \
                          need first.",
-                        input.path, file_size, budget
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                    input.path, file_size, budget
+                )));
             }
         }
 
@@ -602,39 +558,16 @@ impl ReadFileTool {
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
 
-        // Observe-only (#read-paging probe): record what a FORCED window would
-        // have done here. Forcing pages is not a token win — if the model
-        // consumes the whole file anyway, more calls cost more, because each
-        // re-sends the conversation prefix. It wins only when models stop after
-        // page one, and that rate is the number this records. Nothing below
-        // changes; the read returns exactly what it always did.
-        if super::read_paging_probe::enabled() {
-            let bounded = start_line.is_some() || end_line.is_some();
-            let max_line_bytes = lines.iter().map(|line| line.len()).max().unwrap_or(0);
-            super::read_paging_probe::record_read(
-                &path.to_string_lossy(),
-                bounded,
-                start_line,
-                total_lines,
-                content.len(),
-                max_line_bytes,
-            );
-        }
-
         // Apply line range
         let start = start_line.unwrap_or(1).saturating_sub(1);
         let end = end_line.unwrap_or(total_lines).min(total_lines);
 
         if start >= total_lines {
-            return Ok(ToolResult {
-                output: format!(
-                    "Start line {} is beyond file length ({} lines)",
-                    start + 1,
-                    total_lines
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Start line {} is beyond file length ({} lines)",
+                start + 1,
+                total_lines
+            )));
         }
 
         // Reject an inverted range (start_line > end_line). Slicing
@@ -643,15 +576,11 @@ impl ReadFileTool {
         // taking its in-process sub-agents down with it (mini5 soak). Return a
         // clear, recoverable error instead of slicing.
         if start >= end {
-            return Ok(ToolResult {
-                output: format!(
-                    "Invalid line range: start_line {} is past end_line {}",
-                    start + 1,
-                    end
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Invalid line range: start_line {} is past end_line {}",
+                start + 1,
+                end
+            )));
         }
 
         // Format with line numbers
@@ -707,11 +636,7 @@ impl ReadFileTool {
                     // debug_assert). The advice interpolates no unbounded
                     // caller input, so it is already short; the clamp is the
                     // enforced guarantee.
-                    return Ok(ToolResult {
-                        output: clamp_armed_return(advice),
-                        success: true,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::ok(clamp_armed_return(advice)));
                 }
                 clamp = Some(WindowClamp::Bytes);
                 included_end = start + idx;
@@ -908,11 +833,7 @@ impl ReadFileTool {
             );
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 

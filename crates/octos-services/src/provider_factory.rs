@@ -21,6 +21,54 @@ pub fn create_provider_with_api_type(
     base_url: Option<String>,
     api_type: Option<&str>,
 ) -> Result<Arc<dyn LlmProvider>> {
+    let provider = build_provider(name, config, model, base_url, api_type)?;
+    if let Some((profile, dir)) = config.spend_profile.clone() {
+        let db = octos_store::usage_ledger::PersistentUsageLedger::open_sync(dir)?;
+        let priced = provider.api_style() == Some(octos_llm::ApiStyle::OpenAiChatCompletions)
+            && config
+                .spend_limits
+                .as_ref()
+                .and_then(|limits| limits.model_pricing.get(provider.model_id()))
+                .and_then(|price| price.rates())
+                .is_some();
+        return Ok(Arc::new(
+            octos_llm::middleware::MiddlewareStack::new(provider).with_profile_billing(
+                move |origin, text_only| {
+                    if let Some((id, _)) = &origin {
+                        eyre::ensure!(
+                            id == &profile,
+                            "Model provider belongs to another spend profile"
+                        );
+                    }
+                    db.unmetered_model_call(
+                        &profile,
+                        origin.as_ref().map(|(_, session)| session.as_str()),
+                        priced && text_only,
+                    )
+                    .map(|call| call.map(|start| Box::new(start) as _))
+                },
+            ),
+        ));
+    }
+    if config
+        .spend_limits
+        .as_ref()
+        .is_some_and(|limits| limits.capped())
+    {
+        return Ok(Arc::new(
+            octos_llm::middleware::MiddlewareStack::new(provider).require_turn_billing(),
+        ));
+    }
+    Ok(provider)
+}
+
+fn build_provider(
+    name: &str,
+    config: &Config,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_type: Option<&str>,
+) -> Result<Arc<dyn LlmProvider>> {
     if name == "custom" {
         return create_custom_provider(config, model, base_url, api_type);
     }
@@ -81,6 +129,40 @@ pub fn create_provider_with_api_type(
             provider = provider.with_http_timeout(t, c);
         }
         return Ok(Arc::new(provider));
+    }
+
+    // If api_type is "oasp", speak OASP/1.0-draft over WebSocket or UDS.
+    if api_type == Some("oasp") {
+        let m = model
+            .or_else(|| entry.default_model().map(str::to_string))
+            .unwrap_or_else(|| "default".to_string());
+        let url = base_url
+            .or_else(|| entry.default_base_url.map(str::to_string))
+            .unwrap_or_else(|| "http://127.0.0.1:8000/v1".to_string());
+        let probe_key = api_key.clone();
+        let mut provider = octos_llm::oasp::OaspProvider::from_url(&url, api_key, m)?
+            .with_provider_label(entry.name);
+        if let Some(t) = llm_timeout_secs {
+            provider = provider.with_rpc_timeout(std::time::Duration::from_secs(t));
+        }
+        let http_origin = provider.endpoint().http_origin();
+        let arc: Arc<dyn LlmProvider> = Arc::new(provider);
+        if let Some(origin) = http_origin {
+            let timeout = match (llm_timeout_secs, llm_connect_timeout_secs) {
+                (None, None) => None,
+                (t, c) => Some((
+                    t.unwrap_or(octos_llm::DEFAULT_LLM_TIMEOUT_SECS),
+                    c.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
+                )),
+            };
+            return Ok(octos_llm::LocalContextProbe::new(
+                arc,
+                &format!("{origin}/v1"),
+                probe_key,
+                timeout,
+            ));
+        }
+        return Ok(arc);
     }
 
     // If api_type is "responses" or "responses_ws", use OpenAI Responses API directly.
@@ -190,8 +272,33 @@ fn create_custom_provider(
             api_type == Some("responses_ws"),
             (llm_timeout_secs, llm_connect_timeout_secs),
         )),
+        "oasp" => {
+            let mut provider =
+                octos_llm::oasp::OaspProvider::from_url(&base_url, Some(key.clone()), model)?
+                    .with_provider_label("custom");
+            let http_timeout = llm_timeout_secs.map(|t| {
+                (
+                    t,
+                    llm_connect_timeout_secs.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
+                )
+            });
+            if let Some((t, _)) = http_timeout {
+                provider = provider.with_rpc_timeout(std::time::Duration::from_secs(t));
+            }
+            let http_origin = provider.endpoint().http_origin();
+            let arc: Arc<dyn LlmProvider> = Arc::new(provider);
+            if let Some(origin) = http_origin {
+                return Ok(octos_llm::LocalContextProbe::new(
+                    arc,
+                    &format!("{origin}/v1"),
+                    Some(key),
+                    http_timeout,
+                ));
+            }
+            Ok(arc)
+        }
         other => Err(eyre::eyre!(
-            "unsupported custom api_type '{other}'; use openai, anthropic, responses, or responses_ws"
+            "unsupported custom api_type '{other}'; use openai, anthropic, responses, responses_ws, or oasp"
         )),
     }
 }

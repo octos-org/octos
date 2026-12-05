@@ -54,9 +54,6 @@ mod serve_sigterm {
             // would at best sample a short-lived process instead of the stable
             // long-running child the #2086 orphan bug is about.
             .env("DEEPSEEK_API_KEY", "sigterm-e2e-dummy")
-            // Bearer token for the SSE endpoint the third test subscribes to.
-            // Harmless to the other scenarios (they never authenticate).
-            .env("OCTOS_AUTH_TOKEN", "sigterm-e2e-token")
             .env("OCTOS_HOME", data_dir)
             .env("RUST_LOG", "info")
             .env("OCTOS_NO_MODEL_DOWNLOAD", "1");
@@ -102,7 +99,7 @@ mod serve_sigterm {
             std::fs::write(
                 data_dir.join("profiles").join(format!("{profile_id}.json")),
                 format!(
-                    r#"{{"id":"{profile_id}","name":"sigterm probe {i}","enabled":true,"config":{{"llm":{{"primary":{{"family_id":"deepseek","model_id":"deepseek-chat"}}}},"plugins":{{"require_signed":true}}}},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}"#
+                    r#"{{"id":"{profile_id}","name":"sigterm probe {i}","enabled":true,"config":{{"llm":{{"primary":{{"family_id":"deepseek","model_id":"deepseek-chat"}}}},"env_vars":{{"DEEPSEEK_API_KEY":"sigterm-e2e-dummy"}},"plugins":{{"require_signed":true}}}},"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}}"#
                 ),
             )
             .unwrap();

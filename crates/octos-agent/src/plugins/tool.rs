@@ -11,8 +11,8 @@ use eyre::Result;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use octos_core::{PathClassification, SessionScope};
 use octos_llm::vertex_auth::TokenSource;
+use octos_runtime_support::{PathClassification, SessionScope};
 
 use crate::harness_errors::HarnessError;
 use crate::harness_events::{
@@ -1504,7 +1504,7 @@ fn lexically_within(root: &std::path::Path, candidate: &std::path::Path) -> bool
 /// Order:
 ///
 /// 1. Try the shared
-///    [`octos_core::file_handle::resolve_tool_path`] resolver — the same
+///    [`octos_runtime_support::file_handle::resolve_tool_path`] resolver — the same
 ///    table that powers the file tools. This handles `up/...` /
 ///    `pf/...` handles (with both 3-segment and LLM-truncated
 ///    2-segment forms), and absolute paths inside the upload tmpdir.
@@ -1526,7 +1526,7 @@ fn resolve_plugin_input_path(
     raw_path: &str,
     work_dir: &std::path::Path,
 ) -> Result<String, eyre::Report> {
-    use octos_core::file_handle::ToolPathScope;
+    use octos_runtime_support::file_handle::ToolPathScope;
     // Codex round-3 BLOCKER fix (PR #1186 review): FAIL CLOSED on raw
     // `..` (`ParentDir`) components. The previous revision returned
     // `raw_path.to_string()` unchanged for unsafe inputs, but the
@@ -1564,14 +1564,16 @@ fn resolve_plugin_input_path(
     let stripped = strip_redundant_skill_output_prefix(raw_path, work_dir);
     if let Some(ref stripped_path) = stripped {
         if let Ok(resolved) =
-            octos_core::file_handle::resolve_tool_path(work_dir, None, stripped_path)
+            octos_runtime_support::file_handle::resolve_tool_path(work_dir, None, stripped_path)
         {
             if matches!(resolved.scope, ToolPathScope::Workspace) && resolved.absolute.exists() {
                 return Ok(resolved.absolute.to_string_lossy().into_owned());
             }
         }
     }
-    if let Ok(resolved) = octos_core::file_handle::resolve_tool_path(work_dir, None, raw_path) {
+    if let Ok(resolved) =
+        octos_runtime_support::file_handle::resolve_tool_path(work_dir, None, raw_path)
+    {
         let accept = match resolved.scope {
             // Upload / profile scopes go through `canonicalize_under`,
             // so existence is already guaranteed.
@@ -2314,15 +2316,11 @@ impl Tool for PluginTool {
                 risk = ?self.tool_def.risk,
                 "plugin tool requires approval but approval_policy is never — denied"
             );
-            return Ok(ToolResult {
-                output: format!(
-                    "Plugin tool '{}' requires approval (manifest risk={:?}) but approval_policy is never: denied without prompting.",
-                    self.tool_def.name,
-                    self.tool_def.risk.as_deref().unwrap_or("unspecified")
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Plugin tool '{}' requires approval (manifest risk={:?}) but approval_policy is never: denied without prompting.",
+                self.tool_def.name,
+                self.tool_def.risk.as_deref().unwrap_or("unspecified")
+            )));
         } else if risk_gate.requires_approval() {
             let requester = TOOL_APPROVAL_CTX.try_with(Clone::clone).ok();
             let Some(requester) = requester else {
@@ -2332,15 +2330,11 @@ impl Tool for PluginTool {
                     risk = ?self.tool_def.risk,
                     "plugin tool requires approval but no interactive approval bridge is in scope — denied"
                 );
-                return Ok(ToolResult {
-                    output: format!(
-                        "Plugin tool '{}' requires approval (manifest risk={:?}) and was denied: no interactive approval bridge available.",
-                        self.tool_def.name,
-                        self.tool_def.risk.as_deref().unwrap_or("unspecified")
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Plugin tool '{}' requires approval (manifest risk={:?}) and was denied: no interactive approval bridge available.",
+                    self.tool_def.name,
+                    self.tool_def.risk.as_deref().unwrap_or("unspecified")
+                )));
             };
 
             let tool_id = TOOL_CTX
@@ -2397,14 +2391,10 @@ impl Tool for PluginTool {
                     tool = %self.tool_def.name,
                     "plugin tool denied by interactive approval"
                 );
-                return Ok(ToolResult {
-                    output: format!(
-                        "Plugin tool '{}' denied by user approval.",
-                        self.tool_def.name
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Plugin tool '{}' denied by user approval.",
+                    self.tool_def.name
+                )));
             }
         }
 
@@ -2537,23 +2527,6 @@ impl Tool for PluginTool {
             cmd.env("GOOGLE_CLOUD_PROJECT", project_id);
         }
 
-        // Evidence ownership belongs to this execution loop. A profile/plugin
-        // environment cannot impersonate another conversation or native worker.
-        cmd.env_remove("OCTOS_CONTINUATION_OWNER");
-        if self
-            .tool_def
-            .env
-            .iter()
-            .any(|name| name == "OCTOS_CONTINUATION_OWNER")
-        {
-            if let Some(owner) = ctx
-                .as_ref()
-                .and_then(|ctx| ctx.continuation_owner.as_deref())
-            {
-                cmd.env("OCTOS_CONTINUATION_OWNER", owner);
-            }
-        }
-
         if let Some(sink) = ctx
             .as_ref()
             .and_then(|ctx| ctx.harness_event_sink.as_deref())
@@ -2633,11 +2606,7 @@ impl Tool for PluginTool {
                     error = %message,
                     "plugin arg rewrite rejected unsafe path; refusing to spawn"
                 );
-                return Ok(ToolResult {
-                    output: message,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(message));
             }
         };
 
@@ -2766,14 +2735,19 @@ impl Tool for PluginTool {
         let stderr_ctx = ctx.clone();
         let plugin_name_for_reader = self.plugin_name.clone();
         let stderr_task = tokio::spawn(async move {
-            // R-23: retained stderr is capped (progress lines are still
-            // dispatched live regardless); the cap only bounds what is kept
-            // for error reporting.
+            // R-23: retained stderr is capped AND each single line read is
+            // bounded to `MAX_PLUGIN_STDERR_LINE_BYTES` so a newline-free
+            // stderr flood cannot exhaust memory before hitting `\n`.
             let mut collected = String::new();
             let mut truncated = false;
             if let Some(stderr) = stderr_handle {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some((line, line_truncated))) =
+                    read_bounded_stderr_line(&mut reader, MAX_PLUGIN_STDERR_LINE_BYTES).await
+                {
+                    if line_truncated {
+                        truncated = true;
+                    }
                     Self::dispatch_stderr_line(
                         &plugin_name_for_reader,
                         &tool_name,
@@ -3005,11 +2979,9 @@ impl Tool for PluginTool {
                         error = %reason,
                         "rejecting spawn_only result: malformed named_outputs"
                     );
-                    return Ok(ToolResult {
-                        output: format!("plugin emitted malformed named_outputs: {reason}"),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "plugin emitted malformed named_outputs: {reason}"
+                    )));
                 }
             };
 
@@ -3120,4 +3092,84 @@ fn plugin_model_media(
         }
     }
     Ok((media, aliases))
+}
+
+/// Hard per-line memory ceiling for plugin stderr reads so a newline-free
+/// flood cannot exhaust RAM before hitting `\n`.
+const MAX_PLUGIN_STDERR_LINE_BYTES: usize = 64 * 1024;
+
+/// Read one `\n`-delimited line from `reader`, retaining at most `max_bytes`
+/// and draining any remaining bytes up to `\n` or EOF.
+async fn read_bounded_stderr_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut saw_any = false;
+    let mut truncated = false;
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let (take, found_newline) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        let payload_len = if found_newline { take - 1 } else { take };
+        if buf.len() < max_bytes {
+            let room = max_bytes - buf.len();
+            let copy_len = payload_len.min(room);
+            buf.extend_from_slice(&chunk[..copy_len]);
+            if payload_len > room {
+                truncated = true;
+            }
+        } else if payload_len > 0 {
+            truncated = true;
+        }
+        reader.consume(take);
+        if found_newline {
+            break;
+        }
+    }
+
+    if !saw_any {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some((
+        String::from_utf8_lossy(&buf).into_owned(),
+        truncated,
+    )))
+}
+
+#[cfg(test)]
+mod t13_plugin_stderr_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn t13_read_bounded_stderr_line_caps_newline_free_flood() {
+        let huge = vec![b'x'; MAX_PLUGIN_STDERR_LINE_BYTES * 4];
+        let mut reader = BufReader::new(std::io::Cursor::new(huge));
+        let (line, truncated) = read_bounded_stderr_line(&mut reader, MAX_PLUGIN_STDERR_LINE_BYTES)
+            .await
+            .unwrap()
+            .expect("should read one capped line");
+        assert!(truncated, "oversized line must report truncation");
+        assert_eq!(line.len(), MAX_PLUGIN_STDERR_LINE_BYTES);
+        assert!(
+            read_bounded_stderr_line(&mut reader, MAX_PLUGIN_STDERR_LINE_BYTES)
+                .await
+                .unwrap()
+                .is_none(),
+            "remainder of oversized line must be drained to EOF"
+        );
+    }
 }

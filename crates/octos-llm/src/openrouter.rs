@@ -1,5 +1,6 @@
 //! OpenRouter provider implementation (OpenAI-compatible API).
 
+use crate::discovery::{DiscoveryProtocol, ModelOutputDiscovery, OutputProbe};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use futures::StreamExt;
@@ -10,7 +11,6 @@ use serde::{Deserialize, Serialize};
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::cache_manifest::{PromptCacheInputManifest, without_cache_markers};
 use crate::vision;
 
 use crate::config::ChatConfig;
@@ -20,6 +20,7 @@ use crate::types::{ChatResponse, ChatStream, ProviderMetadata, StopReason, Token
 
 /// OpenRouter provider (routes to many LLM providers).
 pub struct OpenRouterProvider {
+    output_probe: OutputProbe,
     client: Client,
     /// Separate client for streaming requests, built without a total request
     /// timeout so a healthy long generation is never cut off mid-stream. See
@@ -34,6 +35,7 @@ impl OpenRouterProvider {
     /// Create a new OpenRouter provider.
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
+            output_probe: Default::default(),
             client: crate::provider::build_http_client(
                 crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
                 crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
@@ -56,6 +58,7 @@ impl OpenRouterProvider {
 
     /// Set a custom base URL.
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.output_probe = Default::default();
         self.base_url = base_url.into();
         self
     }
@@ -82,75 +85,16 @@ impl OpenRouterProvider {
             crate::provider::ApiStyle::OpenRouterChatCompletions,
         )
     }
+}
 
-    fn prompt_cache_input_manifest_from_value(
-        &self,
-        request: &serde_json::Value,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let normalized = without_cache_markers(request.clone());
-        let mut stable = Vec::new();
-        let mut conversation = Vec::new();
-        if let Some(messages) = normalized
-            .get("messages")
-            .and_then(serde_json::Value::as_array)
-        {
-            for (index, message) in messages.iter().enumerate() {
-                let role = message
-                    .get("role")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                let segment = (format!("message:{index}:{role}"), message.clone());
-                if role == "system" || role == "developer" {
-                    stable.push(segment);
-                } else {
-                    conversation.push(segment);
-                }
-            }
-        }
-        if let Some(tools) = normalized
-            .get("tools")
-            .and_then(serde_json::Value::as_array)
-        {
-            stable.extend(
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tool)| (format!("tool:{index}"), tool.clone())),
-            );
-        }
-        PromptCacheInputManifest::from_normalized_segments(
-            self.provider_name(),
-            self.model.clone(),
-            config
-                .prompt_cache_context
-                .as_ref()
-                .map(|context| context.epoch_id.as_str()),
-            stable,
-            conversation,
-        )
-    }
-
-    fn prompt_cache_input_manifest(
-        &self,
-        request: &ApiRequest<'_>,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let request = serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({}));
-        self.prompt_cache_input_manifest_from_value(&request, config)
-    }
-
-    fn trace_prompt_cache_input_value(&self, request: &serde_json::Value, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest_from_value(request, config)
-                .trace();
-        }
-    }
-
-    fn trace_prompt_cache_input(&self, request: &ApiRequest<'_>, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest(request, config).trace();
-        }
+impl ModelOutputDiscovery for OpenRouterProvider {
+    fn output_endpoint(&self) -> Option<(&OutputProbe, DiscoveryProtocol, &str, &str)> {
+        Some((
+            &self.output_probe,
+            DiscoveryProtocol::OpenAICompatible,
+            &self.base_url,
+            self.api_key.expose_secret(),
+        ))
     }
 }
 
@@ -162,6 +106,7 @@ impl LlmProvider for OpenRouterProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
+        let config = &self.output_config(config, messages, tools).await;
         let scope_root = config.media_scope_root.as_deref();
         let api_messages: Vec<ApiMessage> = messages
             .iter()
@@ -189,12 +134,11 @@ impl LlmProvider for OpenRouterProvider {
         let request = ApiRequest {
             model: &self.model,
             messages: api_messages,
-            max_tokens: config.max_tokens,
+            max_tokens: self.request_output_tokens(config, messages, tools),
             temperature: config.temperature,
             tool_choice: config.tool_choice.openai_chat_wire(api_tools.is_some()),
             tools: api_tools,
         };
-        self.trace_prompt_cache_input(&request, config);
 
         let response = self
             .client
@@ -220,6 +164,7 @@ impl LlmProvider for OpenRouterProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let body = response.text().await.unwrap_or_default();
             let body = crate::provider::truncate_error_body(&body);
             // Route through LlmError so the harness classifier can pick the
@@ -229,6 +174,7 @@ impl LlmProvider for OpenRouterProvider {
                 &body,
                 format!("{}/{}", self.provider_name(), self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::OpenRouterChatCompletions)
             .into());
         }
@@ -246,6 +192,7 @@ impl LlmProvider for OpenRouterProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
+        let config = &self.output_config(config, messages, tools).await;
         let scope_root = config.media_scope_root.as_deref();
         let api_messages: Vec<ApiMessage> = messages
             .iter()
@@ -273,7 +220,7 @@ impl LlmProvider for OpenRouterProvider {
         let request = ApiRequest {
             model: &self.model,
             messages: api_messages,
-            max_tokens: config.max_tokens,
+            max_tokens: self.request_output_tokens(config, messages, tools),
             temperature: config.temperature,
             tool_choice: config.tool_choice.openai_chat_wire(api_tools.is_some()),
             tools: api_tools,
@@ -292,7 +239,6 @@ impl LlmProvider for OpenRouterProvider {
             "stream_options".into(),
             serde_json::json!({"include_usage": true}),
         );
-        self.trace_prompt_cache_input_value(&body, config);
 
         // Stream client: no total timeout, so a long healthy generation is not
         // cut off. Stalls are bounded by the client's per-read timeout and the
@@ -321,6 +267,7 @@ impl LlmProvider for OpenRouterProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let text = response.text().await.unwrap_or_default();
             let body = crate::provider::truncate_error_body(&text);
             return Err(crate::error::LlmError::from_status_with_label(
@@ -328,6 +275,7 @@ impl LlmProvider for OpenRouterProvider {
                 &body,
                 format!("{}/{}", self.provider_name(), self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::OpenRouterChatCompletions)
             .into());
         }
@@ -337,6 +285,14 @@ impl LlmProvider for OpenRouterProvider {
             sse_stream.flat_map(|event| futures::stream::iter(parse_openai_sse_events(&event)));
 
         Ok(Box::pin(event_stream))
+    }
+
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.output_probe.cached()
+    }
+
+    async fn ensure_ready(&self) {
+        self.probe_output_limits_once().await;
     }
 
     fn model_id(&self) -> &str {

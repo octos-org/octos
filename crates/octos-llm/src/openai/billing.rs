@@ -13,12 +13,54 @@ use crate::{ChatStream, StreamEvent};
 
 #[async_trait]
 pub trait OpenAiBilling: Send + Sync {
+    fn origin(&self) -> Option<(&str, &str)> {
+        None
+    }
+
     /// Commit a fresh reservation before returning. The body is the final wire JSON.
     /// The implementation must pause here if it cannot price or admit the request.
     async fn reserve(&self, endpoint: &Url, body: &[u8]) -> Result<String>;
 
     /// Settle from the route's definitive usage. Missing billing fields must retain the hold.
     async fn settle(&self, attempt: &str, usage: &Value) -> Result<()>;
+}
+
+tokio::task_local! { static TURN_BILLING: Billing; }
+
+pub async fn with_turn_billing<T>(
+    accounting: Option<Arc<dyn OpenAiBilling>>,
+    connect_timeout_secs: u64,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    match accounting {
+        Some(a) => {
+            TURN_BILLING
+                .scope(Billing::new(a, connect_timeout_secs), future)
+                .await
+        }
+        None => future.await,
+    }
+}
+
+tokio::task_local! { static UNMETERED: (); }
+
+pub(crate) async fn without_turn_billing<T>(future: impl std::future::Future<Output = T>) -> T {
+    UNMETERED.scope((), future).await
+}
+
+pub(crate) fn billing_origin() -> Option<(String, String)> {
+    TURN_BILLING
+        .try_with(|b| {
+            b.accounting
+                .origin()
+                .map(|(p, s)| (p.to_owned(), s.to_owned()))
+        })
+        .ok()
+        .flatten()
+}
+
+pub fn has_turn_billing() -> bool {
+    UNMETERED.try_with(|_| ()).is_err() && TURN_BILLING.try_with(|_| ()).is_ok()
 }
 
 impl OpenAIProvider {
@@ -35,7 +77,8 @@ impl OpenAIProvider {
         builder: reqwest::RequestBuilder,
         streaming: bool,
     ) -> Result<(reqwest::Response, Option<Attempt>)> {
-        if let Some(billing) = &self.billing {
+        let scoped = has_turn_billing().then(|| TURN_BILLING.with(Clone::clone));
+        if let Some(billing) = scoped.as_ref().or(self.billing.as_ref()) {
             let (response, attempt) = billing.send(builder).await?;
             return Ok((response, Some(attempt)));
         }
@@ -84,14 +127,16 @@ impl OpenAIProvider {
 #[derive(Clone)]
 pub(super) struct Billing {
     accounting: Arc<dyn OpenAiBilling>,
-    client: Client,
+    client: Arc<std::sync::OnceLock<Client>>,
+    connect_timeout_secs: u64,
 }
 
 impl Billing {
     pub(super) fn new(accounting: Arc<dyn OpenAiBilling>, connect_timeout_secs: u64) -> Self {
         Self {
             accounting,
-            client: Self::client(connect_timeout_secs),
+            client: Arc::default(),
+            connect_timeout_secs,
         }
     }
 
@@ -108,7 +153,8 @@ impl Billing {
     }
 
     pub(super) fn set_connect_timeout(&mut self, seconds: u64) {
-        self.client = Self::client(seconds);
+        self.connect_timeout_secs = seconds;
+        self.client = Arc::default();
     }
 
     pub(super) async fn send(&self, builder: RequestBuilder) -> Result<(Response, Attempt)> {
@@ -118,7 +164,10 @@ impl Billing {
             .and_then(reqwest::Body::as_bytes)
             .ok_or_else(|| eyre!("model request has no JSON body"))?;
         let id = self.accounting.reserve(request.url(), body).await?;
-        let response = self.client.execute(request).await?;
+        let client = self
+            .client
+            .get_or_init(|| Self::client(self.connect_timeout_secs));
+        let response = client.execute(request).await?;
         Ok((
             response,
             Attempt {
@@ -167,7 +216,7 @@ impl Attempt {
                 return Some((futures::stream::iter(vec![terminal]), None));
             }
             let mut parsed =
-                parse_openai_sse_with_usage(&event, finish.is_some().then_some(&mut usage));
+                parse_openai_sse_with_usage(&event, Some((&mut usage, finish.is_some())));
             if parsed.iter().any(|e| matches!(e, StreamEvent::Error(_))) {
                 return Some((futures::stream::iter(parsed), None));
             }

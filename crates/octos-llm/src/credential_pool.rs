@@ -65,12 +65,21 @@ const CURSOR_TABLE: TableDefinition<&str, u64> = TableDefinition::new("credentia
 /// The opaque `secret` is kept as a `String` so integrations can store any
 /// shape they want (API key, bearer token, composite cookie, etc). The pool
 /// never inspects the secret — it only round-robins / cools down by `id`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Credential {
     /// Stable identifier for this credential within its pool.
     pub id: String,
     /// The opaque secret to hand to the provider (e.g. API key).
     pub secret: String,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("id", &self.id)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl Credential {
@@ -79,6 +88,23 @@ impl Credential {
             id: id.into(),
             secret: secret.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod t12_credential_debug_tests {
+    use super::*;
+
+    #[test]
+    fn t12_credential_debug_never_leaks_secret() {
+        let cred = Credential::new("prod-key-1", "sk-super-secret-value-987654321");
+        let dbg = format!("{cred:?}");
+        assert!(dbg.contains("prod-key-1"));
+        assert!(
+            !dbg.contains("sk-super-secret-value-987654321"),
+            "Credential Debug leaked secret: {dbg}"
+        );
+        assert!(dbg.contains("REDACTED"));
     }
 }
 
@@ -430,11 +456,6 @@ impl PersistentCredentialPoolOptions {
         self.event_sink = sink;
         self
     }
-
-    pub fn with_refresher(mut self, refresher: Arc<dyn OAuthRefresher>) -> Self {
-        self.refresher = refresher;
-        self
-    }
 }
 
 /// Default cooldown (60s) applied when a 429 has no `reset_at`.
@@ -444,35 +465,6 @@ pub const DEFAULT_COOLDOWN_US: u64 = 60 * 1_000_000;
 /// Callers that root their data directory in `~/.octos/` should join this
 /// constant onto that path to match the spec-documented location.
 pub const DEFAULT_CREDENTIAL_POOL_DB_FILENAME: &str = "credential_pool.redb";
-
-/// Resolve the default credential pool db path at `<home>/.octos/credential_pool.redb`.
-/// Returns `None` when the home directory cannot be detected.
-pub fn default_credential_pool_path() -> Option<std::path::PathBuf> {
-    let mut home = dirs_home()?;
-    home.push(".octos");
-    home.push(DEFAULT_CREDENTIAL_POOL_DB_FILENAME);
-    Some(home)
-}
-
-fn dirs_home() -> Option<std::path::PathBuf> {
-    // Avoid a hard dependency on the `dirs` crate at this layer; the CLI
-    // passes the resolved path in explicitly. We still check the env vars
-    // for parity with dirs's lookup so tests + unit callers can override.
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return Some(std::path::PathBuf::from(home));
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(home) = std::env::var("USERPROFILE") {
-            if !home.is_empty() {
-                return Some(std::path::PathBuf::from(home));
-            }
-        }
-    }
-    None
-}
 
 /// redb-backed implementation of [`CredentialPool`].
 ///
@@ -843,42 +835,6 @@ impl PersistentCredentialPool {
                 best.map(|(idx, _, _)| inner.credentials[idx].id.clone())
             }
         }
-    }
-
-    /// Explicitly replace one corrupted credential row with fresh state.
-    pub async fn repair_credential_state(&self, credential_id: &str) -> Result<()> {
-        self.repair_credential_state_with_persist(credential_id, Self::persist_state)
-    }
-
-    fn repair_credential_state_with_persist<F>(&self, credential_id: &str, persist: F) -> Result<()>
-    where
-        F: FnOnce(&PoolInner, &CredentialState) -> Result<()>,
-    {
-        let mut inner = self.lock();
-        if !inner.credentials.iter().any(|c| c.id == credential_id) {
-            bail!(
-                "credential `{credential_id}` not in pool `{}` (operation=repair)",
-                self.name
-            );
-        }
-        if !inner.corrupt_state.contains(credential_id) {
-            bail!(
-                "credential `{credential_id}` state is not corrupt (operation=repair); refusing to reset healthy state"
-            );
-        }
-        let fresh = CredentialState::new(credential_id);
-        persist(&inner, &fresh).wrap_err_with(|| {
-            format!("credential `{credential_id}` state repair failed (operation=repair)")
-        })?;
-        inner.state.insert(credential_id.to_string(), fresh);
-        inner.corrupt_state.remove(credential_id);
-        info!(
-            pool = %self.name,
-            credential_id,
-            operation = "repair",
-            "corrupt credential state explicitly repaired"
-        );
-        Ok(())
     }
 }
 

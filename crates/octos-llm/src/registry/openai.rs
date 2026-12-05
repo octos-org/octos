@@ -40,8 +40,11 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
         })?;
 
     // Auto-detect: use Responses API for capable models when talking to OpenAI directly
-    // (no custom base_url set, which would indicate a compatible provider).
-    let is_openai_direct = p.base_url.is_none();
+    // (no custom base_url set, or base_url explicitly set to the official OpenAI endpoint).
+    let is_openai_direct = p
+        .base_url
+        .as_deref()
+        .is_none_or(|url| Some(url.trim_end_matches('/')) == ENTRY.default_base_url);
     if is_openai_direct && is_responses_capable(&model) {
         let mut provider =
             OpenAIResponsesProvider::new(&key, &model).with_response_continuation(true);

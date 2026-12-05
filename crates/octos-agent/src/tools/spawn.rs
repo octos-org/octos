@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use metrics::counter;
-use octos_core::{AgentId, InboundMessage, SessionScope, Task, TaskContext, TaskKind, TaskResult};
+use octos_core::{AgentId, InboundMessage, Task, TaskContext, TaskKind, TaskResult};
 use octos_llm::{ContextWindowOverride, LlmProvider, ProviderRouter};
 use octos_memory::EpisodeStore;
+use octos_runtime_support::SessionScope;
 use serde::Deserialize;
 use tracing::{info, warn};
 
@@ -159,7 +160,7 @@ impl Drop for WorkerWorktreeGuard {
 fn prune_worker_worktree(repo_root: &Path, worktree: &WorkerWorktree) {
     // `--force` clears the untracked `.octos/worker-worktree.json` status
     // marker; the checkout is otherwise fresh.
-    match octos_core::agent_repo_git::agent_repo_git(repo_root)
+    match octos_runtime_support::agent_repo_git::agent_repo_git(repo_root)
         .args(["worktree", "remove", "--force"])
         .arg(&worktree.path)
         .output()
@@ -186,7 +187,7 @@ fn prune_worker_worktree(repo_root: &Path, worktree: &WorkerWorktree) {
             // worktree whose checkout is not on disk yet — the normal state
             // mid-`git worktree add` — so a refused spawn could destroy a
             // concurrently-created fleet checkout or peer fence in the same repo.
-            octos_core::clear_worktree_admin_entry(repo_root, &worktree.path);
+            octos_runtime_support::clear_worktree_admin_entry(repo_root, &worktree.path);
         }
         Err(error) => {
             warn!(
@@ -196,7 +197,7 @@ fn prune_worker_worktree(repo_root: &Path, worktree: &WorkerWorktree) {
             );
         }
     }
-    match octos_core::agent_repo_git::agent_repo_git(repo_root)
+    match octos_runtime_support::agent_repo_git::agent_repo_git(repo_root)
         .args(["branch", "-D"])
         .arg(&worktree.branch)
         .output()
@@ -242,7 +243,7 @@ fn validate_worker_worktree_slug(slug: &str) -> Result<(), String> {
 }
 
 fn git_stdout(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = octos_core::agent_repo_git::agent_repo_git(repo)
+    let output = octos_runtime_support::agent_repo_git::agent_repo_git(repo)
         .args(args)
         .output()
         .wrap_err_with(|| format!("failed to run git {}", args.join(" ")))?;
@@ -257,7 +258,7 @@ fn git_stdout(repo: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_ref_exists(repo: &Path, refname: &str) -> Result<bool> {
-    let status = octos_core::agent_repo_git::agent_repo_git(repo)
+    let status = octos_runtime_support::agent_repo_git::agent_repo_git(repo)
         .args(["show-ref", "--verify", "--quiet", refname])
         .status()
         .wrap_err("failed to run git show-ref")?;
@@ -290,7 +291,7 @@ fn git_ref_exists(repo: &Path, refname: &str) -> Result<bool> {
 /// message covers "not a git repository" as the actionable remedy, and a truly
 /// missing git surfaces its own error on the subsequent `git worktree add`.
 fn is_inside_git_work_tree(dir: &Path) -> bool {
-    octos_core::agent_repo_git::agent_repo_git(dir)
+    octos_runtime_support::agent_repo_git::agent_repo_git(dir)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
         .map(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
@@ -419,7 +420,7 @@ fn allocate_worker_worktree(
         // session-scope checks above already ran against the un-simplified
         // path, so containment guarantees are unaffected.
         let git_path = dunce::simplified(&path).to_path_buf();
-        let output = octos_core::agent_repo_git::agent_repo_git(&repo_root)
+        let output = octos_runtime_support::agent_repo_git::agent_repo_git(&repo_root)
             .args(["worktree", "add", "-b"])
             .arg(&branch)
             .arg(&git_path)
@@ -526,7 +527,7 @@ pub struct BackgroundResultPayload {
     pub task_id: Option<String>,
     /// Originating `tool_call_id` (the spawn_only tool invocation that
     /// produced this background task). Surfaced on the wire as
-    /// [`octos_core::ui_protocol::TurnSpawnCompleteEvent::tool_call_id`]
+    /// [`octos_ui_protocol::ui_protocol::TurnSpawnCompleteEvent::tool_call_id`]
     /// so the client can flip the in-flight chip from spinner to
     /// checkmark directly off the envelope, without a race against a
     /// `task/updated` watcher that builds `task_id → tool_call_id`
@@ -539,7 +540,7 @@ pub struct BackgroundResultPayload {
     /// [`crate::task_supervisor::BackgroundTask::originating_client_message_id`]
     /// and that the M8.9 recovery path threads onto its synthetic turn.
     /// Surfaces on the wire as
-    /// [`octos_core::ui_protocol::TurnSpawnCompleteEvent::response_to_client_message_id`]
+    /// [`octos_ui_protocol::ui_protocol::TurnSpawnCompleteEvent::response_to_client_message_id`]
     /// so the SPA reducer can anchor the new assistant bubble to the
     /// parent user prompt instead of falling back to thread-map heuristics
     /// (the bundle's `subSpawnComplete` handler bails when that lookup
@@ -1593,16 +1594,6 @@ impl SpawnTool {
         self
     }
 
-    /// Set an authoritative native-child iteration policy. Zero requires
-    /// unlimited iterations even when a model supplies a finite request;
-    /// a positive value is a ceiling the model cannot raise or disable.
-    /// Overrides the construction-time `OCTOS_SPAWN_MAX_ITERATIONS` setting.
-    /// Token/cost budgets, cancellation, tool policies and permissions are unchanged.
-    pub fn with_host_max_iterations(mut self, limit: u32) -> Self {
-        self.host_max_iterations = Ok(Some(limit));
-        self
-    }
-
     fn effective_worker_config(&self, requested: Option<u32>) -> Result<AgentConfig> {
         let host_limit = self
             .host_max_iterations
@@ -1635,9 +1626,7 @@ impl SpawnTool {
     }
 
     /// #714: wire a pre-dispatch policy gate for the `agent_mcp` spawn
-    /// branch. Mirrors
-    /// [`octos_swarm::SwarmBuilder::with_dispatch_policy`] so both
-    /// dispatch surfaces fail closed on the same shape of gates
+    /// branch, failing closed on the shared gates
     /// ([`ToolPolicy`], env denylist / allowlist, approval,
     /// `require_sandboxed`). Session permissions apply independently.
     pub fn with_dispatch_policy(mut self, policy: crate::dispatch_policy::DispatchPolicy) -> Self {
@@ -2667,11 +2656,9 @@ impl Tool for SpawnTool {
             .as_ref()
             .is_some_and(|c| c.cancel.is_cancelled())
         {
-            return Ok(ToolResult {
-                output: "native continuation cancelled before admission".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "native continuation cancelled before admission",
+            ));
         }
         // Guard C (issue #607): refuse deeply-nested spawn calls before
         // we touch any shared resource (worker counters, supervisor
@@ -2689,13 +2676,9 @@ impl Tool for SpawnTool {
                 "cap" => MAX_SPAWN_DEPTH.to_string()
             )
             .increment(1);
-            return Ok(ToolResult {
-                output: format!(
-                    "Status: FAILED\nspawn depth limit ({MAX_SPAWN_DEPTH}) exceeded; refusing further nesting"
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Status: FAILED\nspawn depth limit ({MAX_SPAWN_DEPTH}) exceeded; refusing further nesting"
+            )));
         }
 
         // #1690: surface the serde detail AND the schema so the model can
@@ -2725,11 +2708,9 @@ impl Tool for SpawnTool {
         let effective_worker_config = match self.effective_worker_config(input.max_iterations) {
             Ok(config) => config,
             Err(error) => {
-                return Ok(ToolResult {
-                    output: format!("spawn configuration error: {error}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "spawn configuration error: {error}"
+                )));
             }
         };
         // Bug A (reviewer-role preflight): capture whether the CALLER named the
@@ -2843,11 +2824,9 @@ impl Tool for SpawnTool {
             Err(error) => return Ok(error.result()),
         };
         if is_agent_mcp && input.isolation == WorkerIsolation::Worktree {
-            return Ok(ToolResult {
-                output: "Status: FAILED\nworktree isolation is currently supported only for builtin subagents".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Status: FAILED\nworktree isolation is currently supported only for builtin subagents",
+            ));
         }
         // `deliverable` already gives the child a dedicated, scanned output
         // directory. Combined with worktree isolation the child's session scope
@@ -2855,11 +2834,9 @@ impl Tool for SpawnTool {
         // so the scope would reject the very writes we want to collect. Reject
         // the combination rather than silently drop the deliverable.
         if input.deliverable.is_some() && input.isolation == WorkerIsolation::Worktree {
-            return Ok(ToolResult {
-                output: "Status: FAILED\n`deliverable` collection is not supported with worktree isolation; it already provides an isolated output directory".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Status: FAILED\n`deliverable` collection is not supported with worktree isolation; it already provides an isolated output directory",
+            ));
         }
 
         info!(
@@ -2936,11 +2913,7 @@ impl Tool for SpawnTool {
                         outcome = denial.last_dispatch_outcome,
                         reason = denial.reason,
                     );
-                    return Ok(ToolResult {
-                        output: message,
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(message));
                 }
             };
 
@@ -2985,11 +2958,7 @@ impl Tool for SpawnTool {
                                 reason = %breach,
                                 "rejecting MCP sub-agent dispatch before spawn"
                             );
-                            return Ok(ToolResult {
-                                output: message,
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(message));
                         }
                     }
                 } else {
@@ -3302,11 +3271,9 @@ impl Tool for SpawnTool {
                 WorkerIsolation::Shared => (None, ctx.session_scope.clone()),
                 WorkerIsolation::Worktree => {
                     if !workspace_write {
-                        return Ok(ToolResult {
-                        output: "Status: FAILED\nworktree isolation is unavailable in a read-only workspace; use shared isolation for a review-only worker".to_string(),
-                        success: false,
-                        ..Default::default()
-                    });
+                        return Ok(ToolResult::fail(
+                            "Status: FAILED\nworktree isolation is unavailable in a read-only workspace; use shared isolation for a review-only worker",
+                        ));
                     }
                     match allocate_worker_worktree(
                         &self.working_dir,
@@ -3315,13 +3282,9 @@ impl Tool for SpawnTool {
                     ) {
                         Ok((guard, scope)) => (Some(guard), scope),
                         Err(error) => {
-                            return Ok(ToolResult {
-                                output: format!(
-                                    "Status: FAILED\nfailed to allocate worker git worktree: {error}"
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(format!(
+                                "Status: FAILED\nfailed to allocate worker git worktree: {error}"
+                            )));
                         }
                     }
                 }
@@ -3352,11 +3315,7 @@ impl Tool for SpawnTool {
                     let out = match self.deliverable_output_dir(&worker_id, workspace_write) {
                         Ok(out) => out,
                         Err(error) => {
-                            return Ok(ToolResult {
-                                output: format!("Status: FAILED\n{error}"),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(format!("Status: FAILED\n{error}")));
                         }
                     };
                     // worker_id ("subagent-N") can repeat across turns, so start
@@ -3365,13 +3324,9 @@ impl Tool for SpawnTool {
                     // baseline because it is meant to be fresh).
                     let _ = std::fs::remove_dir_all(&out);
                     if let Err(error) = seed_deliverable_contract(&out, glob) {
-                        return Ok(ToolResult {
-                            output: format!(
-                                "Status: FAILED\nfailed to seed deliverable output dir: {error}"
-                            ),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(format!(
+                            "Status: FAILED\nfailed to seed deliverable output dir: {error}"
+                        )));
                     }
                     out
                 }
@@ -3660,7 +3615,7 @@ impl Tool for SpawnTool {
                 Ok(r) => {
                     // Review A F-004: run declared completion-phase validators
                     // against the child's artifacts before surfacing success.
-                    // Matches `enforce_spawn_task_contract`'s gating for
+                    // Matches the workspace contract's gating for
                     // spawn-only tools and closes the "vacuous pass" hole in
                     // `contract_failure_summary` (which only reads the ledger).
                     let mut output = r.output;
@@ -3725,11 +3680,7 @@ impl Tool for SpawnTool {
                         ..Default::default()
                     }
                 }
-                Err(e) => ToolResult {
-                    output: format!("Subagent failed: {e}"),
-                    success: false,
-                    ..Default::default()
-                },
+                Err(e) => ToolResult::fail(format!("Subagent failed: {e}")),
             };
             if let Some(worktree) = worker_worktree.as_ref() {
                 worktree.mark_status(if tool_result.success {
@@ -3759,11 +3710,9 @@ impl Tool for SpawnTool {
                 .as_ref()
                 .is_some_and(|c| c.cancel.is_cancelled())
             {
-                return Ok(ToolResult {
-                    output: "native continuation cancelled before registration".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "native continuation cancelled before registration",
+                ));
             }
             let tracked_task_id = match self
                 .task_supervisor
@@ -3789,13 +3738,9 @@ impl Tool for SpawnTool {
                     } else {
                         "[TASK REGISTRATION FAILED]"
                     };
-                    return Ok(ToolResult {
-                        output: format!(
-                            "{prefix} Cannot spawn background subagent '{label}': {error}. No worker was started; do not retry immediately."
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "{prefix} Cannot spawn background subagent '{label}': {error}. No worker was started; do not retry immediately."
+                    )));
                 }
             };
             if let (Some(continuation), Some(supervisor), Some(task_id)) =

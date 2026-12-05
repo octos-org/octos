@@ -3,7 +3,7 @@
 use super::*;
 use crate::commands::oup_text::AssistantTextProjection;
 
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ApprovalDecision, ApprovalRespondParams, PayloadV2, TurnInterruptParams, UiCommand,
     UiNotification, UserQuestionRespondParams,
 };
@@ -235,7 +235,10 @@ impl ChatCommand {
         } else {
             bootstrap(options).await?
         };
-        let runtime = &state.profiles[&profile_id];
+        let runtime = state
+            .profiles
+            .get(&profile_id)
+            .ok_or_else(|| eyre::eyre!("profile runtime '{profile_id}' not registered"))?;
         let model = runtime.primary_model_id.clone();
         let tool_config = runtime.tool_config.clone();
         if !self.json {
@@ -258,7 +261,7 @@ impl ChatCommand {
         };
         let change_mode = self.sandbox.is_some() || self.dangerously_bypass_approvals_and_sandbox;
         let update = (change_mode || self.ask_for_approval.is_some()).then(|| {
-            use octos_core::ui_protocol::{
+            use octos_ui_protocol::ui_protocol::{
                 PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileUpdate,
             };
             let mode = match permissions.permission_profile {

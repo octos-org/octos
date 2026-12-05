@@ -278,7 +278,7 @@ pub struct SnapshotManager {
     /// warn once per manager, not once per snapshot.
     gitlink_warned: AtomicBool,
     /// Folders snapshots leave out (see [`Self::with_hidden_folders`]).
-    hidden: Option<octos_core::HiddenFolders>,
+    hidden: Option<octos_runtime_support::HiddenFolders>,
 }
 
 impl SnapshotManager {
@@ -352,7 +352,7 @@ impl SnapshotManager {
     /// Leave the folders of `hidden` that lie in the workspace out of every
     /// snapshot and restore, as they are at the time, so neither reads or
     /// rewrites them (UPCR-2026-R1EFC56A3: another chat's).
-    pub fn with_hidden_folders(mut self, hidden: octos_core::HiddenFolders) -> Self {
+    pub fn with_hidden_folders(mut self, hidden: octos_runtime_support::HiddenFolders) -> Self {
         self.hidden = Some(hidden);
         self
     }

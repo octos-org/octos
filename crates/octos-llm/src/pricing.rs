@@ -251,35 +251,6 @@ impl ModelPricing {
         (input_tokens as f64 / 1_000_000.0) * self.input_per_million
             + (output_tokens as f64 / 1_000_000.0) * self.output_per_million
     }
-
-    /// Cache-aware cost at ANTHROPIC's multipliers (0.1x read / 1.25x write)
-    /// under the crate-wide DISJOINT accounting contract: `input_tokens`
-    /// excludes cached tokens. Degenerates to [`Self::cost`] when both cache
-    /// counts are zero.
-    ///
-    /// Token-count normalization is handled at every provider's parse
-    /// boundary (see `TokenUsage`), but the MULTIPLIERS here are Anthropic's
-    /// alone — call sites pricing arbitrary providers must use
-    /// [`Self::cost_with_cache_for_provider`] instead (#2194 review).
-    pub fn cost_with_cache(
-        &self,
-        input_tokens: u32,
-        output_tokens: u32,
-        cache_read_tokens: u32,
-        cache_write_tokens: u32,
-    ) -> f64 {
-        self.cost_with_cache_rates(
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-            CacheRates {
-                read_multiplier: CACHE_READ_INPUT_MULTIPLIER,
-                write_multiplier: CACHE_WRITE_INPUT_MULTIPLIER,
-            },
-        )
-    }
-
     /// Cache-aware cost at the rate card of the slot that actually served the
     /// response ([`cache_rates`], keyed on its provider label + model). This
     /// is the entry point runtime pricing should use: `TokenUsage` counts are
@@ -491,10 +462,15 @@ pub fn model_pricing(model_id: &str) -> Option<ModelPricing> {
         });
     }
 
-    // Kimi / Moonshot — NOTE: kimi-k3 MUST be checked before the generic
-    // kimi-k2/moonshot branch: the full provider key ("moonshot/kimi-k3")
-    // contains both substrings. K3 official rates: $3.00/M input (cache
-    // miss) / $15.00/M output.
+    // Kimi / Moonshot — NOTE: kimi-k3.1 MUST be checked before kimi-k3, and
+    // both before the generic kimi-k2/moonshot branch: the full provider key
+    // ("moonshot/kimi-k3.1-pro") contains all three substrings.
+    if m.contains("kimi-k3.1") {
+        return Some(ModelPricing {
+            input_per_million: 2.00,
+            output_per_million: 10.0,
+        });
+    }
     if m.contains("kimi-k3") {
         return Some(ModelPricing {
             input_per_million: 3.00,
@@ -515,6 +491,12 @@ pub fn model_pricing(model_id: &str) -> Option<ModelPricing> {
     }
 
     // MiniMax
+    if m.contains("minimax-m4") {
+        return Some(ModelPricing {
+            input_per_million: 0.80,
+            output_per_million: 3.10,
+        });
+    }
     if m.contains("minimax-m1") || m.contains("minimax-m2") {
         return Some(ModelPricing {
             input_per_million: 0.50,

@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use crate::discovery::{DiscoveryProtocol, ModelOutputDiscovery, OutputProbe};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use futures::StreamExt;
@@ -16,9 +17,7 @@ use serde::Deserialize;
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::cache_manifest::{
-    PromptCacheInputManifest, prompt_cache_features_enabled, without_cache_markers,
-};
+use crate::cache_manifest::prompt_cache_features_enabled;
 use crate::config::ChatConfig;
 use crate::provider::{LlmProvider, endpoint_label_from_base_url};
 use crate::types::ProviderMetadata;
@@ -31,6 +30,7 @@ use websocket::{ResponsesWsClient, WsEventRx, extract_ws_error, is_ws_base_url};
 
 /// OpenAI provider using the Responses API (HTTP SSE or persistent WebSocket).
 pub struct OpenAIResponsesProvider {
+    output_probe: OutputProbe,
     client: Client,
     /// Separate client for streaming requests, built without a total request
     /// timeout so a healthy long generation is never cut off mid-stream. See
@@ -57,6 +57,7 @@ pub struct OpenAIResponsesProvider {
 impl OpenAIResponsesProvider {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
+            output_probe: Default::default(),
             client: crate::provider::build_http_client(
                 crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
                 crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
@@ -77,6 +78,7 @@ impl OpenAIResponsesProvider {
     }
 
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.output_probe = Default::default();
         let base_url = base_url.into();
         let use_ws = self.ws_client.is_some() || is_ws_base_url(&base_url);
         self.base_url = base_url;
@@ -204,7 +206,7 @@ impl OpenAIResponsesProvider {
             "input": input,
         });
 
-        if let Some(max) = config.max_tokens {
+        if let Some(max) = self.request_output_tokens(config, messages, tools) {
             body["max_output_tokens"] = max.into();
         }
         if config.cache_retention == crate::CacheRetention::None {
@@ -269,11 +271,17 @@ impl OpenAIResponsesProvider {
             let api_tools: Vec<serde_json::Value> = tools
                 .iter()
                 .map(|t| {
+                    // OpenAI `/v1/responses` defaults `strict: true` when omitted,
+                    // which forces models (including gpt-6*) to emit every optional
+                    // property with empty/null placeholders and breaks mutually-exclusive
+                    // schemas like `discover_tools` (`name` vs `query`) and `read_file`
+                    // (`path` vs `files`).
                     serde_json::json!({
                         "type": "function",
                         "name": &t.name,
                         "description": &t.description,
                         "parameters": &t.input_schema,
+                        "strict": false,
                     })
                 })
                 .collect();
@@ -300,62 +308,6 @@ impl OpenAIResponsesProvider {
         }
 
         body
-    }
-
-    fn prompt_cache_input_manifest(
-        &self,
-        request: &serde_json::Value,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let normalized = without_cache_markers(request.clone());
-        let mut stable = Vec::new();
-        let mut conversation = Vec::new();
-        if let Some(input) = normalized
-            .get("input")
-            .and_then(serde_json::Value::as_array)
-        {
-            for (index, item) in input.iter().enumerate() {
-                let kind = item
-                    .get("role")
-                    .or_else(|| item.get("type"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                let segment = (format!("input:{index}:{kind}"), item.clone());
-                if kind == "system" || kind == "developer" {
-                    stable.push(segment);
-                } else {
-                    conversation.push(segment);
-                }
-            }
-        }
-        if let Some(tools) = normalized
-            .get("tools")
-            .and_then(serde_json::Value::as_array)
-        {
-            stable.extend(
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tool)| (format!("tool:{index}"), tool.clone())),
-            );
-        }
-        let metadata = self.provider_metadata();
-        PromptCacheInputManifest::from_normalized_segments(
-            metadata.provider,
-            metadata.model,
-            config
-                .prompt_cache_context
-                .as_ref()
-                .map(|context| context.epoch_id.as_str()),
-            stable,
-            conversation,
-        )
-    }
-
-    fn trace_prompt_cache_input(&self, request: &serde_json::Value, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest(request, config).trace();
-        }
     }
 
     fn prepare_continuation(
@@ -386,7 +338,6 @@ impl OpenAIResponsesProvider {
         config: &ChatConfig,
         streaming: bool,
     ) -> Result<(reqwest::Response, Option<Pending>)> {
-        self.trace_prompt_cache_input(full, config);
         let mut body = full.clone();
         let (pending, _) = self.prepare_continuation(&mut body, config, true);
         let client = if streaming {
@@ -414,6 +365,7 @@ impl OpenAIResponsesProvider {
                 return Ok((response, pending));
             }
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let text = response.text().await.unwrap_or_default();
             if let Some(id) = body["previous_response_id"].as_str()
                 && missing_response(status.as_u16(), &text, id)
@@ -426,7 +378,14 @@ impl OpenAIResponsesProvider {
                 tracing::info!(target: "octos.responses", "Stored response unavailable; retrying full history");
                 continue;
             }
-            return Err(self.status_error(status.as_u16(), &text));
+            return Err(crate::error::LlmError::from_status_with_label(
+                status.as_u16(),
+                &crate::provider::truncate_error_body(&text),
+                format!("{}/{}", self.provider_name(), self.model),
+            )
+            .with_retry_after(retry_after)
+            .with_api_style(crate::provider::ApiStyle::OpenAiResponses)
+            .into());
         }
     }
 
@@ -436,7 +395,6 @@ impl OpenAIResponsesProvider {
         full: &serde_json::Value,
         config: &ChatConfig,
     ) -> Result<(serde_json::Value, WsEventRx, Option<Pending>)> {
-        self.trace_prompt_cache_input(full, config);
         let mut body = full.clone();
         let (pending, session) = self.prepare_continuation(&mut body, config, false);
         loop {
@@ -534,6 +492,17 @@ impl OpenAIResponsesProvider {
     }
 }
 
+impl ModelOutputDiscovery for OpenAIResponsesProvider {
+    fn output_endpoint(&self) -> Option<(&OutputProbe, DiscoveryProtocol, &str, &str)> {
+        Some((
+            &self.output_probe,
+            DiscoveryProtocol::OpenAICompatible,
+            &self.base_url,
+            self.api_key.expose_secret(),
+        ))
+    }
+}
+
 #[async_trait]
 impl LlmProvider for OpenAIResponsesProvider {
     async fn chat(
@@ -542,6 +511,7 @@ impl LlmProvider for OpenAIResponsesProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
+        let config = &self.output_config(config, messages, tools).await;
         let body = self.build_request(messages, tools, config);
         let (raw, pending) = self.fetch_response(&body, config).await?;
         let api_response: ResponsesApiResponse = serde_json::from_value(raw.clone())
@@ -568,6 +538,7 @@ impl LlmProvider for OpenAIResponsesProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
+        let config = &self.output_config(config, messages, tools).await;
         let mut body = self.build_request(messages, tools, config);
         if let Some(ws) = self.ws_client.as_ref() {
             let (first_event, rx, pending) = self.open_ws_stream(ws, &body, config).await?;
@@ -589,6 +560,14 @@ impl LlmProvider for OpenAIResponsesProvider {
             )
         });
         Ok(self.responses_value_stream(values, pending))
+    }
+
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.output_probe.cached()
+    }
+
+    async fn ensure_ready(&self) {
+        self.probe_output_limits_once().await;
     }
 
     fn model_id(&self) -> &str {
@@ -1220,6 +1199,7 @@ const RESPONSES_PREFIXES: &[&str] = &[
     "o4",
     "gpt-4.1",
     "gpt-5",
+    "gpt-6",
     "gpt-4o-mini",
     "gpt-4o-2", // dated snapshots
     "codex",
@@ -1232,4 +1212,85 @@ const RESPONSES_EXACT: &[&str] = &["gpt-4o"];
 pub(crate) fn is_responses_capable(model: &str) -> bool {
     let m = model.to_lowercase();
     RESPONSES_EXACT.iter().any(|&e| m == e) || RESPONSES_PREFIXES.iter().any(|&p| m.starts_with(p))
+}
+
+#[cfg(test)]
+mod gpt6_responses_routing_tests {
+    use super::*;
+    use crate::provider::ApiStyle;
+    use crate::registry::{CreateParams, lookup};
+
+    #[test]
+    fn gpt6_models_are_responses_capable_and_route_direct_openai_to_responses_provider() {
+        assert!(is_responses_capable("gpt-6.2-astra"));
+        assert!(is_responses_capable("GPT-6.2-ASTRA"));
+        assert!(is_responses_capable("gpt-6"));
+
+        let entry = lookup("openai").expect("openai registry entry");
+        let direct = (entry.create)(CreateParams {
+            api_key: Some("sk-test-key".to_string()),
+            model: Some("gpt-6.2-astra".to_string()),
+            base_url: None,
+            model_hints: None,
+            llm_timeout_secs: None,
+            llm_connect_timeout_secs: None,
+        })
+        .expect("create direct openai provider for gpt-6.2-astra");
+        assert_eq!(
+            direct.api_style(),
+            Some(ApiStyle::OpenAiResponses),
+            "official OpenAI gpt-6* must route to OpenAIResponsesProvider (/v1/responses)"
+        );
+        assert_eq!(direct.model_id(), "gpt-6.2-astra");
+
+        for official_url in ["https://api.openai.com/v1", "https://api.openai.com/v1/"] {
+            let explicit = (entry.create)(CreateParams {
+                api_key: Some("sk-test-key".to_string()),
+                model: Some("gpt-6.2-astra".to_string()),
+                base_url: Some(official_url.to_string()),
+                model_hints: None,
+                llm_timeout_secs: None,
+                llm_connect_timeout_secs: None,
+            })
+            .expect("create explicit official openai provider for gpt-6.2-astra");
+            assert_eq!(
+                explicit.api_style(),
+                Some(ApiStyle::OpenAiResponses),
+                "explicit official OpenAI base_url ({official_url}) must still route gpt-6* to /v1/responses"
+            );
+        }
+
+        let proxy = (entry.create)(CreateParams {
+            api_key: Some("sk-test-key".to_string()),
+            model: Some("gpt-6.2-astra".to_string()),
+            base_url: Some("https://proxy.example.com/v1".to_string()),
+            model_hints: None,
+            llm_timeout_secs: None,
+            llm_connect_timeout_secs: None,
+        })
+        .expect("create custom proxy provider for gpt-6.2-astra");
+        assert_ne!(
+            proxy.api_style(),
+            Some(ApiStyle::OpenAiResponses),
+            "custom proxy base_url must stay on OpenAI-compatible Chat Completions"
+        );
+    }
+
+    #[test]
+    fn responses_function_tools_explicitly_set_strict_false() {
+        let provider = OpenAIResponsesProvider::new("sk-test-key", "gpt-6.2-astra");
+        let tools = vec![ToolSpec {
+            name: "discover_tools".to_string(),
+            description: "Discover tools".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "query": { "type": "string" }
+                }
+            }),
+        }];
+        let body = provider.build_request(&[Message::user("hi")], &tools, &ChatConfig::default());
+        assert_eq!(body["tools"][0]["strict"], serde_json::json!(false));
+    }
 }

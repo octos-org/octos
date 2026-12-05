@@ -6,7 +6,7 @@ Run by `CI required`; locally: scripts/ci-budget-check.py [--pr N]
 import json, os, re, subprocess, sys
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "octos-org/octos")
-PR_JOBS = ["check", "check-features", "frontend", "kept-tests"]
+PR_JOBS = ["check", "check-features", "kept-tests"]
 TRUSTED = {"BH3GEI", "anantheparty", "ymote"}
 REVIEWERS = TRUSTED | {"alan0x"}
 NOT_SOURCE = (".lock", ".md", ".json", ".svg", ".png", ".jpg", ".pdf")

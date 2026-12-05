@@ -60,11 +60,11 @@ use octos_agent::workspace_policy::{Validator, ValidatorPhaseKind, ValidatorSpec
 use octos_core::{Message, Task, TaskContext, TaskKind, TaskResult, TokenUsage};
 use octos_fleet::{
     AcceptanceVerdict, ChildResultSnapshot, CompleteOutcome, EscalationRequest, EvidenceRef, Fleet,
-    FleetKernelStore, MarkRunningOutcome, TaskView, Verifier, WorktreeBinding,
+    FleetKernelStore, MarkRunningOutcome, TaskView, Verifier,
 };
 
 use crate::escalate::EscalationSlot;
-use crate::worktree_run::{Admission, KillPoint, Stop, WorktreeRun, kill_point};
+use crate::worktree_run::{Admission, Stop, WorktreeRun};
 use crate::{AgentFactory, SandboxGrant};
 
 /// The controller-repo context for a WORKTREE attempt, threaded into
@@ -344,7 +344,6 @@ pub async fn run_attempt(
         attempt_id,
         owner_epoch,
         task_view,
-        admitted_test: task_view.failing_test.as_ref(),
         worktree,
         sandbox: &sandbox,
         checkout: working_dir,
@@ -354,75 +353,87 @@ pub async fn run_attempt(
         clock: &actual_now_ms,
     });
 
-    // The base a worktree attempt was admitted against; set by `stage_tree`
-    // when the agent is to run, and read back by the verification after it.
-    let mut bound_base: Option<WorktreeBinding> = None;
-
-    let computed = if sandbox.is_noop() {
-        tracing::error!(
-            %fleet_id, %task_id, %attempt_id,
-            "fleet worker: no isolating sandbox available at attempt time; terminating the \
-             attempt instead of running the agent unsandboxed",
-        );
-        Computed::terminated("no isolating sandbox available at attempt time".to_string())
-    } else if let Some(refusal) = sandbox.refusal() {
-        tracing::error!(
-            %fleet_id, %task_id, %attempt_id, %refusal,
-            "fleet worker: sandbox resolution refused at attempt time; terminating the \
-             attempt (every command would refuse to run)",
-        );
-        Computed::terminated(format!("sandbox unavailable at attempt time: {refusal}"))
-    } else if !worktree_backend_ok {
-        tracing::error!(
-            %fleet_id, %task_id, %attempt_id,
-            "fleet worker: worktree attempt but the resolved sandbox no longer supports full-FS \
-             write or POSIX sh (backend degraded since boot); terminating rather than losing \
-             the deliverable",
-        );
-        Computed::terminated(
-            "worktree attempt: resolved sandbox no longer supports full-FS write or POSIX sh"
-                .to_string(),
-        )
-    } else if task_view.failing_test.is_some() && worktree.is_none() {
-        // The pool refuses to dispatch a task that names a failing test without
-        // a worktree; this is the same refusal for any other caller. In a
-        // scratch directory there is no base revision for the test to fail on.
-        tracing::error!(
-            %fleet_id, %task_id, %attempt_id,
-            "fleet worker: task names a failing test but has no git worktree; terminating the \
-             attempt",
-        );
-        Computed::terminated(
-            "a task that names a failing test requires an isolated git worktree".to_string(),
-        )
-    } else if let Some(staged) =
-        stage_tree(tree_run.as_ref(), deadline, &mut brief, &mut bound_base).await
-    {
-        match staged {
-            Staged::Stop(outcome) => return outcome,
-            Staged::Settled(computed) => {
-                if let Some(reason) = &computed.error {
-                    tracing::error!(
-                        %fleet_id, %task_id, %attempt_id, %reason,
-                        "fleet worker: attempt settled before the agent ran",
-                    );
-                }
-                computed
-            }
+    let computed = 'execute: {
+        if sandbox.is_noop() {
+            tracing::error!(
+                %fleet_id, %task_id, %attempt_id,
+                "fleet worker: no isolating sandbox available at attempt time; terminating the \
+                 attempt instead of running the agent unsandboxed",
+            );
+            break 'execute Computed::terminated(
+                "no isolating sandbox available at attempt time".to_string(),
+            );
         }
-    } else if tree_run.is_some() && deadline <= attempt_started.elapsed() {
-        Computed::terminated(format!(
-            "deadline exceeded after {}s, before the agent could start",
-            deadline.as_secs()
-        ))
-    } else {
-        // A worktree attempt has already spent part of the deadline on
-        // admission, so its agent gets what is left; a scratch attempt spent
-        // nothing and gets the full deadline.
-        let deadline = if tree_run.is_some() {
-            deadline.saturating_sub(attempt_started.elapsed())
+        if let Some(refusal) = sandbox.refusal() {
+            tracing::error!(
+                %fleet_id, %task_id, %attempt_id, %refusal,
+                "fleet worker: sandbox resolution refused at attempt time; terminating the \
+                 attempt (every command would refuse to run)",
+            );
+            break 'execute Computed::terminated(format!(
+                "sandbox unavailable at attempt time: {refusal}"
+            ));
+        }
+        if !worktree_backend_ok {
+            tracing::error!(
+                %fleet_id, %task_id, %attempt_id,
+                "fleet worker: worktree attempt but the resolved sandbox no longer supports full-FS \
+                 write or POSIX sh (backend degraded since boot); terminating rather than losing \
+                 the deliverable",
+            );
+            break 'execute Computed::terminated(
+                "worktree attempt: resolved sandbox no longer supports full-FS write or POSIX sh"
+                    .to_string(),
+            );
+        }
+        if task_view.failing_test.is_some() && worktree.is_none() {
+            // The pool refuses to dispatch a task that names a failing test without
+            // a worktree; this is the same refusal for any other caller. In a
+            // scratch directory there is no base revision for the test to fail on.
+            tracing::error!(
+                %fleet_id, %task_id, %attempt_id,
+                "fleet worker: task names a failing test but has no git worktree; terminating the \
+                 attempt",
+            );
+            break 'execute Computed::terminated(
+                "a task that names a failing test requires an isolated git worktree".to_string(),
+            );
+        }
+        let (admitted_tree, deadline) = if let Some(run) = tree_run.as_ref() {
+            let base = match run.admit(deadline).await {
+                Err(Stop(outcome)) => return outcome,
+                Ok(Admission::Settled {
+                    verdict,
+                    error,
+                    output,
+                }) => {
+                    if let Some(reason) = &error {
+                        tracing::error!(
+                            %fleet_id, %task_id, %attempt_id, %reason,
+                            "fleet worker: attempt settled before the agent ran",
+                        );
+                    }
+                    break 'execute Computed::settled_without_agent(verdict, error, output);
+                }
+                Ok(Admission::RunAgent { base, resume }) => {
+                    if let Some(note) = resume {
+                        brief.push_str(&note);
+                    }
+                    base
+                }
+            };
+            if deadline <= attempt_started.elapsed() {
+                break 'execute Computed::terminated(format!(
+                    "deadline exceeded after {}s, before the agent could start",
+                    deadline.as_secs()
+                ));
+            }
+            (
+                Some((run, base)),
+                deadline.saturating_sub(attempt_started.elapsed()),
+            )
         } else {
-            deadline
+            (None, deadline)
         };
         // 3. Fresh, granted-registry agent (cannot park, cannot fan out; holds
         //    EXACTLY the operator-granted tools) under the shared sandbox. Its
@@ -569,41 +580,23 @@ pub async fn run_attempt(
                             .checked_sub(elapsed)
                             .unwrap_or(Duration::ZERO)
                             .max(ACCEPTANCE_MIN_BUDGET);
-                        match (tree_run.as_ref(), bound_base.as_ref()) {
-                            // A worktree attempt: the checkout is committed
-                            // (INSIDE the worker's sandbox — §4b), that commit
-                            // is checked in a clean checkout of its own, and
-                            // each command leaves a receipt bound to it. A tree
-                            // with no change relative to the base is NO
-                            // deliverable (`worktree_run`).
-                            (Some(run), Some(base)) => match run.verify(base, remaining).await {
-                                Ok((verdict, error)) => {
-                                    Computed::from_verdict(verdict, error, &result)
-                                }
+                        let (verdict, error) = if let Some((run, base)) = admitted_tree {
+                            match run.verify(&base, remaining).await {
+                                Ok(checked) => checked,
                                 Err(Stop(outcome)) => return outcome,
-                            },
-                            // The agent only runs on a worktree after admission
-                            // bound its base, so this cannot happen. If it ever
-                            // does, there is nothing to verify against: fail
-                            // closed rather than accept an unbound tree.
-                            (Some(_), None) => Computed::terminated(
-                                "worktree attempt has no bound base revision".to_string(),
-                            ),
-                            // A scratch attempt: the mechanical gate over its
-                            // working directory.
-                            (None, _) => {
-                                let (verdict, error) = run_acceptance(
-                                    task_view,
-                                    working_dir,
-                                    factory,
-                                    sandbox.clone(),
-                                    deadline.as_secs().max(1),
-                                    remaining,
-                                )
-                                .await;
-                                Computed::from_verdict(verdict, error, &result)
                             }
-                        }
+                        } else {
+                            run_acceptance(
+                                task_view,
+                                working_dir,
+                                factory,
+                                sandbox.clone(),
+                                deadline.as_secs().max(1),
+                                remaining,
+                            )
+                            .await
+                        };
+                        Computed::from_verdict(verdict, error, &result)
                     }
                 }
             }
@@ -613,9 +606,6 @@ pub async fn run_attempt(
     // An escalation (if any) was already settled + returned INSIDE the agent arm
     // above, BEFORE acceptance ran — so reaching here means the turn did NOT
     // escalate and the normal verdict applies.
-    // (Test-only: a test can stop the attempt here, as if the host had been
-    // killed after the verdict was computed and before it was committed.)
-    kill_point(&store, KillPoint::BeforeCompletion).await;
     let now = actual_now_ms();
 
     // 7. Record the real outcome + snapshot to the store DIRECTLY (not
@@ -666,50 +656,6 @@ pub async fn run_attempt(
     }
 }
 
-/// What bringing the working tree to a known state decided, when it decided
-/// anything other than "run the agent".
-enum Staged {
-    /// A store fence was lost or the store failed; return this outcome as-is.
-    Stop(AttemptOutcome),
-    /// The attempt is settled without running the agent.
-    Settled(Computed),
-}
-
-/// Bring the attempt's working tree to a known state before the agent runs.
-/// `None` means "run the agent".
-///
-/// - A scratch attempt has no tree to stage.
-/// - A worktree attempt runs its admission (see [`crate::worktree_run`]), which
-///   may settle the attempt outright — refused, terminated, or already verified
-///   from recovered work with no model call. When the agent is to run, the base
-///   it was admitted against is left in `bound_base`, and a resume note (if
-///   any) is appended to `brief`.
-async fn stage_tree<C: Fn() -> u64>(
-    tree_run: Option<&WorktreeRun<'_, C>>,
-    deadline: Duration,
-    brief: &mut String,
-    bound_base: &mut Option<WorktreeBinding>,
-) -> Option<Staged> {
-    let run = tree_run?;
-    match run.admit(deadline).await {
-        Err(Stop(outcome)) => Some(Staged::Stop(outcome)),
-        Ok(Admission::Settled {
-            verdict,
-            error,
-            output,
-        }) => Some(Staged::Settled(Computed::settled_without_agent(
-            verdict, error, output,
-        ))),
-        Ok(Admission::RunAgent { base, resume }) => {
-            if let Some(note) = resume {
-                brief.push_str(&note);
-            }
-            *bound_base = Some(base);
-            None
-        }
-    }
-}
-
 /// The verdict plus the fields fed into the [`ChildResultSnapshot`].
 struct Computed {
     verdict: AcceptanceVerdict,
@@ -723,28 +669,24 @@ impl Computed {
     /// Timeout / infra error — no `TaskResult` to draw from, so `0` tokens are
     /// committed (P2-2 soft-budget v1 limitation; see the module docs).
     fn terminated(reason: String) -> Self {
-        Self {
-            verdict: AcceptanceVerdict::Terminated {
+        Self::settled_without_agent(
+            AcceptanceVerdict::Terminated {
                 reason: reason.clone(),
             },
-            output: String::new(),
-            files: Vec::new(),
-            error: Some(reason),
-            actual_tokens: 0,
-        }
+            Some(reason),
+            String::new(),
+        )
     }
 
     /// A `success:false` run stop (budget / max-tokens / content-filter).
     fn rejected(reason: String, result: &TaskResult) -> Self {
-        Self {
-            verdict: AcceptanceVerdict::Rejected {
+        Self::from_verdict(
+            AcceptanceVerdict::Rejected {
                 reason: reason.clone(),
             },
-            output: result.output.clone(),
-            files: files_to_strings(result),
-            error: Some(reason),
-            actual_tokens: total_tokens(&result.token_usage),
-        }
+            Some(reason),
+            result,
+        )
     }
 
     /// An attempt settled without running the agent: no model was called, so
@@ -763,7 +705,7 @@ impl Computed {
         }
     }
 
-    /// A `success:true` run mapped through the acceptance gate.
+    /// Snapshot the output, files and usage of an agent run that returned a result.
     fn from_verdict(
         verdict: AcceptanceVerdict,
         error: Option<String>,
@@ -1190,23 +1132,12 @@ pub(crate) fn sandboxed_git_command(
 /// timeout). The child is spawned in its own process group so a detached
 /// filter/hook child is reaped too.
 ///
-/// `require_success` decides how a CLEAN (non-timeout) exit is judged:
-/// - `true` (the POPULATE, `git reset --hard`): a NON-ZERO exit is a FAILURE
-///   (`Err`) — an unpopulated tree means the agent would run in a partial/empty
-///   checkout, so the attempt must fail rather than proceed (fix 4).
-/// - `false` (the deliverable COMMIT): the exit code is NOT gated on — a clean
-///   tree is a deliberate no-op (exit 0) and a worker's own broken `filter.*`
-///   (contained) must not read as infra failure; the authoritative check is
-///   whether the branch advanced, read host-side.
-///
-/// `Err` also on a spawn failure or a DEADLINE (the child + its group are
-/// SIGTERM→SIGKILL'd).
+/// A nonzero exit, spawn failure, or deadline returns an error.
 pub(crate) async fn run_sandboxed_git(
     sandbox: &Arc<dyn Sandbox>,
     cwd: &Path,
     shell_cmd: &str,
     deadline: Duration,
-    require_success: bool,
 ) -> Result<(), String> {
     let bounded = deadline
         .min(WORKTREE_GIT_OP_DEADLINE)
@@ -1217,13 +1148,8 @@ pub(crate) async fn run_sandboxed_git(
         .map_err(|e| format!("failed to spawn sandboxed git op: {e}"))?;
     let pid = child.id();
     match tokio::time::timeout(bounded, child.wait()).await {
-        Ok(Ok(status)) => {
-            if require_success && !status.success() {
-                Err(format!("sandboxed git op exited with {status}"))
-            } else {
-                Ok(())
-            }
-        }
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(format!("sandboxed git op exited with {status}")),
         Ok(Err(e)) => Err(format!("sandboxed git op wait failed: {e}")),
         Err(_elapsed) => {
             if let Some(pid) = pid {
@@ -1250,10 +1176,8 @@ pub(crate) async fn populate_worktree(
     checkout: &Path,
     deadline: Duration,
 ) -> Option<String> {
-    let cmd = octos_core::worktree_populate_command();
-    // require_success = true (fix 4): a non-zero `git reset --hard` left the tree
-    // unpopulated — FAIL the attempt rather than run the agent in an empty tree.
-    match run_sandboxed_git(sandbox, checkout, &cmd, deadline, true).await {
+    let cmd = octos_runtime_support::worktree_populate_command();
+    match run_sandboxed_git(sandbox, checkout, &cmd, deadline).await {
         Ok(()) => None,
         Err(err) => Some(format!("worktree populate failed: {err}")),
     }

@@ -50,8 +50,6 @@ const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
 /// stalling the whole contract gate.
 const DEFAULT_HTTP_PROBE_TIMEOUT_MS: u64 = 5_000;
 const MAX_EVIDENCE_BYTES: usize = 512 * 1024;
-#[cfg(unix)]
-const KILL_GRACE_PERIOD: Duration = Duration::from_millis(300);
 
 /// Default ominix-api URL when the `OMINIX_API_URL` env override is absent.
 const DEFAULT_OMINIX_API_URL: &str = "http://127.0.0.1:8081";
@@ -1999,35 +1997,49 @@ fn input_arg(input_args: Option<&serde_json::Value>, key: &str) -> Option<String
     }
 }
 
+/// Maximum response body size read by [`probe_http`] (256 KiB).
+const MAX_HTTP_PROBE_BODY_BYTES: usize = 256 * 1024;
+
 /// Perform an HTTP GET probe and assert the response shape.
+///
+/// Validates the URL through `octos_research::net::pinned_client` (http/https
+/// only, SSRF private/metadata/Teredo/NAT64 blocking, DNS pinning, no proxy,
+/// no redirects) and caps response body reads to [`MAX_HTTP_PROBE_BODY_BYTES`].
 async fn probe_http(
     url: &str,
     timeout_ms: u64,
     expected_status: u16,
     expected_contains: Option<&str>,
 ) -> Result<String, HttpProbeFailure> {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms))
-        .build()
-    {
-        Ok(client) => client,
-        Err(err) => {
-            return Err(HttpProbeFailure::Error(format!(
-                "build http client failed: {err}"
-            )));
-        }
+    let budget = Duration::from_millis(timeout_ms);
+    let fut = async {
+        let client = match octos_research::net::pinned_client(url, budget).await {
+            Ok(client) => client,
+            Err(err) => {
+                return Err(HttpProbeFailure::Error(format!(
+                    "http probe blocked or invalid for {url}: {err}"
+                )));
+            }
+        };
+        let response = match client.get(url).send().await {
+            Ok(response) => response,
+            Err(err) if err.is_timeout() => return Err(HttpProbeFailure::Timeout),
+            Err(err) => {
+                return Err(HttpProbeFailure::Error(format!(
+                    "http probe request failed for {url}: {err}"
+                )));
+            }
+        };
+        let actual = response.status().as_u16();
+        let body = octos_research::net::read_capped(response, MAX_HTTP_PROBE_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        Ok((actual, body))
     };
-    let response = match client.get(url).send().await {
-        Ok(response) => response,
-        Err(err) if err.is_timeout() => return Err(HttpProbeFailure::Timeout),
-        Err(err) => {
-            return Err(HttpProbeFailure::Error(format!(
-                "http probe request failed for {url}: {err}"
-            )));
-        }
+    let (actual, body) = match tokio::time::timeout(budget, fut).await {
+        Ok(res) => res?,
+        Err(_) => return Err(HttpProbeFailure::Timeout),
     };
-    let actual = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
     if actual != expected_status {
         let preview = preview_body(&body);
         return Err(HttpProbeFailure::Fail(format!(
@@ -2049,6 +2061,37 @@ async fn probe_http(
             None => String::new(),
         }
     ))
+}
+
+#[cfg(test)]
+mod t13_validator_ssrf_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn t13_probe_http_blocks_ssrf_targets() {
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:9/",
+            "http://[::1]:9/",
+            "file:///etc/passwd",
+        ] {
+            let err = probe_http(url, 1000, 200, None)
+                .await
+                .expect_err(&format!("SSRF target must be blocked: {url}"));
+            match err {
+                HttpProbeFailure::Error(msg) => assert!(
+                    msg.contains("blocked") || msg.contains("invalid"),
+                    "expected SSRF block error for {url}, got: {msg}"
+                ),
+                HttpProbeFailure::Fail(msg) => {
+                    panic!("expected HttpProbeFailure::Error for {url}, got Fail({msg})")
+                }
+                HttpProbeFailure::Timeout => {
+                    panic!("expected HttpProbeFailure::Error for {url}, got Timeout")
+                }
+            }
+        }
+    }
 }
 
 fn preview_body(body: &str) -> String {
@@ -2564,10 +2607,19 @@ fn record_counter(outcome: &ValidatorOutcome, kind_label: &'static str) {
 /// the real containment there; this reaps the common tree.
 pub async fn kill_child_process(pid: u32) {
     debug!(pid, "killing validator child on timeout");
+    kill_process_tree(pid, Duration::from_millis(300), false).await;
+}
 
+/// [`kill_child_process`] with a caller-chosen SIGTERM→SIGKILL grace period.
+/// `always_group` signals the process group `-pid` unconditionally (callers
+/// that spawned the child with `process_group(0)` and may run after the leader
+/// was already reaped); otherwise the group is signalled only while `pid`
+/// still leads it.
+pub(crate) async fn kill_process_tree(pid: u32, grace: Duration, always_group: bool) {
     #[cfg(unix)]
     {
-        let has_own_process_group = process_group_id(pid).is_some_and(|pgid| pgid == pid);
+        let has_own_process_group =
+            always_group || process_group_id(pid).is_some_and(|pgid| pgid == pid);
         let mut descendants = collect_descendant_pids(pid);
 
         if has_own_process_group {
@@ -2576,7 +2628,7 @@ pub async fn kill_child_process(pid: u32) {
         signal_pids(&descendants, "-15");
         signal_process(pid, "-15");
 
-        tokio::time::sleep(KILL_GRACE_PERIOD).await;
+        tokio::time::sleep(grace).await;
 
         descendants.extend(collect_descendant_pids(pid));
         descendants.sort_unstable();
@@ -2598,6 +2650,9 @@ pub async fn kill_child_process(pid: u32) {
 
     #[cfg(windows)]
     {
+        // Grace/always_group only apply to the Unix SIGTERM→SIGKILL ladder;
+        // Windows taskkill is immediate (/F) and tree-wide (/T).
+        let _ = (grace, always_group);
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .status();
@@ -2633,7 +2688,7 @@ fn resolve_system_binary(candidates: &[&str], fallback: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn signal_process_group(pid: u32, signal: &str) -> bool {
+pub(crate) fn signal_process_group(pid: u32, signal: &str) -> bool {
     use std::process::Command as StdCommand;
 
     let group = format!("-{pid}");
@@ -2646,7 +2701,7 @@ fn signal_process_group(pid: u32, signal: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn signal_process(pid: u32, signal: &str) -> bool {
+pub(crate) fn signal_process(pid: u32, signal: &str) -> bool {
     use std::process::Command as StdCommand;
 
     StdCommand::new(&*KILL_BIN)

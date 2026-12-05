@@ -3,8 +3,8 @@
 # Usage: ./scripts/local-tenant-deploy.sh [OPTIONS]
 #
 # Options:
-#   --minimal          CLI + chat only (no channels, no dashboard)
-#   --full             All channels + dashboard + app-skills
+#   --minimal          CLI + chat only (no channels)
+#   --full             All channels + API + app-skills
 #   --channels LIST    Comma-separated channels (telegram,discord,feishu,email,wecom)
 #   --no-skills        Skip building app-skills
 #   --no-service       Skip launchd/systemd service setup
@@ -333,7 +333,7 @@ case "$MODE" in
         ;;
     full)
         CLI_FEATURES="api,telegram,discord,feishu,email,wecom,audio_mp3"
-        echo "    Mode: full (all channels + dashboard + skills)"
+        echo "    Mode: full (all channels + API + skills)"
         ;;
 esac
 
@@ -355,17 +355,6 @@ if [ -n "$CLI_FEATURES" ]; then
     echo "    Features: $CLI_FEATURES"
 else
     echo "    Features: (none — CLI only)"
-fi
-
-# ── Build dashboard ──────────────────────────────────────────────────
-if [ -n "$CLI_FEATURES" ] && [[ "$CLI_FEATURES" == *"api"* ]]; then
-    section "Building admin dashboard"
-    if command -v npm &>/dev/null; then
-        (cd "$ROOT/dashboard" && npm install && npm run build)
-        ok "dashboard built to crates/crew-cli/static/admin/"
-    else
-        err "npm not found. Required to build the admin dashboard. Install Node.js first."
-    fi
 fi
 
 # ── Build ─────────────────────────────────────────────────────────────

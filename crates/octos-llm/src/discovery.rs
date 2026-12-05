@@ -151,12 +151,6 @@ impl DiscoveryOutcome {
             | DiscoveryOutcome::RateLimited(message) => Some(message),
         }
     }
-
-    /// Whether this outcome means "discovery could not help, but inference
-    /// and manual model-id entry are unaffected" (advisory failure).
-    pub fn is_advisory(&self) -> bool {
-        matches!(self, DiscoveryOutcome::Unsupported(_))
-    }
 }
 
 /// Resolve the discovery route for a selected route + model.
@@ -208,7 +202,7 @@ pub fn resolve_model_discovery(
     // rewrite. A family that declares discovery Unsupported (vertex) stays
     // manual-only: no protocol override conjures up a listing endpoint it
     // does not have.
-    if matches!(api_type, Some("responses" | "responses_ws")) {
+    if matches!(api_type, Some("responses" | "responses_ws" | "oasp")) {
         return match entry {
             Some(entry) => match entry.model_discovery {
                 unsupported @ ModelDiscovery::Unsupported(_) => unsupported.into(),
@@ -263,6 +257,132 @@ pub(crate) fn models_url(root: &str, protocol: DiscoveryProtocol) -> String {
             format!("{root}/models")
         }
     }
+}
+
+/// Per-serving-endpoint cache of live `(context_window, max_output)` learned
+/// once from the provider's `/models` metadata route.
+#[derive(Clone, Default)]
+pub(crate) struct OutputProbe(std::sync::Arc<tokio::sync::OnceCell<(Option<u32>, Option<u32>)>>);
+
+impl OutputProbe {
+    /// Cached live `(context_window, max_output)` if the one-shot probe has completed.
+    pub(crate) fn cached(&self) -> (Option<u32>, Option<u32>) {
+        self.0.get().copied().unwrap_or((None, None))
+    }
+}
+
+pub(crate) trait ModelOutputDiscovery: crate::LlmProvider {
+    fn output_endpoint(&self) -> Option<(&OutputProbe, DiscoveryProtocol, &str, &str)>;
+
+    /// Probe the serving endpoint's `/models` metadata once and cache the result.
+    /// Live limits take precedence over `model_catalog.json` when the endpoint
+    /// advertises them; endpoints that omit limits (or return 404/error) cache
+    /// `(None, None)` and seamlessly fall back to the static catalog.
+    async fn probe_output_limits_once(&self) {
+        let Some((cache, protocol, root, key)) = self.output_endpoint() else {
+            return;
+        };
+        let _ = cache
+            .0
+            .get_or_init(|| async {
+                // An optional metadata route can be unavailable on an otherwise usable endpoint.
+                probe_output_limits(root, key, protocol, self.model_id())
+                    .await
+                    .unwrap_or((None, None))
+            })
+            .await;
+    }
+
+    async fn output_config<'a>(
+        &self,
+        config: &'a crate::ChatConfig,
+        _messages: &[octos_core::Message],
+        _tools: &[crate::ToolSpec],
+    ) -> std::borrow::Cow<'a, crate::ChatConfig> {
+        if config.max_tokens.is_none() {
+            self.probe_output_limits_once().await;
+        }
+        std::borrow::Cow::Borrowed(config)
+    }
+}
+
+async fn probe_output_limits(
+    root: &str,
+    key: &str,
+    protocol: DiscoveryProtocol,
+    model: &str,
+) -> eyre::Result<(Option<u32>, Option<u32>)> {
+    use std::sync::LazyLock;
+    // Metadata may carry a vendor-specific API-key header. Keep it on this origin.
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("discovery HTTP client")
+    });
+    let mut url = reqwest::Url::parse(&models_url(root, protocol))?;
+    if protocol != DiscoveryProtocol::OpenAICompatible {
+        let segment = if protocol == DiscoveryProtocol::GeminiList {
+            model.strip_prefix("models/").unwrap_or(model)
+        } else {
+            model
+        };
+        url.path_segments_mut()
+            .map_err(|_| eyre::eyre!("invalid model endpoint"))?
+            .push(segment);
+    }
+    let mut request = CLIENT.get(url);
+    if !key.is_empty() && key != "no-key" {
+        request = match protocol {
+            DiscoveryProtocol::OpenAICompatible => request.bearer_auth(key),
+            DiscoveryProtocol::AnthropicMessages => request
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01"),
+            DiscoveryProtocol::GeminiList => request.header("x-goog-api-key", key),
+        };
+    }
+    let response = request.send().await?;
+    if matches!(response.status().as_u16(), 404 | 405 | 501) {
+        return Ok((None, None));
+    }
+    let body: serde_json::Value = response.error_for_status()?.json().await?;
+    let row = if protocol == DiscoveryProtocol::OpenAICompatible {
+        let Some(row) = body["data"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(model)))
+        else {
+            return Ok((None, None));
+        };
+        row
+    } else {
+        &body
+    };
+    let number = |v: &serde_json::Value| {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    let output = [
+        "/max_output_tokens",
+        "/max_tokens",
+        "/max_completion_tokens",
+        "/top_provider/max_completion_tokens",
+        "/outputTokenLimit",
+    ]
+    .into_iter()
+    .find_map(|field| row.pointer(field).and_then(number));
+    let window = [
+        "/context_window",
+        "/context_length",
+        "/top_provider/context_length",
+        "/max_input_tokens",
+        "/inputTokenLimit",
+        "/max_model_len",
+    ]
+    .into_iter()
+    .find_map(|field| row.pointer(field).and_then(number));
+    Ok((window, output))
 }
 
 /// Run one discovery attempt against the resolved route.
@@ -416,5 +536,161 @@ pub async fn discover_models(
         None => DiscoveryOutcome::InvalidResponse(format!(
             "model listing at {url} returned an unexpected response shape"
         )),
+    }
+}
+
+#[cfg(test)]
+mod live_output_limits_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use octos_core::Message;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::anthropic::AnthropicProvider;
+    use crate::gemini::GeminiProvider;
+    use crate::openai::OpenAIProvider;
+    use crate::{ChatConfig, LlmProvider};
+
+    use super::ModelOutputDiscovery;
+
+    async fn spawn_mock_models_server(
+        status: &'static str,
+        body: String,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    #[tokio::test]
+    async fn live_endpoint_limits_override_catalog_and_cache_after_one_probe() {
+        let body = serde_json::json!({
+            "data": [{
+                "id": "minimax/minimax-m3",
+                "context_length": 1_048_576,
+                "top_provider": { "max_completion_tokens": 512_000 }
+            }]
+        })
+        .to_string();
+        let (base, hits) = spawn_mock_models_server("200 OK", body).await;
+
+        let provider = OpenAIProvider::new("test-key", "minimax/minimax-m3")
+            .with_provider_label("openrouter")
+            .with_base_url(base);
+        // Before probing, static catalog value applies.
+        assert_eq!(provider.max_output_tokens(), 131_072);
+
+        provider.ensure_ready().await;
+        // Repeated ensure_ready + output_config hit the cache, not the network.
+        provider.ensure_ready().await;
+        let _ = provider
+            .output_config(&ChatConfig::default(), &[Message::user("hi")], &[])
+            .await;
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.context_window(), 1_048_576);
+        assert_eq!(provider.max_output_tokens(), 512_000);
+        assert_eq!(
+            provider.request_output_tokens(&ChatConfig::default(), &[Message::user("hi")], &[]),
+            Some(512_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn live_anthropic_and_gemini_metadata_override_catalog_limits() {
+        let anthropic_body = serde_json::json!({
+            "id": "claude-sonnet-4-6",
+            "max_input_tokens": 200_000,
+            "max_tokens": 64_000
+        })
+        .to_string();
+        let (anthropic_base, anthropic_hits) =
+            spawn_mock_models_server("200 OK", anthropic_body).await;
+        let anthropic =
+            AnthropicProvider::new("test-key", "claude-sonnet-4-6").with_base_url(anthropic_base);
+        anthropic.ensure_ready().await;
+        assert_eq!(anthropic_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(anthropic.context_window(), 200_000);
+        assert_eq!(anthropic.max_output_tokens(), 64_000);
+        assert_eq!(
+            anthropic.request_output_tokens(&ChatConfig::default(), &[Message::user("hi")], &[]),
+            Some(64_000)
+        );
+
+        let gemini_body = serde_json::json!({
+            "name": "models/gemini-2.5-pro",
+            "inputTokenLimit": 2_097_152,
+            "outputTokenLimit": 131_072
+        })
+        .to_string();
+        let (gemini_base, gemini_hits) = spawn_mock_models_server("200 OK", gemini_body).await;
+        let gemini = GeminiProvider::new("test-key", "gemini-2.5-pro").with_base_url(gemini_base);
+        gemini.ensure_ready().await;
+        assert_eq!(gemini_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(gemini.context_window(), 2_097_152);
+        assert_eq!(gemini.max_output_tokens(), 131_072);
+    }
+
+    #[tokio::test]
+    async fn endpoint_without_limit_fields_or_404_falls_back_to_catalog() {
+        let bare_body = serde_json::json!({
+            "data": [{ "id": "deepseek-flash", "object": "model", "owned_by": "deepseek" }]
+        })
+        .to_string();
+        let (bare_base, bare_hits) = spawn_mock_models_server("200 OK", bare_body).await;
+        let provider = OpenAIProvider::new("test-key", "deepseek-flash")
+            .with_provider_label("deepseek")
+            .with_base_url(bare_base);
+        provider.ensure_ready().await;
+        provider.ensure_ready().await;
+        assert_eq!(bare_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.max_output_tokens(), 393_216);
+        assert_eq!(
+            provider.request_output_tokens(&ChatConfig::default(), &[Message::user("hi")], &[]),
+            Some(393_216)
+        );
+
+        let (missing_base, missing_hits) =
+            spawn_mock_models_server("404 Not Found", "{}".into()).await;
+        let provider_404 = OpenAIProvider::new("test-key", "deepseek-flash")
+            .with_provider_label("deepseek")
+            .with_base_url(missing_base);
+        provider_404.ensure_ready().await;
+        provider_404.ensure_ready().await;
+        assert_eq!(missing_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(provider_404.max_output_tokens(), 393_216);
+    }
+
+    #[tokio::test]
+    async fn partial_live_metadata_merges_with_catalog_fallback() {
+        let window_only = serde_json::json!({
+            "data": [{ "id": "kimi-k3", "context_length": 2_000_000 }]
+        })
+        .to_string();
+        let (base, _) = spawn_mock_models_server("200 OK", window_only).await;
+        let provider = OpenAIProvider::new("test-key", "kimi-k3")
+            .with_provider_label("moonshot")
+            .with_base_url(base);
+        provider.ensure_ready().await;
+        // Live window wins; output falls back to catalog (131_072).
+        assert_eq!(provider.context_window(), 2_000_000);
+        assert_eq!(provider.max_output_tokens(), 131_072);
     }
 }

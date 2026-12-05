@@ -105,24 +105,16 @@ impl Tool for ListProfilesTool {
                 }
 
                 if lines.is_empty() {
-                    Ok(ToolResult {
-                        output: "No profiles match the filter.".into(),
-                        success: true,
-                        ..Default::default()
-                    })
+                    Ok(ToolResult::ok("No profiles match the filter."))
                 } else {
-                    Ok(ToolResult {
-                        output: format!("{} profiles:\n{}", lines.len(), lines.join("\n")),
-                        success: true,
-                        ..Default::default()
-                    })
+                    Ok(ToolResult::ok(format!(
+                        "{} profiles:\n{}",
+                        lines.len(),
+                        lines.join("\n")
+                    )))
                 }
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to list profiles: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!("Failed to list profiles: {e}"))),
         }
     }
 }
@@ -165,45 +157,74 @@ impl Tool for ProfileStatusTool {
             .get(&format!("/api/admin/profiles/{}", input.profile_id))
             .await
         {
-            Ok(profile) => Ok(ToolResult {
-                output: serde_json::to_string_pretty(&profile).unwrap_or_else(|_| "{}".into()),
-                success: true,
-                ..Default::default()
-            }),
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to get profile status: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Ok(profile) => Ok(ToolResult::ok(
+                serde_json::to_string_pretty(&profile).unwrap_or_else(|_| "{}".into()),
+            )),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to get profile status: {e}"
+            ))),
         }
     }
 }
 
-// ── admin_start_profile ────────────────────────────────────────────────
+// ── admin_start_profile / admin_stop_profile / admin_restart_profile ──
 
-pub(crate) struct StartProfileTool {
+/// One gateway lifecycle action (`start`, `stop` or `restart`) on a profile.
+pub(crate) struct ProfileActionTool {
     ctx: Arc<AdminApiContext>,
+    name: &'static str,
+    description: &'static str,
+    /// Path segment after `/api/admin/profiles/{id}/`; also the verb in errors.
+    action: &'static str,
+    /// Message shown when the API response carries none.
+    done: &'static str,
 }
 
-impl StartProfileTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
+impl ProfileActionTool {
+    pub fn start(ctx: Arc<AdminApiContext>) -> Self {
+        Self {
+            ctx,
+            name: "admin_start_profile",
+            description: "Start a gateway for the given profile.",
+            action: "start",
+            done: "Started",
+        }
+    }
+
+    pub fn stop(ctx: Arc<AdminApiContext>) -> Self {
+        Self {
+            ctx,
+            name: "admin_stop_profile",
+            description: "Stop a running gateway for the given profile.",
+            action: "stop",
+            done: "Stopped",
+        }
+    }
+
+    pub fn restart(ctx: Arc<AdminApiContext>) -> Self {
+        Self {
+            ctx,
+            name: "admin_restart_profile",
+            description: "Restart a gateway (stop then start).",
+            action: "restart",
+            done: "Restarted",
+        }
     }
 }
 
 #[async_trait]
-impl Tool for StartProfileTool {
+impl Tool for ProfileActionTool {
     fn name(&self) -> &str {
-        "admin_start_profile"
+        self.name
     }
     fn description(&self) -> &str {
-        "Start a gateway for the given profile."
+        self.description
     }
     fn input_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "profile_id": { "type": "string", "description": "Profile ID to start" }
+                "profile_id": { "type": "string", "description": format!("Profile ID to {}", self.action) }
             },
             "required": ["profile_id"]
         })
@@ -211,153 +232,22 @@ impl Tool for StartProfileTool {
     async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
         let input: ProfileIdInput =
             serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
-
-        match self
-            .ctx
-            .post(
-                &format!("/api/admin/profiles/{}/start", input.profile_id),
-                None,
-            )
-            .await
-        {
+        let path = format!("/api/admin/profiles/{}/{}", input.profile_id, self.action);
+        match self.ctx.post(&path, None).await {
             Ok(resp) => {
                 let msg = resp
                     .get("message")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("Started");
-                Ok(ToolResult {
-                    output: format!("Gateway '{}': {msg}", input.profile_id),
-                    success: true,
-                    ..Default::default()
-                })
+                    .unwrap_or(self.done);
+                Ok(ToolResult::ok(format!(
+                    "Gateway '{}': {msg}",
+                    input.profile_id
+                )))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to start '{}': {e}", input.profile_id),
-                success: false,
-                ..Default::default()
-            }),
-        }
-    }
-}
-
-// ── admin_stop_profile ─────────────────────────────────────────────────
-
-pub(crate) struct StopProfileTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl StopProfileTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
-
-#[async_trait]
-impl Tool for StopProfileTool {
-    fn name(&self) -> &str {
-        "admin_stop_profile"
-    }
-    fn description(&self) -> &str {
-        "Stop a running gateway for the given profile."
-    }
-    fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "profile_id": { "type": "string", "description": "Profile ID to stop" }
-            },
-            "required": ["profile_id"]
-        })
-    }
-    async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: ProfileIdInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
-
-        match self
-            .ctx
-            .post(
-                &format!("/api/admin/profiles/{}/stop", input.profile_id),
-                None,
-            )
-            .await
-        {
-            Ok(resp) => {
-                let msg = resp
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Stopped");
-                Ok(ToolResult {
-                    output: format!("Gateway '{}': {msg}", input.profile_id),
-                    success: true,
-                    ..Default::default()
-                })
-            }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to stop '{}': {e}", input.profile_id),
-                success: false,
-                ..Default::default()
-            }),
-        }
-    }
-}
-
-// ── admin_restart_profile ──────────────────────────────────────────────
-
-pub(crate) struct RestartProfileTool {
-    ctx: Arc<AdminApiContext>,
-}
-
-impl RestartProfileTool {
-    pub fn new(ctx: Arc<AdminApiContext>) -> Self {
-        Self { ctx }
-    }
-}
-
-#[async_trait]
-impl Tool for RestartProfileTool {
-    fn name(&self) -> &str {
-        "admin_restart_profile"
-    }
-    fn description(&self) -> &str {
-        "Restart a gateway (stop then start)."
-    }
-    fn input_schema(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "profile_id": { "type": "string", "description": "Profile ID to restart" }
-            },
-            "required": ["profile_id"]
-        })
-    }
-    async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult> {
-        let input: ProfileIdInput =
-            serde_json::from_value(args.clone()).map_err(|e| eyre::eyre!("invalid input: {e}"))?;
-
-        match self
-            .ctx
-            .post(
-                &format!("/api/admin/profiles/{}/restart", input.profile_id),
-                None,
-            )
-            .await
-        {
-            Ok(resp) => {
-                let msg = resp
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Restarted");
-                Ok(ToolResult {
-                    output: format!("Gateway '{}': {msg}", input.profile_id),
-                    success: true,
-                    ..Default::default()
-                })
-            }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to restart '{}': {e}", input.profile_id),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to {} '{}': {e}",
+                self.action, input.profile_id
+            ))),
         }
     }
 }
@@ -410,17 +300,15 @@ impl Tool for EnableProfileTool {
         {
             Ok(_) => {
                 let state = if input.enabled { "enabled" } else { "disabled" };
-                Ok(ToolResult {
-                    output: format!("Profile '{}' auto-start {}.", input.profile_id, state),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "Profile '{}' auto-start {}.",
+                    input.profile_id, state
+                )))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to update '{}': {e}", input.profile_id),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to update '{}': {e}",
+                input.profile_id
+            ))),
         }
     }
 }
@@ -655,17 +543,12 @@ impl Tool for UpdateProfileTool {
                     }
                 }
 
-                Ok(ToolResult {
-                    output: msg,
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(msg))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to update '{}': {e}", input.profile_id),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to update '{}': {e}",
+                input.profile_id
+            ))),
         }
     }
 }

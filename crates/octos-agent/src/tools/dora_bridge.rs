@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::permissions::SafetyTier;
 use crate::tools::HttpTool;
-use crate::tools::robot_groups::{self, RobotToolRegistry};
 use crate::tools::{ConcurrencyClass, Tool, ToolResult};
 
 /// Default timeout (seconds) for a bridge tool call.
@@ -44,7 +43,7 @@ pub struct DoraToolMapping {
     #[serde(default)]
     pub bridge_base_url: String,
     /// Required safety tier for this tool. Strict: unknown tiers fail
-    /// `BridgeConfig::from_json` rather than silently defaulting to `Observe`.
+    /// deserialization rather than silently defaulting to `Observe`.
     #[serde(default)]
     pub safety_tier: SafetyTier,
     /// Optional explicit override of the bridge tool's concurrency class.
@@ -93,38 +92,6 @@ pub(crate) fn sanitize_tool_name(raw: &str) -> String {
             }
         })
         .collect()
-}
-
-/// Top-level bridge configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BridgeConfig {
-    /// Human-readable description.
-    #[serde(default)]
-    pub description: String,
-    /// Tool mappings.
-    pub mappings: Vec<DoraToolMapping>,
-}
-
-impl BridgeConfig {
-    /// Load from a JSON string.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the JSON is malformed or missing required fields.
-    pub fn from_json(json: &str) -> eyre::Result<Self> {
-        let config: Self = serde_json::from_str(json)?;
-        Ok(config)
-    }
-
-    /// Load from a JSON file path.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the file cannot be read or the JSON is invalid.
-    pub fn from_file(path: &str) -> eyre::Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        Self::from_json(&content)
-    }
 }
 
 /// A bridge that wraps a [`DoraToolMapping`] as an MCP-compatible [`Tool`].
@@ -212,29 +179,4 @@ impl Tool for DoraToolBridge {
     async fn execute(&self, args: &serde_json::Value) -> eyre::Result<ToolResult> {
         self.inner.execute(args).await
     }
-}
-
-/// Load tool mappings from a [`BridgeConfig`], create bridge tools, AND
-/// register each tool with the global [`RobotToolRegistry`] at its declared
-/// tier so the existing `group:robot:<tier>` `ToolPolicy` machinery sees
-/// the bridge tools. Without this registration the `safety_tier` field is
-/// decorative — group-based allow/deny silently misses every dora tool.
-///
-/// Idempotent: re-loading the same config replaces prior tier mappings for
-/// the same tool name (see [`RobotToolRegistry::insert`]).
-///
-/// Returns an error if any mapping has an invalid `bridge_base_url`
-/// (non-loopback / malformed) — the caller decides whether to abort.
-pub fn load_bridges(config: &BridgeConfig) -> eyre::Result<Vec<DoraToolBridge>> {
-    let bridges: Vec<DoraToolBridge> = config
-        .mappings
-        .iter()
-        .map(|m| DoraToolBridge::new(m.clone()))
-        .collect::<eyre::Result<Vec<_>>>()?;
-    robot_groups::with_registry_mut(|reg: &mut RobotToolRegistry| {
-        for bridge in &bridges {
-            reg.insert(bridge.mapping.tool_name.clone(), bridge.mapping.safety_tier);
-        }
-    });
-    Ok(bridges)
 }

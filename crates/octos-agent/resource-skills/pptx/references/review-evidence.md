@@ -55,8 +55,7 @@ source. `cycle` automatically subtracts the same blank artwork from both the
 labeled design and actual render for **every** reference page. Read its
 `comparisons/manifest.json`, whole-page images and marked-region viewports;
 record each page and every region disposition in the existing review file.
-`evidence_record` cannot pass artwork/readability from `inspected` page lists
-alone. Missing comparisons, unread regions and unresolved differences remain
+`inspected` page lists alone do not pass artwork/readability. Missing comparisons, unread regions and unresolved differences remain
 incomplete; a model-classified defect fails. A zero-difference page still needs
 whole-page inspection. No reference is required for a genuinely reference-free
 native deck. Do not drop an existing reference to avoid checking it.

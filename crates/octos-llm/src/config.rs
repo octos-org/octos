@@ -29,30 +29,10 @@ pub struct SemanticCheckpointHint {
     pub checkpoint_priority: u8,
 }
 
-impl PromptCacheContext {
-    /// Deepest semantic checkpoint whose exact prefix survives in both
-    /// contexts. A local runtime can use this to avoid restoring state past an
-    /// edited tool/thinking boundary.
-    pub fn deepest_shared_checkpoint<'a>(
-        &'a self,
-        next: &Self,
-    ) -> Option<&'a SemanticCheckpointHint> {
-        self.semantic_boundaries
-            .iter()
-            .zip(next.semantic_boundaries.iter())
-            .take_while(|(previous, current)| {
-                previous.boundary_kind == current.boundary_kind
-                    && previous.prefix_hash == current.prefix_hash
-            })
-            .map(|(previous, _)| previous)
-            .last()
-    }
-}
-
 /// Configuration for a chat completion request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatConfig {
-    /// Maximum tokens to generate.
+    /// Explicit per-call output budget. Unset selects the serving model's native maximum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// Temperature for sampling (0.0 = deterministic, 1.0 = creative).
@@ -193,7 +173,7 @@ pub enum ReasoningEffort {
 impl Default for ChatConfig {
     fn default() -> Self {
         Self {
-            max_tokens: Some(crate::context::default_max_tokens()),
+            max_tokens: None,
             temperature: Some(0.0),
             tool_choice: ToolChoice::Auto,
             stop_sequences: Vec::new(),
