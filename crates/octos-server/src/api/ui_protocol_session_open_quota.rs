@@ -114,13 +114,13 @@ async fn admit_live_forwarder_with_counter(
 }
 
 #[derive(Clone)]
-struct OpenedStore {
-    wire_id: SessionKey,
-    profile: String,
-    reference: Option<String>,
-    workspace: Option<SessionWorkspaceBinding>,
-    ledger: Arc<UiProtocolLedger>,
-    sessions: Arc<TokioMutex<octos_bus::SessionManager>>,
+pub(crate) struct OpenedStore {
+    pub(crate) wire_id: SessionKey,
+    pub(crate) profile: String,
+    pub(crate) reference: Option<String>,
+    pub(crate) workspace: Option<SessionWorkspaceBinding>,
+    pub(crate) ledger: Arc<UiProtocolLedger>,
+    pub(crate) sessions: Arc<TokioMutex<octos_bus::SessionManager>>,
 }
 
 impl OpenedStore {
@@ -137,7 +137,7 @@ struct ForwardedSession {
 /// A live forwarder's entry in [`WsConnection::live_forwarder_sessions`],
 /// released when the forwarder task ends — including on abort, which drops
 /// the task's future.
-struct LiveForwarderRegistration {
+pub(crate) struct LiveForwarderRegistration {
     sessions: Arc<StdMutex<HashMap<SessionKey, ForwardedSession>>>,
     session_id: SessionKey,
 }
@@ -324,7 +324,10 @@ impl WsConnection {
             .collect()
     }
 
-    fn register_live_forwarder(&self, store: OpenedStore) -> LiveForwarderRegistration {
+    pub(crate) fn register_live_forwarder(
+        &self,
+        store: OpenedStore,
+    ) -> LiveForwarderRegistration {
         let key = store.key();
         let mut sessions = self
             .live_forwarder_sessions

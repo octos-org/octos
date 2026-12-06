@@ -3525,6 +3525,12 @@ pub struct SessionAppendMessageParams {
     /// Persisted on the row and shown to memory extraction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub participant: Option<String>,
+    /// UPCR-2026-060 (r11 F-01): select the Workspace binding when the bare
+    /// `session_id` is opened in more than one workspace. Without it the
+    /// write must resolve through the connection's own opened binding or
+    /// fail closed (`ambiguous_session`) — never the last-opened workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<String>,
 }
 
 /// Result for `session/append_message`. `thread_id` echoes the resolved

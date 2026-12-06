@@ -907,9 +907,10 @@ pub(super) async fn dispatch_ui_command(
             .await;
         }
         UiCommand::SessionAppendMessage(params) => {
-            handle_session_append_message(
+            rpc_history_append::handle_session_append_message(
                 ws,
                 state,
+                ledger,
                 connection_profile_id,
                 routed_profile_id,
                 id,

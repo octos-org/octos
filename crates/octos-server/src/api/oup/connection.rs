@@ -617,12 +617,12 @@ pub(crate) struct SessionWorkspaceStore {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SessionWorkspaceBinding {
+pub(crate) struct SessionWorkspaceBinding {
     /// Effective workspace used by tools, panes, goals, and the UI.
-    pub(super) root: PathBuf,
+    pub(crate) root: PathBuf,
     /// Only a genuine Tier-1/Tier-2 cwd belongs here. `None` means `root` was
     /// the derived Tier-3 workspace and must not relocate transcript storage.
-    pub(super) runtime_hint: Option<PathBuf>,
+    pub(crate) runtime_hint: Option<PathBuf>,
 }
 
 impl SessionWorkspaceStore {
