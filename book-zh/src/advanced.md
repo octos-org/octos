@@ -511,6 +511,8 @@ Shell 命令在沙箱中运行以实现隔离。支持三种后端：
 ### 任务与轮次控制
 
 - **后台任务**（派生工作、深度搜索、流水线）可被列出与取消：`task/list`、`task/cancel`，输出/产物通过 `task/output/read`、`task/artifact/list`。取消也可经 REST 的 `POST /api/tasks/{id}/cancel` 触达。`task/restart_from_node` **已被接受但尚不能真正重新执行**——生产运行时未接入 relaunch 回调，因此它只会登记一个后继任务，而不会重新运行工作。
+
+**交付文件（Outputs）**：`send_file` 或后台 `files_to_send` 结果交付的文件出现在客户端 Outputs 中，可预览与下载，经 `/api/files` 按 profile 作用域提供；副本在重连后仍可用，直到按 profile 的保留策略清理（默认总字节上限 50 GiB；条目数默认不限、可配置）。完整流程见[用户指南](https://github.com/octos-org/octos/blob/main/docs/user-guide-zh.md)。
 - **运行中的轮次**可用 `turn/interrupt` 中途打断（中止进行中的 LLM 调用与工具）。已提交到会话的消息会保留（可通过回放/hydration 恢复）；只有被打断轮次中尚未提交的流式剩余部分会丢失。`turn/start` 与 `turn/interrupt` **不**受能力门控——始终可用。而独立的**子 agent** 控制（`agent/list`、`agent/status/read`、`agent/interrupt`、`agent/close`）与任务产物（`task/artifact/list|read`）需要 `coding.autonomy.v1` + `coding.agent_control.v1`。
 
 ### 能力协商
