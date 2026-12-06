@@ -6,9 +6,14 @@ use octos_ui_protocol::ui_protocol::{
     DiffPreviewLineKind, PreviewId, UiProtocolCapabilities, WorkMode,
 };
 use std::collections::HashSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{
+    Arc as StdArc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub(in super::super) const FEATURE: &str = "diff.workspace.v1";
@@ -16,7 +21,48 @@ pub(in super::super) const METHOD: &str = "diff/workspace/get";
 
 const MAX_FILES: usize = 200;
 const MAX_DIFF_BYTES: usize = 256 * 1024;
+const MAX_STATUS_BYTES: usize = 256 * 1024;
+const MAX_CONFIG_BYTES: usize = 256 * 1024;
+const MAX_META_BYTES: usize = 16 * 1024;
+const MAX_STDERR_BYTES: usize = 16 * 1024;
 const MAX_UNTRACKED_FILE_BYTES: usize = 64 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+
+/// Fixed command-scope Git overrides that disable hooks, fsmonitor, pagers,
+/// external diff/attributes, background maintenance, and lazy network fetches.
+const FIXED_OVERRIDES: &[(&str, &str)] = &[
+    ("core.hooksPath", NULL_DEVICE),
+    ("core.fsmonitor", "false"),
+    ("core.attributesFile", NULL_DEVICE),
+    ("core.untrackedCache", "false"),
+    ("core.quotepath", "false"),
+    ("core.pager", "cat"),
+    ("core.editor", ":"),
+    ("sequence.editor", ":"),
+    ("core.sshCommand", ""),
+    ("core.askPass", ""),
+    ("core.gitProxy", ""),
+    ("core.alternateRefsCommand", ""),
+    ("commit.gpgSign", "false"),
+    ("tag.gpgSign", "false"),
+    ("log.showSignature", "false"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("status.submoduleSummary", "false"),
+    ("diff.external", ""),
+    ("diff.noprefix", "false"),
+    ("diff.mnemonicPrefix", "false"),
+    ("pager.status", "false"),
+    ("pager.diff", "false"),
+    ("pager.rev-parse", "false"),
+    ("pager.config", "false"),
+    ("protocol.ext.allow", "never"),
+];
 
 #[derive(Debug, Deserialize)]
 struct Params {
@@ -26,6 +72,13 @@ struct Params {
     #[serde(default)]
     #[serde(rename = "profile_id")]
     _profile_id: Option<String>,
+}
+
+struct BoundedGitOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
 }
 
 fn unavailable(kind: &str, message: &str) -> RpcError {
@@ -114,25 +167,261 @@ pub(in super::super) async fn dispatch(
         .map_err(|err| RpcError::internal_error(format!("workspace Git diff task failed: {err}")))?
 }
 
-fn git_cmd(root: &Path) -> Command {
+fn base_git_cmd(root: &Path, overrides: &[(String, String)]) -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("--no-optional-locks")
+    cmd.arg("--no-pager")
+        .arg("--no-optional-locks")
         .arg("-C")
-        .arg(root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg(dunce::simplified(root))
         .stdin(Stdio::null());
+    octos_runtime_support::sanitize_git_command_env(&mut cmd);
+    for key in [
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH_COMMAND",
+        "GIT_SSH",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+    ] {
+        cmd.env_remove(key);
+    }
+    for (name, _) in std::env::vars_os() {
+        if let Some(s) = name.to_str()
+            && (s.eq_ignore_ascii_case("GIT_CONFIG_COUNT")
+                || s.to_ascii_uppercase().starts_with("GIT_CONFIG_KEY_")
+                || s.to_ascii_uppercase().starts_with("GIT_CONFIG_VALUE_"))
+        {
+            cmd.env_remove(&name);
+        }
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_PAGER", "cat")
+        .env("PAGER", "cat")
+        .env("GIT_CONFIG_COUNT", overrides.len().to_string());
+    for (idx, (k, v)) in overrides.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{idx}"), k)
+            .env(format!("GIT_CONFIG_VALUE_{idx}"), v);
+    }
     cmd
 }
 
-fn run_git(root: &Path, args: &[&str]) -> Result<std::process::Output, RpcError> {
-    git_cmd(root).args(args).output().map_err(|err| {
+fn read_capped_stream<R: Read>(
+    mut reader: R,
+    limit: usize,
+    hit_cap: Option<StdArc<AtomicBool>>,
+    drain_after_cap: bool,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !truncated {
+                    let room = limit.saturating_sub(out.len());
+                    if n <= room {
+                        out.extend_from_slice(&chunk[..n]);
+                    } else {
+                        out.extend_from_slice(&chunk[..room]);
+                        truncated = true;
+                        if let Some(flag) = &hit_cap {
+                            flag.store(true, Ordering::Release);
+                        }
+                        if !drain_after_cap {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
+fn run_git_bounded(
+    root: &Path,
+    overrides: &[(String, String)],
+    args: &[&str],
+    max_stdout: usize,
+) -> Result<BoundedGitOutput, RpcError> {
+    let mut cmd = base_git_cmd(root, overrides);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
             unavailable("git_unavailable", "Git is not available on this server")
         } else {
             RpcError::internal_error(format!("failed to invoke git: {err}"))
         }
+    })?;
+
+    let hit_cap = StdArc::new(AtomicBool::new(false));
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let cap_flag = StdArc::clone(&hit_cap);
+    let stdout_handle = std::thread::spawn(move || match stdout_pipe {
+        Some(pipe) => read_capped_stream(pipe, max_stdout, Some(cap_flag), false),
+        None => (Vec::new(), false),
+    });
+    let stderr_handle = std::thread::spawn(move || match stderr_pipe {
+        Some(pipe) => read_capped_stream(pipe, MAX_STDERR_BYTES, None, true).0,
+        None => Vec::new(),
+    });
+
+    let deadline = Instant::now() + GIT_TIMEOUT;
+    let mut killed_for_cap = false;
+    let status = loop {
+        if hit_cap.load(Ordering::Acquire) {
+            killed_for_cap = true;
+            let _ = child.kill();
+            break child.wait().map_err(|err| {
+                RpcError::internal_error(format!("failed waiting on capped git process: {err}"))
+            })?;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(RpcError::internal_error(format!(
+                        "git timed out after {}s",
+                        GIT_TIMEOUT.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(RpcError::internal_error(format!(
+                    "failed waiting on git process: {err}"
+                )));
+            }
+        }
+    };
+
+    let (stdout, pipe_truncated) = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(BoundedGitOutput {
+        status,
+        stdout,
+        stderr,
+        stdout_truncated: killed_for_cap || pipe_truncated,
     })
+}
+
+fn fixed_overrides() -> Vec<(String, String)> {
+    FIXED_OVERRIDES
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+fn classify_program_key(key: &str) -> Option<(Option<&'static str>, Option<String>)> {
+    let (section_raw, rest) = key.split_once('.')?;
+    let section = section_raw.to_ascii_lowercase();
+    let (subsection, var_raw) = match rest.rsplit_once('.') {
+        Some((sub, var)) => (Some(sub), var),
+        None => (None, rest),
+    };
+    let var = var_raw.to_ascii_lowercase();
+    match section.as_str() {
+        "filter" => {
+            let sub = subsection?;
+            match var.as_str() {
+                "clean" | "smudge" | "process" => {
+                    Some((Some(""), Some(format!("filter.{sub}.required"))))
+                }
+                "required" => Some((Some("false"), None)),
+                _ => None,
+            }
+        }
+        "diff" => match var.as_str() {
+            "external" => Some((Some(""), None)),
+            "command" | "textconv" if subsection.is_some() => Some((Some(""), None)),
+            "cachetextconv" if subsection.is_some() => Some((Some("false"), None)),
+            _ => None,
+        },
+        "merge" if subsection.is_some() && var == "driver" => Some((Some(""), None)),
+        "gpg" if var == "program" => Some((Some(""), None)),
+        "credential" if var == "helper" => Some((Some(""), None)),
+        "pager" => Some((Some("false"), None)),
+        "core" => match var.as_str() {
+            "fsmonitor" => Some((Some("false"), None)),
+            "hookspath" | "attributesfile" => Some((Some(NULL_DEVICE), None)),
+            "sshcommand" | "gitproxy" | "askpass" | "alternaterefscommand" => {
+                Some((Some(""), None))
+            }
+            "editor" => Some((Some(":"), None)),
+            "pager" => Some((Some("cat"), None)),
+            _ => None,
+        },
+        "sequence" if var == "editor" => Some((Some(":"), None)),
+        "uploadpack" if var == "packobjectshook" => Some((Some(""), None)),
+        "remote" if matches!(var.as_str(), "uploadpack" | "receivepack") => Some((Some(""), None)),
+        "submodule" if var == "update" => Some((Some(""), None)),
+        _ => None,
+    }
+}
+
+/// Enumerate every effective Git config key across all scopes (including
+/// `include` / `includeIf`, local, worktree, global, and system) and build
+/// command-scope overrides neutralizing every program-launching setting.
+/// Fails closed if config enumeration fails, times out, truncates, or contains
+/// non-UTF-8 keys that could evade subsection matching.
+fn collect_readonly_overrides(root: &Path) -> Result<Vec<(String, String)>, RpcError> {
+    let mut overrides = fixed_overrides();
+    let cfg_out = run_git_bounded(
+        root,
+        &overrides,
+        &["config", "--list", "--includes", "-z"],
+        MAX_CONFIG_BYTES,
+    )?;
+    if cfg_out.stdout_truncated {
+        return Err(RpcError::internal_error(
+            "git config output exceeded safety limit",
+        ));
+    }
+    if !cfg_out.status.success() {
+        return Err(RpcError::internal_error(format!(
+            "git config inspection failed: {}",
+            String::from_utf8_lossy(&cfg_out.stderr).trim()
+        )));
+    }
+    let mut seen: HashSet<String> = overrides.iter().map(|(k, _)| k.clone()).collect();
+    for record in cfg_out.stdout.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let key_bytes = record.split(|b| *b == b'\n').next().unwrap_or(record);
+        let key = std::str::from_utf8(key_bytes).map_err(|_| {
+            RpcError::internal_error("git config contains non-UTF-8 key; refusing read-only diff")
+        })?;
+        if let Some((val_opt, extra_required)) = classify_program_key(key) {
+            if let Some(val) = val_opt
+                && seen.insert(key.to_owned())
+            {
+                overrides.push((key.to_owned(), val.to_owned()));
+            }
+            if let Some(req_key) = extra_required
+                && seen.insert(req_key.clone())
+            {
+                overrides.push((req_key, "false".to_owned()));
+            }
+        }
+    }
+    Ok(overrides)
 }
 
 fn is_safe_relative(rel: &str) -> bool {
@@ -159,12 +448,27 @@ fn strip_repo_prefix(path: &str, prefix: &str) -> Option<String> {
     is_safe_relative(&normalized).then_some(normalized)
 }
 
-fn parse_porcelain_z(bytes: &[u8], prefix: &str) -> (usize, usize, usize, Vec<String>) {
+fn parse_porcelain_z(
+    bytes: &[u8],
+    prefix: &str,
+    stream_truncated: bool,
+) -> (usize, usize, usize, Vec<String>, bool) {
+    // If the stdout stream was cut mid-record at MAX_STATUS_BYTES, ignore any
+    // trailing incomplete entry after the last NUL byte.
+    let complete = if stream_truncated {
+        match bytes.iter().rposition(|b| *b == 0) {
+            Some(pos) => &bytes[..=pos],
+            None => &[],
+        }
+    } else {
+        bytes
+    };
     let mut staged = 0usize;
     let mut unstaged = 0usize;
     let mut untracked = 0usize;
     let mut untracked_paths = Vec::new();
-    let mut parts = bytes.split(|b| *b == 0);
+    let mut truncated = stream_truncated;
+    let mut parts = complete.split(|b| *b == 0);
     while let Some(entry) = parts.next() {
         if entry.len() < 4 || entry[2] != b' ' {
             continue;
@@ -180,7 +484,11 @@ fn parse_porcelain_z(bytes: &[u8], prefix: &str) -> (usize, usize, usize, Vec<St
         };
         if x == '?' && y == '?' {
             untracked += 1;
-            untracked_paths.push(rel);
+            if untracked_paths.len() < MAX_FILES {
+                untracked_paths.push(rel);
+            } else {
+                truncated = true;
+            }
         } else {
             if x != ' ' && x != '!' {
                 staged += 1;
@@ -191,14 +499,18 @@ fn parse_porcelain_z(bytes: &[u8], prefix: &str) -> (usize, usize, usize, Vec<St
         }
     }
     untracked_paths.sort();
-    (staged, unstaged, untracked, untracked_paths)
+    (staged, unstaged, untracked, untracked_paths, truncated)
 }
 
-fn truncate_diff_at_file_boundary(raw: &str, budget: usize) -> (&str, bool) {
-    if raw.len() <= budget {
+fn truncate_diff_at_file_boundary(
+    raw: &str,
+    budget: usize,
+    already_truncated: bool,
+) -> (&str, bool) {
+    if !already_truncated && raw.len() <= budget {
         return (raw, false);
     }
-    let mut end = budget;
+    let mut end = raw.len().min(budget);
     while end > 0 && !raw.is_char_boundary(end) {
         end -= 1;
     }
@@ -210,40 +522,80 @@ fn truncate_diff_at_file_boundary(raw: &str, budget: usize) -> (&str, bool) {
     }
 }
 
+/// Open an untracked file beneath `root_dir` component-by-component without
+/// following any symlinks at any ancestor or leaf (`open_dir_nofollow` +
+/// `O_NOFOLLOW | O_NONBLOCK` on Unix, `FollowSymlinks::No` on non-Unix).
+fn open_untracked_nofollow(root_dir: &std::fs::File, rel: &str) -> Option<std::fs::File> {
+    let comps: Vec<&std::ffi::OsStr> = Path::new(rel)
+        .components()
+        .map(|c| match c {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let (leaf, parents) = comps.split_last()?;
+    let mut current: Option<std::fs::File> = None;
+    for part in parents {
+        let base = current.as_ref().unwrap_or(root_dir);
+        let next = cap_primitives::fs::open_dir_nofollow(base, Path::new(part)).ok()?;
+        current = Some(next);
+    }
+    let parent_fd = current.as_ref().unwrap_or(root_dir);
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        openat(parent_fd, *leaf, flags, Mode::empty())
+            .ok()
+            .map(std::fs::File::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut opts = cap_primitives::fs::OpenOptions::new();
+        opts.read(true)
+            ._cap_fs_ext_follow(cap_primitives::fs::FollowSymlinks::No);
+        cap_primitives::fs::open(parent_fd, Path::new(leaf), &opts).ok()
+    }
+}
+
 fn build_untracked_file(
-    root: &Path,
+    root_dir: Option<&std::fs::File>,
     rel: &str,
     remaining_budget: &mut usize,
     truncated: &mut bool,
 ) -> DiffPreviewFile {
-    let full = root.join(rel);
     let mut file = DiffPreviewFile {
         path: rel.to_owned(),
         old_path: None,
         status: DiffPreviewFileStatus::Added,
         hunks: Vec::new(),
     };
-    let Ok(meta) = std::fs::symlink_metadata(&full) else {
+    let Some(root_dir) = root_dir else {
         return file;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return file;
-    }
-    let Ok(parent) = full.parent().map(dunce::canonicalize).transpose() else {
+    let Some(handle) = open_untracked_nofollow(root_dir, rel) else {
         return file;
     };
-    if !parent.is_some_and(|p| p.starts_with(root)) {
+    let Ok(meta) = handle.metadata() else {
+        return file;
+    };
+    if !meta.is_file() {
         return file;
     }
-    let size = meta.len() as usize;
-    if size > MAX_UNTRACKED_FILE_BYTES || size > *remaining_budget {
+    let limit = MAX_UNTRACKED_FILE_BYTES.min(*remaining_budget);
+    if meta.len() > limit as u64 {
         *truncated = true;
         return file;
     }
-    let Ok(bytes) = std::fs::read(&full) else {
+    let mut bytes = Vec::new();
+    if handle
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return file;
-    };
-    if bytes.len() > MAX_UNTRACKED_FILE_BYTES || bytes.len() > *remaining_budget {
+    }
+    if bytes.len() > limit {
         *truncated = true;
         return file;
     }
@@ -272,16 +624,49 @@ fn build_untracked_file(
 }
 
 fn read_workspace_git_diff(session_id: SessionKey, root: &Path) -> Result<Value, RpcError> {
-    let probe = run_git(root, &["rev-parse", "--is-inside-work-tree"])?;
-    if !probe.status.success() || String::from_utf8_lossy(&probe.stdout).trim() != "true" {
+    let base_overrides = fixed_overrides();
+    let probe = run_git_bounded(
+        root,
+        &base_overrides,
+        &["rev-parse", "--is-inside-work-tree"],
+        MAX_META_BYTES,
+    )?;
+    if probe.stdout_truncated
+        || !probe.status.success()
+        || String::from_utf8_lossy(&probe.stdout).trim() != "true"
+    {
         return Err(unavailable(
             "not_git_repository",
             "Workspace is not a Git repository",
         ));
     }
 
-    let branch_out = run_git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-    let branch = if branch_out.status.success() {
+    let overrides = collect_readonly_overrides(root)?;
+
+    let top_out = run_git_bounded(
+        root,
+        &overrides,
+        &["rev-parse", "--show-toplevel"],
+        MAX_META_BYTES,
+    )?;
+    let toplevel = dunce::canonicalize(String::from_utf8_lossy(&top_out.stdout).trim()).ok();
+    if top_out.stdout_truncated
+        || !top_out.status.success()
+        || !toplevel.is_some_and(|top| root.starts_with(top))
+    {
+        return Err(unavailable(
+            "not_git_repository",
+            "Workspace is not inside a valid Git work tree",
+        ));
+    }
+
+    let branch_out = run_git_bounded(
+        root,
+        &overrides,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        MAX_META_BYTES,
+    )?;
+    let branch = if !branch_out.stdout_truncated && branch_out.status.success() {
         let name = String::from_utf8_lossy(&branch_out.stdout)
             .trim()
             .to_owned();
@@ -289,12 +674,22 @@ fn read_workspace_git_diff(session_id: SessionKey, root: &Path) -> Result<Value,
     } else {
         None
     };
-    let head_out = run_git(root, &["rev-parse", "--quiet", "--verify", "HEAD"])?;
-    let has_head = head_out.status.success();
+    let head_out = run_git_bounded(
+        root,
+        &overrides,
+        &["rev-parse", "--quiet", "--verify", "HEAD"],
+        MAX_META_BYTES,
+    )?;
+    let has_head = !head_out.stdout_truncated && head_out.status.success();
     let detached = has_head && branch.is_none();
 
-    let prefix_out = run_git(root, &["rev-parse", "--show-prefix"])?;
-    let prefix = if prefix_out.status.success() {
+    let prefix_out = run_git_bounded(
+        root,
+        &overrides,
+        &["rev-parse", "--show-prefix"],
+        MAX_META_BYTES,
+    )?;
+    let prefix = if !prefix_out.stdout_truncated && prefix_out.status.success() {
         String::from_utf8_lossy(&prefix_out.stdout)
             .trim_end_matches(&['\r', '\n'][..])
             .to_owned()
@@ -302,36 +697,37 @@ fn read_workspace_git_diff(session_id: SessionKey, root: &Path) -> Result<Value,
         String::new()
     };
 
-    let status_out = run_git(
+    let status_out = run_git_bounded(
         root,
+        &overrides,
         &[
-            "-c",
-            "core.quotepath=false",
             "status",
             "--porcelain=v1",
             "-z",
             "-uall",
+            "--ignore-submodules=all",
             "--",
             ".",
         ],
+        MAX_STATUS_BYTES,
     )?;
-    if !status_out.status.success() {
+    if !status_out.stdout_truncated && !status_out.status.success() {
         return Err(RpcError::internal_error(format!(
             "git status failed: {}",
             String::from_utf8_lossy(&status_out.stderr).trim()
         )));
     }
-    let (staged_count, unstaged_count, untracked_count, untracked_paths) =
-        parse_porcelain_z(&status_out.stdout, &prefix);
+    let (staged_count, unstaged_count, untracked_count, untracked_paths, status_truncated) =
+        parse_porcelain_z(&status_out.stdout, &prefix, status_out.stdout_truncated);
 
     let diff_args: &[&str] = if has_head {
         &[
-            "-c",
-            "core.quotepath=false",
             "diff",
             "--relative",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
+            "--ignore-submodules=all",
             "-M",
             "HEAD",
             "--",
@@ -339,20 +735,20 @@ fn read_workspace_git_diff(session_id: SessionKey, root: &Path) -> Result<Value,
         ]
     } else {
         &[
-            "-c",
-            "core.quotepath=false",
             "diff",
             "--relative",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
+            "--ignore-submodules=all",
             "-M",
             "--cached",
             "--",
             ".",
         ]
     };
-    let diff_out = run_git(root, diff_args)?;
-    if !diff_out.status.success() {
+    let diff_out = run_git_bounded(root, &overrides, diff_args, MAX_DIFF_BYTES)?;
+    if !diff_out.stdout_truncated && !diff_out.status.success() {
         return Err(RpcError::internal_error(format!(
             "git diff failed: {}",
             String::from_utf8_lossy(&diff_out.stderr).trim()
@@ -360,7 +756,9 @@ fn read_workspace_git_diff(session_id: SessionKey, root: &Path) -> Result<Value,
     }
 
     let raw_diff = String::from_utf8_lossy(&diff_out.stdout);
-    let (bounded_diff, mut truncated) = truncate_diff_at_file_boundary(&raw_diff, MAX_DIFF_BYTES);
+    let (bounded_diff, diff_truncated) =
+        truncate_diff_at_file_boundary(&raw_diff, MAX_DIFF_BYTES, diff_out.stdout_truncated);
+    let mut truncated = status_truncated || diff_truncated;
     let mut remaining_budget = MAX_DIFF_BYTES.saturating_sub(bounded_diff.len());
 
     let mut files = Vec::new();
@@ -384,6 +782,8 @@ fn read_workspace_git_diff(session_id: SessionKey, root: &Path) -> Result<Value,
         }
     }
 
+    let root_dir =
+        cap_primitives::fs::open_ambient_dir(root, cap_primitives::ambient_authority()).ok();
     for rel in untracked_paths {
         if seen_paths.contains(&rel) {
             continue;
@@ -394,7 +794,7 @@ fn read_workspace_git_diff(session_id: SessionKey, root: &Path) -> Result<Value,
         }
         seen_paths.insert(rel.clone());
         files.push(build_untracked_file(
-            root,
+            root_dir.as_ref(),
             &rel,
             &mut remaining_budget,
             &mut truncated,
