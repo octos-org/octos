@@ -31,3 +31,8 @@ workspace = true
 
 [dev-dependencies]
 tokio-test = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "recall_open"
+harness = false
