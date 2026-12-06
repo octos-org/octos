@@ -431,6 +431,10 @@ pub struct HostManaged {
     /// The pairing code the host asked for, if any. Pairing is off (the
     /// `/pair/*` routes answer 404) while this is `None`.
     pairing: Mutex<Option<Arc<PairingState>>>,
+    /// Issue #3494 (`--disable-query-token`): when set, `token=`/`_token=`
+    /// URL authentication is refused on every route — the credential can
+    /// never ride in a URL.
+    disable_query_token: bool,
 }
 
 impl std::fmt::Debug for HostManaged {
@@ -464,6 +468,7 @@ impl HostManaged {
         host_token: String,
         external_token: Option<String>,
         port: u16,
+        disable_query_token: bool,
     ) -> eyre::Result<Self> {
         validate_token(HOST_TOKEN_ENV, &host_token)?;
         let external_token = external_token.filter(|token| !token.is_empty());
@@ -485,10 +490,19 @@ impl HostManaged {
             ],
             server_origin: format!("http://127.0.0.1:{port}"),
             pairing: Mutex::new(None),
+            disable_query_token,
         })
     }
 
     /// Resolve a bearer token. Only the two configured tokens authenticate.
+    /// Issue #3494: whether URL-token authentication is disabled
+    /// (`--disable-query-token`). The router refuses `token=`/`_token=`
+    /// query auth when true; `Authorization` and the `octos.bearer`
+    /// subprotocol are unaffected.
+    pub fn query_token_disabled(&self) -> bool {
+        self.disable_query_token
+    }
+
     pub fn resolve(&self, token: &str) -> Option<AuthIdentity> {
         if token.is_empty() {
             return None;

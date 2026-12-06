@@ -170,7 +170,11 @@ In order of preference:
    handshake in which the server selects none of the offered protocols.
 3. `?token=<token>`, kept for compatibility. It is never logged (request
    spans record route templates), but URLs can end up in browser history, so
-   prefer 2.
+   prefer 2. A host can disable this compatibility path entirely by starting
+   the serve with `--disable-query-token`: then `token=` and `_token=` URL
+   auth is refused on every route (401) and only `Authorization` and the
+   bearer subprotocol authenticate. Plain `octos serve` and host-managed
+   serves without the flag keep accepting query tokens.
 
 The subprotocol path works on every `octos serve`, not only host-managed.
 

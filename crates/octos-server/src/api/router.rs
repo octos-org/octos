@@ -1170,8 +1170,28 @@ fn trust_proxy_profile_header_enabled() -> bool {
     env_flag_enabled("OCTOS_TRUST_PROXY_PROFILE_HEADER") || !trusted_proxy_cidrs().is_empty()
 }
 
+/// Issue #3494: query-token auth is allowed unless a host-managed serve was
+/// started with `--disable-query-token`. Plain serve and host-managed
+/// serves without the flag keep the compatibility behaviour unchanged.
+fn query_token_allowed(state: &AppState) -> bool {
+    state
+        .host_managed
+        .as_ref()
+        .map_or(true, |hm| !hm.query_token_disabled())
+}
+
 fn extract_token(req: &axum::http::Request<axum::body::Body>) -> String {
-    let query = route_allows_query_token(req.uri().path())
+    extract_token_with_query(req, true)
+}
+
+/// Issue #3494: with `allow_query == false` (host-managed serve started with
+/// `--disable-query-token`) `token=`/`_token=` URL auth is refused on every
+/// route; `Authorization` and the `octos.bearer` subprotocol still extract.
+fn extract_token_with_query(
+    req: &axum::http::Request<axum::body::Body>,
+    allow_query: bool,
+) -> String {
+    let query = (allow_query && route_allows_query_token(req.uri().path()))
         .then(|| req.uri().query())
         .flatten();
     extract_token_parts(req.headers(), query)
@@ -1355,7 +1375,7 @@ async fn user_auth_middleware(
     mut req: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<axum::response::Response, StatusCode> {
-    let token = extract_token(&req);
+    let token = extract_token_with_query(&req, query_token_allowed(&state));
     let method = req.method().clone();
     let uri = req.uri().clone();
     let profile_id = req
@@ -1459,7 +1479,7 @@ async fn admin_auth_middleware(
     mut req: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<axum::response::Response, StatusCode> {
-    let token = extract_token(&req);
+    let token = extract_token_with_query(&req, query_token_allowed(&state));
     let method = req.method().clone();
 
     match resolve_identity(&state, &token).await {
@@ -1476,6 +1496,31 @@ async fn admin_auth_middleware(
         _ => {
             log_admin_auth_rejection(&method, request_log_path(&req), &token);
             Err(StatusCode::UNAUTHORIZED)
+        }
+    }
+}
+
+#[cfg(test)]
+mod disable_query_token_tests {
+    use super::*;
+
+    /// #3494: the flag refuses `token=`/`_token=` URL auth on every route
+    /// while `Authorization` and the bearer subprotocol keep extracting.
+    #[test]
+    fn disable_query_token_refuses_url_tokens_and_keeps_header_paths() {
+        for alias in ["token", "_token"] {
+            let mut req = axum::http::Request::builder()
+                .uri(format!("/api/files/x?{alias}=abc123"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(extract_token_with_query(&req, false), "");
+            assert_eq!(extract_token_with_query(&req, true), "abc123");
+            // Authorization header always extracts, flag on or off.
+            req.headers_mut().insert(
+                axum::http::header::AUTHORIZATION,
+                axum::http::HeaderValue::from_static("Bearer hdr-tok"),
+            );
+            assert_eq!(extract_token_with_query(&req, false), "hdr-tok");
         }
     }
 }
