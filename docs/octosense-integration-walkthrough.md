@@ -57,7 +57,7 @@ before allowing a host-driven turn to use the registered tools.
 Suppose a person asks Calendar, “What is on my calendar today?” The host has
 prepared Calendar's peer and opened the human conversation session described
 below. Follow the request in
-[the OUP dispatcher](../crates/octos-cli/src/api/ui_protocol_transport.rs):
+[the OUP dispatcher](../crates/octos-server/src/api/ui_protocol_transport.rs):
 
 1. **Submit and check the turn.** OctoSense sends `turn/start` for that session
    with the person's message and `origin.kind = person`. The dispatcher checks
@@ -195,7 +195,7 @@ purged.
 | `peer/purge` | Erases transcripts, memory, control files and Octos-owned workspace data; invalidates stale sessions. Tombstones and an audit record survive so a retry with the same token can return `already_purged`. This is separate from deleting the app's business data. |
 
 Read `raw_peer_model_set` and `raw_peer_context_close` in the dispatcher,
-[the purge handler](../crates/octos-cli/src/api/ui_protocol_peer_purge.rs)
+[the purge handler](../crates/octos-server/src/api/ui_protocol_peer_purge.rs)
 and [purge records](../crates/octos-cli/src/peers/purge.rs). A busy purge returns
 `peer_purge_busy` with the peer closed; the host retries to finish cleanup.
 OctoSense selects the model lane during peer preparation, closes released
@@ -233,7 +233,7 @@ client bearer token. Stdin stays open as a process lifeline. The host connects
 to `/api/ui-protocol/ws` with its bearer token; external clients have a restricted
 method and session scope. In particular, they cannot open host-owned app-peer
 sessions. See [host-managed serve](HOST_MANAGED_SERVE.md) and
-[its access checks](../crates/octos-cli/src/api/host_managed.rs).
+[its access checks](../crates/octos-server/src/api/host_managed.rs).
 
 Keep the credentials distinct:
 
@@ -306,14 +306,14 @@ requests and UI events proceed while an agent is waiting.
 
 Use these entry points when following a specific part of the request:
 
-1. [OUP types](../crates/octos-core/src/ui_protocol.rs): commands, events,
+1. [OUP types](../crates/octos-ui-protocol/src/ui_protocol.rs): commands, events,
    `SessionKey` references, turn IDs, `TurnOrigin` and peer notifications.
    OUP uses JSON-RPC requests, responses and notifications. `turn/start`
    acknowledges admission; subsequent message events and terminal state carry
    the answer and execution outcome.
 2. [Local runtime bootstrap](../crates/octos-cli/src/runtime/local_oup.rs):
    builds runtime state from a configured profile and model provider.
-3. [OUP transport and dispatcher](../crates/octos-cli/src/api/ui_protocol_transport.rs):
+3. [OUP transport and dispatcher](../crates/octos-server/src/api/ui_protocol_transport.rs):
    WebSocket and stdio connection loops, session opening, admission, subscriptions,
    `run_standalone_turn`, event forwarding and shutdown.
 4. [Peer app binding](../crates/octos-cli/src/peers/app_binding.rs): canonical
@@ -329,7 +329,7 @@ Use these entry points when following a specific part of the request:
 
 ## Tests
 
-[Host-tool protocol tests](../crates/octos-cli/src/api/ui_protocol_peer_host_tools_tests.rs)
+[Host-tool protocol tests](../crates/octos-server/src/peers/host_tools.rs)
 exercise registration, connection ownership, dispatch and failure boundaries.
 The [embedded module tests](../crates/octos-cli/src/embedded.rs) cover profile
 requirements, session opening and pipe-close shutdown with 8 MiB stacks.
