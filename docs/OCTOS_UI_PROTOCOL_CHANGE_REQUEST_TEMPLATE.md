@@ -25,3 +25,20 @@ Copy this file and fill it in for every UI Protocol change. Naming:
   era; it receives no new rows and is not a merge gate.
 
 <What changes, why, the wire/durability contract, and compatibility notes.>
+
+## Amendments & changelog
+
+Use this section when a *later* change revises a decision in this record —
+the original record above stays frozen (history is never rewritten in
+place):
+
+- **Amendment**: `UPCR-YYYY-RXXXXXXXX — <new id> amends this record's
+  <section>` with a one-line summary and a link. The amending record cites
+  this id in its own first line and states which parts it replaces.
+- **Changelog**: append-only list of dated entries (`YYYY-MM-DD — note`),
+  newest last, for status changes (accepted/superseded) and landed
+  amendments. Editorial fixes that touch no wire/durability semantics are
+  not recorded.
+
+No extra gate: this section follows the same review and CI as the rest of
+the record; `lint-upcr-registry.py` does not parse it.
