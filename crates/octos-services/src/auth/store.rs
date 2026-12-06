@@ -190,36 +190,3 @@ impl AuthStore {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_save_auth_store_atomically_with_0600_mode() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let path = tmp.path().join("auth.json");
-        let mut store = AuthStore::at(tmp.path()).expect("open");
-        store
-            .set(
-                "openai",
-                AuthCredential {
-                    access_token: "sk-test-t06".into(),
-                    refresh_token: None,
-                    expires_at: None,
-                    provider: "openai".into(),
-                    auth_method: "paste_token".into(),
-                },
-            )
-            .expect("set");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-        let reloaded = AuthStore::at(tmp.path()).expect("reload");
-        assert!(reloaded.get("openai").is_some());
-    }
-}

@@ -365,58 +365,6 @@ async fn reject_ingress_bind(
     (1008, "session_ingress_revoked")
 }
 
-#[cfg(test)]
-fn test_ingress_bind_read_gates()
--> &'static std::sync::Mutex<HashMap<SessionKey, Arc<tokio::sync::Semaphore>>> {
-    static GATES: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<SessionKey, Arc<tokio::sync::Semaphore>>>,
-    > = std::sync::OnceLock::new();
-    GATES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-#[cfg(test)]
-async fn await_ingress_bind_read_gate(session: &SessionKey) {
-    let gate = test_ingress_bind_read_gates()
-        .lock()
-        .unwrap()
-        .remove(session);
-    if let Some(gate) = gate {
-        let _permit = gate.acquire().await.expect("test bind gate remains open");
-    }
-}
-
-#[cfg(not(test))]
-async fn await_ingress_bind_read_gate(_session: &SessionKey) {}
-
-#[cfg(test)]
-type IngressAdmissionGate = (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>);
-
-#[cfg(test)]
-fn test_ingress_bind_admission_gates()
--> &'static std::sync::Mutex<HashMap<SessionKey, IngressAdmissionGate>> {
-    static GATES: std::sync::OnceLock<std::sync::Mutex<HashMap<SessionKey, IngressAdmissionGate>>> =
-        std::sync::OnceLock::new();
-    GATES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-#[cfg(test)]
-async fn await_ingress_bind_admission_gate(session: &SessionKey) {
-    let gate = test_ingress_bind_admission_gates()
-        .lock()
-        .unwrap()
-        .remove(session);
-    if let Some((entered, release)) = gate {
-        entered.add_permits(1);
-        let _permit = release
-            .acquire()
-            .await
-            .expect("admission gate remains open");
-    }
-}
-
-#[cfg(not(test))]
-async fn await_ingress_bind_admission_gate(_session: &SessionKey) {}
-
 async fn bind_ingress_generation(
     state: &AppState,
     contracts: &UiProtocolContractStores,
@@ -428,7 +376,6 @@ async fn bind_ingress_generation(
 ) -> Result<(u64, crate::ui_stores::background_work::ScopeLease), (u16, &'static str)> {
     // Complete the blocking read before taking the global admission lock. The
     // same snapshot and timestamp still drive validation and observation.
-    await_ingress_bind_read_gate(&scope.session_id).await;
     let _grant_guard = lock_background_grant_observation(state, &scope.session_id, profile).await;
     let grant_snapshot = state
         .work_secret_store
@@ -438,7 +385,6 @@ async fn bind_ingress_generation(
             warn!(%error, "cannot read ingress grants during connection bind");
             (1011, "session_ingress_unavailable")
         })?;
-    await_ingress_bind_admission_gate(&scope.session_id).await;
     let active = active_turns.lock().await;
     let now = chrono::Utc::now();
     let grant = match octos_agent::bridge::work_secret::WorkSecretGrantStore::validate_records_at(

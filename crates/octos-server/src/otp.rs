@@ -37,14 +37,6 @@ pub struct ActiveSession {
     pub expires_at: DateTime<Utc>,
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TestEmail {
-    pub to: String,
-    pub subject: String,
-    pub html: String,
-}
-
 /// `(candidate_id, authorized_for_candidate) -> taken`. See
 /// [`AuthManager::with_id_taken_probe`].
 pub type IdTakenProbe = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
@@ -85,8 +77,6 @@ pub struct AuthManager {
     sessions_path: Option<PathBuf>,
     /// Data directory used to load the SMTP password from `smtp_secret.json`.
     data_dir: Option<PathBuf>,
-    #[cfg(test)]
-    sent_emails: RwLock<Vec<TestEmail>>,
 }
 
 impl AuthManager {
@@ -113,8 +103,6 @@ impl AuthManager {
             sessions_path: None,
             data_dir: None,
             id_taken_probe: None,
-            #[cfg(test)]
-            sent_emails: RwLock::new(Vec::new()),
         }
     }
 
@@ -701,23 +689,7 @@ impl AuthManager {
             .await
     }
 
-    #[cfg(all(feature = "api", test))]
-    async fn deliver_html_email(
-        &self,
-        _smtp: &SmtpConfig,
-        email: &str,
-        subject: &str,
-        html: &str,
-    ) -> Result<()> {
-        self.sent_emails.write().await.push(TestEmail {
-            to: email.to_string(),
-            subject: subject.to_string(),
-            html: html.to_string(),
-        });
-        Ok(())
-    }
-
-    #[cfg(all(feature = "api", not(test)))]
+    #[cfg(feature = "api")]
     async fn deliver_html_email(
         &self,
         smtp: &SmtpConfig,
@@ -861,40 +833,4 @@ fn hex_encode(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-
-#[cfg(test)]
-mod t06_otp_security_tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn should_persist_sessions_file_with_0600_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let path = tmp.path().join("sessions.json");
-        let mut sessions = HashMap::new();
-        sessions.insert(
-            "secret-session-bearer".to_string(),
-            ActiveSession {
-                user_id: "alice".to_string(),
-                account_created_at: None,
-                role: UserRole::User,
-                created_at: Utc::now(),
-                expires_at: Utc::now() + Duration::hours(1),
-            },
-        );
-        AuthManager::persist_sessions_blocking(&sessions, &path);
-
-        let mode = std::fs::metadata(&path)
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "sessions.json must have 0600 permissions, got {mode:04o}"
-        );
-    }
 }

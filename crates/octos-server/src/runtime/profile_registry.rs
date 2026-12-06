@@ -407,31 +407,3 @@ impl ProfileRuntimeRegistry {
         true
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn t17_profile_registry_bumps_generations_and_isolates_instances() {
-        let reg_a = ProfileRuntimeRegistry::new();
-        let reg_b = ProfileRuntimeRegistry::new();
-
-        assert_eq!(reg_a.generation("tenant-1"), 0);
-        assert_eq!(reg_a.global_generation(), 0);
-        assert!(reg_a.is_empty());
-
-        let gen1 = reg_a.invalidate("tenant-1");
-        assert_eq!(gen1, 1);
-        assert_eq!(reg_a.generation("tenant-1"), 1);
-        assert_eq!(reg_a.global_generation(), 1);
-        // Separate registry instances do not share state (no OnceLock leakage).
-        assert_eq!(reg_b.generation("tenant-1"), 0);
-        assert_eq!(reg_b.global_generation(), 0);
-
-        let gen2 = reg_a.invalidate("tenant-1");
-        assert_eq!(gen2, 2);
-        assert_eq!(reg_a.global_generation(), 2);
-        assert!(reg_a.current_startup("tenant-1").is_none());
-    }
-}

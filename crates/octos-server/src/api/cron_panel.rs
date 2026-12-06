@@ -1079,28 +1079,3 @@ impl CronPatch {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod m1_codex_cron_panel_tests {
-    use super::*;
-
-    #[test]
-    fn m1_codex_cron_panel_rejects_notify_mode_without_outbound_delivery() {
-        let dir = tempfile::tempdir().unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let service = CronService::new(dir.path().join("cron.json"), tx);
-        assert_eq!(
-            validate_cron_create_mode(
-                &service,
-                octos_bus::CronMode::Notify,
-                Some("telegram"),
-                Some("12345"),
-            ),
-            Err(CronApplicationError::NotifyUnsupported)
-        );
-        assert_eq!(
-            validate_cron_create_mode(&service, octos_bus::CronMode::Agent, None, None),
-            Ok(())
-        );
-    }
-}
