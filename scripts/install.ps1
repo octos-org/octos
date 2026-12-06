@@ -175,22 +175,26 @@ function Test-Command($cmd) {
 
 # Verify a downloaded bundle against its `.sha256` sidecar — the standard
 # `sha256sum` line that bundle-release.sh publishes next to every asset
-# (#2514). A mismatch aborts the install; a missing or unparseable sidecar
-# (pre-rc.12 releases, air-gapped mirrors, mirrors that answer 200 with an
-# error page) only warns — there is nothing published to verify against.
+# since rc.12 (#2514). A mismatch, a MISSING sidecar, or an unparseable one
+# all abort the install — a release without a sidecar is an anomaly, not
+# something to install unverified (#3495).
 function Test-BundleChecksum([string]$ZipPath, [string]$SidecarPath) {
     $name = Split-Path -Leaf $ZipPath
     if (-not (Test-Path $SidecarPath)) {
-        Warn "no $name.sha256 sidecar found — skipping checksum verification"
-        return
+        Err "no $name.sha256 sidecar found — refusing to install an unverified bundle"
     }
     # Must parse as a sha256sum line ("<64-hex>  <filename>"). A 0-byte
     # sidecar yields a null first line — guard that explicitly rather than
     # relying on how the match operators treat a null LHS.
     $firstLine = Get-Content $SidecarPath -TotalCount 1
     if ([string]::IsNullOrEmpty($firstLine) -or $firstLine -notmatch '^[0-9a-fA-F]{64}\s+') {
-        Warn "malformed $name.sha256 sidecar — skipping checksum verification"
-        return
+        Err "malformed $name.sha256 sidecar — refusing to install an unverified bundle"
+    }
+    # The sidecar must name THIS asset — a sidecar for another artifact must
+    # not verify this bundle.
+    $sidecarName = ($firstLine.Trim() -split '\s+')[1]
+    if (-not $sidecarName -or $sidecarName.TrimStart('*').Trim() -ne $name) {
+        Err "$name.sha256 sidecar names a different asset — refusing to install an unverified bundle"
     }
     $expectedHash = ($firstLine.Trim() -split '\s+')[0]
     # -ne is case-insensitive, so either hash case verifies — same as GNU
