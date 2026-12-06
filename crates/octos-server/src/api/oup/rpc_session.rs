@@ -241,6 +241,13 @@ pub(super) async fn handle_session_open_with_mode(
         outcome.result.opened.work_mode,
         &mut outcome.result.opened.capabilities,
     );
+    session_worktree::advertise(
+        ws,
+        state,
+        &outcome.store,
+        outcome.result.opened.work_mode,
+        &mut outcome.result.opened.capabilities,
+    );
     let spend_profile = pinned_profile_id
         .map(str::to_owned)
         .or_else(|| outcome.result.opened.active_profile_id.clone());
@@ -1638,7 +1645,7 @@ pub(super) async fn open_session_result_with_mode(
                 // storage identity. No-op when the store wasn't relocated.
                 if requested_workspace
                     .as_ref()
-                    .is_some_and(|requested| requested != &runtime.workspace_root)
+                    .is_some_and(|requested| requested != &runtime.logical_workspace_root)
                 {
                     return Err(shared_transcript_error());
                 }
@@ -1663,10 +1670,10 @@ pub(super) async fn open_session_result_with_mode(
                     embedder: runtime.profile.embedder.clone(),
                     recall: Some(runtime.memory.recall.clone()),
                 });
-                effective_workspace_root = Some(runtime.workspace_root.clone());
+                effective_workspace_root = Some(runtime.logical_workspace_root.clone());
                 effective_runtime_hint = effective_workspace_hint
                     .as_ref()
-                    .map(|_| runtime.workspace_root.clone());
+                    .map(|_| runtime.logical_workspace_root.clone());
                 // Sticky marker: record this profile as the folder's active one
                 // so a later bare launch resumes it deterministically (beats the
                 // store-mtime recency fallback in `derive_sticky_profile`). Gated
@@ -1676,11 +1683,11 @@ pub(super) async fn open_session_result_with_mode(
                 // (client cwd OR operator `appui_default_session_cwd`), and a
                 // no-hint (web/gateway) session that stays in its data-dir
                 // workspace never drops a stray marker there. Written to the
-                // runtime's canonical `workspace_root` (the store's actual parent,
+                // runtime's canonical `logical_workspace_root` (the store's actual parent,
                 // post-canonicalize), not the raw hint. Best-effort in the helper.
                 if state.session_cache.sessions_in_cwd() && effective_workspace_hint.is_some() {
                     crate::runtime::session::write_active_profile_marker(
-                        &runtime.workspace_root,
+                        &runtime.logical_workspace_root,
                         &profile_runtime.profile_id,
                         match connection_profile_id {
                             Some(profile_id) => crate::runtime::session::ActiveProfileOwner::User {
