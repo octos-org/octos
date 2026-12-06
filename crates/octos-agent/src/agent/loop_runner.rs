@@ -1437,13 +1437,14 @@ impl Agent {
                             );
                         }
                         match self
-                            .call_llm_with_hooks_silent(
+                            .call_llm_with_hooks(
                                 &checkpoint_messages,
                                 &tools_spec,
                                 &checkpoint_config,
                                 iteration,
                                 &total_usage,
                                 &mut turn,
+                                /*emit_progress=*/ false,
                                 tracker,
                             )
                             .await
@@ -1534,6 +1535,7 @@ impl Agent {
                             iteration,
                             &total_usage,
                             &mut turn,
+                            /*emit_progress=*/ true,
                             tracker,
                         )
                         .await
@@ -1570,6 +1572,7 @@ impl Agent {
                                     iteration,
                                     &total_usage,
                                     &mut turn,
+                                    /*emit_progress=*/ true,
                                     tracker,
                                 )
                                 .await
@@ -2720,6 +2723,7 @@ impl Agent {
                         iteration,
                         &total_usage,
                         &mut turn,
+                        /*emit_progress=*/ true,
                         tracker,
                     )
                     .await

@@ -179,7 +179,10 @@ fn command_field(tool: &str, key: &str) -> std::result::Result<&'static ConfigFi
     })?;
     fields.iter().find(|f| f.key == key).ok_or_else(|| {
         let valid: Vec<&str> = fields.iter().map(|f| f.key).collect();
-        format!("Unknown key '{key}' for {tool}. Valid keys: {}", valid.join(", "))
+        format!(
+            "Unknown key '{key}' for {tool}. Valid keys: {}",
+            valid.join(", ")
+        )
     })
 }
 

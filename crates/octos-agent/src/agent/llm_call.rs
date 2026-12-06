@@ -21,63 +21,16 @@ impl Agent {
     /// Call the LLM with before/after lifecycle hooks.
     /// Automatically retries on empty responses and retryable stream errors.
     ///
+    /// `emit_progress = false` is the internal checkpoint call: it retains
+    /// hooks, retries, usage attribution and provider failover, but does not
+    /// stream private reflection into the user's transcript.
+    ///
     /// `tracker` counts the call as open until it returns. The caller records
     /// the returned usage before its next await, so an interrupt (which stops
     /// the turn at an await) finds the tracker exact; a call cut off before
     /// it returned stays open, and the turn's total is then unknown.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn call_llm_with_hooks(
-        &self,
-        messages: &[Message],
-        tools_spec: &[ToolSpec],
-        config: &ChatConfig,
-        iteration: u32,
-        total_usage: &TokenUsage,
-        turn: &mut LoopTurnState,
-        tracker: Option<&TokenTracker>,
-    ) -> Result<(ChatResponse, bool, Option<f64>)> {
-        self.call_llm_with_hooks_mode(
-            messages,
-            tools_spec,
-            config,
-            iteration,
-            total_usage,
-            turn,
-            true,
-            tracker,
-        )
-        .await
-    }
-
-    /// Internal checkpoint call: retain hooks, retries, usage attribution and
-    /// provider failover, but do not stream private reflection into the user's
-    /// transcript.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn call_llm_with_hooks_silent(
-        &self,
-        messages: &[Message],
-        tools_spec: &[ToolSpec],
-        config: &ChatConfig,
-        iteration: u32,
-        total_usage: &TokenUsage,
-        turn: &mut LoopTurnState,
-        tracker: Option<&TokenTracker>,
-    ) -> Result<(ChatResponse, bool, Option<f64>)> {
-        self.call_llm_with_hooks_mode(
-            messages,
-            tools_spec,
-            config,
-            iteration,
-            total_usage,
-            turn,
-            false,
-            tracker,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn call_llm_with_hooks_mode(
         &self,
         messages: &[Message],
         tools_spec: &[ToolSpec],
