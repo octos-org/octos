@@ -69,7 +69,6 @@ pub use octos_store::setup_state_store;
 pub mod skills_scope;
 pub use octos_services::soul_service;
 pub use octos_store::smtp_secret_store;
-pub mod status_indicator;
 pub mod status_layers;
 pub mod stream_reporter;
 pub use octos_services::tenant;

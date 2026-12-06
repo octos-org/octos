@@ -571,7 +571,7 @@ impl AuthManager {
     /// (`deployment_mode == Local` AND a loopback peer). Treat a call to this
     /// as "the caller has already proven this is a local solo box."
     ///
-    /// `user_id`/`role` are recorded on the session as-is; `validate_session`
+    /// `user_id`/`role` are recorded on the session as-is; `validated_session_user`
     /// later re-reads the live role from the user store, so a stale role here
     /// cannot escalate privileges.
     pub async fn create_session_for_user(&self, user_id: &str, role: UserRole) -> Result<String> {
@@ -601,14 +601,6 @@ impl AuthManager {
         }
 
         Ok(token)
-    }
-
-    /// Validate a session token. Returns (user_id, role) if valid.
-    /// Re-reads user role from disk to reflect role changes / deletions.
-    pub async fn validate_session(&self, token: &str) -> Option<(String, UserRole)> {
-        self.validated_session_user(token)
-            .await
-            .map(|user| (user.id, user.role))
     }
 
     /// Return the account whose identity and role were checked for this token.

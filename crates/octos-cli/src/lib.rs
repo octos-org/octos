@@ -63,7 +63,6 @@ pub use octos_server::skills_dev;
 pub use octos_server::skills_scope;
 pub use octos_server::smtp_secret_store;
 pub use octos_server::soul_service;
-pub use octos_server::status_indicator;
 pub use octos_server::status_layers;
 pub use octos_server::steer_return;
 pub use octos_server::stream_reporter;
