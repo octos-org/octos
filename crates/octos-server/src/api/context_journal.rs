@@ -116,6 +116,37 @@ fn journal_session_prefix(root: &Path) -> String {
     format!("{session}-")
 }
 
+/// Remove every transition sidecar for the session of `root` EXCEPT
+/// `keep` (the just-promoted active journal). Reuses remove_store's
+/// session-prefix match, so only same-session orphans go away — other
+/// sessions' stores and the current active file are untouched. Individual
+/// failures are tolerated and logged: cleanup must never block a
+/// successful promotion, and a crash mid-cleanup leaves only garbage that
+/// the next promotion will collect.
+fn remove_stale_journals(root: &Path, keep: &Path) {
+    let prefix = journal_session_prefix(root);
+    let Some(parent) = root.parent() else { return };
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        if entry.path() == keep {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(&prefix) && name.ends_with(".transitions.jsonl")) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(entry.path())
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, file = %entry.path().display(), "obsolete context journal cleanup deferred");
+        }
+    }
+}
+
 #[cfg(feature = "api")]
 pub(super) fn remove_store(data_dir: &Path, session_id: &str) -> Result<usize, String> {
     let root = context_ledger_path(data_dir, session_id);
@@ -309,14 +340,13 @@ fn persist_checkpoint_locked(
     let next_journal = journal_for(&root, Some(&id));
     atomic_write_bytes(&next_journal, &[])?;
     atomic_write_bytes(&root, &bytes)?;
-    // Root now names the new journal. The old one is only garbage, never a
-    // recovery candidate; interruption here leaves an unreferenced file.
-    if journal != next_journal
-        && let Err(error) = std::fs::remove_file(&journal)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(%error, "obsolete context journal cleanup deferred");
-    }
+    // Root now names the new journal. Every OTHER sidecar for this session
+    // is an orphan: the previous active one and any file left behind by an
+    // interrupted earlier promotion. Clean them up under the same lock —
+    // the just-promoted active journal is the only recovery candidate, so
+    // compaction semantics are unchanged even if cleanup is skipped by a
+    // crash.
+    remove_stale_journals(&root, &next_journal);
     manager
         .journal
         .saved(root.clone(), Some(id), 0, manager.ledger_items.len());
