@@ -345,6 +345,16 @@ impl GroupBindings {
         self.claim_with_clock(message, Utc::now)
     }
 
+    pub fn current(&self, group: &Group, claim: &Claim) -> Result<Option<Binding>> {
+        let tx = self.0.begin_read()?;
+        let table = tx.open_table(ROWS)?;
+        Ok(find_binding(&table, group)?.filter(|binding| {
+            binding.id == claim.binding_id
+                && binding.revision == claim.revision
+                && binding.members.get(&claim.sender_id) == Some(&Role::Dispatch)
+        }))
+    }
+
     fn claim_with_clock(
         &self,
         message: &Message<'_>,

@@ -52,6 +52,13 @@ pub struct Observation {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupApproval {
+    pub group: crate::im_group_bindings::Group,
+    pub claim: crate::im_group_bindings::Claim,
+    pub destination_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Delivery {
     pub event_id: Uuid,
@@ -62,6 +69,8 @@ pub struct Delivery {
     pub state: DeliveryState,
     pub outcome: Option<SendResult>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupApproval>,
 }
 
 pub enum SetResult {
@@ -162,20 +171,33 @@ impl NotificationOutbox {
         source: &str,
         mut event: Observation,
         now: DateTime<Utc>,
+        group: Option<GroupApproval>,
     ) -> Result<Option<Uuid>> {
         let tx = self.0.begin_write()?;
-        let settings = tx.open_table(SETTINGS)?;
-        let Some(Setting {
-            subscription: Some(subscription),
-            revision,
-            since,
-        }) = read_json(&settings, source)?
-        else {
-            return Ok(None);
+        let (destination_id, revision) = if let Some(group) = &group {
+            if event.kind != EventKind::ApprovalRequested {
+                return Ok(None);
+            }
+            (group.destination_id.clone(), group.claim.revision)
+        } else {
+            let Some(Setting {
+                subscription: Some(subscription),
+                revision,
+                since,
+            }) = read_json(&tx.open_table(SETTINGS)?, source)?
+            else {
+                return Ok(None);
+            };
+            if !subscription.events.contains(&event.kind)
+                || since.is_none_or(|since| event.occurred_at < since)
+            {
+                return Ok(None);
+            }
+            (subscription.destination_id, revision)
         };
         if event.kind == EventKind::ApprovalRequested {
             let ttls = tx.open_table(APPROVAL_TTLS)?;
-            if let Some(ttl) = ttls.get(subscription.destination_id.as_str())? {
+            if let Some(ttl) = ttls.get(destination_id.as_str())? {
                 let bound = event.occurred_at + chrono::TimeDelta::seconds(i64::from(ttl.value()));
                 event.expires_at = Some(
                     event
@@ -187,18 +209,11 @@ impl NotificationOutbox {
                 return Ok(None);
             }
         }
-        if !subscription.events.contains(&event.kind)
-            || since.is_none_or(|since| event.occurred_at < since)
-            || event.expires_at.is_some_and(|expiry| expiry <= now)
-        {
+        if event.expires_at.is_some_and(|expiry| expiry <= now) {
             return Ok(None);
         }
-        let key = serde_json::to_string(&(
-            source,
-            event.kind,
-            &event.occurrence_id,
-            &subscription.destination_id,
-        ))?;
+        let key =
+            serde_json::to_string(&(source, event.kind, &event.occurrence_id, &destination_id))?;
         let mut occurrences = tx.open_table(OCCURRENCES)?;
         if occurrences.get(key.as_str())?.is_some() {
             return Ok(None);
@@ -208,16 +223,16 @@ impl NotificationOutbox {
         let row = Delivery {
             event_id,
             source: source.into(),
-            destination_id: subscription.destination_id,
+            destination_id,
             revision,
             event,
             state: DeliveryState::Queued,
             outcome: None,
             updated_at: now,
+            group,
         };
         occurrences.insert(key.as_str(), id.as_str())?;
         drop(occurrences);
-        drop(settings);
         tx.open_table(EVENTS)?
             .insert(id.as_str(), serde_json::to_string(&row)?.as_str())?;
         tx.open_table(RECENT)?.insert(
@@ -277,9 +292,12 @@ impl NotificationOutbox {
         let mut events = tx.open_table(EVENTS)?;
         let mut row: Delivery =
             read_json(&events, &id)?.ok_or_else(|| eyre::eyre!("queued notification missing"))?;
-        let setting: Setting = read_json(&tx.open_table(SETTINGS)?, &row.source)?
-            .ok_or_else(|| eyre::eyre!("notification setting missing"))?;
-        row.state = if row.revision != setting.revision {
+        let revoked = row.group.is_none()
+            && read_json::<Setting>(&tx.open_table(SETTINGS)?, &row.source)?
+                .ok_or_else(|| eyre::eyre!("notification setting missing"))?
+                .revision
+                != row.revision;
+        row.state = if revoked {
             DeliveryState::Revoked
         } else if row.event.expires_at.is_some_and(|expiry| expiry <= now) {
             DeliveryState::Expired
