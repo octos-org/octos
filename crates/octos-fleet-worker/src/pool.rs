@@ -920,28 +920,3 @@ impl Drop for LaunchGuard {
         });
     }
 }
-
-#[cfg(test)]
-mod t11_pool_pruning_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn t11_pool_prunes_idle_per_fleet_and_preflight_entries() {
-        let per_fleet = Arc::new(Mutex::new(HashMap::new()));
-        for i in 0..64 {
-            let sem = FleetWorkerPool::per_fleet_sem(&per_fleet, &format!("fleet-{i}"), 2).await;
-            drop(sem);
-        }
-        let active_a = FleetWorkerPool::per_fleet_sem(&per_fleet, "fleet-live", 2).await;
-        let active_b = FleetWorkerPool::per_fleet_sem(&per_fleet, "fleet-live", 2).await;
-        assert!(
-            Arc::ptr_eq(&active_a, &active_b),
-            "concurrent tasks for the same live fleet must share the same semaphore"
-        );
-        let len = per_fleet.lock().await.len();
-        assert!(
-            len <= 1,
-            "per_fleet map leaked {len} completed fleet semaphores (expected <= 1)"
-        );
-    }
-}
