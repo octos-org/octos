@@ -71,6 +71,7 @@ pub(crate) mod resource_rules;
 pub mod session;
 pub mod session_ownership;
 pub mod session_permissions;
+pub mod session_worktree;
 pub mod turn_engine;
 pub(crate) mod turn_policy;
 pub mod workspace_history;

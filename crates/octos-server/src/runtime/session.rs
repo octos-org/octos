@@ -98,6 +98,11 @@ pub struct SessionRuntime {
     /// are scoped to this root by [`Self::tools`].
     pub workspace_root: PathBuf,
 
+    /// The logical project workspace root (equals `workspace_root` unless an
+    /// isolated session worktree is active, in which case transcripts and
+    /// workspace registration remain anchored here).
+    pub logical_workspace_root: PathBuf,
+
     /// Per-session plugin scratch directory. Plugins are spawned
     /// with this as their cwd / `OCTOS_PLUGIN_WORK_DIR` so
     /// intermediate files don't collide across sessions.
@@ -500,11 +505,22 @@ impl SessionRuntime {
         let chat_records_dir = profile.data_dir.clone();
         let workspace_hint = chat_root.clone().or(workspace_hint);
         let had_workspace_hint = workspace_hint.is_some() && !is_chat;
-        let workspace_root = resolve_workspace_root(profile, &session_key, workspace_hint)?;
+        let logical_workspace_root = resolve_workspace_root(profile, &session_key, workspace_hint)?;
+        let active_worktree = if is_chat || bootstrapped_binding.is_bound_or_refused() {
+            None
+        } else {
+            super::session_worktree::active_execution_root(
+                &profile.data_dir,
+                &logical_workspace_root,
+                &session_key,
+            )
+        };
+        let has_worktree = active_worktree.is_some();
+        let workspace_root = active_worktree.unwrap_or_else(|| logical_workspace_root.clone());
         let workspace_profile = if is_chat {
             Arc::clone(profile)
         } else {
-            profile.for_workspace(&workspace_root).await?
+            profile.for_workspace(&logical_workspace_root).await?
         };
         let profile = &workspace_profile;
         std::fs::create_dir_all(&workspace_root).wrap_err_with(|| {
@@ -520,7 +536,7 @@ impl SessionRuntime {
         // pattern would leave open under concurrent bootstrap or
         // operator edit. `AlreadyExists` is treated as success.
         if permissions.file_access.allows_write() {
-            bootstrap_session_policy(&workspace_root)?;
+            bootstrap_session_policy(&logical_workspace_root)?;
         }
 
         // Step 3: resolve the plugin work dir without materializing it.
@@ -606,7 +622,7 @@ impl SessionRuntime {
         // the same root by construction.
         let sessions_root = resolve_sessions_root(
             profile,
-            &workspace_root,
+            &logical_workspace_root,
             had_workspace_hint,
             sessions_in_cwd,
         );
@@ -828,7 +844,7 @@ impl SessionRuntime {
         let workspace_under_data = canon_ws.starts_with(&canon_data_dir);
         // Use the data_dir form that actually prefixes workspace_root so the
         // scope's root is a true ancestor (raw-vs-raw for no-hint, else canon).
-        let scope_root = if workspace_under_data {
+        let scope_root = if workspace_under_data && !has_worktree {
             if workspace_root.starts_with(&raw_data_dir) {
                 raw_data_dir.clone()
             } else {
@@ -837,12 +853,7 @@ impl SessionRuntime {
         } else {
             workspace_root.clone()
         };
-        // A host-bound app session (UPCR-2026-034) gets no shared zones:
-        // a kernel-provisioned app workspace lives under the data dir, but
-        // the profile's `research/` and `skills/` hold what the system agent
-        // and other apps wrote.
-        // A chat gets none either: its folder is its whole filesystem.
-        let fenced = bound_memory_namespace.is_some() || is_chat;
+        let fenced = bound_memory_namespace.is_some() || is_chat || has_worktree;
         let scope_zones: Vec<PathBuf> =
             if !super::host_scope::active() && workspace_under_data && !fenced {
                 DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES
@@ -1111,10 +1122,10 @@ impl SessionRuntime {
         // derived workspace, an app-owned namespace or an ephemeral chat must
         // not be rediscovered as a project session after a restart.
         if !bootstrapped_binding.is_bound_or_refused()
-            && sessions_root == project_sessions_root(&workspace_root, &profile.profile_id)
+            && sessions_root == project_sessions_root(&logical_workspace_root, &profile.profile_id)
         {
             if let Err(error) =
-                super::workspace_history::remember(&profile.data_dir, &workspace_root)
+                super::workspace_history::remember(&profile.data_dir, &logical_workspace_root)
             {
                 tracing::warn!(%error, profile_id = %profile.profile_id, "could not remember project session store");
             }
@@ -1124,6 +1135,7 @@ impl SessionRuntime {
             session_key,
             profile: Arc::clone(profile),
             workspace_root,
+            logical_workspace_root,
             plugin_work_dir,
             sandbox,
             permissions,

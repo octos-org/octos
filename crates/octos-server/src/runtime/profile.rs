@@ -1730,6 +1730,8 @@ impl ProfileRuntime {
         struct ServeCronDelivery {
             profile_id: String,
             #[cfg(feature = "api")]
+            data_dir: PathBuf,
+            #[cfg(feature = "api")]
             server_runtime: Arc<
                 std::sync::RwLock<Option<Arc<crate::api::ui_protocol_transport::ServerRuntime>>>,
             >,
@@ -1753,13 +1755,19 @@ impl ProfileRuntime {
                     .clone();
                 // A newly opened session has no transcript file yet; its
                 // rehydrated workspace is the authoritative live-session check.
-                let Some(root) = server_runtime.as_deref().and_then(|runtime| {
-                    crate::api::ui_protocol_transport::session_workspace_root_for_profile(
-                        runtime,
-                        Some(&self.profile_id),
-                        &session,
-                    )
-                }) else {
+                let Some(root) = server_runtime
+                    .as_deref()
+                    .and_then(|runtime| {
+                        crate::api::ui_protocol_transport::session_workspace_root_for_profile(
+                            runtime,
+                            Some(&self.profile_id),
+                            &session,
+                        )
+                    })
+                    .or_else(|| {
+                        super::session_worktree::lookup_parent_by_session(&self.data_dir, &session)
+                    })
+                else {
                     return Err("session_open_required".to_owned());
                 };
                 if let Some(workspace) = &job.state.delivery_workspace
@@ -1826,6 +1834,8 @@ impl ProfileRuntime {
                     data_dir.join("cron.json"),
                     Arc::new(ServeCronDelivery {
                         profile_id: profile.id.clone(),
+                        #[cfg(feature = "api")]
+                        data_dir: data_dir.to_path_buf(),
                         #[cfg(feature = "api")]
                         server_runtime: folder_server_runtime.clone(),
                     }),
