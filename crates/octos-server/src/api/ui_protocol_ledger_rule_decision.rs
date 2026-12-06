@@ -169,15 +169,7 @@ impl LedgerDiskRecord {
         bytes: &[u8],
         _session_id: &SessionKey,
     ) -> IoResult<u64> {
-        #[cfg(test)]
-        notify_write_record_hook(_session_id);
         let count = append_complete_record(path, file, &mut session.pending_rollback, bytes)?;
-        #[cfg(test)]
-        if let Some(error) =
-            injected_ledger_write_error(path.parent().expect("session log directory"), true)
-        {
-            return Err(error);
-        }
         if is_durable_barrier_event(&self.event) {
             file.sync_data()?;
         }

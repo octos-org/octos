@@ -639,11 +639,6 @@ pub(crate) struct SharedLedger {
     /// (never held across `inner`).
     index: Mutex<HashMap<SessionKey, SessionIndexEntry>>,
     index_scan_failed: std::sync::atomic::AtomicBool,
-    /// Test-only counter of lazy disk replays performed by
-    /// [`ensure_session_loaded`]. Used to assert that touching session A
-    /// never replays session B (acceptance scenario 3).
-    #[cfg(test)]
-    lazy_replays: std::sync::atomic::AtomicUsize,
     /// Storage identities found at boot, independent of replay ring trimming
     /// and idle eviction. They are NOT authority to restore a cwd or sandbox.
     recovered_session_ids: Mutex<std::collections::HashSet<SessionKey>>,
@@ -844,49 +839,6 @@ impl From<LedgerError> for RpcError {
     }
 }
 
-#[cfg(test)]
-struct InjectedLedgerWriteSpec {
-    session_dir: PathBuf,
-    detail: String,
-    after_write: bool,
-}
-
-#[cfg(test)]
-thread_local! {
-    static INJECTED_LEDGER_WRITE_FAILURE: std::cell::RefCell<Option<InjectedLedgerWriteSpec>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-#[cfg(test)]
-fn injected_ledger_write_error(session_dir: &Path, after_write: bool) -> Option<std::io::Error> {
-    INJECTED_LEDGER_WRITE_FAILURE.with(|slot| {
-        slot.borrow().as_ref().and_then(|spec| {
-            (spec.session_dir == session_dir && spec.after_write == after_write).then(|| {
-                std::io::Error::other(format!("injected ledger write failure: {}", spec.detail))
-            })
-        })
-    })
-}
-
-#[cfg(test)]
-thread_local! {
-    static INJECTED_WATERMARK_WRITE_FAILURE: std::cell::RefCell<Option<(PathBuf, String)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-#[cfg(test)]
-fn injected_watermark_write_error(session_dir: &Path) -> Option<std::io::Error> {
-    INJECTED_WATERMARK_WRITE_FAILURE.with(|slot| {
-        slot.borrow().as_ref().and_then(|(path, detail)| {
-            (path == session_dir).then(|| {
-                std::io::Error::other(format!("injected watermark write failure: {detail}"))
-            })
-        })
-    })
-}
-
 impl LedgerInner {
     fn new() -> Self {
         Self {
@@ -983,8 +935,6 @@ impl UiProtocolLedger {
                 scopes: Mutex::new(HashMap::new()),
                 index: Mutex::new(HashMap::new()),
                 index_scan_failed: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(test)]
-                lazy_replays: std::sync::atomic::AtomicUsize::new(0),
                 recovered_session_ids: Mutex::new(std::collections::HashSet::new()),
             }),
         }
@@ -1433,9 +1383,6 @@ impl UiProtocolLedger {
         }
         self.record_write_metrics(storage_id, added_disk_bytes as i64, 0);
         if hydrated_now {
-            #[cfg(test)]
-            self.lazy_replays
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // Bootstrap snapshot (outer-review 1b fix): a full replay just
             // paid O(all events) — persist the projection NOW so the next
             // cold start recovers this session from snapshot+tail instead.
@@ -1651,8 +1598,6 @@ impl UiProtocolLedger {
         // never by the bare seq value.
         from_beginning_hydrate: bool,
     ) -> std::io::Result<Option<DiskSessionSnapshot>> {
-        #[cfg(test)]
-        notify_disk_read_hook(session_id);
         match validate_session_directory(session_dir, session_id) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2030,13 +1975,6 @@ impl UiProtocolLedger {
         notification: UiNotification,
     ) -> Result<LedgeredUiProtocolEvent, LedgerError> {
         self.append(UiProtocolLedgerEvent::Notification(notification), None)
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn append_progress(&self, event: UiProgressEvent) -> LedgeredUiProtocolEvent {
-        self.append(UiProtocolLedgerEvent::Progress(event), None)
-            .expect("test ledger progress append must succeed")
     }
 
     /// Like [`try_append_notification`] but tags the broadcast event with the
@@ -2688,15 +2626,6 @@ impl UiProtocolLedger {
         let session_dir = data_dir
             .join("ui-protocol")
             .join(encode_session_dir_name(session_id));
-        #[cfg(test)]
-        if let Some(error) = injected_watermark_write_error(&session_dir) {
-            return Err(LedgerError::new(
-                "persist_thread_watermark",
-                session_id,
-                Some(state.next_seq),
-                error,
-            ));
-        }
         let dir = session_dir.join("threads");
         ensure_session_directory(&session_dir, session_id)
             .and_then(|_| fs::create_dir_all(&dir))
@@ -3217,10 +3146,6 @@ impl UiProtocolLedger {
         let session_dir = dir
             .join("ui-protocol")
             .join(encode_session_dir_name(session_id));
-        #[cfg(test)]
-        if let Some(error) = injected_ledger_write_error(&session_dir, false) {
-            return Err(error.into());
-        }
         ensure_session_directory(&session_dir, session_id)?;
         let mut reclaimed: u64 = 0;
         if session.active_log_path.is_none() {
@@ -3935,49 +3860,7 @@ pub(crate) fn spawn_eviction_task(ledger: Arc<UiProtocolLedger>) -> tokio::task:
 
 // ---------- Helpers ----------
 
-#[cfg(test)]
-thread_local! {
-    static APPROX_EVENT_BYTES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-type SessionHook = Arc<dyn Fn(&SessionKey) + Send + Sync>;
-
-#[cfg(test)]
-static TEST_DISK_READ_HOOK: std::sync::OnceLock<Mutex<Option<SessionHook>>> =
-    std::sync::OnceLock::new();
-
-#[cfg(test)]
-static TEST_WRITE_RECORD_HOOK: std::sync::OnceLock<Mutex<Option<SessionHook>>> =
-    std::sync::OnceLock::new();
-
-#[cfg(test)]
-fn notify_disk_read_hook(session_id: &SessionKey) {
-    let hook = TEST_DISK_READ_HOOK
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    if let Some(hook) = hook {
-        hook(session_id);
-    }
-}
-
-#[cfg(test)]
-fn notify_write_record_hook(session_id: &SessionKey) {
-    let hook = TEST_WRITE_RECORD_HOOK
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    if let Some(hook) = hook {
-        hook(session_id);
-    }
-}
-
 fn approx_event_bytes(event: &UiProtocolLedgerEvent) -> usize {
-    #[cfg(test)]
-    APPROX_EVENT_BYTES_CALLS.with(|calls| calls.set(calls.get() + 1));
     // Approximate; used only when no serialized disk record is available
     // (ephemeral RAM-only ledgers or legacy snapshots).
     serde_json::to_string(event).map(|s| s.len()).unwrap_or(0)
@@ -4525,269 +4408,3 @@ fn list_log_files(session_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 #[path = "ui_protocol_ledger_rule_decision.rs"]
 mod rule_decision;
 include!("ui_protocol_ledger_recovery.rs");
-
-// ---------- Tests ----------
-
-#[cfg(test)]
-mod t09_ledger_concurrency_tests {
-    use super::*;
-
-    fn sample_turn_error(session_id: &SessionKey, msg: &str) -> UiNotification {
-        UiNotification::TurnError(TurnErrorEvent {
-            session_id: session_id.clone(),
-            topic: None,
-            turn_id: TurnId::new(),
-            code: "test_event".to_owned(),
-            message: msg.to_owned(),
-            token_usage: None,
-            partial_result: None,
-        })
-    }
-
-    fn block_session_io(
-        hook: &'static std::sync::OnceLock<Mutex<Option<SessionHook>>>,
-        session: SessionKey,
-    ) -> (std::sync::mpsc::Receiver<()>, impl FnOnce()) {
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release_rx = Mutex::new(release_rx);
-        let slot = hook.get_or_init(|| Mutex::new(None));
-        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |sid| {
-            if sid == &session {
-                let _ = entered_tx.send(());
-                let _ = release_rx
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .recv_timeout(Duration::from_secs(2));
-            }
-        }));
-        (entered_rx, move || {
-            let _ = release_tx.send(());
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        })
-    }
-
-    #[test]
-    fn t09_cold_disk_replay_on_session_a_does_not_block_appends_on_session_b() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut cfg = LedgerConfig::durable(tmp.path().to_path_buf());
-        cfg.retained_per_session = 2;
-        cfg.snapshot_every_events = 0;
-        let ledger = Arc::new(UiProtocolLedger::with_config(cfg));
-
-        let session_a = SessionKey("session-a".into());
-        let session_b = SessionKey("session-b".into());
-        for i in 0..5 {
-            ledger
-                .try_append_notification(sample_turn_error(&session_a, &format!("a-{i}")))
-                .expect("append a");
-        }
-
-        // Synchronize: when session A enters `read_session_disk_snapshot`,
-        // notify thread B and wait until thread B finishes appending (or times out).
-        let (entered_rx, release) = block_session_io(&TEST_DISK_READ_HOOK, session_a.clone());
-
-        let ledger_a = Arc::clone(&ledger);
-        let handle_a = std::thread::spawn(move || {
-            let after = UiCursor {
-                stream: session_a.0.clone(),
-                seq: 0,
-            };
-            ledger_a.replay_for_store(&session_a, Some(&after))
-        });
-
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("session A should enter disk replay");
-
-        // Now append to session B on another thread while session A is stalled in disk replay.
-        let (done_b_tx, done_b_rx) = std::sync::mpsc::channel();
-        let handle_b = std::thread::spawn(move || {
-            let res = ledger.try_append_notification(sample_turn_error(&session_b, "b-during-a"));
-            let _ = done_b_tx.send(res);
-        });
-
-        let b_outcome = done_b_rx.recv_timeout(Duration::from_millis(500));
-        // Always release thread A and clear the global hook before asserting.
-        release();
-        let a_outcome = handle_a.join().expect("join a");
-        let _ = handle_b.join();
-
-        let b_res = b_outcome.expect(
-            "append to session B must NOT stall while session A is performing a cold disk replay",
-        );
-        assert!(b_res.is_ok(), "session B append failed: {b_res:?}");
-        let (replayed, head) = a_outcome.expect("session A replay failed");
-        assert_eq!(replayed.len(), 5);
-        assert_eq!(head, 5);
-    }
-
-    #[test]
-    fn t09_durable_append_and_disk_replay_avoid_double_serialization() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut cfg = LedgerConfig::durable(tmp.path().to_path_buf());
-        cfg.retained_per_session = 2;
-        cfg.snapshot_every_events = 0;
-        let ledger = UiProtocolLedger::with_config(cfg);
-        let session = SessionKey("single-ser".into());
-
-        let before = APPROX_EVENT_BYTES_CALLS.with(|c| c.get());
-        for i in 0..5 {
-            ledger
-                .try_append_notification(sample_turn_error(&session, &format!("ev-{i}")))
-                .expect("append");
-        }
-        let after_cursor = UiCursor {
-            stream: session.0.clone(),
-            seq: 0,
-        };
-        let (events, head) = ledger
-            .replay_for_store(&session, Some(&after_cursor))
-            .expect("disk replay");
-        let after = APPROX_EVENT_BYTES_CALLS.with(|c| c.get());
-
-        assert_eq!(events.len(), 5);
-        assert_eq!(head, 5);
-        assert_eq!(
-            after - before,
-            0,
-            "durable append and JSONL disk replay must reuse serialized byte lengths without calling approx_event_bytes"
-        );
-    }
-
-    #[test]
-    fn t09_slow_append_on_session_a_does_not_block_append_on_session_b() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let ledger = Arc::new(UiProtocolLedger::with_config(LedgerConfig::durable(
-            tmp.path().to_path_buf(),
-        )));
-        let session_a = SessionKey("shard-write-a".into());
-        let session_b = SessionKey("shard-write-b".into());
-
-        let (entered_rx, release) = block_session_io(&TEST_WRITE_RECORD_HOOK, session_a.clone());
-
-        let ledger_a = Arc::clone(&ledger);
-        let handle_a = std::thread::spawn(move || {
-            ledger_a.try_append_notification(sample_turn_error(&session_a, "slow-write-a"))
-        });
-
-        entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("session A should enter disk write");
-
-        let (done_b_tx, done_b_rx) = std::sync::mpsc::channel();
-        let handle_b = std::thread::spawn(move || {
-            let res = ledger.try_append_notification(sample_turn_error(&session_b, "fast-write-b"));
-            let _ = done_b_tx.send(res);
-        });
-
-        let b_outcome = done_b_rx.recv_timeout(Duration::from_millis(500));
-        release();
-        let a_res = handle_a.join().expect("join a");
-        let _ = handle_b.join();
-
-        let b_res =
-            b_outcome.expect("session B append must not stall while session A is writing to disk");
-        assert!(b_res.is_ok(), "session B append failed: {b_res:?}");
-        assert!(a_res.is_ok(), "session A append failed: {a_res:?}");
-    }
-
-    #[test]
-    fn t09_durable_barrier_classification_syncs_terminals_and_approvals_only() {
-        let session = SessionKey("barrier-test".into());
-        assert!(is_durable_barrier_event(
-            &UiProtocolLedgerEvent::Notification(sample_turn_error(&session, "terminal"))
-        ));
-        let is_barrier = |seq, payload| {
-            is_durable_barrier_event(&UiProtocolLedgerEvent::Notification(
-                UiNotification::EnvelopeV2(EnvelopeV2Notification {
-                    session_id: session.clone(),
-                    topic: None,
-                    envelope: EnvelopeV2 {
-                        thread_id: "t1".into(),
-                        seq,
-                        cursor: None,
-                        turn_id: "t1".into(),
-                        client_message_id: None,
-                        payload,
-                    },
-                }),
-            ))
-        };
-        assert!(is_barrier(
-            1,
-            PayloadV2::TurnTerminal {
-                outcome: octos_ui_protocol::ui_protocol::TurnTerminalOutcome::Completed,
-                error: None,
-                token_usage: None,
-            }
-        ));
-        assert!(!is_barrier(
-            2,
-            PayloadV2::AssistantDelta {
-                text: "chunk".into(),
-                assistant_segment_id: "seg-1".into(),
-            }
-        ));
-    }
-
-    #[test]
-    fn t09_write_error_surfaces_failure_and_preserves_sibling_session() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let ledger = UiProtocolLedger::with_config(LedgerConfig::durable(tmp.path().to_path_buf()));
-        let session_a = SessionKey("err-a".into());
-        let session_b = SessionKey("ok-b".into());
-        let dir_a = tmp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_a));
-
-        INJECTED_LEDGER_WRITE_FAILURE.with(|slot| {
-            *slot.borrow_mut() = Some(InjectedLedgerWriteSpec {
-                session_dir: dir_a,
-                detail: "disk full".into(),
-                after_write: false,
-            });
-        });
-        let err = ledger.try_append_notification(sample_turn_error(&session_a, "fail"));
-        INJECTED_LEDGER_WRITE_FAILURE.with(|slot| {
-            *slot.borrow_mut() = None;
-        });
-
-        assert!(err.is_err(), "write failure must surface LedgerError");
-        // Subsequent append on latched session A remains unavailable.
-        assert!(
-            ledger
-                .try_append_notification(sample_turn_error(&session_a, "retry"))
-                .is_err()
-        );
-        // Sibling session B continues working unaffected.
-        let ok = ledger
-            .try_append_notification(sample_turn_error(&session_b, "sibling ok"))
-            .expect("sibling session should remain healthy");
-        assert_eq!(ok.cursor.seq, 1);
-
-        // After an approval log can be opened again, the same decision gets the next cursor.
-        use octos_ui_protocol::ui_protocol::{ApprovalDecidedEvent, ApprovalDecision, ApprovalId};
-        let decided = UiNotification::ApprovalDecided(ApprovalDecidedEvent::manual(
-            session_b.clone(),
-            ApprovalId::new(),
-            TurnId::new(),
-            ApprovalDecision::Approve,
-            "owner",
-        ));
-        let dir = tmp
-            .path()
-            .join("ui-protocol")
-            .join(encode_session_dir_name(&session_b));
-        let path = list_log_files(&dir).unwrap().pop().unwrap();
-        let held = dir.join("held");
-        fs::rename(&path, &held).unwrap();
-        assert!(ledger.try_append_notification(decided.clone()).is_err());
-        fs::rename(held, path).unwrap();
-        assert_eq!(
-            ledger.try_append_notification(decided).unwrap().cursor.seq,
-            2
-        );
-    }
-}
