@@ -269,18 +269,72 @@ fn download_and_verify(
             .user_agent(concat!("octos/", env!("CARGO_PKG_VERSION")))
             .build()
             .wrap_err("failed to build the download client")?;
-        let mut response = client
-            .get(source.url)
+        // A leftover prefix from an earlier failed attempt in THIS process
+        // (`.part.<pid>` is process-scoped). Only trust it when its size is
+        // nonzero and strictly smaller than the pinned total.
+        let prefix_bytes = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let mut request = client.get(source.url);
+        if prefix_bytes > 0 && prefix_bytes < source.bytes {
+            tracing::info!(
+                prefix_mb = prefix_bytes / (1024 * 1024),
+                "resuming the embedding model download from the leftover prefix"
+            );
+            request = request.header(reqwest::header::RANGE, format!("bytes={prefix_bytes}-"));
+        }
+        let mut response = request
             .send()
             .await
             .wrap_err("model download request failed")?
             .error_for_status()
             .wrap_err("model download refused")?;
-        let mut file = std::fs::File::create(&part)
-            .wrap_err_with(|| format!("failed to create {}", part.display()))?;
+        let mut resuming = false;
+        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            let (start, total_len) = parse_content_range(
+                response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok()),
+            );
+            if start == Some(prefix_bytes) && total_len == Some(source.bytes) {
+                resuming = true;
+            } else {
+                // The server answered 206 with a range we did not ask for or
+                // a total that is not the pinned size — discard the
+                // mismatched response and fetch the full file with a plain
+                // GET within the remaining budget instead of writing a
+                // partial body at offset zero.
+                tracing::warn!(
+                    "unexpected Content-Range on resume — fetching the full file instead"
+                );
+                response = client
+                    .get(source.url)
+                    .send()
+                    .await
+                    .wrap_err("model download request failed")?
+                    .error_for_status()
+                    .wrap_err("model download refused")?;
+            }
+        }
+        let mut file = if resuming {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&part)
+                .wrap_err_with(|| format!("failed to append to {}", part.display()))?
+        } else {
+            std::fs::File::create(&part)
+                .wrap_err_with(|| format!("failed to create {}", part.display()))?
+        };
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
         let mut next_report: u64 = 0;
+        if resuming {
+            // Seed the running hash state from the prefix so the final
+            // whole-file value still matches the pinned release hash.
+            let mut prefix_file = std::fs::File::open(&part)
+                .wrap_err_with(|| format!("failed to read {}", part.display()))?;
+            std::io::copy(&mut prefix_file, &mut hasher).wrap_err("prefix hash read failed")?;
+            total = prefix_bytes;
+        }
         while let Some(chunk) = response
             .chunk()
             .await
@@ -318,4 +372,22 @@ fn download_and_verify(
         tracing::info!(path = %dest.display(), "default embedding model ready");
         Ok(())
     })
+}
+
+/// Parse a `Content-Range: bytes <start>-<end>/<total>` header. Returns
+/// `(start, total)`, both `None` when the header is absent or malformed.
+fn parse_content_range(value: Option<&str>) -> (Option<u64>, Option<u64>) {
+    let Some(value) = value else {
+        return (None, None);
+    };
+    let Some(body) = value.trim().strip_prefix("bytes ") else {
+        return (None, None);
+    };
+    let Some((range, total)) = body.split_once('/') else {
+        return (None, None);
+    };
+    let Some((start, _end)) = range.split_once('-') else {
+        return (None, None);
+    };
+    (start.parse().ok(), total.parse().ok())
 }
