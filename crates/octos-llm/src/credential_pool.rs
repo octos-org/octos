@@ -451,11 +451,6 @@ impl PersistentCredentialPoolOptions {
         self.default_cooldown_us = micros;
         self
     }
-
-    pub fn with_event_sink(mut self, sink: Arc<dyn RotationEventSink>) -> Self {
-        self.event_sink = sink;
-        self
-    }
 }
 
 /// Default cooldown (60s) applied when a 429 has no `reset_at`.
