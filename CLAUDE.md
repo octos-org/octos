@@ -42,7 +42,7 @@ cargo install --path crates/octos-cli \
 
 ## Architecture
 
-octos is a Rust-native, API-first Agentic OS — multi-tenant AI agent platform. 8-crate workspace + bundled skills, layered:
+octos is a Rust-native, API-first Agentic OS — multi-tenant AI agent platform. Cargo workspace (the `members` list in Cargo.toml is the source of truth) + bundled skills, layered:
 
 ```
 octos-cli  (CLI: clap commands, config loading, config watcher)

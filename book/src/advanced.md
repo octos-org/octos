@@ -528,6 +528,8 @@ A **loop** is a recurring agent run, in one of three modes: **fixed-interval** (
 ### Task & turn control
 
 - **Background tasks** (spawned work, deep-search, pipelines) can be listed and cancelled: `task/list`, `task/cancel`, with output/artifacts via `task/output/read` and `task/artifact/list`. Cancel is also reachable over REST at `POST /api/tasks/{id}/cancel`. `task/restart_from_node` is **accepted but not yet functional for re-execution** — the relaunch callback isn't wired into the production runtime, so it registers a successor task without re-running the work.
+
+**Delivered files (Outputs)**: files handed back by `send_file` or background `files_to_send` results appear in the client's Outputs for preview and download, served profile-scoped via `/api/files`; copies survive reconnects until per-profile retention evicts them (50 GiB default bytes cap; entry count unlimited unless configured). See the [user guide](https://github.com/octos-org/octos/blob/main/docs/user-guide.md#1110b-delivered-files-outputs-preview-download-and-recovery) for the full flow.
 - **A running turn** can be interrupted mid-flight with `turn/interrupt` (the in-flight LLM call and tools are aborted). Any messages already committed to the session survive (recoverable via replay/hydration); only the uncommitted streaming remainder of the interrupted turn is lost. `turn/start` and `turn/interrupt` are **not** capability-gated — they're always available. The separate **sub-agent** controls (`agent/list`, `agent/status/read`, `agent/interrupt`, `agent/close`) and task artifacts (`task/artifact/list|read`) require `coding.autonomy.v1` + `coding.agent_control.v1`.
 
 ### Capability negotiation

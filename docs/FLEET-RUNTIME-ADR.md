@@ -1,7 +1,18 @@
 # ADR — Fleet runtime: one kernel, two worker-kinds, three topologies
 
-Status: Proposed
+Status: Proposed (final Accepted/Superseded pending owner decision)
 Date: 2026-07-27
+
+> **Current facts (2026-12, verified against `origin/main`)** — the ADR
+> text below names three would-be orchestration stacks. As of today:
+> `octos-swarm` is retired (#3738) and `octos-pipeline` no longer exists in
+> the workspace; `crates/octos-fleet` and `crates/octos-fleet-worker` are
+> **wired into a live path** via
+> `crates/octos-server/src/autonomy/agent_orchestrator/fleet_bridge.rs`
+> (task-worker instantiation with sandbox/agent factories). The
+> "one kernel, two worker-kinds" decision is recorded here pending the
+> owner's final Accepted/Superseded call; this note only corrects facts,
+> it does not ratify the ADR.
 Author: ymote
 Related: `docs/FLEET-KERNEL-FOUNDATION-SPEC.md` (the grounded design this decision drives); `peer_respond` (#1843), awaiting-input wake (#1844); supersedes the informal "peers-as-substrate" sketch.
 

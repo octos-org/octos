@@ -1,0 +1,54 @@
+name: Bug report
+description: Report something octos does wrong
+title: "bug: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first — this saves everyone time.
+
+        Security problems do NOT belong here: follow [SECURITY.md](../../SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: octos version
+      description: Output of `octos --version` (or the `version` field of `GET /api/version`).
+      placeholder: "2.1.0+abc1234"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux
+        - macOS
+        - Windows
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest sequence that shows the problem (commands or client actions).
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs actual
+      description: What you expected to happen, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (sanitized)
+      description: |
+        Optional. Paste ONLY short, relevant excerpts. Redact credentials,
+        tokens, host names, user names, absolute private paths and message
+        content before posting. `octos doctor` output is a good starting
+        point. Never paste keys or secrets — issues are public.
+      render: text

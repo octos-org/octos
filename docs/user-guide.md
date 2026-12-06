@@ -1226,19 +1226,22 @@ profile delivered is never served (`403 access denied`), and there is no
 cross-profile fallback. Ordinary workspace files go through the same scoped
 resolution and are read with no-follow semantics.
 
-**Retention and eviction**: delivered copies are bounded per profile
-(entry count and total bytes). When retention evicts a copy, the download
-endpoint answers `410` with `artifact_cleaned` — the copy is gone for good
-and the content must be regenerated from its source. Retention never touches
-your original workspace files, only the served copies.
+**Retention and eviction**: delivered copies are bounded per profile by
+total bytes — 50 GiB by default; the entry count is **unlimited by default**
+and only capped if you configure `max_entries` (no TTL or implicit count
+limit exists). When retention evicts a copy, the download endpoint answers
+`410` with `artifact_cleaned` — the copy is gone for good and the content
+must be regenerated from its source. Retention never touches your original
+workspace files, only the served copies.
 
 **Recovery after reopen/reconnect**: delivered copies persist on disk and do
-not depend on a live socket. Reconnecting or reopening a session in the same
-profile keeps the same Outputs available — the session's workspace binding
-(T-1067) and turn-resume boundaries (T-1085) apply to the conversation, while
-delivered files survive independently of both until retention evicts them.
-A reconnect never re-delivers old files silently; you re-open them from
-Outputs.
+not depend on a live socket. The delivery event itself (`file/attached`,
+negotiated as `event.file_attached.v1`) is a durable ledger record: after a
+reconnect it is replayed as part of the event catch-up, and the client
+de-duplicates it against the manifest or you simply re-open the file from
+Outputs. Ownership stays profile- and exact-path-scoped — no cross-profile
+or cross-workspace sharing — and a copy remains recoverable until retention
+evicts it.
 
 ---
 
