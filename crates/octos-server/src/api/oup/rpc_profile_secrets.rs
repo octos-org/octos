@@ -80,19 +80,19 @@ mod tests {
         ));
         let mut env_vars = std::collections::HashMap::new();
         let (stored, _) =
-            persist_pasted_key_as_marker(&mut env_vars, "PROVIDER_KEY", "sk-first", "coding")
+            persist_pasted_key_as_marker(&mut env_vars, "PROVIDER_KEY", "key-alpha", "coding")
                 .unwrap();
         assert!(stored);
         let marker = env_vars["PROVIDER_KEY"].clone();
         assert!(crate::auth::keychain::is_marker(&marker), "{marker}");
-        assert!(!env_vars.values().any(|v| v.contains("sk-first")));
+        assert!(!env_vars.values().any(|v| v.contains("key-alpha")));
         let (stored, prior) =
             persist_pasted_key_as_marker(&mut env_vars, "PROVIDER_KEY", "***", "coding").unwrap();
         assert!(!stored && prior.is_none() && env_vars["PROVIDER_KEY"] == marker);
         let (stored, prior) =
-            persist_pasted_key_as_marker(&mut env_vars, "PROVIDER_KEY", "sk-second", "coding")
+            persist_pasted_key_as_marker(&mut env_vars, "PROVIDER_KEY", "key-beta", "coding")
                 .unwrap();
-        assert!(stored && prior.as_deref() == Some("sk-first"));
+        assert!(stored && prior.as_deref() == Some("key-alpha"));
         restore_scoped_secret(
             &crate::auth::keychain::scoped_account("PROVIDER_KEY", "coding"),
             prior.as_deref(),
@@ -104,7 +104,7 @@ mod tests {
             ))
             .unwrap()
             .as_deref(),
-            Some("sk-first")
+            Some("key-alpha")
         );
         octos_services::auth::keychain::test_override_secrets_root(None);
     }
