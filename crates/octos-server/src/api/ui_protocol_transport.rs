@@ -376,6 +376,5 @@ include!("ui_protocol_connection_abort.rs");
 mod peer_purge;
 
 #[cfg(any(test, feature = "test-util"))]
-#[cfg_attr(not(test), allow(dead_code))]
 #[path = "ui_protocol_test_support.rs"]
 pub(crate) mod test_support;

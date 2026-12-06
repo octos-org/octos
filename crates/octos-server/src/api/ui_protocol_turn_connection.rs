@@ -210,7 +210,6 @@ impl<T: TurnConnection + ?Sized> TurnConnection for Arc<T> {
 /// turns are external (UPCR-2026-036): they keep only the external tool
 /// allowlist, and the connection can interrupt and answer only for them.
 // Only `ExternalTurns` makes one, and nothing in `octos serve` calls it yet.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct LedgerConnection {
     connection_id: ConnectionId,
     metrics: ConnectionMetrics,
@@ -218,7 +217,6 @@ pub(super) struct LedgerConnection {
 }
 
 impl LedgerConnection {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(server_runtime: Arc<ServerRuntime>) -> Self {
         Self {
             connection_id: ConnectionId::next(),
