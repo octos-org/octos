@@ -12,13 +12,14 @@ spec and UPCR documents. The authoritative source remains code:
 
 - commands: `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_COMMAND_METHODS`,
   `UI_PROTOCOL_FIRST_SERVER_METHODS`, plus
-  `crates/octos-server/src/api/ui_protocol_transport.rs::APPUI_EXTRA_METHODS`
+  `crates/octos-server/src/api/oup/constants.rs::APPUI_EXTRA_METHODS`
 - notifications:
   `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_NOTIFICATION_METHODS`
-- executable route fixture:
-  `e2e/fixtures/appui-conformance/m18-route-inventory.json`
-- parity runner:
-  `e2e/scripts/m18-appui-transport-parity-soak.mjs`
+- executable route enforcement: the dispatcher's supported-methods table in
+  `crates/octos-server/src/api/ui_protocol_transport.rs`
+- historical (deleted by #3514, no longer executable): the Core-side
+  `e2e/` conformance fixture and parity runner; fixture replay lives on the
+  octoscode-web side (T-0929 decision)
 
 ## Commands
 

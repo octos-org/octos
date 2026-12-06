@@ -14,11 +14,11 @@ Protocol types:
 
 - Rust types live in [crates/octos-ui-protocol/src/ui_protocol.rs](../crates/octos-ui-protocol/src/ui_protocol.rs)
 
-Related planning:
+Related planning (historical documents, not present in this repository):
 
-- [OCTOS_M9_ISSUE_STACK_2026-04-24.md](../docs/OCTOS_M9_ISSUE_STACK_2026-04-24.md)
-- [OCTOSCODE_ARCHITECTURE_2026-04-24.md](../docs/OCTOSCODE_ARCHITECTURE_2026-04-24.md)
-- [OCTOS_M8_FIX_FIRST_CHECKLIST_2026-04-24.md](../docs/OCTOS_M8_FIX_FIRST_CHECKLIST_2026-04-24.md)
+- `OCTOS_M9_ISSUE_STACK_2026-04-24.md`
+- `OCTOSCODE_ARCHITECTURE_2026-04-24.md`
+- `OCTOS_M8_FIX_FIRST_CHECKLIST_2026-04-24.md`
 
 ## 1. Goals
 
@@ -372,7 +372,8 @@ Current M9 sandbox-parity decision:
   legacy REST-bridge `session/status.get`, AppUI `session/status/read`,
   `turn/state/get`, and context lifecycle notifications) is governed by the
   M16 context-manager workstream
-  [OCTOS_CONTEXT_MANAGER_GAP_CONTRACT](../docs/OCTOS_CONTEXT_MANAGER_GAP_CONTRACT.md).
+  (`OCTOS_CONTEXT_MANAGER_GAP_CONTRACT` — historical document, not present
+  in this repository).
   It lets AppUI clients inspect the server-owned prompt context generation,
   transcript hash, checkpoint, compaction, and recovery state without
   reconstructing it from chat rows.
@@ -483,11 +484,15 @@ The logical command/event names below mirror the current wire inventory:
 - command source of truth:
   `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_COMMAND_METHODS`,
   `UI_PROTOCOL_FIRST_SERVER_METHODS`, and
-  `crates/octos-server/src/api/ui_protocol_transport.rs::APPUI_EXTRA_METHODS`
+  `crates/octos-server/src/api/oup/constants.rs::APPUI_EXTRA_METHODS`
 - notification source of truth:
   `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_NOTIFICATION_METHODS`
-- executable route inventory:
-  `e2e/fixtures/appui-conformance/m18-route-inventory.json`
+- executable route inventory: the dispatcher's supported-methods table in
+  `crates/octos-server/src/api/ui_protocol_transport.rs` (admission is
+  enforced there). The former `e2e/fixtures/appui-conformance/` Core-side
+  fixture was deleted by #3514 and is **historical only** — no longer an
+  executable contract; fixture replay now lives on the octoscode-web side
+  (T-0929 decision).
 - human-readable wire inventory:
   `api/OCTOS_UI_PROTOCOL_WIRE_INVENTORY_2026-05-24.md`
 
@@ -4040,8 +4045,8 @@ Rules:
 Numeric error codes are pinned in this section. `rpc_error_codes` in
 `crates/octos-ui-protocol/src/ui_protocol.rs` mirrors them as Rust constants.
 (The former parity test in `crates/octos-core/src/ui_protocol_tests.rs` did
-not survive the move to `octos-ui-protocol`; restoring that check is tracked
-separately — the constants above remain the implementation source.)
+not survive the move to `octos-ui-protocol`; the constants above remain the
+implementation source.)
 The WS/stdio dispatcher applies them at
 its supported-table and capability gates in
 `crates/octos-server/src/api/ui_protocol_transport.rs`.
@@ -4193,7 +4198,8 @@ This historical checklist is not a statement that these defects remain open:
 - profile/manifest authority
 - concurrency classification for mutating/task-spawning tools
 
-See [OCTOS_M8_FIX_FIRST_CHECKLIST_2026-04-24.md](../docs/OCTOS_M8_FIX_FIRST_CHECKLIST_2026-04-24.md).
+See `OCTOS_M8_FIX_FIRST_CHECKLIST_2026-04-24.md` (historical document, not
+present in this repository).
 
 ## 13. Validation
 
@@ -4206,7 +4212,7 @@ the in-repo TypeScript bridge; changes must keep both consumers passing.
 ## 14. Canonical v2 Projection Envelope
 
 Status: shipped. `projection/envelope` carries `EnvelopeV2` / `PayloadV2`
-from [octos-core](../crates/octos-ui-protocol/src/ui_protocol.rs). The outer protocol
+from [octos-ui-protocol](../crates/octos-ui-protocol/src/ui_protocol.rs). The outer protocol
 identifier remains `octos-ui/v1alpha1`; envelope v2 is a payload format, not
 another transport version. This section supersedes the historical v1
 projection description in UPCR-2026-014.
