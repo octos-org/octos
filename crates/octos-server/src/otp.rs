@@ -79,6 +79,14 @@ pub struct AuthManager {
     data_dir: Option<PathBuf>,
 }
 
+/// Outcome of validating a bearer session token (issue #3494).
+#[derive(Debug)]
+pub(crate) enum SessionAuth {
+    Valid(User),
+    Expired,
+    Unknown,
+}
+
 impl AuthManager {
     pub fn new(config: Option<DashboardAuthConfig>, user_store: Arc<UserStore>) -> Self {
         let (smtp_config, session_expiry_hours, allow_self_registration, static_tokens) =
@@ -591,10 +599,12 @@ impl AuthManager {
     }
 
     /// Return the account whose identity and role were checked for this token.
-    pub(crate) async fn validated_session_user(&self, token: &str) -> Option<User> {
+    pub(crate) async fn validated_session_user(&self, token: &str) -> SessionAuth {
         let (user_id, account_created_at, issued_at) = {
             let sessions = self.sessions.read().await;
-            let session = sessions.get(token)?;
+            let Some(session) = sessions.get(token) else {
+                return SessionAuth::Unknown;
+            };
             if Utc::now() > session.expires_at {
                 drop(sessions);
                 // Eagerly remove expired session
@@ -603,7 +613,10 @@ impl AuthManager {
                 if let Some(ref path) = self.sessions_path {
                     Self::persist_sessions_blocking(&sessions, path);
                 }
-                return None;
+                // Issue #3494: the ONLY distinguishable auth failure — a
+                // credential that existed and expired. Unknown/forged and
+                // revoked tokens stay on the uniform generic path.
+                return SessionAuth::Expired;
             }
             (
                 session.user_id.clone(),
@@ -621,8 +634,9 @@ impl AuthManager {
         });
         if user.is_none() {
             self.sessions.write().await.remove(token);
+            return SessionAuth::Unknown;
         }
-        user
+        SessionAuth::Valid(user.unwrap())
     }
 
     /// Revoke EVERY session of a user (T-0923): deleting an account must
@@ -830,4 +844,64 @@ fn hex_encode(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #3494: valid/expired/revoked/unknown are distinct typed outcomes —
+    /// only expired is distinguishable; revoked and unknown stay generic.
+    #[tokio::test]
+    async fn validated_session_user_typed_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let created_at = Utc::now();
+        let user_store = UserStore::open(dir.path()).unwrap();
+        user_store
+            .save(&User {
+                id: "alice".into(),
+                email: "a@x.io".into(),
+                name: "Alice".into(),
+                role: UserRole::User,
+                created_at,
+                last_login_at: None,
+            })
+            .unwrap();
+        let mgr = AuthManager::new(None, Arc::new(user_store));
+        let insert = |token: &str, expires_in: Duration| {
+            let session = ActiveSession {
+                user_id: "alice".into(),
+                account_created_at: Some(created_at),
+                role: UserRole::User,
+                created_at: Utc::now(),
+                expires_at: Utc::now() + expires_in,
+            };
+            (token.to_string(), session)
+        };
+        let (token, session) = insert("live", Duration::hours(1));
+        mgr.sessions.write().await.insert(token.clone(), session);
+        assert!(matches!(
+            mgr.validated_session_user(&token).await,
+            SessionAuth::Valid(_)
+        ));
+        assert!(matches!(
+            mgr.validated_session_user("forged").await,
+            SessionAuth::Unknown
+        ));
+        mgr.revoke_session(&token).await;
+        assert!(matches!(
+            mgr.validated_session_user(&token).await,
+            SessionAuth::Unknown
+        ));
+        let (token, session) = insert("stale", Duration::minutes(-1));
+        mgr.sessions.write().await.insert(token.clone(), session);
+        assert!(matches!(
+            mgr.validated_session_user(&token).await,
+            SessionAuth::Expired
+        ));
+        assert!(matches!(
+            mgr.validated_session_user(&token).await,
+            SessionAuth::Unknown
+        ));
+    }
 }
