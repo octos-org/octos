@@ -273,7 +273,7 @@ impl NotificationEvents {
         };
         let now = Utc::now();
         if let Some((source, _)) = &watch.session {
-            outbox.enqueue(source, event.clone(), now)?;
+            outbox.enqueue(source, event.clone(), now, None)?;
         }
         if let Some((job, occurrence)) = &watch.cron {
             let mut cron = event;
@@ -289,7 +289,7 @@ impl NotificationEvents {
                 }
                 _ => return Ok(()),
             }
-            outbox.enqueue(job, cron, now)?;
+            outbox.enqueue(job, cron, now, None)?;
         }
         Ok(())
     }
