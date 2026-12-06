@@ -195,16 +195,6 @@ pub(crate) async fn state_with_profile_llm(
 // to that client (UPCR-2026-036).
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-    for _ in 0..1000 {
-        if let Some(done) = ready() {
-            return done;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("{what} did not happen");
-}
-
 /// A stub model's reply: run `tool_calls`, or else end the turn with
 /// `content`.
 pub(crate) fn stub_reply(

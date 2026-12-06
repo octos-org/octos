@@ -346,11 +346,6 @@ struct AutonomyRuntimeState {
     /// at serve boot so lazily bootstrapped and live-reloaded profiles get a
     /// fresh pool without multiplying the host-wide concurrency ceiling.
     fleet_pool_host: Option<FleetPoolHostConfig>,
-    /// Default profile id for legacy single-profile `fleet_pool()` accessors.
-    default_fleet_profile_id: Option<String>,
-    /// Legacy single-profile fallback dir when `set_fleet_ledger_data_dir` is
-    /// called without `register_fleet_pool`.
-    fleet_ledger_data_dir: Option<std::path::PathBuf>,
     next_goal_seq: u64,
     next_loop_seq: u64,
     /// #1977 — monotonic monitor-id allocator (`monitor_{:02}`), restored
