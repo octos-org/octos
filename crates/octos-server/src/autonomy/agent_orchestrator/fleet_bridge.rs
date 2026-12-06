@@ -225,7 +225,9 @@ impl InProcessAgentOrchestrator {
         let profile_id = profile_id.into();
         let mut state = self.state();
         state.fleet_pools.insert(profile_id.clone(), pool);
-        state.fleet_ledger_data_dirs.insert(profile_id, ledger_data_dir);
+        state
+            .fleet_ledger_data_dirs
+            .insert(profile_id, ledger_data_dir);
     }
 
     /// Look up the [`FleetWorkerPool`] registered for `profile_id`.
