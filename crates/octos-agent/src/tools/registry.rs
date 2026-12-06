@@ -1722,6 +1722,55 @@ impl ToolRegistry {
         );
     }
 
+    /// Register the scoped file tools (read/patch/edit/write/glob/grep/list)
+    /// bound to `cwd` and the session's filesystem scope and file access.
+    fn register_file_tools(&mut self, cwd: &Path, permissions: EffectivePermissions) {
+        self.register(ReadFileTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        self.register(
+            ApplyPatchTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope)
+                .with_file_access(permissions.file_access),
+        );
+        self.register(
+            DiffEditTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope)
+                .with_file_access(permissions.file_access),
+        );
+        self.register(
+            EditFileTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope)
+                .with_file_access(permissions.file_access),
+        );
+        self.register(
+            WriteFileTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope)
+                .with_file_access(permissions.file_access),
+        );
+        self.register(GlobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        self.register(GrepTool::new(cwd));
+        self.register(ListDirTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+    }
+
+    /// Register the workspace inspection tools bound to `cwd`.
+    ///
+    /// #1772 (lite): `check` is a project static-check with compact
+    /// diagnostics. It detects the project type from the workspace root, so
+    /// it must follow `rebind_cwd` like the other cwd-bound tools, and it
+    /// shares the registry's session sandbox with shell/exec/bash — `cargo
+    /// check` executes build.rs/proc-macros (project-controlled code), so it
+    /// must be confined like any shell command (#1607).
+    fn register_workspace_tools(&mut self, cwd: &Path) {
+        self.register(CheckWorkspaceContractTool::new(cwd));
+        self.register(WorkspaceLogTool::new(cwd));
+        self.register(WorkspaceShowTool::new(cwd));
+        self.register(WorkspaceDiffTool::new(cwd));
+        self.register(super::CheckTool::new(cwd).with_shared_sandbox(self.sandbox.clone()));
+        #[cfg(feature = "git")]
+        self.register(super::GitTool::new(cwd));
+        #[cfg(feature = "ast")]
+        self.register(CodeStructureTool::new(cwd));
+    }
+
     /// Create a registry with built-in tools for the given working directory.
     pub fn with_builtins(cwd: impl AsRef<Path>) -> Self {
         Self::with_builtins_and_sandbox(cwd, Box::new(NoSandbox))
@@ -1779,32 +1828,7 @@ impl ToolRegistry {
         registry.register(ResumeAgentTool);
         registry.register(WaitAgentTool);
         registry.register(CloseAgentTool);
-        registry
-            .register(ReadFileTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
-        registry.register(
-            ApplyPatchTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            DiffEditTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            EditFileTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            WriteFileTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(GlobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
-        registry.register(GrepTool::new(cwd));
-        registry
-            .register(ListDirTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        registry.register_file_tools(cwd, permissions);
         registry.register(WebSearchTool::new());
         registry.register(WebFetchTool::new());
         registry.register(
@@ -1814,19 +1838,7 @@ impl ToolRegistry {
                 .with_registry_credentials(permissions.permission_profile.is_dangerous()),
         );
         registry.register(BrowserTool::new());
-        registry.register(CheckWorkspaceContractTool::new(cwd));
-        registry.register(WorkspaceLogTool::new(cwd));
-        registry.register(WorkspaceShowTool::new(cwd));
-        registry.register(WorkspaceDiffTool::new(cwd));
-        // #1772 (lite): project static-check with compact diagnostics.
-        // Shares the session sandbox with shell/exec/bash — `cargo check`
-        // executes build.rs/proc-macros (project-controlled code), so it
-        // must be confined like any shell command (#1607).
-        registry.register(super::CheckTool::new(cwd).with_shared_sandbox(registry.sandbox.clone()));
-        #[cfg(feature = "git")]
-        registry.register(super::GitTool::new(cwd));
-        #[cfg(feature = "ast")]
-        registry.register(CodeStructureTool::new(cwd));
+        registry.register_workspace_tools(cwd);
         // #972 / M14-B P1: `view_image`, `tool_search`, `tool_suggest`.
         //
         // `view_image` inherits the workspace filesystem scope so it can only
@@ -2010,32 +2022,7 @@ impl ToolRegistry {
                 .with_approval_policy(permissions.approval_policy),
         );
         registry.register_exec_tools(cwd, sandbox, permissions);
-        registry
-            .register(ReadFileTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
-        registry.register(
-            ApplyPatchTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            DiffEditTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            EditFileTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            WriteFileTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(GlobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
-        registry.register(GrepTool::new(cwd));
-        registry
-            .register(ListDirTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        registry.register_file_tools(cwd, permissions);
         if self.get("cargo_fetch").is_some() {
             registry.register(
                 CargoFetchTool::new(cwd)
@@ -2044,19 +2031,9 @@ impl ToolRegistry {
                     .with_registry_credentials(permissions.permission_profile.is_dangerous()),
             );
         }
-        registry.register(CheckWorkspaceContractTool::new(cwd));
-        registry.register(WorkspaceLogTool::new(cwd));
-        registry.register(WorkspaceShowTool::new(cwd));
-        registry.register(WorkspaceDiffTool::new(cwd));
-        // #1772 (lite): `check` detects the project type from the workspace
-        // root, so it must follow `rebind_cwd` like the other cwd-bound
-        // tools — and it re-binds to the NEW session sandbox stored just
-        // above, in lockstep with the shell/exec/bash re-registrations.
-        registry.register(super::CheckTool::new(cwd).with_shared_sandbox(registry.sandbox.clone()));
-        #[cfg(feature = "git")]
-        registry.register(super::GitTool::new(cwd));
-        #[cfg(feature = "ast")]
-        registry.register(CodeStructureTool::new(cwd));
+        // `check` re-binds to the NEW session sandbox stored just above, in
+        // lockstep with the shell/exec/bash re-registrations.
+        registry.register_workspace_tools(cwd);
         // #972 / M14-B P1: re-register cwd-bound `view_image` and refresh the
         // dynamic-discovery catalog so `tool_search` / `tool_suggest` reflect
         // the rebound workspace's tool surface.

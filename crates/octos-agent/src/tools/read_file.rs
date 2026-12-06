@@ -334,26 +334,15 @@ impl ReadFileTool {
         // smuggle a path out of the workspace (`O_NOFOLLOW` only
         // protects the final component). When no scope is present we
         // keep the legacy resolver (backward compat for `octos chat`).
-        let path = match ctx.session_scope.as_ref() {
-            Some(scope) => match super::resolve_path_for_session_scope_read(scope, &input.path) {
-                Ok(p) => p,
-                Err(reason) => {
-                    return Ok(ToolResult::fail(format!("{reason}: {}", input.path)));
-                }
-            },
-            None => match super::resolve_path_with_scope(
-                &self.base_dir,
-                &input.path,
-                self.filesystem_scope,
-            ) {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult::fail(format!(
-                        "Path outside working directory: {}",
-                        input.path
-                    )));
-                }
-            },
+        let path = match super::resolve_tool_path(
+            ctx,
+            &self.base_dir,
+            self.filesystem_scope,
+            &input.path,
+            /*for_write=*/ false,
+        ) {
+            Ok(p) => p,
+            Err(r) => return Ok(r),
         };
 
         let confined = self.confined_reads;

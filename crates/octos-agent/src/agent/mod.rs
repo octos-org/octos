@@ -659,10 +659,10 @@ impl Agent {
         tools: ToolRegistry,
         memory: Arc<EpisodeStore>,
     ) -> Self {
-        let system_prompt = include_str!("../prompts/worker.txt").to_string();
         // RFC-1 fixup (codex P1 + round-3 P2): refresh the `mofa_make`
-        // dispatcher pair before wrapping the registry in `Arc`, then
-        // wire the (fresh) dispatcher's `Weak<ToolRegistry>` back-reference.
+        // dispatcher pair before wrapping the registry in `Arc`;
+        // `new_shared` then wires the (fresh) dispatcher's
+        // `Weak<ToolRegistry>` back-reference.
         //
         // Why the refresh: callers that build per-worker/per-turn
         // registries from CACHED `Arc<dyn Tool>` instances and register
@@ -681,57 +681,7 @@ impl Agent {
         // `ui_protocol.rs::process_chat_message_streaming`).
         let mut tools = tools;
         Self::refresh_mofa_make_dispatcher_in_place(&mut tools);
-        let tools = Arc::new(tools);
-        crate::plugins::PluginLoader::wire_mofa_make_registry_back_ref(&tools);
-
-        Self {
-            id,
-            llm,
-            tools,
-            memory,
-            embedder: None,
-            recall: None,
-            conversation_episode_saved: std::sync::atomic::AtomicBool::new(false),
-            system_prompt: RwLock::new(prompt_segments::PromptSegments::from_base(system_prompt)),
-            segment_providers: RwLock::new(Vec::new()),
-            config: AgentConfig::default(),
-            reporter: RwLock::new(Arc::new(SilentReporter)),
-            hooks: None,
-            hook_context: std::sync::Mutex::new(None),
-            harness_event_sink: None,
-            shutdown: Arc::new(AtomicBool::new(false)),
-            turn_cancel: tokio_util::sync::CancellationToken::new(),
-            loop_detected_recently: Arc::new(AtomicBool::new(false)),
-            compaction_runner: None,
-            compaction_workspace: None,
-            interactive_failure_budget: false,
-            persistent_retry_state: None,
-            agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),
-            file_state_cache: None,
-            execution_lifetime_guard: None,
-            profile: None,
-            subagent_output_router: None,
-            subagent_summary_generator: None,
-            session_usage_base: None,
-            parent_session_key: None,
-            prompt_cache_epoch_id: None,
-            convergence_intervals: None,
-            spawn_depth: 0,
-            sandbox_config: None,
-            prompt_context_manager: None,
-            session_scope: None,
-            goal_id: None,
-            task_id: None,
-            originator_session: None,
-            build_cache_slot: None,
-            build_cache_usage: None,
-            verifier_config: None,
-            voice_failure_sink: None,
-            snapshot_manager: None,
-            steer_buffer: None,
-            task_history: None,
-            steer_drained_callback: None,
-        }
+        Self::new_shared(id, llm, Arc::new(tools), memory)
     }
 
     /// Create a new agent sharing pre-existing Arc-wrapped resources.
