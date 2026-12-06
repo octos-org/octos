@@ -248,6 +248,7 @@ pub(super) async fn run_native_code_review_turn(
         turn_id: turn_id.clone(),
         timestamp: Utc::now(),
         topic: None,
+        im_sender: None,
     });
     if send_notification_lifecycle(&ws, &ledger, started).is_err() && !ws.server_owns_turns() {
         let _ = transition_to_terminal_settling_steers(

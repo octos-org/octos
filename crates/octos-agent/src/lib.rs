@@ -148,8 +148,9 @@ pub use session::{SessionLimits, SessionState, SessionStateHandle, SessionUsage}
 pub use session_usage::{SessionUsageHandle, SessionUsageSnapshot, SharedSessionUsage};
 pub use skills::{SkillFilter, SkillInfo, SkillsLoader};
 pub use snapshot::{
-    DEFAULT_SNAPSHOT_KEEP_LAST, SnapshotConfig, SnapshotEditConflict, SnapshotId, SnapshotInfo,
-    SnapshotManager,
+    DEFAULT_SNAPSHOT_KEEP_LAST, DEFAULT_SNAPSHOT_MAX_BYTES, MAX_SNAPSHOT_MAX_BYTES,
+    MIN_SNAPSHOT_MAX_BYTES, SnapshotCancelled, SnapshotConfig, SnapshotEditConflict,
+    SnapshotEstimate, SnapshotId, SnapshotInfo, SnapshotLimitExceeded, SnapshotManager,
 };
 pub use steering::{SharedSteerBuffer, SteerBuffer, SteerDrainedCallback};
 pub use subagent_output::{AppendResult, SubAgentOutputRouter};
