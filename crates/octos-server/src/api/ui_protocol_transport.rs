@@ -252,6 +252,9 @@ mod rpc_history_append;
 mod rpc_history_content;
 #[path = "oup/rpc_peers.rs"]
 mod rpc_peers;
+#[path = "oup/rpc_profile_secrets.rs"]
+mod rpc_profile_secrets;
+
 #[path = "oup/rpc_profile.rs"]
 mod rpc_profile;
 #[path = "oup/rpc_profile_llm.rs"]

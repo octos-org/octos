@@ -5726,8 +5726,12 @@ pub(super) async fn raw_profile_sub_providers_upsert(
     // the profile is untouched).
     let mut pending_secret_restore: Option<(String, Option<String>)> = None;
     if let (Some(env), Some(secret)) = (api_key_env.as_ref(), pasted_secret) {
-        let (stored, prior) =
-            persist_pasted_key_as_marker(&mut profile.config.env_vars, env, &secret, &profile_id)?;
+        let (stored, prior) = rpc_profile_secrets::persist_pasted_key_as_marker(
+            &mut profile.config.env_vars,
+            env,
+            &secret,
+            &profile_id,
+        )?;
         if stored {
             pending_secret_restore = Some((
                 crate::auth::keychain::scoped_account(env, &profile_id),
@@ -5752,7 +5756,7 @@ pub(super) async fn raw_profile_sub_providers_upsert(
     profile.updated_at = Utc::now();
     if let Err(err) = store.save_with_merge(&mut profile) {
         if let Some((account, prior)) = pending_secret_restore.as_ref() {
-            restore_scoped_secret(account, prior.as_deref());
+            rpc_profile_secrets::restore_scoped_secret(account, prior.as_deref());
         }
         return Err(RpcError::internal_error(format!(
             "failed to save profile: {err}"

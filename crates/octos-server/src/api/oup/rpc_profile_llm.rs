@@ -106,7 +106,7 @@ pub(super) async fn raw_profile_llm_upsert(
         route.api_key_env.as_ref(),
         secret_from_value(params.api_key),
     ) {
-        let (stored, prior) = persist_pasted_key_as_marker(
+        let (stored, prior) = rpc_profile_secrets::persist_pasted_key_as_marker(
             &mut profile.config.env_vars,
             api_key_env,
             &api_key,
@@ -190,7 +190,7 @@ pub(super) async fn raw_profile_llm_upsert(
         // store so the unchanged profile's marker resolves to the old
         // secret, never the pasted one.
         if let Some((account, prior)) = pending_secret_restore.as_ref() {
-            restore_scoped_secret(account, prior.as_deref());
+            rpc_profile_secrets::restore_scoped_secret(account, prior.as_deref());
         }
         return Err(RpcError::internal_error(format!(
             "failed to save profile: {err}"
