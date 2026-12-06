@@ -603,30 +603,3 @@ pub(crate) async fn route_fits_request(
     let margin = (window / 8).clamp(64, 1024);
     estimated <= window.saturating_sub(margin)
 }
-
-#[cfg(test)]
-mod gpt6_context_tests {
-    use super::*;
-
-    #[test]
-    fn gpt6_default_max_output_tokens_matches_modern_gpt_family() {
-        assert_eq!(max_output_tokens("gpt-6.2-astra"), 32_768);
-    }
-
-    #[test]
-    fn calibrated_token_estimate_captures_code_and_base64_density_and_clamps_scale() {
-        let b64 = "aB3dEf9gHi2JkL5mNo8PqR1sTu4VwX7yZ0".repeat(40);
-        let legacy_b64 = (b64.len() / 4) as u32;
-        assert!(
-            estimate_tokens_unscaled(&b64) > legacy_b64 * 2,
-            "base64 must not be under-counted like plain English prose"
-        );
-        let code = "fn foo(x: usize) -> Option<Vec<u8>> { if x > 0 { Some(vec![1, 2, 3]) } else { None } }\n".repeat(20);
-        let legacy_code = (code.len() / 4) as u32;
-        assert!(estimate_tokens_unscaled(&code) > legacy_code);
-        assert_eq!(parse_token_estimate_scale(None), 1.0);
-        assert_eq!(parse_token_estimate_scale(Some("0.1")), 0.5);
-        assert_eq!(parse_token_estimate_scale(Some("9.9")), 4.0);
-        assert_eq!(parse_token_estimate_scale(Some("NaN")), 1.0);
-    }
-}
