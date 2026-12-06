@@ -41,14 +41,6 @@ impl Tracking {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     #[cfg(feature = "api")]
-    pub(super) fn same_lineage(&self, other: &Self) -> bool {
-        let left = self.get();
-        let right = other.get();
-        left.path == right.path
-            && left.checkpoint_id == right.checkpoint_id
-            && left.offset == right.offset
-    }
-    #[cfg(feature = "api")]
     pub(super) fn rebase(&self, newer: &Self, difference: usize) {
         let mut cursor = newer.get();
         cursor.dirty_from = cursor.dirty_from.min(difference);
@@ -430,6 +422,42 @@ fn persist_incremental_bounded(
     Ok(root)
 }
 
+/// One-shot warning when a root snapshot without a checkpoint id leaves a
+/// non-legacy sidecar unread. Logged once per session per process.
+fn warn_orphan_sidecar_ignored(root: &Path, session_id: &str) {
+    use std::collections::HashSet;
+    static WARNED: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+    {
+        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+        let warned = warned.get_or_insert_with(HashSet::new);
+        if !warned.insert(session_id.to_string()) {
+            return;
+        }
+    }
+    let prefix = journal_session_prefix(root);
+    let Some(parent) = root.parent() else { return };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let ignored = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&prefix)
+                && name.ends_with(".transitions.jsonl")
+                && !name.starts_with(&format!("{prefix}legacy"))
+        })
+        .count();
+    if ignored > 0 {
+        tracing::warn!(
+            session = session_id,
+            ignored,
+            "context journal root lacks a checkpoint id — non-legacy sidecar(s) ignored"
+        );
+    }
+}
+
 pub(super) fn load_snapshot(
     data_dir: &Path,
     session_id: &str,
@@ -451,6 +479,11 @@ pub(super) fn load_snapshot(
     }
     let journal = journal_path(data_dir, session_id);
     let Some(id) = snapshot.journal_checkpoint_id.clone() else {
+        // The root predates checkpoint ids (or lost its header). Any
+        // non-legacy sidecar for this session is then IGNORED — it can never
+        // be matched without the id. Surface that downgrade once per session
+        // per process so silent transition loss is observable.
+        warn_orphan_sidecar_ignored(&root, session_id);
         return Ok(Some((snapshot, 0)));
     };
     let bytes = match std::fs::read(&journal) {
