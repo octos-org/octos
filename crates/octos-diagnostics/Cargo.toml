@@ -7,7 +7,6 @@ license.workspace = true
 description = "Shared, product-agnostic diagnostics + update-planning for octos binaries (doctor)"
 
 [dependencies]
-octos-core = { workspace = true }
 octos-ui-protocol = { workspace = true }
 serde_json = { workspace = true }
 eyre = { workspace = true }
