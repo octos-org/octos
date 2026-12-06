@@ -697,23 +697,7 @@ impl AuthManager {
             .await
     }
 
-    #[cfg(all(feature = "api", test))]
-    async fn deliver_html_email(
-        &self,
-        _smtp: &SmtpConfig,
-        email: &str,
-        subject: &str,
-        html: &str,
-    ) -> Result<()> {
-        self.sent_emails.write().await.push(TestEmail {
-            to: email.to_string(),
-            subject: subject.to_string(),
-            html: html.to_string(),
-        });
-        Ok(())
-    }
-
-    #[cfg(all(feature = "api", not(test)))]
+    #[cfg(feature = "api")]
     async fn deliver_html_email(
         &self,
         smtp: &SmtpConfig,
