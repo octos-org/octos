@@ -114,6 +114,7 @@ pub(super) async fn run_standalone_turn(
         // UPCR-2026-014 (M9-α-9): legacy WS turn-start path; topic is
         // not in scope here (the SSE bridge surfaces it via α-9).
         topic: None,
+        im_sender: None,
     });
     // An accepted WebSocket turn keeps running even if its initial lifecycle
     // delivery races a disconnect. The ledger already contains turn/started.
