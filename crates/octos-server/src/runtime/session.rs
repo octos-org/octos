@@ -993,19 +993,22 @@ impl SessionRuntime {
         // OUTSIDE the chat-workspaces hidden root at process-umask modes
         // (0775/0444), surviving `session/delete`. `snapshot/list` for a
         // chat therefore honestly reports none.
-        let snapshot_manager = if !is_chat
-            && let Some(snapshot_cfg) = profile.snapshots.as_ref().filter(|cfg| cfg.enabled)
-        {
-            octos_agent::SnapshotManager::new(
-                profile.data_dir.join("snapshots"),
-                workspace_root.clone(),
-                snapshot_cfg.keep_last,
-            )
-            .map(|manager| {
-                // Snapshots and restores never reach a chat folder either.
-                let reserved = super::chat_workspace::reserved_folders();
-                std::sync::Arc::new(manager.with_hidden_folders(reserved))
-            })
+        let snapshot_manager = if !is_chat {
+            let cfg = super::snapshot_toggle::effective_snapshot_config(
+                &profile.data_dir,
+                &workspace_root,
+                profile.snapshots.as_ref(),
+            );
+            cfg.enabled
+                .then(|| {
+                    super::snapshot_toggle::build_workspace_snapshot_manager(
+                        &profile.data_dir,
+                        workspace_root.clone(),
+                        &cfg,
+                    )
+                })
+                .flatten()
+                .map(std::sync::Arc::new)
         } else {
             None
         };
