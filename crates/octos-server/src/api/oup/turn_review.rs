@@ -1601,6 +1601,7 @@ pub(super) async fn record_unfinished_run_usage(
     run_id: &str,
     provider: Option<String>,
     model: Option<String>,
+    provider_metadata: Option<&octos_llm::ProviderMetadata>,
     usage: &octos_core::TokenUsage,
 ) {
     if usage.input_tokens == 0
@@ -1610,16 +1611,33 @@ pub(super) async fn record_unfinished_run_usage(
     {
         return;
     }
-    let estimated_cost_usd = model.as_deref().and_then(model_pricing).map(|pricing| {
-        pricing.cost_with_cache_for_provider(
-            provider.as_deref().unwrap_or(""),
-            model.as_deref().unwrap_or(""),
-            usage.input_tokens,
-            usage.output_tokens,
-            usage.cache_read_tokens,
-            usage.cache_write_tokens,
-        )
-    });
+    // Authoritative cache-lane pricing whenever the response carried
+    // ProviderMetadata (a relabeled Anthropic proxy must price cache reads
+    // at its real lane, not the label); the provider-string path stays for
+    // legacy rows without metadata.
+    let estimated_cost_usd = provider_metadata
+        .and_then(|meta| model_pricing(&meta.model).map(|p| (p, meta)))
+        .map(|(pricing, meta)| {
+            pricing.cost_with_cache_for_metadata(
+                meta,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens,
+            )
+        })
+        .or_else(|| {
+            model.as_deref().and_then(model_pricing).map(|pricing| {
+                pricing.cost_with_cache_for_provider(
+                    provider.as_deref().unwrap_or(""),
+                    model.as_deref().unwrap_or(""),
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_write_tokens,
+                )
+            })
+        });
     let cost_source = if estimated_cost_usd.is_some() {
         UsageCostSource::CatalogEstimate
     } else {
