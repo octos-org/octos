@@ -108,7 +108,7 @@ type InflightStorage = Arc<std::sync::Mutex<HashMap<CacheKey, Arc<Semaphore>>>>;
 /// The cache wraps the inner map in a [`tokio::sync::RwLock`] so
 /// multiple readers can fetch concurrently while a single writer
 /// inserts. The lock is async because [`Self::get_or_init`] may need
-/// to await [`SessionRuntime::bootstrap`] under contention; using
+/// to await [`SessionRuntime::bootstrap_for_store`] under contention; using
 /// the async lock keeps the runtime futures `Send`.
 pub struct SessionRuntimeCache {
     inner: CacheStorage,
@@ -183,10 +183,6 @@ struct CacheState {
 impl CacheState {
     fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     fn get(&self, key: &CacheKey) -> Option<&CacheEntry> {
@@ -412,11 +408,6 @@ impl SessionRuntimeCache {
         self
     }
 
-    /// Configured total heuristic weight budget (not an RSS limit).
-    pub fn byte_budget(&self) -> u64 {
-        self.byte_budget
-    }
-
     /// Whether this cache relocates cwd-hinted sessions to `<cwd>/.octos`.
     /// Read by the `session/list` handler to decide whether an incoming
     /// `cwd` param scopes the listing (single source of truth with the
@@ -425,21 +416,13 @@ impl SessionRuntimeCache {
         self.sessions_in_cwd
     }
 
-    /// The LRU capacity this cache was constructed with. Exposed
-    /// primarily so tests and metrics endpoints can introspect the
-    /// configured limit.
-    pub fn max_size(&self) -> usize {
-        self.max_size
-    }
-
-    /// The idle TTL this cache was constructed with. Exposed for
-    /// the same reasons as [`Self::max_size`].
+    /// The idle TTL this cache was constructed with.
     pub fn idle_ttl(&self) -> Duration {
         self.idle_ttl
     }
 
     /// Look up a [`SessionRuntime`] by `(profile_id, session_key)`;
-    /// construct one via [`SessionRuntime::bootstrap`] on miss.
+    /// construct one via [`SessionRuntime::bootstrap_for_store`] on miss.
     ///
     /// On hit, the entry's `last_used` is bumped before the
     /// `Arc<SessionRuntime>` is returned.
@@ -452,7 +435,7 @@ impl SessionRuntimeCache {
     ///
     /// # Errors
     ///
-    /// Propagates any error from [`SessionRuntime::bootstrap`].
+    /// Propagates any error from [`SessionRuntime::bootstrap_for_store`].
     pub async fn get_or_init(
         &self,
         profile: &Arc<ProfileRuntime>,
@@ -1022,22 +1005,6 @@ impl SessionRuntimeCache {
         for entry in guard.values() {
             entry.runtime.release_client_commands(owner);
         }
-    }
-
-    /// Current total heuristic weight. This is deliberately NOT a precise
-    /// heap/RSS measurement; it is the cache's eviction accounting unit.
-    pub async fn estimated_bytes(&self) -> u64 {
-        self.inner.read().await.estimated_bytes
-    }
-
-    /// Number of cached entries. Exposed for tests and metrics.
-    pub async fn len(&self) -> usize {
-        self.inner.read().await.len()
-    }
-
-    /// Whether the cache is empty. Exposed for tests and metrics.
-    pub async fn is_empty(&self) -> bool {
-        self.inner.read().await.is_empty()
     }
 }
 
