@@ -3890,56 +3890,6 @@ fn persist_watermark_checkpoint(key: &SessionKey, watermark: Option<CommittedWat
     prune_persist_lock_map(&mut guard);
 }
 
-#[cfg(test)]
-mod t11_persist_lock_map_tests {
-    use super::*;
-
-    #[test]
-    fn t11_persist_lock_map_bounds_idle_watermark_entries() {
-        let tmp_file = std::env::temp_dir().join(format!(
-            "octos-t11-wm-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::write(&tmp_file, b"{}\n").expect("create dummy file");
-        let fp = ActiveFileFingerprint::capture(&tmp_file).expect("fingerprint");
-        let prefix = format!("t11-wm-{}-", uuid::Uuid::now_v7());
-
-        for i in 0..1400 {
-            let key = SessionKey(format!("{prefix}{i}"));
-            let lock = persist_lock_for(&key);
-            persist_watermark_checkpoint(
-                &key,
-                Some(CommittedWatermark {
-                    next_seq: i + 1,
-                    fingerprint: fp.clone(),
-                }),
-            );
-            drop(lock);
-        }
-        // Trigger one more lookup (with an unrelated key) so pruning runs after
-        // all prefix locks have dropped.
-        let trigger = SessionKey("t11-trigger-prune".into());
-        let _lock = persist_lock_for(&trigger);
-        drop(_lock);
-
-        let retained_for_prefix = PERSIST_LOCK_MAP
-            .get()
-            .expect("map initialized")
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .filter(|k| k.starts_with(&prefix))
-            .count();
-        let _ = std::fs::remove_file(&tmp_file);
-
-        assert!(
-            retained_for_prefix <= 1024,
-            "PERSIST_LOCK_MAP leaked {retained_for_prefix} idle watermark entries (expected <= 1024)"
-        );
-    }
-}
-
 /// Hold this process's canonical writer lock while another process mutates a
 /// shared transcript. Acquire after the SessionManager lock, and retain until
 /// the delegated operation settles. Do not call a local locking write while

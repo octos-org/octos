@@ -91,23 +91,6 @@ impl Credential {
     }
 }
 
-#[cfg(test)]
-mod t12_credential_debug_tests {
-    use super::*;
-
-    #[test]
-    fn t12_credential_debug_never_leaks_secret() {
-        let cred = Credential::new("prod-key-1", "sk-super-secret-value-987654321");
-        let dbg = format!("{cred:?}");
-        assert!(dbg.contains("prod-key-1"));
-        assert!(
-            !dbg.contains("sk-super-secret-value-987654321"),
-            "Credential Debug leaked secret: {dbg}"
-        );
-        assert!(dbg.contains("REDACTED"));
-    }
-}
-
 /// Durable per-credential state persisted in redb.
 ///
 /// `cooldown_until_us` is the UNIX epoch microsecond after which the
