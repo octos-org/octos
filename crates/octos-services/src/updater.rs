@@ -268,11 +268,11 @@ impl Updater {
     /// The API-reported asset size must match exactly (when known), and the
     /// tarball must match the release's `<asset>.sha256` sidecar — the same
     /// sha256sum-format sidecar `scripts/install.sh` verifies. A checksum
-    /// mismatch, an unreachable sidecar, or a sidecar that does not cover
-    /// this asset all refuse; only a clean 404 (releases older than rc.12
-    /// published no sidecars) skips verification with a warning. The sidecar
-    /// ships over the same channel as the tarball, so this protects against
-    /// a corrupted download, not a compromised release channel.
+    /// mismatch, an unreachable sidecar, a sidecar that does not cover this
+    /// asset, or a MISSING sidecar all refuse — releases since rc.12 always
+    /// publish one, so its absence is an anomaly, not a legacy release. The
+    /// sidecar ships over the same channel as the tarball, so this protects
+    /// against a corrupted download, not a compromised release channel.
     async fn verify_download(&self, release: &ReleaseInfo, tarball: &Path) -> Result<()> {
         let downloaded = tokio::fs::metadata(tarball)
             .await
@@ -295,13 +295,6 @@ impl Updater {
             .download_file(&sidecar_url, &sidecar_path)
             .await
             .wrap_err("checksum sidecar request failed")?;
-        if status == reqwest::StatusCode::NOT_FOUND {
-            tracing::warn!(
-                "no {}.sha256 sidecar in this release — skipping checksum verification",
-                ASSET_NAME
-            );
-            return Ok(());
-        }
         if !status.is_success() {
             eyre::bail!("checksum sidecar request returned HTTP {status}");
         }
@@ -482,8 +475,7 @@ impl Updater {
 /// Extract the expected sha256 for `asset_name` from a sha256sum-format
 /// sidecar (`"<64-hex><blank><name>"` lines). Returns `None` when no line
 /// names the asset — a present-but-non-covering sidecar, which the caller
-/// treats as an anomaly and refuses (only a missing sidecar — a clean 404 —
-/// skips verification with a warning).
+/// treats as an anomaly and refuses.
 fn sidecar_hash_for(sidecar: &str, asset_name: &str) -> Option<String> {
     // `lines()` already strips a trailing `\r`, so CRLF sidecars parse like
     // the LF originals (install.sh normalizes them for the same reason).
