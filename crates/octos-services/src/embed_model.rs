@@ -289,20 +289,29 @@ fn download_and_verify(
             .wrap_err("model download refused")?;
         let mut resuming = false;
         if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-            let (start, total_len) = parse_content_range(
+            let (start, end, total_len) = parse_content_range(
                 response
                     .headers()
                     .get(reqwest::header::CONTENT_RANGE)
                     .and_then(|v| v.to_str().ok()),
             );
-            if start == Some(prefix_bytes) && total_len == Some(source.bytes) {
+            // A 206 is usable only as the exact resume remainder we asked
+            // for: a nonzero prefix, Content-Range starting at the prefix,
+            // ending at total-1, and the pinned total size. A 206 on a plain
+            // GET (no prefix) or with any other shape is NOT trusted — the
+            // fallback below fetches the full file instead.
+            let valid_resume = prefix_bytes > 0
+                && start == Some(prefix_bytes)
+                && end == Some(source.bytes.saturating_sub(1))
+                && total_len == Some(source.bytes);
+            if valid_resume {
                 resuming = true;
             } else {
-                // The server answered 206 with a range we did not ask for or
-                // a total that is not the pinned size — discard the
-                // mismatched response and fetch the full file with a plain
-                // GET within the remaining budget instead of writing a
-                // partial body at offset zero.
+                // Discard the mismatched response and fetch the full file
+                // with a plain GET within the remaining budget. The fallback
+                // response must pass the SAME strict gate: only an exact 200
+                // is usable — a second 206 (even with a well-formed body) is
+                // not a safe source and would bypass verification.
                 tracing::warn!(
                     "unexpected Content-Range on resume — fetching the full file instead"
                 );
@@ -313,6 +322,12 @@ fn download_and_verify(
                     .wrap_err("model download request failed")?
                     .error_for_status()
                     .wrap_err("model download refused")?;
+                if response.status() != reqwest::StatusCode::OK {
+                    bail!(
+                        "model download fallback returned {}; refusing to continue unverified",
+                        response.status()
+                    );
+                }
             }
         }
         let mut file = if resuming {
@@ -375,19 +390,20 @@ fn download_and_verify(
 }
 
 /// Parse a `Content-Range: bytes <start>-<end>/<total>` header. Returns
-/// `(start, total)`, both `None` when the header is absent or malformed.
-fn parse_content_range(value: Option<&str>) -> (Option<u64>, Option<u64>) {
+/// `(start, end, total)`; any field is `None` when the header is absent or
+/// malformed. All three numbers must be present for a 206 to be usable.
+fn parse_content_range(value: Option<&str>) -> (Option<u64>, Option<u64>, Option<u64>) {
     let Some(value) = value else {
-        return (None, None);
+        return (None, None, None);
     };
     let Some(body) = value.trim().strip_prefix("bytes ") else {
-        return (None, None);
+        return (None, None, None);
     };
     let Some((range, total)) = body.split_once('/') else {
-        return (None, None);
+        return (None, None, None);
     };
-    let Some((start, _end)) = range.split_once('-') else {
-        return (None, None);
+    let Some((start, end)) = range.split_once('-') else {
+        return (None, None, None);
     };
-    (start.parse().ok(), total.parse().ok())
+    (start.parse().ok(), end.parse().ok(), total.parse().ok())
 }
