@@ -9,9 +9,11 @@
 //! This crate is deliberately **self-contained**: its only dependencies
 //! are `redb`, `serde`/`serde_json`, `tokio`, `uuid`, `eyre`, and
 //! `octos-core` (for [`octos_core::SessionKey`]). It has **zero** LLM /
-//! `octos-agent` dependency and is **not** wired into any live path —
-//! the closed task-worker, the outbox consumer, and the keeper land in
-//! later PRs. Everything here is unit-testable against a tempdir redb.
+//! `octos-agent` dependency. It **is** wired into a live path:
+//! `octos-server`'s agent orchestrator instantiates the task-worker via
+//! `crates/octos-server/src/autonomy/agent_orchestrator/fleet_bridge.rs`
+//! with sandbox and agent factories. Everything here remains
+//! unit-testable against a tempdir redb.
 //!
 //! ## The ergonomic layer ([`Fleet`])
 //!
