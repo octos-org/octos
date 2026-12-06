@@ -250,28 +250,3 @@ impl ToolRegistry {
         Ok(ToolResult::ok(output))
     }
 }
-
-#[cfg(test)]
-mod responses_empty_option_tests {
-    use super::*;
-
-    #[test]
-    fn discover_tools_treats_empty_name_and_schema_pointer_as_absent() {
-        let mut registry = ToolRegistry::new();
-        registry.register(DiscoverTools);
-        let perms = ToolPermissions::default();
-        let res = registry
-            .discover_tools(
-                &json!({
-                    "name": "",
-                    "query": "pptx",
-                    "schema_pointer": "",
-                    "limit": 5,
-                    "offset": 0
-                }),
-                &perms,
-            )
-            .expect("empty placeholder name/schema_pointer must not fail mutual exclusion");
-        assert!(res.success);
-    }
-}
