@@ -45,18 +45,132 @@
 //!   git's usual executable-bit handling; other metadata (mtimes,
 //!   xattrs) is not.
 
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eyre::{Result, WrapErr, bail, eyre};
+use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Default number of snapshots retained per workspace (prune policy).
 pub const DEFAULT_SNAPSHOT_KEEP_LAST: usize = 20;
+
+/// Default maximum snapshot storage per workspace (512 MiB).
+pub const DEFAULT_SNAPSHOT_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Minimum configurable per-workspace snapshot disk budget (1 MiB).
+pub const MIN_SNAPSHOT_MAX_BYTES: u64 = 1024 * 1024;
+/// Upper ceiling for per-workspace snapshot disk budget (2 GiB).
+pub const MAX_SNAPSHOT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+const ESTIMATE_MAX_ENTRIES: usize = 50_000;
+const ESTIMATE_TIMEOUT: Duration = Duration::from_millis(1500);
+const TRACKED_LS_MAX_BYTES: usize = 8 * 1024 * 1024;
+const TRACKED_LS_TIMEOUT: Duration = Duration::from_secs(5);
+
+static SNAPSHOT_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn default_snapshot_max_bytes() -> u64 {
+    DEFAULT_SNAPSHOT_MAX_BYTES
+}
+
+/// Snapshot refused because estimated or actual snapshot storage exceeds `max_bytes`.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotLimitExceeded {
+    pub actual_bytes: u64,
+    pub max_bytes: u64,
+}
+
+impl std::fmt::Display for SnapshotLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "workspace snapshot size ({} bytes) exceeds disk limit ({} bytes)",
+            self.actual_bytes, self.max_bytes
+        )
+    }
+}
+
+impl std::error::Error for SnapshotLimitExceeded {}
+
+/// Snapshot aborted via caller cancellation signal.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotCancelled;
+
+impl std::fmt::Display for SnapshotCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("snapshot cancelled")
+    }
+}
+
+impl std::error::Error for SnapshotCancelled {}
+
+/// Read-only pre-capture estimate of workspace snapshot size and time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotEstimate {
+    pub file_count: u64,
+    pub estimated_bytes: u64,
+    pub estimated_ms: u64,
+    pub max_bytes: u64,
+    pub exceeds_limit: bool,
+    pub sampled: bool,
+    pub has_gitignore: bool,
+    pub warning: Option<String>,
+}
+
+fn is_safe_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn is_sensitive_rel(rel: &str) -> bool {
+    let lower = Path::new(rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".env" | "credentials.env" | "id_rsa" | "id_ed25519"
+    ) || lower.starts_with(".env.")
+        || lower.starts_with("id_rsa.")
+        || lower.starts_with("id_ed25519.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+}
+
+fn dir_disk_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
 
 /// Ref namespace holding one ref per retained snapshot.
 const SNAPSHOT_REF_PREFIX: &str = "refs/octos/snapshots";
@@ -154,6 +268,9 @@ pub struct SnapshotConfig {
     /// Retain at most this many snapshots per workspace (default 20).
     /// Values below 1 are clamped to 1.
     pub keep_last: usize,
+    /// Maximum snapshot storage per workspace in bytes (default 512 MiB).
+    #[serde(default = "default_snapshot_max_bytes")]
+    pub max_bytes: u64,
 }
 
 impl Default for SnapshotConfig {
@@ -161,6 +278,7 @@ impl Default for SnapshotConfig {
         Self {
             enabled: false,
             keep_last: DEFAULT_SNAPSHOT_KEEP_LAST,
+            max_bytes: DEFAULT_SNAPSHOT_MAX_BYTES,
         }
     }
 }
@@ -267,6 +385,8 @@ pub struct SnapshotManager {
     workspace: PathBuf,
     /// Prune policy: retain at most this many snapshots (>= 1).
     keep_last: usize,
+    /// Maximum snapshot storage in bytes before refusing capture.
+    max_bytes: u64,
     /// `git prune --expire=<this>` grace period (see
     /// [`DEFAULT_PRUNE_EXPIRE`]; tests shorten it to `now` to assert
     /// reclaim deterministically).
@@ -342,11 +462,155 @@ impl SnapshotManager {
             git_dir,
             workspace,
             keep_last: keep_last.max(1),
+            max_bytes: DEFAULT_SNAPSHOT_MAX_BYTES,
             prune_expire: DEFAULT_PRUNE_EXPIRE.to_string(),
             seq: AtomicU64::new(0),
             gitlink_warned: AtomicBool::new(false),
             hidden: None,
         }
+    }
+
+    /// Configure the maximum snapshot storage budget in bytes (clamped to
+    /// `[MIN_SNAPSHOT_MAX_BYTES, MAX_SNAPSHOT_MAX_BYTES]`).
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes.clamp(MIN_SNAPSHOT_MAX_BYTES, MAX_SNAPSHOT_MAX_BYTES);
+        self
+    }
+
+    /// Configured disk limit in bytes for this workspace's snapshot store.
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// Serialize snapshot mutations across sessions and processes via an
+    /// in-process mutex plus an OS advisory lock file outside `git_dir`.
+    fn with_workspace_lock<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let proc_lock = {
+            let mut map = SNAPSHOT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(self.git_dir.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _proc_guard = proc_lock.lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::create_dir_all(&self.snapshots_root).wrap_err("create snapshots root failed")?;
+        let lock_path = self
+            .snapshots_root
+            .join(format!("{}.lock", workspace_hash(&self.workspace)));
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .wrap_err("open snapshot lock failed")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
+        }
+        lock_file
+            .lock_exclusive()
+            .wrap_err("acquire workspace snapshot lock failed")?;
+        let res = f();
+        let _ = lock_file.unlock();
+        res
+    }
+
+    /// Read-only pre-capture estimate of workspace snapshot size and wall-clock cost.
+    /// Honors workspace `.gitignore`, `.git/info/exclude`, sensitive exclusions,
+    /// hidden chat folders, and never follows symlinks.
+    pub fn estimate_workspace(&self) -> Result<SnapshotEstimate> {
+        let hidden = self.hidden_inside();
+        let mut skip_dirs = hidden.clone();
+        skip_dirs.push(".git".to_owned());
+        if let Ok(rel) = self
+            .snapshots_root
+            .canonicalize()
+            .unwrap_or_else(|_| self.snapshots_root.clone())
+            .strip_prefix(&self.workspace)
+        {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            if !s.is_empty() {
+                skip_dirs.push(s);
+            }
+        }
+        let started = Instant::now();
+        let (mut file_count, mut estimated_bytes, mut sampled) = (0u64, 0u64, false);
+        let mut seen = HashSet::new();
+        let file_bytes = |p: &Path| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                .map(|m| m.len())
+        };
+        let mut builder = ignore::WalkBuilder::new(&self.workspace);
+        builder
+            .hidden(false)
+            .git_ignore(true)
+            .git_exclude(true)
+            .git_global(false)
+            .parents(false)
+            .require_git(false)
+            .follow_links(false);
+        for entry in builder.build().flatten() {
+            if file_count as usize >= ESTIMATE_MAX_ENTRIES || started.elapsed() >= ESTIMATE_TIMEOUT
+            {
+                sampled = true;
+                break;
+            }
+            let Ok(rel_path) = entry.path().strip_prefix(&self.workspace) else {
+                continue;
+            };
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if rel.is_empty() || in_any(&skip_dirs, &rel) || is_sensitive_rel(&rel) {
+                continue;
+            }
+            if let Some(len) = file_bytes(entry.path()) {
+                file_count += 1;
+                estimated_bytes = estimated_bytes.saturating_add(len);
+                if seen.len() < ESTIMATE_MAX_ENTRIES {
+                    seen.insert(rel);
+                }
+            }
+        }
+        if !sampled {
+            for rel in self.tracked_user_repo_paths(&hidden) {
+                if file_count as usize >= ESTIMATE_MAX_ENTRIES {
+                    sampled = true;
+                    break;
+                }
+                if !seen.contains(&rel)
+                    && let Some(len) = file_bytes(&self.workspace.join(&rel))
+                {
+                    file_count += 1;
+                    estimated_bytes = estimated_bytes.saturating_add(len);
+                }
+            }
+        }
+        let estimated_ms = 50u64
+            .saturating_add(estimated_bytes / 40_000)
+            .saturating_add(file_count / 4);
+        let exceeds_limit = estimated_bytes > self.max_bytes;
+        let has_gitignore = self.workspace.join(".gitignore").is_file();
+        let warning = if exceeds_limit {
+            Some("Workspace exceeds the snapshot disk limit.".to_owned())
+        } else if sampled {
+            Some("Workspace is very large; estimate was sampled.".to_owned())
+        } else if !has_gitignore && estimated_bytes > 32 * 1024 * 1024 {
+            Some("No .gitignore found; build outputs or dependencies may be included.".to_owned())
+        } else {
+            None
+        };
+        Ok(SnapshotEstimate {
+            file_count,
+            estimated_bytes,
+            estimated_ms,
+            max_bytes: self.max_bytes,
+            exceeds_limit,
+            sampled,
+            has_gitignore,
+            warning,
+        })
     }
 
     /// Leave the folders of `hidden` that lie in the workspace out of every
@@ -380,6 +644,16 @@ impl SnapshotManager {
     /// pathspecs: unlike ignore rules, no file in the workspace can override
     /// them.
     fn run_git_without(&self, args: &[&str], hidden: &[String]) -> Result<String> {
+        self.run_git_without_cancellable(args, hidden, None, false)
+    }
+
+    fn run_git_without_cancellable(
+        &self,
+        args: &[&str],
+        hidden: &[String],
+        cancel: Option<&AtomicBool>,
+        enforce_disk_cap: bool,
+    ) -> Result<String> {
         let excluded: Vec<String> = hidden
             .iter()
             .map(|rel| format!(":(top,exclude,literal){rel}"))
@@ -387,7 +661,7 @@ impl SnapshotManager {
         let mut args = args.to_vec();
         args.extend(["--", ":/"]);
         args.extend(excluded.iter().map(String::as_str));
-        self.run_git(&args)
+        self.run_git_cancellable(&args, None, cancel, enforce_disk_cap)
     }
 
     /// The workspace this manager snapshots.
@@ -403,22 +677,54 @@ impl SnapshotManager {
 
     /// Record the current workspace state and return its id.
     ///
-    /// Respects `.gitignore` files inside the workspace. If nothing
-    /// changed since the most recent snapshot, no new snapshot is created
-    /// and the existing id is returned. Prunes to the `keep_last` newest
-    /// snapshots afterwards.
-    ///
-    /// Blocking (spawns git subprocesses); from async code use
-    /// [`Self::take_snapshot_async`].
+    /// Respects `.gitignore` files inside the workspace (plus non-sensitive
+    /// tracked-but-ignored files when the workspace is a Git repo). Serialized
+    /// across sessions and processes via [`Self::with_workspace_lock`], bounded
+    /// by `max_bytes`, and sweeps temporary files on failure.
     pub fn take_snapshot(&self, label: &str) -> Result<SnapshotId> {
+        self.take_snapshot_cancellable(label, None)
+    }
+
+    /// Like [`Self::take_snapshot`], polling `cancel` so an in-flight initial
+    /// snapshot can be aborted promptly without leaving temporary files behind.
+    pub fn take_snapshot_cancellable(
+        &self,
+        label: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<SnapshotId> {
+        self.with_workspace_lock(|| self.take_snapshot_locked(label, cancel))
+    }
+
+    fn take_snapshot_locked(&self, label: &str, cancel: Option<&AtomicBool>) -> Result<SnapshotId> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(SnapshotCancelled.into());
+        }
+        let had_prior = self.git_dir.join("HEAD").exists()
+            && self.newest_snapshot_commit().ok().flatten().is_some();
+        if !had_prior {
+            let est = self.estimate_workspace()?;
+            if est.estimated_bytes > self.max_bytes {
+                return Err(SnapshotLimitExceeded {
+                    actual_bytes: est.estimated_bytes,
+                    max_bytes: self.max_bytes,
+                }
+                .into());
+            }
+        }
+        let res = self.take_snapshot_inner(label, cancel);
+        if res.is_err() {
+            self.cleanup_temp_files();
+            if !had_prior && self.git_dir.exists() {
+                let _ = std::fs::remove_dir_all(&self.git_dir);
+            }
+        }
+        res
+    }
+
+    fn take_snapshot_inner(&self, label: &str, cancel: Option<&AtomicBool>) -> Result<SnapshotId> {
         self.ensure_repo()?;
         let label = Self::sanitize_label(label);
 
-        // Stage the whole workspace (honours .gitignore; the user's `.git`
-        // dir is never tracked by git). The snapshot repo's index
-        // stat-cache makes repeat calls incremental. The hidden folders stay
-        // out, and whatever an earlier snapshot staged from them leaves the
-        // index, so no new snapshot carries it.
         let hidden = self.hidden_inside();
         if !hidden.is_empty() {
             let purge: Vec<String> = hidden
@@ -427,12 +733,16 @@ impl SnapshotManager {
                 .collect();
             let mut args = vec!["rm", "-r", "--cached", "-f", "-q", "--ignore-unmatch", "--"];
             args.extend(purge.iter().map(String::as_str));
-            self.run_git(&args)
+            self.run_git_cancellable(&args, None, cancel, true)
                 .wrap_err("failed to unstage hidden folders for snapshot")?;
         }
-        self.run_git_without(&["add", "-A"], &hidden)
+        self.run_git_without_cancellable(&["add", "-A"], &hidden, cancel, true)
             .wrap_err("failed to stage workspace state for snapshot")?;
-        let tree = self.run_git(&["write-tree"])?.trim().to_string();
+        self.stage_tracked_ignored_files(&hidden, cancel)?;
+        let tree = self
+            .run_git_cancellable(&["write-tree"], None, cancel, true)?
+            .trim()
+            .to_string();
 
         // Nested git repositories are staged as gitlinks (mode 160000):
         // their FILES are absent from the snapshot and restore cannot
@@ -514,6 +824,17 @@ impl SnapshotManager {
         if let Err(err) = self.prune() {
             tracing::warn!(error = %err, "snapshot prune failed");
         }
+        let disk_bytes = dir_disk_bytes(&self.git_dir);
+        if disk_bytes > self.max_bytes {
+            let _ = self.run_git(&["update-ref", "-d", &ref_name]);
+            let _ = self.run_git(&["prune", "--expire=now"]);
+            self.cleanup_temp_files();
+            return Err(SnapshotLimitExceeded {
+                actual_bytes: disk_bytes,
+                max_bytes: self.max_bytes,
+            }
+            .into());
+        }
         // A new turn invalidates the "workspace still matches the last
         // restore" assumption the conflict guard relies on: changes the agent
         // makes from here are its own work, not user edits to protect
@@ -555,6 +876,10 @@ impl SnapshotManager {
     /// being restored — even when the store is at `keep_last` capacity
     /// and the target is the oldest snapshot.
     pub fn restore(&self, id: &SnapshotId) -> Result<()> {
+        self.with_workspace_lock(|| self.restore_locked(id))
+    }
+
+    fn restore_locked(&self, id: &SnapshotId) -> Result<()> {
         if !self.git_dir.join("HEAD").exists() {
             bail!("no snapshots have been taken for this workspace");
         }
@@ -577,23 +902,15 @@ impl SnapshotManager {
             .trim()
             .to_string();
 
-        // Pin the target before the pre-restore snapshot: that snapshot's
-        // prune would otherwise push the ref count over `keep_last` and
-        // could delete the target's ref AND reclaim its commit object
-        // mid-restore (guaranteed with `keep_last == 1`). The pin ref is a
-        // reachability root for `git prune`, and `prune()` spares listed
-        // snapshot refs whose commit is pinned, so the target stays listed
-        // and restorable afterwards.
         let pin_ref = format!("{RESTORE_PIN_REF_PREFIX}/{full}");
         self.run_git(&["update-ref", &pin_ref, &full])
             .wrap_err("failed to pin restore target")?;
         let result = self.restore_pinned(&full);
-        // Best effort: a pin leaked by a crash mid-restore only exempts
-        // that one snapshot from pruning (never unbounded growth — pins
-        // are per-commit and overwritten by the next restore of the same
-        // id).
         if let Err(err) = self.run_git(&["update-ref", "-d", &pin_ref]) {
             tracing::debug!(error = %err, "failed to remove restore pin ref");
+        }
+        if result.is_err() {
+            self.cleanup_temp_files();
         }
         result
     }
@@ -604,7 +921,7 @@ impl SnapshotManager {
         // undoable. This also stages the current tree (`add -A`), which
         // the created-file diff below relies on.
         let pre_restore = self
-            .take_snapshot("pre-restore")
+            .take_snapshot_locked("pre-restore", None)
             .wrap_err("failed to record pre-restore snapshot")?;
 
         // T-0346 follow-up: refuse to clobber a file the user edited AFTER
@@ -816,27 +1133,29 @@ impl SnapshotManager {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let out = self.run_git(&[
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)",
-            SNAPSHOT_REF_PREFIX,
-        ])?;
-        let mut removed = Vec::new();
-        for id in ids {
-            let Some(ref_name) = out.lines().find_map(|line| {
-                let (ref_name, object) = line.split_once('\0')?;
-                (object == id.as_str()).then_some(ref_name.to_string())
-            }) else {
-                continue;
-            };
-            self.run_git(&["update-ref", "-d", &ref_name, id.as_str()])?;
-            removed.push(id.clone());
-        }
-        if !removed.is_empty() {
-            self.run_git(&["reflog", "expire", "--expire=now", "--all"])?;
-            self.run_git(&["gc", "--prune=7.days.ago", "--quiet"])?;
-        }
-        Ok(removed)
+        self.with_workspace_lock(|| {
+            let out = self.run_git(&[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)",
+                SNAPSHOT_REF_PREFIX,
+            ])?;
+            let mut removed = Vec::new();
+            for id in ids {
+                let Some(ref_name) = out.lines().find_map(|line| {
+                    let (ref_name, object) = line.split_once('\0')?;
+                    (object == id.as_str()).then_some(ref_name.to_string())
+                }) else {
+                    continue;
+                };
+                self.run_git(&["update-ref", "-d", &ref_name, id.as_str()])?;
+                removed.push(id.clone());
+            }
+            if !removed.is_empty() {
+                self.run_git(&["reflog", "expire", "--expire=now", "--all"])?;
+                self.run_git(&["gc", "--prune=7.days.ago", "--quiet"])?;
+            }
+            Ok(removed)
+        })
     }
 
     // ------------------------------------------------------------------
@@ -880,19 +1199,260 @@ impl SnapshotManager {
     /// Run git, returning stdout on success and a stderr-carrying error on
     /// failure.
     fn run_git(&self, args: &[&str]) -> Result<String> {
-        let output = self
-            .git_command(args)
-            .output()
+        self.run_git_cancellable(args, None, None, false)
+    }
+
+    fn run_git_cancellable(
+        &self,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+        cancel: Option<&AtomicBool>,
+        enforce_disk_cap: bool,
+    ) -> Result<String> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(SnapshotCancelled.into());
+        }
+        let mut cmd = self.git_command(args);
+        cmd.stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
             .wrap_err_with(|| format!("failed to spawn git {:?}", args.first().unwrap_or(&"")))?;
-        if !output.status.success() {
+
+        let stdin_handle = stdin_bytes.map(|bytes| {
+            let owned = bytes.to_vec();
+            let mut pipe = child.stdin.take();
+            std::thread::spawn(move || {
+                if let Some(ref mut w) = pipe {
+                    let _ = w.write_all(&owned);
+                }
+            })
+        });
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = stdout_pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(r) = stderr_pipe {
+                let _ = r.take(64 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let mut last_disk_check = Instant::now();
+        let abort_child = |child: &mut std::process::Child| {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.cleanup_temp_files();
+        };
+        let status = loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                abort_child(&mut child);
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(SnapshotCancelled.into());
+            }
+            if enforce_disk_cap && last_disk_check.elapsed() >= Duration::from_millis(200) {
+                last_disk_check = Instant::now();
+                let used = dir_disk_bytes(&self.git_dir);
+                if used > self.max_bytes {
+                    abort_child(&mut child);
+                    if let Some(h) = stdin_handle {
+                        let _ = h.join();
+                    }
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(SnapshotLimitExceeded {
+                        actual_bytes: used,
+                        max_bytes: self.max_bytes,
+                    }
+                    .into());
+                }
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(err) => {
+                    abort_child(&mut child);
+                    return Err(err).wrap_err("failed waiting on snapshot git process");
+                }
+            }
+        };
+
+        if let Some(h) = stdin_handle {
+            let _ = h.join();
+        }
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        if !status.success() {
             bail!(
                 "git {} failed ({}): {}",
                 args.first().unwrap_or(&""),
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
+                status,
+                String::from_utf8_lossy(&stderr).trim()
             );
         }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    /// Remove transient git staging/pack/lock files inside `self.git_dir` after
+    /// a failed, cancelled, or over-budget snapshot so temp packs cannot leak.
+    fn cleanup_temp_files(&self) {
+        if !self.git_dir.exists() {
+            return;
+        }
+        let _ = std::fs::remove_file(self.git_dir.join("index.lock"));
+        let mut stack = vec![self.git_dir.join("objects")];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    stack.push(p);
+                } else if meta.is_file()
+                    && entry.file_name().to_str().is_some_and(|n| {
+                        n.starts_with("tmp_obj")
+                            || n.starts_with("tmp_pack")
+                            || n.starts_with("tmp_idx")
+                    })
+                {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+
+    /// Read-only list of tracked paths from the user's own Git index (if any),
+    /// filtered to safe relative non-sensitive paths outside hidden folders.
+    /// Never invokes repo-local hooks, fsmonitor, or filters.
+    fn tracked_user_repo_paths(&self, hidden: &[String]) -> Vec<String> {
+        if !self.workspace.join(".git").exists() {
+            return Vec::new();
+        }
+        let mut cmd = Command::new(&self.git);
+        let hooks = format!("core.hooksPath={}", null_device());
+        cmd.args(["--no-pager", "--no-optional-locks", "-C"])
+            .arg(&self.workspace)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.quotepath=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                &hooks,
+                "ls-files",
+                "-z",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .envs([
+                ("GIT_OPTIONAL_LOCKS", "0"),
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_CONFIG_GLOBAL", null_device()),
+                ("GIT_CONFIG_SYSTEM", null_device()),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ]);
+        octos_runtime_support::sanitize_git_command_env(&mut cmd);
+        let Ok(mut child) = cmd.spawn() else {
+            return Vec::new();
+        };
+        let stdout_pipe = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(r) = stdout_pipe {
+                let _ = r.take(TRACKED_LS_MAX_BYTES as u64).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = Instant::now() + TRACKED_LS_TIMEOUT;
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        let bytes = reader.join().unwrap_or_default();
+        if !ok {
+            return Vec::new();
+        }
+        bytes
+            .split(|b| *b == 0)
+            .filter_map(|raw| std::str::from_utf8(raw).ok())
+            .filter(|rel| {
+                is_safe_rel(rel)
+                    && !in_any(hidden, rel)
+                    && !is_sensitive_rel(rel)
+                    && self.workspace.join(rel).symlink_metadata().is_ok()
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Force-stage non-sensitive tracked-but-ignored files from the user's Git
+    /// repo that `git add -A` skipped so `snapshot/restore` restores them faithfully.
+    fn stage_tracked_ignored_files(
+        &self,
+        hidden: &[String],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        let tracked = self.tracked_user_repo_paths(hidden);
+        if tracked.is_empty() {
+            return Ok(());
+        }
+        let staged_raw = self.run_git_cancellable(&["ls-files", "-z"], None, cancel, false)?;
+        let staged: HashSet<&str> = staged_raw.split('\0').filter(|s| !s.is_empty()).collect();
+        let mut missing_nul = Vec::new();
+        for rel in &tracked {
+            if !staged.contains(rel.as_str()) {
+                missing_nul.extend_from_slice(rel.as_bytes());
+                missing_nul.push(0);
+            }
+        }
+        if missing_nul.is_empty() {
+            return Ok(());
+        }
+        self.run_git_cancellable(
+            &["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            Some(&missing_nul),
+            cancel,
+            true,
+        )
+        .wrap_err("failed to stage tracked-but-ignored files for snapshot")?;
+        Ok(())
     }
 
     /// Initialise the snapshot repo on first use and keep the snapshot
@@ -1035,20 +1595,41 @@ impl SnapshotManager {
         let out = self.run_git(&[
             "for-each-ref",
             "--sort=-refname",
-            "--format=%(refname)%00%(objectname)",
+            "--format=%(refname)%00%(objectname)%00%(subject)",
             SNAPSHOT_REF_PREFIX,
         ])?;
-        let refs: Vec<(&str, &str)> = out
+        let refs: Vec<(&str, &str, &str)> = out
             .lines()
-            .filter_map(|line| line.split_once('\0'))
+            .filter_map(|line| {
+                let mut parts = line.splitn(3, '\0');
+                Some((parts.next()?, parts.next()?, parts.next().unwrap_or("")))
+            })
             .collect();
         if refs.len() <= self.keep_last {
             return Ok(0);
         }
         let pinned = self.pinned_commits()?;
+        // Prefer pruning older non-`pre-turn ` snapshots (e.g. `pre-tool:` bursts)
+        // before evicting `pre-turn ` undo points (T-0744 #4).
+        let excess = refs.len() - self.keep_last;
+        let mut candidates: Vec<(&str, &str)> = refs
+            .iter()
+            .rev()
+            .filter(|(_, _, subj)| !subj.starts_with("pre-turn "))
+            .map(|(r, c, _)| (*r, *c))
+            .collect();
+        candidates.extend(
+            refs.iter()
+                .rev()
+                .filter(|(_, _, subj)| subj.starts_with("pre-turn "))
+                .map(|(r, c, _)| (*r, *c)),
+        );
         let mut deleted = 0usize;
-        for (stale_ref, commit) in &refs[self.keep_last..] {
-            if pinned.contains(*commit) {
+        for (stale_ref, commit) in candidates {
+            if deleted >= excess {
+                break;
+            }
+            if pinned.contains(commit) {
                 continue;
             }
             self.run_git(&["update-ref", "-d", stale_ref])?;
