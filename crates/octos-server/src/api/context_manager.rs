@@ -1566,9 +1566,6 @@ impl ContextManager {
         if self.session_id != canonical.session_id || self.thread_id != canonical.thread_id {
             return false;
         }
-        if self.journal.same_lineage(&canonical.journal) {
-            return true;
-        }
         if self.recovery_state != canonical.recovery_state {
             return false;
         }
