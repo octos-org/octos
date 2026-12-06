@@ -550,12 +550,6 @@ fn try_lock_slot(lock: &File, dir: &Path, release_token: Option<&str>) -> std::i
     )
 }
 
-#[cfg(test)]
-thread_local! {
-    static TRY_LOCK_CALLS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static LOCK_RETRY_SLEEPS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 fn try_lock_slot_with_timing<L, E, S>(
     dir: &Path,
     release_token: Option<&str>,
@@ -571,8 +565,6 @@ where
     S: FnMut(Duration),
 {
     loop {
-        #[cfg(test)]
-        TRY_LOCK_CALLS_FOR_TEST.with(|count| count.set(count.get() + 1));
         let error = match try_lock() {
             Ok(()) => return Ok(()),
             Err(error) if is_lock_contention(&error) => error,
@@ -595,8 +587,6 @@ where
             return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, error));
         }
         let delay = retry_backoff.min(remaining);
-        #[cfg(test)]
-        LOCK_RETRY_SLEEPS_FOR_TEST.with(|count| count.set(count.get() + 1));
         sleep(delay);
     }
 }

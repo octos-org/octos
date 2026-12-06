@@ -2263,19 +2263,10 @@ pub(super) fn ui_protocol_delivery_metric(
     }
 }
 
-#[cfg(test)]
-std::thread_local! {
-    static UI_PROTOCOL_DELIVERY_METRICS_FOR_TEST: std::cell::RefCell<Vec<UiProtocolDeliveryMetric>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
 pub(super) fn record_ui_protocol_delivery_metric(metric: Option<UiProtocolDeliveryMetric>) {
     let Some(metric) = metric else {
         return;
     };
-
-    #[cfg(test)]
-    UI_PROTOCOL_DELIVERY_METRICS_FOR_TEST.with(|metrics| metrics.borrow_mut().push(metric));
 
     match metric {
         UiProtocolDeliveryMetric::V2Envelope => {

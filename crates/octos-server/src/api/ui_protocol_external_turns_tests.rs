@@ -82,38 +82,3 @@ impl Fixture {
         BoundChat::verify(self.profile.clone(), key.clone()).unwrap()
     }
 }
-
-impl ExternalTurns {
-    pub(crate) fn request_fixture_approval(
-        &self,
-        chat: &BoundChat,
-        turn: TurnId,
-        risk: &str,
-    ) -> tokio::task::JoinHandle<ToolApprovalDecision> {
-        use octos_agent::ToolApprovalRequester;
-        let tool = format!("im-fixture-{risk}");
-        octos_ui_protocol::ui_protocol::register_tool_approval_risk(&tool, risk);
-        let requester = UiProtocolApprovalRequester {
-            ws: self.connection.clone(),
-            ledger: self.ledger.clone(),
-            contracts: self.contracts.clone(),
-            state: self.state.clone(),
-            peers_root: chat.profile().data_dir().join("peers"),
-            session_id: chat.session_id().clone(),
-            turn_id: turn,
-            features: ExternalTurns::ui_features(),
-            mcp_text: None,
-        };
-        let request = ToolApprovalRequest {
-            tool_id: "fixture".into(),
-            tool_name: tool,
-            title: "Review".into(),
-            body: "Fixture approval".into(),
-            command: None,
-            cwd: None,
-            once_only: false,
-            host_tool: None,
-        };
-        tokio::spawn(async move { requester.request_approval(request).await })
-    }
-}

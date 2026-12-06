@@ -59,17 +59,11 @@ impl RuntimeBudget {
 pub enum NextDueState {
     Ready,
     ScheduledAt(SystemTime),
-    /// Runtime state entered when a self-paced scheduler waits for its signal.
-    /// The scheduler is wired outside this primitive; keep the state contract
-    /// visible in non-test builds rather than gating it on its tests.
-    #[allow(dead_code)]
-    WaitingForSelfPacedSignal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitUntil {
     At(SystemTime),
-    SelfPacedSignal,
     RuntimeIdle(RuntimeIdleBlocker),
 }
 
@@ -468,9 +462,6 @@ impl GoalRuntime {
             NextDueState::ScheduledAt(due_at) if due_at > now => {
                 GoalPolicyDecision::WaitUntil(WaitUntil::At(due_at))
             }
-            NextDueState::WaitingForSelfPacedSignal => {
-                GoalPolicyDecision::WaitUntil(WaitUntil::SelfPacedSignal)
-            }
             NextDueState::Ready | NextDueState::ScheduledAt(_) => GoalPolicyDecision::ContinueNow {
                 goal_id: self.goal_id.clone(),
                 remaining_budget: budget.remaining(),
@@ -813,9 +804,6 @@ impl LoopRuntime {
                 NextDueState::ScheduledAt(due_at) if *due_at <= now => {}
                 NextDueState::ScheduledAt(due_at) => {
                     return LoopFireDecision::WaitUntil(WaitUntil::At(*due_at));
-                }
-                NextDueState::WaitingForSelfPacedSignal => {
-                    return LoopFireDecision::WaitUntil(WaitUntil::SelfPacedSignal);
                 }
             }
         }

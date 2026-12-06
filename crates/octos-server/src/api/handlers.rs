@@ -1532,7 +1532,6 @@ fn session_messages_proxy_path(
     path
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn session_messages(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2032,7 +2031,6 @@ fn collect_session_files(
 // function survives as the implementation backing the WS
 // `session/files.list` RPC method.
 /// Backing impl for the WS `session/files.list` RPC method.
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn session_files(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2590,7 +2588,6 @@ pub(super) fn workspace_mime_type(path: &std::path::Path) -> &'static str {
 // this function survives as the implementation backing the WS
 // `session/workspace.get` RPC method.
 /// Backing impl for the WS `session/workspace.get` RPC method.
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn session_workspace_contract(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -5892,6 +5889,5 @@ fn extract_bearer_from_request(headers: &HeaderMap) -> Option<String> {
 }
 
 #[cfg(any(test, feature = "test-util"))]
-#[cfg_attr(not(test), allow(dead_code))]
 #[path = "session_mutation_tests.rs"]
 pub mod session_mutation_tests;

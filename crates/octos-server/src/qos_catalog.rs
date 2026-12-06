@@ -443,11 +443,6 @@ pub struct AdaptiveProviderBundle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExporterMode {
     Spawn,
-    /// Test-only — keeps the helper from leaking a tokio task past
-    /// the test scope. Allow dead_code in production builds where
-    /// only `Spawn` is ever constructed.
-    #[allow(dead_code)]
-    Disabled,
 }
 
 /// Build the LLM provider chain with full QoS adaptive wiring.
@@ -476,9 +471,7 @@ pub enum ExporterMode {
 /// 6. Persists `model_catalog.json` next to `data_dir`.
 /// 7. When `exporter == ExporterMode::Spawn` and an `AdaptiveRouter`
 ///    exists, spawns a tokio task that re-writes `model_catalog.json`
-///    every 30s from the router's live export. Tests should pass
-///    `ExporterMode::Disabled` to keep the test free of leaked tokio
-///    tasks.
+///    every 30s from the router's live export.
 pub fn build_adaptive_provider_chain(
     base_provider: Arc<dyn LlmProvider>,
     primary_provider: &str,

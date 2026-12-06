@@ -2889,7 +2889,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// Interval between successive status-word rotations on the in-flight
-/// thinking bubble. Mirrors the gateway `StatusIndicator::run_status_loop`
+/// thinking bubble. Mirrors the gateway status loop in `status_layers`
 /// (`tick % 8 == 0`) so the cadence feels identical across surfaces.
 pub(super) const STATUS_WORD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(8);
 
@@ -2962,9 +2962,7 @@ pub(super) async fn appui_keep_open_sessions_alive(
     }
 }
 
-/// CJK code-point check shared with `status_indicator::has_cjk` — kept
-/// inline here to avoid pulling the channel-aware status_indicator
-/// module into the WS turn path.
+/// Whether the prompt contains CJK code points.
 pub(super) fn prompt_has_cjk(prompt: &str) -> bool {
     prompt.chars().any(|c| {
         matches!(
@@ -2978,7 +2976,7 @@ pub(super) fn prompt_has_cjk(prompt: &str) -> bool {
 
 /// Spawn a per-turn tokio task that rotates a creative status word
 /// every [`STATUS_WORD_INTERVAL`] through the progress channel for the
-/// SPA `ThinkingIndicator`. Mirrors the gateway StatusIndicator
+/// SPA `ThinkingIndicator`. Mirrors the gateway status words
 /// (`✦ Pondering...`, `✦ 正在炼丹...`) but for the WS surface — the
 /// frame goes through the existing `progress_tx` pipeline which the
 /// mapper at `ui_protocol_progress::map_status_word` lifts onto

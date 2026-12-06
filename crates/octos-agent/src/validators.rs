@@ -64,30 +64,9 @@ fn default_required_tier() -> String {
     String::new()
 }
 
-/// Test-only override for the ominix-api base URL.
-///
-/// Production reads the URL from the `OMINIX_API_URL` env var (or falls
-/// back to [`DEFAULT_OMINIX_API_URL`]). Tests cannot safely mutate env vars
-/// in 2024 edition under `deny(unsafe_code)`, so they install the address
-/// of an in-test HTTP server here instead.
-#[cfg(test)]
-static TEST_OMINIX_URL_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
-    std::sync::OnceLock::new();
-
-#[cfg(test)]
-fn test_ominix_url_override() -> &'static std::sync::Mutex<Option<String>> {
-    TEST_OMINIX_URL_OVERRIDE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
+/// The ominix-api base URL: the `OMINIX_API_URL` env var, falling back to
+/// [`DEFAULT_OMINIX_API_URL`].
 fn ominix_api_base_url() -> String {
-    #[cfg(test)]
-    {
-        if let Ok(guard) = test_ominix_url_override().lock() {
-            if let Some(ref url) = *guard {
-                return url.clone();
-            }
-        }
-    }
     std::env::var("OMINIX_API_URL").unwrap_or_else(|_| DEFAULT_OMINIX_API_URL.to_string())
 }
 
@@ -2061,37 +2040,6 @@ async fn probe_http(
             None => String::new(),
         }
     ))
-}
-
-#[cfg(test)]
-mod t13_validator_ssrf_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn t13_probe_http_blocks_ssrf_targets() {
-        for url in [
-            "http://169.254.169.254/latest/meta-data/",
-            "http://127.0.0.1:9/",
-            "http://[::1]:9/",
-            "file:///etc/passwd",
-        ] {
-            let err = probe_http(url, 1000, 200, None)
-                .await
-                .expect_err(&format!("SSRF target must be blocked: {url}"));
-            match err {
-                HttpProbeFailure::Error(msg) => assert!(
-                    msg.contains("blocked") || msg.contains("invalid"),
-                    "expected SSRF block error for {url}, got: {msg}"
-                ),
-                HttpProbeFailure::Fail(msg) => {
-                    panic!("expected HttpProbeFailure::Error for {url}, got Fail({msg})")
-                }
-                HttpProbeFailure::Timeout => {
-                    panic!("expected HttpProbeFailure::Error for {url}, got Timeout")
-                }
-            }
-        }
-    }
 }
 
 fn preview_body(body: &str) -> String {

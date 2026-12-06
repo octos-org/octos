@@ -125,42 +125,6 @@ pub(super) fn is_auth_scope_violation(error: &RpcError) -> bool {
         .unwrap_or(false)
 }
 
-// The session/open pipeline needs the approval and question stores, live
-// forwarders, negotiated features, and the caller's profile scope as separate
-// pieces — a flat dependency list, not a missing struct.
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(super) async fn handle_session_open(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    live_forwarders: &SharedLiveForwarders,
-    connection_profile_id: Option<&str>,
-    pinned_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: SessionOpenParams,
-    session_ingress: bool,
-) -> bool {
-    handle_session_open_with_mode(
-        ws,
-        state,
-        ledger,
-        approvals,
-        questions,
-        live_forwarders,
-        connection_profile_id,
-        pinned_profile_id,
-        features,
-        id,
-        params,
-        session_ingress,
-        false,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_session_open_with_mode(
     ws: &WsConnection,
@@ -1451,38 +1415,6 @@ pub(super) struct SessionOpenOutcome {
     /// or `None` when its scope is not a tenant boundary and filtering it
     /// would starve it. See `connection_filterable_profile_scope`.
     pub(super) profile_scope: Option<String>,
-}
-
-// Threading both the approval store and the (UPCR-2026-023) question store
-// through the session/open contract pushes this past clippy's 7-arg lint;
-// the parameters are a flat dependency list, not a missing struct.
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(super) async fn open_session_result(
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    forwarders: &SharedLiveForwarders,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    connection_id: ConnectionId,
-    connection_profile_id: Option<&str>,
-    pinned_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    params: SessionOpenParams,
-) -> Result<SessionOpenOutcome, RpcError> {
-    open_session_result_with_mode(
-        state,
-        ledger,
-        forwarders,
-        approvals,
-        questions,
-        connection_id,
-        connection_profile_id,
-        pinned_profile_id,
-        features,
-        params,
-        false,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]

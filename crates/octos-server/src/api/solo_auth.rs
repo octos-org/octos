@@ -131,7 +131,7 @@ pub(crate) fn resolve_solo_user(state: &AppState) -> Option<User> {
     users.into_iter().max_by_key(|u| u.created_at)
 }
 
-/// Mint a session token for `user_id`. `validate_session` re-reads the live
+/// Mint a session token for `user_id`. `validated_session_user` re-reads the live
 /// role from the store, so `role` here is non-authoritative.
 async fn mint_solo_session(
     state: &AppState,

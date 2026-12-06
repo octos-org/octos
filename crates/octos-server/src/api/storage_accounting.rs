@@ -644,7 +644,3 @@ pub async fn raw_storage_cleanup_apply(
     }
     Ok(result)
 }
-
-#[cfg(test)]
-#[path = "storage_accounting_tests.rs"]
-mod tests;

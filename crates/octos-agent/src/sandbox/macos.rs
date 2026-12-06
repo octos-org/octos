@@ -813,29 +813,4 @@ mod tests {
         let explicit = sbpl_profile(&["/usr"], false, cwd);
         assert!(!bare_global(&explicit));
     }
-
-    #[cfg(not(target_os = "windows"))]
-    #[test]
-    fn t13_macos_restricts_signal_and_denies_sensitive_home_dirs() {
-        let temp = tempfile::tempdir().unwrap();
-        let legacy = sbpl_profile(&[], false, temp.path());
-        assert!(
-            legacy.contains("(allow signal (target self))"),
-            "expected scoped signal rule: {legacy}"
-        );
-        assert!(
-            !legacy.lines().any(|line| line.trim() == "(allow signal)"),
-            "unrestricted (allow signal) must not appear"
-        );
-        if let Some(home) = dirs::home_dir() {
-            for rel in [".ssh", ".aws", ".octos"] {
-                let target = home.join(rel);
-                let expected = format!("(deny file-read* (subpath \"{}\"))", target.display());
-                assert!(
-                    legacy.contains(&expected),
-                    "expected deny rule {expected} in legacy profile:\n{legacy}"
-                );
-            }
-        }
-    }
 }

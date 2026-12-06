@@ -1265,12 +1265,6 @@ pub(crate) fn remove(data_dir: &Path, session_id: &SessionKey) -> std::io::Resul
     remove_record(data_dir, session_id)
 }
 
-#[cfg(all(test, feature = "api"))]
-thread_local! {
-    /// Makes [`remove_folder`] fail on this thread, as a read-only mount would.
-    pub(crate) static FAIL_FOLDER_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// Delete the chat's folder and keep its record, so the session stays a chat
 /// (an unusable one) until [`remove_record`]. Not a chat: nothing to do. A
 /// folder already gone is fine, and a symlink in its place is removed, never
@@ -1280,10 +1274,6 @@ pub(crate) fn remove_folder(data_dir: &Path, session_id: &SessionKey) -> std::io
     let Some((_record, root)) = read_record(data_dir, session_id)? else {
         return Ok(());
     };
-    #[cfg(test)]
-    if FAIL_FOLDER_REMOVAL.with(std::cell::Cell::get) {
-        return Err(std::io::Error::other("injected folder removal failure"));
-    }
     let folder = root.join(folder_name(data_dir, session_id));
     match std::fs::symlink_metadata(&folder) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&folder),

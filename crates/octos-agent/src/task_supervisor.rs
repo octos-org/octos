@@ -487,11 +487,6 @@ type OnRestoreCallback = Arc<dyn Fn(&[BackgroundTask]) + Send + Sync>;
 /// "install the callback, taking any pending mark" two indivisible critical
 /// sections, so whichever runs second sees the other's effect and exactly one
 /// of them delivers.
-/// #2056 round 3 — the cfg-gated missed-restore hook (see
-/// [`TaskSupervisor::run_restore_notify_hook`]).
-#[cfg(test)]
-type RestoreNotifyHook = Arc<dyn Fn() + Send + Sync>;
-
 #[derive(Default)]
 struct RestoreObserverSlot {
     callback: Option<OnRestoreCallback>,
@@ -1061,13 +1056,6 @@ pub struct TaskSupervisor {
     /// here, next to the registration observer above. See
     /// [`RestoreObserverSlot`] for why the two fields must share a lock.
     on_restore: Arc<Mutex<RestoreObserverSlot>>,
-    /// #2056 round 3 — test-only hook run INSIDE the slot's critical section
-    /// on the missed-restore branch, so a test can hold that section open and
-    /// prove an installer cannot slip through it. `None` in production builds,
-    /// and per-instance rather than process-global so parallel tests cannot
-    /// see each other's hook.
-    #[cfg(test)]
-    restore_notify_hook: Arc<Mutex<Option<RestoreNotifyHook>>>,
     on_relaunch: Arc<Mutex<Option<OnRelaunchCallback>>>,
     persistence_path: Arc<Mutex<Option<PathBuf>>>,
     /// Optional reporter that receives a [`ProgressEvent::ToolProgress`]
@@ -1415,8 +1403,6 @@ impl TaskSupervisor {
             on_terminal: Arc::new(Mutex::new(None)),
             on_register: Arc::new(Mutex::new(None)),
             on_restore: Arc::new(Mutex::new(RestoreObserverSlot::default())),
-            #[cfg(test)]
-            restore_notify_hook: Arc::new(Mutex::new(None)),
             on_relaunch: Arc::new(Mutex::new(None)),
             persistence_path: Arc::new(Mutex::new(None)),
             progress_reporter: Arc::new(Mutex::new(None)),
@@ -1782,8 +1768,6 @@ impl TaskSupervisor {
                 Some(callback) => callback,
                 None => {
                     slot.undelivered = true;
-                    #[cfg(test)]
-                    self.run_restore_notify_hook();
                     return;
                 }
             }
@@ -1793,21 +1777,6 @@ impl TaskSupervisor {
             tasks.values().cloned().collect()
         };
         callback(&snapshot);
-    }
-
-    /// Run the cfg-gated missed-restore hook, if a test installed one. Called
-    /// while the slot lock is HELD, which is the whole point: it lets a test
-    /// pin that an installer cannot complete inside that section.
-    #[cfg(test)]
-    fn run_restore_notify_hook(&self) {
-        let hook = self
-            .restore_notify_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(hook) = hook {
-            hook();
-        }
     }
 
     /// #2056 round 3 — THE install path for the restore observer, shared by

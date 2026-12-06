@@ -3,9 +3,8 @@
 //! Subscribes to the shared [`super::EventBroadcaster`] and streams every
 //! JSON frame it emits. The optional `kinds` query parameter filters by
 //! the frame's top-level `"kind"` field; when absent or empty every
-//! frame is forwarded. `dispatch_id` is accepted for wire-compatibility
-//! with the M7.8 validator script but is not itself a filter beyond
-//! what upstream frames already encode.
+//! frame is forwarded. Other query parameters (the M7.8 validator sends
+//! `dispatch_id`) are ignored; frames already carry the dispatch id.
 //!
 //! Historically this route was described in comments (swarm.rs) as an
 //! invariant for the M7.6 dashboard + M7.8 live gate but had never been
@@ -40,13 +39,6 @@ pub struct HarnessEventsQuery {
     /// casing they send.
     #[serde(default)]
     pub kinds: Option<String>,
-    /// Accepted for wire-compat but not currently a server-side filter:
-    /// upstream frames already carry the dispatch id, so clients may
-    /// filter locally. Retained so curl/validator invocations don't
-    /// 400 on the query string.
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub dispatch_id: Option<String>,
 }
 
 /// Handler for `GET /api/events/harness`.
