@@ -1280,6 +1280,25 @@ pub fn resolve_path_for_session_scope_write(
     resolve_for_scope(scope, user_path, /*for_write=*/ true)
 }
 
+/// Resolve a file tool's `user_path`: through the session scope when the
+/// host threaded one into `ctx` (read- or write-side policy; resolver errors
+/// are reported verbatim), else the legacy `base_dir + FilesystemScope`
+/// resolver kept for `octos chat`. `Err` is the tool's failure result.
+pub(crate) fn resolve_tool_path(
+    ctx: &ToolContext,
+    base_dir: &Path,
+    filesystem_scope: FilesystemScope,
+    user_path: &str,
+    for_write: bool,
+) -> std::result::Result<PathBuf, ToolResult> {
+    match ctx.session_scope.as_deref() {
+        Some(scope) => resolve_for_scope(scope, user_path, for_write)
+            .map_err(|reason| ToolResult::fail(format!("{reason}: {user_path}"))),
+        None => resolve_path_with_scope(base_dir, user_path, filesystem_scope)
+            .map_err(|_| ToolResult::fail(format!("Path outside working directory: {user_path}"))),
+    }
+}
+
 fn resolve_for_scope(
     scope: &SessionScope,
     user_path: &str,

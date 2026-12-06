@@ -100,6 +100,36 @@ impl TurnOutputLog {
         self.messages.push(message);
     }
 
+    /// The turn's `ConversationResponse` with its transcript, usage and
+    /// spend so far. Callers override the provider-derived fields
+    /// (reasoning, provider metadata, spawn-only synthesis, pending
+    /// approval) with struct-update syntax where they apply.
+    fn response(
+        &self,
+        turn: &LoopTurnState,
+        content: String,
+        files_modified: Vec<std::path::PathBuf>,
+        files_to_send: Vec<std::path::PathBuf>,
+        streamed: bool,
+        tool_results: &[(String, serde_json::Value)],
+    ) -> ConversationResponse {
+        ConversationResponse {
+            content,
+            reasoning_content: None,
+            provider_metadata: None,
+            token_usage: turn.total_usage().clone(),
+            estimated_spend_usd: turn.priced_spend(),
+            files_modified,
+            files_to_send,
+            streamed,
+            messages: self.messages.clone(),
+            assistant_segments: self.provenance.clone(),
+            tool_results: tool_results.to_vec(),
+            synthesized_from_spawn_only: false,
+            pending_approval: None,
+        }
+    }
+
     fn extend(&mut self, messages: impl IntoIterator<Item = Message>) {
         for message in messages {
             self.push(message);
@@ -113,21 +143,7 @@ fn attach_conversation_progress(
     log: &TurnOutputLog,
 ) -> eyre::Report {
     let message = error.to_string();
-    let partial = ConversationResponse {
-        content: String::new(),
-        reasoning_content: None,
-        provider_metadata: None,
-        token_usage: turn.total_usage().clone(),
-        estimated_spend_usd: turn.priced_spend(),
-        files_modified: Vec::new(),
-        files_to_send: Vec::new(),
-        streamed: false,
-        messages: log.messages.clone(),
-        assistant_segments: log.provenance.clone(),
-        tool_results: Vec::new(),
-        synthesized_from_spawn_only: false,
-        pending_approval: None,
-    };
+    let partial = log.response(turn, String::new(), Vec::new(), Vec::new(), false, &[]);
     attach_partial_usage(error, turn.total_usage().clone())
         .wrap_err(super::FailedConversationProgress { partial, message })
 }
@@ -1133,21 +1149,14 @@ impl Agent {
                             // user's message (turn_output_log) and surface the
                             // deny reason as the assistant content. The LLM is
                             // never called.
-                            return Ok(ConversationResponse {
-                                content: message,
-                                reasoning_content: None,
-                                provider_metadata: None,
-                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
+                            return Ok(turn_output_log.response(
+                                &turn,
+                                message,
                                 files_modified,
                                 files_to_send,
-                                streamed: false,
-                                assistant_segments: turn_output_log.provenance.clone(),
-                                messages: turn_output_log.messages.clone(),
-                                tool_results: tool_structured_metadata.clone(),
-                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
-                            });
+                                false,
+                                &tool_structured_metadata,
+                            ));
                         }
                         HookResult::Context(contexts) => {
                             // Inject each hook's stdout as a per-turn System
@@ -1209,21 +1218,14 @@ impl Agent {
                         let notice = "Turn stopped by user: in-flight tool calls were cancelled (subprocesses terminated).";
                         messages.push(Message::assistant(notice));
                         turn_output_log.push(Message::assistant(notice));
-                        return Ok(ConversationResponse {
-                            content: notice.to_owned(),
-                            reasoning_content: None,
-                            provider_metadata: None,
-                            token_usage: turn.total_usage().clone(),
-                            estimated_spend_usd: turn.priced_spend(),
+                        return Ok(turn_output_log.response(
+                            &turn,
+                            notice.to_owned(),
                             files_modified,
                             files_to_send,
-                            streamed: false,
-                            assistant_segments: turn_output_log.provenance.clone(),
-                            messages: turn_output_log.messages.clone(),
-                            tool_results: tool_structured_metadata.clone(),
-                            synthesized_from_spawn_only: false,
-                            pending_approval: None,
-                        });
+                            false,
+                            &tool_structured_metadata,
+                        ));
                     }
                     // Reflections stay at their original chronological position.
                     // Re-appending an old checkpoint as the newest row makes
@@ -1247,21 +1249,14 @@ impl Agent {
                         ) {
                             turn.record_budget_stop(&stop);
                             // Skip system prompt + history; return only new messages
-                            return Ok(ConversationResponse {
-                                content: stop.message(),
-                                reasoning_content: None,
-                                provider_metadata: None,
-                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
+                            return Ok(turn_output_log.response(
+                                &turn,
+                                stop.message(),
                                 files_modified,
                                 files_to_send,
-                                streamed: false,
-                                assistant_segments: turn_output_log.provenance.clone(),
-                                messages: turn_output_log.messages.clone(),
-                                tool_results: tool_structured_metadata.clone(),
-                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
-                            });
+                                false,
+                                &tool_structured_metadata,
+                            ));
                         }
                         // #1691: grace was granted (we did not return) — this is
                         // the FINAL iteration. Tell the model to deliver now
@@ -1442,13 +1437,14 @@ impl Agent {
                             );
                         }
                         match self
-                            .call_llm_with_hooks_silent(
+                            .call_llm_with_hooks(
                                 &checkpoint_messages,
                                 &tools_spec,
                                 &checkpoint_config,
                                 iteration,
                                 &total_usage,
                                 &mut turn,
+                                /*emit_progress=*/ false,
                                 tracker,
                             )
                             .await
@@ -1539,6 +1535,7 @@ impl Agent {
                             iteration,
                             &total_usage,
                             &mut turn,
+                            /*emit_progress=*/ true,
                             tracker,
                         )
                         .await
@@ -1575,6 +1572,7 @@ impl Agent {
                                     iteration,
                                     &total_usage,
                                     &mut turn,
+                                    /*emit_progress=*/ true,
                                     tracker,
                                 )
                                 .await
@@ -1799,21 +1797,16 @@ impl Agent {
                             }
                             self.emit_cost_update(&turn, &response, attributed_cost);
                             return Ok(ConversationResponse {
-                                content,
                                 reasoning_content: response.reasoning_content.clone(),
-                                provider_metadata: Some(
-                                    self.llm.provider_metadata_for_index(response.provider_index),
-                                ),
-                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                files_modified,
-                                files_to_send,
-                                streamed,
-                                assistant_segments: turn_output_log.provenance.clone(),
-                                messages: turn_output_log.messages,
-                                tool_results: tool_structured_metadata.clone(),
-                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
+                                provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
+                                ..turn_output_log.response(
+                                    &turn,
+                                    content,
+                                    files_modified,
+                                    files_to_send,
+                                    streamed,
+                                    &tool_structured_metadata,
+                                )
                             });
                         }
                         StopReason::ToolUse => {
@@ -1839,21 +1832,14 @@ impl Agent {
                                         tool = %tc.name,
                                         "terminal tool retried in the same turn; stopping before execution"
                                     );
-                                    return Ok(ConversationResponse {
-                                        content: terminal_tool_retry_message(&tc.name),
-                                        reasoning_content: None,
-                                        provider_metadata: None,
-                                        token_usage: turn.total_usage().clone(),
-                                        estimated_spend_usd: turn.priced_spend(),
+                                    return Ok(turn_output_log.response(
+                                        &turn,
+                                        terminal_tool_retry_message(&tc.name),
                                         files_modified,
                                         files_to_send,
                                         streamed,
-                                        assistant_segments: turn_output_log.provenance.clone(),
-                                        messages: turn_output_log.messages.clone(),
-                                        tool_results: tool_structured_metadata.clone(),
-                                        synthesized_from_spawn_only: false,
-                                        pending_approval: None,
-                                    });
+                                        &tool_structured_metadata,
+                                    ));
                                 }
                                 // Identical calls can observe changing external
                                 // state. Inline mode checks the actual results
@@ -1973,21 +1959,14 @@ impl Agent {
                                             "shell spiral terminal: returning recovered content as final assistant reply"
                                         );
                                         self.emit_cost_update(&turn, &response, attributed_cost);
-                                        return Ok(ConversationResponse {
-                                            content: terminal_content,
-                                            reasoning_content: None,
-                                            provider_metadata: None,
-                                            token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
+                                        return Ok(turn_output_log.response(
+                                            &turn,
+                                            terminal_content,
                                             files_modified,
                                             files_to_send,
                                             streamed,
-                                            assistant_segments: turn_output_log.provenance.clone(),
-                                            messages: turn_output_log.messages.clone(),
-                                            tool_results: tool_structured_metadata.clone(),
-                                            synthesized_from_spawn_only: false,
-                                pending_approval: None,
-                                        });
+                                            &tool_structured_metadata,
+                                        ));
                                     }
                                     self.emit_cost_update(&turn, &response, attributed_cost);
                                     // #1765 v1 escalation: the doom guard
@@ -2005,23 +1984,14 @@ impl Agent {
                                             streak,
                                             "doom loop detected — aborting turn before the next LLM call (#1765)"
                                         );
-                                        return Ok(ConversationResponse {
-                                            content: doom_loop_terminal_message(
-                                                &tc.name, streak,
-                                            ),
-                                            reasoning_content: None,
-                                            provider_metadata: None,
-                                            token_usage: turn.total_usage().clone(),
-                                            estimated_spend_usd: turn.priced_spend(),
+                                        return Ok(turn_output_log.response(
+                                            &turn,
+                                            doom_loop_terminal_message(&tc.name, streak),
                                             files_modified,
                                             files_to_send,
                                             streamed,
-                                            assistant_segments: turn_output_log.provenance.clone(),
-                                            messages: turn_output_log.messages.clone(),
-                                            tool_results: tool_structured_metadata.clone(),
-                                            synthesized_from_spawn_only: false,
-                                            pending_approval: None,
-                                        });
+                                            &tool_structured_metadata,
+                                        ));
                                     }
                                     let Some(warning) = cycle_warning else {
                                         // Unreachable: doom returned above and
@@ -2076,21 +2046,14 @@ impl Agent {
                                             warn!(
                                                 "loop detected AGAIN after warning was already injected — terminating turn"
                                             );
-                                            return Ok(ConversationResponse {
-                                                content: loop_detected_terminal_message(),
-                                                reasoning_content: None,
-                                                provider_metadata: None,
-                                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
+                                            return Ok(turn_output_log.response(
+                                                &turn,
+                                                loop_detected_terminal_message(),
                                                 files_modified,
                                                 files_to_send,
                                                 streamed,
-                                                assistant_segments: turn_output_log.provenance.clone(),
-                                                messages: turn_output_log.messages.clone(),
-                                                tool_results: tool_structured_metadata.clone(),
-                                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
-                                            });
+                                                &tool_structured_metadata,
+                                            ));
                                         }
                                     }
                                 }
@@ -2192,23 +2155,16 @@ impl Agent {
                             if let Some(draft) = iter_pending_approval {
                                 self.emit_cost_update(&turn, &sanitized_response, attributed_cost);
                                 return Ok(ConversationResponse {
-                                    content: String::new(),
-                                    reasoning_content: None,
-                                    provider_metadata: Some(
-                                        self.llm.provider_metadata_for_index(
-                                            sanitized_response.provider_index,
-                                        ),
-                                    ),
-                                    token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                    files_modified,
-                                    files_to_send,
-                                    streamed,
-                                    assistant_segments: turn_output_log.provenance.clone(),
-                                    messages: turn_output_log.messages.clone(),
-                                    tool_results: tool_structured_metadata.clone(),
-                                    synthesized_from_spawn_only: false,
+                                    provider_metadata: Some(self.llm.provider_metadata_for_index(sanitized_response.provider_index)),
                                     pending_approval: Some(draft),
+                                    ..turn_output_log.response(
+                                        &turn,
+                                        String::new(),
+                                        files_modified,
+                                        files_to_send,
+                                        streamed,
+                                        &tool_structured_metadata,
+                                    )
                                 });
                             }
 
@@ -2300,23 +2256,15 @@ impl Agent {
                                 );
                                 self.emit_cost_update(&turn, &response, attributed_cost);
                                 return Ok(ConversationResponse {
-                                    content: terminal_content,
-                                    reasoning_content: None,
-                                    provider_metadata: Some(
-                                        self.llm.provider_metadata_for_index(
-                                            response.provider_index,
-                                        ),
-                                    ),
-                                    token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                    files_modified,
-                                    files_to_send,
-                                    streamed,
-                                    assistant_segments: turn_output_log.provenance.clone(),
-                                    messages: turn_output_log.messages.clone(),
-                                    tool_results: tool_structured_metadata.clone(),
-                                    synthesized_from_spawn_only: false,
-                                pending_approval: None,
+                                    provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
+                                    ..turn_output_log.response(
+                                        &turn,
+                                        terminal_content,
+                                        files_modified,
+                                        files_to_send,
+                                        streamed,
+                                        &tool_structured_metadata,
+                                    )
                                 });
                             }
 
@@ -2478,19 +2426,7 @@ impl Agent {
                                         )
                                     };
                                     return Ok(ConversationResponse {
-                                        content,
-                                        reasoning_content: None,
-                                        provider_metadata: Some(
-                                            self.llm.provider_metadata_for_index(response.provider_index),
-                                        ),
-                                        token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                        files_modified,
-                                        files_to_send,
-                                        streamed,
-                                        assistant_segments: turn_output_log.provenance.clone(),
-                                        messages: turn_output_log.messages.clone(),
-                                        tool_results: tool_structured_metadata.clone(),
+                                        provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
                                         // dspfac "two bubbles per turn" fix: this
                                         // branch synthesises `content` as the
                                         // "Background work started for `<tool>`..."
@@ -2500,7 +2436,14 @@ impl Agent {
                                         // background result later emits its
                                         // canonical v2 child envelope.
                                         synthesized_from_spawn_only: true,
-                                pending_approval: None,
+                                        ..turn_output_log.response(
+                                            &turn,
+                                            content,
+                                            files_modified,
+                                            files_to_send,
+                                            streamed,
+                                            &tool_structured_metadata,
+                                        )
                                     });
                                 }
                             }
@@ -2546,21 +2489,16 @@ impl Agent {
                             };
                             // Preserve partial output while retaining the provider truncation status.
                             let partial = ConversationResponse {
-                                content,
                                 reasoning_content: response.reasoning_content.clone(),
-                                provider_metadata: Some(
-                                    self.llm.provider_metadata_for_index(response.provider_index),
-                                ),
-                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                files_modified,
-                                files_to_send,
-                                streamed,
-                                assistant_segments: turn_output_log.provenance.clone(),
-                                messages: turn_output_log.messages,
-                                tool_results: tool_structured_metadata.clone(),
-                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
+                                provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
+                                ..turn_output_log.response(
+                                    &turn,
+                                    content,
+                                    files_modified,
+                                    files_to_send,
+                                    streamed,
+                                    &tool_structured_metadata,
+                                )
                             };
                             return Err(attach_partial_usage(
                                 super::IncompleteResponseError { partial }.into(),
@@ -2573,25 +2511,19 @@ impl Agent {
                             self.emit_cost_update(&turn, &response, attributed_cost);
                             warn!("content filtered by provider safety/moderation after retries");
                             return Ok(ConversationResponse {
-                                content: response.content.unwrap_or_else(|| {
-                                    "[Content was blocked by the model's safety filter. \
-                                     Please rephrase your request.]"
-                                        .to_string()
-                                }),
-                                reasoning_content: None,
-                                provider_metadata: Some(
-                                    self.llm.provider_metadata_for_index(response.provider_index),
-                                ),
-                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                files_modified,
-                                files_to_send,
-                                streamed,
-                                assistant_segments: turn_output_log.provenance.clone(),
-                                messages: turn_output_log.messages.clone(),
-                                tool_results: tool_structured_metadata.clone(),
-                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
+                                provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
+                                ..turn_output_log.response(
+                                    &turn,
+                                    response.content.unwrap_or_else(|| {
+                                        "[Content was blocked by the model's safety filter. \
+                                         Please rephrase your request.]"
+                                            .to_string()
+                                    }),
+                                    files_modified,
+                                    files_to_send,
+                                    streamed,
+                                    &tool_structured_metadata,
+                                )
                             });
                         }
                     }
@@ -2791,6 +2723,7 @@ impl Agent {
                         iteration,
                         &total_usage,
                         &mut turn,
+                        /*emit_progress=*/ true,
                         tracker,
                     )
                     .await
