@@ -423,21 +423,21 @@ fn persist_incremental_bounded(
 }
 
 /// One-shot warning when a root snapshot without a checkpoint id leaves a
-/// non-legacy sidecar unread. Logged once per session per process.
-fn warn_orphan_sidecar_ignored(root: &Path, session_id: &str) {
+/// non-legacy sidecar unread. The one-shot is keyed on the canonical journal
+/// root (NOT the bare session id) and consumed only when an ignored sidecar
+/// is actually present: a root whose first load found nothing still warns
+/// when a sidecar appears later, and two roots sharing one session each
+/// stay individually visible.
+fn warn_orphan_sidecar_ignored(root: &Path, session_id: &str) -> bool {
     use std::collections::HashSet;
-    static WARNED: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
-    {
-        let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
-        let warned = warned.get_or_insert_with(HashSet::new);
-        if !warned.insert(session_id.to_string()) {
-            return;
-        }
-    }
+    use std::path::PathBuf;
+    static WARNED: std::sync::Mutex<Option<HashSet<PathBuf>>> = std::sync::Mutex::new(None);
     let prefix = journal_session_prefix(root);
-    let Some(parent) = root.parent() else { return };
+    let Some(parent) = root.parent() else {
+        return false;
+    };
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
+        return false;
     };
     let ignored = entries
         .flatten()
@@ -449,13 +449,21 @@ fn warn_orphan_sidecar_ignored(root: &Path, session_id: &str) {
                 && !name.starts_with(&format!("{prefix}legacy"))
         })
         .count();
-    if ignored > 0 {
-        tracing::warn!(
-            session = session_id,
-            ignored,
-            "context journal root lacks a checkpoint id — non-legacy sidecar(s) ignored"
-        );
+    if ignored == 0 {
+        return false;
     }
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    let warned = warned.get_or_insert_with(HashSet::new);
+    if !warned.insert(root.to_path_buf()) {
+        return false;
+    }
+    tracing::warn!(
+        session = session_id,
+        root = %root.display(),
+        ignored,
+        "context journal root lacks a checkpoint id — non-legacy sidecar(s) ignored"
+    );
+    true
 }
 
 pub(super) fn load_snapshot(
@@ -483,7 +491,7 @@ pub(super) fn load_snapshot(
         // non-legacy sidecar for this session is then IGNORED — it can never
         // be matched without the id. Surface that downgrade once per session
         // per process so silent transition loss is observable.
-        warn_orphan_sidecar_ignored(&root, session_id);
+        let _ = warn_orphan_sidecar_ignored(&root, session_id);
         return Ok(Some((snapshot, 0)));
     };
     let bytes = match std::fs::read(&journal) {
