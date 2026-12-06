@@ -1210,6 +1210,36 @@ The heartbeat service reads `.octos/HEARTBEAT.md` every 30 minutes and sends its
 Check for new issues in the GitHub repo and summarize any urgent ones.
 ```
 
+### 11.10b Delivered Files: Outputs, Preview, Download and Recovery
+
+Tools that hand files back to you (`send_file`, and background tool results
+surfaced as `files_to_send`) produce **delivered files**. The server keeps a
+tenant-owned copy of each delivered file under per-profile retention-bounded
+storage, and the client's **Outputs** area lists them for preview and
+download (see the [Octoscode Web](https://github.com/octos-org/octoscode-web)
+client for the actual UI; this guide covers the server behaviour).
+
+**Download**: `GET /api/files/{filename}` (or the query variant) serves the
+file. Delivered files are profile-scoped: the server resolves them only when
+the requesting profile actually owns the delivered path — a file another
+profile delivered is never served (`403 access denied`), and there is no
+cross-profile fallback. Ordinary workspace files go through the same scoped
+resolution and are read with no-follow semantics.
+
+**Retention and eviction**: delivered copies are bounded per profile
+(entry count and total bytes). When retention evicts a copy, the download
+endpoint answers `410` with `artifact_cleaned` — the copy is gone for good
+and the content must be regenerated from its source. Retention never touches
+your original workspace files, only the served copies.
+
+**Recovery after reopen/reconnect**: delivered copies persist on disk and do
+not depend on a live socket. Reconnecting or reopening a session in the same
+profile keeps the same Outputs available — the session's workspace binding
+(T-1067) and turn-resume boundaries (T-1085) apply to the conversation, while
+delivered files survive independently of both until retention evicts them.
+A reconnect never re-delivers old files silently; you re-open them from
+Outputs.
+
 ---
 
 ## 12. Bundled App Skills
