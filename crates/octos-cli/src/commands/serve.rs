@@ -2063,6 +2063,22 @@ impl ServeCommand {
                     hold_test_gateway_auto_start_gate(&data_dir, &p.id, &shutdown_rx).await;
                 }
             }
+        } else if solo_in_process && enabled_count > 0 {
+            // Solo in-process serve runs the agent inside this process, so
+            // the gateway auto-start loop is skipped by design. Say so once
+            // (tracing + console) so "not started" stays distinguishable
+            // from "not enabled".
+            tracing::info!(
+                enabled = enabled_count,
+                "gateway auto-start skipped: solo in-process serve runs the agent in-process"
+            );
+            let _ = super::serve_console::print_stderr(&format!(
+                "{}",
+                format!(
+                    "Gateway auto-start skipped for {enabled_count} enabled profile(s):                      solo in-process serve runs the agent in this process."
+                )
+                .yellow()
+            ));
         }
 
         // Profile file watcher: auto-restart gateways when profile JSON changes.
