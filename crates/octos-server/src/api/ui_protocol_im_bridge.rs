@@ -22,7 +22,6 @@
 //! `octos serve` makes a bridge for each `serve.im` bot (T-0654), fed by
 //! Telegram polling or a Feishu callback. The tests here drive it with a
 //! fake channel. Telegram projects eligible approvals onto private-chat buttons.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashSet;
 
@@ -1115,6 +1114,5 @@ fn turn_id_for<I: PlatformId>(binding: &ImBinding<I>, message_id: I) -> TurnId {
 }
 
 #[cfg(any(test, feature = "test-util"))]
-#[cfg_attr(not(test), allow(dead_code))]
 #[path = "ui_protocol_im_bridge_tests.rs"]
 pub mod tests;

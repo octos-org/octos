@@ -45,7 +45,6 @@ pub struct HarnessEventsQuery {
     /// filter locally. Retained so curl/validator invocations don't
     /// 400 on the query string.
     #[serde(default)]
-    #[allow(dead_code)]
     pub dispatch_id: Option<String>,
 }
 

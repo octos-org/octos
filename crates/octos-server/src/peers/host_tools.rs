@@ -118,7 +118,6 @@ pub(crate) struct ToolInput {
     /// App Hub metadata the kernel does not act on (callers other than the
     /// app's own agent are a follow-up).
     #[serde(default)]
-    #[allow(dead_code)]
     pub(crate) shareable: Option<bool>,
 }
 

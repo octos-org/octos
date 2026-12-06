@@ -62,7 +62,6 @@ pub enum NextDueState {
     /// Runtime state entered when a self-paced scheduler waits for its signal.
     /// The scheduler is wired outside this primitive; keep the state contract
     /// visible in non-test builds rather than gating it on its tests.
-    #[allow(dead_code)]
     WaitingForSelfPacedSignal,
 }
 

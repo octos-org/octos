@@ -446,7 +446,6 @@ pub enum ExporterMode {
     /// Test-only — keeps the helper from leaking a tokio task past
     /// the test scope. Allow dead_code in production builds where
     /// only `Spawn` is ever constructed.
-    #[allow(dead_code)]
     Disabled,
 }
 

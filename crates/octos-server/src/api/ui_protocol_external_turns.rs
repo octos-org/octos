@@ -20,7 +20,6 @@
 //! they keep the external tool allowlist, a session-wide approval granted
 //! elsewhere does not approve for them, and this entry can interrupt and
 //! answer only its own turns and approvals, never recording a scope.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use super::session_turn_service::{
     Refused, SessionTurnService, TurnCaller, TurnRun, TurnRunner, run_admitted_turn,
@@ -569,6 +568,5 @@ impl TurnRunner for ExternalRunner {
 }
 
 #[cfg(any(test, feature = "test-util"))]
-#[cfg_attr(not(test), allow(dead_code))]
 #[path = "ui_protocol_external_turns_tests.rs"]
 pub(super) mod tests;
