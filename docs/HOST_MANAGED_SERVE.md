@@ -4,8 +4,9 @@
 embedding host, such as an app shell on a phone or desktop. The host starts
 the process, owns its lifecycle, and decides whether an external client (a web
 client or a terminal UI the person runs) may attach to the same agent runtime.
-It is the serve counterpart of [`octos acp --host-managed`](HOST_MANAGED_ACP.md):
-opt-in, fail-closed, and without effect on ordinary `octos serve`.
+It is opt-in, fail-closed, and without effect on ordinary `octos serve`.
+(Its former `octos acp --host-managed` counterpart was removed with the ACP
+agent in #3564.)
 
 The protocol-visible parts are specified in
 [UPCR-2026-036](OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_036_HOST_MANAGED_SERVE.md).
