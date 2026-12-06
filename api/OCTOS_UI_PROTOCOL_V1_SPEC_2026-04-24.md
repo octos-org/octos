@@ -2688,6 +2688,7 @@ Request/response Rust types live in `crates/octos-core/src/ui_protocol.rs`
 - Catalog migration reads only existing `session-workspaces` and known session metadata. It never crawls the filesystem for `.octos` directories and never rewrites transcripts. Known rows are reconciled in one batch; source activity timestamps and existing refs are preserved, discovery does not set `last_opened_at`, unchanged listings do not rewrite catalogs, and live `active_turn` is projected without a disk write. Malformed, unreadable, or over-8-MiB catalogs fail closed rather than being replaced with an empty catalog.
 - External host-managed connections cannot enumerate this catalog, register Workspaces, or create sessions; only the ref already bound to that connection may be resumed. Other refs are refused.
 - Legacy clients that do not negotiate the feature keep the old `session/open` and `session/list` paths unchanged. SessionRef fields are additive and only emitted on the negotiated path; `workspace.session_refs.v1` is not enabled by default for stdio clients that send no feature list.
+- `session/append_message` (UPCR-2026-042) accepts an optional `session_ref` selecting the Workspace binding: the write follows the connection's own opened binding, an unopened ref is `unknown_session`, and a bare id ambiguous across workspaces fails closed with `ambiguous_session` rather than landing on the last-opened workspace.
 
 #### Authenticated catalog bootstrap (UPCR-2026-R9631FCFB)
 

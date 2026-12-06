@@ -35,6 +35,7 @@ octos-cli ──→ octos-agent ──→ octos-bus ──→ octos-core
 
 ---
 
+<!-- ANCHOR: arch-octos-core-a -->
 ## octos-core — Foundation Types
 
 Shared types with no internal dependencies. Only depends on serde, chrono, uuid, eyre.
@@ -136,6 +137,9 @@ pub enum AgentMessage {           // tagged: "type", snake_case
 }
 ```
 
+<!-- ANCHOR_END: arch-octos-core-a -->
+
+<!-- ANCHOR: arch-octos-core-b -->
 ### Error System
 
 ```rust
@@ -153,6 +157,8 @@ pub struct Error {
 `truncate_utf8(s: &mut String, max_len: usize, suffix: &str)` — in-place truncation at UTF-8 char boundaries. Appends suffix after truncation. Used across all tool outputs.
 
 ---
+
+<!-- ANCHOR_END: arch-octos-core-b -->
 
 ## octos-llm — LLM Provider Abstraction
 
