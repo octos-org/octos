@@ -1,11 +1,15 @@
 //! Optional per-session isolated Git worktree lifecycle (`UPCR-2026-R7B3E41C2`).
 
 use super::super::*;
-use crate::runtime::session_worktree::{WorktreeRecord, read_record, storage_dir, write_record};
+use crate::runtime::session_worktree::{
+    WorktreeRecord, branch_claimed_by_other, read_record, storage_dir, write_record,
+};
 use octos_ui_protocol::ui_protocol::{UiProtocolCapabilities, WorkMode};
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{LazyLock, Mutex as StdMutex};
 use uuid::Uuid;
 
 pub(in super::super) const FEATURE: &str = "session.worktree.v1";
@@ -15,6 +19,29 @@ const METHODS: [&str; 4] = [
     "session/worktree/handoff",
     "session/worktree/cleanup",
 ];
+
+/// Lock hierarchy: always acquire `SESSION_LOCKS` before `REPO_LOCKS`.
+static SESSION_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+static REPO_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn session_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = SESSION_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(dir.to_path_buf())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn repo_lock(repo_root: &Path) -> Arc<StdMutex<()>> {
+    let key = dunce::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let mut map = REPO_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(StdMutex::new(()))),
+    )
+}
 
 pub(in super::super) fn is_method(m: &str) -> bool {
     METHODS.contains(&m)
@@ -132,6 +159,15 @@ pub(in super::super) async fn dispatch(
         key: op.wire_id,
     };
     let m = req.method.as_str();
+    let mutating = matches!(
+        m,
+        "session/worktree/create" | "session/worktree/handoff" | "session/worktree/cleanup"
+    );
+    let sess_mutex = mutating.then(|| session_lock(&t.dir()));
+    let _sess_guard = match &sess_mutex {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     if matches!(m, "session/worktree/handoff" | "session/worktree/cleanup")
         && active_turn_sessions(&st.server_runtime().active_turns)
             .await
@@ -223,6 +259,144 @@ fn validate_branch(raw: &str) -> Result<String, RpcError> {
         .ok_or_else(|| err(-32602, "invalid_branch", "Invalid Git branch name"))
 }
 
+fn parent_branch_oid(parent_repo: &Path, branch: &str) -> Option<String> {
+    let full = format!("refs/heads/{branch}");
+    git_text(parent_repo, &["rev-parse", "--verify", "--quiet", &full])
+}
+
+/// True if `refs/heads/<branch>` already exists in `parent_repo`, or if an
+/// ancestor/descendant ref would collide in Git's ref namespace.
+fn parent_ref_conflicts(parent_repo: &Path, branch: &str) -> bool {
+    if parent_branch_oid(parent_repo, branch).is_some() {
+        return true;
+    }
+    let child_glob = format!("refs/heads/{branch}/*");
+    if git_text(parent_repo, &["for-each-ref", "--count=1", &child_glob]).is_some() {
+        return true;
+    }
+    let mut prefix = String::new();
+    let parts: Vec<&str> = branch.split('/').collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        if parent_branch_oid(parent_repo, &prefix).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn ownership_conflict(
+    branch: &str,
+    expected: Option<&str>,
+    parent_commit: Option<&str>,
+    msg: impl Into<String>,
+) -> RpcError {
+    RpcError::new(-32004, msg.into()).with_data(json!({
+        "kind": "branch_ownership_conflict",
+        "branch": branch,
+        "expected_commit": expected,
+        "parent_commit": parent_commit,
+    }))
+}
+
+fn verify_branch_ownership(
+    parent_repo: &Path,
+    branch: &str,
+    expected_parent_oid: Option<&str>,
+) -> Result<(), RpcError> {
+    let current = parent_branch_oid(parent_repo, branch);
+    match (expected_parent_oid, current.as_deref()) {
+        (None, None) => Ok(()),
+        (None, Some(oid)) => Err(ownership_conflict(
+            branch,
+            None,
+            Some(oid),
+            format!(
+                "Branch '{branch}' already exists in the parent repository; refusing to overwrite"
+            ),
+        )),
+        (Some(exp), Some(cur)) if exp == cur => Ok(()),
+        (Some(exp), cur) => Err(ownership_conflict(
+            branch,
+            Some(exp),
+            cur,
+            format!(
+                "Branch '{branch}' in the parent repository changed externally; refusing to overwrite"
+            ),
+        )),
+    }
+}
+
+/// Non-force session fetch: fetches objects into `FETCH_HEAD` only, verifies
+/// fast-forward ancestry when updating, and updates `refs/heads/<branch>` via
+/// atomic compare-and-swap (`git update-ref`). Never force-overwrites foreign refs.
+fn fetch_session_branch_owned(
+    parent_repo: &Path,
+    wt_path: &Path,
+    branch: &str,
+    expected_parent_oid: Option<&str>,
+) -> Result<String, RpcError> {
+    verify_branch_ownership(parent_repo, branch, expected_parent_oid)?;
+    let src_ref = format!("refs/heads/{branch}");
+    let fetch = git_cmd(parent_repo, false)
+        .args(["fetch", "--no-tags", "--quiet"])
+        .arg(dunce::simplified(wt_path))
+        .arg(&src_ref)
+        .output()
+        .map_err(|e| err(-32004, "git_unavailable", format!("git fetch failed: {e}")))?;
+    if !fetch.status.success() {
+        return Err(err(
+            -32004,
+            "handoff_failed",
+            format!(
+                "fetch failed: {}",
+                String::from_utf8_lossy(&fetch.stderr).trim()
+            ),
+        ));
+    }
+    let new_oid = git_text(parent_repo, &["rev-parse", "--verify", "FETCH_HEAD"])
+        .ok_or_else(|| err(-32004, "handoff_failed", "failed to resolve fetched commit"))?;
+    if let Some(old_oid) = expected_parent_oid {
+        let ff = git_out(
+            parent_repo,
+            true,
+            &["merge-base", "--is-ancestor", old_oid, &new_oid],
+        )?;
+        if !ff.status.success() {
+            return Err(ownership_conflict(
+                branch,
+                Some(old_oid),
+                parent_branch_oid(parent_repo, branch).as_deref(),
+                format!(
+                    "Branch '{branch}' is not a fast-forward of the prior handoff; refusing to force-update"
+                ),
+            ));
+        }
+    }
+    let full_ref = format!("refs/heads/{branch}");
+    let cas_old = expected_parent_oid.unwrap_or("");
+    let upd = git_out(
+        parent_repo,
+        false,
+        &["update-ref", &full_ref, &new_oid, cas_old],
+    )?;
+    if !upd.status.success() {
+        return Err(ownership_conflict(
+            branch,
+            expected_parent_oid,
+            parent_branch_oid(parent_repo, branch).as_deref(),
+            format!(
+                "Branch '{branch}' could not be updated safely in the parent repository: {}",
+                String::from_utf8_lossy(&upd.stderr).trim()
+            ),
+        ));
+    }
+    Ok(new_oid)
+}
+
 fn counts(wt: &Path, base: &str) -> (u32, u32, u32, u32) {
     let ahead = git_text(wt, &["rev-list", "--count", &format!("{base}..HEAD")])
         .and_then(|s| s.parse().ok())
@@ -284,7 +458,15 @@ fn create_wt(t: &Target, branch_opt: Option<String>) -> Result<Value, RpcError> 
     if !top.status.success() {
         return Err(err(-32004, "not_git_repository", "Not a Git repository"));
     }
-    let parent_repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let raw_top = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let parent_repo_root = dunce::canonicalize(&raw_top).unwrap_or(raw_top);
+    let rlock = repo_lock(&parent_repo_root);
+    let _repo_guard = rlock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Re-check inside repo lock too for idempotency.
+    if let Some(ex) = t.read().filter(WorktreeRecord::is_active) {
+        return Ok(json!({ "status": "ok", "worktree": info_json(&ex) }));
+    }
     let base_commit =
         git_text(&parent_repo_root, &["rev-parse", "--verify", "HEAD"]).ok_or_else(|| {
             err(
@@ -297,8 +479,43 @@ fn create_wt(t: &Target, branch_opt: Option<String>) -> Result<Value, RpcError> 
     let subdir_prefix =
         git_text(&t.parent_root, &["rev-parse", "--show-prefix"]).unwrap_or_default();
     let branch = match branch_opt {
-        Some(raw) => validate_branch(&raw)?,
-        None => format!("octos/wt-{}", &Uuid::new_v4().simple().to_string()[..8]),
+        Some(raw) => {
+            let b = validate_branch(&raw)?;
+            if parent_ref_conflicts(&parent_repo_root, &b)
+                || branch_claimed_by_other(&t.data_dir, &parent_repo_root, &b, &t.key.0)
+            {
+                return Err(RpcError::new(
+                    -32004,
+                    format!("Branch '{b}' already exists; choose an unused branch name"),
+                )
+                .with_data(json!({ "kind": "branch_already_exists", "branch": b })));
+            }
+            b
+        }
+        None => {
+            let mut chosen = None;
+            for _ in 0..8 {
+                let candidate = format!("octos/wt-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                if !parent_ref_conflicts(&parent_repo_root, &candidate)
+                    && !branch_claimed_by_other(
+                        &t.data_dir,
+                        &parent_repo_root,
+                        &candidate,
+                        &t.key.0,
+                    )
+                {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            chosen.ok_or_else(|| {
+                err(
+                    -32004,
+                    "branch_already_exists",
+                    "Could not allocate an unused worktree branch name",
+                )
+            })?
+        }
     };
     let dir = t.dir();
     if dir.join("wt").exists() {
@@ -344,6 +561,16 @@ fn handoff_wt(
         .read()
         .filter(WorktreeRecord::is_active)
         .ok_or_else(|| err(-32004, "worktree_not_found", "No active worktree"))?;
+    let rlock = repo_lock(&rec.parent_repo_root);
+    let _repo_guard = rlock.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Fail before mutating worktree history if ownership was already lost.
+    verify_branch_ownership(
+        &rec.parent_repo_root,
+        &rec.branch,
+        rec.last_handoff_commit.as_deref(),
+    )?;
+
     let (_, s, u, q) = counts(&rec.worktree_path, &rec.base_commit);
     if s > 0 || u > 0 || q > 0 {
         let msg = commit_msg
@@ -365,33 +592,74 @@ fn handoff_wt(
             }
         }
     }
-    let head = git_text(&rec.worktree_path, &["rev-parse", "HEAD"]);
-    crate::peers::fetch_isolated_branch(&rec.parent_repo_root, &rec.worktree_path, &rec.branch)
-        .map_err(|d| err(-32004, "handoff_failed", format!("fetch failed: {d}")))?;
+
+    let head = fetch_session_branch_owned(
+        &rec.parent_repo_root,
+        &rec.worktree_path,
+        &rec.branch,
+        rec.last_handoff_commit.as_deref(),
+    )?;
+
     let mut merged = false;
     if mode == "merge" {
-        let st = git_out(&rec.parent_repo_root, true, &["status", "--porcelain"])?;
-        let preserve = |kind: &str, why: &str, r: &mut WorktreeRecord| {
+        let preserve = |kind: &str, why: String, extra: Value, r: &mut WorktreeRecord| {
             r.handed_back_mode = Some("keep_branch".to_owned());
-            r.last_handoff_commit = head.clone();
+            r.last_handoff_commit = Some(head.clone());
             let _ = t.save(r);
-            RpcError::new(-32004, format!("{why}; branch '{}' preserved", r.branch))
-                .with_data(json!({ "kind": kind, "branch": r.branch, "commit": head }))
+            let mut data = json!({ "kind": kind, "branch": r.branch, "commit": head });
+            if let (Some(dst), Some(src)) = (data.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            RpcError::new(-32004, format!("{why}; branch '{}' preserved", r.branch)).with_data(data)
         };
+
+        let current_branch = git_text(&rec.parent_repo_root, &["symbolic-ref", "--short", "HEAD"]);
+        if rec.base_branch.is_none() || current_branch != rec.base_branch {
+            let why = match (&rec.base_branch, &current_branch) {
+                (Some(base), Some(cur)) => {
+                    format!("Parent repository switched from '{base}' to '{cur}'")
+                }
+                (Some(base), None) => {
+                    format!("Parent repository left '{base}' (detached HEAD)")
+                }
+                (None, _) => {
+                    "Parent repository was created on detached HEAD; cannot auto-merge".to_owned()
+                }
+            };
+            let extra = json!({
+                "base_branch": rec.base_branch,
+                "current_branch": current_branch,
+            });
+            return Err(preserve("base_branch_changed", why, extra, &mut rec));
+        }
+
+        let st = git_out(&rec.parent_repo_root, true, &["status", "--porcelain"])?;
         if !st.status.success() || !st.stdout.is_empty() {
-            return Err(preserve("parent_dirty", "Parent workspace dirty", &mut rec));
+            return Err(preserve(
+                "parent_dirty",
+                "Parent workspace dirty".to_owned(),
+                json!({}),
+                &mut rec,
+            ));
         }
         let m = git_with_author(&rec.parent_repo_root, &["merge", "--no-edit", &rec.branch])?;
         if !m.status.success() {
             let _ = git_cmd(&rec.parent_repo_root, false)
                 .args(["merge", "--abort"])
                 .output();
-            return Err(preserve("merge_conflict", "Merge conflicted", &mut rec));
+            return Err(preserve(
+                "merge_conflict",
+                "Merge conflicted".to_owned(),
+                json!({}),
+                &mut rec,
+            ));
         }
         merged = true;
     }
     rec.handed_back_mode = Some(mode.to_owned());
-    rec.last_handoff_commit = head.clone();
+    rec.last_handoff_commit = Some(head.clone());
     rec.state = if cleanup {
         crate::peers::remove_peer_worktree(&rec.parent_repo_root, &t.dir());
         "cleaned".to_owned()
@@ -408,6 +676,9 @@ fn cleanup_wt(t: &Target, force: bool, delete_branch: bool) -> Result<Value, Rpc
     let mut rec = t
         .read()
         .ok_or_else(|| err(-32004, "worktree_not_found", "No worktree found"))?;
+    let rlock = repo_lock(&rec.parent_repo_root);
+    let _repo_guard = rlock.lock().unwrap_or_else(|e| e.into_inner());
+
     if rec.is_active() && !force {
         let (ahead, s, u, q) = counts(&rec.worktree_path, &rec.base_commit);
         let head = git_text(&rec.worktree_path, &["rev-parse", "HEAD"]);
@@ -420,11 +691,21 @@ fn cleanup_wt(t: &Target, force: bool, delete_branch: bool) -> Result<Value, Rpc
         }
     }
     crate::peers::remove_peer_worktree(&rec.parent_repo_root, &t.dir());
-    let deleted = delete_branch
-        && git_cmd(&rec.parent_repo_root, false)
-            .args(["branch", "-D", &rec.branch])
+    // Only delete the parent branch if this session proved ownership via a
+    // prior handoff, parent HEAD is not on that branch, and atomic CAS matches.
+    let deleted = if delete_branch
+        && let Some(expected_oid) = rec.last_handoff_commit.as_deref()
+        && git_text(&rec.parent_repo_root, &["symbolic-ref", "--short", "HEAD"]).as_deref()
+            != Some(rec.branch.as_str())
+    {
+        let full_ref = format!("refs/heads/{}", rec.branch);
+        git_cmd(&rec.parent_repo_root, false)
+            .args(["update-ref", "-d", &full_ref, expected_oid])
             .output()
-            .is_ok_and(|o| o.status.success());
+            .is_ok_and(|o| o.status.success())
+    } else {
+        false
+    };
     rec.state = "cleaned".to_owned();
     t.save(&rec)?;
     Ok(

@@ -93,3 +93,27 @@ pub fn lookup_parent_by_session(data: &Path, key: &SessionKey) -> Option<PathBuf
         .find(|r| r.session_id == key.0 && r.is_active() && r.parent_root.is_dir())
         .map(|r| r.parent_root)
 }
+
+#[cfg(feature = "api")]
+pub fn branch_claimed_by_other(
+    data: &Path,
+    parent_repo_root: &Path,
+    branch: &str,
+    self_session: &str,
+) -> bool {
+    let target =
+        dunce::canonicalize(parent_repo_root).unwrap_or_else(|_| parent_repo_root.to_path_buf());
+    let Ok(entries) = std::fs::read_dir(data.join(WORKTREES_DIR)) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join(META_FILE)).ok())
+        .filter_map(|raw| serde_json::from_str::<WorktreeRecord>(&raw).ok())
+        .any(|r| {
+            r.is_active()
+                && r.branch == branch
+                && r.session_id != self_session
+                && dunce::canonicalize(&r.parent_repo_root).unwrap_or(r.parent_repo_root) == target
+        })
+}
