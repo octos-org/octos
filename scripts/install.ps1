@@ -183,20 +183,20 @@ function Test-BundleChecksum([string]$ZipPath, [string]$SidecarPath) {
     if (-not (Test-Path $SidecarPath)) {
         Err "no $name.sha256 sidecar found — refusing to install an unverified bundle"
     }
-    # Must parse as a sha256sum line ("<64-hex>  <filename>"). A 0-byte
-    # sidecar yields a null first line — guard that explicitly rather than
-    # relying on how the match operators treat a null LHS.
-    $firstLine = Get-Content $SidecarPath -TotalCount 1
-    if ([string]::IsNullOrEmpty($firstLine) -or $firstLine -notmatch '^[0-9a-fA-F]{64}\s+') {
-        Err "malformed $name.sha256 sidecar — refusing to install an unverified bundle"
+    # Strict shape: EVERY non-blank line must be a valid sha256sum record
+    # naming THIS asset, and there must be exactly one. Reading only the
+    # first line would let a trailing malformed or extra-asset line through
+    # (#3495); a hash match on a sidecar that carries extra records is a
+    # tamper signal, not a pass.
+    $records = @(Get-Content $SidecarPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $target = @($records | Where-Object {
+        $m = [regex]::Match($_, '^([0-9a-fA-F]{64})\s+(.+)$')
+        $m.Success -and ($m.Groups[2].Value.Trim().TrimStart('*').Trim() -eq $name)
+    })
+    if ($records.Count -ne 1 -or $target.Count -ne 1) {
+        Err "malformed or ambiguous $name.sha256 sidecar — expecting exactly one sha256 record naming $name; refusing to install"
     }
-    # The sidecar must name THIS asset — a sidecar for another artifact must
-    # not verify this bundle.
-    $sidecarName = ($firstLine.Trim() -split '\s+')[1]
-    if (-not $sidecarName -or $sidecarName.TrimStart('*').Trim() -ne $name) {
-        Err "$name.sha256 sidecar names a different asset — refusing to install an unverified bundle"
-    }
-    $expectedHash = ($firstLine.Trim() -split '\s+')[0]
+    $expectedHash = ($target[0].Trim() -split '\s+')[0]
     # -ne is case-insensitive, so either hash case verifies — same as GNU
     # sha256sum -c and macOS shasum -c (both accept uppercase hex).
     $actualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash

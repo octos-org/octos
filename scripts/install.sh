@@ -866,11 +866,20 @@ verify_bundle_checksum() {
     # shasum -c does not (it would look for a file named "...tar.gz\r") —
     # so a text-mode mirror gets the same verdict on both platforms.
     tr -d '\r' < "$sidecar" > "${sidecar}.norm" || true
-    if grep -Eq '^[0-9a-fA-F]{64}[[:blank:]]+' "${sidecar}.norm"; then
-        mv "${sidecar}.norm" "$sidecar"
-    else
-        err "malformed ${TARBALL}.sha256 sidecar — refusing to install an unverified bundle"
+    # Strict shape: after normalization the sidecar must contain EXACTLY one
+    # non-blank line, and that line must be a valid sha256sum record naming
+    # THIS asset. Any extra, malformed or other-asset line is a tamper
+    # signal — `sha256sum -c` only warns about improperly formatted lines,
+    # which previously let "valid line + garbage" slide through (#3495).
+    local TARBALL_RE
+    TARBALL_RE=$(printf '%s' "$TARBALL" | sed 's/[.[\*^$]/\\&/g')
+    local total_lines target_lines
+    total_lines=$(grep -c '[^[:space:]]' "${sidecar}.norm" || true)
+    target_lines=$(grep -Ec "^[0-9a-fA-F]{64}[[:blank:]]+\*?${TARBALL_RE}\$" "${sidecar}.norm" || true)
+    if [ "$total_lines" -ne 1 ] || [ "$target_lines" -ne 1 ]; then
+        err "malformed or ambiguous ${TARBALL}.sha256 sidecar — expecting exactly one sha256 record naming ${TARBALL}; refusing to install"
     fi
+    mv "${sidecar}.norm" "$sidecar"
     local verified=false
     if command -v sha256sum >/dev/null 2>&1; then
         (cd "$INSTALL_TMP" && sha256sum -c "${TARBALL}.sha256" >/dev/null) && verified=true
