@@ -2082,16 +2082,7 @@ pub(super) async fn drain_connection_turns_for_shutdown(
 }
 
 pub async fn stdio_connection(state: Arc<AppState>) -> eyre::Result<()> {
-    stdio_connection_with_io(
-        state,
-        tokio::io::stdin(),
-        tokio::io::stdout(),
-        #[cfg(test)]
-        new_stdio_dispatch_count_for_test(),
-        #[cfg(test)]
-        None,
-    )
-    .await
+    stdio_connection_with_io(state, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
 /// Lifecycle owned by a local frontend, not a second execution policy.
@@ -2113,41 +2104,19 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    stdio_connection_with_io_policy(
-        state,
-        stdin_reader,
-        stdout_writer,
-        Some(control),
-        #[cfg(test)]
-        new_stdio_dispatch_count_for_test(),
-        #[cfg(test)]
-        None,
-    )
-    .await
+    stdio_connection_with_io_policy(state, stdin_reader, stdout_writer, Some(control)).await
 }
 
 pub(crate) async fn stdio_connection_with_io<R, W>(
     state: Arc<AppState>,
     stdin_reader: R,
     stdout_writer: W,
-    #[cfg(test)] dispatch_count: StdioDispatchCountForTest,
-    #[cfg(test)] writer_exit: Option<StdioWriterExitNotifyForTest>,
 ) -> eyre::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    stdio_connection_with_io_policy(
-        state,
-        stdin_reader,
-        stdout_writer,
-        None,
-        #[cfg(test)]
-        dispatch_count,
-        #[cfg(test)]
-        writer_exit,
-    )
-    .await
+    stdio_connection_with_io_policy(state, stdin_reader, stdout_writer, None).await
 }
 
 pub(super) async fn stdio_connection_with_io_policy<R, W>(
@@ -2155,8 +2124,6 @@ pub(super) async fn stdio_connection_with_io_policy<R, W>(
     stdin_reader: R,
     stdout_writer: W,
     embedded: Option<EmbeddedStdioControl>,
-    #[cfg(test)] dispatch_count: StdioDispatchCountForTest,
-    #[cfg(test)] writer_exit: Option<StdioWriterExitNotifyForTest>,
 ) -> eyre::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -2176,10 +2143,6 @@ where
             // only once the loop has fully finished: `mark_failed` (which the
             // dispatch loop's `is_failed` checks read) has run by then, while
             // at the failing write itself it has not.
-            #[cfg(test)]
-            if let Some(writer_exit) = writer_exit {
-                writer_exit.notify_waiters();
-            }
         })
         .map_err(|error| eyre::eyre!("failed to spawn AppUI stdio writer: {error}"))?;
     let active_turns = state.server_runtime().active_turns.clone();
@@ -2287,8 +2250,6 @@ where
                     continue;
                 }
             };
-            #[cfg(test)]
-            record_stdio_dispatch_for_test(&dispatch_count);
             let id = request.id.clone();
             // stdio transport is never a session-ingress socket.
             if handle_client_hello_rpc(
@@ -2447,29 +2408,6 @@ where
         Err(error) => return Err(eyre::eyre!("AppUI stdio writer thread failed: {error}")),
     }
     dispatch_result
-}
-
-// Per-connection dispatch count: every stdio connection counts its own
-// requests, so tests running in parallel cannot observe each other's
-// traffic through a process-global counter (#2336).
-#[cfg(test)]
-pub(super) type StdioDispatchCountForTest = Arc<std::sync::atomic::AtomicUsize>;
-
-#[cfg(test)]
-pub(super) fn new_stdio_dispatch_count_for_test() -> StdioDispatchCountForTest {
-    Arc::new(std::sync::atomic::AtomicUsize::new(0))
-}
-
-// Writer-thread exit signal: fired only after the stdio writer loop has
-// finished, so a test waiting on it knows the failure latch is visible to
-// the connection loop. The failing write itself carries no such guarantee —
-// `mark_failed` runs after the writer helper's error returns.
-#[cfg(test)]
-pub(super) type StdioWriterExitNotifyForTest = Arc<tokio::sync::Notify>;
-
-#[cfg(test)]
-pub(super) fn record_stdio_dispatch_for_test(count: &StdioDispatchCountForTest) {
-    count.fetch_add(1, Ordering::SeqCst);
 }
 
 pub(super) enum StdioFrameRead {
