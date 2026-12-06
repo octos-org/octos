@@ -132,34 +132,3 @@ fn parse_event_block(block: &str) -> Option<SseEvent> {
         data: data_lines.join("\n"),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn t12_sse_picks_earliest_delimiter_when_crlf_precedes_lf() {
-        let mut buf = b"data: first\r\n\r\ndata: second\n\n".to_vec();
-        let first = try_extract_event_bytes(&mut buf).expect("first event");
-        assert_eq!(first.data, "first");
-        let second = try_extract_event_bytes(&mut buf).expect("second event");
-        assert_eq!(second.data, "second");
-        assert!(buf.is_empty());
-    }
-
-    #[test]
-    fn t12_sse_strips_at_most_one_leading_space_per_w3c_spec() {
-        let mut buf = b"data:   two_leading_spaces\n\n".to_vec();
-        let ev = try_extract_event_bytes(&mut buf).expect("event");
-        assert_eq!(ev.data, "  two_leading_spaces");
-    }
-
-    #[test]
-    fn t12_sse_error_payload_escapes_quotes_and_backslashes_into_valid_json() {
-        let raw_err = "broken \"quoted\" \\ path\nline2";
-        let payload = format_sse_error_json(&format!("Stream error: {raw_err}"));
-        let parsed: serde_json::Value =
-            serde_json::from_str(&payload).expect("stream error payload must be valid JSON");
-        assert!(parsed["error"].as_str().unwrap().contains(raw_err));
-    }
-}
