@@ -423,13 +423,19 @@ into SQLite and renamed to `episodes.redb.bak`. Tables:
 | embeddings | TEXT (episode_id) | BLOB (bincode Vec<f32>) | Vector embeddings |
 
 SQLite is opened with `journal_mode=WAL`, `synchronous=NORMAL` and a
-5-second `busy_timeout`; the write side serializes on a process-local
-mutex, so one writer per process with multi-process read/short-write
-coexistence under WAL. `EpisodeStore::open_or_degraded` keeps the
-gateway-beside-serve case alive: when the file is locked by the canonical
-owner, the second process falls back to an in-memory database — degraded
-mode is observable through `is_degraded()` (logging/metrics read it) and
-nothing it ingests is persisted. Compare the recall store below.
+5-second `busy_timeout`. WAL supports **concurrent readers and writers
+across `octos serve` and `octos gateway`** (store.rs `open_inner`):
+opening always succeeds on the persistent `episodes.db` and returns a live
+`db` handle — there is **no lock-contention fallback to memory** on this
+path and no writes are dropped. (`open_or_degraded`/`is_degraded()` remain
+for API compatibility but currently always report non-degraded here.)
+
+The recall store is the real contrast: `RecallStore` keeps its single-writer
+redb database `recall.redb`, and `RecallStore::open_or_degraded` **does**
+fall back to an in-memory store when another process holds the redb lock
+(`DatabaseAlreadyOpen` — e.g. `octos gateway` beside `octos serve`). In that
+mode searches cover only what this process ingests, nothing is persisted,
+and the HNSW graph is never dumped; `is_degraded()` reports it.
 
 ```rust
 pub struct Episode {
