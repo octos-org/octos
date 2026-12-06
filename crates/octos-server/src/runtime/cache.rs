@@ -185,10 +185,6 @@ impl CacheState {
         self.entries.len()
     }
 
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     fn get(&self, key: &CacheKey) -> Option<&CacheEntry> {
         self.entries.get(key)
     }
