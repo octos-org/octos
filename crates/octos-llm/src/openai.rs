@@ -285,8 +285,6 @@ fn tool_call_arguments_to_wire(arguments: &serde_json::Value) -> String {
 #[derive(Clone)]
 pub struct OpenAIProvider {
     output_probe: OutputProbe,
-    billing: Option<billing::Billing>,
-    connect_timeout_secs: u64,
     client: Client,
     /// Separate client for streaming requests, built without a total request
     /// timeout so a healthy long generation is never cut off mid-stream. See
@@ -329,8 +327,6 @@ impl OpenAIProvider {
         let hints = ModelHints::detect(&model);
         Self {
             output_probe: Default::default(),
-            billing: None,
-            connect_timeout_secs: crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
             client: crate::provider::build_http_client(
                 crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
                 crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
@@ -441,10 +437,6 @@ impl OpenAIProvider {
     /// it never takes a total timeout, so a long streamed generation is not
     /// capped regardless of this value.
     pub fn with_http_timeout(mut self, timeout_secs: u64, connect_timeout_secs: u64) -> Self {
-        self.connect_timeout_secs = connect_timeout_secs;
-        if let Some(billing) = &mut self.billing {
-            billing.set_connect_timeout(connect_timeout_secs);
-        }
         self.client = crate::provider::build_http_client(timeout_secs, connect_timeout_secs);
         self.stream_client = crate::provider::build_streaming_http_client(connect_timeout_secs);
         self
