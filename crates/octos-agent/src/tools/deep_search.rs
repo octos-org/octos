@@ -371,16 +371,26 @@ impl Tool for DeepSearchTool {
                     // otherwise a failed (or all-failed) crawl hands the agent
                     // an index that silently omits the source, with no path
                     // or reason to inspect.
-                    let err_content = format!("---\nurl: {url}\nerror: {e}\n---\n");
+                    let display = {
+                        use octos_research::ReadFailure::{Robots, RobotsUnreachable};
+                        if matches!(e.reason, Robots | RobotsUnreachable) {
+                            format!("skipped: {e} (robots.txt)")
+                        } else {
+                            e.to_string()
+                        }
+                    };
+                    let err_content = format!("---\nurl: {url}\nerror: {display}\n---\n");
                     write_research_artifact(&filepath, &err_content, "fetch error artifact")
                         .await?;
-                    failed_files.push(format!("  - {} ({url}): {e}", filepath.display()));
+                    failed_files.push(format!("  - {} ({url}): {display}", filepath.display()));
                     output.push_str(&format!("## Source [{}]: {url} — FETCH FAILED\n", i + 1));
                     output.push_str(&format!(
-                        "_Error: {e}. Saved error artifact: {}_\n\n---\n\n",
+                        "_Error: {display}. Saved error artifact: {}_\n\n---\n\n",
                         filepath.display()
                     ));
-                    skipped.push(skip(url, &e.to_string()));
+                    // Same skipped-row shape as the app skill: structured
+                    // reason and the redirect's final_url survive.
+                    skipped.push(octos_research::SkippedUrl::read_failed(url, e));
                 }
             }
         }
@@ -554,15 +564,8 @@ async fn read_page(
     reader: &octos_research::reader::Reader,
     url: &str,
     max_chars: usize,
-) -> Result<PageRead> {
-    let page = reader.read(url).await.map_err(|err| {
-        use octos_research::ReadFailure::{Robots, RobotsUnreachable};
-        if matches!(err.reason, Robots | RobotsUnreachable) {
-            eyre::eyre!("skipped: {err} (robots.txt)")
-        } else {
-            eyre::eyre!("{err}")
-        }
-    })?;
+) -> Result<PageRead, octos_research::ReadError> {
+    let page = reader.read(url).await?;
     // Characters, not bytes: a byte cap gives CJK pages a third of the room.
     let content = octos_research::text::truncate_chars(&page.text, max_chars, "\n... (truncated)");
     Ok(PageRead {
