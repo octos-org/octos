@@ -3,6 +3,8 @@
 use super::*;
 #[path = "approval_rules.rs"]
 pub(super) mod approval_rules;
+#[path = "session_worktree.rs"]
+pub(super) mod session_worktree;
 #[path = "workspace_diff.rs"]
 pub(super) mod workspace_diff;
 
@@ -619,6 +621,9 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         }
         workspace_diff::METHOD => {
             workspace_diff::dispatch(ws, state, connection_profile_id, request).await
+        }
+        method if session_worktree::is_method(method) => {
+            session_worktree::dispatch(ws, state, connection_profile_id, request).await
         }
         method if octos_ui_protocol::im_group_bindings::METHODS.contains(&method) => {
             group_bindings::dispatch(ws, state, ledger, connection_profile_id, request).await
@@ -1596,6 +1601,7 @@ pub(super) fn string_session_with_optional_topic(
 /// back to this one function.
 pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
     if approval_rules::is_method(method)
+        || session_worktree::is_method(method)
         || matches!(
             method,
             spend_rpc::GET | spend_rpc::SET | SAMPLE_PREPARE | workspace_diff::METHOD

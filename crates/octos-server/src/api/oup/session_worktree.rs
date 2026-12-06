@@ -1,0 +1,433 @@
+//! Optional per-session isolated Git worktree lifecycle (`UPCR-2026-R7B3E41C2`).
+
+use super::super::*;
+use crate::runtime::session_worktree::{WorktreeRecord, read_record, storage_dir, write_record};
+use octos_ui_protocol::ui_protocol::{UiProtocolCapabilities, WorkMode};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use uuid::Uuid;
+
+pub(in super::super) const FEATURE: &str = "session.worktree.v1";
+const METHODS: [&str; 4] = [
+    "session/worktree/create",
+    "session/worktree/status",
+    "session/worktree/handoff",
+    "session/worktree/cleanup",
+];
+
+pub(in super::super) fn is_method(m: &str) -> bool {
+    METHODS.contains(&m)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Params {
+    session_id: SessionKey,
+    session_ref: Option<String>,
+    branch: Option<String>,
+    mode: Option<String>,
+    commit_message: Option<String>,
+    cleanup: bool,
+    force: bool,
+    delete_branch: bool,
+}
+
+struct Target {
+    profile: String,
+    data_dir: PathBuf,
+    parent_root: PathBuf,
+    key: SessionKey,
+}
+
+impl Target {
+    fn dir(&self) -> PathBuf {
+        storage_dir(&self.data_dir, &self.parent_root, &self.key)
+    }
+    fn read(&self) -> Option<WorktreeRecord> {
+        read_record(&self.data_dir, &self.parent_root, &self.key)
+    }
+    fn save(&self, r: &WorktreeRecord) -> Result<(), RpcError> {
+        write_record(&self.data_dir, &self.parent_root, &self.key, r)
+            .map_err(|e| RpcError::internal_error(format!("save worktree metadata failed: {e}")))
+    }
+}
+
+fn err(code: i64, kind: &str, msg: impl Into<String>) -> RpcError {
+    RpcError::new(code, msg.into()).with_data(json!({ "kind": kind }))
+}
+
+fn eligible_root(
+    ws: &WsConnection,
+    st: &AppState,
+    op: &OpenedStore,
+    wm: Option<WorkMode>,
+) -> Option<PathBuf> {
+    if ws.is_external()
+        || ws.session_ingress
+        || !ws.server_owns_turns()
+        || wm == Some(WorkMode::Chat)
+    {
+        return None;
+    }
+    let root = dunce::canonicalize(&op.workspace.as_ref()?.root).ok()?;
+    (root.is_dir() && !path_overlaps_chat_folders(st, &root)).then_some(root)
+}
+
+pub(in super::super) fn advertise(
+    ws: &WsConnection,
+    st: &AppState,
+    op: &OpenedStore,
+    wm: Option<WorkMode>,
+    caps: &mut UiProtocolCapabilities,
+) {
+    if eligible_root(ws, st, op, wm).is_none() {
+        return;
+    }
+    if !caps.supported_features.iter().any(|f| f == FEATURE) {
+        caps.supported_features.push(FEATURE.to_owned());
+    }
+    for m in METHODS {
+        if !caps.supported_methods.iter().any(|x| x == m) {
+            caps.supported_methods.push(m.to_owned());
+        }
+    }
+}
+
+pub(in super::super) fn effective_git_root(
+    st: &AppState,
+    profile: &str,
+    parent: &Path,
+    key: &SessionKey,
+) -> PathBuf {
+    resolve_session_profile_runtime(st, Some(profile))
+        .and_then(|rt| {
+            crate::runtime::session_worktree::active_execution_root(&rt.data_dir, parent, key)
+        })
+        .unwrap_or_else(|| parent.to_path_buf())
+}
+
+pub(in super::super) async fn dispatch(
+    ws: &WsConnection,
+    st: &Arc<AppState>,
+    conn_profile: Option<&str>,
+    req: &RpcRequest<Value>,
+) -> Result<Value, RpcError> {
+    if ws.is_external() || ws.session_ingress || !ws.server_owns_turns() {
+        return Err(err(-32003, "permission_denied", "Worktree unavailable"));
+    }
+    let p: Params = serde_json::from_value(req.params.clone())
+        .map_err(|_| RpcError::invalid_params("Invalid worktree parameters"))?;
+    let op = ws
+        .resolve_open_store(st, conn_profile, &p.session_id, p.session_ref.as_deref())?
+        .ok_or_else(|| err(-32003, "workspace_unavailable", "Open workspace first"))?;
+    let parent_root = eligible_root(ws, st, &op, None)
+        .ok_or_else(|| err(-32003, "workspace_unavailable", "Worktree unavailable"))?;
+    let rt = resolve_session_profile_runtime(st, Some(&op.profile))
+        .ok_or_else(|| err(-32004, "profile_unavailable", "Profile unavailable"))?;
+    let t = Target {
+        profile: op.profile,
+        data_dir: rt.data_dir.clone(),
+        parent_root,
+        key: op.wire_id,
+    };
+    let m = req.method.as_str();
+    if matches!(m, "session/worktree/handoff" | "session/worktree/cleanup")
+        && active_turn_sessions(&st.server_runtime().active_turns)
+            .await
+            .contains(&t.key)
+    {
+        return Err(err(-32004, "turn_in_progress", "Wait for turn to finish"));
+    }
+    let inv = matches!(m, "session/worktree/create" | "session/worktree/cleanup")
+        || (m == "session/worktree/handoff" && p.cleanup);
+    let (prof, key, mo) = (t.profile.clone(), t.key.clone(), req.method.clone());
+    let res = tokio::task::spawn_blocking(move || match mo.as_str() {
+        "session/worktree/create" => create_wt(&t, p.branch),
+        "session/worktree/status" => {
+            Ok(json!({ "status": "ok", "worktree": t.read().as_ref().map(info_json) }))
+        }
+        "session/worktree/handoff" => handoff_wt(
+            &t,
+            p.mode.as_deref().unwrap_or(""),
+            p.commit_message,
+            p.cleanup,
+        ),
+        "session/worktree/cleanup" => cleanup_wt(&t, p.force, p.delete_branch),
+        _ => Err(RpcError::method_not_found(mo)),
+    })
+    .await
+    .map_err(|e| RpcError::internal_error(format!("worktree task failed: {e}")))??;
+    if inv {
+        st.session_cache.invalidate(&prof, &key).await;
+    }
+    Ok(res)
+}
+
+fn git_cmd(dir: &Path, ro: bool) -> Command {
+    let mut cmd = Command::new("git");
+    if ro {
+        cmd.arg("--no-optional-locks")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    cmd.arg("-C")
+        .arg(dunce::simplified(dir))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn git_out(dir: &Path, ro: bool, args: &[&str]) -> Result<Output, RpcError> {
+    git_cmd(dir, ro).args(args).output().map_err(|e| {
+        let m = if e.kind() == ErrorKind::NotFound {
+            "git not installed".into()
+        } else {
+            format!("git failed: {e}")
+        };
+        err(-32004, "git_unavailable", m)
+    })
+}
+
+fn git_text(dir: &Path, args: &[&str]) -> Option<String> {
+    let o = git_cmd(dir, true).args(args).output().ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn git_with_author(dir: &Path, args: &[&str]) -> Result<Output, RpcError> {
+    let mut cmd = git_cmd(dir, false);
+    for (k, v) in [("user.name", "Octos"), ("user.email", "octos@local")] {
+        if git_text(dir, &["config", "--get", k]).is_none() {
+            cmd.args(["-c", &format!("{k}={v}")]);
+        }
+    }
+    cmd.args(args)
+        .output()
+        .map_err(|e| err(-32004, "git_unavailable", format!("git failed: {e}")))
+}
+
+fn validate_branch(raw: &str) -> Result<String, RpcError> {
+    let b = raw.trim();
+    let ok = !b.is_empty()
+        && b.len() <= 120
+        && !b.starts_with(['-', '/', '.'])
+        && !b.ends_with(['/', '.'])
+        && !b.ends_with(".lock")
+        && !b.contains("..")
+        && !b.contains("//")
+        && b.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'/'));
+    ok.then(|| b.to_owned())
+        .ok_or_else(|| err(-32602, "invalid_branch", "Invalid Git branch name"))
+}
+
+fn counts(wt: &Path, base: &str) -> (u32, u32, u32, u32) {
+    let ahead = git_text(wt, &["rev-list", "--count", &format!("{base}..HEAD")])
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let (mut s, mut u, mut q) = (0u32, 0u32, 0u32);
+    let args = [
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+    ];
+    if let Ok(o) = git_cmd(wt, true).args(args).output()
+        && o.status.success()
+    {
+        let mut it = o.stdout.split(|b| *b == 0);
+        while let Some(e) = it.next() {
+            if e.len() < 3 {
+                continue;
+            }
+            let (x, y) = (e[0] as char, e[1] as char);
+            if matches!(x, 'R' | 'C') {
+                let _ = it.next();
+            }
+            if (x, y) == ('?', '?') {
+                q += 1;
+            } else {
+                s += u32::from(!matches!(x, ' ' | '?'));
+                u += u32::from(!matches!(y, ' ' | '?'));
+            }
+        }
+    }
+    (ahead, s, u, q)
+}
+
+fn info_json(r: &WorktreeRecord) -> Value {
+    let active = r.is_active();
+    let (ahead, s, u, q) = if active {
+        counts(&r.worktree_path, &r.base_commit)
+    } else {
+        (0, 0, 0, 0)
+    };
+    json!({
+        "active": active, "state": if active { r.state.as_str() } else { "cleaned" },
+        "branch": r.branch, "base_branch": r.base_branch, "base_commit": r.base_commit,
+        "parent_root": r.parent_root.to_string_lossy(), "worktree_path": r.worktree_path.to_string_lossy(),
+        "ahead_commits": ahead, "staged_count": s, "unstaged_count": u, "untracked_count": q,
+        "dirty": s > 0 || u > 0 || q > 0, "handed_back_mode": r.handed_back_mode,
+        "last_handoff_commit": r.last_handoff_commit,
+    })
+}
+
+fn create_wt(t: &Target, branch_opt: Option<String>) -> Result<Value, RpcError> {
+    if let Some(ex) = t.read().filter(WorktreeRecord::is_active) {
+        return Ok(json!({ "status": "ok", "worktree": info_json(&ex) }));
+    }
+    let top = git_out(&t.parent_root, true, &["rev-parse", "--show-toplevel"])?;
+    if !top.status.success() {
+        return Err(err(-32004, "not_git_repository", "Not a Git repository"));
+    }
+    let parent_repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let base_commit =
+        git_text(&parent_repo_root, &["rev-parse", "--verify", "HEAD"]).ok_or_else(|| {
+            err(
+                -32004,
+                "empty_git_repository",
+                "Create an initial commit first",
+            )
+        })?;
+    let base_branch = git_text(&parent_repo_root, &["symbolic-ref", "--short", "HEAD"]);
+    let subdir_prefix =
+        git_text(&t.parent_root, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+    let branch = match branch_opt {
+        Some(raw) => validate_branch(&raw)?,
+        None => format!("octos/wt-{}", &Uuid::new_v4().simple().to_string()[..8]),
+    };
+    let dir = t.dir();
+    if dir.join("wt").exists() {
+        crate::peers::remove_peer_worktree(&parent_repo_root, &dir);
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| RpcError::internal_error(format!("mkdir failed: {e}")))?;
+    let wt_path = dir.join("wt");
+    if let Err(d) = crate::peers::create_isolated_git_checkout(&parent_repo_root, &wt_path, &branch)
+    {
+        crate::peers::remove_peer_worktree(&parent_repo_root, &dir);
+        return Err(err(-32004, "worktree_create_failed", d));
+    }
+    let rec = WorktreeRecord {
+        session_id: t.key.0.clone(),
+        parent_root: t.parent_root.clone(),
+        parent_repo_root,
+        subdir_prefix,
+        worktree_path: wt_path,
+        branch,
+        base_branch,
+        base_commit,
+        state: "active".to_owned(),
+        created_at_ms: chrono::Utc::now().timestamp_millis(),
+        ..Default::default()
+    };
+    t.save(&rec)?;
+    Ok(json!({ "status": "ok", "worktree": info_json(&rec) }))
+}
+
+fn handoff_wt(
+    t: &Target,
+    mode: &str,
+    commit_msg: Option<String>,
+    cleanup: bool,
+) -> Result<Value, RpcError> {
+    if !matches!(mode, "merge" | "keep_branch") {
+        return Err(RpcError::invalid_params(
+            "mode must be 'merge' or 'keep_branch'",
+        ));
+    }
+    let mut rec = t
+        .read()
+        .filter(WorktreeRecord::is_active)
+        .ok_or_else(|| err(-32004, "worktree_not_found", "No active worktree"))?;
+    let (_, s, u, q) = counts(&rec.worktree_path, &rec.base_commit);
+    if s > 0 || u > 0 || q > 0 {
+        let msg = commit_msg
+            .as_deref()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Octos worktree handoff ({})", rec.branch));
+        for out in [
+            git_out(&rec.worktree_path, false, &["add", "-A"])?,
+            git_with_author(&rec.worktree_path, &["commit", "-m", &msg])?,
+        ] {
+            if !out.status.success() {
+                return Err(err(
+                    -32004,
+                    "handoff_failed",
+                    String::from_utf8_lossy(&out.stderr).trim(),
+                ));
+            }
+        }
+    }
+    let head = git_text(&rec.worktree_path, &["rev-parse", "HEAD"]);
+    crate::peers::fetch_isolated_branch(&rec.parent_repo_root, &rec.worktree_path, &rec.branch)
+        .map_err(|d| err(-32004, "handoff_failed", format!("fetch failed: {d}")))?;
+    let mut merged = false;
+    if mode == "merge" {
+        let st = git_out(&rec.parent_repo_root, true, &["status", "--porcelain"])?;
+        let preserve = |kind: &str, why: &str, r: &mut WorktreeRecord| {
+            r.handed_back_mode = Some("keep_branch".to_owned());
+            r.last_handoff_commit = head.clone();
+            let _ = t.save(r);
+            RpcError::new(-32004, format!("{why}; branch '{}' preserved", r.branch))
+                .with_data(json!({ "kind": kind, "branch": r.branch, "commit": head }))
+        };
+        if !st.status.success() || !st.stdout.is_empty() {
+            return Err(preserve("parent_dirty", "Parent workspace dirty", &mut rec));
+        }
+        let m = git_with_author(&rec.parent_repo_root, &["merge", "--no-edit", &rec.branch])?;
+        if !m.status.success() {
+            let _ = git_cmd(&rec.parent_repo_root, false)
+                .args(["merge", "--abort"])
+                .output();
+            return Err(preserve("merge_conflict", "Merge conflicted", &mut rec));
+        }
+        merged = true;
+    }
+    rec.handed_back_mode = Some(mode.to_owned());
+    rec.last_handoff_commit = head.clone();
+    rec.state = if cleanup {
+        crate::peers::remove_peer_worktree(&rec.parent_repo_root, &t.dir());
+        "cleaned".to_owned()
+    } else {
+        "handed_back".to_owned()
+    };
+    t.save(&rec)?;
+    Ok(
+        json!({ "status": "ok", "mode": mode, "branch": rec.branch, "commit": head, "merged": merged, "cleaned": cleanup, "worktree": info_json(&rec) }),
+    )
+}
+
+fn cleanup_wt(t: &Target, force: bool, delete_branch: bool) -> Result<Value, RpcError> {
+    let mut rec = t
+        .read()
+        .ok_or_else(|| err(-32004, "worktree_not_found", "No worktree found"))?;
+    if rec.is_active() && !force {
+        let (ahead, s, u, q) = counts(&rec.worktree_path, &rec.base_commit);
+        let head = git_text(&rec.worktree_path, &["rev-parse", "HEAD"]);
+        if s > 0 || u > 0 || q > 0 || (ahead > 0 && rec.last_handoff_commit != head) {
+            return Err(RpcError::new(
+                -32004,
+                "Worktree has uncommitted or un-handed-back changes",
+            )
+            .with_data(json!({ "kind": "worktree_dirty", "branch": rec.branch })));
+        }
+    }
+    crate::peers::remove_peer_worktree(&rec.parent_repo_root, &t.dir());
+    let deleted = delete_branch
+        && git_cmd(&rec.parent_repo_root, false)
+            .args(["branch", "-D", &rec.branch])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    rec.state = "cleaned".to_owned();
+    t.save(&rec)?;
+    Ok(
+        json!({ "status": "ok", "cleaned": true, "branch_deleted": deleted, "worktree": info_json(&rec) }),
+    )
+}

@@ -107,6 +107,7 @@ pub(in super::super) async fn dispatch(
             "Workspace Git diff is unavailable for this session",
         )
     })?;
+    let root = session_worktree::effective_git_root(state, &opened.profile, &root, &opened.wire_id);
     let session_id = params.session_id;
     tokio::task::spawn_blocking(move || read_workspace_git_diff(session_id, &root))
         .await
