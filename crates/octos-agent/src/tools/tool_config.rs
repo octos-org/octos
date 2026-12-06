@@ -169,6 +169,37 @@ static BROWSER_FIELDS: [ConfigField; 2] = [
 // ToolConfigStore
 // ---------------------------------------------------------------------------
 
+/// Look up `tool.key` for the `/config` slash commands; `Err` is the reply.
+fn command_field(tool: &str, key: &str) -> std::result::Result<&'static ConfigField, String> {
+    let fields = configurable_fields(tool).ok_or_else(|| {
+        format!(
+            "Unknown tool '{tool}'. Configurable tools: {}",
+            CONFIGURABLE_TOOLS.join(", ")
+        )
+    })?;
+    fields.iter().find(|f| f.key == key).ok_or_else(|| {
+        let valid: Vec<&str> = fields.iter().map(|f| f.key).collect();
+        format!("Unknown key '{key}' for {tool}. Valid keys: {}", valid.join(", "))
+    })
+}
+
+/// Look up `tool.key` for the `configure_tool` tool; `Err` is the failure text.
+fn action_field(tool: &str, key: &str) -> std::result::Result<&'static ConfigField, String> {
+    let fields = configurable_fields(tool).ok_or_else(|| {
+        format!(
+            "Tool '{tool}' has no configurable fields. Configurable tools: {}",
+            CONFIGURABLE_TOOLS.join(", ")
+        )
+    })?;
+    fields.iter().find(|f| f.key == key).ok_or_else(|| {
+        let valid_keys: Vec<&str> = fields.iter().map(|f| f.key).collect();
+        format!(
+            "Unknown key '{key}' for tool '{tool}'. Valid keys: {}",
+            valid_keys.join(", ")
+        )
+    })
+}
+
 /// Persistent per-tool configuration store backed by JSON file.
 pub struct ToolConfigStore {
     path: PathBuf,
@@ -435,28 +466,9 @@ impl ToolConfigStore {
     }
 
     async fn cmd_set(&self, tool: &str, key: &str, raw_value: &str) -> String {
-        let fields = match configurable_fields(tool) {
-            Some(f) => f,
-            None => {
-                return format!(
-                    "Unknown tool '{}'. Configurable tools: {}",
-                    tool,
-                    CONFIGURABLE_TOOLS.join(", ")
-                );
-            }
-        };
-
-        let field = match fields.iter().find(|f| f.key == key) {
-            Some(f) => f,
-            None => {
-                let valid: Vec<&str> = fields.iter().map(|f| f.key).collect();
-                return format!(
-                    "Unknown key '{}' for {}. Valid keys: {}",
-                    key,
-                    tool,
-                    valid.join(", ")
-                );
-            }
+        let field = match command_field(tool, key) {
+            Ok(f) => f,
+            Err(msg) => return msg,
         };
 
         // Parse raw_value according to the field type
@@ -490,28 +502,9 @@ impl ToolConfigStore {
     }
 
     async fn cmd_reset(&self, tool: &str, key: &str) -> String {
-        let fields = match configurable_fields(tool) {
-            Some(f) => f,
-            None => {
-                return format!(
-                    "Unknown tool '{}'. Configurable tools: {}",
-                    tool,
-                    CONFIGURABLE_TOOLS.join(", ")
-                );
-            }
-        };
-
-        let field = match fields.iter().find(|f| f.key == key) {
-            Some(f) => f,
-            None => {
-                let valid: Vec<&str> = fields.iter().map(|f| f.key).collect();
-                return format!(
-                    "Unknown key '{}' for {}. Valid keys: {}",
-                    key,
-                    tool,
-                    valid.join(", ")
-                );
-            }
+        let field = match command_field(tool, key) {
+            Ok(f) => f,
+            Err(msg) => return msg,
         };
 
         if let Err(e) = self.remove(tool, key).await {
@@ -752,28 +745,9 @@ impl ConfigureToolTool {
             }
         };
 
-        let fields = match configurable_fields(tool) {
-            Some(f) => f,
-            None => {
-                return Ok(ToolResult::fail(format!(
-                    "Tool '{}' has no configurable fields. Configurable tools: {}",
-                    tool,
-                    CONFIGURABLE_TOOLS.join(", ")
-                )));
-            }
-        };
-
-        let field = match fields.iter().find(|f| f.key == key) {
-            Some(f) => f,
-            None => {
-                let valid_keys: Vec<&str> = fields.iter().map(|f| f.key).collect();
-                return Ok(ToolResult::fail(format!(
-                    "Unknown key '{}' for tool '{}'. Valid keys: {}",
-                    key,
-                    tool,
-                    valid_keys.join(", ")
-                )));
-            }
+        let field = match action_field(tool, key) {
+            Ok(f) => f,
+            Err(msg) => return Ok(ToolResult::fail(msg)),
         };
 
         if let Err(msg) = field.value_type.validate(value) {
@@ -818,28 +792,9 @@ impl ConfigureToolTool {
             }
         };
 
-        let fields = match configurable_fields(tool) {
-            Some(f) => f,
-            None => {
-                return Ok(ToolResult::fail(format!(
-                    "Tool '{}' has no configurable fields. Configurable tools: {}",
-                    tool,
-                    CONFIGURABLE_TOOLS.join(", ")
-                )));
-            }
-        };
-
-        let field = match fields.iter().find(|f| f.key == key) {
-            Some(f) => f,
-            None => {
-                let valid_keys: Vec<&str> = fields.iter().map(|f| f.key).collect();
-                return Ok(ToolResult::fail(format!(
-                    "Unknown key '{}' for tool '{}'. Valid keys: {}",
-                    key,
-                    tool,
-                    valid_keys.join(", ")
-                )));
-            }
+        let field = match action_field(tool, key) {
+            Ok(f) => f,
+            Err(msg) => return Ok(ToolResult::fail(msg)),
         };
 
         self.store.remove(tool, key).await?;

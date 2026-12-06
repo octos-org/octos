@@ -435,6 +435,23 @@ impl PluginTool {
     /// structured error event to the harness event sink (if one is wired
     /// via `ToolContext`). Keeps plugin error paths consistent with the
     /// in-process error boundary in `execution.rs`.
+    /// Classify, emit and return the timeout error for a killed plugin;
+    /// `phase` is appended to the message (e.g. " writing to stdin").
+    fn plugin_timeout_error(&self, ctx: Option<&ToolContext>, phase: &str) -> eyre::Report {
+        let timeout_secs = self.timeout.as_secs();
+        let message = format!(
+            "plugin '{}' tool '{}' timed out after {timeout_secs}s{phase}",
+            self.plugin_name, self.tool_def.name
+        );
+        let classified = HarnessError::PluginTimeout {
+            plugin_name: self.plugin_name.clone(),
+            timeout_secs,
+            message: message.clone(),
+        };
+        self.emit_plugin_error(ctx, &classified);
+        eyre::eyre!(message)
+    }
+
     fn emit_plugin_error(&self, ctx: Option<&ToolContext>, classified: &HarnessError) {
         classified.record_metric();
         let Some(sink) = ctx.and_then(|c| c.harness_event_sink.as_deref()) else {
@@ -2146,6 +2163,30 @@ impl Drop for ProcessGroupKillGuard {
     }
 }
 
+/// SIGKILL a timed-out plugin's whole process group (it was spawned with
+/// `process_group(0)`, so `kill -9 -<pid>` reaps the leader AND any
+/// grandchildren) plus the leader itself; on Windows `taskkill /T` the tree.
+fn kill_plugin_process_tree(child_pid: u32) {
+    if child_pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(sigkill_process_group_args(child_pid))
+            .status();
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &child_pid.to_string()])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child_pid.to_string()])
+            .status();
+    }
+}
+
 /// `kill(1)` arguments that SIGKILL the process group `pgid`.
 ///
 /// The `--` is load-bearing. procps-ng `kill` (4.0.x, e.g. Ubuntu 24.04) does
@@ -2684,35 +2725,10 @@ impl Tool for PluginTool {
                     // the error path symmetric. We disarm the guard afterward
                     // since the group is already reaped.
                     let _ = child.kill().await;
-                    #[cfg(unix)]
-                    if child_pid > 0 {
-                        let _ = std::process::Command::new("kill")
-                            .args(sigkill_process_group_args(child_pid))
-                            .status();
-                        let _ = std::process::Command::new("kill")
-                            .args(["-9", &child_pid.to_string()])
-                            .status();
-                    }
+                    kill_plugin_process_tree(child_pid);
                     #[cfg(unix)]
                     group_kill_guard.disarm();
-                    #[cfg(windows)]
-                    if child_pid > 0 {
-                        let _ = std::process::Command::new("taskkill")
-                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
-                            .status();
-                    }
-                    let timeout_secs = self.timeout.as_secs();
-                    let message = format!(
-                        "plugin '{}' tool '{}' timed out after {timeout_secs}s writing to stdin",
-                        self.plugin_name, self.tool_def.name
-                    );
-                    let classified = HarnessError::PluginTimeout {
-                        plugin_name: self.plugin_name.clone(),
-                        timeout_secs,
-                        message: message.clone(),
-                    };
-                    self.emit_plugin_error(ctx.as_ref(), &classified);
-                    return Err(eyre::eyre!(message));
+                    return Err(self.plugin_timeout_error(ctx.as_ref(), " writing to stdin"));
                 }
             }
             // Drop stdin to signal EOF
@@ -2829,35 +2845,10 @@ impl Tool for PluginTool {
                     // the leader. We disarm the drop guard afterward since the
                     // group is already reaped.
                     let _ = child.kill().await;
-                    #[cfg(unix)]
-                    if child_pid > 0 {
-                        let _ = std::process::Command::new("kill")
-                            .args(sigkill_process_group_args(child_pid))
-                            .status();
-                        let _ = std::process::Command::new("kill")
-                            .args(["-9", &child_pid.to_string()])
-                            .status();
-                    }
+                    kill_plugin_process_tree(child_pid);
                     #[cfg(unix)]
                     group_kill_guard.disarm();
-                    #[cfg(windows)]
-                    if child_pid > 0 {
-                        let _ = std::process::Command::new("taskkill")
-                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
-                            .status();
-                    }
-                    let timeout_secs = self.timeout.as_secs();
-                    let message = format!(
-                        "plugin '{}' tool '{}' timed out after {timeout_secs}s",
-                        self.plugin_name, self.tool_def.name
-                    );
-                    let classified = HarnessError::PluginTimeout {
-                        plugin_name: self.plugin_name.clone(),
-                        timeout_secs,
-                        message: message.clone(),
-                    };
-                    self.emit_plugin_error(ctx.as_ref(), &classified);
-                    return Err(eyre::eyre!(message));
+                    return Err(self.plugin_timeout_error(ctx.as_ref(), ""));
                 }
             };
 

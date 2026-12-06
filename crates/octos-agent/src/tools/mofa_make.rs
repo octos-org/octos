@@ -147,6 +147,21 @@ pub struct MofaMakeTool {
     registry: Mutex<Option<Weak<ToolRegistry>>>,
 }
 
+/// Insert (or replace, keyed on `content_type`) a catalog entry, keeping
+/// insertion order for new content types.
+fn upsert_entry(catalog: &Mutex<CatalogInner>, entry: MakeTypeEntry) {
+    let mut catalog = catalog.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = catalog
+        .entries
+        .iter_mut()
+        .find(|e| e.content_type == entry.content_type)
+    {
+        *existing = entry;
+    } else {
+        catalog.entries.push(entry);
+    }
+}
+
 impl Default for MofaMakeTool {
     fn default() -> Self {
         Self::new()
@@ -177,16 +192,7 @@ impl MofaMakeTool {
     /// by re-registering the same content_type with a different
     /// `target_tool`.
     pub fn register_or_replace(&self, entry: MakeTypeEntry) {
-        let mut catalog = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = catalog
-            .entries
-            .iter_mut()
-            .find(|e| e.content_type == entry.content_type)
-        {
-            *existing = entry;
-        } else {
-            catalog.entries.push(entry);
-        }
+        upsert_entry(&self.catalog, entry);
     }
 
     /// Snapshot the catalog — used by tests and by the describe tool.
@@ -434,16 +440,7 @@ impl MofaDescribeContentTypeTool {
     }
 
     pub fn register_or_replace(&self, entry: MakeTypeEntry) {
-        let mut catalog = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = catalog
-            .entries
-            .iter_mut()
-            .find(|e| e.content_type == entry.content_type)
-        {
-            *existing = entry;
-        } else {
-            catalog.entries.push(entry);
-        }
+        upsert_entry(&self.catalog, entry);
     }
 
     /// Snapshot the catalog. Mirrors [`MofaMakeTool::entries`].
