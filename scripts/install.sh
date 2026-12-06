@@ -851,16 +851,15 @@ detect_installed_port() {
 }
 
 # Verify the downloaded bundle against the `.sha256` sidecar that
-# bundle-release.sh publishes next to it (#2514). A mismatch aborts the
-# install; a missing or unparseable sidecar (releases older than rc.12,
-# air-gapped mirrors, mirrors that answer 200 with an error page) only
-# warns — there is nothing published we could verify against.
+# bundle-release.sh publishes next to every asset since rc.12 (#2514). A
+# mismatch, a MISSING sidecar, or an unparseable one all abort the install
+# — a release without a sidecar is an anomaly, not something to install
+# unverified (#3495).
 # Uses globals: INSTALL_TMP, TARBALL
 verify_bundle_checksum() {
     local sidecar="${INSTALL_TMP}/${TARBALL}.sha256"
     if [ ! -f "$sidecar" ]; then
-        warn "no ${TARBALL}.sha256 sidecar found — skipping checksum verification"
-        return 0
+        err "no ${TARBALL}.sha256 sidecar found — refusing to install an unverified bundle"
     fi
     # The sidecar must parse as a sha256sum line ("<64-hex>  <filename>").
     # Strip CR first — GNU sha256sum -c tolerates a CRLF sidecar, macOS
@@ -870,9 +869,7 @@ verify_bundle_checksum() {
     if grep -Eq '^[0-9a-fA-F]{64}[[:blank:]]+' "${sidecar}.norm"; then
         mv "${sidecar}.norm" "$sidecar"
     else
-        warn "malformed ${TARBALL}.sha256 sidecar — skipping checksum verification"
-        rm -f "${sidecar}.norm"
-        return 0
+        err "malformed ${TARBALL}.sha256 sidecar — refusing to install an unverified bundle"
     fi
     local verified=false
     if command -v sha256sum >/dev/null 2>&1; then
