@@ -5719,14 +5719,21 @@ pub(super) async fn raw_profile_sub_providers_upsert(
         .map_err(|err| RpcError::internal_error(format!("failed to read profile: {err}")))?
         .unwrap_or_else(|| default_profile(&profile_id));
 
-    // The pasted key is stored under its `api_key_env` in the profile's env_vars.
-    // NOTE: this is the SAME secret-at-rest model as the profile's primary/
-    // fallback provider keys (env_vars in the 0600 profile JSON); JSON credentials
-    // (e.g. a Vertex service-account) are relocated to the OS keychain below,
-    // ordinary API keys are not. Keychaining every key would be a whole-profile
-    // secret-model change (shared with the profile/llm path), not lane-scoped.
+    // Issue #3494: the pasted key is persisted ONLY as a scoped keychain
+    // marker — never the raw value in the 0600 profile JSON. Masked/no-op
+    // pasted values keep the existing secret; there is no plaintext
+    // fallback (unsupported host / failed store write = typed error and
+    // the profile is untouched).
+    let mut pending_secret_restore: Option<(String, Option<String>)> = None;
     if let (Some(env), Some(secret)) = (api_key_env.as_ref(), pasted_secret) {
-        profile.config.env_vars.insert(env.clone(), secret);
+        let (stored, prior) =
+            persist_pasted_key_as_marker(&mut profile.config.env_vars, env, &secret, &profile_id)?;
+        if stored {
+            pending_secret_restore = Some((
+                crate::auth::keychain::scoped_account(env, &profile_id),
+                prior,
+            ));
+        }
     }
 
     if let Some(existing) = profile
@@ -5743,9 +5750,14 @@ pub(super) async fn raw_profile_sub_providers_upsert(
     crate::api::admin::relocate_keychain_backed_secrets(&mut profile.config.env_vars, &profile_id)
         .map_err(|(_, msg)| RpcError::invalid_params(msg))?;
     profile.updated_at = Utc::now();
-    store
-        .save_with_merge(&mut profile)
-        .map_err(|err| RpcError::internal_error(format!("failed to save profile: {err}")))?;
+    if let Err(err) = store.save_with_merge(&mut profile) {
+        if let Some((account, prior)) = pending_secret_restore.as_ref() {
+            restore_scoped_secret(account, prior.as_deref());
+        }
+        return Err(RpcError::internal_error(format!(
+            "failed to save profile: {err}"
+        )));
+    }
     // A LIVE runtime is NOT rebuilt here — the isolated research router is built
     // at ProfileRuntime bootstrap, so a pinned solo profile needs a restart to
     // pick up the change. The result carries `restart_required` so the client
