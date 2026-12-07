@@ -4477,20 +4477,24 @@ fn new_pending_tenant(
     }
 }
 
-/// Tenants owned by `user_id`, also matching legacy tenants keyed by the
-/// user's email.
-fn tenants_owned_by(
-    state: &AppState,
-    store: &crate::tenant::TenantStore,
-    user_id: &str,
-) -> Result<Vec<crate::tenant::TenantConfig>, (StatusCode, String)> {
-    let user_email = state
+/// The email on `user_id`'s account, or empty if unknown.
+fn user_email(state: &AppState, user_id: &str) -> String {
+    state
         .user_store
         .as_ref()
         .and_then(|us| us.get(user_id).ok().flatten())
         .map(|u| u.email)
-        .unwrap_or_default();
-    let owner_ids: Vec<&str> = [user_id, user_email.as_str()]
+        .unwrap_or_default()
+}
+
+/// Tenants owned by `user_id`, also matching legacy tenants keyed by the
+/// user's email.
+fn tenants_owned_by(
+    store: &crate::tenant::TenantStore,
+    user_id: &str,
+    user_email: &str,
+) -> Result<Vec<crate::tenant::TenantConfig>, (StatusCode, String)> {
+    let owner_ids: Vec<&str> = [user_id, user_email]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
@@ -4596,7 +4600,9 @@ pub async fn register_tenant(
     let store = state.tenants()?;
 
     // One tenant per user
-    let existing = tenants_owned_by(&state, store, &user_id)?;
+    // Resolve user's email for legacy tenant matching
+    let user_email = user_email(&state, &user_id);
+    let existing = tenants_owned_by(store, &user_id, &user_email)?;
     if !existing.is_empty() {
         return Err((
             StatusCode::CONFLICT,
@@ -4710,7 +4716,7 @@ pub async fn register_setup_script(
 
     let store = state.tenants()?;
 
-    let tenants = tenants_owned_by(&state, store, &user_id)?;
+    let tenants = tenants_owned_by(store, &user_id, &user_email(&state, &user_id))?;
 
     let tenant = tenants.into_iter().next().ok_or((
         StatusCode::NOT_FOUND,
