@@ -158,13 +158,19 @@ pub async fn handle_catalog_bootstrap(
         );
         return;
     }
-    let profile_ids = or_reply!(ws, id, catalog_profile_ids(
+    let profile_ids = match catalog_profile_ids(
         state,
         identity,
         connection_profile_id,
         routed_profile_id,
         params.profile_id.as_deref(),
-    ));
+    ) {
+        Ok(profiles) => profiles,
+        Err(error) => {
+            let _ = send_rpc_error(ws, Some(id), error);
+            return;
+        }
+    };
     let mut global = HashMap::new();
     for profile_id in &profile_ids {
         // The selected profile is an already-authorized server scope, not a
