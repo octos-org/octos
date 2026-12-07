@@ -317,7 +317,17 @@ impl Tool for BrowserTool {
         // Close action doesn't need a session
         if input.action == "close" {
             if let Some(browser) = &self.managed {
+                if browser.is_paused_for_human() {
+                    return Ok(failed_action(
+                        "Session browser is paused for owner handoff; wait for the owner to resume",
+                    ));
+                }
                 let _action = browser.action.lock().await;
+                if browser.is_paused_for_human() {
+                    return Ok(failed_action(
+                        "Session browser is paused for owner handoff; wait for the owner to resume",
+                    ));
+                }
                 browser.stop(None, None).await;
             } else if let Some(session) = self.session.lock().await.take() {
                 session.shutdown().await;
@@ -382,7 +392,17 @@ impl Tool for BrowserTool {
         // Wrap the entire session-holding section with a timeout to prevent
         // a stuck Chrome from blocking the agent indefinitely.
         if let Some(browser) = &self.managed {
+            if browser.is_paused_for_human() {
+                return Ok(failed_action(
+                    "Session browser is paused for owner handoff; wait for the owner to resume",
+                ));
+            }
             let _action = browser.action.lock().await;
+            if browser.is_paused_for_human() {
+                return Ok(failed_action(
+                    "Session browser is paused for owner handoff; wait for the owner to resume",
+                ));
+            }
             let run = async {
                 let page = browser.tool_page().await?;
                 let prior = browser
