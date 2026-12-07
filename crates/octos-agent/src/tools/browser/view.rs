@@ -155,7 +155,8 @@ pub fn paths_overlap(a: &Path, b: &Path) -> bool {
 
 pub fn display_origin(address: &str) -> Option<String> {
     let url = Url::parse(address).ok()?;
-    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+    (matches!(url.scheme(), "http" | "https") && url.origin().is_tuple())
+        .then(|| url.origin().ascii_serialization())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

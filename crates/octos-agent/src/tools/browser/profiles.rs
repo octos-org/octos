@@ -136,23 +136,36 @@ impl PersistentProfileStore {
         }
     }
 
+    pub fn can_use(&self, binding: &BrowserBinding, owner_subject: &str) -> bool {
+        if owner_subject.is_empty() || !self.is_isolated_from(binding) {
+            return false;
+        }
+        self.sweep_expired_and_tombstones();
+        let key = binding_key(binding);
+        let idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        match idx.entries.get(&key) {
+            Some(entry) if !entry.tombstoned && entry.expires_at > Utc::now() => {
+                entry.owner_subject == owner_subject
+            }
+            _ => true,
+        }
+    }
+
     pub fn lookup_active(
         &self,
         binding: &BrowserBinding,
-        owner_subject: Option<&str>,
+        owner_subject: &str,
     ) -> Option<PersistentProfilePaths> {
-        if !self.is_isolated_from(binding) {
+        if owner_subject.is_empty() || !self.is_isolated_from(binding) {
             return None;
         }
         self.sweep_expired_and_tombstones();
         let key = binding_key(binding);
         let idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let entry = idx.entries.get(&key)?;
-        if entry.tombstoned || entry.expires_at <= Utc::now() {
-            return None;
-        }
-        if let Some(owner) = owner_subject
-            && entry.owner_subject != owner
+        if entry.tombstoned
+            || entry.expires_at <= Utc::now()
+            || entry.owner_subject != owner_subject
         {
             return None;
         }
@@ -170,7 +183,7 @@ impl PersistentProfileStore {
         owner_subject: &str,
         ttl_days: u64,
     ) -> Result<PersistentProfilePaths, HandoffError> {
-        if !self.is_isolated_from(binding) {
+        if owner_subject.is_empty() || !self.is_isolated_from(binding) {
             return Err(HandoffError::RememberLoginUnavailable);
         }
         self.sweep_expired_and_tombstones();
@@ -179,7 +192,10 @@ impl PersistentProfileStore {
         let key = binding_key(binding);
         let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let profile_key = match idx.entries.get_mut(&key) {
-            Some(existing) if !existing.tombstoned && existing.owner_subject == owner_subject => {
+            Some(existing) if !existing.tombstoned && existing.expires_at > now => {
+                if existing.owner_subject != owner_subject {
+                    return Err(HandoffError::RememberLoginUnavailable);
+                }
                 existing.last_used_at = now;
                 existing.expires_at = expires_at;
                 existing.profile_key.clone()
@@ -222,25 +238,38 @@ impl PersistentProfileStore {
         })
     }
 
-    pub fn touch(&self, binding: &BrowserBinding, ttl_days: u64) {
+    pub fn touch(&self, binding: &BrowserBinding, owner_subject: &str, ttl_days: u64) -> bool {
+        if owner_subject.is_empty() {
+            return false;
+        }
         let key = binding_key(binding);
         let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Utc::now();
         if let Some(entry) = idx.entries.get_mut(&key)
             && !entry.tombstoned
+            && entry.expires_at > now
+            && entry.owner_subject == owner_subject
         {
-            let now = Utc::now();
             entry.last_used_at = now;
             entry.expires_at = now + ChronoDuration::days(ttl_days as i64);
             let _ = self.save_index(&idx);
+            return true;
         }
+        false
     }
 
-    pub fn forget(&self, binding: &BrowserBinding) -> bool {
+    pub fn forget(&self, binding: &BrowserBinding, owner_subject: &str) -> bool {
+        if owner_subject.is_empty() {
+            return false;
+        }
         let key = binding_key(binding);
         let mut idx = self.index.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = idx.entries.get_mut(&key) else {
             return false;
         };
+        if entry.owner_subject != owner_subject {
+            return false;
+        }
         entry.tombstoned = true;
         let dir = self.profile_dir(&entry.profile_key);
         let _ = self.save_index(&idx);

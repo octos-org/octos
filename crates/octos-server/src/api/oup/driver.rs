@@ -337,6 +337,7 @@ pub(crate) async fn ws_handler_for_session_ingress(
 pub(super) enum OupTransportMode<'a> {
     WebSocket {
         connection_identity: Option<&'a AuthIdentity>,
+        browser_credential: Option<&'a crate::api::router::BrowserCredential>,
         connection_profile_id: Option<&'a str>,
         routed_profile_id: Option<&'a str>,
         session_open_profile_id: &'a mut Option<String>,
@@ -665,6 +666,8 @@ pub(super) async fn dispatch_ui_command(
         UiCommand::SessionOpen(params) => match &mut ctx.mode {
             OupTransportMode::WebSocket {
                 connection_profile_id: ws_profile_id,
+                routed_profile_id: ws_routed_profile_id,
+                browser_credential: ws_browser_credential,
                 session_open_profile_id,
                 connection_is_external,
                 external_opened_sessions,
@@ -714,6 +717,7 @@ pub(super) async fn dispatch_ui_command(
                     .profile_id
                     .clone()
                     .or_else(|| params.session_id.profile_id().map(ToOwned::to_owned));
+                let opened_ref = params.session_ref.clone();
                 let opened_session = params.session_id.0.clone();
                 let opened = handle_session_open_with_mode(
                     ws,
@@ -736,7 +740,7 @@ pub(super) async fn dispatch_ui_command(
                 if opened && *connection_is_external {
                     // Only a successful open lets an external client answer
                     // this session's prompts.
-                    external_opened_sessions.insert(opened_session);
+                    external_opened_sessions.insert(opened_session.clone());
                 }
                 if opened {
                     // codex P2 (re-review): a successful open always resolves to
@@ -747,8 +751,18 @@ pub(super) async fn dispatch_ui_command(
                     // session's profile instead of degrading to `None` (= ALL
                     // profiles) for an unscoped/admin connection, which would let
                     // it drain unrelated profiles' continuations.
-                    **session_open_profile_id =
-                        Some(resolved_open_profile.unwrap_or_else(|| MAIN_PROFILE_ID.to_owned()));
+                    let open_prof =
+                        resolved_open_profile.unwrap_or_else(|| MAIN_PROFILE_ID.to_owned());
+                    browser_view::bind_session_owner(
+                        state,
+                        *ws_browser_credential,
+                        (*ws_routed_profile_id).or(*ws_profile_id),
+                        &open_prof,
+                        &opened_session,
+                        opened_ref.as_deref(),
+                    )
+                    .await;
+                    **session_open_profile_id = Some(open_prof);
                 }
             }
             OupTransportMode::Stdio {
@@ -1554,7 +1568,7 @@ pub(super) async fn ui_protocol_connection(
     features.browser_view &= browser_authenticated;
     features.browser_handoff &= browser_authenticated && features.browser_view;
     let mut browser_connection = browser_view::BrowserConnection::new(
-        browser_credential,
+        browser_credential.filter(|_| browser_authenticated),
         routed_profile_id
             .clone()
             .or_else(|| connection_profile_id.clone()),
@@ -1970,6 +1984,7 @@ pub(super) async fn ui_protocol_connection(
                 btw_aside_tasks: &mut btw_aside_tasks,
                 mode: OupTransportMode::WebSocket {
                     connection_identity: connection_identity.as_ref(),
+                    browser_credential: browser_connection.credential(),
                     connection_profile_id,
                     routed_profile_id,
                     session_open_profile_id: &mut session_open_profile_id,

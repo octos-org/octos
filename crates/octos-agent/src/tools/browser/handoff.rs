@@ -83,9 +83,12 @@ pub fn normalize_confirmed_origin(raw: Option<&str>) -> Option<String> {
 }
 
 pub fn origins_match(current: Option<&str>, confirmed: Option<&str>) -> bool {
-    match current {
-        None => true,
-        Some(cur) => normalize_confirmed_origin(confirmed).as_deref() == Some(cur),
+    match (
+        normalize_confirmed_origin(current),
+        normalize_confirmed_origin(confirmed),
+    ) {
+        (Some(cur), Some(conf)) => cur == conf,
+        _ => false,
     }
 }
 
