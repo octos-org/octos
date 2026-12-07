@@ -10,6 +10,10 @@ use super::ui_protocol_task_output::task_state_path;
 
 const SKILL_ACTION_PROJECTION_KIND: &str = "skill_action";
 const MAX_RETAINED_JOBS_PER_SESSION: usize = 256;
+fn first_attempt() -> u32 {
+    1
+}
+
 const ORPHANED_ACROSS_RESTART: &str = "orphaned across restart";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,6 +53,12 @@ pub(crate) struct SkillActionProjectionMetadata {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(default = "first_attempt")]
+    pub attempt: u32,
 }
 
 impl SkillActionProjectionMetadata {
@@ -75,6 +85,9 @@ impl SkillActionProjectionMetadata {
             materialized_path,
             result: None,
             dismissed_at: None,
+            retry_of: None,
+            superseded_by: None,
+            attempt: 1,
         }
     }
 
@@ -114,6 +127,12 @@ pub(crate) struct SkillActionJobRecord {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(default = "first_attempt")]
+    pub attempt: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -152,6 +171,9 @@ pub(crate) fn project_skill_action_job(task: &BackgroundTask) -> Option<SkillAct
         error: task.error.clone(),
         result: metadata.result,
         dismissed_at: metadata.dismissed_at,
+        retry_of: metadata.retry_of,
+        superseded_by: metadata.superseded_by,
+        attempt: metadata.attempt,
         created_at: task.started_at,
         updated_at: task.updated_at,
     })
@@ -219,8 +241,23 @@ pub(crate) fn project_skill_action_jobs(
 
 pub(crate) fn visible_skill_action_jobs(
     mut jobs: Vec<SkillActionJobRecord>,
+    include_history: bool,
 ) -> Vec<SkillActionJobRecord> {
-    jobs.retain(|job| job.dismissed_at.is_none());
+    if !include_history {
+        // A torn two-row append can leave a reserved link. Keep the failed job
+        // visible until the matching successor is present and a retry can finish it.
+        let successors: std::collections::HashMap<_, _> = jobs
+            .iter()
+            .filter_map(|job| Some((job.job_id.clone(), job.retry_of.clone()?)))
+            .collect();
+        jobs.retain(|job| {
+            job.dismissed_at.is_none()
+                && !job
+                    .superseded_by
+                    .as_ref()
+                    .is_some_and(|id| successors.get(id) == Some(&job.job_id))
+        });
+    }
     jobs.sort_by(|left, right| {
         left.updated_at
             .cmp(&right.updated_at)

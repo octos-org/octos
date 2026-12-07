@@ -203,10 +203,9 @@ mod serve_host_managed {
         let methods = hello["result"]["capabilities"]["supported_methods"]
             .as_array()
             .unwrap();
-        assert_eq!(
-            methods.contains(&json!("skill/action/job/dismiss")),
-            token == HOST
-        );
+        for method in ["skill/action/job/dismiss", "skill/action/job/retry"] {
+            assert_eq!(methods.contains(&json!(method)), token == HOST);
+        }
         let session = "_main:api:octosense#system";
         for (id, method, params) in [
             (

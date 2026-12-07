@@ -157,6 +157,12 @@ impl PluginTool {
         }
     }
 
+    pub fn approval_denied(&self) -> bool {
+        ManifestRiskGate::classify(self.tool_def.risk.as_deref()).requires_approval()
+            && !self.auto_approve_high_risk
+            && !self.approval_policy.allows_prompt()
+    }
+
     /// Name of the plugin that declared this tool.
     pub fn plugin_name(&self) -> &str {
         &self.plugin_name
@@ -2239,7 +2245,7 @@ impl Tool for PluginTool {
                 risk = ?self.tool_def.risk,
                 "manifest risk gate auto-allowed (danger full access context)"
             );
-        } else if risk_gate.requires_approval() && !self.approval_policy.allows_prompt() {
+        } else if self.approval_denied() {
             tracing::warn!(
                 plugin = %self.plugin_name,
                 tool = %self.tool_def.name,

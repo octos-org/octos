@@ -1,0 +1,5 @@
+# UPCR-2026-R53A7D202 — Retry a failed skill-action job
+
+Extends [the supervised skill-action jobs](OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_045_SKILL_ACTION_JOBS.md) for [#1871](https://github.com/octos-org/octos/issues/1871). The authenticated WebSocket method `skill/action/job/retry` accepts the same identifiers as job read. The client sends only those identifiers. Core revalidates the original action and launches one supervised successor from its persisted tool input. Read-only sessions cannot start background execution. A lost response can be recovered by repeating the request. The response contains the current successor job.
+
+The existing task store records both directions of the link and the attempt number. Observers receive the predecessor update first and can read either job for audit. Default lists omit linked predecessors. Clients can request recent history with `include_history: true`. A process restart reconciles an interrupted successor through the usual supervisor lifecycle.
