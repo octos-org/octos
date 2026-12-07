@@ -167,7 +167,6 @@ impl InProcessAgentOrchestrator {
             .with_violation_sink(violation_sink),
         );
         let cfg = octos_fleet_worker::PoolConfig {
-            global_concurrency: FLEET_POOL_GLOBAL_CONCURRENCY,
             per_fleet_concurrency: FLEET_POOL_PER_FLEET_CONCURRENCY,
             deadline: std::time::Duration::from_secs(FLEET_POOL_ATTEMPT_DEADLINE_SECS),
             owner_epoch: host.owner_epoch,
@@ -1169,7 +1168,7 @@ impl InProcessAgentOrchestrator {
         key: &SessionKey,
         profile_id: &str,
         fleet_id: &str,
-        handle: Option<tokio::task::JoinHandle<octos_fleet_worker::AttemptOutcome>>,
+        handle: Option<tokio::task::JoinHandle<()>>,
     ) {
         let Some(handle) = handle else { return };
         let orchestrator = self.clone();

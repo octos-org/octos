@@ -107,7 +107,8 @@ use octos_fleet::{
 use sha2::{Digest, Sha256};
 
 use crate::worker::{
-    AttemptOutcome, WorktreeContext, populate_worktree, run_sandboxed_git, sandboxed_git_command,
+    AttemptDisposition, WorktreeContext, populate_worktree, run_sandboxed_git,
+    sandboxed_git_command,
 };
 use crate::{AgentFactory, SandboxGrant};
 
@@ -126,7 +127,7 @@ const EXIT_NOT_FOUND: i32 = 127;
 /// The attempt cannot continue and its outcome is already decided: a store
 /// fence was lost (the attempt is not ours any more) or the store itself failed.
 /// [`crate::run_attempt`] returns the outcome unchanged.
-pub(crate) struct Stop(pub(crate) AttemptOutcome);
+pub(crate) struct Stop(pub(crate) AttemptDisposition);
 
 /// What admission decided.
 pub(crate) enum Admission {
@@ -146,21 +147,19 @@ pub(crate) enum Admission {
 
 impl Admission {
     fn terminated(reason: String) -> Self {
-        Admission::Settled {
-            verdict: AcceptanceVerdict::Terminated {
-                reason: reason.clone(),
-            },
-            error: Some(reason),
+        let (verdict, error) = terminated(reason);
+        Self::Settled {
+            verdict,
+            error,
             output: String::new(),
         }
     }
 
     fn rejected(reason: String) -> Self {
-        Admission::Settled {
-            verdict: AcceptanceVerdict::Rejected {
-                reason: reason.clone(),
-            },
-            error: Some(reason),
+        let (verdict, error) = rejected(reason);
+        Self::Settled {
+            verdict,
+            error,
             output: String::new(),
         }
     }
@@ -245,7 +244,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             .await
         {
             Ok(BindWorktreeOutcome::Bound(binding)) => binding,
-            Ok(BindWorktreeOutcome::Superseded) => return Err(Stop(AttemptOutcome::Superseded)),
+            Ok(BindWorktreeOutcome::Superseded) => return Err(Stop(AttemptDisposition::Settled)),
             Err(err) => return Err(self.record_error("bind_worktree", &err)),
         };
 
@@ -287,7 +286,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             .await
         {
             Ok(CompleteOutcome::Completed) => {}
-            Ok(CompleteOutcome::Superseded) => return Err(Stop(AttemptOutcome::Superseded)),
+            Ok(CompleteOutcome::Superseded) => return Err(Stop(AttemptDisposition::Settled)),
             Err(err) => return Err(self.record_error("mark_worktree_populated", &err)),
         }
         if let Some(dead) = dead {
@@ -505,7 +504,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
                     }
                 };
                 let checked = self.run_recorded(&clean, &request, budget).await;
-                self.close_clean(clean).await;
+                self.remove_clean(clean.dir).await;
                 match checked? {
                     Checked::Receipt(receipt) => receipt,
                     Checked::DeadlineExceeded => {
@@ -712,7 +711,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             }
         };
         let outcome = self.run_commands(&clean, &commands, budget).await;
-        self.close_clean(clean).await;
+        self.remove_clean(clean.dir).await;
         Ok(match outcome? {
             Criteria::Passed(receipts) => {
                 evidence.extend(receipts);
@@ -789,7 +788,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
                 }
                 op_id
             }
-            Ok(BeginVerification::Superseded) => return Err(Stop(AttemptOutcome::Superseded)),
+            Ok(BeginVerification::Superseded) => return Err(Stop(AttemptDisposition::Settled)),
             Err(err) => return Err(self.record_error("begin_verification", &err)),
         };
 
@@ -817,7 +816,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             .await
         {
             Ok(Some(receipt)) => Ok(Checked::Receipt(receipt)),
-            Ok(None) => Err(Stop(AttemptOutcome::Superseded)),
+            Ok(None) => Err(Stop(AttemptDisposition::Settled)),
             Err(err) => Err(self.record_error("commit_verification", &err)),
         }
     }
@@ -890,11 +889,6 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
         Ok(CleanCheckout { dir, sandbox })
     }
 
-    /// Remove a clean checkout once its commands have run.
-    async fn close_clean(&self, clean: CleanCheckout) {
-        self.remove_clean(clean.dir).await;
-    }
-
     /// Remove a clean checkout directory. Best-effort: one that is left behind
     /// is removed when the task is next dispatched.
     async fn remove_clean(&self, dir: PathBuf) {
@@ -964,9 +958,7 @@ impl<C: Fn() -> u64> WorktreeRun<'_, C> {
             error = %err,
             "fleet worker: {op} errored",
         );
-        Stop(AttemptOutcome::RecordError {
-            reason: format!("{op} errored: {err}"),
-        })
+        Stop(AttemptDisposition::RecordError)
     }
 }
 

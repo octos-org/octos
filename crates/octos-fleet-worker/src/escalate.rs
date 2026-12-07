@@ -31,15 +31,15 @@ use serde_json::{Value, json};
 /// deterministically regardless of how the turn ended (EndTurn / deadline /
 /// budget). `std::sync::Mutex` (not tokio) because the tool's `execute` writes
 /// it synchronously and `run_attempt` reads it outside any await.
-pub type EscalationSlot = Arc<Mutex<Option<EscalationRequest>>>;
+pub(crate) type EscalationSlot = Arc<Mutex<Option<EscalationRequest>>>;
 
 /// The `escalate` tool: record a mid-task request for a wider grant + yield.
-pub struct EscalateTool {
+pub(crate) struct EscalateTool {
     slot: EscalationSlot,
 }
 
 impl EscalateTool {
-    pub fn new(slot: EscalationSlot) -> Self {
+    pub(crate) fn new(slot: EscalationSlot) -> Self {
         Self { slot }
     }
 }

@@ -47,17 +47,11 @@ use octos_fleet::{
 
 use crate::escalate::EscalationSlot;
 use crate::worker::{escalation_tokens_with_floor, tracked_tokens};
-use crate::{AgentFactory, AttemptOutcome, WorktreeContext, run_attempt};
+use crate::{AgentFactory, AttemptDisposition, WorktreeContext, run_attempt};
 
 /// Static configuration for a [`FleetWorkerPool`].
-///
-/// The agent-loop knobs (`max_iterations` / `max_tokens`) live on the
-/// [`AgentFactory`], the single source of truth for how an attempt's agent
-/// is built — they are deliberately NOT duplicated here.
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
-    /// Max attempts running across ALL fleets at once.
-    pub global_concurrency: usize,
     /// Max attempts running per single fleet at once.
     pub per_fleet_concurrency: usize,
     /// Hard wall-clock deadline for one attempt's agent run.
@@ -100,7 +94,7 @@ pub struct PoolConfig {
 #[derive(Debug)]
 pub struct Dispatched {
     pub launch: LaunchOutcome,
-    pub handle: Option<JoinHandle<AttemptOutcome>>,
+    pub handle: Option<JoinHandle<()>>,
 }
 
 /// Per-(fleet, task) preflight locks — a task's lock serializes concurrent
@@ -140,18 +134,6 @@ impl std::fmt::Debug for FleetWorkerPool {
 }
 
 impl FleetWorkerPool {
-    /// Build a pool. `clock` supplies wall-clock milliseconds for launch and
-    /// completion settlement.
-    pub fn new(
-        store: Arc<FleetKernelStore>,
-        factory: Arc<AgentFactory>,
-        cfg: PoolConfig,
-        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    ) -> Self {
-        let global_sem = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
-        Self::with_shared_global_semaphore(store, factory, cfg, clock, global_sem)
-    }
-
     /// Build a pool sharing a host-wide `global_sem` permit pool with sibling
     /// per-profile pools so multi-profile deployments preserve the single
     /// host-wide worker concurrency ceiling.
@@ -165,11 +147,10 @@ impl FleetWorkerPool {
         // P2-1: a zero permit would launch the child then wait forever on a
         // permit that never frees. Clamp to ≥1 so the pool always makes
         // progress; a misconfigured `0` self-heals to serial execution.
-        if cfg.global_concurrency == 0 || cfg.per_fleet_concurrency == 0 {
+        if cfg.per_fleet_concurrency == 0 {
             tracing::warn!(
-                global = cfg.global_concurrency,
                 per_fleet = cfg.per_fleet_concurrency,
-                "fleet worker pool: zero concurrency clamped to 1 (would otherwise hang)",
+                "fleet worker pool: zero per-fleet concurrency clamped to 1 (would otherwise hang)",
             );
         }
         Self {
@@ -181,11 +162,6 @@ impl FleetWorkerPool {
             preflight_locks: Arc::new(Mutex::new(HashMap::new())),
             clock,
         }
-    }
-
-    /// Expose the underlying host-wide semaphore (e.g. for inspection/tests).
-    pub fn global_semaphore(&self) -> &Arc<Semaphore> {
-        &self.global_sem
     }
 
     /// Get-or-create the per-(fleet, task) preflight lock, pruning dead entries.
@@ -631,14 +607,10 @@ impl FleetWorkerPool {
             // other fleets). Hold BOTH for the whole run.
             let fleet_sem = Self::per_fleet_sem(&per_fleet, &fleet_id, per_fleet_concurrency).await;
             let Ok(_fleet) = fleet_sem.acquire_owned().await else {
-                return AttemptOutcome::Aborted {
-                    reason: "per-fleet semaphore closed".to_string(),
-                };
+                return;
             };
             let Ok(_global) = global_sem.acquire_owned().await else {
-                return AttemptOutcome::Aborted {
-                    reason: "global semaphore closed".to_string(),
-                };
+                return;
             };
 
             let run_clock = clock.clone();
@@ -660,42 +632,31 @@ impl FleetWorkerPool {
             )
             .await;
 
-            // P1-4b: disarm ONLY when the attempt is settled-or-not-ours (see
-            // `should_disarm`). A `RecordError` — our own store CAS
-            // (`mark_running`/`complete_child`) hit an infra error, so the
+            // P1-4b: disarm ONLY when the attempt is settled-or-not-ours. A
+            // `RecordError` — our own store CAS hit an infra error, so the
             // attempt may still be live and ours — KEEPS the guard armed so
-            // `Drop` un-wedges it (and, for a worktree attempt, frees its
-            // checkout).
-            if should_disarm(&outcome) {
+            // `Drop` un-wedges it.
+            if outcome != AttemptDisposition::RecordError {
                 let worktree = guard.disarm();
                 // COMPLETION cleanup: once the task is ACCEPTED, remove every
                 // directory of the task but KEEP the `fleet/*` branch — the
                 // branch is the deliverable, and it provably holds the verified
                 // commit (`run_attempt` committed it before verifying it). In
-                // EVERY other case the checkout stays: it may hold the only
-                // copy of work that was never committed (see
-                // `WorktreeCleanup`), and on `Superseded`/`Aborted` the attempt
-                // is not even ours (a newer attempt owns the task).
-                if matches!(
-                    outcome,
-                    AttemptOutcome::Completed {
-                        verdict: AcceptanceVerdict::Accepted { .. }
-                    }
-                ) {
-                    if let Some(wt) = worktree {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            octos_runtime_support::sweep_task_checkouts(
-                                &wt.repo_root,
-                                &wt.work_root,
-                                &wt.stem,
-                                None,
-                            );
-                        })
-                        .await;
-                    }
+                // EVERY other case the checkout stays.
+                if outcome == AttemptDisposition::Accepted
+                    && let Some(wt) = worktree
+                {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        octos_runtime_support::sweep_task_checkouts(
+                            &wt.repo_root,
+                            &wt.work_root,
+                            &wt.stem,
+                            None,
+                        );
+                    })
+                    .await;
                 }
             }
-            outcome
         });
 
         Ok(Dispatched {
@@ -703,32 +664,6 @@ impl FleetWorkerPool {
             handle: Some(handle),
         })
     }
-}
-
-/// Whether an [`AttemptOutcome`] means the [`LaunchGuard`] should be DISARMED
-/// (the attempt is settled or provably not ours, so no drop-cleanup is owed):
-///
-/// - `Completed` / `Superseded` — the attempt reached a durable terminal state.
-/// - `Aborted` — `mark_running` returned `Superseded`, a genuine lost race, so
-///   the attempt belongs to someone else.
-/// - `Escalated` (PR B) — `record_escalation` settled the attempt
-///   NON-terminally (child `Blocked`); it is SETTLED (its lease released, its
-///   tokens committed), so the guard must DISARM — a `Drop` `Terminated`
-///   completion would double-settle (and would clobber the Blocked child).
-///
-/// A [`AttemptOutcome::RecordError`] — our own store CAS
-/// (`mark_running`/`complete_child`/`record_escalation`) hit an infra error, so
-/// the attempt may still be live AND ours — must KEEP the guard armed (returns
-/// `false`) so its `Drop` best-effort completes it and can't wedge the child in
-/// `Launching` (round-4 P1).
-fn should_disarm(outcome: &AttemptOutcome) -> bool {
-    matches!(
-        outcome,
-        AttemptOutcome::Completed { .. }
-            | AttemptOutcome::Superseded
-            | AttemptOutcome::Aborted { .. }
-            | AttemptOutcome::Escalated { .. }
-    )
 }
 
 /// Drop-guard over the `[launch → complete]` region (P1-4).

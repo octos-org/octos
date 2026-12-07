@@ -35,13 +35,6 @@ use octos_fleet::WorkerGrant;
 
 use crate::escalate::{EscalateTool, EscalationSlot};
 
-/// The base tool set a *minimal* (least-privilege) worker holds — today's
-/// closed seven. Kept as a named constant for docs / discriminator tests;
-/// equals [`octos_fleet::BASE_TOOLS`] and `WorkerGrant::minimal().tools`. The
-/// audit no longer compares against this fixed set — it compares against the
-/// per-worker `grant.sorted_tools()`.
-pub const ALLOWED: &[&str] = octos_fleet::BASE_TOOLS;
-
 /// Map a [`WorkerGrant`]'s filesystem grant onto [`EffectivePermissions`].
 ///
 /// [`FsGrant::Workspace`] (the minimal default) maps to
@@ -98,7 +91,7 @@ pub(crate) fn filesystem_scope_of(grant: &WorkerGrant) -> FilesystemScope {
 /// cannot catch — both bounded by the **sandbox**. Passing a no-op sandbox here
 /// is an operator error (flagged with a `tracing::warn!`), analogous to
 /// `--danger-full-access`.
-pub fn build_fleet_worker_registry(
+pub(crate) fn build_fleet_worker_registry(
     cwd: &Path,
     sandbox: Arc<dyn Sandbox>,
     max_shell_timeout_secs: u64,

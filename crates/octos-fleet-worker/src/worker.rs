@@ -72,7 +72,7 @@ use crate::{AgentFactory, SandboxGrant};
 /// verify the work in the checkout, and refuse to record a phantom success on
 /// an unchanged tree. `None` for the scratch fallback (no worktree, no branch).
 #[derive(Debug, Clone)]
-pub struct WorktreeContext {
+pub(crate) struct WorktreeContext {
     /// Canonical controller repository root.
     pub repo_root: PathBuf,
     /// The task-stable `fleet/<fleet>/<task>` branch the checkout is on.
@@ -108,13 +108,13 @@ async fn settle_escalation(
     actual_tokens: u64,
     owner_epoch: u64,
     now_ms: u64,
-) -> AttemptOutcome {
+) -> AttemptDisposition {
     match store
         .record_escalation(
             fleet_id,
             task_id,
             attempt_id,
-            request.clone(),
+            request,
             actual_tokens,
             owner_epoch,
             now_ms,
@@ -126,19 +126,17 @@ async fn settle_escalation(
                 %fleet_id, %task_id, %attempt_id, tokens = actual_tokens,
                 "fleet worker: attempt escalated — child Blocked pending an operator grant decision",
             );
-            AttemptOutcome::Escalated { request }
+            AttemptDisposition::Settled
         }
         // A stale/superseded attempt lost the fence: NOT ours (relaunch/recovery
         // owns it), so the pool disarms.
-        Ok(CompleteOutcome::Superseded) => AttemptOutcome::Superseded,
+        Ok(CompleteOutcome::Superseded) => AttemptDisposition::Settled,
         Err(err) => {
             tracing::error!(
                 %fleet_id, %task_id, %attempt_id, error = %err,
                 "fleet worker: record_escalation errored",
             );
-            AttemptOutcome::RecordError {
-                reason: err.to_string(),
-            }
+            AttemptDisposition::RecordError
         }
     }
 }
@@ -156,33 +154,17 @@ const ACCEPTANCE_MIN_BUDGET: Duration = Duration::from_secs(2);
 /// the validator's internal SIGTERM→SIGKILL grace or it would preempt the kill.
 const ACCEPTANCE_BACKSTOP_GRACE: Duration = Duration::from_secs(2);
 
-/// Terminal disposition of a single attempt run — returned for logging and
-/// tests, never persisted (the durable record is written to the store).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttemptOutcome {
-    /// The attempt completed and its verdict was recorded (child terminal).
-    Completed { verdict: AcceptanceVerdict },
-    /// The completion CAS found the attempt stale/superseded: its result was
-    /// dropped and no state changed (deliberately not an error).
-    Superseded,
-    /// `mark_running` returned `Superseded` — the attempt was stale/superseded
-    /// (a lost race) before the run started, so it is genuinely NOT ours: it
-    /// was NOT completed and the pool disarms the guard. Recovery/relaunch
-    /// reconciles it.
-    Aborted { reason: String },
-    /// A store CAS itself errored (`mark_running` or `complete_child` hit an
-    /// I/O / parse / invariant break): the attempt may still be live and ours,
-    /// so the pool KEEPS the guard armed (its `Drop` un-wedges the child) and
-    /// the caller logs and lets recovery reconcile.
-    RecordError { reason: String },
-    /// PR B — the attempt yielded on a mid-task ESCALATION: it recorded a
-    /// request for a wider grant and `record_escalation` settled it
-    /// NON-terminally (child `Blocked` + `pending_escalation`, the yielded
-    /// attempt's REAL tokens committed). The keeper's `goal_grant`/`goal_deny`
-    /// decides what happens next. This is a SETTLED terminal disposition for the
-    /// attempt, so the pool disarms the guard (no double-settle) — the child is
-    /// simply parked on the operator, not wedged in `Launching`.
-    Escalated { request: EscalationRequest },
+/// How the pool's `LaunchGuard` and worktree cleanup treat a finished attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttemptDisposition {
+    /// Accepted terminal completion: disarm guard and sweep task checkouts.
+    Accepted,
+    /// Settled non-accepted (Rejected/Terminated/Escalated) or superseded/not
+    /// ours: disarm guard and keep checkout.
+    Settled,
+    /// A store CAS errored so the attempt may still be live and ours: keep the
+    /// guard armed so `Drop` un-wedges the child.
+    RecordError,
 }
 
 /// Run one launched attempt to a recorded terminal state. See the module
@@ -190,7 +172,7 @@ pub enum AttemptOutcome {
 /// the store's `complete_child` (settlement timestamp) and the follow-on
 /// readiness promotion.
 #[allow(clippy::too_many_arguments)] // store + ids + view + factory + cwd + worktree + deadline + epoch + clock + escalation slot are irreducible
-pub async fn run_attempt(
+pub(crate) async fn run_attempt(
     store: Arc<FleetKernelStore>,
     fleet_id: &str,
     task_id: &str,
@@ -220,11 +202,11 @@ pub async fn run_attempt(
     // a fallible re-fetch. See [`escalation_tokens_with_floor`].
     reserved_tokens: u64,
     actual_now_ms: impl Fn() -> u64,
-) -> AttemptOutcome {
+) -> AttemptDisposition {
     // 1. CAS Leased/Launching -> Running, distinguishing a genuine lost race
     //    from an infra error (round-4 P1):
     //    - `Superseded` — the attempt is stale/superseded or not the child's
-    //      current one: genuinely NOT ours, so `Aborted` (the pool disarms the
+    //      current one: genuinely NOT ours, so `Settled` (the pool disarms the
     //      guard; relaunch/recovery owns the fallout).
     //    - `Err` — a real store/infra failure: the still-`Launching` attempt may
     //      still be ours, so `RecordError` (the pool KEEPS the guard armed so
@@ -236,18 +218,14 @@ pub async fn run_attempt(
                 %fleet_id, %task_id, %attempt_id,
                 "fleet worker: mark_running superseded (attempt not ours); aborting without completing",
             );
-            return AttemptOutcome::Aborted {
-                reason: "mark_running superseded".to_string(),
-            };
+            return AttemptDisposition::Settled;
         }
         Err(err) => {
             tracing::error!(
                 %fleet_id, %task_id, %attempt_id, error = %err,
                 "fleet worker: mark_running infra error; keeping guard armed for drop-cleanup",
             );
-            return AttemptOutcome::RecordError {
-                reason: format!("mark_running errored: {err}"),
-            };
+            return AttemptDisposition::RecordError;
         }
     }
 
@@ -609,9 +587,10 @@ pub async fn run_attempt(
 
     // 7. Record the real outcome + snapshot to the store DIRECTLY (not
     //    `Fleet::record_outcome`, which cannot carry the snapshot).
+    let accepted = matches!(computed.verdict, AcceptanceVerdict::Accepted { .. });
     let snapshot = ChildResultSnapshot {
         output: computed.output,
-        success: matches!(computed.verdict, AcceptanceVerdict::Accepted { .. }),
+        success: accepted,
         tokens_used: computed.actual_tokens,
         files: computed.files,
         error: computed.error,
@@ -621,7 +600,7 @@ pub async fn run_attempt(
             fleet_id,
             task_id,
             attempt_id,
-            computed.verdict.clone(),
+            computed.verdict,
             snapshot,
             computed.actual_tokens,
             owner_epoch,
@@ -638,19 +617,19 @@ pub async fn run_attempt(
                     "fleet worker: post-completion ready_tasks failed (advisory)",
                 );
             }
-            AttemptOutcome::Completed {
-                verdict: computed.verdict,
+            if accepted {
+                AttemptDisposition::Accepted
+            } else {
+                AttemptDisposition::Settled
             }
         }
-        Ok(CompleteOutcome::Superseded) => AttemptOutcome::Superseded,
+        Ok(CompleteOutcome::Superseded) => AttemptDisposition::Settled,
         Err(err) => {
             tracing::error!(
                 %fleet_id, %task_id, %attempt_id, error = %err,
                 "fleet worker: complete_child errored",
             );
-            AttemptOutcome::RecordError {
-                reason: err.to_string(),
-            }
+            AttemptDisposition::RecordError
         }
     }
 }
@@ -713,19 +692,15 @@ impl Computed {
         Self {
             verdict,
             output: result.output.clone(),
-            files: files_to_strings(result),
+            files: result
+                .files_modified
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
             error,
             actual_tokens: total_tokens(&result.token_usage),
         }
     }
-}
-
-fn files_to_strings(result: &TaskResult) -> Vec<String> {
-    result
-        .files_modified
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect()
 }
 
 /// The meaningful token fields, summed: input + output + reasoning. Cache
