@@ -261,10 +261,6 @@ impl ValidatorLedger {
         })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// Append a single outcome record to the ledger.
     pub fn append(&self, outcome: &ValidatorOutcome) -> Result<()> {
         use std::fs::OpenOptions;

@@ -637,9 +637,6 @@ pub struct ProjectRootValidatorReport {
 }
 
 impl ProjectRootValidatorReport {
-    pub fn is_empty(&self) -> bool {
-        self.projects_run == 0
-    }
 
     pub(crate) fn first_failure_reason(&self) -> Option<String> {
         self.failures

@@ -39,13 +39,6 @@ impl SafetyTier {
         }
     }
 
-    /// Slice of all tiers ordered least to most dangerous.
-    pub const ALL: &'static [SafetyTier] = &[
-        Self::Observe,
-        Self::SafeMotion,
-        Self::FullActuation,
-        Self::EmergencyOverride,
-    ];
 }
 
 impl fmt::Display for SafetyTier {
@@ -69,6 +62,7 @@ impl fmt::Display for InvalidSafetyTier {
         )
     }
 }
+
 
 impl std::error::Error for InvalidSafetyTier {}
 

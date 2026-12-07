@@ -85,6 +85,7 @@ impl std::fmt::Display for ToolInputError {
     }
 }
 
+
 impl std::error::Error for ToolInputError {}
 
 /// Registry of [`AgentDefinition`]-style manifests available to tools.
@@ -174,12 +175,6 @@ impl ToolPermissions {
         }
     }
 
-    /// Permission tier carried by the envelope. Reserved for future
-    /// per-tier rules; today purely informational.
-    pub fn mode(&self) -> crate::profile::PermissionMode {
-        self.mode
-    }
-
     /// Check whether the named tool is currently permitted.
     ///
     /// Returns `false` when:
@@ -244,11 +239,6 @@ impl Notifications {
         Self::default()
     }
 
-    /// Whether the inbox is empty (no pending notifications). Always `true`
-    /// until M8.2/M8.3 start enqueueing notifications.
-    pub fn is_empty(&self) -> bool {
-        true
-    }
 }
 
 /// Handle to the ambient app state shared across tools.

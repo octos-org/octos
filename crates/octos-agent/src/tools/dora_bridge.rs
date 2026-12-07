@@ -129,11 +129,6 @@ impl DoraToolBridge {
         Ok(Self { mapping, inner })
     }
 
-    /// Return a reference to the underlying mapping.
-    pub fn mapping(&self) -> &DoraToolMapping {
-        &self.mapping
-    }
-
     /// Required safety tier for this tool, drawn directly from the mapping.
     pub fn required_safety_tier(&self) -> SafetyTier {
         self.mapping.safety_tier
