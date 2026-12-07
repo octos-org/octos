@@ -27,9 +27,11 @@ impl AssistantTextProjection {
             {
                 self.segments.remove(&expired);
             }
-            self.order.push_back(id.to_owned());
+            let owned = id.to_owned();
+            self.order.push_back(owned.clone());
+            self.segments.insert(owned, Segment::default());
         }
-        self.segments.entry(id.to_owned()).or_default()
+        self.segments.get_mut(id).unwrap()
     }
 
     pub(crate) fn delta(&mut self, id: &str, text: &str) -> String {
@@ -44,7 +46,8 @@ impl AssistantTextProjection {
     pub(crate) fn persisted(&mut self, id: &str, text: &str) -> String {
         let segment = self.segment(id);
         let tail = text.strip_prefix(&segment.text).unwrap_or(text).to_owned();
-        segment.text = text.to_owned();
+        segment.text.clear();
+        segment.text.push_str(text);
         segment.finalized = true;
         tail
     }

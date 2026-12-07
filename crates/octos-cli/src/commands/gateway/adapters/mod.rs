@@ -47,6 +47,23 @@ mod wecom_bot;
 pub(crate) use super::prompt::settings_str;
 
 #[cfg(any(
+    feature = "telegram",
+    feature = "discord",
+    feature = "feishu",
+    feature = "wecom",
+    feature = "wecom-bot"
+))]
+fn require_env_setting(
+    settings: &serde_json::Value,
+    key: &str,
+    default_var: &str,
+) -> eyre::Result<String> {
+    use eyre::WrapErr;
+    let var = settings_str(settings, key, default_var);
+    std::env::var(&var).wrap_err_with(|| format!("{var} environment variable not set"))
+}
+
+#[cfg(any(
     feature = "api",
     feature = "email",
     feature = "feishu",

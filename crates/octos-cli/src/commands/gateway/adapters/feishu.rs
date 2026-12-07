@@ -2,10 +2,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use eyre::WrapErr;
 use octos_bus::ChannelManager;
 
-use super::{BotOwners, settings_str, settings_u64};
+use super::{BotOwners, require_env_setting, settings_str, settings_u64};
 use crate::bot_owner::BotOwner;
 use crate::config::ChannelEntry;
 
@@ -16,13 +15,9 @@ pub fn register(
     media_dir: &Path,
     owners: &mut BotOwners<'_>,
 ) -> eyre::Result<()> {
-    let id_env = settings_str(&entry.settings, "app_id_env", "FEISHU_APP_ID");
-    let secret_env = settings_str(&entry.settings, "app_secret_env", "FEISHU_APP_SECRET");
     let region = settings_str(&entry.settings, "region", "cn");
-    let app_id = std::env::var(&id_env)
-        .wrap_err_with(|| format!("{id_env} environment variable not set"))?;
-    let app_secret = std::env::var(&secret_env)
-        .wrap_err_with(|| format!("{secret_env} environment variable not set"))?;
+    let app_id = require_env_setting(&entry.settings, "app_id_env", "FEISHU_APP_ID")?;
+    let app_secret = require_env_setting(&entry.settings, "app_secret_env", "FEISHU_APP_SECRET")?;
     let dir = owners
         .dir
         .ok_or_else(|| eyre::eyre!("feishu channel refused: no home directory for bot lock"))?;
