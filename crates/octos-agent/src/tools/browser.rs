@@ -5,6 +5,7 @@
 
 pub mod handoff;
 pub mod managed;
+pub mod profiles;
 pub mod view;
 
 use std::sync::Arc;
@@ -31,22 +32,48 @@ use super::ssrf::check_ssrf;
 
 // --- Browser session ---
 
+enum ProfileDir {
+    Temp(tempfile::TempDir),
+    Persistent(std::path::PathBuf),
+}
+
+impl ProfileDir {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Temp(d) => d.path(),
+            Self::Persistent(p) => p.as_path(),
+        }
+    }
+}
+
 struct BrowserSession {
     browser: Browser,
     page: Page,
     last_used: Instant,
     _handler: tokio::task::JoinHandle<()>,
-    _temp_dir: tempfile::TempDir,
+    storage: ProfileDir,
 }
 
 impl BrowserSession {
-    async fn launch(limits: Option<&view::BrowserViewLimits>) -> Result<Self> {
-        let temp_dir = tempfile::Builder::new()
-            .prefix("octos-browser-")
-            .tempdir()
-            .wrap_err("failed to create temp dir for Chrome")?;
+    async fn launch(
+        limits: Option<&view::BrowserViewLimits>,
+        persistent_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let storage = match persistent_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(&dir)
+                    .wrap_err("failed to create persistent dir for Chrome")?;
+                ProfileDir::Persistent(dir)
+            }
+            None => ProfileDir::Temp(
+                tempfile::Builder::new()
+                    .prefix("octos-browser-")
+                    .tempdir()
+                    .wrap_err("failed to create temp dir for Chrome")?,
+            ),
+        };
 
-        let builder = BrowserConfig::builder().user_data_dir(temp_dir.path());
+        let builder = BrowserConfig::builder().user_data_dir(storage.path());
         let mut builder = if let Some(limits) = limits {
             builder
                 .new_headless_mode()
@@ -100,7 +127,7 @@ impl BrowserSession {
             page,
             last_used: Instant::now(),
             _handler: handle,
-            _temp_dir: temp_dir,
+            storage,
         })
     }
 
@@ -201,7 +228,7 @@ impl BrowserTool {
                 s.shutdown().await;
             }
         }
-        *guard = Some(BrowserSession::launch(None).await?);
+        *guard = Some(BrowserSession::launch(None, None).await?);
         Ok(())
     }
 }

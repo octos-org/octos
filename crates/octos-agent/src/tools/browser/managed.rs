@@ -206,7 +206,7 @@ impl SessionBrowser {
                 .send_replace(BrowserUpdate::idle(Some("at_capacity")));
             eyre::eyre!("Session browser limit reached")
         })?;
-        let mut chrome = BrowserSession::launch(Some(&self.config.limits))
+        let mut chrome = BrowserSession::launch(Some(&self.config.limits), None)
             .await
             .map_err(|_| {
                 let reason = if Self::executable_available() {
@@ -227,7 +227,7 @@ impl SessionBrowser {
             .get_mut_child()
             .and_then(|child| child.inner.id())
             .ok_or_else(|| eyre::eyre!("Session browser exited during launch"))?;
-        let dir = chrome._temp_dir.path().to_owned();
+        let dir = chrome.storage.path().to_owned();
         let navigations = page.event_listener::<EventFrameNavigated>().await?;
         let within = page
             .event_listener::<EventNavigatedWithinDocument>()
