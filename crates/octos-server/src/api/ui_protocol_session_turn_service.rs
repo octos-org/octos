@@ -1124,6 +1124,28 @@ impl<'a> SessionTurnService<'a> {
             )));
         }
 
+        let group = contracts.approvals.group(&params.approval_id);
+        let _admission = if let Some(group) = &group {
+            let missing =
+                || Refused::Error(RpcError::permission_denied("Group approval unavailable"));
+            let lock = ledger.group_admission.lock().await;
+            let binding =
+                super::super::notification_events::group_approval_binding(state, ledger, group)
+                    .await
+                    .ok_or_else(missing)?;
+            let identity = caller.notification_identity().ok_or_else(missing)?;
+            notification_rpc::check_owner_generation(
+                state,
+                identity,
+                connection_profile_id,
+                &binding.workspace.profile,
+            )
+            .map_err(Refused::Error)?;
+            params.approval_scope = None;
+            Some(lock)
+        } else {
+            None
+        };
         let link = notification_rpc::approval_link(
             state,
             ledger,
@@ -1146,6 +1168,14 @@ impl<'a> SessionTurnService<'a> {
             params.clone(),
             state.host_managed.is_none() && caller.can_answer_chat_connector(),
             |outcome| {
+                if let Some(group) = &group
+                    && outcome
+                        .context
+                        .as_ref()
+                        .is_none_or(|ctx| ctx.turn_id.0 != group.claim.turn_id)
+                {
+                    return Err(RpcError::permission_denied("Group approval unavailable"));
+                }
                 if let Some(link) = &link {
                     link.check(state, outcome.context.as_ref().map(|ctx| &ctx.turn_id))?;
                 }

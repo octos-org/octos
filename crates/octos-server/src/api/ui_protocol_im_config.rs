@@ -30,6 +30,7 @@ use super::*;
 pub struct ServeIm {
     wecom: Vec<super::im_wecom::Bot>,
     pub(crate) bridges: Vec<Arc<ServeImBridge>>,
+    group_turns: Arc<ExternalTurns>,
     pub(super) callbacks: Vec<(tokio::net::TcpListener, axum::Router, ImChannelId<String>)>,
     pollers: Vec<tokio::task::JoinHandle<()>>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -44,7 +45,8 @@ impl ServeIm {
         web_url: Option<&str>,
     ) -> eyre::Result<()> {
         if !self.notification_bindings.is_empty() {
-            let events = event_ledger(state).await.notifications.clone();
+            let ledger = event_ledger(state).await;
+            let events = ledger.notifications.clone();
             if let Some(url) = web_url {
                 events.set_web_url(url)?;
             }
@@ -60,7 +62,7 @@ impl ServeIm {
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
                         _ = tick.tick() => {
-                            if let Err(error) = events.deliver_queued(&state).await {
+                            if let Err(error) = events.deliver_queued(&state, &ledger).await {
                                 tracing::error!(%error, "notification dispatch failed");
                             }
                         }
@@ -145,9 +147,10 @@ pub(crate) async fn start(
     let bots = bots.into_inner().unwrap_or_else(|p| p.into_inner());
     let polled = im.bridges.iter().cloned().zip(bots);
     let status = state.im_status.clone();
-    let ledger = event_ledger(state).await;
     let mut pollers: Vec<tokio::task::JoinHandle<()>> = polled
-        .map(|(bridge, bot)| tokio::spawn(poll(bridge, bot, status.clone(), ledger.clone())))
+        .map(|(bridge, bot)| {
+            tokio::spawn(poll(bridge, bot, status.clone(), im.group_turns.clone()))
+        })
         .collect();
     // Projected approvals outlive their buttons: sweep them past the TTL so
     // the original message is marked expired even without a press.
@@ -182,9 +185,17 @@ pub(crate) async fn assemble(
     feishu_api: &str,
 ) -> Result<ServeIm, String> {
     let ledger = event_ledger(state).await;
+    let external_turns = || {
+        ExternalTurns::new(
+            state.clone(),
+            ledger.clone(),
+            state.server_runtime().contracts.clone(),
+        )
+    };
     let mut im = ServeIm {
         wecom: Vec::new(),
         bridges: Vec::new(),
+        group_turns: Arc::new(external_turns()),
         callbacks: Vec::new(),
         pollers: Vec::new(),
         shutdown: Default::default(),
@@ -199,8 +210,7 @@ pub(crate) async fn assemble(
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| refuse(format!("{name} is not set")))
         };
-        let contracts = state.server_runtime().contracts.clone();
-        let turns = ExternalTurns::new(state.clone(), ledger.clone(), contracts);
+        let turns = external_turns();
         match entry {
             ServeImChannel::Telegram {
                 token_env,
@@ -359,7 +369,7 @@ pub(crate) async fn assemble(
                         .map_err(|e| refuse(format!("Feishu callback port {webhook_port}: {e}")))?;
                 im.callbacks.push((
                     listener,
-                    im_feishu::router(bot, key, token, bridge, ledger.clone(), im.shutdown.clone()),
+                    im_feishu::router(bot, key, token, bridge, im.group_turns.clone()),
                     id,
                 ));
             }

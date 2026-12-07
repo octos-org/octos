@@ -114,7 +114,7 @@ pub(super) async fn run_standalone_turn(
         // UPCR-2026-014 (M9-α-9): legacy WS turn-start path; topic is
         // not in scope here (the SSE bridge surfaces it via α-9).
         topic: None,
-        im_sender: None,
+        im_sender: ws.group().map(super::external_turns::AdmittedGroup::sender),
     });
     // An accepted WebSocket turn keeps running even if its initial lifecycle
     // delivery races a disconnect. The ledger already contains turn/started.
@@ -419,7 +419,16 @@ pub(super) async fn run_standalone_turn(
     // T-0653: the runtime was just built from the live chat record. A
     // connection that may drive only chats does not run in a session that is
     // no longer one, as a chat deleted after its turn was admitted is.
-    if ws.chats_only() && session_runtime.chat_root.is_none() {
+    let missing_target = if ws.chats_only() && session_runtime.chat_root.is_none() {
+        Some("the session is no longer a chat")
+    } else if let Some(group) = ws.group()
+        && (group.root() != session_runtime.workspace_root || !group.current(&state, &ledger).await)
+    {
+        Some("the workspace group binding no longer admits this turn")
+    } else {
+        None
+    };
+    if let Some(message) = missing_target {
         try_emit_terminal(
             &turn_state,
             TerminalReason::Errored,
@@ -427,7 +436,7 @@ pub(super) async fn run_standalone_turn(
             &ledger,
             &session_id,
             &turn_id,
-            Some(("runtime_unavailable", "the session is no longer a chat")),
+            Some(("runtime_unavailable", message)),
             None,
             steer_buffer.as_ref(),
             None,

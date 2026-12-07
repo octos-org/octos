@@ -619,6 +619,7 @@ enum RegisteredScope {
 pub(crate) struct SharedLedger {
     pub(super) notifications: Arc<super::notification_events::NotificationEvents>,
     groups: tokio::sync::OnceCell<octos_store::im_group_bindings::GroupBindings>,
+    pub(super) group_admission: Arc<tokio::sync::Mutex<()>>,
     config: LedgerConfig,
     /// Lightweight session directory, LRU order, and aggregate counters.
     /// NEVER held across disk I/O or while locking any [`SessionShard`].
@@ -929,6 +930,7 @@ impl UiProtocolLedger {
                 config,
                 notifications: Default::default(),
                 groups: Default::default(),
+                group_admission: Default::default(),
                 inner: Mutex::new(LedgerInner::new()),
                 subscribers: Mutex::new(HashMap::new()),
                 cold_io_locks: Mutex::new(HashMap::new()),

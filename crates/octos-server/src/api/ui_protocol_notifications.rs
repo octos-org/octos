@@ -111,6 +111,23 @@ pub(super) fn check_owner(
     }
 }
 
+pub(super) fn check_owner_generation(
+    state: &AppState,
+    identity: &AuthIdentity,
+    scope: Option<&str>,
+    profile: &str,
+) -> Result<Option<chrono::DateTime<Utc>>, RpcError> {
+    let current = check_owner(state, identity, scope, profile)?;
+    if let AuthIdentity::User {
+        account_created_at, ..
+    } = identity
+        && current != *account_created_at
+    {
+        return Err(not_found());
+    }
+    Ok(current)
+}
+
 struct Resource {
     data_dir: PathBuf,
     key: String,
@@ -178,7 +195,7 @@ fn view(
         updated_at: row.updated_at,
         error_code: error_code.map(str::to_string),
         expires_at: row.event.expires_at,
-        open_url: events.link(row.event_id),
+        open_url: events.link("notification", &row.event_id.to_string()),
     }
 }
 
@@ -244,7 +261,7 @@ pub(super) async fn rpc(
     if request.method == NOTIFICATION_RESOLVE {
         let p: wire::ResolveParams = serde_json::from_value(request.params.clone())
             .map_err(|_| RpcError::invalid_params("Expected an event ID"))?;
-        return resolve(state, events, identity, connection_profile, p.event_id)
+        return resolve(state, ledger, identity, connection_profile, p.event_id)
             .await
             .map(|(r, _)| json!(r));
     }
@@ -289,7 +306,11 @@ pub(super) async fn rpc(
             let available = targets
                 .iter()
                 .any(|d| d.info.id == s.destination_id && d.recipient.available());
-            if !available || events.link(uuid::Uuid::nil()).is_none() {
+            if !available
+                || events
+                    .link("notification", &uuid::Uuid::nil().to_string())
+                    .is_none()
+            {
                 return Err(issue(
                     rpc_error_codes::INVALID_PARAMS,
                     "notification_destination_unavailable",
@@ -319,7 +340,7 @@ pub(super) async fn rpc(
 
 async fn resolve(
     state: &Arc<AppState>,
-    events: &NotificationEvents,
+    ledger: &UiProtocolLedger,
     identity: &AuthIdentity,
     scope: Option<&str>,
     id: uuid::Uuid,
@@ -332,12 +353,19 @@ async fn resolve(
         else {
             continue;
         };
-        let Some(store) = events.store(&dir, false).map_err(storage)? else {
+        let Some(store) = ledger.notifications.store(&dir, false).map_err(storage)? else {
             continue;
         };
         let Some(row) = store.get(id).map_err(storage)? else {
             continue;
         };
+        if row.group.is_some() {
+            check_owner_generation(state, identity, scope, &profile)?;
+            if !super::super::notification_events::group_delivery_current(state, ledger, &row).await
+            {
+                return Err(not_found());
+            }
+        }
         let Ok((_, source)) = serde_json::from_str::<(String, wire::Source)>(&row.source) else {
             return Err(not_found());
         };
@@ -418,7 +446,7 @@ pub(super) async fn approval_link(
         return Ok(None);
     };
     let identity = identity.ok_or_else(not_found)?;
-    let (resolved, row) = resolve(state, &ledger.notifications, identity, scope, id).await?;
+    let (resolved, row) = resolve(state, ledger, identity, scope, id).await?;
     if resolved.session_id.as_deref() != Some(params.session_id.0.as_str())
         || row.event.kind != wire::EventKind::ApprovalRequested
         || row
