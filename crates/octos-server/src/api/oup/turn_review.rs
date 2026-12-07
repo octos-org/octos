@@ -640,20 +640,18 @@ pub(super) async fn run_native_code_review_turn(
         .count();
     review_task_update!(
         if persistence_error.is_some() {
-                UiTaskRuntimeState::Failed
-            } else {
-                UiTaskRuntimeState::Completed
-            },
+            UiTaskRuntimeState::Failed
+        } else {
+            UiTaskRuntimeState::Completed
+        },
         Some(persistence_error.clone().unwrap_or_else(|| {
-                format!("{completed}/{expected_results} specialists completed")
-            })),
+            format!("{completed}/{expected_results} specialists completed")
+        })),
         Some(if persistence_error.is_some() {
-                "Review output is partial/degraded; its final summary was not persisted".to_owned()
-            } else {
-                format!(
-                    "Scatter-join complete: {completed}/{expected_results} specialists completed"
-                )
-            })
+            "Review output is partial/degraded; its final summary was not persisted".to_owned()
+        } else {
+            format!("Scatter-join complete: {completed}/{expected_results} specialists completed")
+        })
     );
     let terminal_reason = if persistence_error.is_some() {
         TerminalReason::Errored
