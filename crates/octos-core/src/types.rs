@@ -182,10 +182,9 @@ impl From<String> for ThreadId {
 impl From<&ClientMessageId> for ThreadId {
     /// A user message roots a thread under its own [`ClientMessageId`]. This
     /// conversion is the canonical "thread inherits from the rooting user
-    /// message" rule and is the ONLY infallible bridge between the two
-    /// identity types.
+    /// message" rule; it uses the same implementation as [`ThreadId::rooted_at`].
     fn from(cmid: &ClientMessageId) -> Self {
-        Self(cmid.0.clone())
+        Self::rooted_at(cmid)
     }
 }
 
@@ -303,17 +302,8 @@ impl Message {
     /// identity tokens in one call.
     pub fn user_with_cmid(content: impl Into<String>, cmid: ClientMessageId) -> Self {
         Self {
-            role: MessageRole::User,
-            content: content.into(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
             client_message_id: Some(cmid.0),
-            thread_id: None,
-            source: None,
-            participant: None,
-            timestamp: Utc::now(),
+            ..Self::user(content)
         }
     }
 
@@ -327,19 +317,7 @@ impl Message {
     /// rationale.
     pub fn user_rooting_thread(content: impl Into<String>, cmid: ClientMessageId) -> Self {
         let thread_id = ThreadId::rooted_at(&cmid);
-        Self {
-            role: MessageRole::User,
-            content: content.into(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: Some(cmid.0),
-            thread_id: Some(thread_id.0),
-            source: None,
-            participant: None,
-            timestamp: Utc::now(),
-        }
+        Self::user_with_cmid(content, cmid).with_thread_id(thread_id)
     }
 
     /// Create an assistant message bound to an explicit [`ThreadId`].
@@ -351,44 +329,7 @@ impl Message {
     /// user" heuristic — the structural fix that closes the #649 → #740 bug
     /// chain.
     pub fn assistant_with_thread(content: impl Into<String>, thread_id: ThreadId) -> Self {
-        Self {
-            role: MessageRole::Assistant,
-            content: content.into(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: Some(thread_id.0),
-            source: None,
-            participant: None,
-            timestamp: Utc::now(),
-        }
-    }
-
-    /// Create a tool-result message bound to an explicit [`ThreadId`].
-    ///
-    /// Tool replies inherit the originating user turn's thread so a
-    /// late-arriving tool result lands under the right user bubble even when
-    /// later turns have rotated the per-chat sticky `thread_id`.
-    pub fn tool_with_thread(
-        content: impl Into<String>,
-        tool_call_id: impl Into<String>,
-        thread_id: ThreadId,
-    ) -> Self {
-        Self {
-            role: MessageRole::Tool,
-            content: content.into(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call_id.into()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: Some(thread_id.0),
-            source: None,
-            participant: None,
-            timestamp: Utc::now(),
-        }
+        Self::assistant(content).with_thread_id(thread_id)
     }
 
     /// Create a user message.
