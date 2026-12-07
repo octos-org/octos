@@ -1726,32 +1726,28 @@ mod tests {
     fn should_treat_a_stalled_docker_probe_as_unavailable() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let stall = dir.path().join("docker");
-        std::fs::write(&stall, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&stall, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let probe = |body: &str, wait: std::time::Duration| {
+            let docker = dir.path().join("docker");
+            std::fs::write(&docker, body).unwrap();
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+            super::probe_docker_linux_containers(docker.to_str().unwrap(), wait)
+        };
         let started = std::time::Instant::now();
-        assert!(!super::probe_docker_linux_containers(
-            stall.to_str().unwrap(),
+        assert!(!probe(
+            "#!/bin/sh\nsleep 30\n",
             std::time::Duration::from_millis(150)
         ));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "a stalled probe must return promptly"
         );
-
         for (body, expected) in [
             ("#!/bin/sh\necho linux\n", true),
             ("#!/bin/sh\necho windows\n", false),
             ("#!/bin/sh\nexit 1\n", false),
         ] {
-            let docker = dir.path().join("docker");
-            std::fs::write(&docker, body).unwrap();
-            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(
-                super::probe_docker_linux_containers(
-                    docker.to_str().unwrap(),
-                    std::time::Duration::from_secs(5)
-                ),
+                probe(body, std::time::Duration::from_secs(5)),
                 expected,
                 "{body}"
             );
@@ -1776,38 +1772,38 @@ mod tests {
             ..SandboxConfig::default()
         };
 
-        let bwrap = build_backend(SandboxBackendChoice::Bwrap, &config);
-        let args: Vec<String> = bwrap
+        let bwrap_args: Vec<String> = build_backend(SandboxBackendChoice::Bwrap, &config)
             .wrap_command("true", &root)
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         let root_arg = root.to_string_lossy().into_owned();
-        let ro = args
-            .windows(3)
-            .position(|args| args[0] == "--ro-bind" && args[1] == root_arg && args[2] == root_arg)
-            .unwrap();
-        let rw = args
-            .windows(3)
-            .position(|args| args[0] == "--bind" && args[1] == root_arg && args[2] == root_arg)
-            .unwrap();
+        let bind = |flag: &str| {
+            bwrap_args
+                .windows(3)
+                .position(|a| a[0] == flag && a[1] == root_arg && a[2] == root_arg)
+                .unwrap()
+        };
         assert!(
-            ro < rw,
-            "deliverable rw bind must override its ro cwd bind: {args:?}"
+            bind("--ro-bind") < bind("--bind"),
+            "deliverable rw bind must override its ro cwd bind: {bwrap_args:?}"
         );
-        assert!(!args.iter().any(|arg| arg == &sibling.to_string_lossy()));
+        assert!(
+            !bwrap_args
+                .iter()
+                .any(|arg| arg == &sibling.to_string_lossy())
+        );
 
         // Profile construction is cross-platform; only security's macOS lane
         // executes sandbox-exec. No broad write grant may appear for a sibling.
-        let macos = build_backend(SandboxBackendChoice::Macos, &config);
-        let args: Vec<String> = macos
+        let macos_args: Vec<String> = build_backend(SandboxBackendChoice::Macos, &config)
             .wrap_command("true", &root)
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let profile = &args[1];
+        let profile = &macos_args[1];
         let real = std::fs::canonicalize(&root).unwrap();
         let expected = format!("(allow file-write* (subpath \"{}\"))", real.display());
         assert!(profile.contains(&expected), "{profile}");
