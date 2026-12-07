@@ -2497,14 +2497,18 @@ async fn logout_matrix_login(
     }
 }
 
-async fn matrix_join_room(
+/// POST `/rooms/{room_id}/{membership}` (`join` or `leave`); `what` names
+/// the user-facing action in the error.
+async fn matrix_room_membership(
     http: &reqwest::Client,
     config: &MatrixUserChannelConfig,
     login: &MatrixResolvedLogin,
     room_id: &str,
+    membership: &str,
+    what: &str,
 ) -> Result<(), (StatusCode, String)> {
     let path = format!(
-        "/_matrix/client/v3/rooms/{}/join",
+        "/_matrix/client/v3/rooms/{}/{membership}",
         matrix_percent_encode_path(room_id)
     );
     let url = matrix_api_url(&config.homeserver, &path);
@@ -2520,36 +2524,7 @@ async fn matrix_join_room(
         let body = matrix_error_body(resp).await;
         return Err((
             StatusCode::BAD_GATEWAY,
-            format!("Matrix join room failed (status={status}): {body}"),
-        ));
-    }
-    Ok(())
-}
-
-async fn matrix_leave_room(
-    http: &reqwest::Client,
-    config: &MatrixUserChannelConfig,
-    login: &MatrixResolvedLogin,
-    room_id: &str,
-) -> Result<(), (StatusCode, String)> {
-    let path = format!(
-        "/_matrix/client/v3/rooms/{}/leave",
-        matrix_percent_encode_path(room_id)
-    );
-    let url = matrix_api_url(&config.homeserver, &path);
-    let resp = http
-        .post(&url)
-        .bearer_auth(&login.access_token)
-        .json(&json!({}))
-        .send()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = matrix_error_body(resp).await;
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            format!("Matrix reject invite failed (status={status}): {body}"),
+            format!("Matrix {what} failed (status={status}): {body}"),
         ));
     }
     Ok(())
@@ -2795,7 +2770,8 @@ pub async fn accept_my_matrix_invite(
 
     let http = matrix_http_client();
     let login = resolve_matrix_login(&http, &config).await?;
-    let join_result = matrix_join_room(&http, &config, &login, &room_id).await;
+    let join_result =
+        matrix_room_membership(&http, &config, &login, &room_id, "join", "join room").await;
     logout_matrix_login(&http, &config.homeserver, &login).await;
     join_result?;
 
@@ -2846,7 +2822,8 @@ pub async fn reject_my_matrix_invite(
 
     let http = matrix_http_client();
     let login = resolve_matrix_login(&http, &config).await?;
-    let leave_result = matrix_leave_room(&http, &config, &login, &room_id).await;
+    let leave_result =
+        matrix_room_membership(&http, &config, &login, &room_id, "leave", "reject invite").await;
     logout_matrix_login(&http, &config.homeserver, &login).await;
     leave_result?;
 

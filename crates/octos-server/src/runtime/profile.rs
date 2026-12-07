@@ -25,7 +25,7 @@ use tracing::{info, warn};
 use crate::config::Config;
 use crate::cron_tool::CronTool;
 use crate::profiles::{ReviewConfig, UserProfile, config_from_profile};
-use crate::qos_catalog::{ExporterMode, build_adaptive_provider_chain};
+use crate::qos_catalog::build_adaptive_provider_chain;
 use crate::runtime::embedder::create_embedder_async;
 use crate::runtime::profile_env::{
     apply_resolved_profile_llm_env, build_research_synthesis_config, profile_plugin_env,
@@ -1391,7 +1391,6 @@ impl ProfileRuntime {
             &config,
             data_dir,
             no_retry,
-            ExporterMode::Spawn,
         )?;
         let llm = bundle.llm.clone();
         let adaptive_router = bundle.adaptive_router.clone();
