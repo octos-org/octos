@@ -81,9 +81,6 @@ impl Lane {
 /// doesn't follow long structured prompts strongly enough to invoke
 /// `mofa_slides`. Production providers are now pinned into each
 /// opinionated lane so RFC-3 is no longer inert on the live fleet.
-/// `wisemodel` entries are kept for backward compatibility with
-/// non-fleet profiles. Order: `anthropic` first (premium user pick),
-/// then production providers (fleet match), then legacy compat.
 pub fn default_lane_candidates(lane: Lane) -> Vec<(String, String)> {
     let pairs: &[(&str, &str)] = match lane {
         Lane::InstructionStrong => &[
@@ -102,8 +99,6 @@ pub fn default_lane_candidates(lane: Lane) -> Vec<(String, String)> {
             // `moonshot/kimi-k2.6`). MUST be present so the mini1 chain
             // matches; ordered AFTER k2.5 per the precedence above.
             ("moonshot", "kimi-k2.6"),
-            // Legacy compat: non-fleet profiles routing via wisemodel.
-            ("wisemodel", "kimi-k2.5"),
             ("openai", "gpt-4.1"),
         ],
         Lane::CodeCapable => &[
@@ -117,8 +112,6 @@ pub fn default_lane_candidates(lane: Lane) -> Vec<(String, String)> {
         Lane::FastChat => &[
             // Production fleet primary for short-turn chat.
             ("moonshot", "kimi-k2.6"),
-            // Legacy compat: non-fleet profiles routing via wisemodel.
-            ("wisemodel", "kimi-k2.6"),
             ("deepseek", "deepseek-chat"),
             ("openai", "gpt-4o-mini"),
         ],
