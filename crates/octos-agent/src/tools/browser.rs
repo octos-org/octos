@@ -4,6 +4,7 @@
 //! Feature-gated behind `browser`.
 
 pub mod downloads;
+mod effect_download;
 mod effect_submit;
 pub mod effects;
 pub mod handoff;
@@ -278,16 +279,16 @@ impl Tool for BrowserTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["navigate", "get_text", "get_html", "click", "type", "screenshot", "evaluate", "find_elements", "get_links", "submit", "close"],
+                    "enum": ["navigate", "get_text", "get_html", "click", "type", "screenshot", "evaluate", "find_elements", "get_links", "submit", "download", "close"],
                     "description": "Action to perform"
                 },
                 "url": {
                     "type": "string",
-                    "description": "URL to navigate to (for 'navigate' action)"
+                    "description": "URL to navigate to or download from (for 'navigate' and 'download' actions)"
                 },
                 "selector": {
                     "type": "string",
-                    "description": "CSS selector (for 'click', 'type', 'find_elements', and 'submit' actions)"
+                    "description": "CSS selector (for 'click', 'type', 'find_elements', 'submit', and 'download' actions)"
                 },
                 "text": {
                     "type": "string",
@@ -318,6 +319,7 @@ impl Tool for BrowserTool {
             "find_elements",
             "get_links",
             "submit",
+            "download",
             "close",
         ];
         if !VALID_ACTIONS.contains(&input.action.as_str()) {
@@ -413,6 +415,15 @@ impl Tool for BrowserTool {
             if input.action == "submit" {
                 return effect_submit::run_managed_submit(browser, input.selector.as_deref()).await;
             }
+            if input.action == "download" {
+                return effect_download::run_managed_download(
+                    browser,
+                    input.selector.as_deref(),
+                    input.url.as_deref(),
+                    timeout,
+                )
+                .await;
+            }
             if browser.is_paused_for_human() {
                 return Ok(failed_action(
                     "Session browser is paused for owner handoff; wait for the owner to resume",
@@ -433,8 +444,20 @@ impl Tool for BrowserTool {
                         .await
                         .unwrap_or(effects::ClickEffectKind::Normal)
                 };
-                if kind == effects::ClickEffectKind::Submit {
-                    return effect_submit::run_managed_submit(browser, Some(sel)).await;
+                match kind {
+                    effects::ClickEffectKind::Submit => {
+                        return effect_submit::run_managed_submit(browser, Some(sel)).await;
+                    }
+                    effects::ClickEffectKind::Download => {
+                        return effect_download::run_managed_download(
+                            browser,
+                            Some(sel),
+                            None,
+                            timeout,
+                        )
+                        .await;
+                    }
+                    effects::ClickEffectKind::Normal => {}
                 }
             }
             let _action = browser.action.lock().await;
@@ -476,9 +499,9 @@ impl Tool for BrowserTool {
                 }
             };
         }
-        if input.action == "submit" {
+        if matches!(input.action.as_str(), "submit" | "download") {
             return Ok(failed_action(
-                "Browser submit requires a managed session browser",
+                "Browser submit and download require a managed session browser",
             ));
         }
         let session_arc = self.session.clone();
