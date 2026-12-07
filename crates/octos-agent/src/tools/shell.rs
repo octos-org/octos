@@ -985,6 +985,10 @@ impl Tool for ShellTool {
         "shell"
     }
 
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn description(&self) -> &str {
         "Execute a shell command. Truncated output includes a full log path for read_file/grep."
     }
@@ -1423,7 +1427,7 @@ impl Tool for ShellTool {
 /// negative PID targets the entire process group — real because the
 /// foreground spawn installs `process_group(0)` (T-0241); the direct-PID
 /// signal remains as a fallback for a child that re-grouped itself.
-async fn terminate_process_tree(child_pid: Option<u32>) {
+pub(super) async fn terminate_process_tree(child_pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = child_pid {
         use tokio::process::Command as AsyncCommand;
