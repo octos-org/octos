@@ -3811,7 +3811,7 @@ fn build_portal_state(
     let mut all_profiles = ps.list().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     all_profiles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
-    match identity {
+    let (self_id, kind) = match identity {
         AuthIdentity::Admin => {
             ensure_admin_profile(ps)?;
             if !all_profiles
@@ -3823,92 +3823,18 @@ fn build_portal_state(
                 }
             }
             all_profiles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-
-            let accessible_profiles = all_profiles
-                .into_iter()
-                .map(|profile| {
-                    let is_self_profile = profile.id == ADMIN_PROFILE_ID;
-                    AccessibleProfileSummary {
-                        id: profile.id.clone(),
-                        name: profile.name,
-                        parent_id: profile.parent_id.clone(),
-                        relationship: if is_self_profile {
-                            ProfileRelationship::SelfProfile
-                        } else {
-                            ProfileRelationship::AdminManaged
-                        },
-                        api_scope: if is_self_profile {
-                            ProfileApiScope::SelfService
-                        } else {
-                            ProfileApiScope::Admin
-                        },
-                        route_base: if is_self_profile {
-                            "/my".into()
-                        } else {
-                            format!("/profile/{}", profile.id)
-                        },
-                        can_manage_sub_accounts: profile.parent_id.is_none(),
-                    }
-                })
-                .collect();
-
-            Ok(PortalState {
-                kind: if is_login_ready_email(&user.email) {
-                    PortalKind::Admin
-                } else {
-                    PortalKind::BootstrapAdmin
-                },
-                home_profile_id: ADMIN_PROFILE_ID.into(),
-                home_route: "/my".into(),
-                can_access_admin_portal: true,
-                can_manage_users: true,
-                sub_account_limit: crate::profiles::MAX_SUB_ACCOUNTS_PER_PARENT,
-                accessible_profiles,
-            })
+            let kind = if is_login_ready_email(&user.email) {
+                PortalKind::Admin
+            } else {
+                PortalKind::BootstrapAdmin
+            };
+            (ADMIN_PROFILE_ID.to_string(), kind)
         }
         AuthIdentity::User {
             id,
             role: UserRole::Admin,
             ..
-        } => {
-            let accessible_profiles = all_profiles
-                .into_iter()
-                .map(|profile| {
-                    let is_self_profile = profile.id == *id;
-                    AccessibleProfileSummary {
-                        id: profile.id.clone(),
-                        name: profile.name,
-                        parent_id: profile.parent_id.clone(),
-                        relationship: if is_self_profile {
-                            ProfileRelationship::SelfProfile
-                        } else {
-                            ProfileRelationship::AdminManaged
-                        },
-                        api_scope: if is_self_profile {
-                            ProfileApiScope::SelfService
-                        } else {
-                            ProfileApiScope::Admin
-                        },
-                        route_base: if is_self_profile {
-                            "/my".into()
-                        } else {
-                            format!("/profile/{}", profile.id)
-                        },
-                        can_manage_sub_accounts: profile.parent_id.is_none(),
-                    }
-                })
-                .collect();
-
-            Ok(PortalState {
-                kind: PortalKind::Admin,
-                home_profile_id: id.clone(),
-                home_route: "/my".into(),
-                can_access_admin_portal: true,
-                can_manage_users: true,
-                sub_account_limit: crate::profiles::MAX_SUB_ACCOUNTS_PER_PARENT,
-                accessible_profiles,
-            })
-        }
+        } => (id.clone(), PortalKind::Admin),
         AuthIdentity::User {
             id,
             role: UserRole::User,
@@ -3948,7 +3874,7 @@ fn build_portal_state(
                 }));
             }
 
-            Ok(PortalState {
+            return Ok(PortalState {
                 kind: if is_sub_account {
                     PortalKind::SubAccount
                 } else {
@@ -3960,7 +3886,46 @@ fn build_portal_state(
                 can_manage_users: false,
                 sub_account_limit: crate::profiles::MAX_SUB_ACCOUNTS_PER_PARENT,
                 accessible_profiles,
-            })
+            });
         }
-    }
+    };
+
+    // Admin portals list every profile; the caller's own is the self-service one.
+    let accessible_profiles = all_profiles
+        .into_iter()
+        .map(|profile| {
+            let is_self_profile = profile.id == self_id;
+            AccessibleProfileSummary {
+                id: profile.id.clone(),
+                name: profile.name,
+                parent_id: profile.parent_id.clone(),
+                relationship: if is_self_profile {
+                    ProfileRelationship::SelfProfile
+                } else {
+                    ProfileRelationship::AdminManaged
+                },
+                api_scope: if is_self_profile {
+                    ProfileApiScope::SelfService
+                } else {
+                    ProfileApiScope::Admin
+                },
+                route_base: if is_self_profile {
+                    "/my".into()
+                } else {
+                    format!("/profile/{}", profile.id)
+                },
+                can_manage_sub_accounts: profile.parent_id.is_none(),
+            }
+        })
+        .collect();
+
+    Ok(PortalState {
+        kind,
+        home_profile_id: self_id,
+        home_route: "/my".into(),
+        can_access_admin_portal: true,
+        can_manage_users: true,
+        sub_account_limit: crate::profiles::MAX_SUB_ACCOUNTS_PER_PARENT,
+        accessible_profiles,
+    })
 }
