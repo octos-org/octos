@@ -195,7 +195,8 @@ jobs:
           run() {
             local expected=$1; shift
             local targets="-p octos-cli -p octos-llm -p voice -p octos-agent -p octos-services -p octos-research
-              -p octos-memory --lib --bins --test serve_host_managed --test serve_host_scoped --test serve_sigterm"
+              -p octos-memory --lib --bins --test serve_host_managed --test serve_host_scoped --test serve_sigterm
+              --test serve_auth_401"
             # shellcheck disable=SC2086
             cargo test --locked $targets --no-run
             # shellcheck disable=SC2086
@@ -207,7 +208,8 @@ jobs:
               exit 1
             fi
           }
-          run 18 \
+          run 19 \
+            expired_session_gets_the_rfc6750_hint_once_forged_stays_uniform \
             api::handlers::session_mutation_tests::session_mutation_unreachable_gateway_preserves_only_actual_local_success \
             commands::office::tests::accept_changes_rejects_non_utf8_input_with_context \
             api::ui_protocol_transport::im_bridge::tests::a_deleted_chat_runs_nothing_more \

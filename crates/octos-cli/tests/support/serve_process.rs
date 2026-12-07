@@ -179,6 +179,18 @@ pub fn read_dir_logs_concat(dir: &Path) -> String {
 
 /// No downloaded model payload (including an in-progress `.part` file) may
 /// appear in the private data dir when the fixture disables model downloads.
+/// Block until `base` answers HTTP (any status) or give up.
+pub fn wait_ready(base: &str) {
+    let client = reqwest::blocking::Client::new();
+    for _ in 0..80 {
+        if client.get(format!("{base}/api/my/profile")).send().is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    panic!("serve did not start");
+}
+
 pub fn no_model_payload(data_dir: &Path) -> bool {
     std::fs::read_dir(data_dir.join("models"))
         .map(|mut entries| entries.next().is_none())
