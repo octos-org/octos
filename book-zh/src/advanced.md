@@ -497,6 +497,10 @@ Shell 命令在沙箱中运行以实现隔离。支持三种后端：
 - 协议：`session/goal/set`、`session/goal/get`、`session/goal/clear`（通知 `session/goal/updated`、`session/goal/cleared`）。特性标志：必须**同时**协商 `coding.autonomy.v1` **和** `coding.goal_runtime.v1`（只声明组标志会得到 `method_not_supported`）。
 - 适用于「一直做到 X 完成」类工作。清除目标会停止**未来**的再次触发，但**不会**中止已在进行中的轮次——要停止正在运行的工作，请调用 `turn/interrupt`。
 
+#### 操作者状态迁移
+
+`octos goal reopen`（允许 `blocked`/`paused`/`budget_limited` → `active`）与 `octos goal archive`（任意状态 → `archived`，终态且不可逆）通过运行中的 `octos serve` 的本地控制 socket 驱动 `session/goal/operator_transition`。CLI 的退出码报告的是**提交**结果：提交前拒绝（非法迁移、未知 goal）非零退出；已提交的迁移退出码为零。提交后 serve 会回读 live 状态、supervisor store 与 goal ledger 三方；当三方对账不一致时（例如 ledger 文件缺失），命令仍以零退出并在 stdout 报告已提交状态，另在 stderr 输出 `warning: transition committed but three-way reconciliation failed: …`——脚本可依赖退出码判断提交结果、grep stderr 区分降级状态。
+
 ### 循环（Loops）
 
 **循环**是周期性的 agent 运行，有三种模式：**固定间隔**（每 N 秒触发）、**自定步调**（模型通过发出 `<<loop-next-in: …>>` 提示自行决定下次节奏；未指定时默认 15 分钟）或**维护**（每次触发时重新解析并运行一段维护提示——若找到 `loop.md` 覆盖文件则用之，否则用内置默认）。循环持续触发，直到被暂停、删除、达到 10,000 次触发上限——**或到期**：每个循环都会被打上 `expires_at_ms = now + 7 天`，一旦过期，即使未达触发上限，到期扫描也会跳过它。
