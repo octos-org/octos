@@ -6,11 +6,11 @@ use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 
-use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, format_duration};
+use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, gateway_status};
 
 // ── admin_list_sub_accounts ───────────────────────────────────────────
 
-pub struct ListSubAccountsTool {
+pub(crate) struct ListSubAccountsTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -52,14 +52,10 @@ impl Tool for ListSubAccountsTool {
             Ok(subs) => {
                 let items = subs.as_array().cloned().unwrap_or_default();
                 if items.is_empty() {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "No sub-accounts found for profile '{}'.",
-                            input.profile_id
-                        ),
-                        success: true,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::ok(format!(
+                        "No sub-accounts found for profile '{}'.",
+                        input.profile_id
+                    )));
                 }
 
                 let mut lines = Vec::new();
@@ -70,21 +66,7 @@ impl Tool for ListSubAccountsTool {
                         .get("enabled")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let status = item.get("status").unwrap_or(&serde_json::Value::Null);
-                    let running = status
-                        .get("running")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let pid = status
-                        .get("pid")
-                        .and_then(|v| v.as_u64())
-                        .map(|p| format!("PID {p}"))
-                        .unwrap_or_default();
-                    let uptime = status
-                        .get("uptime_secs")
-                        .and_then(|v| v.as_i64())
-                        .map(format_duration)
-                        .unwrap_or_default();
+                    let (running, pid, uptime) = gateway_status(item);
 
                     let channels = item
                         .get("config")
@@ -105,29 +87,23 @@ impl Tool for ListSubAccountsTool {
                     ));
                 }
 
-                Ok(ToolResult {
-                    output: format!(
-                        "{} sub-accounts for '{}':\n{}",
-                        items.len(),
-                        input.profile_id,
-                        lines.join("\n")
-                    ),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "{} sub-accounts for '{}':\n{}",
+                    items.len(),
+                    input.profile_id,
+                    lines.join("\n")
+                )))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to list sub-accounts: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to list sub-accounts: {e}"
+            ))),
         }
     }
 }
 
 // ── admin_create_sub_account ──────────────────────────────────────────
 
-pub struct CreateSubAccountTool {
+pub(crate) struct CreateSubAccountTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -218,20 +194,14 @@ impl Tool for CreateSubAccountTool {
             Ok(resp) => {
                 let sub_id = resp.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                 let name = resp.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-                Ok(ToolResult {
-                    output: format!(
-                        "Created sub-account '{name}' ({sub_id}) under parent '{}'.",
-                        input.profile_id
-                    ),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "Created sub-account '{name}' ({sub_id}) under parent '{}'.",
+                    input.profile_id
+                )))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to create sub-account: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to create sub-account: {e}"
+            ))),
         }
     }
 }

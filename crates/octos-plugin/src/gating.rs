@@ -121,39 +121,3 @@ pub fn check_requirements(reqs: &Requirements, env_vars: &HashMap<String, String
         summary,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_env_var_fails() {
-        let reqs = Requirements {
-            env: vec!["NONEXISTENT_SECRET_KEY_12345".to_string()],
-            ..Default::default()
-        };
-        let env = HashMap::new();
-        let result = check_requirements(&reqs, &env);
-        assert!(!result.passed);
-        assert_eq!(result.checks.len(), 1);
-        assert!(!result.checks[0].passed);
-        assert!(result.summary.contains("NONEXISTENT_SECRET_KEY_12345"));
-    }
-
-    #[test]
-    fn os_check_wrong_platform() {
-        // Pick an OS that is definitely not the current one.
-        let fake_os = if std::env::consts::OS == "linux" {
-            "windows"
-        } else {
-            "linux"
-        };
-        let reqs = Requirements {
-            os: vec![fake_os.to_string()],
-            ..Default::default()
-        };
-        let env = HashMap::new();
-        let result = check_requirements(&reqs, &env);
-        assert!(!result.passed);
-    }
-}

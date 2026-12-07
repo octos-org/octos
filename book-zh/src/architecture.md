@@ -5,9 +5,9 @@
 octos 是一个 Rust 工作区（Edition 2024，rust-version 1.85.0），提供编码 Agent CLI 和多频道消息网关。通过 rustls 实现纯 Rust TLS（无 OpenSSL 依赖）。错误处理使用 `eyre`/`color-eyre`。
 
 **工作区成员**（取自 `Cargo.toml`）：
-- **分层核心**（7 个）：`octos-core`（共享类型）→ `octos-memory` + `octos-llm` → `octos-agent`（agent 循环、工具、沙箱、MCP、压缩）→ `octos-cli`（命令、配置、serve/API），外加 `octos-bus`（14 个渠道、会话、合并、cron）与 `octos-diagnostics`（支撑 `octos doctor`）。
-- **agent 周边**（4 个）：`octos-plugin`（插件/技能 SDK）、`octos-swarm`（多 agent 契约创作）、`octos-sandbox`、`octos-dora-mcp`。
-- **内置技能 crate**（15 个）：`crates/app-skills/` 下每个应用技能都是独立 crate——`news`、`deep-search`、`deep-crawl`、`send-email`、`account-manager`、`time`、`weather`、`smart-home`、`wechat-bridge`、`skill-evolve`，以及 `harness-starter-{generic,report,audio,coding}` 模板——再加上 `platform-skills/voice`（ASR/TTS）。
+- **分层核心**（6 个）：`octos-core`（共享类型）→ `octos-memory` + `octos-llm` → `octos-agent`（agent 循环、工具、沙箱、MCP、压缩）→ `octos-cli`（命令、配置、serve/API），外加 `octos-bus`（14 个渠道、会话、合并、cron）与 `octos-diagnostics`（支撑 `octos doctor`）。
+- **agent 周边**（2 个）：`octos-plugin`（插件/技能 SDK）、`octos-sandbox`。
+- **内置技能 crate**（5 个）：`crates/app-skills/` 下每个应用技能都是独立 crate——`deep-search`、`deep-crawl`、`weather`、`smart-home`——再加上 `platform-skills/voice`（ASR/TTS）。
 
 （Web SPA 与终端客户端分别位于独立的 `octos-web` 和 `octoscode` 仓库，通过 UI Protocol 与 `octos serve` 通信。）
 
@@ -29,126 +29,11 @@ octos 是一个 Rust 工作区（Edition 2024，rust-version 1.85.0），提供�
 
 ---
 
-## octos-core — 基础类型
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-core-a}}
 
-无内部依赖的共享类型。仅依赖 serde、chrono、uuid、eyre。
+该 tagged enum 是**子 agent** 的协作频道。**Peers** 的协作方式不同——通过主权会话和文件黑板，而非带内消息；见[子 Agent 与 Peers](#sub-agents--peers)。
 
-`MessageRole` 实现了 `as_str() -> &'static str` 和 `Display`，用于跨提供商的一致字符串转换（system/user/assistant/tool）。
-
-### 任务模型
-
-```rust
-pub struct Task {
-    pub id: TaskId,                   // UUID v7 (temporal ordering)
-    pub parent_id: Option<TaskId>,    // For subtasks
-    pub status: TaskStatus,
-    pub kind: TaskKind,
-    pub context: TaskContext,
-    pub result: Option<TaskResult>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-```
-
-**TaskId**：基于 `Uuid` 的新类型。通过 `Uuid::now_v7()` 生成 UUID v7。实现 Display、FromStr、Default。
-
-**TaskStatus**（标记枚举，`"state"` 判别器）：
-- `Pending` — 等待分配
-- `InProgress { agent_id: AgentId }` — 执行中
-- `Blocked { reason: String }` — 等待依赖
-- `Completed` — 成功
-- `Failed { error: String }` — 失败（附带消息）
-
-**TaskKind**（标记枚举，`"type"` 判别器）：
-- `Plan { goal: String }`
-- `Code { instruction: String, files: Vec<PathBuf> }`
-- `Review { diff: String }`
-- `Test { command: String }`
-- `Custom { name: String, params: serde_json::Value }`
-
-**TaskContext**：
-- `working_dir: PathBuf`、`git_state: Option<GitState>`、`working_memory: Vec<Message>`、`episodic_refs: Vec<EpisodeRef>`、`files_in_scope: Vec<PathBuf>`
-
-**TaskResult**：
-- `success: bool`、`output: String`、`files_modified: Vec<PathBuf>`、`subtasks: Vec<TaskId>`、`token_usage: TokenUsage`
-
-**TokenUsage**：`input_tokens: u32`、`output_tokens: u32`（默认 0/0）
-
-### 消息类型
-
-```rust
-pub struct Message {
-    pub role: MessageRole,           // System | User | Assistant | Tool
-    pub content: String,
-    pub media: Vec<String>,          // File paths (images, audio)
-    pub tool_calls: Option<Vec<ToolCall>>,
-    pub tool_call_id: Option<String>,
-    pub timestamp: DateTime<Utc>,
-}
-
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: serde_json::Value,
-}
-```
-
-### 网关协议
-
-```rust
-pub struct InboundMessage {       // channel → agent
-    pub channel: String,          // "telegram", "cli", "discord", etc.
-    pub sender_id: String,
-    pub chat_id: String,
-    pub content: String,
-    pub timestamp: DateTime<Utc>,
-    pub media: Vec<String>,
-    pub metadata: serde_json::Value,
-}
-
-pub struct OutboundMessage {      // agent → channel
-    pub channel: String,
-    pub chat_id: String,
-    pub content: String,
-    pub reply_to: Option<String>,
-    pub media: Vec<String>,
-    pub metadata: serde_json::Value,
-}
-```
-
-`InboundMessage::session_key()` 派生 `SessionKey::new(channel, chat_id)` — 格式为 `"{channel}:{chat_id}"`。
-
-### Agent 间协调
-
-```rust
-pub enum AgentMessage {           // tagged: "type", snake_case
-    TaskAssign { task: Box<Task> },
-    TaskUpdate { task_id: TaskId, status: TaskStatus },
-    TaskComplete { task_id: TaskId, result: TaskResult },
-    ContextRequest { task_id: TaskId, query: String },
-    ContextResponse { task_id: TaskId, context: Vec<Message> },
-}
-```
-
-该带标签枚举是**子 Agent** 的协调通道。**对等 Agent** 的协调方式不同 —— 通过自治会话与文件黑板，而非带内消息；参见[多 Agent 编排](./multi-agent.md)。
-
-### 错误系统
-
-```rust
-pub struct Error {
-    pub kind: ErrorKind,
-    pub context: Option<String>,      // Chained context
-    pub suggestion: Option<String>,   // Actionable fix hint
-}
-```
-
-**ErrorKind 变体**：TaskNotFound、AgentNotFound、InvalidStateTransition、LlmError、ApiError（状态码感知：401→检查密钥，429→限流）、ToolError、ConfigError、ApiKeyNotSet、UnknownProvider、Timeout、ChannelError、SessionError、IoError、SerializationError、Other(eyre::Report)。
-
-### 工具函数
-
-`truncate_utf8(s: &mut String, max_len: usize, suffix: &str)` — 在 UTF-8 字符边界处原地截断。截断后追加后缀。用于所有工具输出。
-
----
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-core-b}}
 
 ## octos-llm — LLM 提供商抽象
 
@@ -478,10 +363,11 @@ pub struct Episode {
 - `MEMORY.md` — 长期记忆（全量覆写）
 - `YYYY-MM-DD.md` — 每日笔记（带日期头的追加）
 
-**`get_memory_context()`** 构建系统提示注入：
-1. `## Long-term Memory` — 完整的 MEMORY.md
+**`get_injectable_context(max_tokens)`** 按 token 上限构建提示词记忆块：
+1. `## Long-term Memory` — MEMORY.md，必要时截断
 2. `## Recent Activity` — 7 天滚动窗口的每日笔记
 3. `## Today's Notes` — 当天内容
+4. `## Memory Bank` — 实体摘要
 
 ### HybridIndex — BM25 + 向量搜索
 
@@ -586,7 +472,7 @@ pub struct AgentConfig {
 
 ### 内置应用技能（`bundled_app_skills.rs`）
 
-编译时嵌入的应用技能条目。每个应用技能 crate（news、deep-search、deep-crawl 等）注册为运行时可用的内置技能。
+编译时嵌入的应用技能条目。每个应用技能 crate（deep-search、deep-crawl 等）注册为运行时可用的内置技能。
 
 ### 引导（`bootstrap.rs`）
 
@@ -867,7 +753,7 @@ pub struct PluginToolDef {
 pub struct PluginLoader;  // stateless, all methods are associated functions
 ```
 
-**`load_into(registry, dirs)`**：
+**`load_into_with_options(registry, dirs, extra_env, options)`**：
 1. 扫描每个目录的子目录
 2. 对每个子目录查找 `manifest.json`
 3. 解析清单，查找可执行文件（先尝试目录名，再尝试 `main`）
@@ -940,38 +826,9 @@ pub enum ProgressEvent {
 }
 ```
 
-#### 实现（3 种）
+#### 实现（2 种）
 
 **SilentReporter** — 空操作，未配置报告器时用作默认值。
-
-**ConsoleReporter** — 带 ANSI 颜色和流式支持的 CLI 输出：
-
-```rust
-pub struct ConsoleReporter {
-    use_colors: bool,
-    verbose: bool,
-    stdout: Mutex<BufWriter<Stdout>>,  // buffered for streaming chunks
-}
-```
-
-| 事件 | 输出 |
-|---|---|
-| Thinking | `\r⟳ Thinking... (iteration N)`（覆写行，黄色） |
-| Response | `◆ first 3 lines...`（青色，清除 Thinking 行） |
-| ToolStarted | `\r⚙ Running tool_name...`（覆写行，黄色） |
-| ToolCompleted | `✓ tool_name (duration)` 绿色 或 `✗ tool_name` 红色；verbose：5 行输出 + `...` |
-| FileModified | `📝 Modified: path`（绿色） |
-| TokenUsage | `Tokens: N in, N out`（仅 verbose，暗色） |
-| TaskCompleted | `✓ Completed N iterations, Xs` 或 `✗ Failed after N iterations` |
-| TaskInterrupted | `⚠ Interrupted after N iterations.`（黄色） |
-| MaxIterationsReached | `⚠ Reached max iterations limit (N).`（黄色） |
-| TokenBudgetExceeded | `⚠ Token budget exceeded (used, limit).`（黄色） |
-| StreamChunk | 写入缓冲 stdout；仅在 `\n` 时 flush（减少系统调用） |
-| StreamDone | Flush + 换行 |
-| CostUpdate | `Tokens: N in / N out \| Cost: $X.XXXX` |
-| TaskStarted | `▶ Task: id`（仅 verbose，暗色） |
-
-**持续时间格式化**：>1s → `{:.1}s`，≤1s → `{N}ms`。
 
 **EventBroadcaster**（feature：`api`，`octos-cli/src/api/events.rs:32`）— 进程级广播器，将进度事件转换为 JSON 并发布到 `tokio::sync::broadcast` 频道。聊天传输层已无任何 SSE 线路；JSON 帧供 harness/admin `/api/events/harness` 端点、swarm 事件发布器以及 UI Protocol v1 WS 桥接消费：
 
@@ -993,21 +850,9 @@ pub struct EventBroadcaster {
 
 订阅者通过 `EventBroadcaster::subscribe() -> broadcast::Receiver<String>` 接收事件。发送错误（无订阅者）静默忽略。
 
-### 执行环境（`exec_env.rs`）
-
-`ExecEnvironment` trait 包含 `exec(cmd, args, env)`、`read_file(path)`、`write_file(path, content)`、`file_exists(path)`、`list_dir(path)`。两种实现：`LocalEnvironment`（tokio::process::Command）和 `DockerEnvironment`（docker exec）。环境变量通过共享的 `BLOCKED_ENV_VARS` 清理。Docker 路径验证防止注入字符（`\0`、`\n`、`\r`、`:`）。Docker 环境变量通过 `--env` 标志转发。
-
-### 提供商工具集（`provider_tools.rs`）
-
-`ToolAdjustment`（prefer、demote、aliases、extras）按 LLM 提供商配置。`ProviderToolsets` 注册表包含 `with_defaults()` 用于 openai/anthropic/google。用于按提供商优化工具展示（例如 OpenAI 偏好 shell/read_file，降低 diff_edit）。
-
 ### 类型化回合（`turn.rs`）
 
 `Turn` 用 `TurnKind`（UserInput、AssistantResponse、ToolResult、SteeringFollowUp、SystemReminder、RetrievedContext）和迭代次数包装 `Message`。`turns_to_messages()` 转换回 `Vec<Message>` 用于 LLM 调用。支持对对话历史的语义分析。
-
-### 事件总线（`event_bus.rs`）
-
-`EventBus` 包含类型化的 `EventSubscriber`，用于 Agent 内部的发布/订阅。解耦事件生产者（工具执行、LLM 调用）与消费者（日志、指标、UI 更新）。
 
 ### 循环检测（`loop_detect.rs`）
 
@@ -1019,11 +864,7 @@ pub struct EventBroadcaster {
 
 ### 引导（`steering.rs`）
 
-`SteeringMessage` 包含 `SteeringSender`/`SteeringReceiver`（mpsc 通道）。允许在对话中途从外部控制 Agent 行为（如注入引导、改变策略）。
-
-### 提示层（`prompt_layer.rs`）
-
-`PromptLayerBuilder` 用于从多个来源组合系统提示（基础提示、人设、用户上下文、记忆、技能）。各层按顺序拼接，可配置分隔符。
+`SteerBuffer`（以 `SharedSteerBuffer` 共享）暂存回合中途到达的用户输入；Agent 循环在每轮迭代开始时按先进先出取出，作为普通用户消息追加。引导不是中断。
 
 ---
 
@@ -1060,12 +901,9 @@ pub trait Channel: Send + Sync {
 | **CLI** | stdin/stdout | （始终启用） | 无 | 无 |
 | **Telegram** | teloxide 长轮询 | `telegram` | Bot token (env) | teloxide 内置 |
 | **Discord** | serenity gateway | `discord` | Bot token (env) | serenity 内置 |
-| **Slack** | Socket Mode (tokio-tungstenite) | `slack` | Bot token + App token | message_ts |
-| **WhatsApp** | WebSocket 桥接 (ws://localhost:3001) | `whatsapp` | Baileys 桥接 | HashSet（10K 上限，溢出时清空） |
 | **飞书** | WebSocket (tokio-tungstenite) | `feishu` | App ID + Secret → tenant token (TTL 6000s) | HashSet（10K 上限，溢出时清空） |
 | **邮件** | IMAP 轮询 + SMTP 发送 | `email` | 用户名/密码，rustls TLS | IMAP UNSEEN 标志 |
 | **企业微信** | 企业微信 API | `wecom` | Corp ID + Agent Secret | message_id |
-| **Twilio** | Twilio SMS/MMS | `twilio` | Account SID + Auth Token | message SID |
 
 **邮件细节**：IMAP 通过 `async-imap` + rustls 接收（轮询未读，标记 \Seen）。SMTP 通过 `lettre` 发送（端口 465=隐式 TLS，其他=STARTTLS）。`mailparse` 用于 RFC822 正文提取。正文通过 `truncate_utf8(max_body_chars)` 截断。
 
@@ -1085,7 +923,6 @@ pub trait Channel: Send + Sync {
 |---|---|
 | Telegram | 4000 |
 | Discord | 1900 |
-| Slack | 3900 |
 
 **断开优先级**：段落（`\n\n`）> 换行（`\n`）> 句号（`. `）> 空格（` `）> 硬截断。
 
@@ -1130,7 +967,7 @@ JSON 持久化位于 `.octos/cron.json`。
 | `status` | 显示配置、提供商、API 密钥、引导文件 |
 | `auth login/logout/status` | OAuth PKCE（OpenAI）、设备码、粘贴 token |
 | `cron list/add/remove/enable` | CLI 定时任务管理 |
-| `channels status/login` | 频道编译状态、WhatsApp 桥接设置 |
+| `channels status` | 频道编译状态 |
 | `skills list/install/remove` | 技能管理、GitHub 获取 |
 | `office` | Office/工作区管理 |
 | `account` | 账户管理 |
@@ -1252,8 +1089,6 @@ JSON 持久化位于 `.octos/cron.json`。
 # octos-bus
 telegram = ["teloxide"]
 discord  = ["serenity"]
-slack    = ["tokio-tungstenite"]
-whatsapp = ["tokio-tungstenite"]
 feishu   = ["tokio-tungstenite"]
 email    = ["async-imap", "tokio-rustls", "rustls", "webpki-roots", "lettre", "mailparse"]
 
@@ -1264,18 +1099,14 @@ admin-bot = [...]                   # admin/ directory tools
 
 # octos-bus (additional)
 wecom    = [...]                    # WeCom/WeChat Work channel
-twilio   = [...]                    # Twilio SMS/MMS channel
 
 # octos-cli
 api      = ["axum", "tower-http", "futures"]
 telegram = ["octos-bus/telegram"]
 discord  = ["octos-bus/discord"]
-slack    = ["octos-bus/slack"]
-whatsapp = ["octos-bus/whatsapp"]
 feishu   = ["octos-bus/feishu"]
 email    = ["octos-bus/email"]
 wecom    = ["octos-bus/wecom"]
-twilio   = ["octos-bus/twilio"]
 ```
 
 ---
@@ -1313,8 +1144,8 @@ crates/
 ├── octos-bus/src/
 │   ├── lib.rs, bus.rs, channel.rs, session.rs, coalesce.rs, media.rs
 │   ├── cli_channel.rs, telegram_channel.rs, discord_channel.rs
-│   ├── slack_channel.rs, whatsapp_channel.rs, feishu_channel.rs, email_channel.rs
-│   ├── wecom_channel.rs, twilio_channel.rs, markdown_html.rs
+│   ├── feishu_channel.rs, email_channel.rs
+│   ├── wecom_channel.rs, markdown_html.rs
 │   ├── cron_service.rs, cron_types.rs, heartbeat.rs
 └── octos-cli/src/
     ├── main.rs, config.rs, config_watcher.rs, cron_tool.rs, compaction.rs
@@ -1475,4 +1306,4 @@ Dashboard (octos serve)
 - **安全测试**：沙箱路径注入、环境清理、SSRF 阻断、符号链接拒绝（O_NOFOLLOW）、私有 IP 检测、去重溢出、工具参数大小限制、会话分段滚动与加载预算、熔断器阈值边界、MCP schema 验证
 - **频道测试**：allowed_senders、消息解析、去重逻辑、邮件地址提取
 
-本地 CI：`./scripts/ci.sh`（与 GitHub Actions 一致 + 针对性子系统测试）。见 [TESTING.md](./TESTING.md)。
+CI：见 [测试](./testing.md)。

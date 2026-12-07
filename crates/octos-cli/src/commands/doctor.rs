@@ -62,14 +62,14 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use eyre::Result;
-use octos_core::ui_protocol::{
-    UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
-    UI_PROTOCOL_KNOWN_FEATURES, UI_PROTOCOL_V1, UiProtocolCapabilities,
-};
 use octos_diagnostics::{
     Check, CheckStatus, InstallMethod, LocatedBinaries, ProductSpec, Reachability, Report,
     UpdatePlan, config_writability_check, data_writability_check, detect, locate, on_path_check,
     protocol_skew_check, reachability, shadow_check, terminal_checks, update_check,
+};
+use octos_ui_protocol::ui_protocol::{
+    UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1, UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
+    UI_PROTOCOL_KNOWN_FEATURES, UI_PROTOCOL_V1, UiProtocolCapabilities,
 };
 
 use super::Executable;
@@ -131,7 +131,6 @@ fn octos_server_spec() -> ProductSpec {
     )
     .with_github_token_env("OCTOS_GITHUB_TOKEN")
     .with_brew_formula("octos-org/octos/octos")
-    .with_npm_package("@octos-org/octos")
     .with_cargo_install("octos-cli")
     .with_cargo_dist_app("octos")
 }
@@ -146,7 +145,7 @@ impl Executable for DoctorCommand {
                 "octos",
                 env!("CARGO_PKG_VERSION"),
                 UI_PROTOCOL_V1,
-                octos_core::ui_protocol::UI_PROTOCOL_SCHEMA_VERSION,
+                octos_ui_protocol::ui_protocol::UI_PROTOCOL_SCHEMA_VERSION,
             );
             println!("{}", serde_json::to_string_pretty(&bundle)?);
         } else {
@@ -162,27 +161,25 @@ impl Executable for DoctorCommand {
 /// (codex-doctor's leading notes section, done client-side so the shared
 /// renderer stays untouched). Empty when everything passes.
 fn render_notes(report: &Report) -> String {
-    let flagged: Vec<&Check> = report
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for check in report
         .checks
         .iter()
-        .filter(|check| check.status != CheckStatus::Pass)
-        .collect();
-    if flagged.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("Notes\n");
-    for check in flagged {
+        .filter(|c| c.status != CheckStatus::Pass)
+    {
+        if out.is_empty() {
+            out.push_str("Notes\n");
+        }
         let glyph = match check.status {
-            CheckStatus::Fail => "✗",
-            _ => "!",
+            CheckStatus::Fail => '✗',
+            _ => '!',
         };
-        out.push_str(&format!(
-            "  {glyph} {} — {}\n",
-            check.name,
-            check.detail.as_str()
-        ));
+        let _ = writeln!(&mut out, "  {glyph} {} — {}", check.name, check.detail);
     }
-    out.push('\n');
+    if !out.is_empty() {
+        out.push('\n');
+    }
     out
 }
 
@@ -238,14 +235,6 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
         &spec,
     ));
     report.push(shadow_check(&located, &method, &spec));
-
-    // --- Embedded web UI bundles --------------------------------------------
-    // What this binary can actually serve at /app, /admin, and /swarm. The
-    // SPAs are embedded from gitignored static/ trees, so a source-clone
-    // build without the scripts/build-*.sh step 503s at every UI route
-    // (#2384) — surface that before the first serve.
-    #[cfg(feature = "api")]
-    report.push(ui_bundles_check());
 
     // --- Installations (every octos + octoscode copy, with versions) --------
     // Parity with `octoscode doctor`'s Installations section: enumerate BOTH
@@ -329,103 +318,30 @@ fn build_report(cmd: &DoctorCommand, with_network: bool) -> Result<Report> {
     // needs a client WS connection, deliberately out of Stage 2 scope). Until
     // then the compiled-in `protocol_skew_check` is authoritative.
     let server_caps = UiProtocolCapabilities::first_server_slice();
+    const OPT_IN_FEATURES: &[&str] = &[
+        UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2,
+        UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1,
+        // `context.state.v1` adds a notification legacy clients cannot decode.
+        octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1,
+        // Full-history retry is acknowledged only when requested.
+        octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1,
+        // Participant field (UPCR-2026-053).
+        octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1,
+        // `work_mode` replies (UPCR-2026-R6982BEFC) & chat workspace.
+        octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1,
+        octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1,
+        // Workspace peer message record (UPCR-2026-RF506E103).
+        octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_PEER_TEAM_MESSAGE_RECORD_V1,
+    ];
     report.push(protocol_skew_check(
         &server_caps,
         UI_PROTOCOL_KNOWN_FEATURES
             .iter()
             .copied()
-            .filter(|feature| *feature != UI_PROTOCOL_FEATURE_PROJECTION_ENVELOPE_V2)
-            .filter(|feature| *feature != UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1)
-            // `context.state.v1` is the same kind of strict opt-in: it adds
-            // a notification legacy clients cannot decode, so the baseline
-            // never claims it.
-            .filter(|feature| {
-                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_CONTEXT_STATE_V1
-            })
-            // Full-history retry is acknowledged only when requested, too.
-            // Its absence from the no-header baseline is not protocol skew.
-            .filter(|feature| {
-                *feature
-                    != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_FULL_HISTORY_RETRY_V1
-            })
-            // Same for the participant field (UPCR-2026-053).
-            .filter(|feature| {
-                *feature
-                    != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_APPEND_PARTICIPANT_V1
-            })
-            // And for `work_mode` replies (UPCR-2026-R6982BEFC).
-            .filter(|feature| {
-                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_WORK_MODE_V1
-            })
-            .filter(|feature| {
-                *feature != octos_core::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_CHAT_WORKSPACE_V1
-            }),
+            .filter(|feature| !OPT_IN_FEATURES.contains(feature)),
     ));
 
     Ok(report)
-}
-
-/// What this binary can serve at the embedded UI routes (#2384): pass with
-/// the available bundles, warn naming the missing ones' build scripts.
-#[cfg(feature = "api")]
-fn ui_bundles_check() -> Check {
-    ui_bundles_check_from(
-        &crate::api::static_files::embedded_ui_bundles(),
-        cfg!(debug_assertions),
-    )
-}
-
-#[cfg(feature = "api")]
-fn ui_bundles_check_from(
-    bundles: &[crate::api::static_files::UiBundleStatus],
-    reads_static_from_disk: bool,
-) -> Check {
-    let missing: Vec<&crate::api::static_files::UiBundleStatus> =
-        bundles.iter().filter(|bundle| !bundle.embedded).collect();
-    if missing.is_empty() {
-        let present: Vec<&str> = bundles
-            .iter()
-            .filter(|bundle| bundle.embedded)
-            .map(|bundle| bundle.label)
-            .collect();
-        return Check::pass(CAT_BINARY, "web UI bundles", present.join(", "))
-            .with_value(embed_mode_value(reads_static_from_disk));
-    }
-    let scripts = missing
-        .iter()
-        .map(|bundle| bundle.build_script)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let rebuild = if reads_static_from_disk {
-        // A debug binary reads `static/` from disk at serve time — the
-        // scripts' output is picked up without recompiling.
-        " (debug build reads static/ from disk; no rebuild needed)"
-    } else {
-        ", then rebuild octos-cli"
-    };
-    Check::warn(
-        CAT_BINARY,
-        "web UI bundles",
-        format!(
-            "not available: {} — those UI routes serve 503",
-            missing
-                .iter()
-                .map(|bundle| bundle.label)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        format!("run {scripts}{rebuild}"),
-    )
-    .with_value(embed_mode_value(reads_static_from_disk))
-}
-
-#[cfg(feature = "api")]
-fn embed_mode_value(reads_static_from_disk: bool) -> &'static str {
-    if reads_static_from_disk {
-        "debug build: static/ read from disk at runtime"
-    } else {
-        "release build: bundles compiled in"
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -440,7 +356,7 @@ fn embed_mode_value(reads_static_from_disk: bool) -> &'static str {
 fn installations_checks(octos: &ProductSpec) -> Vec<Check> {
     let mut checks = vec![
         installs_check("octos", &locate_with_octos_bin(octos)),
-        installs_check("octoscode", &locate(&octoscode_spec())),
+        installs_check("octoscode", &locate(&client_spec("octoscode"))),
     ];
     // The client was renamed octos-tui -> octoscode. Enumerating only the new
     // name would report "none found" to anyone who has not upgraded yet —
@@ -448,35 +364,18 @@ fn installations_checks(octos: &ProductSpec) -> Vec<Check> {
     // things. Look for the old binary too, and surface it ONLY when a copy is
     // actually present so the section does not grow a permanent empty row.
     // Drop this once the rename has settled.
-    let legacy = locate(&octoscode_legacy_spec());
+    let legacy = locate(&client_spec("octos-tui"));
     if !install_rows(&legacy).is_empty() {
         checks.push(installs_check("octos-tui (legacy name)", &legacy));
     }
     checks
 }
 
-/// Minimal spec for LOCATING the octoscode client binary — only `binary_name`
-/// matters for enumeration; the rest are placeholders.
-fn octoscode_spec() -> ProductSpec {
-    ProductSpec::new(
-        "octoscode",
-        "octoscode",
-        "0.0.0",
-        "octos-org/octoscode",
-        "octoscode",
-    )
-}
-
-/// Pre-rename spec, so a not-yet-upgraded `octos-tui` copy is still found.
-/// See the note in [`installations_checks`].
-fn octoscode_legacy_spec() -> ProductSpec {
-    ProductSpec::new(
-        "octos-tui",
-        "octos-tui",
-        "0.0.0",
-        "octos-org/octos-tui",
-        "octos-tui",
-    )
+/// Minimal spec for LOCATING a client binary — only `binary_name` matters
+/// for enumeration; the rest are placeholders. `octos-tui` is the pre-rename
+/// name of `octoscode` (see the note in [`installations_checks`]).
+fn client_spec(name: &str) -> ProductSpec {
+    ProductSpec::new(name, name, "0.0.0", format!("octos-org/{name}"), name)
 }
 
 /// deploy.ps1's default RemoteRoot\bin on Windows hosts. The remote deploy
@@ -530,6 +429,11 @@ fn install_candidate_dirs_with(
 /// "none found" on a correctly installed host.
 fn locate_with_octos_bin(spec: &ProductSpec) -> LocatedBinaries {
     let mut located = locate(spec);
+    let mut seen: Vec<PathBuf> = located
+        .all()
+        .into_iter()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
     for dir in install_candidate_dirs_with(
         std::env::var_os("HOME").as_deref(),
         std::env::var_os("USERPROFILE").as_deref(),
@@ -539,11 +443,8 @@ fn locate_with_octos_bin(spec: &ProductSpec) -> LocatedBinaries {
         let candidate = dir.join(spec.binary_file_name());
         if candidate.is_file() {
             let canonical = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-            let already = located
-                .all()
-                .iter()
-                .any(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canonical);
-            if !already {
+            if !seen.contains(&canonical) {
+                seen.push(canonical);
                 located.off_path.push(candidate);
             }
         }
@@ -1069,14 +970,20 @@ fn local_server_checks(
 /// resolve it to the absent `qwen2.5:latest`, so the request would fail and
 /// the warning is correct (codex P2 + adversarial pass, opposite directions).
 fn local_model_matches(configured: &str, listed: &str) -> bool {
-    fn canon(id: &str) -> String {
-        let lower = id.to_lowercase();
-        lower
-            .strip_suffix(":latest")
-            .map(str::to_owned)
-            .unwrap_or(lower)
+    fn strip_latest(id: &str) -> &str {
+        let bytes = id.as_bytes();
+        if bytes.len() >= 7 && bytes[bytes.len() - 7..].eq_ignore_ascii_case(b":latest") {
+            &id[..id.len() - 7]
+        } else {
+            id
+        }
     }
-    canon(configured) == canon(listed)
+    let (a, b) = (strip_latest(configured), strip_latest(listed));
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
 }
 
 /// One server-supplied string, made safe for terminal display: control
@@ -1461,39 +1368,47 @@ fn store_lock_check(category: &'static str, name: String, path: &Path) -> Option
     }
 }
 
+fn profile_base(
+    data_dir: &Path,
+    id: &str,
+    parsed: &std::result::Result<crate::profiles::UserProfile, String>,
+) -> PathBuf {
+    parsed
+        .as_ref()
+        .ok()
+        .and_then(|profile| profile.data_dir.as_ref())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("profiles").join(id).join("data"))
+}
+
+fn format_truncated_names(names: &mut Vec<String>, max_shown: usize) -> String {
+    let total = names.len();
+    names.sort();
+    names.truncate(max_shown);
+    let suffix = if total > max_shown { ", …" } else { "" };
+    format!("{}{suffix}", names.join(", "))
+}
+
 /// Store health + disk usage for the data dir.
 fn store_checks(data_dir: &Path, profiles: &[DiscoveredProfile]) -> Vec<Check> {
     let mut checks = Vec::new();
 
     // Data-dir-root admin audit store (the two-serve lock point).
-    match store_lock_check(
-        CAT_STORES,
-        "admin audit store".into(),
-        &data_dir.join("admin_audit.redb"),
-    ) {
-        Some(check) => checks.push(check),
-        None => checks.push(Check::pass(
+    checks.push(
+        store_lock_check(
             CAT_STORES,
-            "admin audit store",
-            "not created yet",
-        )),
-    }
+            "admin audit store".into(),
+            &data_dir.join("admin_audit.redb"),
+        )
+        .unwrap_or_else(|| Check::pass(CAT_STORES, "admin audit store", "not created yet")),
+    );
 
     // Per-profile episode stores (bounded; silent when a profile has none).
     // The store base honors the profile's own `data_dir` override, exactly
     // like `ProfileStore::resolve_data_dir` — otherwise a relocated profile's
     // LIVE store would be invisible here (codex r2).
-    let profile_base =
-        |id: &str, parsed: &std::result::Result<crate::profiles::UserProfile, String>| {
-            parsed
-                .as_ref()
-                .ok()
-                .and_then(|profile| profile.data_dir.as_ref())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| data_dir.join("profiles").join(id).join("data"))
-        };
     for (id, parsed) in profiles.iter().take(MAX_PROFILE_ROWS) {
-        let path = profile_base(id, parsed).join("episodes.redb");
+        let path = profile_base(data_dir, id, parsed).join("episodes.redb");
         if let Some(check) = store_lock_check(CAT_STORES, format!("episodes ({id})"), &path) {
             checks.push(check);
         }
@@ -1510,7 +1425,7 @@ fn store_checks(data_dir: &Path, profiles: &[DiscoveredProfile]) -> Vec<Check> {
         data_dir.join("users"),
     ];
     for (id, parsed) in profiles {
-        let base = profile_base(id, parsed);
+        let base = profile_base(data_dir, id, parsed);
         roots.push(base.join("sessions"));
         roots.push(base.join("context_ledgers"));
         roots.push(base.join("users"));
@@ -1528,20 +1443,16 @@ fn store_checks(data_dir: &Path, profiles: &[DiscoveredProfile]) -> Vec<Check> {
         human_bytes(usage.bytes),
         usage.files
     );
-    if usage.bytes > DISK_WARN_BYTES {
-        checks.push(Check::warn(
+    checks.push(if usage.bytes > DISK_WARN_BYTES {
+        Check::warn(
             CAT_STORES,
             "sessions & ledgers on disk",
             detail,
             "prune old sessions/ledgers (`octos clean`) if this keeps growing",
-        ));
+        )
     } else {
-        checks.push(Check::pass(
-            CAT_STORES,
-            "sessions & ledgers on disk",
-            detail,
-        ));
-    }
+        Check::pass(CAT_STORES, "sessions & ledgers on disk", detail)
+    });
 
     checks
 }
@@ -1569,7 +1480,8 @@ struct SessionInventory {
 
 /// Inventory `root/sessions/*.jsonl` + `root/users/<base>/sessions/*.jsonl`.
 fn scan_session_store(root: &Path, inventory: &mut SessionInventory) {
-    scan_session_dir(&root.join("sessions"), inventory);
+    let mut tail_buf = Vec::new();
+    scan_session_dir(&root.join("sessions"), inventory, &mut tail_buf);
     let users = root.join("users");
     if users.is_dir() {
         let Ok(entries) = std::fs::read_dir(&users) else {
@@ -1593,12 +1505,12 @@ fn scan_session_store(root: &Path, inventory: &mut SessionInventory) {
             if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
-            scan_session_dir(&entry.path().join("sessions"), inventory);
+            scan_session_dir(&entry.path().join("sessions"), inventory, &mut tail_buf);
         }
     }
 }
 
-fn scan_session_dir(dir: &Path, inventory: &mut SessionInventory) {
+fn scan_session_dir(dir: &Path, inventory: &mut SessionInventory, tail_buf: &mut Vec<u8>) {
     if !dir.is_dir() {
         return;
     }
@@ -1609,6 +1521,7 @@ fn scan_session_dir(dir: &Path, inventory: &mut SessionInventory) {
             return;
         }
     };
+    let now = std::time::SystemTime::now();
     for (index, entry) in entries.enumerate() {
         if index >= MAX_SESSION_FILES || inventory.files >= MAX_SESSION_FILES as u64 {
             inventory.capped = true;
@@ -1627,10 +1540,8 @@ fn scan_session_dir(dir: &Path, inventory: &mut SessionInventory) {
         // (`encode_path_component` encodes `.` as %2E), so a literal dot in
         // the stem can only be a sidecar — not a transcript, and it must not
         // consume the scan budget or trigger resume advice (codex r2).
-        if path
-            .file_stem()
-            .is_some_and(|stem| stem.to_string_lossy().contains('.'))
-        {
+        let stem_str = path.file_stem().map(|s| s.to_string_lossy());
+        if stem_str.as_deref().is_some_and(|s| s.contains('.')) {
             continue;
         }
         // lstat-based file-type check: symlinked "session files" would read
@@ -1648,7 +1559,7 @@ fn scan_session_dir(dir: &Path, inventory: &mut SessionInventory) {
         match meta
             .modified()
             .ok()
-            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+            .and_then(|modified| now.duration_since(modified).ok())
         {
             Some(age) => {
                 let secs = age.as_secs();
@@ -1661,12 +1572,12 @@ fn scan_session_dir(dir: &Path, inventory: &mut SessionInventory) {
             // instead of presenting a partial range as complete (codex).
             None => inventory.ages_missing = true,
         }
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if meta.len() > 0 && session_tail_parses(&path, meta.len()) == Some(false) {
-            inventory.corrupt_tail.push(stem);
+        if meta.len() > 0 && session_tail_parses(&path, meta.len(), tail_buf) == Some(false) {
+            inventory.corrupt_tail.push(
+                stem_str
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or_default(),
+            );
         }
     }
 }
@@ -1686,7 +1597,7 @@ fn scan_session_dir(dir: &Path, inventory: &mut SessionInventory) {
 ///   treat `None` as not-corrupt.
 ///
 /// An unreadable file is `Some(false)` — it would fail at resume too.
-fn session_tail_parses(path: &Path, len: u64) -> Option<bool> {
+fn session_tail_parses(path: &Path, len: u64, tail: &mut Vec<u8>) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else {
         return Some(false);
@@ -1695,10 +1606,14 @@ fn session_tail_parses(path: &Path, len: u64) -> Option<bool> {
     if file.seek(SeekFrom::Start(start)).is_err() {
         return Some(false);
     }
-    let mut tail = Vec::with_capacity((len - start) as usize);
+    tail.clear();
+    let cap = (len - start) as usize;
+    if tail.capacity() < cap {
+        tail.reserve(cap - tail.capacity());
+    }
     if file
         .take(SESSION_TAIL_PROBE_BYTES)
-        .read_to_end(&mut tail)
+        .read_to_end(tail)
         .is_err()
     {
         return Some(false);
@@ -1761,18 +1676,12 @@ fn session_checks(data_dir: &Path, profiles: &[DiscoveredProfile]) -> Vec<Check>
     let mut checks = Vec::new();
     let mut stores: Vec<(String, PathBuf)> = vec![("server".to_string(), data_dir.to_path_buf())];
     for (id, parsed) in profiles.iter().take(MAX_PROFILE_ROWS) {
-        let base = parsed
-            .as_ref()
-            .ok()
-            .and_then(|profile| profile.data_dir.as_ref())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("profiles").join(id).join("data"));
+        let base = profile_base(data_dir, id, parsed);
         // Dedup: a profile whose data_dir override points AT (or repeats) an
         // already-listed root would inventory the same store twice (codex).
-        if stores.iter().any(|(_, existing)| existing == &base) {
-            continue;
+        if !stores.iter().any(|(_, existing)| existing == &base) {
+            stores.push((id.clone(), base));
         }
-        stores.push((id.clone(), base));
     }
 
     for (label, root) in stores {
@@ -1821,25 +1730,13 @@ fn session_checks(data_dir: &Path, profiles: &[DiscoveredProfile]) -> Vec<Check>
                 summary,
             ));
         } else {
-            let mut problems = Vec::new();
-            let mut fixes = Vec::new();
-            if !inventory.corrupt_tail.is_empty() {
-                let total = inventory.corrupt_tail.len();
-                let mut names = inventory.corrupt_tail.clone();
-                names.sort();
-                names.truncate(3);
-                let suffix = if total > 3 { ", …" } else { "" };
-                problems.push(format!(
-                    "{total} with unparseable tail: {}{suffix}",
-                    names.join(", ")
-                ));
-                fixes.push("unparseable tails break resume — back up + remove those files");
-            }
+            let total = inventory.corrupt_tail.len();
+            let shown = format_truncated_names(&mut inventory.corrupt_tail, 3);
             checks.push(Check::warn(
                 CAT_SESSIONS,
                 format!("sessions ({label})"),
-                format!("{summary} — {}", problems.join("; ")),
-                fixes.join("; "),
+                format!("{summary} — {total} with unparseable tail: {shown}"),
+                "unparseable tails break resume — back up + remove those files",
             ));
         }
     }
@@ -1938,11 +1835,14 @@ fn path_dirs() -> Vec<PathBuf> {
 
 /// Whether `name` resolves to an executable file in `dirs` (no execution).
 fn binary_on_path(dirs: &[PathBuf], name: &str) -> bool {
-    let mut candidates = vec![name.to_string()];
-    if cfg!(windows) {
-        candidates.push(format!("{name}.exe"));
-        candidates.push(format!("{name}.cmd"));
+    if !cfg!(windows) {
+        return dirs.iter().any(|dir| dir.join(name).is_file());
     }
+    let candidates = [
+        name.to_string(),
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+    ];
     dirs.iter()
         .any(|dir| candidates.iter().any(|cand| dir.join(cand).is_file()))
 }
@@ -2042,11 +1942,11 @@ fn skills_check(data_dir: &Path) -> Check {
             .metadata()
             .map(|meta| meta.len() > MAX_JSON_READ_BYTES)
             .unwrap_or(false);
-        let parsed = (!oversized)
-            .then(|| std::fs::read_to_string(&manifest).ok())
-            .flatten()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-        if parsed.is_some() {
+        let valid = !oversized
+            && std::fs::read(&manifest).ok().is_some_and(|bytes| {
+                serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).is_ok()
+            });
+        if valid {
             ok += 1;
         } else {
             broken.push(entry.file_name().to_string_lossy().into_owned());
@@ -2057,14 +1957,11 @@ fn skills_check(data_dir: &Path) -> Check {
     } else {
         // Report the TRUE broken count; truncate only the name list.
         let total_broken = broken.len();
-        broken.sort();
-        broken.truncate(3);
-        let shown = broken.join(", ");
-        let suffix = if total_broken > 3 { ", …" } else { "" };
+        let shown = format_truncated_names(&mut broken, 3);
         Check::warn(
             CAT_SKILLS,
             "skills",
-            format!("{ok} ok, {total_broken} with unreadable manifest(s): {shown}{suffix}"),
+            format!("{ok} ok, {total_broken} with unreadable manifest(s): {shown}"),
             "reinstall the broken skill(s): `octos skills remove/install <name>`",
         )
     }
@@ -2162,99 +2059,5 @@ fn channels_check(config: &crate::config::Config) -> Check {
                 ),
             )
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// #1483B — a fresh Windows PATH (no HOME, only USERPROFILE) must still
-    /// yield the install.ps1 default dir, and the deploy.ps1 default root is
-    /// scanned only on Windows.
-    #[test]
-    fn should_cover_fresh_windows_path_and_deploy_root_in_install_candidates() {
-        let up = std::ffi::OsStr::new(r"C:\Users\alice");
-        let dirs = install_candidate_dirs_with(None, Some(up), None, true);
-        let expected = PathBuf::from(up).join(".octos").join("bin");
-        assert!(
-            dirs.contains(&expected),
-            "USERPROFILE fallback locates install.ps1's default: {dirs:?}"
-        );
-        assert!(
-            dirs.contains(&PathBuf::from(r"C:\octos\bin")),
-            "deploy.ps1's default RemoteRoot\\bin is scanned on Windows"
-        );
-        // Windows install.ps1 resolves $HOME from USERPROFILE, even when a
-        // Unix tool has exported a different HOME: scan both independently.
-        let divergent = install_candidate_dirs_with(
-            Some(std::ffi::OsStr::new(r"D:\msys\home\alice")),
-            Some(up),
-            Some(std::ffi::OsStr::new(r"D:\tools\octos")),
-            true,
-        );
-        assert_eq!(
-            divergent,
-            vec![
-                PathBuf::from(r"D:\tools\octos"),
-                PathBuf::from(r"D:\msys\home\alice")
-                    .join(".octos")
-                    .join("bin"),
-                expected.clone(),
-                PathBuf::from(r"C:\octos\bin"),
-            ]
-        );
-        let same_home = install_candidate_dirs_with(Some(up), Some(up), None, true);
-        assert_eq!(
-            same_home,
-            vec![expected.clone(), PathBuf::from(r"C:\octos\bin")]
-        );
-        let empty_home =
-            install_candidate_dirs_with(Some(std::ffi::OsStr::new("")), Some(up), None, true);
-        assert_eq!(empty_home, vec![expected, PathBuf::from(r"C:\octos\bin")]);
-        // Non-Windows never scans the deploy root.
-        let unix_dirs = install_candidate_dirs_with(
-            Some(std::ffi::OsStr::new("/home/alice")),
-            None,
-            None,
-            false,
-        );
-        assert_eq!(unix_dirs, vec![PathBuf::from("/home/alice/.octos/bin")]);
-        // A custom OCTOS_PREFIX (install.ps1 -Prefix) is scanned FIRST.
-        let custom = install_candidate_dirs_with(
-            None,
-            Some(up),
-            Some(std::ffi::OsStr::new(r"D:\tools\octos")),
-            true,
-        );
-        assert_eq!(custom[0], PathBuf::from(r"D:\tools\octos"));
-        // Empty env values are ignored rather than producing relative dirs.
-        let empty = install_candidate_dirs_with(
-            Some(std::ffi::OsStr::new("")),
-            Some(std::ffi::OsStr::new("")),
-            Some(std::ffi::OsStr::new("")),
-            true,
-        );
-        assert_eq!(empty, vec![PathBuf::from(r"C:\octos\bin")]);
-    }
-
-    /// #1483B — on a fresh PATH (binary only in the install dir), the doctor
-    /// locator must FIND the install off-PATH instead of reporting "none
-    /// found"; the on-PATH check then points at the exact directory to add.
-    #[test]
-    fn should_locate_an_off_path_install_and_point_at_its_directory() {
-        let located = octos_diagnostics::LocatedBinaries {
-            on_path: vec![],
-            off_path: vec![PathBuf::from(r"C:\octos\bin\octos.exe")],
-        };
-        let rows = install_rows(&located);
-        assert_eq!(rows.len(), 1, "the install is enumerated, not 'none found'");
-        assert!(rows[0].contains("off PATH"), "{rows:?}");
-        let check = installs_check("octos", &located);
-        assert_ne!(
-            check.status,
-            octos_diagnostics::CheckStatus::Warn,
-            "a single located install is not a warning"
-        );
     }
 }

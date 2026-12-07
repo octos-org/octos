@@ -851,29 +851,35 @@ detect_installed_port() {
 }
 
 # Verify the downloaded bundle against the `.sha256` sidecar that
-# bundle-release.sh publishes next to it (#2514). A mismatch aborts the
-# install; a missing or unparseable sidecar (releases older than rc.12,
-# air-gapped mirrors, mirrors that answer 200 with an error page) only
-# warns — there is nothing published we could verify against.
+# bundle-release.sh publishes next to every asset since rc.12 (#2514). A
+# mismatch, a MISSING sidecar, or an unparseable one all abort the install
+# — a release without a sidecar is an anomaly, not something to install
+# unverified (#3495).
 # Uses globals: INSTALL_TMP, TARBALL
 verify_bundle_checksum() {
     local sidecar="${INSTALL_TMP}/${TARBALL}.sha256"
     if [ ! -f "$sidecar" ]; then
-        warn "no ${TARBALL}.sha256 sidecar found — skipping checksum verification"
-        return 0
+        err "no ${TARBALL}.sha256 sidecar found — refusing to install an unverified bundle"
     fi
     # The sidecar must parse as a sha256sum line ("<64-hex>  <filename>").
     # Strip CR first — GNU sha256sum -c tolerates a CRLF sidecar, macOS
     # shasum -c does not (it would look for a file named "...tar.gz\r") —
     # so a text-mode mirror gets the same verdict on both platforms.
     tr -d '\r' < "$sidecar" > "${sidecar}.norm" || true
-    if grep -Eq '^[0-9a-fA-F]{64}[[:blank:]]+' "${sidecar}.norm"; then
-        mv "${sidecar}.norm" "$sidecar"
-    else
-        warn "malformed ${TARBALL}.sha256 sidecar — skipping checksum verification"
-        rm -f "${sidecar}.norm"
-        return 0
+    # Strict shape: after normalization the sidecar must contain EXACTLY one
+    # non-blank line, and that line must be a valid sha256sum record naming
+    # THIS asset. Any extra, malformed or other-asset line is a tamper
+    # signal — `sha256sum -c` only warns about improperly formatted lines,
+    # which previously let "valid line + garbage" slide through (#3495).
+    local TARBALL_RE
+    TARBALL_RE=$(printf '%s' "$TARBALL" | sed 's/[.[\*^$]/\\&/g')
+    local total_lines target_lines
+    total_lines=$(grep -c '[^[:space:]]' "${sidecar}.norm" || true)
+    target_lines=$(grep -Ec "^[0-9a-fA-F]{64}[[:blank:]]+\*?${TARBALL_RE}\$" "${sidecar}.norm" || true)
+    if [ "$total_lines" -ne 1 ] || [ "$target_lines" -ne 1 ]; then
+        err "malformed or ambiguous ${TARBALL}.sha256 sidecar — expecting exactly one sha256 record naming ${TARBALL}; refusing to install"
     fi
+    mv "${sidecar}.norm" "$sidecar"
     local verified=false
     if command -v sha256sum >/dev/null 2>&1; then
         (cd "$INSTALL_TMP" && sha256sum -c "${TARBALL}.sha256" >/dev/null) && verified=true
@@ -1479,8 +1485,8 @@ case "$TRIPLE" in
         err "macOS x86_64 does not have pre-built binaries yet."
         hint "Build from source with the canonical feature set:"
         hint "  cargo install --path crates/octos-cli \\"
-        hint "      --features \"api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3\""
-        hint "(matches scripts/milestone-ci.sh; \`api\` is required for \`octos serve\`.)"
+        hint "      --features \"api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3\""
+        hint "(\`api\` is required for \`octos serve\`.)"
         ;;
 esac
 
@@ -1512,7 +1518,7 @@ elif [ "$INSTALL_DEPS" = true ]; then
     install_pkg node && ok "Node.js installed" || true
 else
     warn "Node.js not found"
-    echo "    Enables: WhatsApp bridge, custom skills with package.json, pptxgenjs"
+    echo "    Enables: custom skills with package.json, pptxgenjs"
     echo "    Install:"
     echo "      $(pkg_hint node)"
 fi

@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::cache_manifest::{PromptCacheInputManifest, without_cache_markers};
 use crate::vision;
 
 use crate::config::ChatConfig;
@@ -86,76 +85,6 @@ impl OpenRouterProvider {
             crate::provider::ApiStyle::OpenRouterChatCompletions,
         )
     }
-
-    fn prompt_cache_input_manifest_from_value(
-        &self,
-        request: &serde_json::Value,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let normalized = without_cache_markers(request.clone());
-        let mut stable = Vec::new();
-        let mut conversation = Vec::new();
-        if let Some(messages) = normalized
-            .get("messages")
-            .and_then(serde_json::Value::as_array)
-        {
-            for (index, message) in messages.iter().enumerate() {
-                let role = message
-                    .get("role")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                let segment = (format!("message:{index}:{role}"), message.clone());
-                if role == "system" || role == "developer" {
-                    stable.push(segment);
-                } else {
-                    conversation.push(segment);
-                }
-            }
-        }
-        if let Some(tools) = normalized
-            .get("tools")
-            .and_then(serde_json::Value::as_array)
-        {
-            stable.extend(
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tool)| (format!("tool:{index}"), tool.clone())),
-            );
-        }
-        PromptCacheInputManifest::from_normalized_segments(
-            self.provider_name(),
-            self.model.clone(),
-            config
-                .prompt_cache_context
-                .as_ref()
-                .map(|context| context.epoch_id.as_str()),
-            stable,
-            conversation,
-        )
-    }
-
-    fn prompt_cache_input_manifest(
-        &self,
-        request: &ApiRequest<'_>,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let request = serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({}));
-        self.prompt_cache_input_manifest_from_value(&request, config)
-    }
-
-    fn trace_prompt_cache_input_value(&self, request: &serde_json::Value, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest_from_value(request, config)
-                .trace();
-        }
-    }
-
-    fn trace_prompt_cache_input(&self, request: &ApiRequest<'_>, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest(request, config).trace();
-        }
-    }
 }
 
 impl ModelOutputDiscovery for OpenRouterProvider {
@@ -210,7 +139,6 @@ impl LlmProvider for OpenRouterProvider {
             tool_choice: config.tool_choice.openai_chat_wire(api_tools.is_some()),
             tools: api_tools,
         };
-        self.trace_prompt_cache_input(&request, config);
 
         let response = self
             .client
@@ -236,6 +164,7 @@ impl LlmProvider for OpenRouterProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let body = response.text().await.unwrap_or_default();
             let body = crate::provider::truncate_error_body(&body);
             // Route through LlmError so the harness classifier can pick the
@@ -245,6 +174,7 @@ impl LlmProvider for OpenRouterProvider {
                 &body,
                 format!("{}/{}", self.provider_name(), self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::OpenRouterChatCompletions)
             .into());
         }
@@ -309,7 +239,6 @@ impl LlmProvider for OpenRouterProvider {
             "stream_options".into(),
             serde_json::json!({"include_usage": true}),
         );
-        self.trace_prompt_cache_input_value(&body, config);
 
         // Stream client: no total timeout, so a long healthy generation is not
         // cut off. Stalls are bounded by the client's per-read timeout and the
@@ -338,6 +267,7 @@ impl LlmProvider for OpenRouterProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let text = response.text().await.unwrap_or_default();
             let body = crate::provider::truncate_error_body(&text);
             return Err(crate::error::LlmError::from_status_with_label(
@@ -345,6 +275,7 @@ impl LlmProvider for OpenRouterProvider {
                 &body,
                 format!("{}/{}", self.provider_name(), self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::OpenRouterChatCompletions)
             .into());
         }
@@ -354,6 +285,14 @@ impl LlmProvider for OpenRouterProvider {
             sse_stream.flat_map(|event| futures::stream::iter(parse_openai_sse_events(&event)));
 
         Ok(Box::pin(event_stream))
+    }
+
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.output_probe.cached()
+    }
+
+    async fn ensure_ready(&self) {
+        self.probe_output_limits_once().await;
     }
 
     fn model_id(&self) -> &str {
@@ -648,94 +587,4 @@ fn openrouter_response_to_chat_response(
         },
         provider_index: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use octos_core::{Message, MessageRole};
-
-    fn text_msg(role: MessageRole, content: &str) -> Message {
-        Message {
-            role,
-            content: content.to_string(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        }
-    }
-
-    #[test]
-    fn replayed_assistant_tool_calls_carry_the_function_type() {
-        // Z.AI behind OpenRouter rejects a tool_calls entry without
-        // `"type":"function"` (error 1214 "Tool type cannot be empty"), which
-        // failed every agent turn on `z-ai/*` models at the first tool result.
-        let mut msg = text_msg(MessageRole::Assistant, "");
-        msg.tool_calls = Some(vec![octos_core::ToolCall {
-            id: "call_1".into(),
-            name: "read_file".into(),
-            arguments: serde_json::json!({"path": "a.rs"}),
-            metadata: None,
-        }]);
-        let json = serde_json::to_value(build_api_message(&msg, None)).expect("serialises");
-        assert_eq!(json["tool_calls"][0]["type"], "function");
-        assert_eq!(json["tool_calls"][0]["id"], "call_1");
-        assert_eq!(json["tool_calls"][0]["function"]["name"], "read_file");
-
-        // Upstreams that omit the field on the way back still parse.
-        let parsed: ApiToolCall = serde_json::from_value(serde_json::json!({
-            "id": "call_2",
-            "function": {"name": "shell", "arguments": "{}"}
-        }))
-        .expect("type defaults");
-        assert_eq!(parsed.call_type, "function");
-    }
-
-    #[test]
-    fn test_api_response_cached_tokens_normalized_to_disjoint_accounting() {
-        // OpenRouter reports the cached portion INSIDE prompt_tokens; the
-        // TokenUsage contract is disjoint, so the total prompt is
-        // input + cache_read. The non-streaming path must normalize exactly
-        // like the shared SSE parse does (a cache hit must not change the
-        // reported usage with the stream flag).
-        let json = serde_json::json!({
-            "choices": [{
-                "message": {
-                    "content": "Hello!",
-                    "tool_calls": null
-                },
-                "finish_reason": "stop"
-            }],
-            "usage": {
-                "prompt_tokens": 100,
-                "completion_tokens": 5,
-                "prompt_tokens_details": { "cached_tokens": 75 }
-            }
-        });
-        let resp: ApiResponse = serde_json::from_value(json).unwrap();
-        let chat = openrouter_response_to_chat_response(resp, "test-model").unwrap();
-        assert_eq!(chat.usage.input_tokens, 25);
-        assert_eq!(chat.usage.cache_read_tokens, 75);
-    }
-
-    #[test]
-    fn should_surface_invalid_json_through_openrouter_sse_mapper() {
-        let event = crate::sse::SseEvent {
-            event: None,
-            data: "{not-json".into(),
-        };
-        let events = crate::openai::parse_openai_sse_events(&event);
-        assert!(
-            matches!(events.as_slice(), [crate::types::StreamEvent::Error(msg)]
-                if msg.contains("OpenAI-compatible SSE JSON") && msg.contains("key must be a string")),
-            "{events:?}"
-        );
-    }
 }

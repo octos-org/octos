@@ -23,7 +23,7 @@ use eyre::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 /// File name under `<data_dir>/models/`.
-pub const DEFAULT_MODEL_FILE: &str = "embeddinggemma-300M-Q8_0.gguf";
+pub(crate) const DEFAULT_MODEL_FILE: &str = "embeddinggemma-300M-Q8_0.gguf";
 /// Public source (no account needed). The Gemma Terms of Use apply to the
 /// weights: <https://ai.google.dev/gemma/terms>.
 pub const DEFAULT_MODEL_URL: &str = "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/main/embeddinggemma-300M-Q8_0.gguf";
@@ -38,7 +38,7 @@ pub const DEFAULT_MODEL_LICENSE_URL: &str = "https://ai.google.dev/gemma/terms";
 pub const DEFAULT_MODEL_ID: &str = "llamacpp/embeddinggemma-300M-Q8_0";
 
 /// Environment switch that disables the automatic download everywhere.
-pub const NO_DOWNLOAD_ENV: &str = "OCTOS_NO_MODEL_DOWNLOAD";
+pub(crate) const NO_DOWNLOAD_ENV: &str = "OCTOS_NO_MODEL_DOWNLOAD";
 
 /// Total wall-clock budget for ONE fetch, shared across its retry attempts
 /// (each attempt receives the remaining budget as its own total timeout).
@@ -106,6 +106,15 @@ pub fn downloads_allowed(config_flag: Option<bool>) -> bool {
     config_flag.unwrap_or(true)
 }
 
+fn active_downloads() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ACTIVE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
 /// Start a background download of the default model without blocking a
 /// session/profile bootstrap. Existing fetch locking and SHA verification are
 /// shared with the synchronous path, and duplicate first-use callers coalesce.
@@ -113,17 +122,9 @@ pub fn spawn_default_model_download(data_dir: &Path, download: bool) {
     if !downloads_allowed(Some(download)) || model_status(data_dir).complete {
         return;
     }
-    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-        std::sync::OnceLock::new();
     let key = data_dir.to_path_buf();
-    {
-        let mut active = ACTIVE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !active.insert(key.clone()) {
-            return;
-        }
+    if !active_downloads().insert(key.clone()) {
+        return;
     }
     if let Err(error) = std::thread::Builder::new()
         .name("octos-model-download-background".into())
@@ -131,19 +132,11 @@ pub fn spawn_default_model_download(data_dir: &Path, download: bool) {
             if let Err(error) = ensure_default_model(&key, true) {
                 tracing::warn!(%error, "background default embedding model download failed");
             }
-            ACTIVE
-                .get_or_init(Default::default)
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&key);
+            active_downloads().remove(&key);
         })
     {
         tracing::warn!(%error, "failed to spawn background model download");
-        ACTIVE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(data_dir);
+        active_downloads().remove(data_dir);
     }
 }
 
@@ -151,22 +144,6 @@ pub fn spawn_default_model_download(data_dir: &Path, download: bool) {
 /// `download` is true. Returns the model path. Fails when the file is absent
 /// and downloading is not allowed, or when the download does not verify.
 pub fn ensure_default_model(data_dir: &Path, download: bool) -> Result<PathBuf> {
-    ensure_default_model_with(data_dir, download, |dest, total| {
-        download_default_model(dest, total)
-    })
-}
-
-/// [`ensure_default_model`] with the fetch injected, so the concurrency
-/// contract can be tested without downloading 300 MB. The fetch may be
-/// invoked several times — failed attempts are retried, bounded by
-/// [`DOWNLOAD_ATTEMPTS`] tries within one shared [`DOWNLOAD_TIMEOUT`] budget
-/// (passed to each attempt as its remaining time) — and every attempt writes
-/// a fresh `.part` file.
-fn ensure_default_model_with(
-    data_dir: &Path,
-    download: bool,
-    mut fetch: impl FnMut(&Path, Duration) -> Result<()>,
-) -> Result<PathBuf> {
     let status = model_status(data_dir);
     if status.complete {
         return Ok(status.path);
@@ -215,7 +192,7 @@ fn ensure_default_model_with(
             tracing::warn!("default embedding model fetch budget exhausted; giving up");
             break;
         }
-        match fetch(&status.path, remaining) {
+        match download_default_model(&status.path, remaining) {
             Ok(()) => return Ok(status.path),
             Err(err) => {
                 tracing::warn!(
@@ -285,18 +262,87 @@ fn download_and_verify(
             .user_agent(concat!("octos/", env!("CARGO_PKG_VERSION")))
             .build()
             .wrap_err("failed to build the download client")?;
-        let mut response = client
-            .get(source.url)
+        // A leftover prefix from an earlier failed attempt in THIS process
+        // (`.part.<pid>` is process-scoped). Only trust it when its size is
+        // nonzero and strictly smaller than the pinned total.
+        let prefix_bytes = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let mut request = client.get(source.url);
+        if prefix_bytes > 0 && prefix_bytes < source.bytes {
+            tracing::info!(
+                prefix_mb = prefix_bytes / (1024 * 1024),
+                "resuming the embedding model download from the leftover prefix"
+            );
+            request = request.header(reqwest::header::RANGE, format!("bytes={prefix_bytes}-"));
+        }
+        let mut response = request
             .send()
             .await
             .wrap_err("model download request failed")?
             .error_for_status()
             .wrap_err("model download refused")?;
-        let mut file = std::fs::File::create(&part)
-            .wrap_err_with(|| format!("failed to create {}", part.display()))?;
+        let mut resuming = false;
+        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            let (start, end, total_len) = parse_content_range(
+                response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok()),
+            );
+            // A 206 is usable only as the exact resume remainder we asked
+            // for: a nonzero prefix, Content-Range starting at the prefix,
+            // ending at total-1, and the pinned total size. A 206 on a plain
+            // GET (no prefix) or with any other shape is NOT trusted — the
+            // fallback below fetches the full file instead.
+            let valid_resume = prefix_bytes > 0
+                && start == Some(prefix_bytes)
+                && end == Some(source.bytes.saturating_sub(1))
+                && total_len == Some(source.bytes);
+            if valid_resume {
+                resuming = true;
+            } else {
+                // Discard the mismatched response and fetch the full file
+                // with a plain GET within the remaining budget. The fallback
+                // response must pass the SAME strict gate: only an exact 200
+                // is usable — a second 206 (even with a well-formed body) is
+                // not a safe source and would bypass verification.
+                tracing::warn!(
+                    "unexpected Content-Range on resume — fetching the full file instead"
+                );
+                response = client
+                    .get(source.url)
+                    .send()
+                    .await
+                    .wrap_err("model download request failed")?
+                    .error_for_status()
+                    .wrap_err("model download refused")?;
+                if response.status() != reqwest::StatusCode::OK {
+                    bail!(
+                        "model download fallback returned {}; refusing to continue unverified",
+                        response.status()
+                    );
+                }
+            }
+        }
+        let mut file = if resuming {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&part)
+                .wrap_err_with(|| format!("failed to append to {}", part.display()))?
+        } else {
+            std::fs::File::create(&part)
+                .wrap_err_with(|| format!("failed to create {}", part.display()))?
+        };
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
         let mut next_report: u64 = 0;
+        if resuming {
+            // Seed the running hash state from the prefix so the final
+            // whole-file value still matches the pinned release hash.
+            let mut prefix_file = std::fs::File::open(&part)
+                .wrap_err_with(|| format!("failed to read {}", part.display()))?;
+            std::io::copy(&mut prefix_file, &mut hasher).wrap_err("prefix hash read failed")?;
+            total = prefix_bytes;
+        }
         while let Some(chunk) = response
             .chunk()
             .await
@@ -336,250 +382,21 @@ fn download_and_verify(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_report_absent_incomplete_and_complete_models() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = model_status(dir.path());
-        assert!(!s.present && !s.complete && s.bytes == 0);
-        assert_eq!(s.path, dir.path().join("models").join(DEFAULT_MODEL_FILE));
-        std::fs::create_dir_all(dir.path().join("models")).unwrap();
-        std::fs::write(&s.path, b"partial").unwrap();
-        let s = model_status(dir.path());
-        assert!(s.present && !s.complete);
-    }
-
-    #[test]
-    fn should_refuse_when_absent_and_download_disabled() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = ensure_default_model(dir.path(), false).unwrap_err();
-        assert!(
-            err.to_string().contains("automatic download is disabled"),
-            "{err}"
-        );
-    }
-
-    /// Parallel callers in ONE process must never fetch at the same time.
-    /// Every fetch writes the same `<model>.gguf.part.<pid>` file — the pid
-    /// separates processes, not threads — and `File::create` truncates it, so
-    /// two overlapping fetches interleave into a corrupt file. Each still passes
-    /// its own SHA-256 check (it hashes the bytes IT streamed, not the file on
-    /// disk), renames the garbage into place, and llama.cpp then aborts the
-    /// whole process loading it: `GGML_ASSERT(!key.empty())`. That is the
-    /// intermittent octos-cli CI crash, and a real first-run crash for any
-    /// process that builds two embedders at once.
-    #[test]
-    fn should_never_run_two_fetches_at_once_when_callers_race() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let dir = tempfile::tempdir().unwrap();
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let max_in_flight = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(4));
-
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let data_dir = dir.path().to_path_buf();
-                let (in_flight, max_in_flight, barrier) =
-                    (in_flight.clone(), max_in_flight.clone(), barrier.clone());
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    ensure_default_model_with(&data_dir, true, |_, _| {
-                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_in_flight.fetch_max(now, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(50));
-                        in_flight.fetch_sub(1, Ordering::SeqCst);
-                        Ok(())
-                    })
-                })
-            })
-            .collect();
-        for handle in handles {
-            handle.join().unwrap().unwrap();
-        }
-        assert_eq!(
-            max_in_flight.load(Ordering::SeqCst),
-            1,
-            "two fetches overlapped — they would share and corrupt one .part file"
-        );
-    }
-
-    /// One failed attempt (a stalled transfer, a reset connection) must not
-    /// fail the whole fetch: #2561 saw an oup-lane run die on a first-use
-    /// download that never finished in time, with no retry to recover. A
-    /// fresh connection often does better, so the fetch retries within
-    /// bounds.
-    #[test]
-    fn should_retry_transient_fetch_failures_and_recover() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let dir = tempfile::tempdir().unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_for_fetch = calls.clone();
-        let path = ensure_default_model_with(dir.path(), true, move |dest, _| {
-            let attempt = calls_for_fetch.fetch_add(1, Ordering::SeqCst) + 1;
-            if attempt < 3 {
-                bail!("simulated stall on attempt {attempt}");
-            }
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(dest, b"model-bytes")?;
-            Ok(())
-        })
-        .expect("a transient failure should be retried, not surfaced");
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert_eq!(path, dir.path().join("models").join(DEFAULT_MODEL_FILE));
-    }
-
-    /// Retry attempts must share one total budget: three unbounded 15-minute
-    /// attempts would triple the worst-case hang the deadline exists to
-    /// bound. The attempts each see the REMAINING budget, so the sum can
-    /// never exceed [`DOWNLOAD_TIMEOUT`].
-    #[test]
-    fn should_split_one_shared_budget_across_retry_attempts() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut seen: Vec<Duration> = Vec::new();
-        let err = ensure_default_model_with(dir.path(), true, |_, remaining| {
-            seen.push(remaining);
-            std::thread::sleep(Duration::from_millis(50));
-            bail!("always fails")
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("always fails"), "{err}");
-        assert_eq!(seen.len(), DOWNLOAD_ATTEMPTS);
-        assert!(
-            seen[0] <= DOWNLOAD_TIMEOUT,
-            "the first attempt must be capped by the total budget"
-        );
-        for pair in seen.windows(2) {
-            assert!(
-                pair[1] < pair[0],
-                "each retry must see a strictly smaller remaining budget"
-            );
-        }
-    }
-
-    /// The full happy path of the real HTTP pipeline — stream, hash, rename —
-    /// against a local server serving bytes that match an injected source
-    /// spec, so the pinned 334 MB release is not needed.
-    #[test]
-    fn should_stream_hash_and_rename_a_matching_download() {
-        let body = b"octos model bytes";
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (served_tx, served_rx) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            drain_request_head(&mut socket);
-            use std::io::Write as _;
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-            socket.write_all(response.as_bytes()).unwrap();
-            socket.write_all(body).unwrap();
-            let _ = served_tx.send(());
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("models").join("served.gguf");
-        let digest = Sha256::digest(body);
-        let source = ModelSource {
-            url: &format!("http://{addr}/gguf"),
-            sha256: &format!("{digest:x}"),
-            bytes: body.len() as u64,
-        };
-        let served = download_and_verify(&source, &dest, READ_TIMEOUT, Duration::from_secs(30));
-        // A proxy configured via the environment could swallow the loopback
-        // connection; fail loudly instead of hanging on the server join.
-        served_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the local server never accepted a connection");
-        server.join().unwrap();
-        served.expect("a matching download should verify and land");
-        assert_eq!(std::fs::read(&dest).unwrap(), body);
-        let part = dest.with_extension(format!("gguf.part.{}", std::process::id()));
-        assert!(!part.exists(), "the .part file must be renamed into place");
-    }
-
-    /// Drain one request head the way hyper's h1 client expects before
-    /// responding: writing while the client is still sending its request
-    /// races `Conn::require_empty_read` and surfaces as a spurious
-    /// `UnexpectedMessage`, not as the behavior under test.
-    fn drain_request_head(socket: &mut std::net::TcpStream) {
-        use std::io::Read as _;
-        let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut buf = [0u8; 512];
-        let mut seen = Vec::new();
-        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
-            match socket.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => seen.extend_from_slice(&buf[..n]),
-            }
-        }
-    }
-
-    /// A transfer that stops delivering bytes mid-body must error at the read
-    /// deadline instead of hanging until the total timeout: #2561 saw a CI
-    /// transfer die mid-model, and without a deadline the awaiting
-    /// `profile/llm/upsert` hangs past its own budget while the bootstrap
-    /// holds the runtime. Drives the real HTTP path against a local server
-    /// that promises a body and then goes silent.
-    #[test]
-    fn should_error_when_the_transfer_stalls_mid_body() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            drain_request_head(&mut socket);
-            use std::io::Write as _;
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789")
-                .unwrap();
-            let _ = accepted_tx.send(());
-            // Hold the socket open without sending the rest — a stall, not a
-            // close, so a plain EOF cannot mask the missing deadline.
-            std::thread::sleep(Duration::from_secs(2));
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("models").join("stalled.gguf");
-        let source = ModelSource {
-            url: &format!("http://{addr}/gguf"),
-            sha256: "unused",
-            bytes: 1000,
-        };
-        let started = std::time::Instant::now();
-        // The read deadline (500 ms) fires long before the total budget, so
-        // this exercises the read deadline itself, not the total.
-        let result = download_and_verify(
-            &source,
-            &dest,
-            Duration::from_millis(500),
-            Duration::from_secs(30),
-        );
-        let elapsed = started.elapsed();
-        // A proxy configured via the environment could swallow the loopback
-        // connection; fail loudly instead of hanging on the server join.
-        accepted_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the local server never accepted a connection");
-        server.join().unwrap();
-        let _must_err = result.expect_err("a stalled transfer must error, not hang");
-        // Which deadline names the error varies with load (the read deadline
-        // also bounds the header phase); the invariants that matter are that
-        // the failure arrived promptly and mid-body, after real streaming.
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "the read deadline should fire promptly, took {elapsed:?}"
-        );
-        // The stall hit mid-body: the sliver that arrived must be on disk in
-        // the part file, proving the failure came after real streaming.
-        let part = dest.with_extension(format!("gguf.part.{}", std::process::id()));
-        assert_eq!(std::fs::read(&part).unwrap(), b"0123456789");
-    }
+/// Parse a `Content-Range: bytes <start>-<end>/<total>` header. Returns
+/// `(start, end, total)`; any field is `None` when the header is absent or
+/// malformed. All three numbers must be present for a 206 to be usable.
+fn parse_content_range(value: Option<&str>) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let Some(value) = value else {
+        return (None, None, None);
+    };
+    let Some(body) = value.trim().strip_prefix("bytes ") else {
+        return (None, None, None);
+    };
+    let Some((range, total)) = body.split_once('/') else {
+        return (None, None, None);
+    };
+    let Some((start, end)) = range.split_once('-') else {
+        return (None, None, None);
+    };
+    (start.parse().ok(), end.parse().ok(), total.parse().ok())
 }

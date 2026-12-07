@@ -496,12 +496,6 @@ impl CheckTool {
         }
     }
 
-    /// Override the checker child-process timeout (default 120s).
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
     /// Confine the checker to the session sandbox — kept in lockstep with
     /// the shell/exec/bash tools (see
     /// `ToolRegistry::with_builtins_and_permissions`). `cargo check` runs
@@ -704,20 +698,12 @@ impl Tool for CheckTool {
 
 /// Successful tool result (the check produced an answer).
 fn ok(output: String) -> ToolResult {
-    ToolResult {
-        output,
-        success: true,
-        ..Default::default()
-    }
+    ToolResult::ok(output)
 }
 
 /// Failed tool result (infrastructure error: args/spawn/timeout).
 fn fail(output: String) -> ToolResult {
-    ToolResult {
-        output,
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(output)
 }
 
 /// Last `max_chars` characters of `text` (UTF-8 safe).

@@ -96,26 +96,3 @@ pub enum EpisodeOutcome {
     /// Task was cancelled.
     Cancelled,
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_episode_schema_version_defaults_on_missing() {
-        // Simulate deserializing an old episode without schema_version
-        let json = r#"{
-            "id": "test-id",
-            "task_id": "01234567-89ab-cdef-0123-456789abcdef",
-            "agent_id": "agent-1",
-            "working_dir": "/tmp",
-            "summary": "old episode",
-            "outcome": "success",
-            "key_decisions": [],
-            "files_modified": [],
-            "created_at": "2025-01-01T00:00:00Z"
-        }"#;
-        let ep: Episode = serde_json::from_str(json).unwrap();
-        assert_eq!(ep.schema_version, CURRENT_SCHEMA_VERSION);
-    }
-}

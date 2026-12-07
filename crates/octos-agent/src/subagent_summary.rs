@@ -34,13 +34,13 @@ use crate::subagent_output::SubAgentOutputRouter;
 use crate::task_supervisor::{TaskStatus, TaskSupervisor};
 
 /// Default tick cadence between summary calls.
-pub const DEFAULT_SUBAGENT_SUMMARY_TICK: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_SUBAGENT_SUMMARY_TICK: Duration = Duration::from_secs(30);
 
 /// Default number of activity lines used as LLM context.
-pub const DEFAULT_SUBAGENT_SUMMARY_WINDOW: usize = 20;
+pub(crate) const DEFAULT_SUBAGENT_SUMMARY_WINDOW: usize = 20;
 
 /// Default runtime threshold before a watcher is eligible to spawn.
-pub const DEFAULT_SUBAGENT_SUMMARY_MIN_RUNTIME: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_SUBAGENT_SUMMARY_MIN_RUNTIME: Duration = Duration::from_secs(60);
 
 /// Default timeout for a single summary LLM call.
 const DEFAULT_LLM_TIMEOUT: Duration = Duration::from_secs(10);
@@ -104,19 +104,6 @@ impl SubAgentSummaryRegistry {
         let watcher = guard.remove(task_id)?;
         watcher.abort();
         Some(watcher)
-    }
-
-    /// Count tracked watchers (including finished ones that have not yet
-    /// been explicitly removed).
-    pub fn len(&self) -> usize {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.len()
-    }
-
-    /// True when the registry holds zero watchers.
-    pub fn is_empty(&self) -> bool {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.is_empty()
     }
 }
 
@@ -186,53 +173,6 @@ impl AgentSummaryGenerator {
         }
     }
 
-    /// Construct a generator with an arbitrary activity source — used by
-    /// tests that pre-seed a fixed buffer.
-    pub fn with_activity_source(
-        provider: Arc<dyn LlmProvider>,
-        activity: Arc<ActivitySource>,
-        supervisor: TaskSupervisor,
-    ) -> Self {
-        Self {
-            provider,
-            tick: DEFAULT_SUBAGENT_SUMMARY_TICK,
-            summary_window: DEFAULT_SUBAGENT_SUMMARY_WINDOW,
-            min_runtime: DEFAULT_SUBAGENT_SUMMARY_MIN_RUNTIME,
-            llm_timeout: DEFAULT_LLM_TIMEOUT,
-            activity,
-            supervisor,
-            registry: SubAgentSummaryRegistry::new(),
-        }
-    }
-
-    /// Override the tick cadence (builder-style).
-    #[must_use]
-    pub fn with_tick(mut self, tick: Duration) -> Self {
-        self.tick = tick;
-        self
-    }
-
-    /// Override the summary window (builder-style).
-    #[must_use]
-    pub fn with_summary_window(mut self, window: usize) -> Self {
-        self.summary_window = window;
-        self
-    }
-
-    /// Override the minimum runtime threshold (builder-style).
-    #[must_use]
-    pub fn with_min_runtime(mut self, min: Duration) -> Self {
-        self.min_runtime = min;
-        self
-    }
-
-    /// Override the per-call LLM timeout (builder-style).
-    #[must_use]
-    pub fn with_llm_timeout(mut self, t: Duration) -> Self {
-        self.llm_timeout = t;
-        self
-    }
-
     /// Access the watcher registry (useful for tests and for external
     /// orchestrators that want to reason about active watchers).
     pub fn registry(&self) -> SubAgentSummaryRegistry {
@@ -243,7 +183,11 @@ impl AgentSummaryGenerator {
     /// watcher terminates when the task reaches a terminal status. Returns
     /// `true` when a new watcher was spawned, `false` when a duplicate
     /// attempt was skipped.
-    pub fn spawn_watcher(&self, session_id: impl Into<String>, task_id: impl Into<String>) -> bool {
+    pub(crate) fn spawn_watcher(
+        &self,
+        session_id: impl Into<String>,
+        task_id: impl Into<String>,
+    ) -> bool {
         let task_id = task_id.into();
         if self.registry.is_active(&task_id) {
             return false;
@@ -281,32 +225,8 @@ impl AgentSummaryGenerator {
     }
 
     /// Stop the watcher for `task_id`, if any.
-    pub fn stop_watcher(&self, task_id: &str) {
+    pub(crate) fn stop_watcher(&self, task_id: &str) {
         self.registry.remove(task_id);
-    }
-
-    /// Execute one tick synchronously and return the generated summary.
-    /// Mainly used by integration tests — production code prefers the
-    /// auto-spawned watcher loop.
-    pub async fn summarize_once(
-        &self,
-        session_id: &str,
-        task_id: &str,
-        tick_seq: u32,
-    ) -> Option<String> {
-        summarize_tick(
-            Arc::clone(&self.provider),
-            self.llm_timeout,
-            Arc::clone(&self.activity),
-            &self.supervisor,
-            session_id,
-            task_id,
-            tick_seq,
-            self.summary_window,
-            // One-off invocation: no cross-tick state, so it always calls.
-            &mut None,
-        )
-        .await
     }
 }
 

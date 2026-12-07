@@ -51,7 +51,7 @@
 下列才适合作为**插件 hook**（仅在它属于**可选增强**、缺失也不影响工具本身的情况下）：
 
 - **指标 / 审计** hooks（after_tool_call）：把 cost / latency 上报到外部系统。失败也没事 — 工具该跑还是跑了。
-- **频道侧通知**：完成时 ping Slack。可选。
+- **频道侧通知**：完成时 ping Telegram。可选。
 
 ### pipeline-guard 案例研究（历史）
 
@@ -422,20 +422,6 @@ octos gateway
 
 ## 示例
 
-### 示例 1：纯本地技能（时钟）
-
-不需要网络，不需要环境变量。使用 `chrono` + `chrono-tz`。
-
-```
-crates/app-skills/time/
-├── Cargo.toml          # deps: chrono, chrono-tz, serde, serde_json
-├── manifest.json       # 1 tool: get_time, timeout_secs: 5
-├── SKILL.md            # Triggers: time, clock, 几点
-└── src/main.rs         # Reads system clock, formats with timezone
-```
-
-**关键模式：** 未指定时区时默认使用本地时间。
-
 ### 示例 2：网络技能（天气）
 
 调用外部 API，需要网络。使用 `reqwest`（blocking）。
@@ -453,30 +439,6 @@ crates/app-skills/weather/
 - 优雅处理 API 错误（返回 `success: false`）
 - 对用户输入进行 URL 编码
 - 一个二进制文件中包含多个工具（根据 `argv[1]` 匹配）
-
-### 示例 3：需要环境变量的技能（发送邮件）
-
-需要从环境变量获取凭据。
-
-```
-crates/app-skills/send-email/
-├── Cargo.toml          # deps: lettre, serde, serde_json, reqwest
-├── manifest.json       # 1 tool: send_email
-├── SKILL.md            # requires_env: SMTP_HOST,SMTP_USERNAME,SMTP_PASSWORD
-└── src/main.rs         # Reads SMTP_* env vars, sends via SMTP
-```
-
-**关键模式：** 尽早检查环境变量，用清晰的错误消息报错。
-
-```rust
-fn get_smtp_config() -> SmtpConfig {
-    let host = std::env::var("SMTP_HOST")
-        .unwrap_or_else(|_| fail("SMTP_HOST env var not set"));
-    // ...
-}
-```
-
----
 
 ## 清单扩展：MCP 服务器、钩子和提示片段
 

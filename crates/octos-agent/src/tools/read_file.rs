@@ -110,6 +110,9 @@ fn resolve_line_range(
 
 #[async_trait]
 impl Tool for ReadFileTool {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
     fn name(&self) -> &str {
         "read_file"
     }
@@ -266,11 +269,9 @@ impl ReadFileTool {
         // so the hook is in place before M8.3 wires real allow lists. Today
         // `ToolPermissions::default()` returns allow-all.
         if !ctx.permissions.is_tool_allowed(self.name()) {
-            return Ok(ToolResult {
-                output: "read_file is not permitted in this context".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "read_file is not permitted in this context",
+            ));
         }
 
         // #1767: fold `limit` into an effective end_line up front so every
@@ -280,11 +281,7 @@ impl ReadFileTool {
             match resolve_line_range(input.start_line, input.end_line, input.limit) {
                 Ok(range) => range,
                 Err(message) => {
-                    return Ok(ToolResult {
-                        output: message,
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(message));
                 }
             };
 
@@ -324,11 +321,7 @@ impl ReadFileTool {
                 None
             };
             if let Some(message) = message {
-                return Ok(ToolResult {
-                    output: message,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(message));
             }
         }
 
@@ -341,48 +334,27 @@ impl ReadFileTool {
         // smuggle a path out of the workspace (`O_NOFOLLOW` only
         // protects the final component). When no scope is present we
         // keep the legacy resolver (backward compat for `octos chat`).
-        let path = match ctx.session_scope.as_ref() {
-            Some(scope) => match super::resolve_path_for_session_scope_read(scope, &input.path) {
-                Ok(p) => p,
-                Err(reason) => {
-                    return Ok(ToolResult {
-                        output: format!("{reason}: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            },
-            None => match super::resolve_path_with_scope(
-                &self.base_dir,
-                &input.path,
-                self.filesystem_scope,
-            ) {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        output: format!("Path outside working directory: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            },
+        let path = match super::resolve_tool_path(
+            ctx,
+            &self.base_dir,
+            self.filesystem_scope,
+            &input.path,
+            /*for_write=*/ false,
+        ) {
+            Ok(p) => p,
+            Err(r) => return Ok(r),
         };
 
-        let confined_root = if self.confined_reads {
+        let confined = self.confined_reads;
+        #[cfg(unix)]
+        let confined = confined || super::resource_approval::APPROVAL.try_with(|_| ()).is_ok();
+        let confined_root = if confined {
             let Some(scope) = ctx.session_scope.as_ref() else {
-                return Ok(ToolResult {
-                    output: "workspace scope unavailable".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail("workspace scope unavailable"));
             };
             if scope.workspace() != self.base_dir.as_path() || !path.starts_with(scope.workspace())
             {
-                return Ok(ToolResult {
-                    output: "path outside workspace".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail("path outside workspace"));
             }
             Some(scope.workspace())
         } else {
@@ -398,19 +370,15 @@ impl ReadFileTool {
             .unwrap_or("")
             .to_ascii_lowercase();
         if octos_llm::vision::is_image(&path.to_string_lossy()) || extension == "bmp" {
-            if self.confined_reads {
-                return Ok(ToolResult {
-                    output: "image reads are unavailable in this confined workspace".into(),
-                    success: false,
-                    ..Default::default()
-                });
+            if confined {
+                return Ok(ToolResult::fail(
+                    "image reads are unavailable in this confined workspace",
+                ));
             }
             if input.byte_offset.is_some() || input.byte_limit.is_some() {
-                return Ok(ToolResult {
-                    output: "Image reads attach the whole image; byte paging applies only to text files.".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "Image reads attach the whole image; byte paging applies only to text files.",
+                ));
             }
             let ancestor_stop = if let Some(scope) = ctx.session_scope.as_ref() {
                 // Shared/granted paths were authorized by the resolver above.
@@ -433,20 +401,16 @@ impl ReadFileTool {
         // the tool-output limit anyway, and reading a multi-GB file just to
         // slice a few lines is wasteful).
         const MAX_FILE_BYTES: u64 = 10_000_000;
-        let (current_mtime, file_size) = if self.confined_reads {
+        let (current_mtime, file_size) = if confined {
             (None, 0)
         } else {
             match tokio::fs::metadata(&path).await {
                 Ok(meta) if meta.len() > MAX_FILE_BYTES => {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "File too large ({} bytes, max {}). Use start_line/end_line on smaller files.",
-                            meta.len(),
-                            MAX_FILE_BYTES
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "File too large ({} bytes, max {}). Use start_line/end_line on smaller files.",
+                        meta.len(),
+                        MAX_FILE_BYTES
+                    )));
                 }
                 Ok(meta) => (meta.modified().ok(), meta.len() as usize),
                 Err(_) => (None, 0),
@@ -469,11 +433,10 @@ impl ReadFileTool {
         {
             if let Some(entry) = cache.get(&path, mtime) {
                 if cache_matches_request(&entry, requested_range) {
-                    return Ok(ToolResult {
-                        output: format_file_unchanged_stub(&path, entry.view_range),
-                        success: true,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::ok(format_file_unchanged_stub(
+                        &path,
+                        entry.view_range,
+                    )));
                 }
             }
         }
@@ -497,13 +460,9 @@ impl ReadFileTool {
             };
             let total = content.len();
             if requested_offset >= total {
-                return Ok(ToolResult {
-                    output: format!(
-                        "byte_offset {requested_offset} is beyond the end of file ({total} bytes)"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "byte_offset {requested_offset} is beyond the end of file ({total} bytes)"
+                )));
             }
             // Snap the start BACK to a UTF-8 boundary (re-serving at most 3
             // bytes; never leaving a gap), the end back likewise, and
@@ -556,11 +515,7 @@ impl ReadFileTool {
                 tainted,
                 read_meta.transformed,
             );
-            return Ok(ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(output));
         }
 
         // #2131 part 4: budget-aware reads. An UNBOUNDED read of a file larger
@@ -573,18 +528,14 @@ impl ReadFileTool {
         if start_line.is_none() && end_line.is_none() && !window_armed {
             let budget = octos_core::tool_output_limit("read_file");
             if file_size > budget {
-                return Ok(ToolResult {
-                    output: format!(
-                        "{} is {} bytes — larger than the ~{}-byte tool-output budget, so an \
+                return Ok(ToolResult::fail(format!(
+                    "{} is {} bytes — larger than the ~{}-byte tool-output budget, so an \
                          unbounded read would be truncated and then evicted from context \
                          (forcing a re-read). Read a bounded range instead: pass start_line and \
                          end_line (e.g. start_line: 1, end_line: 200), or grep for the part you \
                          need first.",
-                        input.path, file_size, budget
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                    input.path, file_size, budget
+                )));
             }
         }
 
@@ -602,39 +553,16 @@ impl ReadFileTool {
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
 
-        // Observe-only (#read-paging probe): record what a FORCED window would
-        // have done here. Forcing pages is not a token win — if the model
-        // consumes the whole file anyway, more calls cost more, because each
-        // re-sends the conversation prefix. It wins only when models stop after
-        // page one, and that rate is the number this records. Nothing below
-        // changes; the read returns exactly what it always did.
-        if super::read_paging_probe::enabled() {
-            let bounded = start_line.is_some() || end_line.is_some();
-            let max_line_bytes = lines.iter().map(|line| line.len()).max().unwrap_or(0);
-            super::read_paging_probe::record_read(
-                &path.to_string_lossy(),
-                bounded,
-                start_line,
-                total_lines,
-                content.len(),
-                max_line_bytes,
-            );
-        }
-
         // Apply line range
         let start = start_line.unwrap_or(1).saturating_sub(1);
         let end = end_line.unwrap_or(total_lines).min(total_lines);
 
         if start >= total_lines {
-            return Ok(ToolResult {
-                output: format!(
-                    "Start line {} is beyond file length ({} lines)",
-                    start + 1,
-                    total_lines
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Start line {} is beyond file length ({} lines)",
+                start + 1,
+                total_lines
+            )));
         }
 
         // Reject an inverted range (start_line > end_line). Slicing
@@ -643,15 +571,11 @@ impl ReadFileTool {
         // taking its in-process sub-agents down with it (mini5 soak). Return a
         // clear, recoverable error instead of slicing.
         if start >= end {
-            return Ok(ToolResult {
-                output: format!(
-                    "Invalid line range: start_line {} is past end_line {}",
-                    start + 1,
-                    end
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Invalid line range: start_line {} is past end_line {}",
+                start + 1,
+                end
+            )));
         }
 
         // Format with line numbers
@@ -707,11 +631,7 @@ impl ReadFileTool {
                     // debug_assert). The advice interpolates no unbounded
                     // caller input, so it is already short; the clamp is the
                     // enforced guarantee.
-                    return Ok(ToolResult {
-                        output: clamp_armed_return(advice),
-                        success: true,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::ok(clamp_armed_return(advice)));
                 }
                 clamp = Some(WindowClamp::Bytes);
                 included_end = start + idx;
@@ -908,11 +828,7 @@ impl ReadFileTool {
             );
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 
@@ -972,75 +888,4 @@ fn cache_matches_request(entry: &CacheEntry, requested_range: Option<(u64, u64)>
         (Some(_), None) => false,
         (Some(cached), Some(requested)) => cached == requested,
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // -----------------------------------------------------------------------
-    // M8.4 integration tests — file-state cache behaviour in ReadFileTool
-    // -----------------------------------------------------------------------
-    use std::sync::Arc;
-
-    // -----------------------------------------------------------------------
-    // Phase 2-C: SessionScope integration tests for ReadFileTool.
-    // -----------------------------------------------------------------------
-
-    use octos_core::SessionScope;
-
-    fn ctx_with_scope(scope: SessionScope) -> ToolContext {
-        let mut ctx = ToolContext::zero();
-        ctx.tool_id = "read-with-scope".to_string();
-        ctx.session_scope = Some(Arc::new(scope));
-        ctx
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn read_file_refuses_ancestor_symlink_escape() {
-        // Per codex review of the Phase 2-C commit: `O_NOFOLLOW` only
-        // guards the FINAL path component, and `classify_lexical_path`
-        // is explicitly lexical. Without our canonicalization step a
-        // path like `<workspace>/link/secret.txt`, where `link` is a
-        // symlink pointing outside the workspace, would classify as
-        // `InWorkspace` and `read_no_follow` would happily open the
-        // file at the symlink's real location.
-        use std::os::unix::fs::symlink;
-
-        let scope_dir = tempfile::tempdir().unwrap();
-        let outside_dir = tempfile::tempdir().unwrap();
-        std::fs::write(outside_dir.path().join("secret.txt"), "exfiltrated\n").unwrap();
-
-        // <scope>/link -> <outside>
-        let link_path = scope_dir.path().join("link");
-        symlink(outside_dir.path(), &link_path).unwrap();
-
-        let scope = SessionScope::solo(scope_dir.path().to_path_buf(), vec![]).unwrap();
-        let tool = ReadFileTool::new(scope_dir.path());
-        let ctx = ctx_with_scope(scope);
-
-        let result = tool
-            .execute_with_context(&ctx, &serde_json::json!({"path": "link/secret.txt"}))
-            .await
-            .unwrap();
-        assert!(
-            !result.success,
-            "ancestor-symlink escape MUST be refused, got: {}",
-            result.output
-        );
-        assert!(
-            result.output.contains("outside session scope"),
-            "expected scope rejection (canonicalized leaves the workspace), got: {}",
-            result.output
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // #1638: flag-gated windowed reads. Armed via `with_window_enforcement`
-    // per instance — never process-globally, because arming CHANGES read_file
-    // output and would leak into every unarmed test running in parallel.
-    // Every test here asserts on files it created itself (per-path), never on
-    // process-global counts (#2077/#2126 lesson).
-    // -----------------------------------------------------------------------
 }

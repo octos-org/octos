@@ -102,7 +102,7 @@ The Rust workspace lets you compose the parts your application needs:
 | [`octos-memory`](crates/octos-memory) | Persistent memory, episodes, and retrieval |
 | [`octos-llm`](crates/octos-llm) | Provider interfaces, model routing, retries, and failover |
 | [`octos-plugin`](crates/octos-plugin) | Skill and plugin integration |
-| [`octos-workflows`](crates/octos-workflows) / [`octos-swarm`](crates/octos-swarm) | Native workflow definitions, parallel workers, validation, and result aggregation |
+| [`octos-workflows`](crates/octos-workflows) | Native workflow definitions, parallel workers, validation, and result aggregation |
 | [`octos-bus`](crates/octos-bus) / [`octos-cli`](crates/octos-cli) | Session infrastructure, runtime composition, and OUP hosting/adapters |
 
 The CLI/server uses native `search` and `deep_crawl` for research. `run_pipeline`
@@ -118,10 +118,9 @@ cargo build --release -p octos-ffi
 
 Pin related Octos crates to the same Git revision when integrating them into
 another workspace. For other host languages, use the
-[C ABI](crates/octos-ffi/README.md), [native Python binding](crates/octos-pyo3/README.md),
-or [Swift/Kotlin bindings](crates/octos-uniffi/README.md). The C ABI produces
-shared and static libraries. These bindings expose task execution; OUP provides
-the session, turn, supervision, and replay interface described below.
+[C ABI](crates/octos-ffi/README.md), which produces shared and static libraries.
+It exposes task execution; OUP provides the session, turn, supervision, and
+replay interface described below.
 
 ### Platforms and architectures
 
@@ -135,9 +134,8 @@ Other operating systems can connect an application through OUP or port the
 kernel's platform integrations, including process execution, filesystem access,
 and sandboxing. The application/protocol boundary stays the same.
 
-For browser applications, [the WASM crate](crates/octos-wasm/README.md) supplies
-protocol and utility types. The full agent kernel runs natively, with the
-browser communicating over OUP.
+For browser applications, the full agent kernel runs natively, with the browser
+communicating over OUP.
 
 ## Control through OUP
 
@@ -431,14 +429,13 @@ state, and control primitives that make that policy observable through OUP.
 Follow one Calendar request through admission, Tokio tasks, a host tool and its answer in the [OctoSense integration code walkthrough](docs/octosense-integration-walkthrough.md). It also explains app peers, human and system conversations, storage boundaries, and which source revision to read for OctoSense. Contributor guidance is in [AGENTS.md](AGENTS.md).
 
 - [OUP specification](api/OCTOS_UI_PROTOCOL_V1_SPEC_2026-04-24.md)
-- [OUP types and codecs](crates/octos-core/src/ui_protocol.rs)
+- [OUP types and codecs](crates/octos-ui-protocol/src/ui_protocol.rs)
 - [Runtime architecture](docs/ARCHITECTURE.md)
 - [Harness developer interface](docs/OCTOS_HARNESS_DEVELOPER_INTERFACE.md)
 - [Artifact and workflow integration guide](docs/OCTOS_HARNESS_DEVELOPER_GUIDE.md)
 - [Harness compatibility and versioning](docs/OCTOS_HARNESS_ABI_VERSIONING.md)
 - [Progress feedback and opt-in periodic reflection](docs/event-driven-reflection.md)
 - [Running from source with live patching (experimental)](docs/JIT_DEV_MODE.md)
-- [GitHub Action: mentions, prompts and pull request watch](action/README.md)
 - [Documentation site](https://octos-org.github.io/octos/)
 
 ## Contributing

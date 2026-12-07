@@ -215,5 +215,5 @@ require Phase 2b.
 - `docs/FLEET-RUNTIME-ADR.md` (the decision this refines).
 - Design references: `octos-swarm` (`DispatchRecord`, `io_gate`, reserve/commit,
   finalize-replay), `SupervisorStore` (event outbox, snapshot/replay), the goal
-  machinery + `MasterContinuationScheduler`, `CostAccountant`.
+  machinery + `MasterContinuationScheduler`.
 - Shipped foundations: `peer_respond` (#1843), awaiting-input wake (#1844).

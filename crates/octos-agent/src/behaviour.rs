@@ -27,7 +27,7 @@ pub enum ActionResult {
 }
 
 impl ActionResult {
-    pub fn is_pass(&self) -> bool {
+    pub(crate) fn is_pass(&self) -> bool {
         matches!(self, Self::Pass | Self::Notify { .. })
     }
 }
@@ -86,26 +86,6 @@ pub fn notifications(results: &[(String, ActionResult)]) -> Vec<String> {
         .collect()
 }
 
-/// Parse and execute a behaviour action spec against a workspace root.
-///
-/// Action specs follow the format `"action_kind:argument"`.
-///
-/// Supported actions:
-/// - `file_exists:<glob>` — at least one file matches the glob pattern
-/// - `file_signature:<format>:<glob>` — each matched workspace file has the format signature
-/// - `file_size_min:<glob>:<bytes>` — matched files are at least N bytes
-/// - `file_count_eq:<glob>:<count>` — exactly N files match the glob or named target
-/// - `file_count_min:<glob>:<count>` — at least N files match the glob or named target
-/// - `file_count_max:<glob>:<count>` — at most N files match the glob or named target
-/// - `any_exists:<glob>|<glob>|...` — at least one target resolves to an existing file
-/// - `all_exist:<glob>|<glob>|...` — every listed target resolves to an existing file
-/// - `cleanup:<glob>` — remove files matching the glob (always passes)
-/// - `notify_user:<message>` — log a notification (always passes, actual
-///   delivery wired by caller)
-pub fn run_action(workspace_root: &Path, spec: &str) -> Result<ActionResult> {
-    run_action_with_context(workspace_root, &ActionContext::default(), spec)
-}
-
 pub(crate) fn run_action_with_context(
     workspace_root: &Path,
     context: &ActionContext,
@@ -128,12 +108,6 @@ pub(crate) fn run_action_with_context(
     }
 }
 
-/// Run a list of action specs. Returns all results. Stops early on error
-/// (action parse/execution failure), but NOT on `ActionResult::Fail`.
-pub fn run_actions(workspace_root: &Path, specs: &[String]) -> Result<Vec<(String, ActionResult)>> {
-    run_actions_with_context(workspace_root, &ActionContext::default(), specs)
-}
-
 pub(crate) fn evaluate_actions_with_context(
     workspace_root: &Path,
     context: &ActionContext,
@@ -150,32 +124,9 @@ pub(crate) fn evaluate_actions_with_context(
         .collect()
 }
 
-pub(crate) fn run_actions_with_context(
-    workspace_root: &Path,
-    context: &ActionContext,
-    specs: &[String],
-) -> Result<Vec<(String, ActionResult)>> {
-    let mut results = Vec::with_capacity(specs.len());
-    for (spec, result) in evaluate_actions_with_context(workspace_root, context, specs) {
-        results.push((spec, result?));
-    }
-    Ok(results)
-}
-
 /// Check if all results passed.
 pub fn all_passed(results: &[(String, ActionResult)]) -> bool {
     results.iter().all(|(_, r)| r.is_pass())
-}
-
-/// Collect failure reasons from results.
-pub fn failure_reasons(results: &[(String, ActionResult)]) -> Vec<String> {
-    results
-        .iter()
-        .filter_map(|(spec, r)| match r {
-            ActionResult::Fail { reason } => Some(format!("{spec}: {reason}")),
-            ActionResult::Pass | ActionResult::Notify { .. } => None,
-        })
-        .collect()
 }
 
 fn parse_spec(spec: &str) -> Result<(&str, &str)> {

@@ -63,6 +63,10 @@ struct Input {
 
 #[async_trait]
 impl Tool for WebFetchTool {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn name(&self) -> &str {
         "web_fetch"
     }
@@ -130,11 +134,7 @@ impl Tool for WebFetchTool {
         let max_chars = input.max_chars.or(cfg_max_chars).unwrap_or(50_000);
 
         if !input.url.starts_with("http://") && !input.url.starts_with("https://") {
-            return Ok(ToolResult {
-                output: "URL must start with http:// or https://".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("URL must start with http:// or https://"));
         }
 
         // SSRF-safe fetch: validate initial URL, disable auto-redirects,
@@ -143,11 +143,7 @@ impl Tool for WebFetchTool {
         let response = match ssrf_safe_fetch(&input.url, self.host_allowlist.as_deref()).await {
             Ok(r) => r,
             Err(msg) => {
-                return Ok(ToolResult {
-                    output: msg,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(msg));
             }
         };
 
@@ -161,11 +157,7 @@ impl Tool for WebFetchTool {
         let final_url = response.url().to_string();
 
         if !status.is_success() {
-            return Ok(ToolResult {
-                output: format!("HTTP {status} for {}", input.url),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!("HTTP {status} for {}", input.url)));
         }
 
         // Cap response body to prevent OOM on huge responses.
@@ -174,11 +166,9 @@ impl Tool for WebFetchTool {
         const MAX_BODY_BYTES: usize = 5_000_000;
         if let Some(len) = response.content_length() {
             if len > MAX_BODY_BYTES as u64 {
-                return Ok(ToolResult {
-                    output: format!("Response too large ({len} bytes, max {MAX_BODY_BYTES})"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Response too large ({len} bytes, max {MAX_BODY_BYTES})"
+                )));
             }
         }
         let body = {
@@ -216,11 +206,7 @@ impl Tool for WebFetchTool {
         output.push_str(&format!("Length: {} chars\n\n", content.len()));
         output.push_str(&content);
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 
@@ -237,15 +223,21 @@ async fn ssrf_safe_fetch(
     host_allowlist: Option<&[String]>,
 ) -> Result<reqwest::Response, String> {
     let check_allowlist = move |host: &str| super::ssrf::check_host_allowlist(host, host_allowlist);
-    octos_research::net::pinned_get(
-        initial_url,
-        octos_research::net::PinnedFetch {
-            timeout: Duration::from_secs(30),
-            user_agent: "octos/0.1 (web-fetch-tool)",
-            pre_check: Some(&check_allowlist),
-        },
-    )
-    .await
+    let config = octos_research::net::PinnedFetch {
+        timeout: Duration::from_secs(30),
+        user_agent: "octos/0.1 (web-fetch-tool)",
+        pre_check: Some(&check_allowlist),
+    };
+    #[cfg(unix)]
+    if super::resource_approval::APPROVAL.try_with(|_| ()).is_ok() {
+        let check = |url: &url::Url| {
+            super::resource_approval::APPROVAL
+                .with(|dest| dest.check_url(url))
+                .map_err(|e| e.to_string())
+        };
+        return octos_research::net::pinned_get_with_destination(initial_url, config, &check).await;
+    }
+    octos_research::net::pinned_get(initial_url, config).await
 }
 
 fn extract_markdown(html: &str) -> String {

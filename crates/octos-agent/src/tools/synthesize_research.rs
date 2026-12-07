@@ -57,6 +57,11 @@ impl Tool for SynthesizeResearchTool {
         &["web"]
     }
 
+    fn reports_token_usage(&self) -> bool {
+        // Its map-reduce model calls are reported when it finishes.
+        true
+    }
+
     fn input_schema(&self) -> serde_json::Value {
         serde_json::json!({
             "type": "object",
@@ -86,11 +91,9 @@ impl Tool for SynthesizeResearchTool {
         let dir = match research_utils::resolve_research_dir(&self.data_dir, &input.research_dir) {
             Some(d) => d,
             None => {
-                return Ok(ToolResult {
-                    output: "Research directory not found. Run search first.".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "Research directory not found. Run search first.",
+                ));
             }
         };
 
@@ -105,14 +108,10 @@ impl Tool for SynthesizeResearchTool {
         let files = research_utils::read_sources(&dir).await?;
 
         if files.is_empty() {
-            return Ok(ToolResult {
-                output: format!(
-                    "No source files found in {}. The research directory may be empty.",
-                    dir.display()
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "No source files found in {}. The research directory may be empty.",
+                dir.display()
+            )));
         }
 
         let total_chars: usize = files.iter().map(|(_, c)| c.len()).sum();

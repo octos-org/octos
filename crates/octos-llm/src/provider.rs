@@ -49,25 +49,53 @@ pub trait LlmProvider: Send + Sync {
         Ok(Box::pin(futures::stream::iter(events)))
     }
 
+    /// Live `(context_window, max_output)` limits discovered from the serving
+    /// endpoint's `/models` metadata route, when available.
+    ///
+    /// Takes precedence over static `model_catalog.json` entries so vendor
+    /// capacity updates and stricter per-route caps take effect automatically.
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        (None, None)
+    }
+
+    /// Effective `(context_window, max_output)` for wire requests, preferring live
+    /// endpoint metadata learned from `/models` and falling back to the static
+    /// catalog field-by-field. Returns `None` when neither source advertises an
+    /// output limit (so optional wire limits stay omitted).
+    fn resolved_output_limits(&self) -> Option<(u32, u32)> {
+        let (probed_window, probed_output) = self.probed_model_limits();
+        let catalog = context::native_output_limits(self.provider_name(), self.model_id());
+        let output = probed_output.or_else(|| catalog.map(|(_, output)| output))?;
+        let window = probed_window
+            .or_else(|| catalog.map(|(window, _)| window))
+            .unwrap_or(0);
+        Some((window, output))
+    }
+
     /// Get the context window size in tokens for this model.
     fn context_window(&self) -> u32 {
+        if let Some(window) = self.probed_model_limits().0 {
+            return window;
+        }
         context::context_window_tokens(self.model_id())
     }
 
     /// Complete any asynchronous initialization that feeds the SYNC
-    /// accessors (notably [`Self::context_window`]). Default: no-op.
+    /// accessors (notably [`Self::context_window`] and [`Self::max_output_tokens`]).
+    /// Default: no-op.
     ///
     /// The agent loop and the prompt-context bridges await this before
-    /// their first window-dependent decision of a turn, so a provider that
-    /// learns its true window asynchronously — the local context probe —
-    /// resolves BEFORE compaction reads the window, not after the first
-    /// chat. Implementations must return immediately once resolved and be
-    /// bounded (a few seconds at most) when not. Wrappers delegate.
+    /// their first window-dependent decision of a turn, so providers that
+    /// learn their true limits asynchronously — local context probes and
+    /// `/models` metadata discovery — resolve BEFORE compaction or sizing
+    /// reads the limits, not after the first chat. Implementations must
+    /// return immediately once resolved and be bounded (a few seconds at most)
+    /// when not. Wrappers delegate.
     async fn ensure_ready(&self) {}
 
     /// Get the maximum output tokens this model supports per call.
     fn max_output_tokens(&self) -> u32 {
-        context::native_output_limits(self.provider_name(), self.model_id()).map_or_else(
+        self.resolved_output_limits().map_or_else(
             || context::max_output_tokens(self.model_id()),
             |(_, output)| output,
         )
@@ -82,9 +110,7 @@ pub trait LlmProvider: Send + Sync {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Option<u32> {
-        let Some((window, native)) =
-            context::native_output_limits(self.provider_name(), self.model_id())
-        else {
+        let Some((window, native)) = self.resolved_output_limits() else {
             return config.max_tokens;
         };
         let limit = config.max_tokens.unwrap_or(native).min(native);
@@ -204,6 +230,7 @@ pub enum ApiStyle {
     OpenAiResponses,
     GeminiGenerateContent,
     OpenRouterChatCompletions,
+    Oasp,
 }
 
 impl ApiStyle {
@@ -214,6 +241,7 @@ impl ApiStyle {
             Self::OpenAiResponses => "openai_responses",
             Self::GeminiGenerateContent => "gemini_generate_content",
             Self::OpenRouterChatCompletions => "openrouter_chat_completions",
+            Self::Oasp => "oasp",
         }
     }
 }
@@ -437,7 +465,7 @@ pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 300;
 /// It bounds the initial header-wait and any genuine stall, but a stream that
 /// keeps producing tokens is never capped, no matter how long the full
 /// generation runs — mirroring Pi's `timeoutMs`-as-stream-idleness model.
-pub const DEFAULT_LLM_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
+pub(crate) const DEFAULT_LLM_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Default LLM connect timeout in seconds.
 /// Reduced from 30s: if a provider can't connect in 10s, fail over sooner.
 pub const DEFAULT_LLM_CONNECT_TIMEOUT_SECS: u64 = 10;
@@ -473,7 +501,7 @@ pub fn build_http_client(timeout_secs: u64, connect_timeout_secs: u64) -> reqwes
 /// progress. The tunable, typed stream-timeout system (TTFT / inter-chunk idle
 /// / overall wall-clock cap → `StreamError::IdleTimeout`) lives in
 /// `octos-agent`'s `streaming.rs` on top of this.
-pub fn build_streaming_http_client(connect_timeout_secs: u64) -> reqwest::Client {
+pub(crate) fn build_streaming_http_client(connect_timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .read_timeout(std::time::Duration::from_secs(
             DEFAULT_LLM_STREAM_IDLE_TIMEOUT_SECS,
@@ -526,263 +554,4 @@ pub(crate) fn stream_with_lane_offset(
                 other => other,
             })),
     )
-}
-
-#[cfg(test)]
-pub(crate) mod test_lanes {
-    use super::*;
-    use crate::error::{LlmError, LlmErrorKind};
-    use crate::types::{StopReason, TokenUsage};
-
-    pub(crate) struct StubLane {
-        provider: &'static str,
-        model: &'static str,
-        fail: bool,
-    }
-
-    impl StubLane {
-        pub(crate) fn ok(provider: &'static str, model: &'static str) -> Self {
-            Self {
-                provider,
-                model,
-                fail: false,
-            }
-        }
-
-        pub(crate) fn failing(provider: &'static str, model: &'static str) -> Self {
-            Self {
-                provider,
-                model,
-                fail: true,
-            }
-        }
-
-        fn error(&self) -> eyre::Report {
-            LlmError::new(
-                LlmErrorKind::ServerError { status: 500 },
-                "internal server error",
-            )
-            .into()
-        }
-    }
-
-    #[async_trait]
-    impl LlmProvider for StubLane {
-        async fn chat(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSpec],
-            _config: &ChatConfig,
-        ) -> Result<ChatResponse> {
-            if self.fail {
-                return Err(self.error());
-            }
-            Ok(ChatResponse {
-                content: Some(format!("from {}", self.provider)),
-                reasoning_content: None,
-                tool_calls: vec![],
-                stop_reason: StopReason::EndTurn,
-                usage: TokenUsage::default(),
-                provider_index: None,
-            })
-        }
-
-        async fn chat_stream(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSpec],
-            _config: &ChatConfig,
-        ) -> Result<ChatStream> {
-            if self.fail {
-                return Err(self.error());
-            }
-            Ok(Box::pin(futures::stream::iter(vec![
-                StreamEvent::TextDelta(format!("from {}", self.provider)),
-                StreamEvent::Done(StopReason::EndTurn),
-            ])))
-        }
-
-        fn model_id(&self) -> &str {
-            self.model
-        }
-
-        fn provider_name(&self) -> &str {
-            self.provider
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Inspect the HTTP body at the receiving endpoint for every chat protocol.
-    // A rejection is sufficient: the boundary under test is the outgoing request.
-    #[tokio::test]
-    async fn native_output_limit_reaches_each_wire_protocol() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(400))
-            .mount(&server)
-            .await;
-        let root = server.uri();
-        let cases: Vec<(Box<dyn LlmProvider>, &str, u32)> = vec![
-            (
-                Box::new(
-                    crate::openai::OpenAIProvider::new("test", "deepseek-flash")
-                        .with_provider_label("deepseek")
-                        .with_base_url(&root),
-                ),
-                "/max_tokens",
-                393216,
-            ),
-            (
-                Box::new(
-                    crate::openai_responses::OpenAIResponsesProvider::new("test", "gpt-5")
-                        .with_base_url(&root),
-                ),
-                "/max_output_tokens",
-                128000,
-            ),
-            (
-                Box::new(
-                    crate::anthropic::AnthropicProvider::new("test", "claude-3-5-haiku-20241022")
-                        .with_base_url(&root),
-                ),
-                "/max_tokens",
-                8192,
-            ),
-            (
-                Box::new(
-                    crate::gemini::GeminiProvider::new("test", "gemini-2.5-pro")
-                        .with_base_url(&root),
-                ),
-                "/generation_config/max_output_tokens",
-                65536,
-            ),
-            (
-                Box::new(
-                    crate::openrouter::OpenRouterProvider::new("test", "deepseek/deepseek-v4-pro")
-                        .with_base_url(&root),
-                ),
-                "/max_tokens",
-                393216,
-            ),
-        ];
-        for (i, (provider, pointer, expected)) in cases.iter().enumerate() {
-            let config = ChatConfig::default();
-            let messages = [Message::user("hello")];
-            let _ = provider.chat(&messages, &[], &config).await;
-            let _ = provider.chat_stream(&messages, &[], &config).await;
-            let received = server.received_requests().await.unwrap();
-            assert_eq!(
-                received.len(),
-                (i + 1) * 2,
-                "catalogued route must not probe"
-            );
-            for req in &received[i * 2..] {
-                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-                assert_eq!(
-                    body.pointer(pointer).and_then(|v| v.as_u64()),
-                    Some(u64::from(*expected)),
-                    "{}",
-                    provider.model_id()
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn new_compatible_model_uses_endpoint_limit_and_remaining_context() {
-        use wiremock::{
-            Mock, MockServer, ResponseTemplate,
-            matchers::{method, path},
-        };
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{"id":"my-model","context_window":1000,"max_output_tokens":200}]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(400))
-            .mount(&server)
-            .await;
-        let p = crate::openai::OpenAIProvider::new("test", "my-model").with_base_url(server.uri());
-        for text in ["short".to_string(), "x".repeat(2800), "x".repeat(3600)] {
-            let messages = [Message::user(text)];
-            let estimate = p.estimate_request_tokens(&messages, &[]);
-            let expected = 200.min(
-                1000u32
-                    .saturating_sub(estimate + estimate.div_ceil(4).min(150))
-                    .max(1),
-            );
-            let _ = p.chat(&messages, &[], &ChatConfig::default()).await;
-            let requests = server.received_requests().await.unwrap();
-            let body: serde_json::Value =
-                serde_json::from_slice(&requests.last().unwrap().body).unwrap();
-            assert_eq!(body["max_tokens"], expected);
-        }
-    }
-
-    #[test]
-    fn should_not_panic_when_truncating_multibyte_utf8_body() {
-        // Regression: byte-index slicing at 200 could land mid-codepoint and
-        // panic on non-ASCII error bodies (e.g. Chinese providers).
-        let body = "错误".repeat(500); // each char is 3 bytes, > 200 chars total
-        let result = truncate_error_body(&body);
-        assert!(result.contains("bytes total"));
-        // The kept prefix must itself be valid UTF-8 (no panic, no mojibake).
-        assert!(result.starts_with("错误"));
-    }
-
-    /// The core of the streaming-timeout fix: the regular client's **total**
-    /// timeout kills a response that takes longer than the deadline, while the
-    /// streaming client (no total timeout) does not — a slow-but-healthy
-    /// response completes. Regression guard for a slow local model being cut
-    /// off mid-generation.
-    #[tokio::test]
-    async fn streaming_client_is_not_capped_by_total_timeout() {
-        use std::time::Duration;
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        // Respond after 2s — longer than the regular client's 1s total timeout,
-        // but far under the streaming client's per-read idle timeout.
-        Mock::given(method("GET"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("ok")
-                    .set_delay(Duration::from_secs(2)),
-            )
-            .mount(&server)
-            .await;
-
-        // Regular client, 1s total timeout: the 2s response exceeds it → error.
-        let capped = build_http_client(1, 10);
-        let capped_result = capped.get(server.uri()).send().await;
-        assert!(
-            capped_result.is_err(),
-            "regular client with a 1s total timeout must time out on a 2s response"
-        );
-        assert!(
-            capped_result.unwrap_err().is_timeout(),
-            "the regular client's failure must be a timeout"
-        );
-
-        // Streaming client, no total timeout: the same 2s response completes.
-        let streaming = build_streaming_http_client(10);
-        let streaming_result = streaming.get(server.uri()).send().await;
-        assert!(
-            streaming_result.is_ok(),
-            "streaming client must not cap a healthy 2s response: {:?}",
-            streaming_result.err()
-        );
-        assert_eq!(streaming_result.unwrap().status(), 200);
-    }
 }

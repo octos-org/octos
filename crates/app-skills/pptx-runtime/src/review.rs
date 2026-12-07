@@ -677,11 +677,8 @@ pub fn compare(ctx: &Context, r: &Value) -> Result<Value> {
     let a_path = ctx.path(string(r, "before")?)?;
     let b_path = ctx.path(string(r, "after")?)?;
     let a = load_image(ctx, &a_path)?.to_rgb8();
-    let b = load_image(ctx, &b_path)?.to_rgb8();
-    ensure!(
-        a.dimensions() == b.dimensions(),
-        "images have different dimensions"
-    );
+    let b_raw = load_image(ctx, &b_path)?.to_rgb8();
+    let b = crate::visual_diff::normalize(b_raw, a.dimensions())?;
     let threshold = r["threshold"].as_u64().unwrap_or(8);
     ensure!(threshold <= 255, "threshold must be 0..255");
     let mut diff = image::RgbImage::new(a.width(), a.height());
@@ -705,13 +702,25 @@ pub fn compare(ctx: &Context, r: &Value) -> Result<Value> {
     image::imageops::replace(&mut panel, &a, 0, 0);
     image::imageops::replace(&mut panel, &b, i64::from(a.width()), 0);
     image::imageops::replace(&mut panel, &diff, i64::from(a.width()) * 2, 0);
+    if let Some(max_w) = r["max_width"].as_u64() {
+        let max_w = u32::try_from(max_w).unwrap_or(u32::MAX);
+        if max_w >= 160 && panel.width() > max_w {
+            panel = scale_to_width(&panel, max_w);
+        }
+    }
     let output = save_image(
         ctx,
         string(r, "output")?,
         image::DynamicImage::ImageRgb8(panel),
     )?;
+    let panel_binding = ctx.binding(&output)?;
+    let media = if r["attach"].as_bool() == Some(true) {
+        vec![panel_binding["path"].clone()]
+    } else {
+        vec![]
+    };
     Ok(
-        json!({"before":ctx.binding(a_path)?,"after":ctx.binding(b_path)?,"panel":ctx.binding(output)?,"changed_pixels":changed,"mean_channel_error":total as f64/(a.width()as f64*a.height()as f64*3.),"quality_approved":false,"note":"Pixel change does not establish improvement. Panel: before, after, difference."}),
+        json!({"before":ctx.binding(a_path)?,"after":ctx.binding(b_path)?,"panel":panel_binding,"changed_pixels":changed,"mean_channel_error":total as f64/(a.width()as f64*a.height()as f64*3.),"model_media":media,"quality_approved":false,"note":"Pixel change does not establish improvement. Panel: before, after, difference."}),
     )
 }
 /// A source can have a PNG filename and a JPEG payload. Inspect the header
@@ -729,6 +738,7 @@ pub fn load_image(ctx: &Context, path: &Path) -> Result<image::DynamicImage> {
 pub(crate) fn decode_image(data: &[u8]) -> Result<image::DynamicImage> {
     let reader = image::ImageReader::new(Cursor::new(data)).with_guessed_format()?;
     let dims = reader.into_dimensions()?;
+    ensure!(dims.0 > 0 && dims.1 > 0, "image has zero dimensions");
     ensure!(
         u64::from(dims.0) * u64::from(dims.1) <= 64 * 1024 * 1024,
         "image exceeds 64 megapixels"
@@ -782,8 +792,30 @@ pub fn save_image(
     path: impl AsRef<Path>,
     image: image::DynamicImage,
 ) -> Result<std::path::PathBuf> {
+    let path = path.as_ref();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
     let mut bytes = Cursor::new(Vec::new());
-    image.write_to(&mut bytes, image::ImageFormat::Png)?;
+    match ext.as_deref() {
+        Some("jpg" | "jpeg") => {
+            let rgb = image.to_rgb8();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85);
+            enc.encode(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )?;
+        }
+        Some("webp") => {
+            image.write_to(&mut bytes, image::ImageFormat::WebP)?;
+        }
+        _ => {
+            image.write_to(&mut bytes, image::ImageFormat::Png)?;
+        }
+    }
     ctx.write_new(path, bytes.get_ref())
 }
 pub fn crop(ctx: &Context, r: &Value) -> Result<Value> {
@@ -812,7 +844,13 @@ pub fn crop(ctx: &Context, r: &Value) -> Result<Value> {
             && b[1] >= 0.
             && b[0] + b[2] <= img.width() as f64
             && b[1] + b[3] <= img.height() as f64,
-        "crop is outside image"
+        "crop box [x={}, y={}, w={}, h={}] is outside {}x{} image (box uses [x, y, width, height], NOT [x1, y1, x2, y2])",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        img.width(),
+        img.height()
     );
     let left = b[0].floor() as u32;
     let top = b[1].floor() as u32;
@@ -842,4 +880,447 @@ pub fn image_info(ctx: &Context, r: &Value) -> Result<Value> {
     Ok(
         json!({"image":ctx.binding(path)?,"width":size.0,"height":size.1,"native_generation_resolution_verified":false}),
     )
+}
+
+fn scale_to_width(img: &image::RgbImage, target_w: u32) -> image::RgbImage {
+    let target_w = target_w.max(1);
+    if img.width() == target_w && img.height() <= 1600 {
+        return img.clone();
+    }
+    let mut target_h = ((f64::from(img.height()) * f64::from(target_w)) / f64::from(img.width()))
+        .round()
+        .max(1.0) as u32;
+    let mut final_w = target_w;
+    if target_h > 1600 {
+        let ratio = 1600.0 / f64::from(target_h);
+        final_w = (f64::from(final_w) * ratio).round().max(1.0) as u32;
+        target_h = 1600;
+    }
+    image::imageops::resize(
+        img,
+        final_w,
+        target_h,
+        image::imageops::FilterType::CatmullRom,
+    )
+}
+
+fn extract_sheet_crop(
+    img: &image::RgbImage,
+    box_val: Option<&Value>,
+    ref_dims: Option<(u32, u32)>,
+) -> Result<(image::RgbImage, [u32; 4])> {
+    let (iw, ih) = img.dimensions();
+    let Some(v) = box_val else {
+        return Ok((img.clone(), [0, 0, iw, ih]));
+    };
+    let b = geometry::rect(v)?;
+    let normalized = b[0] >= 0.0
+        && b[1] >= 0.0
+        && b[0] <= 1.0
+        && b[1] <= 1.0
+        && b[2] <= 1.0
+        && b[3] <= 1.0
+        && b[0] + b[2] <= 1.001
+        && b[1] + b[3] <= 1.001;
+    let (left_f, top_f, right_f, bottom_f) = if normalized {
+        (
+            b[0] * f64::from(iw),
+            b[1] * f64::from(ih),
+            (b[0] + b[2]).min(1.0) * f64::from(iw),
+            (b[1] + b[3]).min(1.0) * f64::from(ih),
+        )
+    } else if let Some((rw, rh)) = ref_dims {
+        let sx = f64::from(iw) / f64::from(rw.max(1));
+        let sy = f64::from(ih) / f64::from(rh.max(1));
+        (b[0] * sx, b[1] * sy, (b[0] + b[2]) * sx, (b[1] + b[3]) * sy)
+    } else {
+        ensure!(
+            b[0] >= 0.0
+                && b[1] >= 0.0
+                && b[0] + b[2] <= f64::from(iw) + 1.0
+                && b[1] + b[3] <= f64::from(ih) + 1.0,
+            "review_sheet crop box [x={}, y={}, w={}, h={}] is outside {}x{} image (use [x, y, width, height] in pixels or 0..1 normalized fractions)",
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            iw,
+            ih
+        );
+        (b[0], b[1], b[0] + b[2], b[1] + b[3])
+    };
+    let left = (left_f.floor().max(0.0) as u32).min(iw.saturating_sub(1));
+    let top = (top_f.floor().max(0.0) as u32).min(ih.saturating_sub(1));
+    let right = (right_f.ceil().max(f64::from(left + 1)) as u32).min(iw);
+    let bottom = (bottom_f.ceil().max(f64::from(top + 1)) as u32).min(ih);
+    ensure!(
+        right > left && bottom > top,
+        "review_sheet crop produced empty region"
+    );
+    let cropped = image::imageops::crop_imm(img, left, top, right - left, bottom - top).to_image();
+    Ok((cropped, [left, top, right - left, bottom - top]))
+}
+
+fn fill_rect(canvas: &mut image::RgbImage, x: u32, y: u32, w: u32, h: u32, color: image::Rgb<u8>) {
+    let x2 = (x + w).min(canvas.width());
+    let y2 = (y + h).min(canvas.height());
+    for py in y..y2 {
+        for px in x..x2 {
+            canvas.put_pixel(px, py, color);
+        }
+    }
+}
+
+fn draw_framed_tile(
+    canvas: &mut image::RgbImage,
+    x: u32,
+    y: u32,
+    tile: &image::RgbImage,
+    stripe_color: image::Rgb<u8>,
+) {
+    let border = 2u32;
+    let stripe = 4u32;
+    let frame_w = tile.width() + border * 2;
+    let frame_h = tile.height() + border * 2 + stripe;
+    fill_rect(canvas, x, y, frame_w, frame_h, image::Rgb([72, 82, 98]));
+    fill_rect(
+        canvas,
+        x + border,
+        y + border,
+        tile.width(),
+        stripe,
+        stripe_color,
+    );
+    image::imageops::replace(
+        canvas,
+        tile,
+        i64::from(x + border),
+        i64::from(y + border + stripe),
+    );
+}
+
+/// Build a compact single-image contact sheet or side-by-side comparison sheet
+/// (defaulting to compact JPEG and returned directly in `model_media`).
+pub fn review_sheet(ctx: &Context, r: &Value) -> Result<Value> {
+    let out_str = string(r, "output")?;
+    let items = r["items"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("review_sheet requires a non-empty `items` array"))?;
+    ensure!(
+        items.len() <= 16,
+        "review_sheet supports at most 16 items per sheet (got {})",
+        items.len()
+    );
+
+    let has_comparison = items
+        .iter()
+        .any(|it| it.is_object() && (it.get("left").is_some() || it.get("right").is_some()));
+    let has_triplet = items
+        .iter()
+        .any(|it| it.is_object() && it.get("middle").is_some());
+
+    let default_tile_w = if has_triplet {
+        560u32
+    } else if has_comparison {
+        760u32
+    } else if items.len() == 1 {
+        1200u32
+    } else {
+        800u32
+    };
+    let tile_width = r["tile_width"]
+        .as_u64()
+        .map(|w| u32::try_from(w).unwrap_or(default_tile_w))
+        .unwrap_or(default_tile_w)
+        .clamp(160, 1600);
+
+    let gap = 12u32;
+    let border = 2u32;
+    let stripe = 4u32;
+    let frame_x_pad = border * 2;
+    let frame_y_pad = border * 2 + stripe;
+
+    let stripe_left = image::Rgb([52, 118, 208]);
+    let stripe_mid = image::Rgb([212, 152, 42]);
+    let stripe_right = image::Rgb([42, 158, 96]);
+
+    let mut rows_data: Vec<(
+        String,
+        Vec<(
+            image::RgbImage,
+            image::Rgb<u8>,
+            &'static str,
+            String,
+            [u32; 4],
+        )>,
+    )> = Vec::with_capacity(items.len());
+    let mut cache: std::collections::HashMap<std::path::PathBuf, image::RgbImage> =
+        std::collections::HashMap::new();
+    let mut load_cached = |path_str: &str| -> Result<(String, image::RgbImage)> {
+        let p = ctx.path(path_str)?;
+        if let Some(existing) = cache.get(&p) {
+            return Ok((
+                p.strip_prefix(&ctx.root)?.to_string_lossy().into_owned(),
+                existing.clone(),
+            ));
+        }
+        let rgb = load_image(ctx, &p)?.to_rgb8();
+        cache.insert(p.clone(), rgb.clone());
+        Ok((
+            p.strip_prefix(&ctx.root)?.to_string_lossy().into_owned(),
+            rgb,
+        ))
+    };
+
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(path_str) = item.as_str() {
+            let (rel, img) = load_cached(path_str)?;
+            let scaled = scale_to_width(&img, tile_width);
+            let label = Path::new(&rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("item")
+                .to_string();
+            rows_data.push((
+                label,
+                vec![(
+                    scaled,
+                    stripe_left,
+                    "image",
+                    rel,
+                    [0, 0, img.width(), img.height()],
+                )],
+            ));
+            continue;
+        }
+        ensure!(
+            item.is_object(),
+            "review_sheet item {idx} must be an object or image path"
+        );
+        let label = item["label"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("item-{}", idx + 1));
+        if let Some(left_str) = item["left"].as_str() {
+            let right_str = item["right"].as_str().ok_or_else(|| {
+                anyhow::anyhow!("review_sheet item {idx} with `left` also requires `right`")
+            })?;
+            let (left_rel, left_img) = load_cached(left_str)?;
+            let left_dims = left_img.dimensions();
+            let shared_box = item.get("box").filter(|v| !v.is_null());
+            let left_box = item.get("left_box").filter(|v| !v.is_null()).or(shared_box);
+            let (left_crop, left_rect) = extract_sheet_crop(&left_img, left_box, None)?;
+            let mut row_tiles = vec![(
+                scale_to_width(&left_crop, tile_width),
+                stripe_left,
+                "left",
+                left_rel,
+                left_rect,
+            )];
+            if let Some(mid_str) = item["middle"].as_str() {
+                let (mid_rel, mid_img) = load_cached(mid_str)?;
+                let mid_box_explicit = item.get("middle_box").filter(|v| !v.is_null());
+                let (mid_crop, mid_rect) = if let Some(b) = mid_box_explicit {
+                    extract_sheet_crop(&mid_img, Some(b), None)?
+                } else {
+                    extract_sheet_crop(&mid_img, shared_box, Some(left_dims))?
+                };
+                row_tiles.push((
+                    scale_to_width(&mid_crop, tile_width),
+                    stripe_mid,
+                    "middle",
+                    mid_rel,
+                    mid_rect,
+                ));
+            }
+            let (right_rel, right_img) = load_cached(right_str)?;
+            let right_box_explicit = item.get("right_box").filter(|v| !v.is_null());
+            let (right_crop, right_rect) = if let Some(b) = right_box_explicit {
+                extract_sheet_crop(&right_img, Some(b), None)?
+            } else {
+                extract_sheet_crop(&right_img, shared_box, Some(left_dims))?
+            };
+            row_tiles.push((
+                scale_to_width(&right_crop, tile_width),
+                stripe_right,
+                "right",
+                right_rel,
+                right_rect,
+            ));
+            rows_data.push((label, row_tiles));
+        } else {
+            let img_str = item["image"]
+                .as_str()
+                .or_else(|| item["input"].as_str())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "review_sheet item {idx} must provide `image` (single tile) or `left`+`right` (comparison pair)"
+                    )
+                })?;
+            let (rel, img) = load_cached(img_str)?;
+            let box_val = item.get("box").filter(|v| !v.is_null());
+            let (cropped, rect) = extract_sheet_crop(&img, box_val, None)?;
+            rows_data.push((
+                label,
+                vec![(
+                    scale_to_width(&cropped, tile_width),
+                    stripe_left,
+                    "image",
+                    rel,
+                    rect,
+                )],
+            ));
+        }
+    }
+
+    let mut placements: Vec<(u32, u32, usize, usize)> = Vec::new();
+    let (canvas_w, canvas_h) = if has_comparison {
+        let mut max_w = 0u32;
+        let mut y = gap;
+        for (ri, (_, tiles)) in rows_data.iter().enumerate() {
+            let mut x = gap;
+            let mut row_h = 0u32;
+            for (ti, (tile, _, _, _, _)) in tiles.iter().enumerate() {
+                placements.push((x, y, ri, ti));
+                x += tile.width() + frame_x_pad + gap;
+                row_h = row_h.max(tile.height() + frame_y_pad);
+            }
+            max_w = max_w.max(x);
+            y += row_h + gap;
+        }
+        (max_w.max(gap * 2), y)
+    } else {
+        let default_cols = match rows_data.len() {
+            1 => 1usize,
+            2..=4 => 2,
+            5..=9 => 3,
+            _ => 4,
+        };
+        let cols = r["columns"]
+            .as_u64()
+            .map(|c| (c as usize).clamp(1, 4))
+            .unwrap_or(default_cols)
+            .min(rows_data.len());
+        let mut max_w = 0u32;
+        let mut y = gap;
+        for chunk_start in (0..rows_data.len()).step_by(cols) {
+            let chunk_end = (chunk_start + cols).min(rows_data.len());
+            let mut x = gap;
+            let mut row_h = 0u32;
+            for ri in chunk_start..chunk_end {
+                let tile = &rows_data[ri].1[0].0;
+                placements.push((x, y, ri, 0));
+                x += tile.width() + frame_x_pad + gap;
+                row_h = row_h.max(tile.height() + frame_y_pad);
+            }
+            max_w = max_w.max(x);
+            y += row_h + gap;
+        }
+        (max_w.max(gap * 2), y)
+    };
+
+    ensure!(
+        u64::from(canvas_w) * u64::from(canvas_h) <= 24 * 1024 * 1024,
+        "review_sheet canvas {}x{} exceeds 24 megapixels; reduce tile_width or items",
+        canvas_w,
+        canvas_h
+    );
+    let mut canvas = image::RgbImage::from_pixel(canvas_w, canvas_h, image::Rgb([232, 235, 240]));
+    let mut layout = Vec::with_capacity(rows_data.len());
+    for (ri, (label, tiles)) in rows_data.iter().enumerate() {
+        let mut tile_meta = Vec::with_capacity(tiles.len());
+        for (ti, (tile, stripe_color, role, src, rect)) in tiles.iter().enumerate() {
+            let &(px, py, _, _) = placements
+                .iter()
+                .find(|&&(_, _, r_idx, t_idx)| r_idx == ri && t_idx == ti)
+                .expect("placement exists");
+            draw_framed_tile(&mut canvas, px, py, tile, *stripe_color);
+            tile_meta.push(json!({
+                "role": role,
+                "source": src,
+                "source_crop": rect,
+                "sheet_box": [px, py, tile.width() + frame_x_pad, tile.height() + frame_y_pad]
+            }));
+        }
+        layout.push(json!({"index": ri, "label": label, "tiles": tile_meta}));
+    }
+
+    let out = save_image(ctx, out_str, image::DynamicImage::ImageRgb8(canvas))?;
+    let binding = ctx.binding(&out)?;
+    let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    let attach = r["attach"].as_bool().unwrap_or(true);
+    let media = if attach {
+        vec![binding["path"].clone()]
+    } else {
+        vec![]
+    };
+    Ok(json!({
+        "sheet": binding,
+        "width": canvas_w,
+        "height": canvas_h,
+        "bytes": bytes,
+        "items": layout,
+        "legend": if has_comparison {
+            "Top tile stripe: blue=left(reference), amber=middle(plate), green=right(candidate)."
+        } else {
+            "Grid tiles ordered left-to-right, top-to-bottom matching `items`."
+        },
+        "model_media": media,
+        "quality_approved": false
+    }))
+}
+
+/// Generate a compact JPEG overview right inside `cycle` so the model immediately
+/// sees `[design | render]` side-by-side (or the compact rendered slide) in one turn.
+pub fn build_cycle_overview(
+    ctx: &Context,
+    out_dir: &Path,
+    spec: &Spec,
+    render_pages: &[Value],
+) -> Result<Option<Value>> {
+    if render_pages.is_empty() {
+        return Ok(None);
+    }
+    let mut items = Vec::new();
+    for (i, page) in spec.pages.iter().take(4).enumerate() {
+        let Some(render_row) = render_pages.get(i) else {
+            break;
+        };
+        let Some(render_path) = render_row["path"].as_str() else {
+            continue;
+        };
+        if let Some(design) = page.design.as_ref()
+            && let Some(design_path) = design["path"].as_str()
+        {
+            items.push(json!({
+                "label": page.id,
+                "left": design_path,
+                "right": render_path
+            }));
+        } else {
+            items.push(json!({
+                "label": page.id,
+                "image": render_path
+            }));
+        }
+    }
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let overview_path = out_dir.join("review-overview.jpg");
+    let overview_rel = overview_path
+        .strip_prefix(&ctx.root)
+        .unwrap_or(&overview_path)
+        .to_string_lossy()
+        .into_owned();
+    let sheet = review_sheet(
+        ctx,
+        &json!({
+            "output": overview_rel,
+            "items": items,
+            "attach": false
+        }),
+    )?;
+    Ok(Some(sheet["sheet"].clone()))
 }

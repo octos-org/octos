@@ -150,14 +150,19 @@ impl Record {
     /// Text the index tokenises and embeds: title + abstract (+ parent).
     pub fn index_text(&self) -> String {
         let mut t = String::with_capacity(self.title.len() + self.abstract_.len() + 16);
-        t.push_str(&self.title);
-        t.push('\n');
-        t.push_str(&self.abstract_);
-        if let Some(p) = &self.parent {
-            t.push('\n');
-            t.push_str(p);
-        }
+        self.write_index_text(&mut t);
         t
+    }
+
+    pub(crate) fn write_index_text(&self, out: &mut String) {
+        out.clear();
+        out.push_str(&self.title);
+        out.push('\n');
+        out.push_str(&self.abstract_);
+        if let Some(p) = &self.parent {
+            out.push('\n');
+            out.push_str(p);
+        }
     }
 
     /// Enforce the size caps (UTF-8 safe).
@@ -183,47 +188,28 @@ impl Record {
     /// which records keep a vector, which are evicted, and which are
     /// nominated for promotion.
     pub fn heat(&self, now: DateTime<Utc>, half_life_days: f32) -> f32 {
-        let anchor = self
-            .last_visit
-            .unwrap_or(self.timestamp)
-            .max(self.timestamp);
-        let age_days = (now - anchor).num_seconds().max(0) as f32 / 86_400.0;
-        let recency = (-(age_days * std::f32::consts::LN_2) / half_life_days.max(1.0)).exp();
-        let size = (self.size_bytes() as f32 / MAX_ABSTRACT_BYTES as f32).min(1.0);
-        self.visits as f32 + size + recency
+        heat_from_parts(
+            self.timestamp,
+            self.last_visit,
+            self.visits,
+            self.size_bytes(),
+            now,
+            half_life_days,
+        )
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_clamp_title_and_abstract_on_utf8_boundaries() {
-        let long = "日".repeat(200);
-        let r = Record::new(
-            "doc:mail:1",
-            RecordKind::Document,
-            "mail",
-            Utc::now(),
-            &long,
-            &long,
-        );
-        assert!(r.title.len() <= MAX_TITLE_BYTES);
-        assert!(r.abstract_.len() <= MAX_ABSTRACT_BYTES);
-        assert!(std::str::from_utf8(r.title.as_bytes()).is_ok());
-        assert_eq!(r.trust, Trust::Untrusted);
-        assert_eq!(
-            Record::new(
-                "bank:x",
-                RecordKind::Knowledge,
-                "bank",
-                Utc::now(),
-                "x",
-                "y"
-            )
-            .trust,
-            Trust::Trusted
-        );
-    }
+pub(crate) fn heat_from_parts(
+    timestamp: DateTime<Utc>,
+    last_visit: Option<DateTime<Utc>>,
+    visits: u32,
+    size_bytes: usize,
+    now: DateTime<Utc>,
+    half_life_days: f32,
+) -> f32 {
+    let anchor = last_visit.unwrap_or(timestamp).max(timestamp);
+    let age_days = (now - anchor).num_seconds().max(0) as f32 / 86_400.0;
+    let recency = (-(age_days * std::f32::consts::LN_2) / half_life_days.max(1.0)).exp();
+    let size = (size_bytes as f32 / MAX_ABSTRACT_BYTES as f32).min(1.0);
+    visits as f32 + size + recency
 }

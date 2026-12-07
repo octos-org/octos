@@ -3,7 +3,7 @@
 use super::*;
 use crate::commands::oup_text::AssistantTextProjection;
 
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ApprovalDecision, ApprovalRespondParams, PayloadV2, TurnInterruptParams, UiCommand,
     UiNotification, UserQuestionRespondParams,
 };
@@ -49,31 +49,29 @@ impl OupFrontend for TerminalFrontend {
             return Ok(None);
         }
         match event {
-            UiNotification::EnvelopeV2(event) if !self.json => match event.envelope.payload {
+            UiNotification::EnvelopeV2(event) if !self.json => match &event.envelope.payload {
                 PayloadV2::AssistantDelta {
                     text,
                     assistant_segment_id,
-                } => {
-                    let text = self
-                        .segments
-                        .lock()
-                        .unwrap()
-                        .delta(&assistant_segment_id, &text);
-                    print!("{text}");
-                    io::stdout().flush()?;
                 }
-                PayloadV2::AssistantPersisted {
+                | PayloadV2::AssistantPersisted {
                     text,
                     assistant_segment_id,
                     ..
                 } => {
-                    let text = self
-                        .segments
-                        .lock()
-                        .unwrap()
-                        .persisted(&assistant_segment_id, &text);
-                    print!("{text}");
-                    io::stdout().flush()?;
+                    let is_persisted =
+                        matches!(event.envelope.payload, PayloadV2::AssistantPersisted { .. });
+                    let mut segments = self.segments.lock().unwrap();
+                    let rendered = if is_persisted {
+                        segments.persisted(assistant_segment_id, text)
+                    } else {
+                        segments.delta(assistant_segment_id, text)
+                    };
+                    drop(segments);
+                    if !rendered.is_empty() {
+                        print!("{rendered}");
+                        io::stdout().flush()?;
+                    }
                 }
                 PayloadV2::ReasoningDelta { text } if self.verbose => eprint!("{text}"),
                 PayloadV2::ToolStart { name, .. } if self.verbose => {
@@ -152,26 +150,26 @@ impl ChatCommand {
         if self.json && self.message.is_none() {
             eyre::bail!("--json requires --message (interactive --json is not supported)");
         }
-        let cwd = self
-            .cwd
-            .clone()
-            .unwrap_or(std::env::current_dir()?)
-            .canonicalize()
-            .wrap_err("resolve chat workspace")?;
-        let ctx = super::super::resolve_command_context(self.data_dir.clone())?;
+        let cwd = match self.cwd.take() {
+            Some(p) => p,
+            None => std::env::current_dir()?,
+        }
+        .canonicalize()
+        .wrap_err("resolve chat workspace")?;
+        let ctx = super::super::resolve_command_context(self.data_dir.take())?;
         let stored_profile = resolve_stored_profile(self.profile.as_deref(), &ctx.data_dir)?;
         let mut config = if let Some(file) = &self.config {
             Config::from_file(file)?
         } else if let Some(profile) = &stored_profile {
-            crate::profiles::config_from_profile(profile, None, None)
+            crate::profiles::config_from_profile(profile, None)
         } else {
             Config::load_with_context(&cwd, &ctx)?
         };
         detach_route_on_provider_override(&mut config, self.provider.as_deref());
-        config.provider = self.provider.clone().or(config.provider);
-        config.model = self.model.clone().or(config.model);
-        config.base_url = self.base_url.clone().or(config.base_url);
-        config.api_type = self.api_type.clone().or(config.api_type);
+        config.provider = self.provider.take().or(config.provider);
+        config.model = self.model.take().or(config.model);
+        config.base_url = self.base_url.take().or(config.base_url);
+        config.api_type = self.api_type.take().or(config.api_type);
         config.max_iterations = Some(self.max_iterations);
         if let Some(effort) = self.effort {
             config
@@ -235,7 +233,10 @@ impl ChatCommand {
         } else {
             bootstrap(options).await?
         };
-        let runtime = &state.profiles[&profile_id];
+        let runtime = state
+            .profiles
+            .get(&profile_id)
+            .ok_or_else(|| eyre::eyre!("profile runtime '{profile_id}' not registered"))?;
         let model = runtime.primary_model_id.clone();
         let tool_config = runtime.tool_config.clone();
         if !self.json {
@@ -256,7 +257,34 @@ impl ChatCommand {
                 &uuid::Uuid::now_v7().to_string(),
             )
         };
-        let session = OupSession::open(state.clone(), session_key, &cwd, permissions).await?;
+        let change_mode = self.sandbox.is_some() || self.dangerously_bypass_approvals_and_sandbox;
+        let update = (change_mode || self.ask_for_approval.is_some()).then(|| {
+            use octos_ui_protocol::ui_protocol::{
+                PermissionNetworkPolicy, PermissionProfileMode, PermissionProfileUpdate,
+            };
+            let mode = match permissions.permission_profile {
+                octos_agent::PermissionProfile::ReadOnly => PermissionProfileMode::ReadOnly,
+                octos_agent::PermissionProfile::WorkspaceWrite => {
+                    PermissionProfileMode::WorkspaceWrite
+                }
+                octos_agent::PermissionProfile::DangerFullAccess => {
+                    PermissionProfileMode::DangerFullAccess
+                }
+            };
+            PermissionProfileUpdate {
+                mode: change_mode.then_some(mode),
+                network: permissions
+                    .is_dangerous()
+                    .then_some(PermissionNetworkPolicy::Allow),
+                approval_policy: (self.ask_for_approval.is_some() || change_mode).then(|| {
+                    match permissions.approval_policy {
+                        octos_agent::ApprovalPolicy::Never => "never".into(),
+                        octos_agent::ApprovalPolicy::Ask => "ask".into(),
+                    }
+                }),
+            }
+        });
+        let session = OupSession::open(state.clone(), session_key, &cwd, update, true).await?;
         let frontend = TerminalFrontend {
             json: self.json,
             verbose: self.verbose,
@@ -266,7 +294,7 @@ impl ChatCommand {
             pending_prompts: std::sync::Mutex::new(Vec::new()),
             peers: self
                 .peers
-                .then(|| crate::commands::oup_peers::OupPeerHost::new(state, permissions)),
+                .then(|| crate::commands::oup_peers::OupPeerHost::new(state)),
         };
         // A one-shot invocation owns only its own lifetime. A persistent
         // terminal reconnects its original peers before the next master turn.

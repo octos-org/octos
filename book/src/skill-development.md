@@ -70,7 +70,7 @@ These belong as **plugin tools** (this guide):
 These belong as **plugin hooks** ONLY when they are **optional enrichment** (the tool would still work without them):
 
 - **Metrics / audit** hooks (after_tool_call): log cost / latency to an external system. Failure is fine — the tool still ran.
-- **Channel-side notifications**: ping Slack on completion. Optional.
+- **Channel-side notifications**: ping Telegram on completion. Optional.
 
 ### The pipeline-guard case study (historical)
 
@@ -918,16 +918,6 @@ Skills don't need to provide tools. Valid combinations:
 
 ## Examples
 
-### Example 1: Clock (Local, No Network)
-
-```
-crates/app-skills/time/
-├── Cargo.toml          # chrono, chrono-tz, serde, serde_json
-├── manifest.json       # 1 tool: get_time, timeout_secs: 5
-├── SKILL.md            # Triggers: time, clock
-└── src/main.rs         # System clock + timezone formatting
-```
-
 ### Example 2: Weather (Network API)
 
 ```
@@ -937,18 +927,6 @@ crates/app-skills/weather/
 ├── SKILL.md            # Triggers: weather, forecast
 └── src/main.rs         # Geocode city → Open-Meteo API
 ```
-
-### Example 3: Email (Environment Credentials)
-
-```
-crates/app-skills/send-email/
-├── Cargo.toml          # lettre, serde, serde_json
-├── manifest.json       # 1 tool: send_email
-├── SKILL.md            # requires_env: SMTP_HOST,SMTP_USERNAME,SMTP_PASSWORD
-└── src/main.rs         # SMTP with credential validation
-```
-
----
 
 ## Checklists
 

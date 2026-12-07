@@ -213,15 +213,8 @@ pub enum Required {
 
 impl Required {
     /// Does a non-`Pass` outcome from this validator block terminal success?
-    pub fn is_hard(self) -> bool {
+    pub(crate) fn is_hard(self) -> bool {
         matches!(self, Self::Hard)
-    }
-
-    /// Should a non-`Pass` outcome surface as a warning (without demoting
-    /// the spawn task)? True for both `Soft` and `None` — operators are free
-    /// to filter on the explicit tier via the persisted outcome record.
-    pub fn is_warning_only(self) -> bool {
-        matches!(self, Self::Soft | Self::None)
     }
 
     /// Stable label for metrics + ledger records.
@@ -591,7 +584,7 @@ impl WorkspacePolicyKind {
         }
     }
 
-    pub fn matches_project_kind(self, kind: WorkspaceProjectKind) -> bool {
+    pub(crate) fn matches_project_kind(self, kind: WorkspaceProjectKind) -> bool {
         self == Self::from(kind)
     }
 }
@@ -683,7 +676,7 @@ impl SpawnTaskValidatorSpec {
     /// Lower this entry into a fully-formed `Validator` using `task_name`
     /// and `index` to synthesize a stable id when only a bare spec was
     /// provided.
-    pub fn into_validator(self, task_name: &str, index: usize) -> Validator {
+    pub(crate) fn into_validator(self, task_name: &str, index: usize) -> Validator {
         match self {
             Self::Full(validator) => validator,
             Self::Bare(spec) => Validator {
@@ -699,7 +692,7 @@ impl SpawnTaskValidatorSpec {
 }
 
 impl WorkspaceSpawnTaskPolicy {
-    pub fn artifact_sources(&self) -> Vec<&str> {
+    pub(crate) fn artifact_sources(&self) -> Vec<&str> {
         if self.artifacts.is_empty() {
             self.artifact.iter().map(String::as_str).collect()
         } else {
@@ -707,7 +700,7 @@ impl WorkspaceSpawnTaskPolicy {
         }
     }
 
-    pub fn delivery_actions(&self) -> &[String] {
+    pub(crate) fn delivery_actions(&self) -> &[String] {
         if self.on_deliver.is_empty() {
             &self.on_complete
         } else {
@@ -1292,29 +1285,6 @@ impl WorkspacePolicy {
         policy.workspace.kind = WorkspacePolicyKind::Coding;
         policy
     }
-    pub fn for_site_build_output(build_output_dir: &str) -> Self {
-        let mut policy = Self::for_kind(WorkspaceProjectKind::Sites);
-        policy.validation = ValidationPolicy {
-            on_turn_end: vec![
-                "file_exists:mofa-site-session.json".into(),
-                "file_exists:site-plan.json".into(),
-                "file_exists:optimized-prompt.md".into(),
-            ],
-            on_source_change: Vec::new(),
-            on_completion: vec![format!("file_exists:{build_output_dir}/index.html")],
-            validators: Vec::new(),
-        };
-        policy.artifacts = WorkspaceArtifactsPolicy {
-            entries: BTreeMap::from([
-                ("primary".into(), format!("{build_output_dir}/index.html")),
-                (
-                    "entrypoint".into(),
-                    format!("{build_output_dir}/index.html"),
-                ),
-            ]),
-        };
-        policy
-    }
 }
 
 /// Detect the workspace policy kind for `cwd` by probing for well-known
@@ -1530,24 +1500,4 @@ pub fn write_workspace_policy_if_absent(
             )
         }),
     }
-}
-
-pub fn upgrade_workspace_policy_if_legacy(
-    policy: &WorkspacePolicy,
-    kind: WorkspaceProjectKind,
-) -> Option<WorkspacePolicy> {
-    match kind {
-        WorkspaceProjectKind::Slides if *policy == legacy_slides_workspace_policy() => {
-            Some(WorkspacePolicy::for_kind(WorkspaceProjectKind::Slides))
-        }
-        WorkspaceProjectKind::Slides | WorkspaceProjectKind::Sites => None,
-    }
-}
-
-fn legacy_slides_workspace_policy() -> WorkspacePolicy {
-    let mut policy = WorkspacePolicy::for_kind(WorkspaceProjectKind::Slides);
-    policy.validation = ValidationPolicy::default();
-    policy.artifacts = WorkspaceArtifactsPolicy::default();
-    policy.spawn_tasks.clear();
-    policy
 }

@@ -7,7 +7,7 @@ use clap::{Args, Subcommand};
 use eyre::{Result, bail};
 
 use super::Executable;
-use crate::profiles::{ChannelCredentials, GatewaySettings, ProfileStore};
+use crate::profiles::{ChannelCredentials, GatewaySettings, ProfileStore, UserProfile};
 
 /// Manage sub-accounts under profiles.
 #[derive(Debug, Args)]
@@ -40,9 +40,6 @@ pub enum AccountAction {
         /// Telegram bot token (creates a Telegram channel).
         #[arg(long)]
         telegram_token: Option<String>,
-        /// Enable WhatsApp channel (auto-managed bridge).
-        #[arg(long)]
-        whatsapp: bool,
         /// System prompt for this sub-account.
         #[arg(long)]
         system_prompt: Option<String>,
@@ -60,9 +57,6 @@ pub enum AccountAction {
         /// Set Telegram allowed sender IDs (comma-separated).
         #[arg(long)]
         telegram_senders: Option<String>,
-        /// Enable WhatsApp channel (auto-managed bridge).
-        #[arg(long)]
-        whatsapp: Option<bool>,
         /// Set Feishu/Lark app ID.
         #[arg(long)]
         feishu_app_id: Option<String>,
@@ -146,7 +140,6 @@ impl Executable for AccountCommand {
                 public_subdomain,
                 name,
                 telegram_token,
-                whatsapp,
                 system_prompt,
                 enable,
             } => {
@@ -165,12 +158,6 @@ impl Executable for AccountCommand {
                     env_vars.insert(env_name, token.clone());
                 }
 
-                if whatsapp {
-                    channels.push(ChannelCredentials::WhatsApp {
-                        bridge_url: String::new(), // auto-managed
-                    });
-                }
-
                 let gateway = GatewaySettings {
                     system_prompt,
                     ..Default::default()
@@ -185,16 +172,14 @@ impl Executable for AccountCommand {
                     gateway,
                 )?;
 
-                // Save env vars
-                if !env_vars.is_empty() {
-                    sub.config.env_vars = env_vars;
+                // Save env vars / enabled state
+                if !env_vars.is_empty() || enable {
+                    if !env_vars.is_empty() {
+                        sub.config.env_vars = env_vars;
+                    }
                     if enable {
                         sub.enabled = true;
                     }
-                    sub.updated_at = chrono::Utc::now();
-                    store.save(&sub)?;
-                } else if enable {
-                    sub.enabled = true;
                     sub.updated_at = chrono::Utc::now();
                     store.save(&sub)?;
                 }
@@ -216,28 +201,20 @@ impl Executable for AccountCommand {
                 id,
                 telegram_token,
                 telegram_senders,
-                whatsapp,
                 feishu_app_id,
                 feishu_app_secret,
                 system_prompt,
                 enabled,
             } => {
-                let mut profile = store
-                    .get(&id)?
-                    .ok_or_else(|| eyre::eyre!("sub-account '{id}' not found"))?;
-
-                if profile.parent_id.is_none() {
-                    bail!("'{id}' is a top-level profile. Use the dashboard to update it.");
-                }
+                let mut profile =
+                    load_sub_account(&store, &id, ". Use the dashboard to update it.")?;
 
                 let mut changed = Vec::new();
 
                 // Update Telegram channel
+                let name_slug = profile.name.to_uppercase().replace([' ', '-'], "_");
                 if let Some(ref token) = telegram_token {
-                    let env_name = format!(
-                        "TELEGRAM_BOT_TOKEN_{}",
-                        profile.name.to_uppercase().replace([' ', '-'], "_")
-                    );
+                    let env_name = format!("TELEGRAM_BOT_TOKEN_{name_slug}");
                     // Remove existing Telegram channel if any
                     profile
                         .config
@@ -271,35 +248,13 @@ impl Executable for AccountCommand {
                     }
                 }
 
-                // Update WhatsApp channel
-                if let Some(enable_wa) = whatsapp {
-                    profile
-                        .config
-                        .channels
-                        .retain(|ch| !matches!(ch, ChannelCredentials::WhatsApp { .. }));
-                    if enable_wa {
-                        profile.config.channels.push(ChannelCredentials::WhatsApp {
-                            bridge_url: String::new(),
-                        });
-                        changed.push("whatsapp enabled");
-                    } else {
-                        changed.push("whatsapp disabled");
-                    }
-                }
-
                 // Update Feishu channel
                 if feishu_app_id.is_some() || feishu_app_secret.is_some() {
                     let app_id = feishu_app_id.unwrap_or_default();
                     let app_secret = feishu_app_secret.unwrap_or_default();
 
-                    let id_env = format!(
-                        "LARK_APP_ID_{}",
-                        profile.name.to_uppercase().replace([' ', '-'], "_")
-                    );
-                    let secret_env = format!(
-                        "LARK_APP_SECRET_{}",
-                        profile.name.to_uppercase().replace([' ', '-'], "_")
-                    );
+                    let id_env = format!("LARK_APP_ID_{name_slug}");
+                    let secret_env = format!("LARK_APP_SECRET_{name_slug}");
 
                     // Remove existing Feishu channel if any
                     profile
@@ -405,61 +360,13 @@ impl Executable for AccountCommand {
                 }
             }
 
-            AccountAction::Start { id } => {
-                let mut profile = store
-                    .get(&id)?
-                    .ok_or_else(|| eyre::eyre!("sub-account '{id}' not found"))?;
-
-                if profile.parent_id.is_none() {
-                    bail!("'{id}' is a top-level profile. Manage it via the dashboard.");
-                }
-
-                if profile.enabled {
-                    println!("Sub-account '{id}' is already enabled.");
-                    return Ok(());
-                }
-
-                profile.enabled = true;
-                profile.updated_at = chrono::Utc::now();
-                store.save(&profile)?;
-                println!("Enabled sub-account: {id}");
-                println!("Gateway will start within ~5 seconds (if octos serve is running).");
-            }
-
-            AccountAction::Stop { id } => {
-                let mut profile = store
-                    .get(&id)?
-                    .ok_or_else(|| eyre::eyre!("sub-account '{id}' not found"))?;
-
-                if profile.parent_id.is_none() {
-                    bail!("'{id}' is a top-level profile. Manage it via the dashboard.");
-                }
-
-                if !profile.enabled {
-                    println!("Sub-account '{id}' is already disabled.");
-                    return Ok(());
-                }
-
-                profile.enabled = false;
-                profile.updated_at = chrono::Utc::now();
-                store.save(&profile)?;
-                println!("Disabled sub-account: {id}");
-                println!("Gateway will stop within ~5 seconds (if octos serve is running).");
-            }
-
+            AccountAction::Start { id } => toggle_sub_account(&store, &id, true)?,
+            AccountAction::Stop { id } => toggle_sub_account(&store, &id, false)?,
             AccountAction::Restart { id } => {
-                let mut profile = store
-                    .get(&id)?
-                    .ok_or_else(|| eyre::eyre!("sub-account '{id}' not found"))?;
-
-                if profile.parent_id.is_none() {
-                    bail!("'{id}' is a top-level profile. Manage it via the dashboard.");
-                }
-
+                let mut profile = load_sub_account(&store, &id, ". Manage it via the dashboard.")?;
                 if !profile.enabled {
                     bail!("Sub-account '{id}' is disabled. Use `octos account start {id}` first.");
                 }
-
                 // Touch updated_at to trigger the file watcher
                 profile.updated_at = chrono::Utc::now();
                 store.save(&profile)?;
@@ -472,14 +379,43 @@ impl Executable for AccountCommand {
     }
 }
 
-fn delete_sub_account(store: &ProfileStore, id: &str) -> Result<()> {
+fn toggle_sub_account(store: &ProfileStore, id: &str, enable: bool) -> Result<()> {
+    let mut profile = load_sub_account(store, id, ". Manage it via the dashboard.")?;
+    let (state, verb, action) = if enable {
+        ("enabled", "Enabled", "start")
+    } else {
+        ("disabled", "Disabled", "stop")
+    };
+    if profile.enabled == enable {
+        println!("Sub-account '{id}' is already {state}.");
+        return Ok(());
+    }
+    profile.enabled = enable;
+    profile.updated_at = chrono::Utc::now();
+    store.save(&profile)?;
+    println!("{verb} sub-account: {id}");
+    println!("Gateway will {action} within ~5 seconds (if octos serve is running).");
+    Ok(())
+}
+
+/// Load sub-account `id`; a top-level profile is refused with
+/// "'{id}' is a top-level profile{top_level_hint}".
+fn load_sub_account(store: &ProfileStore, id: &str, top_level_hint: &str) -> Result<UserProfile> {
     let profile = store
         .get(id)?
         .ok_or_else(|| eyre::eyre!("sub-account '{id}' not found"))?;
-
     if profile.parent_id.is_none() {
-        bail!("'{id}' is a top-level profile, not a sub-account. Use the dashboard to delete it.");
+        bail!("'{id}' is a top-level profile{top_level_hint}");
     }
+    Ok(profile)
+}
+
+fn delete_sub_account(store: &ProfileStore, id: &str) -> Result<()> {
+    let profile = load_sub_account(
+        store,
+        id,
+        ", not a sub-account. Use the dashboard to delete it.",
+    )?;
 
     store.delete(id)?;
     crate::profiles::release_deleted_profiles_keychain_items(store, std::iter::once(&profile));
@@ -487,21 +423,14 @@ fn delete_sub_account(store: &ProfileStore, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn channel_type(ch: &ChannelCredentials) -> &'static str {
+pub(crate) fn channel_type(ch: &ChannelCredentials) -> &'static str {
     match ch {
         ChannelCredentials::Telegram { .. } => "telegram",
         ChannelCredentials::Discord { .. } => "discord",
-        ChannelCredentials::DingTalk { .. } => "dingtalk",
-        ChannelCredentials::Slack { .. } => "slack",
-        ChannelCredentials::WhatsApp { .. } => "whatsapp",
         ChannelCredentials::Feishu { .. } => "feishu",
         ChannelCredentials::Email { .. } => "email",
-        ChannelCredentials::Twilio { .. } => "twilio",
         ChannelCredentials::Api { .. } => "api",
         ChannelCredentials::WeComBot { .. } => "wecom-bot",
         ChannelCredentials::Matrix { .. } => "matrix",
-        ChannelCredentials::QQBot { .. } => "qq-bot",
-        ChannelCredentials::WeChat { .. } => "wechat",
-        ChannelCredentials::Line { .. } => "line",
     }
 }

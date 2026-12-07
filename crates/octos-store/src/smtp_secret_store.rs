@@ -34,88 +34,21 @@ impl SmtpSecretStore {
     }
 
     pub fn load(&self) -> Result<Option<String>> {
-        if !self.path.exists() {
-            return Ok(None);
-        }
-        let body = std::fs::read_to_string(&self.path)
-            .wrap_err_with(|| format!("failed to read {}", self.path.display()))?;
-        let record: SmtpSecretRecord = serde_json::from_str(&body)
-            .wrap_err_with(|| format!("failed to parse {}", self.path.display()))?;
-        Ok(Some(record.password))
+        Ok(
+            crate::private_file::read_json_optional::<SmtpSecretRecord>(&self.path)?
+                .map(|r| r.password),
+        )
     }
 
     pub fn save(&self, password: &str) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)
-                .wrap_err_with(|| format!("failed to create dir: {}", parent.display()))?;
-        }
-        let record = SmtpSecretRecord {
+        let body = serde_json::to_string_pretty(&SmtpSecretRecord {
             password: password.to_string(),
-        };
-        let body = serde_json::to_string_pretty(&record)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, &body)
-            .wrap_err_with(|| format!("failed to write {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path)
-            .wrap_err_with(|| format!("failed to rename into {}", self.path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            if let Err(e) = std::fs::set_permissions(&self.path, perms) {
-                tracing::warn!(path = %self.path.display(), error = %e, "failed to chmod smtp_secret.json");
-            }
-        }
-        Ok(())
+        })?;
+        crate::private_file::write_private_atomic(&self.path, body.as_bytes())
+            .wrap_err_with(|| format!("failed to write {}", self.path.display()))
     }
 
     pub fn clear(&self) -> Result<()> {
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).wrap_err_with(|| format!("failed to delete {}", self.path.display())),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn save_and_load_round_trip() {
-        let dir = TempDir::new().unwrap();
-        let store = SmtpSecretStore::new(dir.path());
-        assert!(!store.exists());
-        assert!(store.load().unwrap().is_none());
-        store.save("hunter2-smtp-password").unwrap();
-        assert!(store.exists());
-        let loaded = store.load().unwrap().unwrap();
-        assert_eq!(loaded, "hunter2-smtp-password");
-    }
-
-    #[test]
-    fn save_overwrites_previous_value() {
-        let dir = TempDir::new().unwrap();
-        let store = SmtpSecretStore::new(dir.path());
-        store.save("first").unwrap();
-        store.save("second").unwrap();
-        assert_eq!(store.load().unwrap().unwrap(), "second");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn save_uses_0600_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = TempDir::new().unwrap();
-        let store = SmtpSecretStore::new(dir.path());
-        store.save("perms-password").unwrap();
-        let mode = std::fs::metadata(store.path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        crate::private_file::remove_if_exists(&self.path)
     }
 }

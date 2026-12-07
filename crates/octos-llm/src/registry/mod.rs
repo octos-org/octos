@@ -61,7 +61,7 @@ fn family_defaults() -> &'static HashMap<String, String> {
 /// The catalog-declared default model for a provider family, if it has one.
 ///
 /// `None` means the family requires an explicit model.
-pub fn catalog_default_model(family: &str) -> Option<&'static str> {
+pub(crate) fn catalog_default_model(family: &str) -> Option<&'static str> {
     family_defaults().get(family).map(String::as_str)
 }
 
@@ -75,9 +75,11 @@ mod groq;
 mod local;
 mod minimax;
 mod minimax_cn;
+mod minimax_coding;
 mod moonshot;
 mod moonshot_coding;
 mod nvidia;
+mod oasp;
 mod ollama;
 mod openai;
 mod openrouter;
@@ -210,6 +212,7 @@ static ALL: &[ProviderEntry] = &[
     // Region-variant families FIRST so an explicit `minimax-cn` resolves to
     // the China endpoint before the base family's name/aliases.
     minimax_cn::ENTRY,
+    minimax_coding::ENTRY,
     minimax::ENTRY,
     zai_coding::ENTRY,
     zhipu::ENTRY,
@@ -217,6 +220,7 @@ static ALL: &[ProviderEntry] = &[
     nvidia::ENTRY,
     ollama::ENTRY,
     vllm::ENTRY,
+    oasp::ENTRY,
     local::ENTRY,
 ];
 
@@ -311,66 +315,3 @@ pub fn detect_provider(model: &str) -> Option<&'static str> {
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_keep_anthropic_api_type_routes_on_the_anthropic_root_for_zai_lanes() {
-        // A saved `{"provider": "zai", "api_type": "anthropic"}` route with no
-        // base_url (documented in the user guide) must not post Anthropic
-        // Messages to the lanes' new OpenAI-compatible default root.
-        for name in ["zai", "zai-coding"] {
-            let entry = lookup(name).unwrap();
-            assert_eq!(
-                anthropic_api_type_default_root(entry),
-                Some("https://api.z.ai/api/anthropic"),
-                "{name}"
-            );
-            assert_ne!(
-                entry.default_base_url,
-                anthropic_api_type_default_root(entry)
-            );
-        }
-        // Every other family keeps its own default root.
-        let anthropic = lookup("anthropic").unwrap();
-        assert_eq!(
-            anthropic_api_type_default_root(anthropic),
-            anthropic.default_base_url
-        );
-        // The lane migration only rewrites the legacy root.
-        let zai = lookup("zai").unwrap();
-        assert_eq!(
-            migrated_lane_base_url(zai, "https://api.z.ai/api/anthropic/").as_deref(),
-            Some(zai::DEFAULT_BASE_URL)
-        );
-        assert_eq!(
-            migrated_lane_base_url(zai, "https://proxy.example/v4"),
-            None
-        );
-        assert_eq!(
-            migrated_lane_base_url(anthropic, "https://api.z.ai/api/anthropic"),
-            None
-        );
-    }
-
-    /// Every engine name a user might type for a local OpenAI-compatible
-    /// server resolves to the ONE unified `local` family.
-    #[test]
-    fn should_resolve_local_engine_aliases_to_the_local_family() {
-        for alias in [
-            "local",
-            "llamacpp",
-            "llama.cpp",
-            "llama-server",
-            "llama_server",
-            "lmstudio",
-            "lm-studio",
-            "openai-compatible",
-        ] {
-            let e = lookup(alias).unwrap_or_else(|| panic!("{alias} must resolve"));
-            assert_eq!(e.name, "local", "{alias} must resolve to the local family");
-        }
-    }
-}

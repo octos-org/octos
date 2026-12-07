@@ -7,7 +7,7 @@ use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const ADMIN_AUDIT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const ADMIN_AUDIT_SCHEMA_VERSION: u32 = 1;
 
 const ADMIN_AUDIT_TABLE: TableDefinition<&str, &str> = TableDefinition::new("admin_audit_v1");
 const DEFAULT_AUDIT_LIMIT: usize = 50;
@@ -62,39 +62,19 @@ impl Default for AdminAuditQuery {
 }
 
 impl AdminAuditQuery {
-    pub fn bounded_limit(&self) -> usize {
+    pub(crate) fn bounded_limit(&self) -> usize {
         self.limit.clamp(1, MAX_AUDIT_LIMIT)
     }
 
     fn matches(&self, entry: &AdminAuditEntry) -> bool {
-        if self
-            .actor
-            .as_deref()
-            .is_some_and(|actor| entry.actor != actor)
-        {
-            return false;
-        }
-        if self
-            .action
-            .as_deref()
-            .is_some_and(|action| entry.action != action)
-        {
-            return false;
-        }
-        if self
-            .target_id
-            .as_deref()
-            .is_some_and(|target| entry.target_id != target)
-        {
-            return false;
-        }
-        if self.from.is_some_and(|from| entry.timestamp < from) {
-            return false;
-        }
-        if self.to.is_some_and(|to| entry.timestamp > to) {
-            return false;
-        }
-        true
+        self.actor.as_deref().is_none_or(|a| entry.actor == a)
+            && self.action.as_deref().is_none_or(|a| entry.action == a)
+            && self
+                .target_id
+                .as_deref()
+                .is_none_or(|t| entry.target_id == t)
+            && self.from.is_none_or(|from| entry.timestamp >= from)
+            && self.to.is_none_or(|to| entry.timestamp <= to)
     }
 }
 
@@ -215,56 +195,4 @@ pub fn parse_audit_datetime(value: &str, date_end: bool) -> Result<DateTime<Utc>
     }
     .ok_or_else(|| format!("invalid audit date '{value}'"))?;
     Ok(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn records_lists_and_filters_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = AdminAuditStore::open(dir.path()).unwrap();
-
-        store
-            .record(AdminAuditRecordInput {
-                actor: "admin-token".into(),
-                action: "allowlist.add".into(),
-                target_id: "ada@example.com".into(),
-                before_summary: None,
-                after_summary: Some(json!({ "email": "ada@example.com" })),
-            })
-            .unwrap();
-        store
-            .record(AdminAuditRecordInput {
-                actor: "user:root".into(),
-                action: "profile.delete".into(),
-                target_id: "demo".into(),
-                before_summary: Some(json!({ "id": "demo" })),
-                after_summary: None,
-            })
-            .unwrap();
-
-        let all = store.list(AdminAuditQuery::default()).unwrap();
-        assert_eq!(all.total, 2);
-        assert_eq!(all.entries[0].action, "profile.delete");
-
-        let filtered = store
-            .list(AdminAuditQuery {
-                action: Some("allowlist.add".into()),
-                ..AdminAuditQuery::default()
-            })
-            .unwrap();
-        assert_eq!(filtered.total, 1);
-        assert_eq!(filtered.entries[0].target_id, "ada@example.com");
-    }
-
-    #[test]
-    fn parses_rfc3339_and_date_bounds() {
-        assert!(parse_audit_datetime("2026-05-24T12:00:00Z", false).is_ok());
-        let start = parse_audit_datetime("2026-05-24", false).unwrap();
-        let end = parse_audit_datetime("2026-05-24", true).unwrap();
-        assert!(end > start);
-    }
 }

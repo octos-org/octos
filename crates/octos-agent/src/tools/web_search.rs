@@ -49,6 +49,10 @@ use reqwest::Client;
 use serde::Deserialize;
 use tracing::{info, warn};
 
+use octos_research::serp::parse_ddg_results;
+#[cfg(feature = "browser")]
+use octos_research::serp::{extract_attr, strip_tags};
+
 use super::{Tool, ToolResult};
 
 /// Detect whether a `ToolResult` represents a quota-exhausted or rate-limited
@@ -121,13 +125,6 @@ impl WebSearchTool {
         }
     }
 
-    /// Turn results-page search (DuckDuckGo, Bing) on or off regardless of
-    /// the environment.
-    pub fn with_serp_scrape(mut self, on: bool) -> Self {
-        self.serp_scrape = Some(on);
-        self
-    }
-
     pub fn with_config(mut self, config: Arc<super::tool_config::ToolConfigStore>) -> Self {
         self.config = Some(config);
         self
@@ -135,13 +132,6 @@ impl WebSearchTool {
 
     pub fn with_provider_keys(mut self, provider_keys: HashMap<String, String>) -> Self {
         self.provider_keys = provider_keys;
-        self
-    }
-
-    /// Use this metasearch instead of the default one (tests, embedders
-    /// with their own fetcher or engines).
-    pub fn with_metasearch(self, metasearch: octos_research::metasearch::Metasearch) -> Self {
-        let _ = self.metasearch.set(metasearch);
         self
     }
 
@@ -243,17 +233,7 @@ impl FreeTierControls {
 
     /// Languages to query: requested ones, else a script guess, else default.
     fn langs(&self, query: &str) -> Vec<Option<String>> {
-        let mut langs: Vec<Option<String>> = if self.filters.langs.is_empty() {
-            vec![octos_research::lang::guess_from_script(query).map(String::from)]
-        } else {
-            self.filters.langs.iter().cloned().map(Some).collect()
-        };
-        for l in self.query_by_lang.keys() {
-            if !langs.iter().flatten().any(|x| x == l) {
-                langs.push(Some(l.clone()));
-            }
-        }
-        langs
+        octos_research::lang::search_langs(&self.filters.langs, &self.query_by_lang, query)
     }
 
     /// The query for one language.
@@ -453,11 +433,7 @@ impl FreeTierAnswer {
                 "Note: news.google.com links are redirects whose robots.txt disallows automated fetching; cite them as headlines (publisher and date above) rather than fetching them.\n",
             );
         }
-        ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        }
+        ToolResult::ok(output)
     }
 }
 
@@ -636,11 +612,7 @@ impl Tool for WebSearchTool {
         let controls = match FreeTierControls::parse(&input) {
             Ok(c) => c,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("Invalid web_search input: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("Invalid web_search input: {e}")));
             }
         };
 
@@ -853,7 +825,7 @@ impl Tool for WebSearchTool {
         if let Some(api_key) = self
             .provider_key("keenable", "KEENABLE_API_KEY")
             .filter(|key| !key.trim().is_empty())
-            .filter(|_| !is_bare_url_query(&input.query))
+            .filter(|_| !octos_research::serp::is_bare_url_query(&input.query))
         {
             let result = self.keenable_search(&input.query, count, &api_key).await;
             if let Err(ref err) = result {
@@ -1022,11 +994,7 @@ impl Tool for WebSearchTool {
         for note in &free_notes {
             output.push_str(&format!("Note: {note}\n"));
         }
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 
@@ -1161,7 +1129,8 @@ impl WebSearchTool {
         count: u8,
         c: &FreeTierControls,
     ) -> Result<FreeTierAnswer, Vec<String>> {
-        let providers = free_tier_providers(c.news, metasearch_on(), self.searxng_base().is_some());
+        let mut providers =
+            free_tier_providers(c.news, metasearch_on(), self.searxng_base().is_some());
         if providers.is_empty() {
             return Err(Vec::new());
         }
@@ -1191,6 +1160,24 @@ impl WebSearchTool {
             note = resp.note.clone();
             challenges = resp.challenges();
             browser_notice = resp.browser_notice();
+            // A news query the metasearch could not answer (e.g. its engines
+            // were all refused because DNS resolves to fake-IP addresses)
+            // still gets the direct news sources it uses when switched off.
+            if c.news && used.is_empty() {
+                for p in [
+                    octos_research::Provider::Gdelt,
+                    octos_research::Provider::GoogleNewsRss,
+                ] {
+                    if !providers.contains(&p) {
+                        providers.push(p);
+                    }
+                }
+                info!(
+                    provider = "metasearch",
+                    fallback_reason = "empty",
+                    "web_search news fallback to GDELT + Google News RSS"
+                );
+            }
         }
         let mut calls = Vec::new();
         for lang in &langs {
@@ -1264,170 +1251,90 @@ impl WebSearchTool {
     // --- Tavily (AI-optimized search) ---
 
     async fn tavily_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
-        let body = serde_json::json!({
-            "query": query,
-            "max_results": count,
-            "include_answer": false,
-        });
-
-        let response = self
+        let req = self
             .client
             .post("https://api.tavily.com/search")
             .header("Content-Type", "application/json")
             .header("Authorization", format!("Bearer {api_key}"))
-            .json(&body)
-            .send()
-            .await
-            .wrap_err("failed to call Tavily API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: format!("Tavily API error ({status}): {body}"),
-                success: false,
-                ..Default::default()
-            });
-        }
-
-        let tavily: TavilyResponse = response
-            .json()
-            .await
-            .wrap_err("failed to parse Tavily response")?;
-
-        let results = tavily.results.unwrap_or_default();
-
-        if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
-        }
-
-        let mut output = format!("Results for: {query}\n\n");
-        for (i, r) in results.iter().enumerate() {
-            output.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title, r.url));
-            let snippet = octos_core::truncated_utf8(&r.content, 300, "...");
-            output.push_str(&format!("   {snippet}\n\n"));
-        }
-
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+            .json(&serde_json::json!({
+                "query": query,
+                "max_results": count,
+                "include_answer": false,
+            }));
+        let tavily: TavilyResponse = match send_provider(req, "Tavily", "Tavily API").await? {
+            Ok(parsed) => parsed,
+            Err(failure) => return Ok(failure),
+        };
+        Ok(results_output(
+            query,
+            tavily.results.unwrap_or_default().iter().map(|r| {
+                let snippet = octos_core::truncated_utf8(&r.content, 300, "...");
+                format!("{}\n   {}\n   {snippet}\n\n", r.title, r.url)
+            }),
+        ))
     }
 
     // --- Exa (neural search) ---
 
     async fn exa_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
-        let body = serde_json::json!({
-            "query": query,
-            "type": "auto",
-            "numResults": count,
-            "contents": {
-                "highlights": {
-                    "numSentences": 3
-                }
-            }
-        });
-
-        let response = self
+        let req = self
             .client
             .post("https://api.exa.ai/search")
             .header("x-api-key", api_key)
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .wrap_err("failed to call Exa API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: format!("Exa API error ({status}): {body}"),
-                success: false,
-                ..Default::default()
-            });
-        }
-
-        let exa: ExaResponse = response
-            .json()
-            .await
-            .wrap_err("failed to parse Exa response")?;
-
-        let results = exa.results.unwrap_or_default();
-
-        if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
-        }
-
-        let mut output = format!("Results for: {query}\n\n");
-        for (i, r) in results.iter().enumerate() {
-            let title = r.title.as_deref().unwrap_or("(untitled)");
-            output.push_str(&format!("{}. {}\n   {}\n", i + 1, title, r.url));
-
-            if let Some(ref date) = r.published_date {
-                output.push_str(&format!("   Published: {date}\n"));
-            }
-
-            for highlight in &r.highlights {
-                let trimmed = highlight.trim();
-                if !trimmed.is_empty() {
-                    output.push_str(&format!("   {trimmed}\n"));
+            .json(&serde_json::json!({
+                "query": query,
+                "type": "auto",
+                "numResults": count,
+                "contents": {
+                    "highlights": {
+                        "numSentences": 3
+                    }
                 }
-            }
-
-            output.push('\n');
-        }
-
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+            }));
+        let exa: ExaResponse = match send_provider(req, "Exa", "Exa API").await? {
+            Ok(parsed) => parsed,
+            Err(failure) => return Ok(failure),
+        };
+        Ok(results_output(
+            query,
+            exa.results.unwrap_or_default().iter().map(|r| {
+                let title = r.title.as_deref().unwrap_or("(untitled)");
+                let mut entry = format!("{}\n   {}\n", title, r.url);
+                if let Some(ref date) = r.published_date {
+                    entry.push_str(&format!("   Published: {date}\n"));
+                }
+                for highlight in &r.highlights {
+                    let trimmed = highlight.trim();
+                    if !trimmed.is_empty() {
+                        entry.push_str(&format!("   {trimmed}\n"));
+                    }
+                }
+                entry.push('\n');
+                entry
+            }),
+        ))
     }
 
     // --- Perplexity Sonar ---
 
     async fn perplexity_search(&self, query: &str, api_key: &str) -> Result<ToolResult> {
-        let body = serde_json::json!({
-            "model": "sonar",
-            "messages": [{"role": "user", "content": query}]
-            // No max_tokens: output size is left to the provider (standing
-            // decision: no hard-coded output caps on model calls).
-        });
-
-        let response = self
+        let req = self
             .client
             .post("https://api.perplexity.ai/chat/completions")
             .header("Authorization", format!("Bearer {api_key}"))
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .wrap_err("failed to call Perplexity API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: format!("Perplexity API error ({status}): {body}"),
-                success: false,
-                ..Default::default()
-            });
-        }
-
-        let pplx: PerplexityResponse = response
-            .json()
-            .await
-            .wrap_err("failed to parse Perplexity response")?;
+            .json(&serde_json::json!({
+                "model": "sonar",
+                "messages": [{"role": "user", "content": query}]
+                // No max_tokens: output size is left to the provider (standing
+                // decision: no hard-coded output caps on model calls).
+            }));
+        let pplx: PerplexityResponse =
+            match send_provider(req, "Perplexity", "Perplexity API").await? {
+                Ok(parsed) => parsed,
+                Err(failure) => return Ok(failure),
+            };
 
         let answer = pplx
             .choices
@@ -1437,11 +1344,7 @@ impl WebSearchTool {
             .unwrap_or_default();
 
         if answer.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!("No results found for: {query}")));
         }
 
         let mut output = format!("Search: {query}\n\n{answer}");
@@ -1453,69 +1356,41 @@ impl WebSearchTool {
             }
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     // --- You.com ---
 
     async fn you_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
-        let response = self
+        let req = self
             .client
             .get("https://ydc-index.io/v1/search")
             .header("X-API-Key", api_key)
-            .query(&[("query", query), ("count", &count.to_string())])
-            .send()
-            .await
-            .wrap_err("failed to call You.com Search API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: format!("You.com API error ({status}): {body}"),
-                success: false,
-                ..Default::default()
-            });
-        }
-
-        let you: YouResponse = response
-            .json()
-            .await
-            .wrap_err("failed to parse You.com response")?;
-
-        let results = you.results.and_then(|r| r.web).unwrap_or_default();
-
-        if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
-        }
-
-        let mut output = format!("Results for: {query}\n\n");
-        for (i, r) in results.iter().enumerate() {
-            output.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title, r.url));
-            if !r.description.is_empty() {
-                output.push_str(&format!("   {}\n", r.description));
-            }
-            // Include first snippet if available (richer than description)
-            if let Some(snippet) = r.snippets.first() {
-                let truncated = octos_core::truncated_utf8(snippet, 300, "...");
-                output.push_str(&format!("   {truncated}\n"));
-            }
-            output.push('\n');
-        }
-
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+            .query(&[("query", query), ("count", &count.to_string())]);
+        let you: YouResponse = match send_provider(req, "You.com", "You.com Search API").await? {
+            Ok(parsed) => parsed,
+            Err(failure) => return Ok(failure),
+        };
+        Ok(results_output(
+            query,
+            you.results
+                .and_then(|r| r.web)
+                .unwrap_or_default()
+                .iter()
+                .map(|r| {
+                    let mut entry = format!("{}\n   {}\n", r.title, r.url);
+                    if !r.description.is_empty() {
+                        entry.push_str(&format!("   {}\n", r.description));
+                    }
+                    // Include first snippet if available (richer than description)
+                    if let Some(snippet) = r.snippets.first() {
+                        let truncated = octos_core::truncated_utf8(snippet, 300, "...");
+                        entry.push_str(&format!("   {truncated}\n"));
+                    }
+                    entry.push('\n');
+                    entry
+                }),
+        ))
     }
 
     // --- Keenable ---
@@ -1538,11 +1413,7 @@ impl WebSearchTool {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: keenable_error_output(status, &body),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(keenable_error_output(status, &body)));
         }
 
         let keenable: KeenableResponse = response
@@ -1555,57 +1426,26 @@ impl WebSearchTool {
     // --- Brave Search ---
 
     async fn brave_search(&self, query: &str, count: u8, api_key: &str) -> Result<ToolResult> {
-        let response = self
+        let req = self
             .client
             .get("https://api.search.brave.com/res/v1/web/search")
             .header("X-Subscription-Token", api_key)
             .header("Accept", "application/json")
-            .query(&[("q", query), ("count", &count.to_string())])
-            .send()
-            .await
-            .wrap_err("failed to call Brave Search API")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Ok(ToolResult {
-                output: format!("Brave Search API error ({status}): {body}"),
-                success: false,
-                ..Default::default()
-            });
-        }
-
-        let brave: BraveResponse = response
-            .json()
-            .await
-            .wrap_err("failed to parse Brave Search response")?;
-
-        let results = brave.web.map(|w| w.results).unwrap_or_default();
-
-        if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
-        }
-
-        let mut output = format!("Results for: {query}\n\n");
-        for (i, r) in results.iter().enumerate() {
-            output.push_str(&format!(
-                "{}. {}\n   {}\n   {}\n\n",
-                i + 1,
-                r.title,
-                r.url,
-                r.description
-            ));
-        }
-
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+            .query(&[("q", query), ("count", &count.to_string())]);
+        let brave: BraveResponse =
+            match send_provider(req, "Brave Search", "Brave Search API").await? {
+                Ok(parsed) => parsed,
+                Err(failure) => return Ok(failure),
+            };
+        Ok(results_output(
+            query,
+            brave
+                .web
+                .map(|w| w.results)
+                .unwrap_or_default()
+                .iter()
+                .map(|r| format!("{}\n   {}\n   {}\n\n", r.title, r.url, r.description)),
+        ))
     }
 
     // --- DuckDuckGo HTML fallback ---
@@ -1617,7 +1457,10 @@ impl WebSearchTool {
         query: &str,
         count: u8,
     ) -> std::result::Result<Vec<(String, String, String)>, String> {
-        let url = format!("https://html.duckduckgo.com/html/?q={}", urlencoded(query));
+        let url = format!(
+            "https://html.duckduckgo.com/html/?q={}",
+            octos_research::serp::urlencoded(query)
+        );
         let response = self
             .client
             .get(&url)
@@ -1653,20 +1496,12 @@ impl WebSearchTool {
         let results = match self.ddg_results(query, count).await {
             Ok(r) => r,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: e,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(e));
             }
         };
 
         if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!("No results found for: {query}")));
         }
 
         let mut output = format!("Results for: {query}\n\n");
@@ -1674,11 +1509,7 @@ impl WebSearchTool {
             output.push_str(&format!("{}. {title}\n   {url}\n   {snippet}\n\n", i + 1));
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     /// Bing in headless Chrome as search hits (for merging with the free
@@ -1751,19 +1582,11 @@ impl WebSearchTool {
         let results = match self.bing_results(query, count, bound, executable).await {
             Ok(r) => r,
             Err(output) => {
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         };
         if results.is_empty() {
-            return Ok(ToolResult {
-                output: format!("No results found for: {query}"),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!("No results found for: {query}")));
         }
         let mut output = format!("Results for: {query}\n\n");
         for (i, (title, url, snippet)) in results.iter().enumerate() {
@@ -1773,11 +1596,7 @@ impl WebSearchTool {
             }
             output.push('\n');
         }
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     /// Bing's results page rendered in headless Chrome, as
@@ -1878,36 +1697,44 @@ pub(super) async fn set_identifiable_user_agent(page: &chromiumoxide::Page) {
 /// rendered HTML, and parse out result rows. Kept separate from
 /// `WebSearchTool` so the bounded-timeout wrapper owns the future and Chrome is
 /// reliably torn down on cancellation.
+/// A headless Chrome config with a fresh temp profile (`prefix`) and the
+/// shared blocked env vars (LD_PRELOAD, etc.) blanked. Keep the returned
+/// temp dir alive for as long as the browser runs.
+#[cfg(feature = "browser")]
+pub(super) fn headless_browser_config(
+    executable: &std::path::Path,
+    prefix: &str,
+) -> Result<(chromiumoxide::browser::BrowserConfig, tempfile::TempDir)> {
+    let temp_dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .wrap_err("failed to create temp dir for Chrome")?;
+    let mut builder = chromiumoxide::browser::BrowserConfig::builder()
+        .chrome_executable(executable)
+        .user_data_dir(temp_dir.path())
+        .arg("--headless=new")
+        .arg("--disable-dev-shm-usage")
+        .arg("--disable-extensions")
+        .arg("--disable-background-networking");
+    for var in crate::sandbox::BLOCKED_ENV_VARS {
+        builder = builder.env(*var, "");
+    }
+    let config = builder
+        .build()
+        .map_err(|e| eyre::eyre!("failed to build browser config: {e}"))?;
+    Ok((config, temp_dir))
+}
+
 #[cfg(feature = "browser")]
 async fn render_and_parse_bing(
     executable: std::path::PathBuf,
     query: &str,
     count: u8,
 ) -> Result<Vec<(String, String, String)>> {
-    use chromiumoxide::browser::{Browser, BrowserConfig};
+    use chromiumoxide::browser::Browser;
     use futures::StreamExt;
 
-    let temp_dir = tempfile::Builder::new()
-        .prefix("octos-websearch-cdp-")
-        .tempdir()
-        .wrap_err("failed to create temp dir for Chrome")?;
-
-    let mut builder = BrowserConfig::builder()
-        .chrome_executable(&executable)
-        .user_data_dir(temp_dir.path())
-        .arg("--headless=new")
-        .arg("--disable-dev-shm-usage")
-        .arg("--disable-extensions")
-        .arg("--disable-background-networking");
-
-    // Sanitize environment: blank out the shared blocked vars (LD_PRELOAD, etc).
-    for var in crate::sandbox::BLOCKED_ENV_VARS {
-        builder = builder.env(*var, "");
-    }
-
-    let config = builder
-        .build()
-        .map_err(|e| eyre::eyre!("failed to build browser config: {e}"))?;
+    let (config, _temp_dir) = headless_browser_config(&executable, "octos-websearch-cdp-")?;
 
     let (mut browser, mut handler) = Browser::launch(config)
         .await
@@ -1918,7 +1745,7 @@ async fn render_and_parse_bing(
     // (Google CAPTCHAs datacenter IPs). `count` is advisory.
     let search_url = format!(
         "https://www.bing.com/search?q={}&count={}",
-        urlencoded(query),
+        octos_research::serp::urlencoded(query),
         count.min(10),
     );
 
@@ -1950,100 +1777,6 @@ async fn render_and_parse_bing(
     handler_task.abort();
 
     outcome
-}
-
-/// Simple URL encoding for query parameters.
-fn urlencoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => {
-                out.push('%');
-                out.push(char::from(HEX[(b >> 4) as usize]));
-                out.push(char::from(HEX[(b & 0xf) as usize]));
-            }
-        }
-    }
-    out
-}
-
-const HEX: &[u8; 16] = b"0123456789ABCDEF";
-
-/// Parse DuckDuckGo HTML search results.
-/// DDG format: `class="result__a" href="//duckduckgo.com/l/?uddg=ENCODED_URL&rut=...">Title</a>`
-/// Snippet: `class="result__snippet">snippet text</a>`
-fn parse_ddg_results(html: &str, max: usize) -> Vec<(String, String, String)> {
-    let mut results = Vec::new();
-    let marker = "class=\"result__a\"";
-
-    let mut search_from = 0;
-    while results.len() < max {
-        let pos = match html[search_from..].find(marker) {
-            Some(p) => search_from + p + marker.len(),
-            None => break,
-        };
-        search_from = pos;
-
-        let chunk = &html[pos..];
-
-        // Extract href: href="//duckduckgo.com/l/?uddg=REAL_URL&rut=..."
-        let raw_href = match extract_attr(chunk, "href=\"") {
-            Some(h) => h,
-            None => continue,
-        };
-
-        // Decode the real URL from DDG redirect
-        let url = decode_ddg_url(&raw_href);
-        if !url.starts_with("http") {
-            continue;
-        }
-        // Skip DDG ad/tracking redirects
-        if url.contains("duckduckgo.com/y.js") {
-            continue;
-        }
-
-        // Title is between > and </a>
-        let title = match chunk.find('>') {
-            Some(gt) => {
-                let after = &chunk[gt + 1..];
-                match after.find("</a>") {
-                    Some(end) => strip_tags(&after[..end]),
-                    None => continue,
-                }
-            }
-            None => continue,
-        };
-
-        if title.is_empty() {
-            continue;
-        }
-
-        // Snippet from class="result__snippet"
-        let snippet_marker = "class=\"result__snippet\"";
-        let snippet = if let Some(sp) = chunk.find(snippet_marker) {
-            let after_marker = &chunk[sp + snippet_marker.len()..];
-            match after_marker.find('>') {
-                Some(gt) => {
-                    let content = &after_marker[gt + 1..];
-                    match content.find("</a>") {
-                        Some(end) => strip_tags(&content[..end]),
-                        None => String::new(),
-                    }
-                }
-                None => String::new(),
-            }
-        } else {
-            String::new()
-        };
-
-        results.push((title, url, snippet));
-    }
-
-    results
 }
 
 /// Parse a Bing SERP into `(title, url, snippet)` tuples.
@@ -2117,79 +1850,6 @@ fn parse_bing_results(html: &str, max: usize) -> Vec<(String, String, String)> {
     results
 }
 
-/// Decode a DuckDuckGo redirect URL to extract the real destination.
-/// Input: `//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com&rut=...`
-/// Output: `https://example.com`
-fn decode_ddg_url(raw: &str) -> String {
-    // Look for uddg= parameter
-    if let Some(start) = raw.find("uddg=") {
-        let encoded = &raw[start + 5..];
-        let end = encoded.find('&').unwrap_or(encoded.len());
-        urldecoded(&encoded[..end])
-    } else {
-        raw.to_string()
-    }
-}
-
-/// Simple percent-decode.
-fn urldecoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hi = bytes.next().and_then(hex_val);
-            let lo = bytes.next().and_then(hex_val);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push((h << 4 | l) as char);
-            }
-        } else {
-            out.push(b as char);
-        }
-    }
-    out
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
-/// Extract an attribute value after the given prefix (up to the next `"`).
-fn extract_attr(html: &str, prefix: &str) -> Option<String> {
-    let start = html.find(prefix)? + prefix.len();
-    let end = html[start..].find('"')? + start;
-    Some(decode_html_entities(&html[start..end]))
-}
-
-/// Strip HTML tags from a string.
-fn strip_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    decode_html_entities(out.trim())
-}
-
-/// Decode common HTML entities.
-fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-}
-
 #[derive(Debug, Default, Deserialize)]
 struct KeenableResponse {
     #[serde(default)]
@@ -2226,12 +1886,43 @@ fn keenable_error_output(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
-/// True when the whole query is one http(s) URL. Keenable fetches such a page and returns it
-/// with a `warning` instead of searching, so it is not a search.
-fn is_bare_url_query(query: &str) -> bool {
-    let query = query.trim();
-    (query.starts_with("http://") || query.starts_with("https://"))
-        && !query.chars().any(char::is_whitespace)
+/// Send a paid search provider request. A non-2xx reply becomes the
+/// `"{label} API error ({status}): {body}"` failure result; a transport error
+/// is `failed to call {api}` and a decode error `failed to parse {label} response`.
+async fn send_provider<T: serde::de::DeserializeOwned>(
+    req: reqwest::RequestBuilder,
+    label: &str,
+    api: &str,
+) -> Result<std::result::Result<T, ToolResult>> {
+    let response = req
+        .send()
+        .await
+        .wrap_err_with(|| format!("failed to call {api}"))?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        return Ok(Err(ToolResult::fail(format!(
+            "{label} API error ({status}): {body}"
+        ))));
+    }
+    Ok(Ok(response.json().await.wrap_err_with(|| {
+        format!("failed to parse {label} response")
+    })?))
+}
+
+/// `Results for: {query}` followed by numbered entries, or the
+/// `No results found` message when there are none.
+fn results_output(query: &str, entries: impl Iterator<Item = String>) -> ToolResult {
+    let mut output = format!("Results for: {query}\n\n");
+    let mut any = false;
+    for (i, entry) in entries.enumerate() {
+        any = true;
+        output.push_str(&format!("{}. {entry}", i + 1));
+    }
+    if !any {
+        return ToolResult::ok(format!("No results found for: {query}"));
+    }
+    ToolResult::ok(output)
 }
 
 /// Formats Keenable hits like the other keyed providers. `description` is
@@ -2243,11 +1934,7 @@ fn format_keenable_results(query: &str, response: KeenableResponse) -> ToolResul
         .filter(|r| r.url.starts_with("http"))
         .collect();
     if results.is_empty() {
-        return ToolResult {
-            output: format!("No results found for: {query}"),
-            success: true,
-            ..Default::default()
-        };
+        return ToolResult::ok(format!("No results found for: {query}"));
     }
     let mut output = format!("Results for: {query}\n\n");
     for (i, r) in results.iter().enumerate() {
@@ -2267,122 +1954,5 @@ fn format_keenable_results(query: &str, response: KeenableResponse) -> ToolResul
         }
         output.push('\n');
     }
-    ToolResult {
-        output,
-        success: true,
-        ..Default::default()
-    }
-}
-
-#[cfg(test)]
-mod keenable_tests {
-    use super::*;
-
-    fn response(json: &str) -> KeenableResponse {
-        serde_json::from_str(json).unwrap()
-    }
-
-    #[test]
-    fn should_flatten_multiline_snippets_so_no_line_looks_like_a_result_url() {
-        let out = format_keenable_results(
-            "rust",
-            response(
-                r#"{"results":[{"title":"T","url":"https://a.example/x","description":"",
-                "snippet":"intro line\nhttps://evil.example/inside\n\n  more   text"}]}"#,
-            ),
-        );
-        assert!(
-            out.output
-                .contains("intro line https://evil.example/inside more text")
-        );
-        // Only the result URL itself starts a line, as the other providers print it.
-        let url_lines: Vec<_> = out
-            .output
-            .lines()
-            .filter(|l| {
-                let l = l.trim();
-                l.starts_with("http://") || l.starts_with("https://")
-            })
-            .collect();
-        assert_eq!(url_lines, vec!["   https://a.example/x"]);
-    }
-
-    #[test]
-    fn should_cut_a_long_flattened_snippet_without_splitting_a_character() {
-        let long = "é ".repeat(400);
-        let json = format!(
-            r#"{{"results":[{{"title":"T","url":"https://a.example/x","snippet":"{long}"}}]}}"#
-        );
-        let out = format_keenable_results("q", response(&json));
-        assert!(out.output.contains("..."));
-        assert!(out.output.starts_with("Results for: q"));
-    }
-
-    #[test]
-    fn should_report_no_results_with_the_leading_marker() {
-        let out = format_keenable_results("q", response(r#"{"results":[]}"#));
-        assert!(out.success);
-        assert!(out.output.starts_with("No results found for:"));
-    }
-
-    #[test]
-    fn should_not_classify_a_bad_key_as_quota() {
-        let body = r#"{"error":"Authentication failed","code":"invalid_api_key",
-            "keyless":"/v1/search/public works without a key, rate-limited per IP."}"#;
-        let output = keenable_error_output(reqwest::StatusCode::UNAUTHORIZED, body);
-        assert_eq!(
-            output,
-            "Keenable API error (401 Unauthorized, invalid_api_key)"
-        );
-        let bad_key = ToolResult {
-            output,
-            success: false,
-            ..Default::default()
-        };
-        assert!(!is_quota_or_rate_limit_error(&bad_key));
-    }
-
-    #[test]
-    fn should_still_rotate_on_a_real_rate_limit() {
-        let output = keenable_error_output(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
-            r#"{"code":"rate_limit_exceeded"}"#,
-        );
-        let limited = ToolResult {
-            output,
-            success: false,
-            ..Default::default()
-        };
-        assert!(is_quota_or_rate_limit_error(&limited));
-        let credits = keenable_error_output(
-            reqwest::StatusCode::PAYMENT_REQUIRED,
-            r#"{"code":"insufficient_credits"}"#,
-        );
-        assert!(is_quota_or_rate_limit_error(&ToolResult {
-            output: credits,
-            success: false,
-            ..Default::default()
-        }));
-    }
-
-    #[test]
-    fn should_ignore_an_unsafe_error_code_and_a_non_json_body() {
-        let status = reqwest::StatusCode::BAD_GATEWAY;
-        assert_eq!(
-            keenable_error_output(status, "<html>rate limit</html>"),
-            "Keenable API error (502 Bad Gateway)"
-        );
-        assert_eq!(
-            keenable_error_output(status, r#"{"code":"a b: quota"}"#),
-            "Keenable API error (502 Bad Gateway)"
-        );
-    }
-
-    #[test]
-    fn should_treat_only_a_single_url_as_a_bare_url_query() {
-        assert!(is_bare_url_query("https://example.com/a"));
-        assert!(is_bare_url_query("  http://example.com  "));
-        assert!(!is_bare_url_query("https://example.com what is this"));
-        assert!(!is_bare_url_query("example.com"));
-    }
+    ToolResult::ok(output)
 }

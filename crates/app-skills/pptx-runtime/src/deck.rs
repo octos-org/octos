@@ -374,6 +374,11 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
             &out.join("comparisons"),
             r["reuse_comparisons"].as_str(),
         )?;
+        if let Some(pages) = result["renders"]["editable"]["pages"].as_array()
+            && let Some(overview) = crate::review::build_cycle_overview(ctx, &out, &spec, pages)?
+        {
+            result["review_overview"] = overview;
+        }
     }
     let receipt = ctx.write_json(out.join("cycle.json"), &result)?;
     let publication = if r["publish_candidate"] == true {
@@ -386,7 +391,7 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
         && publication["ready_for_independent_review"] != false
     {
         json!({"kind":"review_data_not_a_tool","cycle":ctx.binding(&receipt)?,"editable":result["editable"],
-            "renders":result["renders"]["editable"]["pages"],"ready_for_independent_review":true,
+            "renders":result["renders"]["editable"]["pages"],"review_overview":result["review_overview"],"ready_for_independent_review":true,
             "quality_approved":false,"notification_sent":false,
             "next":"This is data in the cycle response, not a tool named peer_review_handoff. Send this first readable cycle through existing peer messaging now; keep issue IDs and compare repairs on the same criteria. No notification has been sent automatically."})
     } else {
@@ -400,8 +405,14 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
             handoff["review_request_template"] = template.clone();
         }
     }
+    let attach_preview = r["attach_preview"].as_bool().unwrap_or(true);
+    let media = if attach_preview && let Some(path) = result["review_overview"]["path"].as_str() {
+        vec![json!(path)]
+    } else {
+        vec![]
+    };
     Ok(
-        json!({"receipt":ctx.binding(receipt)?,"editable":result["editable"],"blank":result["blank"],"renders":result["renders"],"comparisons":result["comparisons"],"inspection":result["inspection"],"native_qa":result["native_qa"],"page_publication":publication,"missing_editable_copy":missing,"peer_review_handoff":handoff,"quality_approved":false}),
+        json!({"receipt":ctx.binding(receipt)?,"editable":result["editable"],"blank":result["blank"],"renders":result["renders"],"review_overview":result["review_overview"],"comparisons":result["comparisons"],"inspection":result["inspection"],"native_qa":result["native_qa"],"page_publication":publication,"missing_editable_copy":missing,"peer_review_handoff":handoff,"model_media":media,"quality_approved":false}),
     )
 }
 fn cycle_width(ctx: &Context, r: &Value, spec: &Spec, doc: &Presentation) -> Result<u32> {

@@ -37,10 +37,9 @@ pub mod providers;
 #[cfg(all(feature = "fetch", feature = "extract"))]
 pub mod reader;
 pub mod robots;
+pub mod serp;
 pub mod text;
 pub mod throttle;
-#[cfg(all(feature = "metasearch", feature = "extract"))]
-pub mod toolbox;
 pub mod urls;
 
 pub use access::{ReadError, ReadFailure};

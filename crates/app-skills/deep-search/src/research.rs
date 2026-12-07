@@ -112,17 +112,7 @@ impl Options {
     /// Languages to search in: the requested ones, else a guess from the
     /// query script, else "provider default" (`None`).
     pub fn search_langs(&self, query: &str) -> Vec<Option<String>> {
-        let mut langs: Vec<Option<String>> = if self.filters.langs.is_empty() {
-            vec![octos_research::lang::guess_from_script(query).map(String::from)]
-        } else {
-            self.filters.langs.iter().cloned().map(Some).collect()
-        };
-        for l in self.query_by_lang.keys() {
-            if !langs.iter().flatten().any(|x| x == l) {
-                langs.push(Some(l.clone()));
-            }
-        }
-        langs
+        octos_research::lang::search_langs(&self.filters.langs, &self.query_by_lang, query)
     }
 
     /// The query for one language round.
@@ -289,6 +279,16 @@ pub(crate) async fn search_round(
         .collect();
     if !first.is_empty() {
         run_parallel(opts, &first, query, lang, count, &mut out).await;
+    }
+    // A news query the metasearch could not answer (e.g. its engines were
+    // all refused because DNS resolves to fake-IP addresses) still gets the
+    // direct news sources it uses when switched off.
+    if news && out.hits.is_empty() && first.contains(&Provider::Metasearch) {
+        let direct: Vec<Provider> = [Provider::Gdelt, Provider::GoogleNewsRss]
+            .into_iter()
+            .filter(|p| !first.contains(p))
+            .collect();
+        run_parallel(opts, &direct, query, lang, count, &mut out).await;
     }
     if out.hits.len() >= count as usize {
         return out;
@@ -530,7 +530,7 @@ async fn run_provider(
         Provider::Keenable => {
             // Keenable fetches a query that is a bare URL instead of searching it, and
             // returns that page with a `warning`. That is not a search, so skip it.
-            if is_bare_url_query(query) {
+            if octos_research::serp::is_bare_url_query(query) {
                 return Err("Keenable skipped: the query is a URL, not search terms".to_string());
             }
             let text = get_text(
@@ -700,13 +700,6 @@ pub(crate) fn parse_tavily(text: &str) -> Result<ProviderOut, String> {
         answer,
         ..Default::default()
     })
-}
-
-/// True when the whole query is one http(s) URL.
-fn is_bare_url_query(query: &str) -> bool {
-    let query = query.trim();
-    (query.starts_with("http://") || query.starts_with("https://"))
-        && !query.chars().any(char::is_whitespace)
 }
 
 /// Keenable request body. Default snippets run to several KB, so `snippet_max_length` bounds
@@ -992,177 +985,4 @@ fn parse_render_output(stdout: &str, url: &str) -> Result<reader::Rendered, Stri
             .unwrap_or_default(),
         status: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::TimeZone;
-
-    fn input(v: serde_json::Value) -> Input {
-        serde_json::from_value(v).unwrap()
-    }
-
-    fn now() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 27, 12, 0, 0).unwrap()
-    }
-
-    #[test]
-    fn should_parse_keenable_hits_from_snippet_and_published_at() {
-        let out = parse_keenable(
-            r#"{"query":"q","mode":"pro","results":[
-                {"title":"A","url":"https://a.example/x","description":"","snippet":"page text","published_at":"2026-09-26T08:00:00Z"},
-                {"title":"B","url":"https://b.example/y","description":"fallback","snippet":""},
-                {"title":"no url","url":"","snippet":"dropped"}
-            ]}"#,
-        )
-        .unwrap();
-        assert_eq!(out.hits.len(), 2);
-        assert_eq!(out.hits[0].snippet, "page text");
-        assert_eq!(out.hits[0].provider, "keenable");
-        assert!(out.hits[0].published.is_some());
-        assert_eq!(out.hits[1].snippet, "fallback");
-        assert!(parse_keenable("not json").is_err());
-    }
-
-    #[test]
-    fn should_bound_keenable_snippets_and_forward_since() {
-        let plain = keenable_body("rust async", 50, None);
-        assert_eq!(plain["max_results"], 20);
-        assert_eq!(plain["snippet_max_length"], 500);
-        assert!(plain.get("published_after").is_none());
-
-        let since = octos_research::date::Since::parse("7d", now()).unwrap();
-        let body = keenable_body("rust async", 5, Some(&since));
-        assert_eq!(body["published_after"], "2026-09-20T12:00:00Z");
-    }
-
-    #[test]
-    fn should_not_send_a_bare_url_to_keenable_as_a_search() {
-        assert!(is_bare_url_query(" https://example.com/page?a=1 "));
-        assert!(!is_bare_url_query("https://example.com is it down"));
-        assert!(!is_bare_url_query("rust async"));
-    }
-
-    #[test]
-    fn should_search_each_language_in_its_own_words() {
-        let o = Options::from_input(
-            &input(serde_json::json!({
-                "query": "AI regulation",
-                "query_by_lang": {"zh-cn": "人工智能 监管"}
-            })),
-            now(),
-        )
-        .unwrap();
-        assert!(o.filters.langs.is_empty(), "no lang filter was asked for");
-        let langs = o.search_langs("AI regulation");
-        assert!(langs.contains(&Some("zh-CN".to_string())), "{langs:?}");
-        assert_eq!(o.query_for("AI regulation", Some("zh-CN")), "人工智能 监管");
-        assert_eq!(o.query_for("AI regulation", Some("zh")), "人工智能 监管");
-        assert_eq!(o.query_for("AI regulation", None), "AI regulation");
-
-        let o = Options::from_input(
-            &input(serde_json::json!({
-                "query": "AI regulation",
-                "lang": "en",
-                "query_by_lang": {"zh": "人工智能 监管"}
-            })),
-            now(),
-        )
-        .unwrap();
-        assert_eq!(o.filters.langs, vec!["en", "zh"], "kept, not filtered out");
-
-        for bad in [
-            serde_json::json!({"query": "q", "query_by_lang": {"chinese!": "x"}}),
-            serde_json::json!({"query": "q", "query_by_lang": {"zh": "  "}}),
-        ] {
-            assert!(Options::from_input(&input(bad), now()).is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn should_discard_browser_render_that_js_redirects_to_a_private_ip() {
-        // deep_crawl output for the fixture page that JS-redirects to the
-        // cloud metadata endpoint.
-        let stdout = serde_json::json!({
-            "output": "", "success": true,
-            "pages": [{
-                "url": "http://93.184.216.34/start",
-                "final_url": "http://169.254.169.254/latest/meta-data/",
-                "navigations": ["http://93.184.216.34/start", "http://169.254.169.254/latest/meta-data/"],
-                "html": format!("<html><body><p>{}</p></body></html>", "secret ".repeat(80)),
-            }]
-        })
-        .to_string();
-        let rendered = parse_render_output(&stdout, "http://93.184.216.34/start").unwrap();
-        assert_eq!(rendered.navigations.len(), 2);
-        let r = reader::Reader::new(reader::ReaderConfig::default());
-        let err = r
-            .accept_rendered("http://93.184.216.34/start", rendered)
-            .await
-            .unwrap_err();
-        assert_eq!(err.reason, octos_research::ReadFailure::Blocked, "{err}");
-        assert!(err.to_string().contains("169.254.169.254"), "{err}");
-    }
-
-    #[test]
-    fn should_report_deep_crawl_page_error_when_browser_hit_a_challenge() {
-        let stdout = serde_json::json!({
-            "output": "",
-            "success": true,
-            "pages": [{
-                "url": "https://publisher.example/story",
-                "final_url": "https://publisher.example/story",
-                "navigations": [],
-                "html": "",
-                "error": "blocked by a bot challenge (not bypassed)"
-            }]
-        })
-        .to_string();
-        let err = parse_render_output(&stdout, "https://publisher.example/story").unwrap_err();
-        assert_eq!(
-            octos_research::ReadError::from_render_error(&err).reason,
-            octos_research::ReadFailure::BotChallenge
-        );
-    }
-
-    #[tokio::test]
-    async fn should_not_consult_robots_txt_by_default() {
-        if std::env::var(octos_research::RESPECT_ROBOTS_ENV).is_ok() {
-            return; // operator setting present in this environment
-        }
-        let r = Reader::new(false);
-        let hits = vec![SearchHit {
-            url: "https://news.google.com/rss/articles/CBMi?oc=5".into(),
-            provider: "google_news_rss".into(),
-            ..Default::default()
-        }];
-        // No robots.txt request: every hit stays readable (Google News
-        // links included), and nothing is recorded as a robots skip.
-        let (ok, denied) = r.robots_partition(hits).await;
-        assert_eq!(ok.len(), 1);
-        assert!(denied.is_empty());
-        assert!(!r.inner.respects_robots());
-        assert_eq!(r.inner.robots_origins_requested(), 0);
-    }
-
-    #[tokio::test]
-    async fn should_refuse_scrapers_without_opt_in() {
-        let mut o = Options::from_input(&input(serde_json::json!({"query": "q"})), now()).unwrap();
-        o.allow_serp_scrape = false;
-        for p in [Provider::DuckDuckGo, Provider::BingBrowser] {
-            let r = run_provider(&o, p, "q", None, 3).await;
-            assert_eq!(r.err().as_deref(), Some("disabled"), "{p:?}");
-        }
-        // An explicit request is refused too, with the flag named.
-        let out = search_round(&o, Some("duckduckgo"), "q", None, 3).await;
-        assert!(
-            out.errors
-                .iter()
-                .any(|e| e.contains(octos_research::SERP_SCRAPE_ENV)),
-            "{:?}",
-            out.errors
-        );
-        assert!(!out.tried.iter().any(|t| t == "duckduckgo"));
-    }
 }

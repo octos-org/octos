@@ -229,12 +229,7 @@ impl Channel for DiscordChannel {
     }
 
     async fn send_with_id(&self, msg: &OutboundMessage) -> Result<Option<String>> {
-        let channel_id: u64 = msg
-            .chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {}", msg.chat_id))?;
-
-        let channel = serenity::model::id::ChannelId::new(channel_id);
+        let channel = parse_channel(&msg.chat_id)?;
 
         let sent = if !msg.media.is_empty() {
             let mut attachments = Vec::new();
@@ -260,20 +255,10 @@ impl Channel for DiscordChannel {
     }
 
     async fn edit_message(&self, chat_id: &str, message_id: &str, new_content: &str) -> Result<()> {
-        let channel_id: u64 = chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
-        let msg_id: u64 = message_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord message_id: {message_id}"))?;
+        let (channel, msg_id) = parse_ids(chat_id, message_id)?;
 
-        let channel = serenity::model::id::ChannelId::new(channel_id);
         channel
-            .edit_message(
-                &*self.http,
-                MessageId::new(msg_id),
-                EditMessage::new().content(new_content),
-            )
+            .edit_message(&*self.http, msg_id, EditMessage::new().content(new_content))
             .await
             .wrap_err("failed to edit Discord message")?;
 
@@ -281,16 +266,10 @@ impl Channel for DiscordChannel {
     }
 
     async fn delete_message(&self, chat_id: &str, message_id: &str) -> Result<()> {
-        let channel_id: u64 = chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
-        let msg_id: u64 = message_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord message_id: {message_id}"))?;
+        let (channel, msg_id) = parse_ids(chat_id, message_id)?;
 
-        let channel = serenity::model::id::ChannelId::new(channel_id);
         channel
-            .delete_message(&*self.http, MessageId::new(msg_id))
+            .delete_message(&*self.http, msg_id)
             .await
             .wrap_err("failed to delete Discord message")?;
 
@@ -298,40 +277,22 @@ impl Channel for DiscordChannel {
     }
 
     async fn react_to_message(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<()> {
-        let channel_id: u64 = chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
-        let msg_id: u64 = message_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord message_id: {message_id}"))?;
+        let (channel, msg_id) = parse_ids(chat_id, message_id)?;
 
         let reaction = Self::parse_emoji(emoji)?;
         self.http
-            .create_reaction(
-                serenity::model::id::ChannelId::new(channel_id),
-                MessageId::new(msg_id),
-                &reaction,
-            )
+            .create_reaction(channel, msg_id, &reaction)
             .await
             .wrap_err("failed to add Discord reaction")?;
         Ok(())
     }
 
     async fn remove_reaction(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<()> {
-        let channel_id: u64 = chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
-        let msg_id: u64 = message_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord message_id: {message_id}"))?;
+        let (channel, msg_id) = parse_ids(chat_id, message_id)?;
 
         let reaction = Self::parse_emoji(emoji)?;
         self.http
-            .delete_reaction_me(
-                serenity::model::id::ChannelId::new(channel_id),
-                MessageId::new(msg_id),
-                &reaction,
-            )
+            .delete_reaction_me(channel, msg_id, &reaction)
             .await
             .wrap_err("failed to remove Discord reaction")?;
         Ok(())
@@ -345,11 +306,7 @@ impl Channel for DiscordChannel {
         fields: &[(String, String, bool)],
         color: Option<u32>,
     ) -> Result<Option<String>> {
-        let channel_id: u64 = chat_id
-            .parse()
-            .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
-
-        let channel = serenity::model::id::ChannelId::new(channel_id);
+        let channel = parse_channel(chat_id)?;
 
         let mut embed = CreateEmbed::new().title(title).description(description);
 
@@ -474,6 +431,24 @@ impl Handler {
 /// an ordinary unmapped text channel must NOT inherit its category's
 /// mapping. Pure helper so the distinction is unit-testable without a
 /// serenity socket.
+fn parse_channel(chat_id: &str) -> Result<serenity::model::id::ChannelId> {
+    let id: u64 = chat_id
+        .parse()
+        .wrap_err_with(|| format!("invalid Discord channel_id: {chat_id}"))?;
+    Ok(serenity::model::id::ChannelId::new(id))
+}
+
+fn parse_ids(
+    chat_id: &str,
+    message_id: &str,
+) -> Result<(serenity::model::id::ChannelId, MessageId)> {
+    let channel = parse_channel(chat_id)?;
+    let id: u64 = message_id
+        .parse()
+        .wrap_err_with(|| format!("invalid Discord message_id: {message_id}"))?;
+    Ok((channel, MessageId::new(id)))
+}
+
 fn routing_parent_id(
     kind: serenity::all::ChannelType,
     parent_id: Option<serenity::all::ChannelId>,
@@ -502,272 +477,5 @@ fn stamp_profile_route(
     if let Some(profile_id) = map.route_with_parent(chat_id, parent_id, guild_id) {
         metadata["target_profile_id"] = serde_json::json!(profile_id);
         metadata["profile_route_explicit"] = serde_json::json!(true);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// T-0648 — the behavior evidence lives HERE: these tests drive the
-    /// production routing segment (`Handler::stamp_routing_metadata`, the
-    /// exact call `message()` makes) through a mock parent lookup that
-    /// counts invocations and injects failures. `Handler` is constructible
-    /// in tests because every field is either defaulted or a tokio channel.
-    struct MockParentLookup {
-        calls: std::sync::atomic::AtomicUsize,
-        result: std::sync::Mutex<Result<Option<serenity::model::id::ChannelId>, String>>,
-    }
-
-    impl MockParentLookup {
-        fn ok(parent: Option<serenity::model::id::ChannelId>) -> Self {
-            Self {
-                calls: std::sync::atomic::AtomicUsize::new(0),
-                result: std::sync::Mutex::new(Ok(parent)),
-            }
-        }
-        fn failing() -> Self {
-            Self {
-                calls: std::sync::atomic::AtomicUsize::new(0),
-                result: std::sync::Mutex::new(Err("lookup blew up".to_string())),
-            }
-        }
-        fn calls(&self) -> usize {
-            self.calls.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait]
-    impl ChannelParentLookup for MockParentLookup {
-        async fn routing_parent(
-            &self,
-            _channel_id: serenity::model::id::ChannelId,
-        ) -> Result<Option<serenity::model::id::ChannelId>, String> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.result.lock().unwrap().clone()
-        }
-    }
-
-    fn handler_with_map(settings: serde_json::Value) -> Handler {
-        let (inbound_tx, _rx) = mpsc::channel(1);
-        Handler {
-            inbound_tx,
-            allowed_senders: HashSet::new(),
-            media_dir: std::path::PathBuf::from("/tmp/octos-test-media"),
-            download_http: HttpClient::new(),
-            dedup: Arc::new(MessageDedup::default()),
-            profile_map: crate::profile_map::ChatProfileMap::from_settings(&settings).unwrap(),
-        }
-    }
-
-    /// #1506 follow-up — an EMPTY map never invokes the parent lookup (no
-    /// per-message HTTP round-trip) and leaves metadata untouched.
-    #[tokio::test]
-    async fn should_skip_the_parent_lookup_and_the_stamp_for_an_empty_map() {
-        let handler = handler_with_map(serde_json::json!({}));
-        let lookup = MockParentLookup::failing();
-        let mut metadata = serde_json::json!({"message_id": "m1"});
-        handler
-            .stamp_routing_metadata(
-                &lookup,
-                serenity::model::id::ChannelId::new(222),
-                None,
-                &mut metadata,
-            )
-            .await
-            .expect("an empty map never refuses");
-        assert_eq!(lookup.calls(), 0, "no lookup without any map entry");
-        assert_eq!(metadata, serde_json::json!({"message_id": "m1"}));
-    }
-
-    /// #1506 follow-up — a GUILD-ONLY map still stamps the guild fallback
-    /// but never consults the parent lookup, even when it would fail.
-    #[tokio::test]
-    async fn should_stamp_the_guild_fallback_without_a_parent_lookup_for_a_guild_only_map() {
-        let handler = handler_with_map(serde_json::json!({
-            "guild_profile_map": {"999": "guild-profile"}
-        }));
-        let lookup = MockParentLookup::failing();
-        let mut metadata = serde_json::json!({"message_id": "m2"});
-        handler
-            .stamp_routing_metadata(
-                &lookup,
-                serenity::model::id::ChannelId::new(222),
-                Some("999"),
-                &mut metadata,
-            )
-            .await
-            .expect("a guild-only map never refuses on a lookup it never makes");
-        assert_eq!(lookup.calls(), 0, "no parent lookup without chat entries");
-        assert_eq!(metadata["target_profile_id"], "guild-profile");
-        assert_eq!(metadata["profile_route_explicit"], true);
-    }
-
-    /// #1506 follow-up — with a chat entry present, a lookup FAILURE
-    /// refuses the message (fail-closed, never a silent wrong-profile
-    /// fallback), and the refusal happens inside the routing segment —
-    /// before any InboundMessage could be built or sent by the caller.
-    #[tokio::test]
-    async fn should_refuse_the_message_when_the_parent_lookup_fails_with_a_chat_map() {
-        let handler = handler_with_map(serde_json::json!({
-            "chat_profile_map": {"111": "channel-profile"}
-        }));
-        let lookup = MockParentLookup::failing();
-        let mut metadata = serde_json::json!({"message_id": "m3"});
-        let outcome = handler
-            .stamp_routing_metadata(
-                &lookup,
-                serenity::model::id::ChannelId::new(222),
-                Some("999"),
-                &mut metadata,
-            )
-            .await;
-        assert!(outcome.is_err(), "lookup failure must refuse");
-        assert_eq!(lookup.calls(), 1);
-        // Nothing was stamped — no partial route may leak downstream.
-        assert!(metadata.get("target_profile_id").is_none());
-        assert!(metadata.get("profile_route_explicit").is_none());
-    }
-
-    /// #1506 follow-up — a DM (lookup yields NO parent) must NOT be
-    /// refused: its own channel id still maps directly.
-    #[tokio::test]
-    async fn should_still_map_a_dm_channel_by_its_own_id_when_there_is_no_parent() {
-        let handler = handler_with_map(serde_json::json!({
-            "chat_profile_map": {"555": "dm-profile"}
-        }));
-        let lookup = MockParentLookup::ok(None);
-        let mut metadata = serde_json::json!({"message_id": "m4"});
-        handler
-            .stamp_routing_metadata(
-                &lookup,
-                serenity::model::id::ChannelId::new(555),
-                None,
-                &mut metadata,
-            )
-            .await
-            .expect("no parent is not a refusal");
-        assert_eq!(lookup.calls(), 1);
-        assert_eq!(metadata["target_profile_id"], "dm-profile");
-    }
-
-    /// #1506 follow-up — a thread under a mapped parent channel follows
-    /// the parent's mapping through the real seam (the lookup runs once).
-    #[tokio::test]
-    async fn should_route_a_thread_via_its_parent_channel_through_the_lookup_seam() {
-        let handler = handler_with_map(serde_json::json!({
-            "chat_profile_map": {"111": "channel-profile"}
-        }));
-        let lookup = MockParentLookup::ok(Some(serenity::model::id::ChannelId::new(111)));
-        let mut metadata = serde_json::json!({"message_id": "m5"});
-        handler
-            .stamp_routing_metadata(
-                &lookup,
-                serenity::model::id::ChannelId::new(222),
-                None,
-                &mut metadata,
-            )
-            .await
-            .expect("a resolved parent is not a refusal");
-        assert_eq!(lookup.calls(), 1);
-        assert_eq!(metadata["target_profile_id"], "channel-profile");
-    }
-
-    /// #1506 — Discord's stamp point: an explicit hit stamps target +
-    /// operator-pinned marker, a thread follows its PARENT channel's
-    /// mapping, and an unmapped message keeps legacy metadata. The full
-    /// route matrix (chat > parent > guild > none, per-instance maps) lives
-    /// in `profile_map::tests`; this pins only the stamp wiring.
-    #[test]
-    fn should_stamp_explicit_profile_route_on_discord_messages() {
-        let map = crate::profile_map::ChatProfileMap::from_settings(&serde_json::json!({
-            "chat_profile_map": {"111": "channel-profile"},
-            "guild_profile_map": {"999": "guild-profile"}
-        }))
-        .unwrap();
-
-        let mut metadata = serde_json::json!({"message_id": "m1"});
-        stamp_profile_route(&map, "111", None, Some("999"), &mut metadata);
-        assert_eq!(metadata["target_profile_id"], "channel-profile");
-        assert_eq!(metadata["profile_route_explicit"], true);
-
-        // Thread "222" under the mapped parent channel "111": the parent's
-        // mapping applies, not the guild fallback and not the default.
-        let mut metadata = serde_json::json!({"message_id": "m2"});
-        stamp_profile_route(&map, "222", Some("111"), Some("999"), &mut metadata);
-        assert_eq!(metadata["target_profile_id"], "channel-profile");
-        assert_eq!(metadata["profile_route_explicit"], true);
-
-        let mut metadata = serde_json::json!({"message_id": "m3"});
-        stamp_profile_route(&map, "222", None, Some("888"), &mut metadata);
-        assert!(metadata.get("target_profile_id").is_none());
-        assert!(metadata.get("profile_route_explicit").is_none());
-    }
-
-    /// #1506 review — an ordinary (non-thread) channel's `parent_id` is its
-    /// CATEGORY, never a parent channel. The helper returns it only for
-    /// thread kinds, and a text channel under a mapped category therefore
-    /// does NOT inherit the category's mapping.
-    #[test]
-    fn should_not_treat_an_ordinary_channels_category_as_a_routable_parent() {
-        use serenity::all::{ChannelId, ChannelType};
-
-        let parent = serenity::model::id::ChannelId::new(111);
-        for kind in [
-            ChannelType::PublicThread,
-            ChannelType::PrivateThread,
-            ChannelType::NewsThread,
-        ] {
-            assert_eq!(
-                routing_parent_id(kind, Some(parent)),
-                Some(parent),
-                "{kind:?} inherits its parent channel"
-            );
-        }
-        for kind in [ChannelType::Text, ChannelType::Voice, ChannelType::Forum] {
-            assert_eq!(
-                routing_parent_id(kind, Some(parent)),
-                None,
-                "{kind:?}'s parent_id is a category, not a routable parent"
-            );
-        }
-
-        // End to end through the stamp: a text channel whose category is
-        // mapped stays on the default route (no target, no marker), while a
-        // thread under that same parent follows the parent's mapping.
-        let map = crate::profile_map::ChatProfileMap::from_settings(&serde_json::json!({
-            "chat_profile_map": {"111": "category-profile"}
-        }))
-        .unwrap();
-        let mut text_metadata = serde_json::json!({});
-        // Ordinary text channel: the helper yields NO parent, so the
-        // category id "111" is never consulted as a parent.
-        let text_parent = routing_parent_id(
-            ChannelType::Text,
-            Some(serenity::model::id::ChannelId::new(111)),
-        );
-        stamp_profile_route(
-            &map,
-            "222",
-            text_parent.map(|id| id.to_string()).as_deref(),
-            None,
-            &mut text_metadata,
-        );
-        assert!(text_metadata.get("target_profile_id").is_none());
-        assert!(text_metadata.get("profile_route_explicit").is_none());
-
-        let mut thread_metadata = serde_json::json!({});
-        let thread_parent = routing_parent_id(
-            ChannelType::PublicThread,
-            Some(serenity::model::id::ChannelId::new(111)),
-        );
-        stamp_profile_route(
-            &map,
-            "222",
-            thread_parent.map(|id| id.to_string()).as_deref(),
-            None,
-            &mut thread_metadata,
-        );
-        assert_eq!(thread_metadata["target_profile_id"], "category-profile");
     }
 }

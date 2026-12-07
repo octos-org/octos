@@ -1,7 +1,6 @@
 //! Agent implementation.
 
 mod activity;
-mod append_only_audit;
 mod budget;
 
 /// #27h-r1 — shared result.md ownership judgment (see `budget::result_md_owner_content_is_peer`);
@@ -12,7 +11,6 @@ mod convergence;
 mod detection;
 mod dispatch;
 mod execution;
-mod iteration_evidence;
 mod llm_call;
 mod loop_compaction;
 mod loop_runner;
@@ -20,11 +18,13 @@ pub mod loop_state;
 pub mod memory;
 mod message_repair;
 mod progress_budget;
+mod progress_check;
 pub(crate) mod prompt_cache;
 pub mod prompt_segments;
 pub mod realtime;
 pub mod rich_output;
 mod streaming;
+mod tool_failures;
 pub mod turn_failure;
 mod turn_state;
 pub mod verifier;
@@ -33,9 +33,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
-use octos_core::{AgentId, Message, SessionScope, TokenUsage};
+use octos_core::{AgentId, Message, TokenUsage};
 use octos_llm::{EmbeddingProvider, LlmProvider, ProviderMetadata};
 use octos_memory::EpisodeStore;
+use octos_runtime_support::SessionScope;
 
 pub use prompt_segments::PromptSegmentProvider;
 
@@ -43,12 +44,10 @@ use crate::file_state_cache::FileStateCache;
 use crate::hooks::{HookContext, HookExecutor};
 use crate::progress::{ProgressReporter, SilentReporter};
 use crate::prompt_context::PromptContextManager;
-use crate::session::{SessionLimits, SessionUsage};
 use crate::tools::ToolRegistry;
 use verifier::AgentVerifierConfig;
 
 pub use message_repair::normalize_tool_call_id;
-pub use realtime::RealtimeController;
 pub use turn_state::PartialTurnUsage;
 
 tokio::task_local! {
@@ -155,19 +154,19 @@ pub struct AgentConfig {
 }
 
 /// Default time-to-first-token grace for streaming LLM calls (180s).
-pub const DEFAULT_LLM_FIRST_TOKEN_GRACE_SECS: u64 = 180;
+pub(crate) const DEFAULT_LLM_FIRST_TOKEN_GRACE_SECS: u64 = 180;
 /// Default inter-chunk idle timeout for streaming LLM calls (90s).
-pub const DEFAULT_LLM_STREAM_IDLE_SECS: u64 = 90;
+pub(crate) const DEFAULT_LLM_STREAM_IDLE_SECS: u64 = 90;
 /// Default overall wall-clock cap for a single streaming LLM call (1200s / 20m).
-pub const DEFAULT_LLM_CALL_MAX_SECS: u64 = 1200;
+pub(crate) const DEFAULT_LLM_CALL_MAX_SECS: u64 = 1200;
 /// Default voice fail-fast overall deadline (30s) covering build + consume.
-pub const DEFAULT_VOICE_LLM_DEADLINE_SECS: u64 = 30;
+pub(crate) const DEFAULT_VOICE_LLM_DEADLINE_SECS: u64 = 30;
 /// Tightened time-to-first-token grace for voice fail-fast turns (10s). A
 /// spoken reply cannot wait minutes for the first token the way a reasoning
 /// chat turn can, so the voice path overrides the generous production grace.
-pub const VOICE_STREAM_TTFT_SECS: u64 = 10;
+pub(crate) const VOICE_STREAM_TTFT_SECS: u64 = 10;
 /// Tightened inter-chunk idle timeout for voice fail-fast turns (10s).
-pub const VOICE_STREAM_IDLE_SECS: u64 = 10;
+pub(crate) const VOICE_STREAM_IDLE_SECS: u64 = 10;
 
 /// Pure clamp behind the `env_secs_*` readers: apply `[min, 86_400]` to a
 /// parsed value, or fall back to `default_secs` when the var was absent or
@@ -219,12 +218,12 @@ fn env_secs_u64_or(var: &str, default_secs: u64) -> u64 {
 /// in the tool call.
 pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 1800;
 /// Maximum tool timeout the LLM can request (30 minutes).
-pub const MAX_TOOL_TIMEOUT_SECS: u64 = 1800;
+pub(crate) const MAX_TOOL_TIMEOUT_SECS: u64 = 1800;
 /// Default timeout (seconds) for a batch of ordinary interactive/fast tools
 /// (`glob`, `list_dir`, `read_file`, `grep`, ...) when the LLM omits a
 /// per-call `timeout_secs`. Genuinely long-running tools keep the 1800s
 /// default. See [`AgentConfig::default_interactive_tool_timeout_secs`].
-pub const DEFAULT_INTERACTIVE_TOOL_TIMEOUT_SECS: u64 = 120;
+pub(crate) const DEFAULT_INTERACTIVE_TOOL_TIMEOUT_SECS: u64 = 120;
 /// Default session processing timeout in seconds.
 pub const DEFAULT_SESSION_TIMEOUT_SECS: u64 = 1800;
 
@@ -359,9 +358,23 @@ impl std::fmt::Display for FailedConversationProgress {
 }
 
 /// Shared atomic counters for real-time token tracking (used by status indicators).
+///
+/// Each counter mirrors the running turn's total of that `TokenUsage`
+/// component, so a turn that ends without its own usage payload (an
+/// interrupted turn's aborted task) can still report what the provider
+/// processed before the end. `input_tokens` and `output_tokens` keep their
+/// meaning for the status and budget readers.
 pub struct TokenTracker {
     pub input_tokens: AtomicU32,
     pub output_tokens: AtomicU32,
+    pub reasoning_tokens: AtomicU32,
+    pub cache_read_tokens: AtomicU32,
+    pub cache_write_tokens: AtomicU32,
+    /// Steps of the running turn that spend tokens and have started but not
+    /// yet recorded their usage: a model call, or a tool that reports a
+    /// sub-agent's usage when it finishes. An aborted step stays open, so a
+    /// turn stopped during one knows its total is incomplete.
+    open_spends: AtomicU32,
 }
 
 impl TokenTracker {
@@ -369,7 +382,46 @@ impl TokenTracker {
         Self {
             input_tokens: AtomicU32::new(0),
             output_tokens: AtomicU32::new(0),
+            reasoning_tokens: AtomicU32::new(0),
+            cache_read_tokens: AtomicU32::new(0),
+            cache_write_tokens: AtomicU32::new(0),
+            open_spends: AtomicU32::new(0),
         }
+    }
+
+    /// The turn's usage so far, as last recorded.
+    pub fn usage(&self) -> TokenUsage {
+        let load = |counter: &AtomicU32| counter.load(Ordering::Relaxed);
+        TokenUsage {
+            input_tokens: load(&self.input_tokens),
+            output_tokens: load(&self.output_tokens),
+            reasoning_tokens: load(&self.reasoning_tokens),
+            cache_read_tokens: load(&self.cache_read_tokens),
+            cache_write_tokens: load(&self.cache_write_tokens),
+        }
+    }
+
+    /// A step that spends tokens starts. Only [`Self::end_spend`] closes it,
+    /// never a drop: an aborted step must stay open.
+    pub fn begin_spend(&self) {
+        self.open_spends.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A step that [`Self::begin_spend`] opened has recorded its usage (or
+    /// ended without any to record).
+    pub fn end_spend(&self) {
+        let _ = self
+            .open_spends
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |open| {
+                open.checked_sub(1)
+            });
+    }
+
+    /// The turn's exact usage: what was recorded, when no step that spends
+    /// tokens is still open. `None` means the total is unknown (a model call
+    /// was cut off before the provider reported its figures).
+    pub fn settled_usage(&self) -> Option<TokenUsage> {
+        (self.open_spends.load(Ordering::Acquire) == 0).then(|| self.usage())
     }
 }
 
@@ -434,14 +486,7 @@ pub struct Agent {
     /// re-engagement before the turn ends), the duplicate warning is replaced
     /// by a terminal error so the loop cannot keep emitting identical noise.
     pub(super) loop_detected_recently: Arc<AtomicBool>,
-    /// Optional per-session runtime limits for tool rounds and per-tool calls.
-    pub(super) session_limits: Option<SessionLimits>,
-    /// Mutable usage tracked against `session_limits`.
-    pub(super) session_usage: std::sync::Mutex<SessionUsage>,
-    /// Optional realtime controller (heartbeat + sensor context injector) for
-    /// robotics operators. Absent by default -- the agent loop behaves exactly
-    /// as before when this is `None`.
-    pub(super) realtime: Option<Arc<RealtimeController>>,
+    interactive_failure_budget: bool,
     /// Harness M6.3 compaction contract. When present, the loop performs
     /// preflight compaction before the first LLM call, swaps the summarizer
     /// flavour declared in policy, prunes old tool results to typed
@@ -477,20 +522,6 @@ pub struct Agent {
     /// preferences. `None` means no profile was explicitly applied — the
     /// agent runs in legacy pre-M8.3 mode.
     pub(super) profile: Option<Arc<crate::profile::ProfileDefinition>>,
-    /// Three-tier compaction runner (harness M8.5). Optional — when wired,
-    /// the loop runs tier 1 (micro-compaction) at the top of each iteration
-    /// and decorates Anthropic requests with the tier-2
-    /// `context_management` payload. Tier 3 delegates to the existing
-    /// [`crate::compaction::CompactionRunner`] wrapped as a
-    /// [`crate::compaction_tiered::FullCompactor`].
-    pub(super) tiered_compaction: Option<Arc<crate::compaction_tiered::TieredCompactionRunner>>,
-    /// Measurement only (`OCTOS_APPEND_ONLY_AUDIT=1`). Held here rather than
-    /// on the per-turn state because the rewrite path we know about —
-    /// `truncate_old_tool_results` — only collapses tool results BEFORE the
-    /// last user message, so it fires ACROSS turns and a per-turn auditor
-    /// would never observe it.
-    pub(super) append_only_audit:
-        std::sync::Mutex<crate::agent::append_only_audit::AppendOnlyAudit>,
     /// M8.7 sub-agent output router. When configured, the spawn_only
     /// background branch in `execution.rs` calls
     /// [`crate::SubAgentOutputRouter::mark_terminal`] when a task ends so
@@ -502,11 +533,6 @@ pub struct Agent {
     /// it on terminal completion. `None` keeps pre-M8.7 behaviour.
     pub(super) subagent_summary_generator:
         Option<Arc<crate::subagent_summary::AgentSummaryGenerator>>,
-    /// M8 parity (W1.A4): optional shared cost accountant. When set,
-    /// the agent threads it onto every `ToolContext` so background
-    /// sub-agents (pipeline workers, spawn children) reserve and commit
-    /// against the same ledger as the parent session.
-    pub(super) cost_accountant: Option<Arc<crate::cost_ledger::CostAccountant>>,
     /// Session-cumulative usage base shared with the owning session
     /// actor. The actor seeds it from the persistent usage ledger and
     /// folds each completed run back in (priced at the model that ran
@@ -633,10 +659,10 @@ impl Agent {
         tools: ToolRegistry,
         memory: Arc<EpisodeStore>,
     ) -> Self {
-        let system_prompt = include_str!("../prompts/worker.txt").to_string();
         // RFC-1 fixup (codex P1 + round-3 P2): refresh the `mofa_make`
-        // dispatcher pair before wrapping the registry in `Arc`, then
-        // wire the (fresh) dispatcher's `Weak<ToolRegistry>` back-reference.
+        // dispatcher pair before wrapping the registry in `Arc`;
+        // `new_shared` then wires the (fresh) dispatcher's
+        // `Weak<ToolRegistry>` back-reference.
         //
         // Why the refresh: callers that build per-worker/per-turn
         // registries from CACHED `Arc<dyn Tool>` instances and register
@@ -655,62 +681,7 @@ impl Agent {
         // `ui_protocol.rs::process_chat_message_streaming`).
         let mut tools = tools;
         Self::refresh_mofa_make_dispatcher_in_place(&mut tools);
-        let tools = Arc::new(tools);
-        crate::plugins::PluginLoader::wire_mofa_make_registry_back_ref(&tools);
-
-        Self {
-            id,
-            llm,
-            tools,
-            memory,
-            embedder: None,
-            recall: None,
-            conversation_episode_saved: std::sync::atomic::AtomicBool::new(false),
-            system_prompt: RwLock::new(prompt_segments::PromptSegments::from_base(system_prompt)),
-            segment_providers: RwLock::new(Vec::new()),
-            config: AgentConfig::default(),
-            reporter: RwLock::new(Arc::new(SilentReporter)),
-            hooks: None,
-            hook_context: std::sync::Mutex::new(None),
-            harness_event_sink: None,
-            shutdown: Arc::new(AtomicBool::new(false)),
-            turn_cancel: tokio_util::sync::CancellationToken::new(),
-            loop_detected_recently: Arc::new(AtomicBool::new(false)),
-            session_limits: None,
-            session_usage: std::sync::Mutex::new(SessionUsage::default()),
-            realtime: None,
-            compaction_runner: None,
-            compaction_workspace: None,
-            persistent_retry_state: None,
-            agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),
-            file_state_cache: None,
-            execution_lifetime_guard: None,
-            profile: None,
-            tiered_compaction: None,
-            append_only_audit: Default::default(),
-            subagent_output_router: None,
-            subagent_summary_generator: None,
-            cost_accountant: None,
-            session_usage_base: None,
-            parent_session_key: None,
-            prompt_cache_epoch_id: None,
-            convergence_intervals: None,
-            spawn_depth: 0,
-            sandbox_config: None,
-            prompt_context_manager: None,
-            session_scope: None,
-            goal_id: None,
-            task_id: None,
-            originator_session: None,
-            build_cache_slot: None,
-            build_cache_usage: None,
-            verifier_config: None,
-            voice_failure_sink: None,
-            snapshot_manager: None,
-            steer_buffer: None,
-            task_history: None,
-            steer_drained_callback: None,
-        }
+        Self::new_shared(id, llm, Arc::new(tools), memory)
     }
 
     /// Create a new agent sharing pre-existing Arc-wrapped resources.
@@ -766,21 +737,16 @@ impl Agent {
             shutdown: Arc::new(AtomicBool::new(false)),
             turn_cancel: tokio_util::sync::CancellationToken::new(),
             loop_detected_recently: Arc::new(AtomicBool::new(false)),
-            session_limits: None,
-            session_usage: std::sync::Mutex::new(SessionUsage::default()),
-            realtime: None,
             compaction_runner: None,
             compaction_workspace: None,
+            interactive_failure_budget: false,
             persistent_retry_state: None,
             agent_definitions: Arc::new(crate::agents::AgentDefinitions::new()),
             file_state_cache: None,
             execution_lifetime_guard: None,
             profile: None,
-            tiered_compaction: None,
-            append_only_audit: Default::default(),
             subagent_output_router: None,
             subagent_summary_generator: None,
-            cost_accountant: None,
             session_usage_base: None,
             parent_session_key: None,
             prompt_cache_epoch_id: None,
@@ -974,11 +940,6 @@ impl Agent {
         self
     }
 
-    /// The per-turn cancellation token (never-cancelled by default).
-    pub fn turn_cancel_token(&self) -> tokio_util::sync::CancellationToken {
-        self.turn_cancel.clone()
-    }
-
     /// Cancellation handle for embedders using the canonical session agent.
     pub fn shutdown_signal(&self) -> Arc<AtomicBool> {
         self.shutdown.clone()
@@ -1103,23 +1064,6 @@ impl Agent {
         self.subagent_summary_generator.as_ref()
     }
 
-    /// Wire a shared [`crate::cost_ledger::CostAccountant`] onto the
-    /// agent so background sub-agents (pipeline workers, spawn
-    /// children) inherit the same accountant via `TOOL_CTX` and commit
-    /// per-node spend to the same ledger. M8 parity (W1.A4).
-    pub fn with_cost_accountant(
-        mut self,
-        accountant: Arc<crate::cost_ledger::CostAccountant>,
-    ) -> Self {
-        self.cost_accountant = Some(accountant);
-        self
-    }
-
-    /// Access the configured cost accountant, if any.
-    pub fn cost_accountant(&self) -> Option<&Arc<crate::cost_ledger::CostAccountant>> {
-        self.cost_accountant.as_ref()
-    }
-
     /// Share a session-cumulative usage base with this agent. The owner
     /// (session actor) seeds it from the usage ledger and folds completed
     /// runs; the agent only reads it when emitting cost updates, so the
@@ -1238,14 +1182,9 @@ impl Agent {
     /// `ToolContext.spawn_depth`. The spawn tool consults this when
     /// deciding whether the next nested spawn should be allowed; values
     /// at or above [`crate::tools::spawn::MAX_SPAWN_DEPTH`] are refused.
-    pub fn with_spawn_depth(mut self, depth: u8) -> Self {
+    pub(crate) fn with_spawn_depth(mut self, depth: u8) -> Self {
         self.spawn_depth = depth;
         self
-    }
-
-    /// Access the agent's recorded spawn nesting depth.
-    pub fn spawn_depth(&self) -> u8 {
-        self.spawn_depth
     }
 
     /// Set the embedding provider for hybrid memory search.
@@ -1254,11 +1193,21 @@ impl Agent {
         self
     }
 
+    /// Returns the attached embedding provider, if any.
+    pub fn embedder(&self) -> Option<&Arc<dyn EmbeddingProvider>> {
+        self.embedder.as_ref()
+    }
+
     /// Attach the Recall/Knowledge index so saved episodes are mirrored
     /// into it (and memory prompt segments can rank bank pages).
     pub fn with_recall(mut self, recall: Arc<octos_memory::RecallStore>) -> Self {
         self.recall = Some(recall);
         self
+    }
+
+    /// Returns the attached Recall/Knowledge index, if any.
+    pub fn recall(&self) -> Option<&Arc<octos_memory::RecallStore>> {
+        self.recall.as_ref()
     }
 
     /// Set lifecycle hooks executor.
@@ -1289,7 +1238,7 @@ impl Agent {
     }
 
     /// Set the local harness event sink path for child tools.
-    pub fn with_harness_event_sink(mut self, sink_path: impl Into<String>) -> Self {
+    pub(crate) fn with_harness_event_sink(mut self, sink_path: impl Into<String>) -> Self {
         self.harness_event_sink = Some(sink_path.into());
         self
     }
@@ -1312,27 +1261,6 @@ impl Agent {
         self.snapshot_manager.clone()
     }
 
-    /// Set per-session runtime limits for tool execution.
-    pub fn with_session_limits(mut self, limits: SessionLimits) -> Self {
-        self.session_limits = Some(limits);
-        self.session_usage = std::sync::Mutex::new(SessionUsage::default());
-        self
-    }
-
-    /// Attach a realtime controller so each loop iteration beats the
-    /// heartbeat, checks for stalls, and (if configured) injects a bounded
-    /// sensor summary into the system prompt.
-    pub fn with_realtime(mut self, controller: Arc<RealtimeController>) -> Self {
-        self.realtime = Some(controller);
-        self
-    }
-
-    /// Returns the attached realtime controller, if any. Tools and tests
-    /// reach through this to inspect heartbeat state.
-    pub fn realtime_controller(&self) -> Option<Arc<RealtimeController>> {
-        self.realtime.clone()
-    }
-
     /// Wire the declarative compaction runner (harness M6.3). Optional — when
     /// absent, the loop falls back to the legacy extractive trim path.
     pub fn with_compaction_runner(
@@ -1353,14 +1281,10 @@ impl Agent {
         self
     }
 
-    /// Access the attached compaction runner, if any.
-    pub fn compaction_runner(&self) -> Option<Arc<crate::compaction::CompactionRunner>> {
-        self.compaction_runner.clone()
-    }
-
-    /// Access the attached workspace policy used for compaction gating.
-    pub fn compaction_workspace(&self) -> Option<&crate::workspace_policy::WorkspacePolicy> {
-        self.compaction_workspace.as_ref()
+    /// Limit repeated tool failures on interactive turns that need a prompt user decision.
+    pub fn with_interactive_failure_budget(mut self, enabled: bool) -> Self {
+        self.interactive_failure_budget = enabled;
+        self
     }
 
     /// Attach a cross-turn persistent [`LoopRetryState`]. When set, the
@@ -1391,76 +1315,6 @@ impl Agent {
         &self,
     ) -> Option<Arc<std::sync::Mutex<crate::agent::loop_state::LoopRetryState>>> {
         self.persistent_retry_state.clone()
-    }
-
-    /// Wire the M8.5 three-tier compaction runner. Tier 1 runs at the top
-    /// of every loop iteration; tier 2 decorates outgoing Anthropic
-    /// requests; tier 3 is the existing declarative runner wrapped behind a
-    /// [`crate::compaction_tiered::FullCompactor`].
-    pub fn with_tiered_compaction(
-        mut self,
-        runner: Arc<crate::compaction_tiered::TieredCompactionRunner>,
-    ) -> Self {
-        self.tiered_compaction = Some(runner);
-        self
-    }
-
-    /// Access the attached three-tier compaction runner, if any.
-    pub fn tiered_compaction(
-        &self,
-    ) -> Option<Arc<crate::compaction_tiered::TieredCompactionRunner>> {
-        self.tiered_compaction.clone()
-    }
-
-    /// Beat the heartbeat once (if a realtime controller is attached) and
-    /// return `Err(AgentError::HeartbeatStalled)` when the controller reports
-    /// a stall. Callers invoke this at the top of each loop iteration so that
-    /// a hung LLM or I/O call can surface a typed error instead of silently
-    /// freezing the robot.
-    pub(super) fn beat_heartbeat(&self, iteration: u32) -> eyre::Result<()> {
-        use realtime::{AgentError, HeartbeatState};
-
-        let Some(controller) = self.realtime.as_ref() else {
-            return Ok(());
-        };
-        if !controller.config().enabled {
-            return Ok(());
-        }
-        match controller.beat_and_check() {
-            HeartbeatState::Alive => Ok(()),
-            HeartbeatState::Stalled => {
-                let timeout_ms = controller.config().heartbeat_timeout_ms;
-                tracing::warn!(
-                    iteration,
-                    timeout_ms,
-                    "realtime heartbeat stalled, aborting iteration"
-                );
-                Err(eyre::Report::new(AgentError::HeartbeatStalled {
-                    iteration,
-                    timeout_ms,
-                }))
-            }
-        }
-    }
-
-    /// Render the sensor context summary (bounded by the configured token
-    /// budget) for the current system prompt, if the realtime controller is
-    /// enabled and has an injector. Returns `None` when realtime is off, the
-    /// injector has no data, or the source is empty.
-    pub(super) fn realtime_sensor_summary(&self) -> Option<String> {
-        let controller = self.realtime.as_ref()?;
-        if !controller.config().enabled {
-            return None;
-        }
-        controller.sensor_summary()
-    }
-
-    /// Update the session ID in the hook context (call before each message).
-    pub fn set_session_id(&self, session_id: &str) {
-        let mut guard = self.hook_context.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut ctx) = *guard {
-            ctx.session_id = Some(session_id.to_string());
-        }
     }
 
     /// Get a snapshot of the current hook context.
@@ -1558,20 +1412,6 @@ impl Agent {
         }
     }
 
-    /// Update the system prompt at runtime (hot-reload).
-    ///
-    /// Full replace: drops any named segments (re-set them afterwards if
-    /// still wanted).
-    pub fn set_system_prompt(&self, prompt: String) {
-        self.system_prompt
-            .write()
-            .unwrap_or_else(|e| {
-                tracing::warn!("system prompt lock was poisoned, recovering");
-                e.into_inner()
-            })
-            .replace_all(prompt);
-    }
-
     /// The LLM model ID in use.
     pub fn model_id(&self) -> &str {
         self.llm.model_id()
@@ -1641,6 +1481,9 @@ impl Agent {
     /// the request.
     ///
     pub fn with_workspace_root(mut self, cwd: PathBuf) -> Self {
+        if self.tools.workspace_root() == Some(cwd.as_path()) {
+            return self;
+        }
         if let Some(tools) = Arc::get_mut(&mut self.tools) {
             tools.set_workspace_root(cwd);
         } else {
@@ -1653,6 +1496,11 @@ impl Agent {
             self.tools = Arc::new(copy);
         }
         self
+    }
+
+    /// Returns the workspace root anchored on the agent's tool registry, if any.
+    pub fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.tools.workspace_root()
     }
 
     /// Get a snapshot of the current system prompt.
@@ -1688,7 +1536,7 @@ impl Agent {
 
     /// Whether the loop-detector warning has fired since the last reset.
     /// Exposed for tests so they can verify single-fire-per-burst semantics.
-    pub fn is_loop_detected_recently(&self) -> bool {
+    pub(crate) fn is_loop_detected_recently(&self) -> bool {
         self.loop_detected_recently.load(Ordering::Acquire)
     }
 
@@ -1702,5 +1550,14 @@ impl Agent {
     /// Mark the loop-detector warning as having just fired.
     pub(super) fn mark_loop_detected_recently(&self) {
         self.loop_detected_recently.store(true, Ordering::Release);
+    }
+}
+
+/// A tool-result message answering `tool_call_id`.
+pub(crate) fn tool_message(tool_call_id: String, content: impl Into<String>) -> Message {
+    Message {
+        role: octos_core::MessageRole::Tool,
+        tool_call_id: Some(tool_call_id),
+        ..Message::system(content)
     }
 }

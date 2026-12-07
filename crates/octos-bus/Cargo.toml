@@ -11,21 +11,17 @@ default = []
 api = ["axum"]
 telegram = ["teloxide"]
 discord = ["serenity"]
-dingtalk = ["axum"]
-slack = ["tokio-tungstenite"]
-whatsapp = ["tokio-tungstenite"]
 feishu = ["tokio-tungstenite", "axum", "rustls", "rustls-native-certs"]
-line = ["axum"]
-twilio = ["axum"]
 wecom = ["axum"]
 matrix = ["axum"]
 wecom-bot = ["tokio-tungstenite", "rustls", "rustls-native-certs"]
-qq-bot = ["tokio-tungstenite", "rustls", "rustls-native-certs"]
-wechat = ["tokio-tungstenite"]
 email = ["async-imap", "tokio-rustls", "rustls", "webpki-roots", "lettre", "mailparse"]
 
 [dependencies]
+dunce = "1"
 octos-core = { workspace = true }
+octos-ui-protocol = { workspace = true }
+octos-runtime-support = { workspace = true }
 tokio = { workspace = true }
 lru = { workspace = true }
 async-trait = { workspace = true }
@@ -46,7 +42,6 @@ cap-primitives = "4.0.3"
 # safe syscall wrapper, no unsafe code.
 rustix = { workspace = true, features = ["process"] }
 reqwest = { workspace = true }
-serde_norway = { workspace = true }
 subtle = { workspace = true }
 sha2 = { workspace = true }
 aes = { workspace = true }
@@ -70,12 +65,3 @@ mailparse = { workspace = true, optional = true }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-octos-core = { workspace = true, features = ["test-tracing"] }
-axum = { workspace = true }
-tokio-test = { workspace = true }
-tempfile = { workspace = true }
-tower = { workspace = true }
-proptest = { workspace = true }
-tracing-subscriber = { workspace = true }

@@ -134,10 +134,11 @@ pub(crate) fn apply(ctx: &Context, spec: &mut Spec) -> Result<Vec<Value>> {
             source_canvas.iter().all(|n| n.is_finite() && *n > 0.),
             "invalid OCR canvas"
         );
-        let scale = canvas[0] / source_canvas[0];
+        let scale_x = canvas[0] / source_canvas[0];
+        let scale_y = canvas[1] / source_canvas[1];
         ensure!(
-            (source_canvas[1] * scale - canvas[1]).abs() <= 0.5,
-            "OCR canvas aspect ratio differs from slide"
+            (scale_x / scale_y - 1.).abs() <= 0.02,
+            "OCR canvas aspect ratio differs from slide by more than 2%"
         );
         let lines = o["lines"].as_array().context("missing source OCR lines")?;
         ensure!(lines.len() <= 10000, "excessive OCR lines");
@@ -164,8 +165,8 @@ pub(crate) fn apply(ctx: &Context, spec: &mut Spec) -> Result<Vec<Value>> {
             let Some(mut a) = anchor(line, source_canvas) else {
                 continue;
             };
-            a.center = a.center.map(|coordinate| coordinate * scale);
-            a.lift *= scale;
+            a.center = [a.center[0] * scale_x, a.center[1] * scale_y];
+            a.lift *= scale_y;
             let mut trial = t.clone();
             if let Some(angle) = a.angle.and_then(|axis| aligned_rotation(axis, t.rotation)) {
                 trial.rotation = angle;

@@ -162,14 +162,22 @@ impl LoopTurnState {
             self.priced_usage = true;
         }
         if let Some(tracker) = tracker {
-            tracker.input_tokens.store(
-                self.total_usage.input_tokens,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            tracker.output_tokens.store(
-                self.total_usage.output_tokens,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            let relaxed = std::sync::atomic::Ordering::Relaxed;
+            tracker
+                .input_tokens
+                .store(self.total_usage.input_tokens, relaxed);
+            tracker
+                .output_tokens
+                .store(self.total_usage.output_tokens, relaxed);
+            tracker
+                .reasoning_tokens
+                .store(self.total_usage.reasoning_tokens, relaxed);
+            tracker
+                .cache_read_tokens
+                .store(self.total_usage.cache_read_tokens, relaxed);
+            tracker
+                .cache_write_tokens
+                .store(self.total_usage.cache_write_tokens, relaxed);
         }
     }
 

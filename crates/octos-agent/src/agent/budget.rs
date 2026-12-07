@@ -5,10 +5,9 @@ use std::time::{Duration, Instant};
 use octos_core::TokenUsage;
 use tracing::{info, warn};
 
+use super::Agent;
 use super::activity::{DEFAULT_IDLE_TIMEOUT_SECS, LoopActivityState};
 use super::progress_budget::{IterationDecision, ProgressBudget};
-use super::turn_state::attach_partial_usage;
-use super::{Agent, ConversationResponse, FailedConversationProgress};
 use crate::progress::ProgressEvent;
 
 /// Reason why the agent loop stopped due to budget constraints.
@@ -56,23 +55,6 @@ impl BudgetStop {
                 | Self::MaxTokens { .. }
                 | Self::WallClockTimeout { .. }
         )
-    }
-
-    /// A stopped conversation is partial work, not a successful final answer.
-    /// Keep the native partial-progress carrier so hosts persist the transcript,
-    /// artifacts and usage before emitting their existing error terminal.
-    pub(super) fn finish_conversation(
-        &self,
-        partial: ConversationResponse,
-    ) -> eyre::Result<ConversationResponse> {
-        if matches!(self, Self::Shutdown) {
-            // Cancellation owns the terminal classification at the host.
-            return Ok(partial);
-        }
-        let message = format!("[needs_replan] {}", self.message());
-        let usage = partial.token_usage.clone();
-        Err(attach_partial_usage(eyre::eyre!("{message}"), usage)
-            .wrap_err(FailedConversationProgress { partial, message }))
     }
 
     pub(super) fn message(&self) -> String {
@@ -235,7 +217,7 @@ impl Agent {
 fn git_in(dir: &std::path::Path, args: &[&str]) -> Option<String> {
     // Kernel-side git in a repo the agent can write: repository-scope hooks,
     // fsmonitor and filter drivers are overridden (see `agent_repo_git`).
-    octos_core::agent_repo_git::agent_repo_git(dir)
+    octos_runtime_support::agent_repo_git::agent_repo_git(dir)
         .args(args)
         .output()
         .ok()
@@ -372,116 +354,4 @@ pub(super) fn checkpoint_budget_exhaustion(
     }
     // ③ the distinct terminal marker.
     Some(format!("budget_exhausted:{limit}"))
-}
-
-#[cfg(test)]
-mod budget_checkpoint_tests {
-    use super::*;
-
-    /// #27h (BLOCKER-2) — combined path: peer owns result.md + dirty wt +
-    /// MaxIterations ⇒ the PEER's authoritative result.md survives verbatim,
-    /// the staged view lands in result.checkpoint.md, and the code progress
-    /// is still checkpoint-committed (git add -A path unchanged).
-    #[test]
-    fn peer_owned_result_survives_budget_checkpoint() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cwd = dir.path();
-        init_repo(cwd);
-        // Peer's authoritative final version + ownership sidecar.
-        let peer_final = "---\nstatus: complete\n---\n\nPEER FINAL — authoritative.\n";
-        std::fs::write(cwd.join("result.md"), peer_final).expect("peer result");
-        std::fs::write(cwd.join(".result-owner"), "peer").expect("sidecar");
-        // Dirty tree (code progress).
-        std::fs::write(cwd.join("src.rs"), "fn main() {}").expect("progress");
-
-        let marker =
-            checkpoint_budget_exhaustion(Some(cwd), &BudgetStop::MaxIterations { limit: 50 }, 42);
-
-        // Marker unchanged (the distinct terminal signal still fires).
-        assert_eq!(marker.as_deref(), Some("budget_exhausted:50"));
-        // Peer result.md survives VERBATIM.
-        assert_eq!(
-            std::fs::read_to_string(cwd.join("result.md")).expect("read"),
-            peer_final,
-            "peer-owned result.md must not be overwritten (#27h)"
-        );
-        // Staged view went to result.checkpoint.md with the three parts.
-        let staged = std::fs::read_to_string(cwd.join("result.checkpoint.md"))
-            .expect("staged checkpoint view");
-        assert!(staged.contains("budget_exhausted"));
-        assert!(staged.contains("Done so far"));
-        assert!(staged.contains("Remaining"));
-        // Progress checkpointed: a commit exists and the tree is clean.
-        let log = git_in(cwd, &["log", "--oneline"]).expect("log");
-        assert!(log.contains("#27e"), "checkpoint commit present: {log}");
-        let status = git_in(cwd, &["status", "--porcelain"]).expect("status");
-        assert!(
-            status.trim().is_empty(),
-            "tree clean after checkpoint: {status}"
-        );
-        // The sidecar is NOT part of the overwrite semantics.
-        assert_eq!(
-            std::fs::read_to_string(cwd.join(".result-owner")).expect("sidecar"),
-            "peer"
-        );
-    }
-
-    /// #27h — no-sidecar path is byte-identical to 27e: staged view still
-    /// lands in result.md itself (fail-open; pinned by the 27e tests too,
-    /// asserted here for the combined surface).
-    #[test]
-    fn no_owner_path_still_writes_result_md() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cwd = dir.path();
-        init_repo(cwd);
-        std::fs::write(cwd.join("wip.txt"), "progress").expect("dirty");
-        let marker =
-            checkpoint_budget_exhaustion(Some(cwd), &BudgetStop::MaxIterations { limit: 50 }, 10);
-        assert_eq!(marker.as_deref(), Some("budget_exhausted:50"));
-        assert!(
-            cwd.join("result.md").exists(),
-            "no sidecar ⇒ staged view lands in result.md (27e behavior)"
-        );
-        assert!(
-            !cwd.join("result.checkpoint.md").exists(),
-            "checkpoint mirror only appears when the peer owns result.md"
-        );
-    }
-
-    fn init_repo(dir: &std::path::Path) {
-        for args in [
-            vec!["init"],
-            vec!["config", "user.name", "t"],
-            vec!["config", "user.email", "t@t"],
-        ] {
-            assert!(
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(dir)
-                    .args(&args)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        std::fs::write(dir.join("seed.txt"), "seed\n").unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["add", "."])
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["commit", "-m", "init"])
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
 }

@@ -25,11 +25,9 @@ a smaller positive request remains smaller. Invalid values fail dispatch before
 a worker is registered. Restart/reconstruct the tools to change the process
 setting; it is not a live environment toggle.
 
-Embedders may instead call `SpawnTool::with_host_max_iterations(0)` (or a positive
-ceiling). This explicit builder setting overrides the construction-time process
-setting. `with_agent_config` continues to carry token budgets, timeouts and the
-other worker configuration; it does not silently turn a parent's default
-iteration count into a child policy.
+`with_agent_config` carries token budgets, timeouts and the other worker
+configuration; it does not silently turn a parent's default iteration count into
+a child policy.
 
 These controls apply to Octos's native worker loop. An external `agent_mcp`
 backend owns its own execution limits; path references can be forwarded to it,

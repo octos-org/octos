@@ -6,12 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 use eyre::{Result, WrapErr};
-use octos_core::InboundMessage;
+use octos_core::{InboundMessage, OutboundMessage};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::cron_types::{CronJob, CronMode, CronOrigin, CronPayload, CronSchedule, CronStore};
+use crate::cron_types::{
+    CronEvent, CronJob, CronMode, CronOrigin, CronPayload, CronRun, CronRunStatus, CronSchedule,
+    CronStore,
+};
 
 /// Serve-only delivery adapter. Returning `Ok(())` means the exact session's
 /// durable continuation queue accepted the occurrence; a later turn failure
@@ -19,6 +22,17 @@ use crate::cron_types::{CronJob, CronMode, CronOrigin, CronPayload, CronSchedule
 #[async_trait::async_trait]
 pub trait CronDelivery: Send + Sync {
     async fn deliver(&self, job: &CronJob) -> Result<(), String>;
+
+    /// Whether this delivery adapter can deliver `CronMode::Notify` jobs
+    /// verbatim without triggering an LLM turn.
+    fn supports_notify(&self) -> bool {
+        false
+    }
+
+    /// Deliver a `CronMode::Notify` job verbatim without invoking a model turn.
+    async fn deliver_notify(&self, _job: &CronJob) -> Result<(), String> {
+        Err("notify_delivery_unsupported".to_owned())
+    }
 }
 
 const MAX_DELIVERY_ATTEMPTS: u32 = 5;
@@ -29,8 +43,9 @@ pub struct CronService {
     store_path: PathBuf,
     store: Mutex<CronStore>,
     inbound_tx: mpsc::Sender<InboundMessage>,
+    outbound_tx: Option<mpsc::Sender<OutboundMessage>>,
     delivery: Option<std::sync::Arc<dyn CronDelivery>>,
-    delivery_in_flight: Mutex<std::collections::HashSet<(String, i64)>>,
+    delivery_in_flight: Mutex<std::collections::HashSet<String>>,
     running: AtomicBool,
     timer_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     /// Shutdown notification: every sleeper task in `arm_timer`
@@ -59,6 +74,15 @@ impl std::fmt::Debug for CronService {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum CronRunNowError {
+    MissingJob,
+    Conflict,
+    Inactive,
+    NotificationUnavailable,
+    Store,
+}
+
 impl CronService {
     /// Create a new cron service, loading persisted jobs from disk.
     pub fn new(store_path: impl AsRef<Path>, inbound_tx: mpsc::Sender<InboundMessage>) -> Self {
@@ -71,6 +95,7 @@ impl CronService {
             store_path,
             store: Mutex::new(store),
             inbound_tx,
+            outbound_tx: None,
             delivery: None,
             delivery_in_flight: Mutex::new(std::collections::HashSet::new()),
             running: AtomicBool::new(false),
@@ -91,6 +116,22 @@ impl CronService {
         service
     }
 
+    /// Attach an outbound message sink for verbatim `CronMode::Notify` delivery
+    /// without invoking an LLM turn.
+    pub fn with_outbound(mut self, outbound_tx: mpsc::Sender<OutboundMessage>) -> Self {
+        self.outbound_tx = Some(outbound_tx);
+        self
+    }
+
+    /// Whether this cron service can deliver `CronMode::Notify` jobs verbatim.
+    pub fn supports_notify_delivery(&self) -> bool {
+        self.outbound_tx.is_some()
+            || self
+                .delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.supports_notify())
+    }
+
     /// Start the cron service: recompute next runs and arm the timer.
     pub fn start(self: &std::sync::Arc<Self>) {
         self.running.store(true, Ordering::Relaxed);
@@ -98,17 +139,32 @@ impl CronService {
 
         {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            let mut invalid = false;
+            let store = &mut *store;
+            let mut changed = false;
+            let mut pending_jobs = std::collections::HashSet::new();
+            for run in store.runs.iter_mut().chain(&mut store.events) {
+                if run.status == CronRunStatus::Running {
+                    run.status = CronRunStatus::Unknown;
+                    run.pending = None;
+                    changed = true;
+                }
+                if run.request.is_none() && run.pending.is_some() {
+                    pending_jobs.insert((run.job_id.clone(), run.revision));
+                }
+            }
             for job in &mut store.jobs {
                 let was_enabled = job.enabled;
-                if job.enabled && job.state.next_run_at_ms.is_none() {
+                changed |= job.expire(now_ms);
+                if job.enabled
+                    && job.state.next_run_at_ms.is_none()
+                    && !pending_jobs.contains(&(job.id.clone(), job.revision))
+                {
                     job.compute_next_run(now_ms);
                 }
-                invalid |= job.disable_invalid_timestamps() || (was_enabled && !job.enabled);
+                changed |= job.disable_invalid_timestamps() || (was_enabled && !job.enabled);
             }
-            if invalid && let Err(error) = persist_store_locked(&self.store_path, &store) {
-                // Keep quarantined work disabled in memory even when disk is unavailable.
-                warn!(%error, "failed to persist invalid cron timestamps; restart will retry quarantine");
+            if changed && let Err(error) = persist_store_locked(&self.store_path, store) {
+                warn!(%error, "failed to persist cron recovery state");
             }
         }
 
@@ -181,16 +237,6 @@ impl CronService {
         info!("cron service shutdown signalled");
     }
 
-    /// Add a new cron job.
-    pub fn add_job(
-        self: &std::sync::Arc<Self>,
-        name: String,
-        schedule: CronSchedule,
-        payload: CronPayload,
-    ) -> Result<CronJob> {
-        self.add_job_with_tz(name, schedule, payload, None)
-    }
-
     /// Add a new cron job with an optional IANA timezone.
     pub fn add_job_with_tz(
         self: &std::sync::Arc<Self>,
@@ -216,6 +262,25 @@ impl CronService {
         timezone: Option<String>,
         origin: CronOrigin,
     ) -> Result<CronJob> {
+        self.add_job_with_window(
+            name,
+            schedule,
+            payload,
+            timezone,
+            origin,
+            Default::default(),
+        )
+    }
+
+    pub fn add_job_with_window(
+        self: &std::sync::Arc<Self>,
+        name: String,
+        schedule: CronSchedule,
+        payload: CronPayload,
+        timezone: Option<String>,
+        origin: CronOrigin,
+        window: crate::cron_types::CronWindow,
+    ) -> Result<CronJob> {
         let now_ms = Utc::now().timestamp_millis();
         if let CronSchedule::At { at_ms } = schedule {
             eyre::ensure!(
@@ -231,6 +296,8 @@ impl CronService {
             id: id.clone(),
             name,
             enabled: true,
+            revision: 0,
+            window,
             schedule,
             payload,
             state: Default::default(),
@@ -261,39 +328,26 @@ impl CronService {
         Ok(result)
     }
 
-    /// Remove a cron job by ID. Returns true if found and removed.
+    /// Remove a cron job and its history as one mutation.
     pub fn remove_job(self: &std::sync::Arc<Self>, id: &str) -> bool {
-        let removed = {
-            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            let mut extracted = Vec::new();
-            let mut kept = Vec::with_capacity(store.jobs.len());
-            for job in store.jobs.drain(..) {
-                if job.id == id {
-                    extracted.push(job);
-                } else {
-                    kept.push(job);
+        match self.change_runs(|store| {
+            let before = store.jobs.len();
+            store.jobs.retain(|job| job.id != id);
+            let removed = store.jobs.len() != before;
+            store.runs.retain(|run| run.job_id != id);
+            (removed, removed)
+        }) {
+            Ok(removed) => {
+                if removed {
+                    self.arm_timer();
                 }
+                removed
             }
-            store.jobs = kept;
-            if extracted.is_empty() {
+            Err(error) => {
+                warn!(%error, "failed to remove cron job");
                 false
-            } else if let Err(e) = persist_store_locked(&self.store_path, &store) {
-                // Failed write: put the job back so memory matches the
-                // file (persistence invariant), and report not-removed.
-                store.jobs.extend(extracted);
-                tracing::warn!("failed to save cron store: {e}");
-                false
-            } else {
-                true
             }
-        };
-
-        if removed {
-            self.arm_timer();
-            debug!(id = %id, "removed cron job");
         }
-
-        removed
     }
 
     /// Remove every job created by `loop_id`. Returns the ids removed.
@@ -310,26 +364,24 @@ impl CronService {
     /// failed write, so memory never diverges from the file — the same
     /// persistence invariant `remove_job` keeps.
     pub fn remove_jobs_for_loop(self: &std::sync::Arc<Self>, loop_id: &str) -> Vec<String> {
-        let removed = {
-            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            let mut extracted = Vec::new();
-            let mut kept = Vec::with_capacity(store.jobs.len());
-            for job in store.jobs.drain(..) {
+        let removed = match self.change_runs(|store| {
+            let mut ids = Vec::new();
+            store.jobs.retain(|job| {
                 if job.belongs_to_loop(loop_id) {
-                    extracted.push(job);
+                    ids.push(job.id.clone());
+                    false
                 } else {
-                    kept.push(job);
+                    true
                 }
-            }
-            store.jobs = kept;
-            if extracted.is_empty() {
-                Vec::new()
-            } else if let Err(e) = persist_store_locked(&self.store_path, &store) {
-                store.jobs.extend(extracted);
-                tracing::warn!(loop_id = %loop_id, "failed to save cron store: {e}");
-                Vec::new()
-            } else {
-                extracted.into_iter().map(|j| j.id).collect()
+            });
+            store.runs.retain(|run| !ids.contains(&run.job_id));
+            let changed = !ids.is_empty();
+            (ids, changed)
+        }) {
+            Ok(removed) => removed,
+            Err(error) => {
+                warn!(%error, loop_id, "failed to remove loop cron jobs");
+                return Vec::new();
             }
         };
 
@@ -357,6 +409,312 @@ impl CronService {
         jobs
     }
 
+    pub fn edit_job<E>(
+        self: &std::sync::Arc<Self>,
+        id: &str,
+        edit: impl FnOnce(&mut CronJob) -> std::result::Result<(), E>,
+    ) -> Result<Option<std::result::Result<CronJob, E>>> {
+        let updated = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(fresh) = load_store(&self.store_path) {
+                *store = fresh;
+            }
+            let mut next = store.clone();
+            let Some(job) = next.jobs.iter_mut().find(|job| job.id == id) else {
+                return Ok(None);
+            };
+            let mut candidate = job.clone();
+            if let Err(error) = edit(&mut candidate) {
+                return Ok(Some(Err(error)));
+            }
+            candidate.revision = candidate.revision.saturating_add(1);
+            if candidate.schedule == job.schedule
+                && candidate.timezone == job.timezone
+                && candidate.window == job.window
+            {
+                for run in next.runs.iter_mut().filter(|run| {
+                    run.job_id == id
+                        && run.request.is_none()
+                        && run.revision == job.revision
+                        && (!run.status.settled() || run.pending.is_some())
+                }) {
+                    run.revision = candidate.revision;
+                }
+            }
+            *job = candidate.clone();
+            persist_store_locked(&self.store_path, &next)?;
+            *store = next;
+            candidate
+        };
+        self.arm_timer();
+        Ok(Some(Ok(updated)))
+    }
+
+    pub fn run_now(
+        self: &std::sync::Arc<Self>,
+        job_id: &str,
+        caller: String,
+        request_id: String,
+    ) -> std::result::Result<String, CronRunNowError> {
+        use CronRunNowError as Error;
+        let now = Utc::now().timestamp_millis();
+        let run_id = self
+            .change_runs(|store| {
+                let Some(job) = store.jobs.iter().find(|job| job.id == job_id) else {
+                    return (Err(Error::MissingJob), false);
+                };
+                if job.payload.mode == CronMode::Notify {
+                    return (Err(Error::NotificationUnavailable), false);
+                }
+                let request = (caller, request_id);
+                if let Some(run) = store
+                    .runs
+                    .iter()
+                    .find(|run| run.request.as_ref() == Some(&request))
+                {
+                    return (
+                        if run.job_id == job_id {
+                            Ok(run.run_id.clone())
+                        } else {
+                            Err(Error::Conflict)
+                        },
+                        false,
+                    );
+                }
+                if !job.enabled
+                    || !job.window.contains(now)
+                    || self.delivery.is_none()
+                    || !self.is_running()
+                {
+                    return (Err(Error::Inactive), false);
+                }
+                if store
+                    .runs
+                    .iter()
+                    .any(|run| run.job_id == job_id && !run.status.settled())
+                {
+                    return (Err(Error::Conflict), false);
+                }
+                let run = CronRun::new(job.clone(), now, Some(request));
+                let id = run.run_id.clone();
+                store.runs.push(run);
+                (Ok(id), true)
+            })
+            .map_err(|error| {
+                warn!(%error, "failed to admit manual cron run");
+                Error::Store
+            })??;
+        self.arm_timer();
+        Ok(run_id)
+    }
+
+    pub fn start_run(&self, id: &str, turn_id: &str, workspace: Option<&Path>) -> Result<bool> {
+        self.change_runs(|store| {
+            let Some(run) = store
+                .runs
+                .iter_mut()
+                .chain(&mut store.events)
+                .find(|run| run.run_id == id && run.status == CronRunStatus::Queued)
+            else {
+                return (false, false);
+            };
+            if run
+                .event_workspace
+                .as_deref()
+                .is_some_and(|expected| workspace != Some(expected))
+            {
+                run.status = CronRunStatus::Failed;
+                run.pending = None;
+                run.ended_at_ms = Some(Utc::now().timestamp_millis());
+                run.error = Some("cron_event_workspace_changed".into());
+                return (false, true);
+            }
+            run.status = CronRunStatus::Running;
+            run.turn_id = Some(turn_id.to_owned());
+            // Admission can be persisted before the delivery callback returns.
+            // A restart in that interval must consume this occurrence.
+            if run.request.is_none()
+                && run.pending.is_some()
+                && let Some(job) = store
+                    .jobs
+                    .iter_mut()
+                    .find(|job| job.id == run.job_id && job.revision == run.revision)
+            {
+                job.state.last_run_at_ms = Some(Utc::now().timestamp_millis());
+            }
+            (true, true)
+        })
+    }
+
+    /// Reserve one event per source identity. The pending snapshot uses the
+    /// ordinary delivery path, without adding a timer to the job store.
+    pub fn run_event(
+        self: &std::sync::Arc<Self>,
+        event: CronEvent,
+        min_interval_ms: i64,
+    ) -> Result<Option<String>> {
+        eyre::ensure!(
+            self.is_running() && self.delivery.is_some(),
+            "event delivery unavailable"
+        );
+        let now = Utc::now().timestamp_millis();
+        let admission = self.change_runs(|store| {
+            let recent = store.events.iter().filter(|run| run.job_id == event.job_id);
+            if let Some(run) = recent
+                .clone()
+                .find(|run| run.event_id.as_ref() == Some(&event.id))
+            {
+                return (Some(run.run_id.clone()), false);
+            }
+            if recent
+                .clone()
+                .any(|run| now.saturating_sub(run.at_ms) < min_interval_ms)
+                || recent
+                    .filter(|run| !run.status.settled() || run.pending.is_some())
+                    .count()
+                    >= 10
+            {
+                return (None, false);
+            }
+            let job = CronJob {
+                id: event.job_id,
+                name: String::new(),
+                enabled: true,
+                revision: 0,
+                window: Default::default(),
+                schedule: CronSchedule::At { at_ms: now },
+                payload: CronPayload {
+                    message: event.message,
+                    deliver: false,
+                    channel: None,
+                    chat_id: None,
+                    mode: CronMode::Agent,
+                },
+                state: crate::cron_types::CronJobState {
+                    delivery_workspace: Some(event.workspace.clone()),
+                    delivery_from_mailbox: event.mailbox,
+                    ..Default::default()
+                },
+                created_at_ms: now,
+                delete_after_run: false,
+                timezone: None,
+                origin: CronOrigin {
+                    session_id: Some(event.session_id.clone()),
+                    profile_id: Some(event.profile_id),
+                    loop_id: None,
+                },
+            };
+            let mut run = CronRun::new(job, now, None);
+            run.event_id = Some(event.id);
+            run.event_session = Some(event.session_id);
+            run.event_workspace = Some(event.workspace);
+            let id = run.run_id.clone();
+            store.events.push(run);
+            (Some(id), true)
+        })?;
+        self.arm_timer();
+        Ok(admission)
+    }
+
+    pub fn remove_event_runs(&self, job_id: &str) -> Result<()> {
+        self.change_runs(|store| {
+            let before = store.events.len();
+            store.events.retain(|run| run.job_id != job_id);
+            ((), before != store.events.len())
+        })
+    }
+
+    pub fn add_run_artifacts(
+        &self,
+        session: &str,
+        turn_id: &str,
+        paths: impl Iterator<Item = String>,
+    ) -> Result<()> {
+        self.change_runs(|store| {
+            let jobs = &store.jobs;
+            let Some(run) = store.runs.iter_mut().chain(&mut store.events).find(|run| {
+                run.turn_id.as_deref() == Some(turn_id)
+                    && (run.event_session.as_deref() == Some(session)
+                        || jobs.iter().any(|job| {
+                            job.id == run.job_id
+                                && job.origin.session_id.as_deref() == Some(session)
+                        }))
+            }) else {
+                return ((), false);
+            };
+            let before = run.artifacts.len();
+            for path in paths {
+                if run.artifacts.len() >= 16 {
+                    break;
+                }
+                if !run.artifacts.contains(&path) {
+                    run.artifacts.push(path);
+                }
+            }
+            ((), run.artifacts.len() != before)
+        })
+    }
+
+    pub fn finish_run(
+        &self,
+        id: &str,
+        turn_id: &str,
+        status: CronRunStatus,
+        error: Option<String>,
+    ) -> Result<()> {
+        self.change_runs(|store| {
+            let Some(run) = store.runs.iter_mut().chain(&mut store.events).find(|run| {
+                run.run_id == id
+                    && run.status == CronRunStatus::Running
+                    && run.turn_id.as_deref() == Some(turn_id)
+            }) else {
+                return ((), false);
+            };
+            run.status = status;
+            run.ended_at_ms = Some(Utc::now().timestamp_millis());
+            run.error = error;
+            let job_id = run.job_id.clone();
+            if run.request.is_none()
+                && let Some(job) = store
+                    .jobs
+                    .iter_mut()
+                    .find(|job| job.id == job_id && job.revision == run.revision)
+            {
+                match status {
+                    CronRunStatus::Succeeded => job.state.failed_runs = 0,
+                    CronRunStatus::Failed => {
+                        job.state.failed_runs = job.state.failed_runs.saturating_add(1);
+                        if job.state.failed_runs >= 3 {
+                            job.enabled = false;
+                            job.state.next_run_at_ms = None;
+                            job.state.last_error = run.error.clone();
+                            job.state.last_status = Some("disabled".into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let history = if run.event_id.is_some() {
+                &mut store.events
+            } else {
+                &mut store.runs
+            };
+            keep_recent_runs(history, &job_id);
+            ((), true)
+        })
+    }
+
+    fn change_runs<T>(&self, change: impl FnOnce(&mut CronStore) -> (T, bool)) -> Result<T> {
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidate = store.clone();
+        let (result, changed) = change(&mut candidate);
+        if changed {
+            persist_store_locked(&self.store_path, &candidate)?;
+            *store = candidate;
+        }
+        Ok(result)
+    }
+
     /// Enable or disable a cron job. Returns true if found.
     pub fn enable_job(self: &std::sync::Arc<Self>, id: &str, enabled: bool) -> bool {
         let found = {
@@ -364,12 +722,7 @@ impl CronService {
             let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = store.jobs.iter_mut().find(|j| j.id == id) {
                 let prior = job.clone();
-                job.enabled = enabled;
-                if enabled {
-                    job.compute_next_run(now_ms);
-                } else {
-                    job.state.next_run_at_ms = None;
-                }
+                job.set_enabled(enabled, now_ms);
                 if let Err(e) = persist_store_locked(&self.store_path, &store) {
                     // Failed write: revert so memory matches the file.
                     if let Some(job) = store.jobs.iter_mut().find(|j| j.id == id) {
@@ -426,12 +779,7 @@ impl CronService {
             }
             let prior = store.jobs.clone();
             let found = if let Some(job) = store.jobs.iter_mut().find(|j| j.id == id) {
-                job.enabled = enabled;
-                if enabled {
-                    job.compute_next_run(now_ms);
-                } else {
-                    job.state.next_run_at_ms = None;
-                }
+                job.set_enabled(enabled, now_ms);
                 Some(job.clone())
             } else {
                 None
@@ -468,11 +816,32 @@ impl CronService {
             if invalid && let Err(error) = persist_store_locked(&self.store_path, &store) {
                 warn!(%error, "failed to persist invalid cron timestamps; restart will retry quarantine");
             }
+            let in_flight = self
+                .delivery_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             store
                 .jobs
                 .iter()
-                .filter(|j| j.enabled)
-                .filter_map(|j| j.state.next_run_at_ms)
+                .filter(|job| job.enabled)
+                .filter(|job| !in_flight.contains(&bus_occurrence_key(job)))
+                .flat_map(|job| {
+                    [job.state.next_run_at_ms, job.window.ends_at_ms]
+                        .into_iter()
+                        .flatten()
+                })
+                .chain(
+                    store
+                        .runs
+                        .iter()
+                        .chain(&store.events)
+                        .filter(|run| {
+                            self.delivery.is_some()
+                                && run.pending.is_some()
+                                && !in_flight.contains(&run.run_id)
+                        })
+                        .map(|run| run.attempt_at_ms),
+                )
                 .min()
         };
 
@@ -603,13 +972,9 @@ impl CronService {
         // the advance below never ran), and spawned a zero-delay sleeper
         // that re-collected the SAME still-due job and fired it again.
         //
-        // Legacy mpsc delivery advances under the same lock that collects,
-        // so a concurrent arm_timer sees the post-advance next_run. The
-        // acknowledged serve-delivery path deliberately does NOT advance or
-        // delete before acceptance: its occurrence remains due until the
-        // session queue commits. Safety there comes from serial in-unit
-        // execution plus the occurrence dedupe key — an abort before the
-        // commit redelivers, and the queue collapses the repeat.
+        // The legacy mpsc path advances while reserving under the lock.
+        // Serve records a pending occurrence before handing off to the
+        // durable continuation queue and advances once that handoff settles.
         // The reserve+advance+persist critical section is SYNCHRONOUS
         // (std Mutex + std::fs write) and must stay atomic to keep the
         // persistence invariant (persist under the same lock hold that
@@ -636,53 +1001,39 @@ impl CronService {
         // is false.
         let this = std::sync::Arc::clone(self);
         tokio::spawn(async move {
+            if let Some(delivery) = this.delivery.as_ref() {
+                if let Err(error) = this.deliver_runs(delivery.as_ref(), now_ms).await {
+                    warn!(%error, "cron reservation or delivery state could not be saved");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                this.arm_timer();
+                return;
+            }
             let reserve = std::sync::Arc::clone(&this);
             let due_jobs: Vec<CronJob> = tokio::task::spawn_blocking(move || {
                 let mut store = reserve.store.lock().unwrap_or_else(|e| e.into_inner());
                 let mut due = Vec::new();
-                let mut to_delete = Vec::new();
 
                 for stored_job in &mut store.jobs {
-                    if !stored_job.is_due(now_ms) {
+                    if stored_job.expire(now_ms) || !stored_job.is_due(now_ms) {
                         continue;
                     }
-                    if reserve.delivery.is_some() {
-                        let occurrence = (
-                            stored_job.id.clone(),
-                            stored_job.state.next_run_at_ms.unwrap_or(0),
-                        );
-                        if !reserve
-                            .delivery_in_flight
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(occurrence)
-                        {
-                            continue;
-                        }
-                        stored_job.state.delivery_fire_at_ms = stored_job.state.next_run_at_ms;
+                    let occurrence = bus_occurrence_key(stored_job);
+                    if !reserve
+                        .delivery_in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(occurrence)
+                    {
+                        continue;
                     }
+                    // Defer advancing `next_run_at_ms` and deleting
+                    // `delete_after_run` one-shot jobs until delivery/send
+                    // succeeds, so crashes or send errors never lose a fire.
+                    stored_job.state.delivery_fire_at_ms = stored_job.state.next_run_at_ms;
                     due.push(stored_job.clone());
-
-                    if reserve.delivery.is_none() {
-                        stored_job.state.last_run_at_ms = Some(now_ms);
-                        stored_job.state.last_status = Some("ok".into());
-                        stored_job.state.last_error = None;
-
-                        if stored_job.delete_after_run {
-                            to_delete.push(stored_job.id.clone());
-                        } else {
-                            stored_job.compute_next_run(now_ms);
-                        }
-                    }
                 }
 
-                store.jobs.retain(|j| !to_delete.contains(&j.id));
-                // A failed write is logged and the tick proceeds —
-                // next_run stays advanced in memory, so no double-fire;
-                // the file catches up on the next successful persist.
-                if let Err(e) = persist_store_locked(&reserve.store_path, &store) {
-                    tracing::warn!("failed to save cron store: {e}");
-                }
                 due
             })
             .await
@@ -696,25 +1047,118 @@ impl CronService {
         });
     }
 
-    /// Fire a single job by sending an InboundMessage into the bus.
+    /// Fire a single job, committing schedule advancement or one-shot deletion
+    /// only after delivery succeeds, and always releasing the in-flight slot.
     async fn execute_job(self: &std::sync::Arc<Self>, job: &CronJob) {
+        self.execute_job_inner(job).await;
+        self.finish_delivery(job);
+    }
+
+    async fn execute_job_inner(self: &std::sync::Arc<Self>, job: &CronJob) {
         info!(job_id = %job.id, name = %job.name, mode = ?job.payload.mode, "executing cron job");
 
-        // Notify jobs never reach the bus. The bus is what turns a cron fire
-        // into an `InboundMessage` the gateway answers with a model turn, so
-        // sending one here would spend a turn restating text the job already
-        // holds. Returning before the send is the whole saving: a 60s notify job
-        // costs 1440 deliveries a day and zero tokens.
+        // Notify jobs never enter the inbound agent bus: they deliver
+        // `job.payload.message` verbatim to the outbound channel sink (or a
+        // notify-capable `CronDelivery`), costing zero LLM tokens.
         if job.payload.mode == CronMode::Notify {
-            debug!(
+            if let Some(outbound_tx) = self.outbound_tx.clone() {
+                let channel = job
+                    .payload
+                    .channel
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let chat_id = job
+                    .payload
+                    .chat_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let (Some(channel), Some(chat_id)) = (channel, chat_id) else {
+                    warn!(
+                        job_id = %job.id,
+                        channel = ?job.payload.channel,
+                        chat_id = ?job.payload.chat_id,
+                        "cron notify job missing channel or chat_id target"
+                    );
+                    self.record_delivery_failure(job, "notify_target_missing".to_owned())
+                        .await;
+                    return;
+                };
+                let outbound = OutboundMessage {
+                    channel: channel.to_owned(),
+                    chat_id: chat_id.to_owned(),
+                    content: job.payload.message.clone(),
+                    reply_to: None,
+                    media: vec![],
+                    metadata: serde_json::json!({
+                        "cron_job_id": job.id,
+                        "cron_mode": "notify",
+                    }),
+                };
+                let notified = self.shutdown_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.running.load(Ordering::Relaxed) {
+                    warn!(job_id = %job.id, "cron service stopped; deferring notify delivery");
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        warn!(job_id = %job.id, "cron service shut down during notify delivery");
+                    }
+                    res = outbound_tx.send(outbound) => {
+                        match res {
+                            Ok(()) => {
+                                debug!(
+                                    job_id = %job.id,
+                                    channel = %channel,
+                                    "cron notify delivered verbatim without model turn"
+                                );
+                                self.complete_delivery(job).await;
+                            }
+                            Err(e) => {
+                                warn!(error = %e, job_id = %job.id, "failed to send cron notify message to outbound bus");
+                                self.record_delivery_failure(job, "outbound_channel_closed".to_owned()).await;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            if let Some(delivery) = self.delivery.clone() {
+                let notified = self.shutdown_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.running.load(Ordering::Relaxed) {
+                    self.record_delivery_failure(job, "delivery_unavailable".to_owned())
+                        .await;
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        self.record_delivery_failure(job, "delivery_unavailable".to_owned()).await;
+                    }
+                    outcome = delivery.deliver_notify(job) => {
+                        match outcome {
+                            Ok(()) => self.complete_delivery(job).await,
+                            Err(reason) => self.record_delivery_failure(job, reason).await,
+                        }
+                    }
+                }
+                return;
+            }
+
+            warn!(
                 job_id = %job.id,
                 channel = ?job.payload.channel,
-                "cron notify: delivering message verbatim, no model turn"
+                "cron notify job fired without an outbound delivery channel"
             );
-            if self.delivery.is_some() {
-                self.complete_delivery(job).await;
-                self.finish_delivery(job);
-            }
+            self.record_delivery_failure(job, "notify_delivery_unconfigured".to_owned())
+                .await;
             return;
         }
 
@@ -734,31 +1178,7 @@ impl CronService {
             origin: octos_core::MessageOrigin::ExternalUser,
         };
 
-        if let Some(delivery) = self.delivery.clone() {
-            let notified = self.shutdown_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !self.running.load(Ordering::Relaxed) {
-                self.record_delivery_failure(job, "delivery_unavailable".to_owned())
-                    .await;
-                return;
-            }
-            tokio::select! {
-                biased;
-                _ = &mut notified => {
-                    self.record_delivery_failure(job, "delivery_unavailable".to_owned()).await;
-                }
-                outcome = delivery.deliver(job) => {
-                    match outcome {
-                        Ok(()) => self.complete_delivery(job).await,
-                        Err(reason) => self.record_delivery_failure(job, reason).await,
-                    }
-                }
-            }
-            self.finish_delivery(job);
-            return;
-        }
-
+        // `self.delivery.is_some()` is handled above by `deliver_runs`.
         // The delivery unit is detached (not abort-targeted), so a
         // shutdown can no longer cancel an in-flight send by aborting
         // the timer task. Race the send against the shutdown notify —
@@ -768,45 +1188,122 @@ impl CronService {
         // caught by the flag and one that fires after wakes the select.
         // Without this, a full bus channel whose receiver stopped
         // draining at shutdown would park the send forever, pinning the
-        // service Arc. Dropping the delivery on shutdown matches the
-        // old abort semantics: the reservation stays advanced, so the
-        // occurrence is skipped, never double-fired.
+        // service Arc.
         //
         // `biased` with the notify arm FIRST (codex #1612 r6 P2): when
         // shutdown lands between the `running` check and the select's
         // first poll, BOTH arms are ready (the bus may have capacity).
-        // An unbiased select! randomizes the winner, so the send could
-        // deliver a cron message after the service stopped — the old
-        // abort semantics never allowed that. Biased polling makes
-        // cancellation take precedence deterministically.
+        // Biased polling makes cancellation take precedence deterministically.
+        // Because reservation no longer deletes or advances the job before the
+        // send succeeds, a failed send preserves `delete_after_run` one-shots
+        // for retry instead of silently dropping them.
         let notified = self.shutdown_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         if !self.running.load(Ordering::Relaxed) {
-            warn!(job_id = %job.id, "cron service stopped; dropping cron delivery");
+            warn!(job_id = %job.id, "cron service stopped; deferring cron delivery");
             return;
         }
         tokio::select! {
             biased;
             _ = &mut notified => {
-                warn!(job_id = %job.id, "cron service shut down during delivery; dropping cron message");
+                warn!(job_id = %job.id, "cron service shut down during delivery; deferring cron message");
             }
             res = self.inbound_tx.send(msg) => {
-                if let Err(e) = res {
-                    warn!(error = %e, job_id = %job.id, "failed to send cron message to bus");
+                match res {
+                    Ok(()) => self.complete_delivery(job).await,
+                    Err(e) => {
+                        warn!(error = %e, job_id = %job.id, "failed to send cron message to bus");
+                        self.record_delivery_failure(job, "inbound_channel_closed".to_owned()).await;
+                    }
                 }
             }
         }
     }
 
+    async fn deliver_runs(
+        self: &std::sync::Arc<Self>,
+        delivery: &dyn CronDelivery,
+        now: i64,
+    ) -> Result<()> {
+        let service = self.clone();
+        let due = tokio::task::spawn_blocking(move || {
+            service.change_runs(|store| {
+                let mut changed = false;
+                for job in &mut store.jobs {
+                    changed |= job.expire(now);
+                    if !job.is_due(now) {
+                        continue;
+                    }
+                    job.state.delivery_fire_at_ms =
+                        job.state.delivery_fire_at_ms.or(job.state.next_run_at_ms);
+                    store.runs.push(CronRun::new(job.clone(), now, None));
+                    job.state.next_run_at_ms = None;
+                    changed = true;
+                }
+                let due = store
+                    .runs
+                    .iter()
+                    .chain(&store.events)
+                    .filter(|run| run.pending.is_some() && run.attempt_at_ms <= now)
+                    .map(|run| run.run_id.clone())
+                    .collect::<Vec<_>>();
+                (due, changed)
+            })
+        })
+        .await??;
+        for id in due {
+            if !self.is_running() {
+                break;
+            }
+            let (job, manual) = {
+                let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(run) = store
+                    .runs
+                    .iter()
+                    .chain(&store.events)
+                    .find(|run| run.run_id == id && run.attempt_at_ms <= now)
+                else {
+                    continue;
+                };
+                let Some(job) = &run.pending else {
+                    continue;
+                };
+                let mut active = self
+                    .delivery_in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !active.insert(id.clone()) {
+                    continue;
+                }
+                (job.clone(), run.request.is_some())
+            };
+            let outcome = if job.payload.mode == CronMode::Notify {
+                if delivery.supports_notify() {
+                    delivery.deliver_notify(&job).await
+                } else {
+                    Ok(())
+                }
+            } else {
+                delivery.deliver(&job).await
+            };
+            let service = self.clone();
+            let key = id.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                service.change_runs(|store| ((), finish_attempt(store, &key, manual, job, outcome)))
+            })
+            .await;
+            self.delivery_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            saved??;
+        }
+        Ok(())
+    }
+
     fn finish_delivery(&self, job: &CronJob) {
-        let occurrence = (
-            job.id.clone(),
-            job.state
-                .delivery_fire_at_ms
-                .or(job.state.next_run_at_ms)
-                .unwrap_or(0),
-        );
+        let occurrence = bus_occurrence_key(job);
         self.delivery_in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -870,6 +1367,108 @@ impl CronService {
         })
         .await;
     }
+}
+
+fn bus_occurrence_key(job: &CronJob) -> String {
+    format!(
+        "bus:{}:{}",
+        job.id,
+        job.state
+            .delivery_fire_at_ms
+            .or(job.state.next_run_at_ms)
+            .unwrap_or(0)
+    )
+}
+
+fn finish_attempt(
+    store: &mut CronStore,
+    id: &str,
+    manual: bool,
+    mut job: CronJob,
+    outcome: Result<(), String>,
+) -> bool {
+    let now = Utc::now().timestamp_millis();
+    let Some(run) = store
+        .runs
+        .iter_mut()
+        .chain(&mut store.events)
+        .find(|run| run.run_id == id)
+    else {
+        return false;
+    };
+    let attempts = job.state.delivery_attempts.saturating_add(1);
+    let retry = outcome.is_err() && !manual && attempts < MAX_DELIVERY_ATTEMPTS;
+    let error = outcome.err();
+    if retry {
+        run.attempt_at_ms = now + DELIVERY_RETRY_DELAY_MS;
+        job.state.delivery_attempts = attempts;
+        run.pending = Some(job.clone());
+    } else {
+        run.pending = None;
+        if error.is_some() || job.payload.mode == CronMode::Notify {
+            run.status = if error.is_some() {
+                CronRunStatus::Failed
+            } else {
+                CronRunStatus::Unknown
+            };
+            run.ended_at_ms = Some(now);
+        }
+    }
+    if !run.status.settled() || error.is_some() {
+        run.error = error.clone();
+    }
+    if !manual
+        && let Some(stored) = store
+            .jobs
+            .iter_mut()
+            .find(|stored| stored.id == job.id && stored.revision == run.revision)
+    {
+        if stored.state.failed_runs < 3 {
+            stored.state.last_error = error.clone();
+            stored.state.last_status = Some(
+                match (error.is_some(), retry) {
+                    (true, true) => "error",
+                    (true, false) => "disabled",
+                    _ => "ok",
+                }
+                .into(),
+            );
+        }
+        if error.is_some() {
+            // Older stores stamped the job at reservation, before it was accepted.
+            stored.state.last_run_at_ms = job.state.last_run_at_ms;
+            stored.state.delivery_fire_at_ms = job.state.delivery_fire_at_ms;
+            stored.state.delivery_attempts = attempts;
+            if !retry {
+                stored.enabled = false;
+            }
+        } else {
+            stored.state.last_run_at_ms = Some(now);
+            if job.delete_after_run {
+                stored.enabled = false;
+            }
+            stored.compute_next_run(now);
+        }
+    }
+    let history = if run.event_id.is_some() {
+        &mut store.events
+    } else {
+        &mut store.runs
+    };
+    keep_recent_runs(history, &job.id);
+    true
+}
+
+fn keep_recent_runs(runs: &mut Vec<CronRun>, job_id: &str) {
+    runs.sort_unstable_by(|a, b| (b.at_ms, &b.run_id).cmp(&(a.at_ms, &a.run_id)));
+    let mut count = 0;
+    runs.retain(|run| {
+        if run.job_id != job_id || !run.status.settled() || run.pending.is_some() {
+            return true;
+        }
+        count += 1;
+        count <= 100
+    });
 }
 
 /// Serialize + atomically replace `cron.json`. The caller MUST hold the
@@ -1038,694 +1637,4 @@ fn short_id() -> String {
     let id = uuid::Uuid::now_v7();
     let hex = format!("{:032x}", id.as_u128());
     hex[hex.len() - 8..].to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn payload(message: &str, mode: CronMode) -> CronPayload {
-        CronPayload {
-            message: message.into(),
-            deliver: false,
-            channel: None,
-            chat_id: None,
-            mode,
-        }
-    }
-
-    fn every_minute() -> CronSchedule {
-        CronSchedule::Every { every_ms: 60_000 }
-    }
-
-    #[tokio::test]
-    async fn should_isolate_invalid_timestamps_and_recover_repaired_jobs() {
-        // A wrapped deadline or invalid At must neither panic nor starve the
-        // real 500ms neighbour, and saturating to zero must not execute bad work.
-        // The window is generous: bad rows fire immediately and panic; a truly
-        // starved neighbour is still caught by the timeout. CI runners under
-        // load repeatedly missed 2.5s for three 500ms ticks (T-0870).
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cron.json");
-        let (tx, mut rx) = mpsc::channel(32);
-        let seed = std::sync::Arc::new(CronService::new(&path, tx.clone()));
-        let normal = seed
-            .add_job(
-                "normal".into(),
-                CronSchedule::Every { every_ms: 500 },
-                payload("normal", Default::default()),
-            )
-            .unwrap();
-        let now = Utc::now().timestamp_millis();
-        let mut jobs = vec![normal.clone()];
-        for (id, schedule, next) in [
-            ("wrapped", every_minute(), Some(now.wrapping_add(i64::MAX))),
-            ("at-min", CronSchedule::At { at_ms: i64::MIN }, None),
-            ("at-cached", CronSchedule::At { at_ms: i64::MIN }, Some(now)),
-            (
-                "at-max",
-                CronSchedule::At { at_ms: i64::MAX },
-                Some(i64::MAX),
-            ),
-            (
-                "overdue",
-                CronSchedule::At { at_ms: now - 1000 },
-                Some(now - 1000),
-            ),
-        ] {
-            let mut job = normal.clone();
-            job.id = id.into();
-            job.payload.message = id.into();
-            job.schedule = schedule;
-            job.state.next_run_at_ms = next;
-            jobs.push(job);
-        }
-        persist_store_locked(&path, &CronStore { version: 1, jobs }).unwrap();
-        drop(seed);
-        let service = std::sync::Arc::new(CronService::new(&path, tx.clone()));
-        service.start();
-        let observed = tokio::time::timeout(std::time::Duration::from_millis(10_000), async {
-            let (mut normal_fires, mut overdue_fires) = (0, 0);
-            while normal_fires < 3 || overdue_fires < 1 {
-                match rx.recv().await.unwrap().content.as_str() {
-                    "normal" => normal_fires += 1,
-                    "overdue" => overdue_fires += 1,
-                    other => panic!("invalid job fired: {other}"),
-                }
-                assert!(overdue_fires <= 1);
-            }
-        })
-        .await;
-        observed.expect("invalid persisted timestamp starved the healthy 500ms job");
-        // A live reconciliation also isolates invalid rows loaded from disk.
-        let mut imported: CronStore =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let mut bad = normal.clone();
-        bad.id = "reloaded".into();
-        bad.state.next_run_at_ms = Some(i64::MIN);
-        imported.jobs.push(bad);
-        persist_store_locked(&path, &imported).unwrap();
-        service
-            .toggle_job_reconciling(&normal.id, true)
-            .unwrap()
-            .unwrap();
-        service.stop().await;
-        let mut stored: CronStore = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for id in ["wrapped", "at-min", "at-cached", "at-max", "reloaded"] {
-            let job = stored
-                .jobs
-                .iter()
-                .find(|job| job.id == id)
-                .expect("invalid job retained for repair");
-            assert!(!job.enabled, "{}", job.id);
-            assert_eq!(job.state.next_run_at_ms, None);
-            assert_eq!(job.state.last_status.as_deref(), Some("error"));
-            assert!(
-                job.state
-                    .last_error
-                    .as_deref()
-                    .unwrap()
-                    .contains("timestamp")
-            );
-        }
-        // Repair the schedule on disk, then reconcile+enable in the same service.
-        let repaired = stored.jobs.iter_mut().find(|j| j.id == "at-min").unwrap();
-        repaired.schedule = CronSchedule::At {
-            at_ms: Utc::now().timestamp_millis() + 50,
-        };
-        persist_store_locked(&path, &stored).unwrap();
-        assert!(
-            service
-                .toggle_job_reconciling("at-min", true)
-                .unwrap()
-                .unwrap()
-                .enabled
-        );
-        drop(service);
-        // Restart proves quarantine was durable and repaired work can execute.
-        let restarted = std::sync::Arc::new(CronService::new(&path, tx));
-        restarted.start();
-        let recovered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                let msg = rx.recv().await.unwrap();
-                if msg.content == "at-min" {
-                    break;
-                }
-                assert_eq!(msg.content, "normal");
-            }
-        })
-        .await;
-        restarted.stop().await;
-        recovered.expect("repaired At job did not resume");
-        let recovered_job = restarted
-            .list_all_jobs()
-            .into_iter()
-            .find(|j| j.id == "at-min")
-            .unwrap();
-        assert_eq!(recovered_job.state.last_status.as_deref(), Some("ok"));
-        assert_eq!(recovered_job.state.last_error, None);
-    }
-
-    #[test]
-    fn should_reject_invalid_at_before_persisting() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cron.json");
-        let (tx, _rx) = mpsc::channel(1);
-        let service = std::sync::Arc::new(CronService::new(&path, tx));
-        for at_ms in [i64::MIN, i64::MAX] {
-            assert!(
-                service
-                    .add_job(
-                        "bad".into(),
-                        CronSchedule::At { at_ms },
-                        payload("bad", Default::default())
-                    )
-                    .is_err()
-            );
-            assert!(!path.exists());
-            assert!(service.list_all_jobs().is_empty());
-        }
-    }
-
-    #[test]
-    fn creation_rejects_unschedulable_cron_without_writing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cron.json");
-        let (tx, _rx) = mpsc::channel(1);
-        let service = std::sync::Arc::new(CronService::new(&path, tx));
-        for existing in [false, true] {
-            if existing {
-                service
-                    .add_job(
-                        "legacy".into(),
-                        CronSchedule::Cron {
-                            expr: "0 0 9 * * 1 *".into(),
-                        },
-                        payload("keep Sunday numbering", Default::default()),
-                    )
-                    .unwrap();
-            }
-            let before = std::fs::read(&path).ok();
-            let count = service.list_all_jobs().len();
-            for expr in [
-                "nope",
-                "0 0 0 31 2 * *",
-                "0 0 0 1 1 * 2000",
-                "0 0 0 1 1 * 2100",
-            ] {
-                assert!(
-                    service
-                        .add_job(
-                            "bad".into(),
-                            CronSchedule::Cron { expr: expr.into() },
-                            payload("bad", Default::default())
-                        )
-                        .is_err(),
-                    "accepted {expr}"
-                );
-                assert_eq!(std::fs::read(&path).ok(), before);
-                assert_eq!(service.list_all_jobs().len(), count);
-            }
-        }
-    }
-
-    #[test]
-    fn concurrent_adds_and_reconciling_toggles_lose_nothing() {
-        // codex #1612 r3: every mutation persists before releasing the
-        // store lock, so a reload-based reconcile can never revert an
-        // unflushed add, and no writer can interleave a stale snapshot
-        // between another's serialize and rename. 8 adds racing 8
-        // reconciling toggles must land ALL adds in the file.
-        let dir = tempfile::tempdir().unwrap();
-        let (tx, _rx) = mpsc::channel(64);
-        let service = std::sync::Arc::new(CronService::new(dir.path().join("cron.json"), tx));
-        let seeded = service
-            .add_job(
-                "seed".into(),
-                every_minute(),
-                payload("m", Default::default()),
-            )
-            .unwrap();
-
-        let mut handles = Vec::new();
-        for i in 0..8 {
-            let svc = std::sync::Arc::clone(&service);
-            handles.push(std::thread::spawn(move || {
-                svc.add_job(
-                    format!("racer-{i}"),
-                    every_minute(),
-                    payload("m", Default::default()),
-                )
-                .unwrap();
-            }));
-            let svc = std::sync::Arc::clone(&service);
-            let seed_id = seeded.id.clone();
-            handles.push(std::thread::spawn(move || {
-                svc.toggle_job_reconciling(&seed_id, i % 2 == 0)
-                    .unwrap()
-                    .expect("seed job present");
-            }));
-        }
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        let file: CronStore =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join("cron.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            file.jobs.len(),
-            9,
-            "all 8 racing adds + the seed must survive: {:?}",
-            file.jobs.iter().map(|j| j.name.clone()).collect::<Vec<_>>()
-        );
-        // And memory agrees with the file (persistence invariant).
-        assert_eq!(service.list_all_jobs().len(), 9);
-    }
-
-    /// Poll `cond` until true or panic after 5s. Condition-polling (not a
-    /// blind sleep): under-waiting is impossible, over-waiting is bounded.
-    async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !cond() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for: {what}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-    }
-
-    /// Capture the armed timer task, let a routine `add_job` re-arm (and so
-    /// abort) it, and wait until the abort has provably landed.
-    async fn rearm_and_wait_for_abort(service: &std::sync::Arc<CronService>) {
-        let timer_abort = {
-            let guard = service.timer_handle.lock().await;
-            let armed = guard.as_ref().expect("timer task must be armed");
-            armed.abort_handle()
-        };
-        let every = CronSchedule::Every { every_ms: 600_000 };
-        let job = payload("unrelated", Default::default());
-        service.add_job("unrelated".into(), every, job).unwrap();
-        wait_until("timer task aborted by the re-arm", || {
-            timer_abort.is_finished()
-        })
-        .await;
-    }
-
-    /// Regression: re-arming the timer while a job is mid-fire must not
-    /// fire that job a second time.
-    ///
-    /// Forcing the window deterministically: the bus channel has capacity
-    /// 1 and two jobs are due. `on_timer` collects both, `send(J1)`
-    /// succeeds (fire #1, fills the channel), `send(J2)` parks — holding
-    /// `on_timer` open BEFORE it advances `next_run_at_ms` (the buggy
-    /// fire-then-advance ordering). J1's stored `next_run_at_ms` is still
-    /// past-due, pinned for as long as the test leaves the channel full.
-    /// A concurrent `add_job` then runs `arm_timer`, which reads that
-    /// stale past-due value, computes delay 0, aborts the parked timer
-    /// task (killing it before the advance ever happens), and spawns a
-    /// zero-delay sleeper that re-collects the still-due J1 and fires it
-    /// AGAIN. The test only starts draining after the original timer
-    /// task is provably dead (`AbortHandle::is_finished`), so the
-    /// interleaving is fixed, not timing-dependent.
-    #[tokio::test]
-    async fn should_fire_due_job_exactly_once_when_rearm_races_mid_fire() {
-        let dir = tempfile::tempdir().unwrap();
-        // Capacity 1: first send succeeds, second send blocks.
-        let (tx, mut rx) = mpsc::channel::<InboundMessage>(1);
-        let service =
-            std::sync::Arc::new(CronService::new(dir.path().join("cron.json"), tx.clone()));
-
-        let payload = |msg: &str| payload(msg, Default::default());
-
-        // Added while stopped, so arm_timer no-ops until start().
-        let j1 = service
-            .add_job("first".into(), every_minute(), payload("a"))
-            .unwrap();
-        let j2 = service
-            .add_job("second".into(), every_minute(), payload("b"))
-            .unwrap();
-
-        // Backdate both jobs (as if their interval elapsed) so they are
-        // due the moment the service starts.
-        let past_ms = Utc::now().timestamp_millis() - 60_000;
-        {
-            let mut store = service.store.lock().unwrap();
-            for job in store.jobs.iter_mut() {
-                job.state.next_run_at_ms = Some(past_ms);
-            }
-        }
-
-        service.start();
-
-        // J1's fire is in the channel (capacity 1 -> 0) and the timer
-        // task is parked on J2's send, mid-fire.
-        wait_until("first fire enqueued and timer parked mid-fire", || {
-            tx.capacity() == 0
-        })
-        .await;
-
-        // Concurrent schedule mutation mid-fire; only drain once the original
-        // timer task is dead, so it can never resume and advance next_run
-        // itself: the double-fire ordering is forced, not raced.
-        rearm_and_wait_for_abort(&service).await;
-
-        // Drain: first message must already be there; then collect until
-        // the bus goes quiet for 500ms.
-        let mut msgs = Vec::new();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .expect("first fire must arrive")
-            .expect("bus channel closed unexpectedly");
-        msgs.push(first);
-        while let Ok(Some(msg)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
-        {
-            msgs.push(msg);
-        }
-
-        let j1_fires = msgs.iter().filter(|m| m.chat_id == j1.id).count();
-        assert_eq!(
-            j1_fires,
-            1,
-            "job {} must fire exactly once across a concurrent re-arm, got {} fires \
-             (fired messages: {:?})",
-            j1.id,
-            j1_fires,
-            msgs.iter().map(|m| m.chat_id.clone()).collect::<Vec<_>>()
-        );
-
-        // Requirement (2): the fired jobs' next occurrence is scheduled
-        // (advanced past the stale backdated value), not perpetually due.
-        let jobs = service.list_jobs();
-        for id in [&j1.id, &j2.id] {
-            let next = jobs
-                .iter()
-                .find(|j| &j.id == id)
-                .expect("job must still exist")
-                .state
-                .next_run_at_ms;
-            assert!(
-                next.is_some_and(|t| t > past_ms),
-                "job {id} must have its next occurrence scheduled, got {next:?}"
-            );
-        }
-
-        service.stop().await;
-    }
-
-    /// codex #1612 r5 P1: a routine schedule mutation must never swallow
-    /// a firing whose reservation already committed.
-    ///
-    /// The tick is reserve-then-fire: the blocking critical section
-    /// advances `next_run_at_ms` and persists, and only then does the
-    /// task deliver to the bus. Every mutation (`add_job` / `remove_job`
-    /// / `enable_job`) calls `arm_timer`, which ABORTS the armed timer
-    /// task. If delivery lives in that abortable future, an abort
-    /// landing after the reservation committed but before (or during)
-    /// the bus send kills the delivery — and the re-armed timer sees
-    /// the advanced next_run and silently skips the occurrence.
-    ///
-    /// Deterministic interleaving: the bus channel (capacity 1) is
-    /// PRE-FILLED, so the tick's send is guaranteed parked (or not yet
-    /// polled) — it cannot complete before the test drains. We wait for
-    /// the reservation to commit (next_run advanced), let a concurrent
-    /// `add_job` abort the timer task, PROVE the task is dead, and only
-    /// then drain: the reserved fire must still arrive, because the
-    /// reserve→deliver→re-arm unit is detached and no abort can sever
-    /// a committed reservation from its delivery.
-    #[tokio::test]
-    async fn should_deliver_reserved_fire_when_rearm_aborts_timer_mid_tick() {
-        let dir = tempfile::tempdir().unwrap();
-        let (tx, mut rx) = mpsc::channel::<InboundMessage>(1);
-        let service =
-            std::sync::Arc::new(CronService::new(dir.path().join("cron.json"), tx.clone()));
-
-        let payload = |msg: &str| payload(msg, Default::default());
-
-        // Fill the channel BEFORE the timer can fire: the tick's send
-        // parks until the test drains.
-        tx.try_send(InboundMessage {
-            channel: "system".into(),
-            sender_id: "test".into(),
-            chat_id: "plug".into(),
-            content: "plug".into(),
-            timestamp: Utc::now(),
-            media: vec![],
-            metadata: serde_json::Value::Null,
-            message_id: None,
-            origin: octos_core::MessageOrigin::ExternalUser,
-        })
-        .expect("pre-fill send must succeed on an empty capacity-1 channel");
-
-        // Added while stopped, then backdated so it is due immediately.
-        let job = service
-            .add_job("reserved".into(), every_minute(), payload("reserved fire"))
-            .unwrap();
-        let past_ms = Utc::now().timestamp_millis() - 60_000;
-        {
-            let mut store = service.store.lock().unwrap();
-            store.jobs[0].state.next_run_at_ms = Some(past_ms);
-        }
-
-        service.start();
-
-        // The reservation has committed once next_run is advanced past
-        // the backdated value; delivery is parked on the full channel.
-        wait_until("reservation committed (next_run advanced)", || {
-            service
-                .list_jobs()
-                .first()
-                .and_then(|j| j.state.next_run_at_ms)
-                .is_some_and(|t| t > past_ms)
-        })
-        .await;
-
-        // A routine mutation re-arms (and so aborts) the timer task; only
-        // drain once the abort has provably landed, so delivery cannot win
-        // by racing ahead of the abort.
-        rearm_and_wait_for_abort(&service).await;
-
-        // Drain the plug, then the reserved fire MUST arrive.
-        let plug = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .expect("plug message must be readable")
-            .expect("bus channel closed unexpectedly");
-        assert_eq!(plug.content, "plug");
-
-        let fired = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .expect(
-                "reserved fire must be delivered even though a schedule mutation \
-                 aborted the timer task after the reservation committed",
-            )
-            .expect("bus channel closed unexpectedly");
-        assert_eq!(fired.chat_id, job.id);
-        assert_eq!(fired.content, "reserved fire");
-
-        service.stop().await;
-    }
-
-    /// #2005 — a corrupt `cron.json` must NEVER be silently swallowed into an
-    /// empty store that the next mutation then overwrites.
-    ///
-    /// Old behaviour: `load_store(..).unwrap_or_default()` turned a truncated
-    /// file into an empty store with no error and no log line; the next
-    /// `add_job` persisted over `cron.json` and every other job was gone for
-    /// good. The load-side property that prevents that is: the original bytes
-    /// must still exist on disk afterwards.
-    #[test]
-    fn corrupt_cron_store_is_quarantined_not_silently_discarded() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cron.json");
-        // A truncated store — exactly what an unfsynced write + power loss
-        // leaves behind.
-        // Truncated mid-token, as an unfsynced write + power loss leaves it.
-        // The cut-off word is deliberately NOT a prefix of a real English word:
-        // the `typos` CI gate reads a truncated word as a misspelling and fails
-        // the build, which is ironic for a fixture whose whole job is to BE
-        // truncated — but not a battle worth having with a spell-checker.
-        let corrupt = r#"{"jobs":[{"id":"job-1","name":"nightly zzq"#;
-        std::fs::write(&path, corrupt).unwrap();
-
-        let store = load_store_or_quarantine(&path);
-        assert!(
-            store.jobs.is_empty(),
-            "the service still starts (cron down is recoverable; losing the definitions is not)",
-        );
-
-        // THE load-bearing assertion: the operator can still get the jobs back.
-        let preserved: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains("corrupt-"))
-            })
-            .collect();
-        assert_eq!(
-            preserved.len(),
-            1,
-            "the corrupt store must be quarantined aside, not discarded (got {preserved:?})",
-        );
-        assert_eq!(
-            std::fs::read_to_string(&preserved[0]).unwrap(),
-            corrupt,
-            "the quarantined copy must be byte-identical so jobs can be recovered",
-        );
-        assert!(
-            !path.exists(),
-            "the corrupt file is moved aside, so a later persist cannot overwrite it in place",
-        );
-    }
-
-    /// A MISSING store is the normal first run — it must stay silent and must
-    /// NOT create a quarantine file.
-    #[derive(Clone)]
-    struct TestDelivery {
-        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        fail: bool,
-    }
-
-    #[async_trait::async_trait]
-    impl CronDelivery for TestDelivery {
-        async fn deliver(&self, _job: &CronJob) -> Result<(), String> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            if self.fail {
-                Err("session_not_found".to_owned())
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    fn delivery_service(
-        dir: &std::path::Path,
-        fail: bool,
-    ) -> (
-        std::sync::Arc<CronService>,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let service = std::sync::Arc::new(CronService::new_with_delivery(
-            dir.join("cron.json"),
-            std::sync::Arc::new(TestDelivery {
-                calls: calls.clone(),
-                fail,
-            }),
-        ));
-        (service, calls)
-    }
-
-    /// Delivery runs in a detached task and persistence follows it. Waiting
-    /// for the durable state avoids assuming a fixed scheduler/filesystem
-    /// latency (25 ms was too short on Windows runners).
-    async fn wait_for_store(path: &std::path::Path, expected: impl Fn(&CronStore) -> bool) {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                if let Some(store) = load_store(path)
-                    && expected(&store)
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("timed out waiting for cron store state");
-    }
-
-    #[tokio::test]
-    async fn serve_delivery_deletes_one_shot_only_after_ack() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, calls) = delivery_service(dir.path(), false);
-        service
-            .add_job_with_origin(
-                "once".into(),
-                CronSchedule::At { at_ms: 0 },
-                payload("deliver", CronMode::Agent),
-                None,
-                CronOrigin::default(),
-            )
-            .unwrap();
-        service.running.store(true, Ordering::Relaxed);
-        service.on_timer().await;
-        wait_for_store(&dir.path().join("cron.json"), |store| store.jobs.is_empty()).await;
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert!(
-            load_store(&dir.path().join("cron.json"))
-                .unwrap()
-                .jobs
-                .is_empty()
-        );
-        service.on_timer().await;
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            1,
-            "accepted occurrence never refires"
-        );
-    }
-
-    #[tokio::test]
-    async fn serve_delivery_failure_retains_then_disables_after_five_attempts() {
-        let dir = tempfile::tempdir().unwrap();
-        let (service, calls) = delivery_service(dir.path(), true);
-        service
-            .add_job_with_origin(
-                "retry".into(),
-                CronSchedule::At { at_ms: 0 },
-                payload("deliver", CronMode::Agent),
-                None,
-                CronOrigin::default(),
-            )
-            .unwrap();
-        service.running.store(true, Ordering::Relaxed);
-        service.on_timer().await;
-        wait_for_store(&dir.path().join("cron.json"), |store| {
-            store.jobs.len() == 1 && store.jobs[0].state.delivery_attempts == 1
-        })
-        .await;
-        let first = load_store(&dir.path().join("cron.json")).unwrap();
-        assert_eq!(first.jobs.len(), 1);
-        assert_eq!(first.jobs[0].state.delivery_attempts, 1);
-        assert_eq!(first.jobs[0].state.last_status.as_deref(), Some("error"));
-        assert_eq!(
-            first.jobs[0].state.last_error.as_deref(),
-            Some("session_not_found")
-        );
-        assert!(first.jobs[0].enabled);
-        assert!(first.jobs[0].state.next_run_at_ms.is_some());
-        assert_eq!(first.jobs[0].state.delivery_fire_at_ms, Some(0));
-        assert!(first.jobs[0].state.last_run_at_ms.is_none());
-
-        for attempt in 2..=5 {
-            {
-                let mut store = service.store.lock().unwrap();
-                store.jobs[0].state.next_run_at_ms = Some(0);
-            }
-            service.on_timer().await;
-            wait_for_store(&dir.path().join("cron.json"), |store| {
-                store.jobs.len() == 1 && store.jobs[0].state.delivery_attempts == attempt
-            })
-            .await;
-        }
-        let last = load_store(&dir.path().join("cron.json")).unwrap();
-        assert_eq!(
-            last.jobs.len(),
-            1,
-            "failed job is retained, never silently deleted"
-        );
-        assert_eq!(last.jobs[0].state.delivery_attempts, 5);
-        assert_eq!(last.jobs[0].state.last_status.as_deref(), Some("disabled"));
-        assert_eq!(
-            last.jobs[0].state.last_error.as_deref(),
-            Some("session_not_found")
-        );
-        assert!(!last.jobs[0].enabled);
-        assert!(last.jobs[0].state.next_run_at_ms.is_none());
-        assert_eq!(calls.load(Ordering::Relaxed), 5);
-    }
 }

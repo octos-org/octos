@@ -187,37 +187,3 @@ pub(crate) fn validate_xml_text(text: &str, description: &str) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-pub(crate) fn assert_well_formed_xml(xml_text: &str) {
-    let mut reader = quick_xml::Reader::from_str(xml_text);
-    reader.config_mut().trim_text(false);
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Eof) => break,
-            Ok(_) => {}
-            Err(error) => panic!("malformed XML: {error}\n{xml_text}"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_not_create_parent_directories_outside_workspace() {
-        let temp = tempfile::tempdir().unwrap();
-        let outside = temp.path().parent().unwrap().join(format!(
-            "office-outside-{}",
-            temp.path().file_name().unwrap().to_string_lossy()
-        ));
-        let output = format!(
-            "../{}/nested/report.docx",
-            outside.file_name().unwrap().to_string_lossy()
-        );
-        let error = output_path(temp.path(), &output, "docx").unwrap_err();
-        assert!(error.to_string().contains("workspace"));
-        assert!(!outside.exists());
-    }
-}

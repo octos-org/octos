@@ -7,12 +7,14 @@
 
 pub mod auth;
 pub mod cli_agent_adapter;
-pub mod compaction;
 pub mod config;
 pub mod config_context;
 pub mod embed_model;
+pub mod memory_refresh;
 pub mod persona_service;
 pub mod provider_factory;
+pub mod runtime_prompts;
+pub mod skills_manager;
 pub mod soul_service;
 pub mod tenant;
 pub mod updater;

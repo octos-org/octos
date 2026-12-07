@@ -12,7 +12,7 @@
 //! ```no_run
 //! use std::collections::HashMap;
 //! use std::path::PathBuf;
-//! use octos_plugin::discovery::{PluginSource, discover_plugins};
+//! use octos_plugin::discovery::{PluginSource, discover_plugins_with_errors};
 //! use octos_plugin::types::PluginOrigin;
 //!
 //! let sources = vec![
@@ -21,7 +21,7 @@
 //!         origin: PluginOrigin::User,
 //!     },
 //! ];
-//! let plugins = discover_plugins(&sources, &HashMap::new());
+//! let plugins = discover_plugins_with_errors(&sources, &HashMap::new()).plugins;
 //! for p in &plugins {
 //!     println!("{}: {:?}", p.manifest.id, p.status);
 //! }
@@ -38,8 +38,7 @@ pub mod types;
 
 // Re-export primary types for convenience.
 pub use discovery::{
-    PluginDiscoveryError, PluginDiscoveryResult, PluginSource, discover_plugins,
-    discover_plugins_with_errors,
+    PluginDiscoveryError, PluginDiscoveryResult, PluginSource, discover_plugins_with_errors,
 };
 pub use gating::{GateCheck, GatingResult, check_requirements};
 pub use lifecycle::{

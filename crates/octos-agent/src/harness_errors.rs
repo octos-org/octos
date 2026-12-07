@@ -225,29 +225,9 @@ impl HarnessError {
         }
     }
 
-    /// True for variants raised INSIDE a tool-call batch (`tool_execution`,
-    /// `plugin_*`). The agent loop converts these into a tool-result message
-    /// and CONTINUES the task (see `execution.rs`: the error is fed back to
-    /// the model as feedback), so their `fail_fast` recovery hint scopes to
-    /// the individual tool CALL — "don't retry this call" — not to the task.
-    /// Observers bridging harness events into task lifecycle (the sink →
-    /// `TaskSupervisor::apply_harness_event` path) must NOT treat these as
-    /// task-terminal; the owner join path reports the true terminal state.
-    ///
-    /// Takes the serialized `variant` string (from
-    /// [`HarnessErrorEvent::variant`](crate::harness_events::HarnessErrorEvent))
-    /// so consumers of persisted/wire events can classify without
-    /// reconstructing a `HarnessError`.
-    pub fn variant_is_tool_scoped(variant: &str) -> bool {
-        matches!(
-            variant,
-            "tool_execution" | "plugin_spawn" | "plugin_timeout" | "plugin_protocol"
-        )
-    }
-
     /// Primary recovery hint for this variant. Each variant maps to exactly
     /// one hint — this is an invariant, not a heuristic.
-    pub fn recovery_hint(&self) -> RecoveryHint {
+    pub(crate) fn recovery_hint(&self) -> RecoveryHint {
         match self {
             // Transient — exponential backoff retries.
             HarnessError::RateLimited { .. }
@@ -321,7 +301,7 @@ impl HarnessError {
 
     /// Prometheus label tuple `(variant, recovery)` for
     /// `octos_loop_error_total`.
-    pub fn metric_labels(&self) -> (&'static str, &'static str) {
+    pub(crate) fn metric_labels(&self) -> (&'static str, &'static str) {
         (self.variant_name(), self.recovery_hint().as_str())
     }
 
@@ -329,7 +309,7 @@ impl HarnessError {
     /// this error. Callers should invoke this once per classification at the
     /// loop boundary — emitting the event (via [`Self::to_event`]) is a
     /// separate step because sinks are per-task, whereas metrics are global.
-    pub fn record_metric(&self) {
+    pub(crate) fn record_metric(&self) {
         let (variant, recovery) = self.metric_labels();
         counter!(
             OCTOS_LOOP_ERROR_TOTAL,
@@ -457,7 +437,7 @@ impl HarnessError {
     /// Build a `HarnessEvent` carrying this error. The emitted payload is a
     /// valid `octos.harness.event.v1` record and round-trips through
     /// `HarnessEvent::from_json_line`.
-    pub fn to_event(
+    pub(crate) fn to_event(
         &self,
         session_id: impl Into<String>,
         task_id: impl Into<String>,
@@ -474,7 +454,7 @@ impl HarnessError {
 
     /// Build just the payload body — used by the `From<HarnessError>` impl
     /// for [`HarnessEventPayload`] and internally by [`Self::to_event`].
-    pub fn to_event_body(
+    pub(crate) fn to_event_body(
         &self,
         session_id: impl Into<String>,
         task_id: impl Into<String>,

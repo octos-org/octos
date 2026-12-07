@@ -18,17 +18,10 @@
 10. [聊天中切换模型](#10-聊天中切换模型)
 11. [聊天功能与命令](#11-聊天功能与命令)
 12. [内置应用技能](#12-内置应用技能)
-    - [新闻获取](#121-新闻获取)
     - [深度搜索](#122-深度搜索)
     - [深度爬取](#123-深度爬取)
-    - [发送邮件](#124-发送邮件)
-    - [账户管理器](#125-账户管理器)
-    - [时钟](#126-时钟)
     - [天气](#127-天气)
-    - [微信桥接](#128-微信桥接wechat-bridge)
     - [智能家居](#129-智能家居)
-    - [Skill Evolve](#1210-skill-evolve)
-    - [Harness Starter](#1211-harness-starter启动模板)
 13. [平台技能 (ASR/TTS)](#13-平台技能-asrtts)
 14. [自定义技能安装](#14-自定义技能安装)
 15. [配置参考](#15-配置参考)
@@ -40,8 +33,8 @@
 
 Octos 是一个 Rust 原生的 AI 智能体平台，支持三种运行模式：
 
-- **`octos serve`** — 控制面板 + 管理仪表盘 + 约 140 个 REST 端点。管理多个 **配置文件**（机器人实例），每个实例作为独立的 gateway 子进程运行，拥有独立的配置、记忆、会话和消息通道。首次启动且无管理员配置时，嵌入式仪表盘会运行**首次设置向导**。
-- **`octos gateway`** — 单个 gateway 实例，服务于各消息通道（Telegram、Discord、Slack、WhatsApp、Matrix、飞书、邮件、微信、企业微信、企业微信群机器人、QQ 机器人、Twilio）。
+- **`octos serve`** — 控制面板，提供 octoscode-web 使用的管理 API。管理多个 **配置文件**（机器人实例），每个实例作为独立的 gateway 子进程运行，拥有独立的配置、记忆、会话和消息通道。
+- **`octos gateway`** — 单个 gateway 实例，服务于各消息通道（Telegram、Discord、Matrix、飞书、邮件、企业微信、企业微信群机器人）。
 - **`octos chat`** — 交互式 CLI 聊天，用于开发和测试。
 
 chat 和 `octos acp` 通过进程内连接使用与 OctosCode 相同的 OUP 会话 runtime，
@@ -55,8 +48,8 @@ ACP 支持 `session/load` 回放和工具权限请求；OUP 结构化用户提�
 ```
 octos serve（控制面板 + 仪表盘，约 140 个 REST 端点）
   ├── 首次设置向导 /api/admin/setup/{state,step,complete,skip}
-  ├── 配置 A → gateway 进程（Telegram、WhatsApp）
-  ├── 配置 B → gateway 进程（飞书、Slack、Matrix）
+  ├── 配置 A → gateway 进程（Telegram、Discord）
+  ├── 配置 B → gateway 进程（飞书、Matrix）
   └── 配置 C → gateway 进程（CLI）
        │
        ├── LLM 提供商（15 家，AdaptiveRouter → ProviderChain → RetryProvider）
@@ -64,7 +57,6 @@ octos serve（控制面板 + 仪表盘，约 140 个 REST 端点）
        │      每轮发送全部已启用工具；spawn_only 自动转后台
        ├── 沙箱（bwrap / sandbox-exec / Docker / Windows AppContainer）
        ├── Pipeline 引擎（DOT 图，逐节点模型，限流扇出）
-       ├── Swarm 调度器（/api/swarm/dispatch — 扇出到 N 个子 Agent）
        ├── 子 Agent 输出路由器（M8.7 — 摘要 + 持久化全文）
        ├── 任务监督者（限流扇出、孤立任务清理、运行时恢复）
        ├── 会话存储（JSONL，sticky thread_id，committed_seq，三层压缩）
@@ -78,7 +70,7 @@ octos serve（控制面板 + 仪表盘，约 140 个 REST 端点）
 
 ## 2. 仪表盘与 OTP 登录
 
-管理仪表盘是嵌入在 `octos serve` 二进制文件中的 React Web 应用。它提供了管理配置文件、监控 gateway 状态和配置系统的可视化界面。
+管理入口位于 [octoscode-web](https://github.com/octos-org/octoscode-web) 的设置中。
 
 ### 2.1 访问仪表盘
 
@@ -86,8 +78,8 @@ octos serve（控制面板 + 仪表盘，约 140 个 REST 端点）
 # 启动控制面板
 octos serve --host 0.0.0.0
 
-# 仪表盘地址：
-# http://localhost:50080
+# 管理页书签
+# http://localhost:50080/admin/
 ```
 
 如果在反向代理（如 Caddy 或 Nginx）后运行，请配置转发到 serve 端口。
@@ -148,28 +140,15 @@ export SMTP_PASSWORD="your-app-password"
 
 **开发模式：** 如果未配置 SMTP，OTP 验证码会打印到服务器控制台日志中而不是发送邮件。适用于本地开发。
 
-### 2.3 仪表盘功能
+### 2.3 网页管理
 
-登录后，仪表盘提供：
+在 Core 监听地址打开 `/admin/` 即可进入 octoscode-web 管理页。
+自托管网页时，用 `octos serve --web-url https://web.example.com` 指定网页地址。
+默认跳到本地网页 `http://127.0.0.1:4173`。原有的 `/admin/users`、`/admin/audit` 等书签仍会打开对应设置。
 
-- **总览** — 配置文件总数、运行中/已停止数量、所有机器人的快速状态
-- **配置管理** — 创建、编辑、启动、停止、重启和删除配置文件
-- **日志查看** — 每个 gateway 进程的实时 SSE 日志流
-- **提供商测试** — 在部署前测试 LLM 提供商/模型/API 密钥组合
-- **WhatsApp 二维码** — 扫描二维码绑定 WhatsApp 号码
-- **平台技能** — 监控并管理 ASR/TTS 服务；mofa-fm 克隆音色通过 voice_profiles 部署脚本注册
-- **Swarm 调度** — 查看进行中的扇出调度、产物以及单次调度账本
-- **Pipeline 运行** — 节点树、单节点成本、对进行中的运行进行取消/重启
-- **指标** — 每个配置文件的 LLM 提供商 QoS 指标（延迟、错误率）
+### 2.4 首次设置
 
-### 2.4 首次设置向导
-
-当 `octos serve` 首次启动且没有管理员配置时，嵌入式仪表盘会启动**设置向导**，引导操作员依次完成：
-
-1. **部署模式** — 在本地、自托管云 + 租户、Octos Cloud 注册之间选择，每种模式有相应指引文本。
-2. **SMTP 配置** — OTP 邮件登录所需（本地部署可跳过）。
-3. **LLM 提供商** — 选择提供商、填入 API 密钥并在保存前进行联通测试。
-4. **管理员配置** — 名称、通道、可选的 Family Plan 子账户。
+在网页的服务器设置中配置服务。
 
 进度由后端跟踪：
 
@@ -178,7 +157,7 @@ export SMTP_PASSWORD="your-app-password"
 - `POST /api/admin/setup/complete` — 完成并创建管理员配置
 - `POST /api/admin/setup/skip` — 操作员逃生口（跳过剩余可选步骤）
 
-源码：`crates/octos-cli/src/api/admin_setup.rs`、`dashboard/src/pages/wizard/`。
+源码：`crates/octos-cli/src/api/admin_setup.rs`。
 
 ### 2.5 给外部代理授予会话访问（工作密钥）
 
@@ -563,12 +542,6 @@ export PERPLEXITY_API_KEY="pplx-your-key"
 
 | 工具 | 设置项 | 类型 | 默认值 | 说明 |
 |------|--------|------|--------|------|
-| `news_digest` | `language` | `"zh"` / `"en"` | `"zh"` | 新闻摘要输出语言 |
-| `news_digest` | `hn_top_stories` | 5-100 | 30 | 获取的 Hacker News 故事数量 |
-| `news_digest` | `max_rss_items` | 5-100 | 30 | 每个 RSS 源的条目数量 |
-| `news_digest` | `max_deep_fetch_total` | 1-50 | 20 | 深度获取的文章总数 |
-| `news_digest` | `max_source_chars` | 1000-50000 | 12000 | 每个来源的 HTML 字符限制 |
-| `news_digest` | `max_article_chars` | 1000-50000 | 8000 | 每篇文章的内容字符限制 |
 | `deep_crawl` | `page_settle_ms` | 500-10000 | 3000 | JS 渲染等待时间（毫秒） |
 | `deep_crawl` | `max_output_chars` | 10000-200000 | 50000 | 输出截断限制 |
 | `web_search` | `count` | 1-10 | 5 | 默认搜索结果数量 |
@@ -583,7 +556,6 @@ export PERPLEXITY_API_KEY="pplx-your-key"
 /config                              # 显示所有工具设置
 /config web_search                   # 显示 web_search 设置
 /config set web_search.count 10      # 设置默认结果数为 10
-/config set news_digest.language en  # 切换新闻摘要为英文
 /config reset web_search.count       # 重置为默认值（5）
 ```
 
@@ -690,7 +662,7 @@ export PERPLEXITY_API_KEY="pplx-your-key"
 
 1. 在仪表盘上点击"新建配置文件"
 2. 填写：ID（标识符）、显示名称、提供商、模型、API 密钥环境变量
-3. 添加通道（Telegram 令牌、WhatsApp 桥接 URL 等）
+3. 添加通道（Telegram 令牌、飞书应用凭据等）
 4. 设置系统提示词
 5. 点击"创建"
 
@@ -817,76 +789,7 @@ curl -X POST http://localhost:50080/api/admin/test-provider \
 - **继承自父级：** LLM 提供商、模型、API 密钥、故障转移链
 - **独有的：** 数据目录、会话、记忆、技能、系统提示词、通道
 - **ID 格式：** `{父级ID}--{标识符}`（例如 `dspfac--work-bot`）
-- **管理方式：** 通过 `manage_account` 工具（聊天中使用）或管理 API
-
-### 9.2 聊天中的子账户管理
-
-内置的 `account-manager` 技能提供了 `manage_account` 工具。用户可以通过自然对话管理子账户：
-
-#### 列出子账户
-
-```
-用户：显示我所有的子账户
-
-机器人：[使用 manage_account 工具，action="list"]
-       以下是你的子账户：
-       1. work-bot (dspfac--work-bot) - 运行中
-       2. news-bot (dspfac--news-bot) - 已停止
-```
-
-#### 创建子账户
-
-```
-用户：创建一个叫"编程助手"的子账户，系统提示词是"你是一个专注于 Rust 和 Python 的编程专家"，
-     连接 Telegram，令牌是 123:ABC...
-
-机器人：[使用 manage_account 工具，action="create"]
-       已创建子账户"编程助手"(dspfac--coding-assistant)。
-       Telegram 通道已配置。正在启动...
-```
-
-#### 启动/停止/重启
-
-```
-用户：停止 work-bot 子账户
-机器人：[使用 manage_account，action="stop"，sub_account_id="dspfac--work-bot"]
-       已停止 work-bot。
-
-用户：重启 news-bot
-机器人：[使用 manage_account，action="restart"，sub_account_id="dspfac--news-bot"]
-       已重启 news-bot。
-```
-
-#### 更新配置
-
-```
-用户：更新 work-bot，只允许 Telegram 用户 5460262597 发消息
-
-机器人：[使用 manage_account，action="update"，sub_account_id="dspfac--work-bot"，
-        telegram_senders="5460262597"]
-       已更新 work-bot：Telegram 发送者白名单设置为 [5460262597]。
-```
-
-#### 删除子账户
-
-```
-用户：删除 old-bot 子账户
-
-机器人：[使用 manage_account，action="delete"，sub_account_id="dspfac--old-bot"]
-       已删除子账户 old-bot 及其所有数据。
-```
-
-#### 查看子账户详情
-
-```
-用户：显示 work-bot 的详细信息
-
-机器人：[使用 manage_account，action="info"，sub_account_id="dspfac--work-bot"]
-       work-bot (dspfac--work-bot)：
-       - 状态：运行中
-       - 通道：Telegram（允许：5460262597）
-       - 系统提示词："你是一个工作助手。"
-```
+- **管理方式：** 管理 API
 
 ---
 
@@ -1086,7 +989,6 @@ octos cron enable <job-id> --disable
 | `spawn` (`mode: "sync"`) | 单子 Agent，父级阻塞 | 同轮次内联返回 |
 | `spawn` (`mode: "background"`) | 单子 Agent，父级继续 | 通过 gateway 以新入站消息回送 |
 | `delegate` | 单个限定子 Agent，父级阻塞 | 内联摘要 + 全文落盘（M8.7 子 Agent 输出路由器） |
-| `/api/swarm/dispatch` | N 个并行子 Agent | 聚合产物、校验器审核、单次调度账本 |
 
 ```
 用户：深入研究这个主题，使用子智能体
@@ -1111,8 +1013,6 @@ octos cron enable <job-id> --disable
 ```
 
 **子 Agent 输出路由器（M8.7）**：长子 Agent 文稿由 `AgentSummaryGenerator` 生成精简摘要进入父上下文；完整文稿落盘以便事后查看。即使委派大型研究任务也能保持父上下文紧凑。
-
-**Swarm 调度**：扇出工作请使用 swarm API 而非多次 spawn。单次 swarm 调度将契约扇出到 N 个子 Agent，聚合产物，通过校验器审核，并把成本汇总回父级。状态持久化在 `crates/octos-swarm/src/persistence.rs`，账本在 `crates/octos-swarm/src/ledger.rs`。
 
 **`spawn_only` 技能工具自动转后台**：清单里 `spawn_only: true` 的插件工具会在执行层（`crates/octos-agent/src/agent/execution.rs`）被拦截，无论调用方意图如何都强制后台执行。Agent 立即收到「任务已启动」回执，结果稍后以新入站消息送达。子 Agent 不能再生成更深层子 Agent（`group:delegated` 递归 deny-wins）。
 
@@ -1155,78 +1055,39 @@ octos cron enable <job-id> --disable
 
 **运行时失败恢复（M8.9）**：`spawn_only` 任务失败时，监督者用结构化恢复负载重新驱动 LLM —— 当前轮次不会被静默丢弃。
 
+### 11.10b 交付文件：Outputs、预览、下载与找回
+
+把文件交回给你的工具（`send_file`、以 `files_to_send` 呈现的后台工具结果）
+产出**交付文件**。服务端为每个交付文件保留一份按 profile 保留限额约束的
+租户副本，客户端的 **Outputs** 区域负责列出并支持预览与下载（具体界面见
+[Octoscode Web](https://github.com/octos-org/octoscode-web) 客户端；本指南只
+描述服务端行为）。
+
+**下载**：`GET /api/files/{filename}`（或查询参数变体）提供文件。交付文件
+按 profile 限定作用域：仅当发起请求的 profile 确实拥有该交付路径时才提供
+——其它 profile 交付的文件绝不提供（`403 access denied`），且没有跨
+profile 回退。普通工作区文件走同样的作用域解析并以 no-follow 语义读取。
+
+**保留与清理**：交付副本按 profile 的**总字节**有上限——默认 50 GiB；
+**条目数默认不设上限**，只有显式配置 `max_entries` 才会封顶（没有 TTL
+或隐式条数限制）。被保留策略清理后，下载端点返回 `410` 并带
+`artifact_cleaned`——副本不可恢复，需从源头重新生成。保留清理只影响交付
+副本，不会动你的原始工作区文件。
+
+**重开/重连后的找回**：交付副本落盘保存，不依赖在线连接。交付事件本身
+（`file/attached`，经 `event.file_attached.v1` 协商）是 durable 的账本
+记录：重连后会随事件补播重放，客户端按既有 manifest 去重，或直接从
+Outputs 重新打开文件。归属仍按 profile 与确切交付路径限定——不存在跨
+profile、跨工作区共享——副本在保留清理前一直可找回。
+
 ---
 
 ## 12. 内置应用技能
 
 内置应用技能作为编译好的二进制文件随 `octos` 一起发布。Gateway 启动时会写入 `<octos_home>/bundled-app-skills/<name>/`，运维或用户自定义技能安装到当前 profile 的 `~/.octos/profiles/<profile>/data/skills/`，因此重新部署不会覆盖自定义内容。完整列表见 `BUNDLED_APP_SKILLS`（`crates/octos-agent/src/bundled_app_skills.rs`）：
 
-> **自动安装的内置技能：** news、deep-search、deep-crawl、send-email、account-manager、time（二进制名 `clock`）、weather、smart-home、skill-evolve。加上平台技能 `voice`。
+> **自动安装的内置技能：** deep-search、deep-crawl、weather、smart-home。加上平台技能 `voice`。
 
-下文的 12.8（微信桥接）和 12.11（启动模板）描述的是 `crates/app-skills/` 下**仅在 workspace 中作为示例的 crate**，并未列入 `BUNDLED_APP_SKILLS`。它们以源码形式随仓库分发，作为模板或传输助手，不会被 gateway 自动安装为运行时技能。
-
-### 12.1 新闻获取
-
-**工具名称：** `news_fetch`
-**始终激活：** 是（自动包含在每次对话中）
-
-从 Google News RSS、Hacker News API、Yahoo News、Substack 和 Medium 获取原始新闻标题和全文。工具返回原始数据 — 智能体将其合成为格式化的摘要。
-
-#### 参数
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `categories` | 字符串数组 | 全部 | 要获取的新闻分类 |
-| `language` | `"zh"` / `"en"` | `"zh"` | 输出摘要的语言 |
-
-**可用分类：** `politics`（政治）、`world` / `international`（国际）、`business` / `commerce`（商业）、`technology` / `tech`（科技）、`science`（科学）、`entertainment` / `social`（娱乐）、`health`（健康）、`sports`（体育）
-
-#### 聊天使用示例
-
-```
-用户：给我今天的科技和国际新闻
-
-机器人：[使用 news_fetch，categories=["tech", "world"]，language="zh"]
-       📰 科技新闻：
-       1. AI 初创公司完成 5 亿美元 C 轮融资...
-       2. MIT 量子计算新突破...
-
-       🌍 国际新闻：
-       1. 欧盟通过新数字法规...
-       ...
-```
-
-```
-用户：请生成今日新闻速递
-
-机器人：[使用 news_fetch，language="zh"]
-       📰 今日新闻速递
-
-       🔬 科技：
-       1. OpenAI 发布新模型...
-
-       💼 商业：
-       ...
-```
-
-#### 定时调度
-
-```
-用户：每天上海时间早上 8 点安排新闻摘要
-
-机器人：[创建定时任务]
-       完成！我会每天早上 8:00（Asia/Shanghai）发送新闻摘要。
-```
-
-#### 配置
-
-```
-/config set news_digest.language en          # 英文输出
-/config set news_digest.hn_top_stories 50    # 获取 50 条 HN 故事
-/config set news_digest.max_deep_fetch_total 30  # 深度获取 30 篇文章
-```
-
----
 
 ### 12.2 深度搜索
 
@@ -1345,135 +1206,6 @@ octos cron enable <job-id> --disable
 
 ---
 
-### 12.4 发送邮件
-
-**工具名称：** `send_email`
-
-通过 SMTP 或飞书邮件 API 发送邮件。
-
-#### 参数
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `to` | 字符串 | *（必填）* | 收件人邮箱地址 |
-| `subject` | 字符串 | *（必填）* | 邮件主题 |
-| `body` | 字符串 | *（必填）* | 邮件正文（纯文本或 HTML） |
-| `provider` | `"smtp"` / `"feishu"` | 自动 | 根据可用环境变量自动检测 |
-| `html` | 布尔值 | false | 将正文视为 HTML |
-| `attachments` | 数组 | 无 | 文件附件（仅 SMTP） |
-
-#### SMTP 环境变量
-
-```bash
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="465"
-export SMTP_USERNAME="your-email@gmail.com"
-export SMTP_PASSWORD="your-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
-
-#### 飞书邮件环境变量
-
-```bash
-export LARK_APP_ID="cli_..."
-export LARK_APP_SECRET="..."
-export LARK_FROM_ADDRESS="your-feishu-email@company.com"
-# 可选：LARK_REGION="global" 使用 larksuite.com（默认：feishu.cn）
-```
-
-#### 聊天使用示例
-
-```
-用户：发一封邮件给 john@example.com，主题是"会议纪要"，包含今天的会议总结
-
-机器人：[使用 send_email 工具]
-       邮件已发送至 john@example.com，主题为"会议纪要"。
-```
-
-```
-用户：发送 HTML 格式的新闻简报给 newsletter@example.com
-
-机器人：[使用 send_email，html=true]
-       HTML 邮件已发送至 newsletter@example.com。
-```
-
-```
-用户：把 report.pdf 邮件发给团队负责人
-
-机器人：[使用 send_email，attachments=[{path: "/path/to/report.pdf"}]]
-       已将附带 report.pdf 附件的邮件发送至 team-lead@example.com。
-```
-
----
-
-### 12.5 账户管理器
-
-**工具名称：** `manage_account`
-
-管理当前配置文件下的子账户。详细使用方法和示例请参见[第 9 节](#9-子账户管理)。
-
-#### 操作
-
-| 操作 | 说明 |
-|------|------|
-| `list` | 列出所有子账户 |
-| `create` | 创建新子账户 |
-| `update` | 更新子账户设置 |
-| `delete` | 删除子账户 |
-| `info` | 获取子账户详情 |
-| `start` | 启动子账户的 gateway |
-| `stop` | 停止子账户的 gateway |
-| `restart` | 重启子账户的 gateway |
-
-#### 聊天使用示例
-
-```
-用户：为我的工作团队创建一个子账户，配置 Telegram 机器人
-
-机器人：[使用 manage_account，action="create"，name="work team"，
-        system_prompt="你是工程团队的工作助手。"，
-        telegram_token="123:ABC..."，enable=true]
-       已创建子账户"work team"(mybot--work-team)并启动。
-       Telegram 机器人已激活。
-```
-
----
-
-### 12.6 时钟
-
-**工具名称：** `get_time`
-**超时：** 5 秒
-**需要网络：** 否
-**上下文触发：** 当对话提到"时间"、"时钟"、"几点"、"现在时间"等关键词时激活
-
-返回任意时区的当前日期、时间、星期几和 UTC 偏移量。
-
-#### 参数
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `timezone` | 字符串 | 服务器本地时间 | IANA 时区名称 |
-
-**常用时区：** `UTC`、`US/Eastern`、`US/Central`、`US/Pacific`、`Europe/London`、`Europe/Paris`、`Europe/Stockholm`、`Europe/Berlin`、`Asia/Shanghai`、`Asia/Tokyo`、`Asia/Seoul`、`Asia/Singapore`、`Australia/Sydney`
-
-#### 聊天使用示例
-
-```
-用户：东京现在几点？
-
-机器人：[使用 get_time，timezone="Asia/Tokyo"]
-       东京现在是 2026 年 3 月 6 日星期四下午 2:30（JST，UTC+9）。
-```
-
-```
-用户：现在纽约几点？
-
-机器人：[使用 get_time，timezone="US/Eastern"]
-       纽约现在是凌晨 12:30，2026 年 3 月 6 日，星期五（EST，UTC-5）。
-```
-
----
-
 ### 12.7 天气
 
 **工具名称：** `get_weather`、`get_forecast`
@@ -1530,12 +1262,6 @@ export LARK_FROM_ADDRESS="your-feishu-email@company.com"
        看起来周六可能有些小雨，但周日应该是晴天！
 ```
 
-### 12.8 微信桥接（WeChat Bridge）
-
-**二进制：** `wechat-bridge`
-
-为微信个人号提供 WebSocket 桥接 —— 通过 WebSocket 与微信客户端通信并把消息转发给 gateway。
-
 ### 12.9 智能家居
 
 **工具名称：** `smart_home_list_devices`、`smart_home_control_device`
@@ -1574,37 +1300,6 @@ export LARK_FROM_ADDRESS="your-feishu-email@company.com"
 机器人：[使用 smart_home_control_device，device_id="lamp_1"，params={"brightness": 30}]
        Sent to lamp_1: brightness=30
 ```
-
-### 12.10 Skill Evolve
-
-**二进制：** `skill-evolve`
-**工具：** `skill_evolve`（单一工具，前台运行 —— 并非 `spawn_only`）
-
-管理**技能演进补丁**：当某个插件工具调用失败时，运行时会自动针对其 `SKILL.md` 生成一条建议修改（澄清参数描述、补充触发关键字等）。Agent 调用 `skill_evolve` 来查看与处理待办队列。
-
-`action` 字段选择具体操作：
-
-| action | 作用 |
-|---|---|
-| `list` | 列出所有技能的待处理补丁 |
-| `apply` | 把一条补丁应用到目标 `SKILL.md` |
-| `discard` | 不应用直接丢弃 |
-| `consolidate` | 合并多条相关补丁为一次编辑 |
-
-补丁须经过本工具复核后方才落盘 —— 技能不会静默自我改写。在把启动模板适配到具体部署、或长时间深度搜索任务积累了反复出现的摩擦反馈时，特别有用。
-
-### 12.11 Harness Starter（启动模板）
-
-`crates/app-skills/harness-starter-{audio, coding, generic, report}/` 下的四个启动模板，每个都是一个可工作的 harnessed 技能示例（含合同测试、清单和 SKILL.md），可作为自定义领域技能的起点：
-
-- `harness-starter-generic` —— 适合任意文本任务的最小回声式 harness
-- `harness-starter-coding` —— 与 worktree 集成的代码任务 harness
-- `harness-starter-report` —— 带产物输出的报告生成 harness
-- `harness-starter-audio` —— 带附件校验的音频任务 harness
-
-它们仅为模板 —— 每个 `SKILL.md` 都注明「适配该模板时请替换为真实的 ……」。完整的技能开发指南见 [docs/app-skill-dev-guide-zh.md](./app-skill-dev-guide-zh.md)。
-
----
 
 ## 13. 平台技能 (ASR/TTS)
 
@@ -1920,7 +1615,7 @@ requires_env: MY_API_KEY
 配置文件 gateway 按以下优先级加载技能：
 
 1. `~/.octos/profiles/<profile>/data/skills/`（配置文件作用域的自定义技能）
-2. `<octos_home>/bundled-app-skills/`（内置：news、deep-search 等）
+2. `<octos_home>/bundled-app-skills/`（内置：deep-search 等）
 3. `<octos_home>/platform-skills/`（管理员加载的平台技能，如 ASR/TTS）
 
 独立项目运行还可以加载 `<project>/.octos/plugins/` 和
@@ -2201,23 +1896,12 @@ chmod +x .octos/skills/translator/main
 | **通道** | |
 | `TELEGRAM_BOT_TOKEN` | Telegram 机器人令牌 |
 | `DISCORD_BOT_TOKEN` | Discord 机器人令牌 |
-| `SLACK_BOT_TOKEN` | Slack 机器人令牌 |
-| `SLACK_APP_TOKEN` | Slack 应用级令牌 |
 | `FEISHU_APP_ID` | 飞书应用 ID |
 | `FEISHU_APP_SECRET` | 飞书应用密钥 |
 | `WECOM_CORP_ID` | 企业微信企业 ID |
 | `WECOM_AGENT_SECRET` | 企业微信应用密钥 |
 | `EMAIL_USERNAME` | 邮件账户用户名 |
 | `EMAIL_PASSWORD` | 邮件账户密码 |
-| **邮件（send-email 技能）** | |
-| `SMTP_HOST` | SMTP 服务器主机名 |
-| `SMTP_PORT` | SMTP 服务器端口 |
-| `SMTP_USERNAME` | SMTP 用户名 |
-| `SMTP_PASSWORD` | SMTP 密码 |
-| `SMTP_FROM` | SMTP 发件人地址 |
-| `LARK_APP_ID` | 飞书邮件应用 ID |
-| `LARK_APP_SECRET` | 飞书邮件应用密钥 |
-| `LARK_FROM_ADDRESS` | 飞书邮件发件人地址 |
 | **语音** | |
 | `ASR_API_URL` | 独立批量 ASR 服务基址；设置后转录不再走 OMiniX |
 | `OMINIX_API_URL` | OminiX ASR/TTS API 地址 |
@@ -2262,15 +1946,10 @@ chmod +x .octos/skills/translator/main
 │   │                           # crates/octos-agent/src/bundled_app_skills.rs）。
 │   │                           # 重新部署会刷新此目录；用户改动会被覆盖 ——
 │   │                           # 自定义请放到 skills/。
-│   ├── news/                   # news_fetch
 │   ├── deep-search/            # 多步研究（插件协议 v2）
 │   ├── deep-crawl/             # 站点爬取 + 合成（插件协议 v2）
-│   ├── send-email/             # SMTP 发送
-│   ├── account-manager/        # 子账户管理
-│   ├── time/                   # 时间 / 时区（二进制名 "clock"）
 │   ├── weather/                # Open-Meteo 天气
 │   ├── smart-home/             # 通过 profile 桥接列出/控制设备
-│   └── skill-evolve/           # SKILL.md 补丁队列（前台）
 ├── skills/                     # 用户安装的自定义技能
 │   │                           #（优先级：项目 > 配置 > 全局；重新部署不覆盖）。
 │   └── my-custom-skill/
@@ -2283,7 +1962,6 @@ chmod +x .octos/skills/translator/main
     └── chat_history            # Readline 历史（CLI）
 ```
 
-> **运行时目录里看不到**：`harness-starter-{audio,coding,generic,report}` 与 `wechat-bridge` 都是仅在 workspace 中的示例/工具 crate，位于 `crates/app-skills/`。它们能被 `cargo build --workspace` 编译，但不在 `BUNDLED_APP_SKILLS` 中，因此 gateway 不会把它们写入 `~/.octos/bundled-app-skills/`。需要看模板请直接打开源码树。
 
 ---
 

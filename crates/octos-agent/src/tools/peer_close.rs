@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use eyre::Result;
+use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -33,10 +34,12 @@ use serde_json::json;
 use super::{Tool, ToolResult};
 
 /// Host callback that closes (retires) a staged peer. The argument is the
-/// trimmed `slug`; the host authorizes (originator-only), evicts the live
-/// wire, and writes the durable close marker, returning a model-visible
-/// confirmation or an error string.
-pub type PeerCloseCallback = Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>;
+/// trimmed `slug`; the host authorizes (originator-only), writes the durable
+/// close marker, awaits the in-flight peer turn abort, collects/reclaims `wt/`,
+/// and evicts the live wire, returning a model-visible confirmation or an error
+/// string.
+pub type PeerCloseCallback =
+    Arc<dyn Fn(String) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
 
 /// `peer_close` tool. See the module docs for the retire semantics.
 pub struct PeerCloseTool {
@@ -102,14 +105,10 @@ impl Tool for PeerCloseTool {
         let input: Input = match serde_json::from_value(args.clone()) {
             Ok(i) => i,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "invalid peer_close arguments: {e}. \
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_close arguments: {e}. \
                          Required: {{\"slug\": string}}"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                )));
             }
         };
 
@@ -120,24 +119,16 @@ impl Tool for PeerCloseTool {
         let ident = input.slug.trim();
 
         if ident.is_empty() {
-            return Ok(ToolResult {
-                output: "peer_close requires a non-empty peer name (or slug)".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "peer_close requires a non-empty peer name (or slug)",
+            ));
         }
 
-        match (self.close)(ident.to_string()) {
-            Ok(text) => Ok(ToolResult {
-                output: text,
-                success: true,
-                ..Default::default()
-            }),
-            Err(e) => Ok(ToolResult {
-                output: format!("failed to close peer {ident}: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+        match (self.close)(ident.to_string()).await {
+            Ok(text) => Ok(ToolResult::ok(text)),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "failed to close peer {ident}: {e}"
+            ))),
         }
     }
 }

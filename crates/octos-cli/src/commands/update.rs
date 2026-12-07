@@ -52,7 +52,6 @@ fn octos_server_spec() -> ProductSpec {
     )
     .with_github_token_env("OCTOS_GITHUB_TOKEN")
     .with_brew_formula("octos-org/octos/octos")
-    .with_npm_package("@octos-org/octos")
     .with_cargo_install("octos-cli")
     .with_cargo_dist_app("octos")
 }
@@ -158,10 +157,10 @@ fn render_check(
     if matches!(
         plan,
         UpdatePlan::UpdateAvailable { .. } | UpdatePlan::SelfUpdateAllowed
-    ) {
-        if let Some(hint) = method.upgrade_hint(spec) {
-            text.push_str(&format!("  upgrade with: {hint}\n"));
-        }
+    ) && let Some(hint) = method.upgrade_hint(spec)
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(text, "  upgrade with: {hint}");
     }
 
     let latest = match plan {
