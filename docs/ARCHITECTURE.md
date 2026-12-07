@@ -2,12 +2,12 @@
 
 ## Overview
 
-octos is a 39-member Rust workspace (Edition 2024, rust-version 1.85.0) providing an embeddable agent kernel, a coding-agent CLI, and a multi-channel messaging gateway. Pure Rust TLS via rustls (no OpenSSL). Error handling via `eyre`/`color-eyre`. The authoritative membership list is the workspace `members` array in [the root manifest](../Cargo.toml).
+octos is a Rust workspace (Edition 2024, rust-version 1.85.0) providing an embeddable agent kernel, a coding-agent CLI, and a multi-channel messaging gateway. Pure Rust TLS via rustls (no OpenSSL). Error handling via `eyre`/`color-eyre`. The authoritative membership list is the workspace `members` array in [the root manifest](../Cargo.toml).
 
 For the background-task delivery model used by web chat, see [SESSION_EVENT_ARCHITECTURE.md](SESSION_EVENT_ARCHITECTURE.md).
 For the next hardening/generalization round after the runtime refactor, see [OCTOS_RUNTIME_PHASE2.md](OCTOS_RUNTIME_PHASE2.md).
 
-**Workspace members** (the `members` list in `Cargo.toml` is the source of truth — do not copy a count into this document):
+**Workspace layout**:
 - Foundation and integrations: `octos-core`, `octos-ui-protocol`, `octos-runtime-support`, `octos-diagnostics`, `octos-research`, `octos-plugin`, `octos-sandbox`
 - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`
 - Host and execution: `octos-server`, `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
@@ -156,6 +156,7 @@ pub struct Error {
 
 <!-- ANCHOR_END: arch-octos-core-b -->
 
+<!-- ANCHOR: arch-octos-llm-providers -->
 ## octos-llm — LLM Provider Abstraction
 
 ### Provider Trait
@@ -255,6 +256,8 @@ pub struct CreateParams {
 | Ollama | — | localhost:11434/v1 | llama3.2 | (none) |
 | vLLM | — | (user-provided) | (user-provided) | VLLM_API_KEY |
 
+<!-- ANCHOR_END: arch-octos-llm-providers -->
+
 ### Anthropic-Compatible Providers
 
 | Provider | Aliases | Base URL | Default Model | API Key Env |
@@ -262,6 +265,7 @@ pub struct CreateParams {
 | Z.AI | zai, z.ai | api.z.ai/api/paas/v4 (OpenAI-compatible; `zai-coding`: api.z.ai/api/coding/paas/v4) | glm-5-turbo | ZAI_API_KEY |
 | R9S | r9s.ai | api.r9s.ai/v1 | claude-sonnet-4-6 | R9S_API_KEY |
 
+<!-- ANCHOR: arch-octos-llm-model-streaming -->
 ### ModelHints (OpenAI provider)
 
 Auto-detected from model name at construction, overridable via config `model_hints`:
@@ -303,6 +307,8 @@ pub struct RetryConfig {
 2. reqwest: `is_connect()` or `is_timeout()`
 3. String fallback: "connection refused", "timed out", "overloaded"
 
+<!-- ANCHOR_END: arch-octos-llm-model-streaming -->
+
 ### Provider Failover Chain
 
 `ProviderChain` wraps multiple `Arc<dyn LlmProvider>` and transparently fails over on retriable errors. Configured via `fallback_models` in config.
@@ -335,6 +341,7 @@ Sub-agent multi-model routing. Routes different sub-agent tasks to different pro
 Client for OminiX TTS and the shared JSON batch-ASR contract. Voice input uses
 `ASR_API_URL` when configured and otherwise falls back to OminiX.
 
+<!-- ANCHOR: arch-octos-llm-estimation-embedding -->
 ### Token Estimation
 
 ```rust
@@ -382,10 +389,13 @@ Two implementations:
 
 **The index is sized from the embedder.** `EpisodeStore` builds its HNSW index at one fixed width and `HybridIndex::insert` DROPS any vector that does not match, degrading that episode to BM25-only — so the store is opened with `embedder.dimension()`, not a constant. Two consequences: Matryoshka truncation only goes *down* (a 768-d model can never fill a 1536-d index), and changing provider or model invalidates a populated index. Embeddings from different backends are not interchangeable — measured agreement between the two above is 0.96–0.99 cosine, the same order as the gap between genuinely related documents — so stored episodes must be re-embedded after a switch.
 
+<!-- ANCHOR_END: arch-octos-llm-estimation-embedding -->
+
 ### Transcription
 
 **Voice platform skill** — audio is transcribed at the gateway layer, not in `octos-llm`. The gateway spawns the installed `voice` platform-skill binary (`platform-skills/voice/main` under the gateway home: `--octos-home`, else `<cwd>/.octos`) with the `voice_transcribe` subcommand, `{"audio_path", "language"?}` JSON on stdin and `{"success", "output"}` JSON on stdout; 120s timeout. Transcription is wired only when that binary exists and an ASR endpoint is available (`ASR_API_URL`, else a discovered OminiX server — audio goes to that endpoint, see OminixClient). Transcript text merges into the inbound message content (`voice_transcript` metadata), audio-only messages whose transcripts are all rejected skip agent dispatch, and the per-profile ASR language override is re-resolved per message (`octos-cli/src/commands/gateway/message_preprocessing.rs:515`, wiring at `octos-cli/src/commands/gateway/gateway_runtime.rs:613`).
 
+<!-- ANCHOR: arch-octos-llm-capabilities -->
 ### Vision
 
 `encode_image(path) -> (mime_type, base64_data)` — JPEG/PNG/GIF/WebP. `is_image(path) -> bool`.
@@ -407,6 +417,8 @@ Two implementations:
 `ModelCatalog` with `ModelInfo` (id, name, provider, context_window, max_output_tokens, capabilities, cost, aliases). Lookup by ID or alias via HashMap index. `with_defaults()` pre-registers 4 models (Claude Sonnet 4, Claude Haiku 4.5, GPT-4o, Gemini 2.5 Flash). `by_provider()` and `with_capability()` for filtered queries.
 
 ---
+
+<!-- ANCHOR_END: arch-octos-llm-capabilities -->
 
 ## octos-memory — Persistence & Search
 
@@ -636,6 +648,7 @@ Triggered when estimated tokens exceed 80% of context window / 1.2 safety margin
 
 Bounded supervisor that owns the lifecycle of agent tasks. Caps fan-out (#610 fleet-stability). Reaps orphan tasks (#609). Validates audio attachments (header + silence + duration). Coordinates cancel/restart with the swarm + native workflow hosts.
 
+<!-- ANCHOR: arch-octos-agent-tools -->
 ### Prompt Guard (`prompt_guard.rs`)
 
 Prompt injection detection. `ThreatKind` enum classifies detected threats. Scans user input before passing to the agent.
@@ -660,6 +673,8 @@ pub struct ToolResult {
 ```
 
 **ToolRegistry**: `HashMap<String, Arc<dyn Tool>>` with `provider_policy: Option<ToolPolicy>` for soft filtering.
+
+<!-- ANCHOR_END: arch-octos-agent-tools -->
 
 ### Built-in Tools
 
@@ -783,6 +798,7 @@ pub enum SandboxMode { Auto, Bwrap, Macos, Docker, AppContainer, None }
 
 **Read isolation**: SBPL on macOS supports `read_allow_paths` so the agent can be granted minimum-necessary read access (e.g. just the project directory + system libs) instead of full file-read.
 
+<!-- ANCHOR: arch-octos-agent-hooks-skills -->
 ### Hooks System
 
 Lifecycle hooks run shell commands at agent events. Configured via `hooks` array in config.
@@ -882,6 +898,8 @@ pub struct SkillsLoader {
 - `get_always_skills()` — filters skills where `always: true` AND `available: true`.
 - `load_skills_for_context(names)` — loads multiple skills, joins with `\n---\n`.
 
+<!-- ANCHOR_END: arch-octos-agent-hooks-skills -->
+
 #### Built-in Skills (3, compile-time `include_str!()`)
 
 ```rust
@@ -894,6 +912,7 @@ pub const BUILTIN_SKILLS: &[(&str, &str)] = &[...];  // (name, content) pairs
 | skill-store | Skill store browsing and installation |
 | skill-creator | Create new skills |
 
+<!-- ANCHOR: arch-octos-agent-skill-integration -->
 #### CLI Management (`octos skills`)
 
 - `list` — shows built-in skills (with override status) + workspace skills
@@ -925,6 +944,8 @@ Plugins extend the agent with external tools via standalone executables. Each pl
 ```
 
 **Discovery order**: `Config::plugin_dirs_from_project()` scans deployment-scoped `<octos_home>/plugins`, `<octos_home>/skills`, `<octos_home>/bundled-app-skills`, and `OCTOS_SKILLS_PATH`; managed profile gateways then layer platform skills and the active profile's `data/skills/` directory on top. Legacy HOME-rooted globals (`~/.octos/plugins`, `~/.octos/skills`) are no longer scanned except for a one-shot migration warning.
+
+<!-- ANCHOR_END: arch-octos-agent-skill-integration -->
 
 #### PluginManifest
 
@@ -986,6 +1007,7 @@ pub struct PluginLoader;  // stateless, all methods are associated functions
 9. Auto-inject `SKILL.md` as system prompt fragment when skill has spawn_only tools
 10. Return total tool count. Failed plugins are skipped with warning, not fatal.
 
+<!-- ANCHOR: arch-octos-agent-plugin-tool -->
 #### PluginTool — Execution Protocol
 
 ```rust
@@ -1012,6 +1034,8 @@ pub struct PluginTool {
 - Timeout → eyre error with plugin name, tool name, and duration
 - JSON parse failure → graceful fallback to raw output
 
+<!-- ANCHOR_END: arch-octos-agent-plugin-tool -->
+
 #### spawn_only Tools
 
 Plugin tools marked `spawn_only: true` in `manifest.json` are auto-intercepted during execution. Instead of running inline, the tool call is wrapped in `tokio::spawn` and returns immediately with "Background task started". No LLM cooperation needed — works transparently with any model.
@@ -1020,6 +1044,7 @@ Plugin tools marked `spawn_only: true` in `manifest.json` are auto-intercepted d
 
 **Visibility**: spawn_only tools remain visible in tool specs (the LLM can see and call them) for the life of the session — there is no recency-based eviction that could hide them.
 
+<!-- ANCHOR: arch-octos-agent-progress -->
 ### Progress Reporting
 
 The agent emits structured events during execution via a trait-based observer pattern. Consumers (CLI, REST API) implement the trait to render progress in their own format.
@@ -1099,6 +1124,8 @@ Detects repetitive agent behavior (e.g., calling the same tool with same args). 
 
 ---
 
+<!-- ANCHOR_END: arch-octos-agent-progress -->
+
 ## octos-bus — Gateway Infrastructure
 
 ### Message Bus
@@ -1149,6 +1176,7 @@ pub trait Channel: Send + Sync {
 
 **Transcription**: Voice/audio auto-transcribed by the voice platform skill before agent processing (see Transcription).
 
+<!-- ANCHOR: arch-octos-bus-services -->
 ### Message Coalescing
 
 Splits oversized messages into channel-safe chunks:
@@ -1189,6 +1217,8 @@ Periodic check of `HEARTBEAT.md` (default: 30 min interval). Sends content to ag
 
 ---
 
+<!-- ANCHOR_END: arch-octos-bus-services -->
+
 ## octos-cli — CLI & Configuration
 
 ### Commands
@@ -1210,6 +1240,7 @@ Periodic check of `HEARTBEAT.md` (default: 30 min interval). Sends content to ag
 | `docs` | Generate tool + provider documentation |
 | `serve` | REST API server (feature: api) — axum on 127.0.0.1:50080 (`--host` to override). On first launch with no admin profile, the embedded dashboard runs the **setup wizard** (deployment-mode → SMTP → LLM provider → admin profile). Setup endpoints under `/api/admin/setup/{state,step,complete,skip}`. |
 
+<!-- ANCHOR: arch-octos-cli-configuration -->
 ### Configuration
 
 Loaded from `.octos/config.json` (local) or `~/.config/octos/config.json` (global). Local takes precedence.
@@ -1242,6 +1273,8 @@ Polls every 5 seconds. SHA-256 hash comparison of file contents.
 **Hot-reloadable**: system_prompt, max_history (applied live).
 
 **Restart-required**: provider, model, base_url, api_key_env, sandbox, mcp_servers, hooks, gateway.queue_mode, channels.
+
+<!-- ANCHOR_END: arch-octos-cli-configuration -->
 
 ### REST API (feature: `api`)
 
@@ -1366,6 +1399,7 @@ Standalone helper binary (`crates/octos-sandbox/src/main.rs`) that wraps a child
 
 ---
 
+<!-- ANCHOR: arch-data-flows-features -->
 ## Data Flows
 
 ### Chat Mode
@@ -1427,6 +1461,8 @@ wecom    = ["octos-bus/wecom"]
 ```
 
 ---
+
+<!-- ANCHOR_END: arch-data-flows-features -->
 
 ## File Layout
 
@@ -1547,6 +1583,7 @@ crates/
 
 ---
 
+<!-- ANCHOR: arch-concurrency -->
 ## Concurrency Model
 
 ### Why Rust
@@ -1603,6 +1640,8 @@ LLM response: [web_search, read_file, send_email]
                           ↓
                     Next LLM call
 ```
+
+<!-- ANCHOR_END: arch-concurrency -->
 
 ### Sub-Agent Modes (spawn / delegate)
 

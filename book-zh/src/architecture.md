@@ -4,12 +4,9 @@
 
 octos 是一个 Rust 工作区（Edition 2024，rust-version 1.85.0），提供编码 Agent CLI 和多频道消息网关。通过 rustls 实现纯 Rust TLS（无 OpenSSL 依赖）。错误处理使用 `eyre`/`color-eyre`。
 
-**工作区成员**（取自 `Cargo.toml`）：
-- **分层核心**（6 个）：`octos-core`（共享类型）→ `octos-memory` + `octos-llm` → `octos-agent`（agent 循环、工具、沙箱、MCP、压缩）→ `octos-cli`（命令、配置、serve/API），外加 `octos-bus`（14 个渠道、会话、合并、cron）与 `octos-diagnostics`（支撑 `octos doctor`）。
-- **agent 周边**（2 个）：`octos-plugin`（插件/技能 SDK）、`octos-sandbox`。
-- **内置技能 crate**（5 个）：`crates/app-skills/` 下每个应用技能都是独立 crate——`deep-search`、`deep-crawl`、`weather`、`smart-home`——再加上 `platform-skills/voice`（ASR/TTS）。
+工作区成员以[根目录 Cargo.toml](https://github.com/octos-org/octos/blob/main/Cargo.toml)为准。
 
-（Web SPA 与终端客户端分别位于独立的 `octos-web` 和 `octoscode` 仓库，通过 UI Protocol 与 `octos serve` 通信。）
+[Octoscode Web](https://github.com/octos-org/octoscode-web) 和 [Octoscode 终端客户端](https://github.com/octos-org/octoscode) 通过 UI Protocol 连接 `octos serve`。
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
