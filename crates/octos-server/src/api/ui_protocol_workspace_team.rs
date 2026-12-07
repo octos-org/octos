@@ -159,7 +159,7 @@ async fn projection(
 /// Re-list after reconnect recovers the complete authoritative snapshot.
 pub(super) async fn emit_updates(ws: &WsConnection, state: &Arc<AppState>) {
     let teams = &state.ui_protocol.workspace_teams;
-    for (profile, session, previous) in teams.watches(ws.connection_id().0) {
+    for ((profile, session), previous) in teams.watches(ws.connection_id().0) {
         let Some(runtime) = resolve_session_profile_runtime(state, Some(&profile)) else {
             continue;
         };
@@ -172,7 +172,7 @@ pub(super) async fn emit_updates(ws: &WsConnection, state: &Arc<AppState>) {
             continue;
         };
         let next = projection(state, &runtime, &session, &team).await;
-        if next != previous
+        if &next != previous.as_ref()
             && send_raw_notification_ephemeral(ws, team::UPDATED, next.clone()).is_ok()
         {
             teams.watch(ws.connection_id().0, &profile, &session, next);

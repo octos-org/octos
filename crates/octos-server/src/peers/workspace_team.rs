@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use octos_core::SessionKey;
 use serde::{Deserialize, Serialize};
@@ -163,13 +163,15 @@ impl Team {
     }
 }
 
+type TeamWatches = HashMap<(String, SessionKey), Arc<serde_json::Value>>;
+
 #[derive(Default)]
 struct State {
     teams: HashMap<PathBuf, Team>,
     // Presence is deliberately not durable. Restart does not imply that old
     // clients are connected. Multiple UIs on one session remain one member.
     connections: HashMap<(PathBuf, SessionKey), HashSet<u64>>,
-    watches: HashMap<u64, HashMap<(String, SessionKey), serde_json::Value>>,
+    watches: HashMap<u64, TeamWatches>,
 }
 
 #[derive(Default)]
@@ -367,19 +369,16 @@ impl WorkspaceTeams {
                 .watches
                 .entry(connection)
                 .or_default()
-                .insert((profile.to_owned(), session.clone()), snapshot);
+                .insert((profile.to_owned(), session.clone()), Arc::new(snapshot));
         }
     }
 
-    pub fn watches(&self, connection: u64) -> Vec<(String, SessionKey, serde_json::Value)> {
+    pub fn watches(&self, connection: u64) -> TeamWatches {
         self.0
             .lock()
             .ok()
             .and_then(|state| state.watches.get(&connection).cloned())
             .unwrap_or_default()
-            .into_iter()
-            .map(|((profile, session), snapshot)| (profile, session, snapshot))
-            .collect()
     }
 
     pub fn get(
