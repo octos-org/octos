@@ -82,6 +82,9 @@ pub enum TeamAuthError {
     Expired,
     Revoked,
     AlreadyAccepted,
+    /// Conditional write lost the race: the roster revision the client
+    /// submitted no longer matches the server's current state.
+    Conflict(String),
     Internal(String),
 }
 
@@ -96,6 +99,7 @@ impl std::fmt::Display for TeamAuthError {
             Self::Expired => write!(f, "invitation has expired"),
             Self::Revoked => write!(f, "invitation was revoked"),
             Self::AlreadyAccepted => write!(f, "invitation has already been accepted"),
+            Self::Conflict(m) => f.write_str(m),
         }
     }
 }
