@@ -1577,7 +1577,9 @@ impl ApiChannel {
                     seq,
                     "persisted file/notification to canonical per-user session"
                 );
-                Some(message_info_from_history_message(&message, &data_dir, seq))
+                Some(message_info_from_history_message(
+                    &message, None, &data_dir, seq,
+                ))
             }
             Err(error) => {
                 tracing::warn!(
@@ -2016,13 +2018,25 @@ fn sanitize_message_file_markers(content: &str, data_dir: &Path) -> String {
 
 fn message_info_from_history_message(
     message: &Message,
+    tool_name: Option<&str>,
     data_dir: &Path,
     seq: usize,
 ) -> MessageInfo {
+    // Shared user-transcript projection (#3498): media-view rows lose their
+    // model-routing fields on the gateway lane too; everything else is
+    // byte-identical.
+    let content = if message.role == MessageRole::Tool {
+        octos_core::transcript_projection::strip_model_internal_media_fields(
+            tool_name,
+            &message.content,
+        )
+    } else {
+        message.content.clone()
+    };
     MessageInfo {
         seq: Some(seq),
         role: message.role.to_string(),
-        content: sanitize_message_file_markers(&message.content, data_dir),
+        content: sanitize_message_file_markers(&content, data_dir),
         timestamp: message.timestamp.to_rfc3339(),
         tool_call_id: message.tool_call_id.clone(),
         media: message
@@ -2135,7 +2149,8 @@ async fn replay_committed_session_results(
                     continue;
                 }
                 let payload = build_session_result_event_from_message(
-                    message_info_from_history_message(message, &data_dir, seq),
+                    // Assistant-only lane: no tool rows, no media projection.
+                    message_info_from_history_message(message, None, &data_dir, seq),
                     topic,
                 )
                 .to_string();
@@ -2186,7 +2201,8 @@ async fn replay_committed_session_results(
                         continue;
                     }
                     let payload = build_session_result_event_from_message(
-                        message_info_from_history_message(message, &data_dir, seq),
+                        // Assistant-only lane: no tool rows, no media projection.
+                        message_info_from_history_message(message, None, &data_dir, seq),
                         topic_str.as_deref(),
                     )
                     .to_string();
@@ -2468,19 +2484,23 @@ async fn handle_session_messages(
     if params.source.as_deref() == Some("full") {
         for candidate in &candidates {
             if let Some(session) = session_loader.load(candidate).await {
+                let tool_names = octos_core::transcript_projection::resolve_tool_names_positionally(
+                    &session.messages,
+                );
                 let messages: Vec<MessageInfo> = session
                     .messages
                     .iter()
+                    .zip(&tool_names)
                     .enumerate()
-                    .filter(|(seq, message)| {
+                    .filter(|(seq, (message, _))| {
                         params.since_seq.is_none_or(|since| *seq > since)
                             && (message.role != MessageRole::Assistant
                                 || assistant_message_has_displayable_content(message))
                     })
                     .skip(offset)
                     .take(limit)
-                    .map(|(seq, message)| {
-                        message_info_from_history_message(message, &data_dir, seq)
+                    .map(|(seq, (message, tool_name))| {
+                        message_info_from_history_message(message, *tool_name, &data_dir, seq)
                     })
                     .collect();
                 return Json(messages).into_response();
@@ -2494,21 +2514,29 @@ async fn handle_session_messages(
             let total_messages = session.messages.len();
             let history = session.get_history(fetch_count).to_vec();
             let base_seq = total_messages.saturating_sub(history.len());
+            let tool_names =
+                octos_core::transcript_projection::resolve_tool_names_positionally(&history);
             let messages: Vec<MessageInfo> = history
                 .iter()
+                .zip(&tool_names)
                 .enumerate()
-                .filter(|(seq, _)| {
+                .filter(|(seq, (_, _))| {
                     let absolute_seq = base_seq + *seq;
                     params.since_seq.is_none_or(|since| absolute_seq > since)
                 })
-                .filter(|(_, message)| {
+                .filter(|(_, (message, _))| {
                     message.role != MessageRole::Assistant
                         || assistant_message_has_displayable_content(message)
                 })
                 .skip(offset)
                 .take(limit)
-                .map(|(seq, message)| {
-                    message_info_from_history_message(message, &data_dir, base_seq + seq)
+                .map(|(seq, (message, tool_name))| {
+                    message_info_from_history_message(
+                        message,
+                        *tool_name,
+                        &data_dir,
+                        base_seq + seq,
+                    )
                 })
                 .collect();
             if !messages.is_empty() {

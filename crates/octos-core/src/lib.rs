@@ -15,6 +15,7 @@ pub mod secret_redaction;
 pub mod spend;
 mod task;
 pub mod task_inputs;
+pub mod transcript_projection;
 mod types;
 mod utils;
 

@@ -3842,15 +3842,9 @@ pub(super) async fn handle_task_restart_from_node(
 /// longer holds. One pass over the whole transcript, so a hydrate `after`
 /// cursor that skips the call row still names its result.
 pub(super) fn hydrated_tool_names(messages: &[Message]) -> impl Iterator<Item = Option<&str>> {
-    let mut names: HashMap<&str, &str> = HashMap::new();
-    messages.iter().map(move |msg| {
-        for call in msg.tool_calls.iter().flatten() {
-            names.insert(call.id.as_str(), call.name.as_str());
-        }
-        msg.tool_call_id
-            .as_deref()
-            .and_then(|id| names.get(id).copied())
-    })
+    // Shared positional pair-and-consume resolution (octos-core): a reused
+    // call id binds each result to its own turn's declaration.
+    octos_core::transcript_projection::resolve_tool_names_positionally(messages).into_iter()
 }
 
 /// A transcript row's tool calls as hydrate carries them (UPCR-2026-039):

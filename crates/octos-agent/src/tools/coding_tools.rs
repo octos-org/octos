@@ -2894,19 +2894,7 @@ impl ViewImageTool {
 /// only where a preview/transcript is projected for users, and before any
 /// truncation (a truncated payload no longer parses).
 pub fn strip_model_internal_media_fields(tool_name: &str, content: &str) -> String {
-    if !matches!(tool_name, "view_image" | "view_video") {
-        return content.to_string();
-    }
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(content) else {
-        return content.to_string();
-    };
-    let Some(object) = value.as_object_mut() else {
-        return content.to_string();
-    };
-    object.remove("shown_to_model");
-    object.remove("not_shown_because");
-    object.remove("note");
-    value.to_string()
+    octos_core::transcript_projection::strip_model_internal_media_fields(Some(tool_name), content)
 }
 
 /// Detected image format reported back to the model. Recognized purely from

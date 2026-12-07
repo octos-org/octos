@@ -455,6 +455,16 @@ async fn handle_session_hydrate(
                 .collect()
         };
         let project = |seq: usize, msg: &Message, tool_name: Option<&str>, content: String| {
+            // Shared user-transcript projection (#3498): media-view rows lose
+            // their model-routing fields on EVERY hydrate lane (first page
+            // and cursor chunks alike); the model history keeps them.
+            let content = if msg.role == MessageRole::Tool {
+                octos_core::transcript_projection::strip_model_internal_media_fields(
+                    tool_name, &content,
+                )
+            } else {
+                content
+            };
             let canonical_identity = canonical_identities.get(&seq);
             let seq = seq as u64;
             // V2 clients get a transcript identity that matches
