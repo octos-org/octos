@@ -167,6 +167,13 @@ pub(crate) struct RoundOut {
     pub notes: Vec<String>,
 }
 
+/// Order-preserving push-if-absent for the run's deduped string logs.
+pub(crate) fn push_unique(list: &mut Vec<String>, item: String) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
 pub(crate) fn api_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -327,9 +334,7 @@ async fn run_parallel(
     });
     let results = futures::future::join_all(futs).await;
     for p in providers {
-        if !out.tried.iter().any(|t| t == p.id()) {
-            out.tried.push(p.id().to_string());
-        }
+        push_unique(&mut out.tried, p.id().to_string());
     }
     let mut seen: HashSet<String> = out
         .hits
@@ -345,9 +350,7 @@ async fn run_parallel(
                 }
                 out.providers.push(p.id().to_string());
                 for n in po.notes {
-                    if !out.notes.contains(&n) {
-                        out.notes.push(n);
-                    }
+                    push_unique(&mut out.notes, n);
                 }
                 if !po.answer.trim().is_empty() {
                     if !out.answer.is_empty() {
@@ -401,7 +404,6 @@ async fn run_provider(
             let body = get_text(client.get(url), "GDELT").await?;
             ProviderOut {
                 hits: free::parse_gdelt(&body)?,
-                answer: String::new(),
                 ..Default::default()
             }
         }
@@ -413,7 +415,6 @@ async fn run_provider(
             hits.truncate(count as usize);
             ProviderOut {
                 hits,
-                answer: String::new(),
                 ..Default::default()
             }
         }
@@ -425,7 +426,6 @@ async fn run_provider(
             hits.truncate(count as usize);
             ProviderOut {
                 hits,
-                answer: String::new(),
                 ..Default::default()
             }
         }
@@ -550,7 +550,6 @@ async fn run_provider(
             default_notice_once();
             ProviderOut {
                 hits: crate::ddg_search(query, count).await?,
-                answer: String::new(),
                 ..Default::default()
             }
         }
@@ -561,7 +560,6 @@ async fn run_provider(
             default_notice_once();
             ProviderOut {
                 hits: crate::bing_cdp_search(query, count).await?,
-                answer: String::new(),
                 ..Default::default()
             }
         }
@@ -742,7 +740,6 @@ pub(crate) fn parse_keenable(text: &str) -> Result<ProviderOut, String> {
         .collect();
     Ok(ProviderOut {
         hits,
-        answer: String::new(),
         ..Default::default()
     })
 }
@@ -762,7 +759,6 @@ pub(crate) fn parse_brave(text: &str) -> Result<ProviderOut, String> {
         .collect();
     Ok(ProviderOut {
         hits,
-        answer: String::new(),
         ..Default::default()
     })
 }
@@ -783,7 +779,6 @@ pub(crate) fn parse_you(text: &str) -> Result<ProviderOut, String> {
         .collect();
     Ok(ProviderOut {
         hits,
-        answer: String::new(),
         ..Default::default()
     })
 }
@@ -938,11 +933,6 @@ impl Reader {
 /// inside the browser (request interception) and reports the navigation
 /// chain; the shared reader re-validates it before accepting the HTML.
 async fn render_with_browser(url: &str) -> Result<reader::Rendered, String> {
-    let _permit = crate::browser_semaphore()
-        .acquire()
-        .await
-        .map_err(|_| "browser semaphore closed".to_string())?;
-    let bin = crate::find_deep_crawl_bin().ok_or("deep_crawl binary not found")?;
     let input = serde_json::json!({
         "url": url,
         "max_depth": 0,
@@ -951,7 +941,7 @@ async fn render_with_browser(url: &str) -> Result<reader::Rendered, String> {
     });
     // Room for deep_crawl's wait on a self-clearing check (~10 s) on top of
     // a slow render.
-    let stdout = crate::run_deep_crawl(&bin, &input, Duration::from_secs(60)).await?;
+    let stdout = crate::run_one_page_crawl(&input).await?;
     parse_render_output(&stdout, url)
 }
 
