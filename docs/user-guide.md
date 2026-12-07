@@ -261,8 +261,8 @@ octos auth issue-work-secret \
   --ttl 1h \
   --api-base-url http://127.0.0.1:50080
 
-# List recorded grants (SHA-256 hash prefixes only; the token is never stored)
-octos auth list-work-secrets
+# List recorded grants (SHA-256 hashes only; sorted by expiry/created/session/hash)
+octos auth list-work-secrets [--status all|active|expired|revoked] [--profile <id>] [--session <id>] [--json]
 
 # Revoke before expiry
 octos auth revoke-work-secret '<secret>'

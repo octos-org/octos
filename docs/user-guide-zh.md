@@ -171,8 +171,8 @@ octos auth issue-work-secret \
   --ttl 1h \
   --api-base-url http://127.0.0.1:50080
 
-# 列出已记录的授权（只有 SHA-256 哈希前缀；令牌从不落盘）
-octos auth list-work-secrets
+# 列出已记录的授权（仅 SHA-256 哈希；按过期时间/创建时间/会话/哈希稳定排序）
+octos auth list-work-secrets [--status all|active|expired|revoked] [--profile <id>] [--session <id>] [--json]
 
 # 在过期前撤销
 octos auth revoke-work-secret '<secret>'

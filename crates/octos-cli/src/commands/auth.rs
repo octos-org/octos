@@ -2,10 +2,11 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use colored::Colorize;
 use eyre::Result;
 use octos_agent::bridge::work_secret::{WorkSecret, WorkSecretGrantRecord, WorkSecretGrantStore};
+use serde::Serialize;
 
 use super::Executable;
 use crate::auth::{AuthStore, keychain, oauth, token};
@@ -22,6 +23,56 @@ fn open_global_auth_store() -> Result<AuthStore> {
     let ctx = resolve_config_context(None);
     run_migrations(&ctx);
     AuthStore::open(&ctx)
+}
+
+/// Status filter for `octos auth list-work-secrets`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WorkSecretStatusFilter {
+    /// Include active, expired, and revoked grants (preserves audit history).
+    All,
+    /// Include only currently valid, non-revoked, non-expired grants.
+    Active,
+    /// Include only non-revoked grants past their expiry time.
+    Expired,
+    /// Include only explicitly revoked grants.
+    Revoked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkSecretGrantStatus {
+    Active,
+    Expired,
+    Revoked,
+}
+
+struct WorkSecretListFilter<'a> {
+    status: WorkSecretStatusFilter,
+    profile: Option<&'a str>,
+    session: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkSecretListJson {
+    store_path: String,
+    generated_at: chrono::DateTime<chrono::Utc>,
+    grants: Vec<WorkSecretGrantJson>,
+}
+
+#[derive(Debug, Serialize)]
+struct WorkSecretGrantJson {
+    session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_id: Option<String>,
+    status: WorkSecretGrantStatus,
+    token_hash_prefix: String,
+    token_hash: String,
+    api_base_url: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    ttl: String,
 }
 
 /// Manage authentication for LLM providers.
@@ -139,12 +190,29 @@ pub enum AuthAction {
 
     /// List issued work secret grants (hashes only; the token is never stored).
     ///
+    /// Grants are sorted by expiry, creation time, session id, and token hash.
+    /// Revoked grants remain listed by default for audit visibility; pass
+    /// `--status active` to exclude expired and revoked entries. Re-issuing
+    /// for the same session replaces its earlier grant in place.
+    ///
     /// See docs/OCTOS_WORK_SECRET_SESSION_INGRESS.md.
     #[command(name = "list-work-secrets")]
     ListWorkSecrets {
         /// Data directory that `octos serve` uses.
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Filter grants by lifecycle status (default: all).
+        #[arg(long, value_enum, default_value_t = WorkSecretStatusFilter::All)]
+        status: WorkSecretStatusFilter,
+        /// Filter to grants bound to this exact profile id.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Filter to grants bound to this exact session id.
+        #[arg(long)]
+        session: Option<String>,
+        /// Emit machine-readable JSON instead of formatted text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -185,7 +253,19 @@ impl AuthCommand {
                 token_or_secret,
                 data_dir,
             } => revoke_work_secret(&token_or_secret, data_dir),
-            AuthAction::ListWorkSecrets { data_dir } => list_work_secrets(data_dir),
+            AuthAction::ListWorkSecrets {
+                data_dir,
+                status,
+                profile,
+                session,
+                json,
+            } => list_work_secrets(
+                data_dir,
+                status,
+                profile.as_deref(),
+                session.as_deref(),
+                json,
+            ),
         }
     }
 }
@@ -755,22 +835,138 @@ fn revoke_work_secret(token_or_secret: &str, data_dir: Option<PathBuf>) -> Resul
     Ok(())
 }
 
-fn list_work_secrets(data_dir: Option<PathBuf>) -> Result<()> {
+fn list_work_secrets(
+    data_dir: Option<PathBuf>,
+    status: WorkSecretStatusFilter,
+    profile: Option<&str>,
+    session: Option<&str>,
+    json: bool,
+) -> Result<()> {
     let store = open_grant_store(data_dir)?;
-    let grants = store.list()?;
-    if grants.is_empty() {
-        println!("No work secret grants in {}.", store.path().display());
+    let recorded = store.list()?;
+    let now = chrono::Utc::now();
+    let filter = WorkSecretListFilter {
+        status,
+        profile,
+        session,
+    };
+    let grants = select_work_secret_grants(recorded, &filter, now);
+    if json {
+        let payload = build_work_secret_list_json(store.path(), &grants, now);
+        println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
     }
-    let now = chrono::Utc::now();
+    if grants.is_empty() {
+        let has_filters =
+            status != WorkSecretStatusFilter::All || profile.is_some() || session.is_some();
+        if has_filters {
+            println!(
+                "No matching work secret grants in {}.",
+                store.path().display()
+            );
+        } else {
+            println!("No work secret grants in {}.", store.path().display());
+        }
+        return Ok(());
+    }
     println!(
         "{}",
-        format!("Work secret grants in {}:", store.path().display()).bold()
+        format!(
+            "Work secret grants in {} (re-issuing for a session replaces its earlier grant; revoked grants stay listed unless filtered with --status active):",
+            store.path().display()
+        )
+        .bold()
     );
     for grant in &grants {
         println!("{}", format_work_secret_grant(grant, now));
     }
     Ok(())
+}
+
+fn work_secret_status(
+    grant: &WorkSecretGrantRecord,
+    now: chrono::DateTime<chrono::Utc>,
+) -> WorkSecretGrantStatus {
+    if grant.revoked_at.is_some() {
+        WorkSecretGrantStatus::Revoked
+    } else if grant.active(now) {
+        WorkSecretGrantStatus::Active
+    } else {
+        WorkSecretGrantStatus::Expired
+    }
+}
+
+fn select_work_secret_grants(
+    mut grants: Vec<WorkSecretGrantRecord>,
+    filter: &WorkSecretListFilter<'_>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<WorkSecretGrantRecord> {
+    grants.retain(|grant| {
+        let status_ok = match filter.status {
+            WorkSecretStatusFilter::All => true,
+            WorkSecretStatusFilter::Active => {
+                work_secret_status(grant, now) == WorkSecretGrantStatus::Active
+            }
+            WorkSecretStatusFilter::Expired => {
+                work_secret_status(grant, now) == WorkSecretGrantStatus::Expired
+            }
+            WorkSecretStatusFilter::Revoked => {
+                work_secret_status(grant, now) == WorkSecretGrantStatus::Revoked
+            }
+        };
+        let profile_ok = filter
+            .profile
+            .is_none_or(|profile| grant.profile_id.as_deref() == Some(profile));
+        let session_ok = filter
+            .session
+            .is_none_or(|session| grant.session_id == session);
+        status_ok && profile_ok && session_ok
+    });
+    grants.sort_by(|a, b| {
+        (
+            a.expires_at,
+            a.created_at,
+            a.session_id.as_str(),
+            a.token_hash.as_str(),
+        )
+            .cmp(&(
+                b.expires_at,
+                b.created_at,
+                b.session_id.as_str(),
+                b.token_hash.as_str(),
+            ))
+    });
+    grants
+}
+
+fn token_hash_prefix(token_hash: &str) -> &str {
+    token_hash.get(..12).unwrap_or(token_hash)
+}
+
+fn build_work_secret_list_json(
+    store_path: &std::path::Path,
+    grants: &[WorkSecretGrantRecord],
+    now: chrono::DateTime<chrono::Utc>,
+) -> WorkSecretListJson {
+    WorkSecretListJson {
+        store_path: store_path.display().to_string(),
+        generated_at: now,
+        grants: grants
+            .iter()
+            .map(|grant| WorkSecretGrantJson {
+                session_id: grant.session_id.clone(),
+                profile_id: grant.profile_id.clone(),
+                status: work_secret_status(grant, now),
+                token_hash_prefix: token_hash_prefix(&grant.token_hash).to_string(),
+                token_hash: grant.token_hash.clone(),
+                api_base_url: grant.api_base_url.clone(),
+                created_at: grant.created_at,
+                expires_at: grant.expires_at,
+                revoked_at: grant.revoked_at,
+                ttl: format_ttl(grant.expires_at - grant.created_at),
+            })
+            .collect(),
+    }
 }
 
 /// Session and profile ids are user-controlled (they end up in the grant
@@ -796,7 +992,7 @@ fn format_work_secret_grant(
         None if !grant.active(now) => "expired".yellow().to_string(),
         None => "active".green().to_string(),
     };
-    let hash_prefix = grant.token_hash.get(..12).unwrap_or(&grant.token_hash);
+    let hash_prefix = token_hash_prefix(&grant.token_hash);
     format!(
         "  {}: {} [profile {}] hash {}… created {} expires {} ttl {}",
         display_id(&grant.session_id).cyan(),
