@@ -199,6 +199,14 @@ mod serve_host_managed {
     async fn tools_for_a_turn(port: u16, token: &str, seen: &SeenTools) -> Vec<String> {
         let before = seen.lock().unwrap().len();
         let mut socket = connect(port, token).await;
+        let hello = rpc(&mut socket, "hello", "client_hello", json!({})).await;
+        let methods = hello["result"]["capabilities"]["supported_methods"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            methods.contains(&json!("skill/action/job/dismiss")),
+            token == HOST
+        );
         let session = "_main:api:octosense#system";
         for (id, method, params) in [
             (
@@ -274,23 +282,15 @@ mod serve_host_managed {
             !external.is_empty(),
             "the external turn has its read/write tools"
         );
-        for tool in &external {
-            assert!(
-                allowlist.contains(&tool.as_str()),
-                "external turn got {tool}: {external:?}"
-            );
-        }
-        let expected: Vec<&str> = allowlist
-            .iter()
-            .copied()
+        let mut expected: Vec<&str> = allowlist
+            .into_iter()
             .filter(|t| host.iter().any(|h| h == t))
             .collect();
         let mut got: Vec<&str> = external.iter().map(String::as_str).collect();
         got.sort_unstable();
-        let mut expected_sorted = expected.clone();
-        expected_sorted.sort_unstable();
+        expected.sort_unstable();
         assert_eq!(
-            got, expected_sorted,
+            got, expected,
             "the external turn gets every allowlisted tool the host has"
         );
         // #2862: the host's own turn runs the fixed compact dispatcher

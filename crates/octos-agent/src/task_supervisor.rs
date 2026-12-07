@@ -26,6 +26,8 @@ use tokio::time::Instant;
 use crate::harness_events::{HarnessEvent, HarnessEventPayload};
 use crate::progress::{ProgressEvent, ProgressReporter};
 
+mod projection;
+
 const CURRENT_TASK_LEDGER_SCHEMA: u32 = 1;
 
 /// Cap on the number of child tasks any single parent session may register
@@ -3777,6 +3779,12 @@ impl TaskSupervisor {
             Err(error) => return Err(error),
         };
 
+        Self::read_persisted_tasks(&file)
+    }
+
+    fn read_persisted_tasks(
+        file: &std::fs::File,
+    ) -> std::io::Result<HashMap<String, BackgroundTask>> {
         let mut restored: HashMap<String, BackgroundTask> = HashMap::new();
         for line in BufReader::new(file).lines() {
             let Ok(line) = line else {
@@ -3808,7 +3816,7 @@ impl TaskSupervisor {
     /// Read the latest status rows, including executions created by a later
     /// supervisor. This is a projection only: it never imports task ownership,
     /// cancellation tokens or callbacks into this supervisor.
-    pub(crate) fn task_status_snapshot(&self) -> std::io::Result<Vec<BackgroundTask>> {
+    pub fn task_status_snapshot(&self) -> std::io::Result<Vec<BackgroundTask>> {
         let mut snapshot = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(path) = self.persistence_path() {
             for (id, task) in Self::load_persisted_tasks(&path)? {

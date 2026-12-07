@@ -1584,6 +1584,8 @@ pub(super) async fn ui_protocol_connection(
         ..WsConnection::new_with_runtime(writer_tx, state.server_runtime().clone())
     };
     features.notification_access = ws.notification_identity.is_some();
+    features.job_dismiss_access =
+        connection_identity.is_some() && !connection_is_external && session_ingress_scope.is_none();
     features.spend_access =
         spend_rpc::settings_owner(&ws, &state, &connection_headers, None).is_ok();
     ws.snapshot_owner =

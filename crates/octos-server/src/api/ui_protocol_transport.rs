@@ -206,8 +206,9 @@ use super::AppState;
 use super::metrics::MetricsReporter;
 use super::router::AuthIdentity;
 use super::skill_action_jobs::{
-    SkillActionJobRecord, SkillActionProjectionMetadata, load_skill_action_jobs,
-    project_skill_action_job, project_skill_action_jobs, with_skill_action_result,
+    DismissError, SkillActionJobRecord, SkillActionProjectionMetadata, dismiss_skill_action_job,
+    load_skill_action_jobs, project_skill_action_job, project_skill_action_jobs,
+    visible_skill_action_jobs, with_skill_action_result,
 };
 use super::ui_protocol_audit::log_decision_tracing;
 use super::ui_protocol_ledger::{

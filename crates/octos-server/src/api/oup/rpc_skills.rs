@@ -300,6 +300,29 @@ pub(super) fn resolve_profile_data_dir(
     Ok((profile_id, store.resolve_data_dir(&profile)))
 }
 
+fn skill_action_sessions_root(
+    state: &AppState,
+    runtime: Option<&crate::runtime::ProfileRuntime>,
+    profile: &str,
+    data_dir: &std::path::Path,
+    hint: Option<&std::path::Path>,
+) -> PathBuf {
+    if let Some(runtime) = runtime {
+        crate::runtime::session::resolve_sessions_root_from_hint(
+            runtime,
+            hint,
+            state.session_cache.sessions_in_cwd(),
+        )
+    } else {
+        crate::runtime::session::persisted_sessions_root(
+            profile,
+            data_dir,
+            hint,
+            state.session_cache.sessions_in_cwd(),
+        )
+    }
+}
+
 pub(super) async fn load_skill_action_job_view(
     state: &Arc<AppState>,
     ledger: &Arc<UiProtocolLedger>,
@@ -341,18 +364,31 @@ pub(super) async fn load_skill_action_job_view(
             .map_err(|error| {
                 RpcError::internal_error(format!("failed to restore skill action tasks: {error}"))
             })?;
-            Ok((
-                profile_id,
-                project_skill_action_jobs(supervisor.get_tasks_for_session(&session_id.0)),
-            ))
+            let tasks = supervisor.task_status_snapshot().map_err(|error| {
+                RpcError::internal_error(format!("failed to read skill action tasks: {error}"))
+            })?;
+            let jobs = project_skill_action_jobs(tasks, &profile_id, session_id);
+            Ok((profile_id, jobs))
         }
         Err(_) => {
             let (profile_id, store_root) = resolve_profile_data_dir(state, active_profile_id)?;
             // #2056 round 3 (R4) — `store_root` IS the profile data dir, so the
             // throwaway supervisor inside can wire the goal-task-row observers
             // and reconcile like every other restore path.
-            let jobs =
-                load_skill_action_jobs(&store_root, &profile_id, session_id).map_err(|error| {
+            let hint = session_workspace_root_for_profile(
+                state.server_runtime(),
+                Some(&profile_id),
+                session_id,
+            );
+            let root = skill_action_sessions_root(
+                state,
+                resolve_session_profile_runtime(state, Some(&profile_id)).as_deref(),
+                &profile_id,
+                &store_root,
+                hint.as_deref(),
+            );
+            let jobs = load_skill_action_jobs(&root, &store_root, &profile_id, session_id)
+                .map_err(|error| {
                     RpcError::internal_error(format!(
                         "failed to restore skill action tasks: {error}"
                     ))
@@ -378,9 +414,10 @@ pub(super) async fn raw_skill_action_job_list(
         params.profile_id.as_deref(),
         connection_profile_id,
     )?;
-    let (profile_id, mut jobs) =
+    let (profile_id, jobs) =
         load_skill_action_job_view(state, ledger, &session_id, active_profile_id.as_deref())
             .await?;
+    let mut jobs = visible_skill_action_jobs(jobs);
     if let Some(batch_id) = params
         .batch_id
         .as_deref()
@@ -430,18 +467,73 @@ pub(super) async fn raw_skill_action_job_read(
     )
     .await?;
     let Some(job) = jobs.into_iter().find(|job| job.job_id == params.job_id) else {
-        return Err(RpcError::invalid_params(format!(
-            "skill action job '{}' was not found",
-            params.job_id
-        ))
-        .with_data(json!({
-            "kind": "skill_action_job_not_found",
-            "job_id": params.job_id,
-        })));
+        return Err(skill_action_job_missing(&params.job_id));
     };
     Ok(json!({
         "job": skill_action_job_record_to_value(job)?,
     }))
+}
+
+fn skill_action_job_missing(id: &str) -> RpcError {
+    RpcError::invalid_params(format!("skill action job '{id}' was not found"))
+        .with_data(json!({ "kind": "skill_action_job_not_found", "job_id": id }))
+}
+
+pub(super) async fn raw_skill_action_job_dismiss(
+    state: &Arc<AppState>,
+    ledger: &Arc<UiProtocolLedger>,
+    request: &RpcRequest<Value>,
+    connection_profile_id: Option<&str>,
+) -> Result<Value, RpcError> {
+    let params: RawSkillActionJobReadParams = parse_raw_params(request)?;
+    let session = &params.session_id;
+    let profile = validate_session_scope(
+        state.server_runtime(),
+        session,
+        params.profile_id.as_deref(),
+        connection_profile_id,
+    )?;
+    // An audit edit needs the same store as the job, but must not start a
+    // model or run the orphan sweep (a parked worker is still recoverable).
+    let (profile, profile_root) = resolve_profile_data_dir(state, profile.as_deref())?;
+    let hint = session_workspace_root_for_profile(state.server_runtime(), Some(&profile), session);
+    let runtime = resolve_session_profile_runtime(state, Some(&profile));
+    let root = skill_action_sessions_root(
+        state,
+        runtime.as_deref(),
+        &profile,
+        &profile_root,
+        hint.as_deref(),
+    );
+    let live = match runtime {
+        Some(runtime) => {
+            state
+                .session_cache
+                .get_cached_with_hint(&runtime, session.clone(), hint)
+                .await
+        }
+        None => None,
+    };
+    let supervisor = live.map_or_else(
+        || Arc::new(octos_agent::TaskSupervisor::new()),
+        |runtime| runtime.tools.supervisor(),
+    );
+    install_skill_action_job_projection_listener(&supervisor, &profile, session, ledger);
+    let path = ui_protocol_task_output::task_state_path(&root, session);
+    let job = dismiss_skill_action_job(&supervisor, &path, &params.job_id, &profile, session)
+        .map_err(|error| match error {
+            DismissError::Missing => skill_action_job_missing(&params.job_id),
+            DismissError::NotTerminal => {
+                RpcError::invalid_request("only terminal skill action jobs may be dismissed")
+                    .with_data(
+                        json!({"kind":"skill_action_job_not_terminal","job_id":params.job_id}),
+                    )
+            }
+            DismissError::Store(error) => RpcError::internal_error(format!(
+                "failed to persist skill action dismissal: {error}"
+            )),
+        })?;
+    Ok(json!({ "job": skill_action_job_record_to_value(job)? }))
 }
 
 pub(super) async fn raw_profile_skills_registry_search(
