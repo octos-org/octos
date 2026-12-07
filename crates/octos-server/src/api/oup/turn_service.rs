@@ -209,7 +209,12 @@ pub(super) async fn run_standalone_turn(
             &state,
             active_profile_id.as_deref().unwrap_or("<unset>"),
         );
-        fail_turn!("runtime_unavailable", error.as_str(), steer_buffer.as_ref(), None);
+        fail_turn!(
+            "runtime_unavailable",
+            error.as_str(),
+            steer_buffer.as_ref(),
+            None
+        );
     };
 
     let workspace_profile_id = workspace_profile_scope(active_profile_id.as_deref(), &session_id);
@@ -238,10 +243,20 @@ pub(super) async fn run_standalone_turn(
                     "peer '{slug}' token budget exhausted ({} used / {} limit)",
                     status.used, status.limit
                 );
-                fail_turn!("peer_token_budget_exceeded", message.as_str(), steer_buffer.as_ref(), Some(&peer_budget_root));
+                fail_turn!(
+                    "peer_token_budget_exceeded",
+                    message.as_str(),
+                    steer_buffer.as_ref(),
+                    Some(&peer_budget_root)
+                );
             }
             Err(message) => {
-                fail_turn!("peer_token_budget_unavailable", message.as_str(), steer_buffer.as_ref(), Some(&peer_budget_root));
+                fail_turn!(
+                    "peer_token_budget_unavailable",
+                    message.as_str(),
+                    steer_buffer.as_ref(),
+                    Some(&peer_budget_root)
+                );
             }
             Ok(_) => {}
         }
@@ -274,7 +289,12 @@ pub(super) async fn run_standalone_turn(
             Ok(permissions) => permissions,
             Err(error) => {
                 let message = error.message.clone();
-                fail_turn!("permission_denied", message.as_str(), steer_buffer.as_ref(), None);
+                fail_turn!(
+                    "permission_denied",
+                    message.as_str(),
+                    steer_buffer.as_ref(),
+                    None
+                );
             }
         };
     let session_runtime = match state
@@ -290,7 +310,12 @@ pub(super) async fn run_standalone_turn(
     {
         Ok(rt) => rt,
         Err(error) => {
-            fail_turn!("runtime_unavailable", &error.to_string(), steer_buffer.as_ref(), None);
+            fail_turn!(
+                "runtime_unavailable",
+                &error.to_string(),
+                steer_buffer.as_ref(),
+                None
+            );
         }
     };
     #[cfg(unix)]
@@ -327,7 +352,12 @@ pub(super) async fn run_standalone_turn(
             &session_id,
         )
     {
-        fail_turn!("session_binding_closed", &reason, steer_buffer.as_ref(), None);
+        fail_turn!(
+            "session_binding_closed",
+            &reason,
+            steer_buffer.as_ref(),
+            None
+        );
     }
     // T-0653: the runtime was just built from the live chat record. A
     // connection that may drive only chats does not run in a session that is
@@ -2677,7 +2707,12 @@ pub(super) async fn run_standalone_turn(
                 Err(error) => {
                     // Eligible peers must not escape the bounded pool by
                     // falling back to a private, unbounded target directory.
-                    fail_turn!("build_cache_unavailable", &error.message, steer_buffer.as_ref(), Some(&peers_root));
+                    fail_turn!(
+                        "build_cache_unavailable",
+                        &error.message,
+                        steer_buffer.as_ref(),
+                        Some(&peers_root)
+                    );
                 }
             };
             if let Some(slot) = held_slot {
@@ -2890,7 +2925,12 @@ pub(super) async fn run_standalone_turn(
                     %error,
                     "voice_turn: failed to resolve profile ASR language"
                 );
-                fail_turn!("profile_config_unavailable", &error.to_string(), steer_buffer.as_ref(), peers_root.as_deref());
+                fail_turn!(
+                    "profile_config_unavailable",
+                    &error.to_string(),
+                    steer_buffer.as_ref(),
+                    peers_root.as_deref()
+                );
             }
         }
     } else {
@@ -2978,7 +3018,12 @@ pub(super) async fn run_standalone_turn(
                 error_metadata,
             )),
         );
-        fail_turn!("voice_asr_unavailable", error_message, None, peers_root.as_deref());
+        fail_turn!(
+            "voice_asr_unavailable",
+            error_message,
+            None,
+            peers_root.as_deref()
+        );
     }
     let voice_transcripts = voice_asr.accepted_transcripts;
     let had_audio_input = !voice_transcripts.is_empty();
@@ -3136,7 +3181,12 @@ pub(super) async fn run_standalone_turn(
         Ok(token) => token,
         Err(error) => {
             let message = format!("cannot persist peer turn lifetime: {error}");
-            fail_turn!("peer_lifetime_unavailable", &message, steer_buffer.as_ref(), Some(&session_runtime.profile.data_dir.join("peers")));
+            fail_turn!(
+                "peer_lifetime_unavailable",
+                &message,
+                steer_buffer.as_ref(),
+                Some(&session_runtime.profile.data_dir.join("peers"))
+            );
         }
     };
     if let Some(flag) = turn_dispatched.as_ref() {
