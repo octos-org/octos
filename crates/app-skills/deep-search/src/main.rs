@@ -233,7 +233,7 @@ async fn main() {
 
     let depth = input.depth.clamp(1, 3);
     let max_results = input.max_results.clamp(1, 10);
-    let client = build_client();
+    let client = research::api_client().clone();
 
     // Apply overall timeout based on depth
     // Budgets include polite reading (robots.txt, per-host spacing, GDELT's
@@ -342,20 +342,14 @@ impl SearchLog {
         };
         self.queries.push(label.clone());
         for p in round.providers {
-            if !self.providers.contains(&p) {
-                self.providers.push(p);
-            }
+            research::push_unique(&mut self.providers, p);
         }
         self.errors.extend(round.errors);
         for n in round.notes {
-            if !self.notes.contains(&n) {
-                self.notes.push(n);
-            }
+            research::push_unique(&mut self.notes, n);
         }
         for t in round.tried {
-            if !self.tried.contains(&t) {
-                self.tried.push(t);
-            }
+            research::push_unique(&mut self.tried, t);
         }
         if !round.answer.trim().is_empty() {
             self.answer.push_str(round.answer.trim());
@@ -450,6 +444,11 @@ fn link_hit(url: String, provider: &str) -> SearchHit {
 /// `_Title — Source · 2026-09-26 · es_` line shown above each source.
 fn source_meta_line(s: &CitedSource) -> String {
     let item = source_item(s, 0, false, "");
+    meta_line(&item, item.rendered.then(|| "rendered".to_string()))
+}
+
+/// `_Title — Source · date · lang · tail_`: shared meta-line formatter.
+fn meta_line(item: &ResearchItem, tail: Option<String>) -> String {
     let mut parts: Vec<String> = vec![item.source.clone()];
     if let Some(p) = &item.published {
         parts.push(p.clone());
@@ -457,10 +456,19 @@ fn source_meta_line(s: &CitedSource) -> String {
     if let Some(l) = &item.lang {
         parts.push(l.clone());
     }
-    if item.rendered {
-        parts.push("rendered".to_string());
+    if let Some(tail) = tail {
+        parts.push(tail);
     }
     format!("_{} — {}_", item.title.replace('_', " "), parts.join(" · "))
+}
+
+/// `None` when there is no text, else the given kind.
+fn kind_for(text: &str, kind: SummaryKind) -> SummaryKind {
+    if text.is_empty() {
+        SummaryKind::None
+    } else {
+        kind
+    }
 }
 
 fn one_line(s: &str) -> String {
@@ -492,11 +500,7 @@ fn source_item(s: &CitedSource, citation: usize, cited: bool, file: &str) -> Res
         domain,
         lang: meta.lang.clone().or_else(|| s.hit.lang.clone()),
         published: s.hit.published.clone().or_else(|| meta.published.clone()),
-        summary_kind: if summary.is_empty() {
-            SummaryKind::None
-        } else {
-            SummaryKind::Extractive
-        },
+        summary_kind: kind_for(&summary, SummaryKind::Extractive),
         summary,
         snippet: if s.hit.snippet.is_empty() {
             meta.excerpt.clone().unwrap_or_default()
@@ -535,11 +539,7 @@ fn unread_item(hit: &SearchHit, citation: Option<usize>, cited: bool) -> Researc
         lang: hit.lang.clone(),
         published: hit.published.clone(),
         summary: hit.snippet.clone(),
-        summary_kind: if hit.snippet.is_empty() {
-            SummaryKind::None
-        } else {
-            SummaryKind::Snippet
-        },
+        summary_kind: kind_for(&hit.snippet, SummaryKind::Snippet),
         snippet: hit.snippet.clone(),
         fetched_at: None,
         provider: hit.provider.clone(),
@@ -561,15 +561,7 @@ const MAX_HEADLINE_SOURCES: usize = 10;
 /// `_Title — Source · date · lang · headline only_` for an unread hit.
 fn headline_meta_line(hit: &SearchHit) -> String {
     let item = unread_item(hit, None, false);
-    let mut parts: Vec<String> = vec![item.source.clone()];
-    if let Some(p) = &item.published {
-        parts.push(p.clone());
-    }
-    if let Some(l) = &item.lang {
-        parts.push(l.clone());
-    }
-    parts.push("headline only, page not read".to_string());
-    format!("_{} — {}_", item.title.replace('_', " "), parts.join(" · "))
+    meta_line(&item, Some("headline only, page not read".to_string()))
 }
 
 fn skipped_summary(skipped: &[SkippedUrl]) -> String {
@@ -599,30 +591,6 @@ fn write_research_artifact(path: &Path, contents: &str, artifact: &str) -> Resul
             ..Default::default()
         })
     })?;
-    Ok(())
-}
-
-struct ReadPageArtifact<'a> {
-    dir: &'a Path,
-    filename: &'a str,
-    page_content: &'a str,
-    url: String,
-    preview: String,
-    synthesis_text: String,
-}
-
-fn persist_read_page(
-    page: ReadPageArtifact<'_>,
-    saved_files: &mut Vec<(String, String, String)>,
-    synthesis_texts: &mut Vec<String>,
-) -> Result<(), Box<Output>> {
-    write_research_artifact(
-        &page.dir.join(page.filename),
-        page.page_content,
-        "page content",
-    )?;
-    synthesis_texts.push(page.synthesis_text);
-    saved_files.push((page.filename.to_string(), page.url, page.preview));
     Ok(())
 }
 
@@ -874,25 +842,18 @@ async fn run_deep_search(
             item.rendered,
             s.page.text
         );
+        let meta_line = source_meta_line(s);
         let preview = format!(
-            "{}\n\n{}",
-            source_meta_line(s),
-            truncate_utf8(&s.page.text, 2000, "\n... (truncated)")
+            "{meta_line}\n\n{}",
+            octos_research::text::truncate_chars(&s.page.text, 2000, "\n... (truncated)")
         );
-        if let Err(output) = persist_read_page(
-            ReadPageArtifact {
-                dir: &dir,
-                filename: &filename,
-                page_content: &page_content,
-                url: item.url,
-                preview,
-                synthesis_text: format!("{}\n\n{}", source_meta_line(s), s.page.text),
-            },
-            &mut saved_files,
-            &mut synthesis_texts,
-        ) {
+        if let Err(output) =
+            write_research_artifact(&dir.join(&filename), &page_content, "page content")
+        {
             return *output;
         }
+        synthesis_texts.push(format!("{meta_line}\n\n{}", s.page.text));
+        saved_files.push((filename, item.url, preview));
     }
 
     // Headline-only sources: provider hits whose page we may not (robots)
@@ -1292,18 +1253,6 @@ fn extract_subtopics(text: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP client (synthesis LLM calls)
-// ---------------------------------------------------------------------------
-
-fn build_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(octos_research::USER_AGENT)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
-// ---------------------------------------------------------------------------
 // DuckDuckGo HTML search (keyless last resort)
 // ---------------------------------------------------------------------------
 
@@ -1459,6 +1408,17 @@ impl Drop for DeepCrawlChild {
     }
 }
 
+/// One `deep_crawl` invocation under the browser semaphore: locate the
+/// binary, run it with `input` on stdin, return its stdout.
+pub(crate) async fn run_one_page_crawl(input: &serde_json::Value) -> Result<String, String> {
+    let _permit = browser_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "browser semaphore closed".to_string())?;
+    let bin = find_deep_crawl_bin().ok_or("deep_crawl binary not found")?;
+    run_deep_crawl(&bin, input, Duration::from_secs(60)).await
+}
+
 /// Run `deep_crawl` with `input` on stdin; returns its stdout.
 async fn run_deep_crawl(
     bin: &Path,
@@ -1510,11 +1470,6 @@ async fn bing_cdp_search(query: &str, count: u8) -> Result<Vec<SearchHit>, Strin
     if !research::serp_scrape_allowed() {
         return Err("disabled".to_string());
     }
-    let _permit = browser_semaphore()
-        .acquire()
-        .await
-        .map_err(|_| "browser semaphore closed".to_string())?;
-    let bin = find_deep_crawl_bin().ok_or("deep_crawl binary not found")?;
     let locale = detect_bing_locale(query);
     let search_url = format!(
         "https://www.bing.com/search?q={}&count={}&mkt={}&setlang={}",
@@ -1524,7 +1479,7 @@ async fn bing_cdp_search(query: &str, count: u8) -> Result<Vec<SearchHit>, Strin
         locale,
     );
     let input = serde_json::json!({"url": search_url, "max_depth": 0, "max_pages": 1});
-    let stdout = run_deep_crawl(&bin, &input, Duration::from_secs(60)).await?;
+    let stdout = run_one_page_crawl(&input).await?;
     let parsed: serde_json::Value = serde_json::from_str(&stdout)
         .map_err(|_| format!("unparseable deep_crawl output ({} bytes)", stdout.len()))?;
     let text = parsed.get("output").and_then(|v| v.as_str()).unwrap_or("");
@@ -1539,16 +1494,13 @@ fn bing_hits_from_text(text: &str, count: u8) -> Result<Vec<SearchHit>, String> 
         return Err("Bing answered with a challenge (not solved)".to_string());
     }
     Ok(extract_bing_results(text)
-        .iter()
+        .into_iter()
         .take(count as usize)
-        .filter_map(|row| {
-            let (title, url) = row.trim_start_matches("- ").split_once("\n  ")?;
-            Some(SearchHit {
-                url: url.trim().to_string(),
-                title: title.trim().to_string(),
-                provider: "bing_cdp".to_string(),
-                ..Default::default()
-            })
+        .map(|(title, url)| SearchHit {
+            url,
+            title,
+            provider: "bing_cdp".to_string(),
+            ..Default::default()
         })
         .collect())
 }
@@ -1871,12 +1823,6 @@ fn host_slug(raw_url: &str) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Keep at most `max_chars` characters (not bytes, so CJK text gets the same
-/// room as English) and append `suffix` when anything was cut.
-fn truncate_utf8(s: &str, max_chars: usize, suffix: &str) -> String {
-    octos_research::text::truncate_chars(s, max_chars, suffix)
-}
-
 /// Extract `(title, url)` pairs from a Bing SERP text dump.
 ///
 /// Bing's rendered SERP collapses each result onto a long line shaped
@@ -1890,7 +1836,7 @@ fn truncate_utf8(s: &str, max_chars: usize, suffix: &str) -> String {
 ///
 /// The returned strings are pre-formatted as `- <title>\n  <url>`, which
 /// `bing_cdp_search` splits into hits.
-fn extract_bing_results(text: &str) -> Vec<String> {
+fn extract_bing_results(text: &str) -> Vec<(String, String)> {
     use regex::Regex;
     // URL terminator set chosen empirically against Bing's inline SERP:
     // whitespace, common HTML chars, fenced punctuation, parentheses, and
@@ -1953,7 +1899,7 @@ fn extract_bing_results(text: &str) -> Vec<String> {
             }
             s
         };
-        results.push(format!("- {title}\n  {url}"));
+        results.push((title, url));
     }
     results
 }
@@ -2305,7 +2251,7 @@ async fn call_synthesis_model(
         let text = response.text().await.unwrap_or_default();
         eprintln!(
             "[synthesis] HTTP {status}: {}",
-            truncate_utf8(&text, 300, "")
+            octos_research::text::truncate_chars(&text, 300, "")
         );
         return Err(format!("LLM HTTP {status}"));
     }
@@ -2560,7 +2506,11 @@ fn build_synthesis_prompt(input: &SynthesisInput<'_>) -> String {
     let budget = per_source_chars(included);
     for src in input.sources.iter().take(MAX_SYNTHESIS_SOURCES) {
         prompt.push_str(&format!("---\n[{}] {}\n", src.index, src.url));
-        prompt.push_str(&truncate_utf8(&src.excerpt, budget, "\n... (truncated)"));
+        prompt.push_str(&octos_research::text::truncate_chars(
+            &src.excerpt,
+            budget,
+            "\n... (truncated)",
+        ));
         prompt.push_str("\n\n");
     }
     if input.sources.len() > MAX_SYNTHESIS_SOURCES {
@@ -2774,10 +2724,10 @@ fn emit_v2_cost(provider: &str, model: &str, tokens_in: u32, tokens_out: u32, us
         "tokens_out": tokens_out,
         "usd": usd,
     });
-    match serde_json::to_string(&event) {
-        Ok(line) => eprintln!("{line}"),
-        Err(_) => eprintln!("[cost] {provider}/{model} in={tokens_in} out={tokens_out}"),
-    }
+    research_progress::emit_v2_event_line(
+        &event,
+        &format!("[cost] {provider}/{model} in={tokens_in} out={tokens_out}"),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2786,11 +2736,8 @@ fn emit_v2_cost(provider: &str, model: &str, tokens_in: u32, tokens_out: u32, us
 
 fn progress(step: usize, total: usize, msg: &str) {
     eprintln!("[{step}/{total}] {msg}");
-    let progress_fraction = if total == 0 {
-        None
-    } else {
-        Some((step as f64 / total as f64).min(0.95))
-    };
+    // total is max_rounds (>= 1) at both call sites, so no zero guard.
+    let progress_fraction = Some((step as f64 / total as f64).min(0.95));
     emit_progress_event(ProgressPhase::Search, msg, progress_fraction);
     // Plugin-protocol-v2 mirror: structured event so downstream
     // consumers don't have to scrape `[step/total] message`.
