@@ -106,6 +106,7 @@ pub(super) async fn run_standalone_turn(
     mailbox_turn: bool,
 ) {
     let session_id = params.session_id.clone();
+    let turn_id = params.turn_id.clone();
     // Errored terminal + scope eviction + early return, shared by every pre-dispatch failure below.
     macro_rules! fail_turn {
         ($code:expr, $message:expr, $steer:expr, $peers:expr) => {{
@@ -127,7 +128,6 @@ pub(super) async fn run_standalone_turn(
             return;
         }};
     }
-    let turn_id = params.turn_id.clone();
     let started = UiNotification::TurnStarted(octos_ui_protocol::ui_protocol::TurnStartedEvent {
         session_id: session_id.clone(),
         turn_id: turn_id.clone(),
