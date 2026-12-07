@@ -146,15 +146,18 @@ pub(super) async fn handle_memory_request(
         return;
     };
     let note = or_reply!(ws, id, validate_request(&params));
-    let (_, runtime) = or_reply!(ws, id, resolve_memory_profile_runtime(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    )
-    .await
-   );
+    let (_, runtime) = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_runtime(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method,
+        )
+        .await
+    );
     if let Err(error) = admit_request(&runtime.memory_store, &params, &note).await {
         let _ = send_rpc_error(ws, Some(id), error);
         return;
@@ -212,15 +215,18 @@ pub(super) async fn handle_memory_promote(
         return;
     };
     let limit = or_reply!(ws, id, validate_promotion(&params));
-    let (_, runtime) = or_reply!(ws, id, resolve_memory_profile_runtime(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    )
-    .await
-   );
+    let (_, runtime) = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_runtime(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method,
+        )
+        .await
+    );
     let promoted = match octos_agent::memory_index::nominate_for_promotion_from_sources(
         &runtime.memory_store,
         &runtime.recall,

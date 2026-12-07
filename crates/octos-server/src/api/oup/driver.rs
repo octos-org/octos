@@ -556,13 +556,11 @@ pub(super) async fn dispatch_ui_command(
     let connection_is_external = ctx.connection_is_external();
     let external_connection_id = ctx.external_connection_id();
 
-    let opened = or_reply!(ws, id, ws.store_for_prompt_response(
-        state,
-        connection_profile_id,
-        ledger,
-        contracts,
-        &command,
-    ));
+    let opened = or_reply!(
+        ws,
+        id,
+        ws.store_for_prompt_response(state, connection_profile_id, ledger, contracts, &command,)
+    );
     let ledger = opened.as_ref().map(|store| &store.ledger).unwrap_or(ledger);
     match command {
         UiCommand::ProfileLocalCreate(params) => {

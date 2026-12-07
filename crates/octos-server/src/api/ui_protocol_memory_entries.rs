@@ -114,13 +114,17 @@ pub(super) async fn handle_memory_entries(
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
-    let memory_dir = or_reply!(ws, id, resolve_memory_dir(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    ));
+    let memory_dir = or_reply!(
+        ws,
+        id,
+        resolve_memory_dir(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method,
+        )
+    );
     // Lock-free read: MEMORY.md publishes are atomic (temp + rename), so a
     // reader sees a complete old or new file, never a torn one.
     let entries = match tokio::task::spawn_blocking(move || direct::list_entries(&memory_dir)).await
@@ -202,13 +206,17 @@ pub(super) async fn handle_memory_edit(
         let _ = send_rpc_error(ws, Some(id), error);
         return;
     }
-    let memory_dir = or_reply!(ws, id, resolve_memory_dir(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    ));
+    let memory_dir = or_reply!(
+        ws,
+        id,
+        resolve_memory_dir(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method,
+        )
+    );
     let entry_id = params.entry_id.clone();
     let version = params.version.clone();
     let content = params.content.clone();
@@ -257,13 +265,17 @@ pub(super) async fn handle_memory_delete(
         let _ = send_rpc_error(ws, Some(id), error);
         return;
     }
-    let memory_dir = or_reply!(ws, id, resolve_memory_dir(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    ));
+    let memory_dir = or_reply!(
+        ws,
+        id,
+        resolve_memory_dir(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method,
+        )
+    );
     let entry_id = params.entry_id.clone();
     let version = params.version.clone();
     let outcome = tokio::task::spawn_blocking(move || {

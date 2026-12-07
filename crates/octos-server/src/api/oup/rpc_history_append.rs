@@ -180,12 +180,16 @@ pub(crate) async fn handle_session_append_message(
 
     // r11 F-01: resolve through the binding THIS connection opened (like
     // hydrate/turn-start), never the last-opened workspace's global hint.
-    let opened = or_reply!(ws, id, ws.resolve_open_store(
-        state,
-        connection_profile_id,
-        &params.session_id,
-        params.session_ref.as_deref(),
-    ));
+    let opened = or_reply!(
+        ws,
+        id,
+        ws.resolve_open_store(
+            state,
+            connection_profile_id,
+            &params.session_id,
+            params.session_ref.as_deref(),
+        )
+    );
     if opened.is_none() && ledger.ambiguous(&params.session_id) {
         let _ = send_rpc_error(
             ws,

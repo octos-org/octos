@@ -2978,7 +2978,11 @@ pub(super) async fn handle_user_question_respond(
         return;
     }
 
-    let outcome = or_reply!(ws, id, contracts.user_questions.respond_with_context(&params));
+    let outcome = or_reply!(
+        ws,
+        id,
+        contracts.user_questions.respond_with_context(&params)
+    );
 
     let result = match serde_json::to_value(&outcome.result) {
         Ok(value) => value,
