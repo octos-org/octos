@@ -324,32 +324,32 @@ jobs:
         with:
           path: artifacts
 
-      - name: Verify attestations for every attested subject
+      # Iterate the BUNDLES: each one must carry an attested .sha256 sidecar
+      # (a missing sidecar is a hard error, not a skipped loop entry), both
+      # digests must verify, and the sidecar must match the bundle — an
+      # attested sidecar whose bytes were tampered still fails the check.
+      - name: Verify provenance and checksums for every bundle
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           found=0
-          while IFS= read -r subject; do
+          while IFS= read -r bundle; do
             found=1
-            echo "Verifying provenance for $subject"
-            gh attestation verify "$subject" --repo octos-org/octos
-          done < <(find artifacts -name 'octos-bundle-*' | sort)
+            sidecar="$bundle.sha256"
+            if [ ! -f "$sidecar" ]; then
+              echo "::error::$bundle has no .sha256 sidecar"
+              exit 1
+            fi
+            echo "Verifying provenance for $bundle and $sidecar"
+            gh attestation verify "$bundle" --repo octos-org/octos
+            gh attestation verify "$sidecar" --repo octos-org/octos
+            (cd "$(dirname "$bundle")" && sha256sum --check "$(basename "$sidecar")")
+          done < <(find artifacts -name 'octos-bundle-*' ! -name '*.sha256' | sort)
           if [ "$found" -eq 0 ]; then
-            echo "::error::no attested subject found to verify"
+            echo "::error::no bundle found to verify"
             exit 1
           fi
-
-      # Negative path for sidecar tampering: an attested but inconsistent
-      # .sha256 (its digest matches the tampered bytes, so its own attestation
-      # still verifies) must still fail here against the real bundle.
-      - name: Check sidecar checksums match their bundles
-        run: |
-          set -euo pipefail
-          while IFS= read -r sidecar; do
-            echo "Checking $sidecar against its bundle"
-            (cd "$(dirname "$sidecar")" && sha256sum --check "$(basename "$sidecar")")
-          done < <(find artifacts -name 'octos-bundle-*.sha256' | sort)
 
   publish:
     if: ${{ !failure() && !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
