@@ -101,22 +101,19 @@ pub(super) async fn raw_profile_llm_upsert(
     // Issue #3494: a pasted key is persisted only as a scoped keychain
     // marker (masked/no-op keeps the existing secret; no plaintext
     // fallback). On failure the profile is untouched.
-    let mut pending_secret_restore: Option<(String, Option<String>)> = None;
+    let mut secret_guard: Option<rpc_profile_secrets::ScopedSecretGuard> = None;
     if let (Some(api_key_env), Some(api_key)) = (
         route.api_key_env.as_ref(),
         secret_from_value(params.api_key),
     ) {
-        let (stored, prior) = rpc_profile_secrets::persist_pasted_key_as_marker(
+        let (stored, guard) = rpc_profile_secrets::persist_pasted_key_as_marker(
             &mut profile.config.env_vars,
             api_key_env,
             &api_key,
             &profile_id,
         )?;
         if stored {
-            pending_secret_restore = Some((
-                crate::auth::keychain::scoped_account(api_key_env, &profile_id),
-                prior,
-            ));
+            secret_guard = guard;
         }
     }
 
@@ -182,19 +179,39 @@ pub(super) async fn raw_profile_llm_upsert(
     // Relocate keychain-backed secrets (e.g. a Vertex SA JSON supplied as the
     // route api_key) into the OS keychain before persisting, so this RPC can't
     // write a private key to plaintext profile config.
-    crate::api::admin::relocate_keychain_backed_secrets(&mut profile.config.env_vars, &profile_id)
-        .map_err(|(_, msg)| RpcError::invalid_params(msg))?;
+    // A relocate failure is a failure exit too — restore the just-stored
+    // secret so the unchanged profile's marker keeps resolving to the old one.
+    if let Err((_, msg)) = crate::api::admin::relocate_keychain_backed_secrets(
+        &mut profile.config.env_vars,
+        &profile_id,
+    ) {
+        let mut message = msg;
+        if let Some(guard) = secret_guard.take() {
+            if let Err(restore_error) = guard.restore_now() {
+                message = format!(
+                    "{message}; failed to restore the credential store entry: {restore_error}"
+                );
+            }
+        }
+        return Err(RpcError::invalid_params(message));
+    }
     profile.updated_at = Utc::now();
     if let Err(err) = store.save_with_merge(&mut profile) {
         // Issue #3494: the profile write failed — restore the credential
         // store so the unchanged profile's marker resolves to the old
         // secret, never the pasted one.
-        if let Some((account, prior)) = pending_secret_restore.as_ref() {
-            rpc_profile_secrets::restore_scoped_secret(account, prior.as_deref());
+        let mut message = format!("failed to save profile: {err}");
+        if let Some(guard) = secret_guard.take() {
+            if let Err(restore_error) = guard.restore_now() {
+                message = format!(
+                    "{message}; failed to restore the credential store entry: {restore_error}"
+                );
+            }
         }
-        return Err(RpcError::internal_error(format!(
-            "failed to save profile: {err}"
-        )));
+        return Err(RpcError::internal_error(message));
+    }
+    if let Some(guard) = secret_guard.take() {
+        guard.disarm();
     }
     // #2164: a saved-but-still-cached provider chain used to serve the next
     // turn (ensure returned the existing dynamic or startup runtime
