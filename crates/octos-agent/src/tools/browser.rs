@@ -3,6 +3,7 @@
 //! Launches headless Chrome on first use via `chromiumoxide::Browser`.
 //! Feature-gated behind `browser`.
 
+pub mod handoff;
 pub mod managed;
 pub mod view;
 
