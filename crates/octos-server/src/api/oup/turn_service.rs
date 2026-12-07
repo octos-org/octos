@@ -2584,12 +2584,6 @@ pub(super) async fn run_standalone_turn(
     // carries `thread_id`. Closes the wire-side leak where standalone-turn
     // SSE events landed unbound and the SPA reducer had to fall back to
     // sticky-map heuristics.
-    // M9-α-2 wiring: wrap the channel-bound reporter with
-    // `LedgerToolProgressReporter` so `ProgressEvent::ToolProgress` events
-    // are mirrored onto the M9 ledger as `tool/progress.v1` notifications.
-    // Without this wrap the heartbeat publishes into the channel-only path
-    // and the SPA's tool-status bubble never refreshes for long-running
-    // spawn_only tools (podcast_generate, mofa_slides, ...).
     let channel_reporter =
         BoundedChannelReporter::new(progress_tx.clone(), progress_dropped.clone())
             .with_thread_id(Some(turn_id.0.to_string()));
@@ -2617,7 +2611,7 @@ pub(super) async fn run_standalone_turn(
         None
     };
     let reporter: Arc<dyn octos_agent::ProgressReporter> = Arc::new(
-        crate::api::ui_protocol_alpha2_bridge::LedgerToolProgressReporter::new(
+        crate::api::ui_protocol_ledger::LedgerToolProgressReporter::new(
             inner_reporter,
             ledger.clone(),
             session_id.clone(),
