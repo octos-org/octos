@@ -185,7 +185,7 @@ impl Reader {
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| net::parse_retry_after(v, chrono::Utc::now()))
+                .and_then(|v| net::parse_retry_after(v, chrono::Utc::now(), net::MAX_RETRY_AFTER))
                 .unwrap_or(self.cfg.host_interval * 5)
                 .min(net::MAX_RETRY_AFTER);
             self.throttle.defer(&host, wait);

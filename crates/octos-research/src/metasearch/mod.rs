@@ -102,10 +102,6 @@ pub struct Config {
     pub keys: BTreeMap<String, String>,
     /// Engine id → setting → value (e.g. `mastodon.instance`).
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
-    /// Engines to leave out.
-    pub disabled: Vec<String>,
-    /// Engines marked `disabled_by_default` that the host turns on.
-    pub enabled: Vec<String>,
     /// Contact address for polite pools.
     pub contact: Option<String>,
     /// First suspension after an engine error; doubles per consecutive
@@ -129,8 +125,6 @@ impl Default for Config {
         Self {
             keys: BTreeMap::new(),
             settings: BTreeMap::new(),
-            disabled: Vec::new(),
-            enabled: Vec::new(),
             contact: None,
             backoff_base: Duration::from_secs(30),
             backoff_max: Duration::from_secs(15 * 60),
@@ -483,18 +477,8 @@ impl Metasearch {
         Self::with_state(registry, fetch, config, State::process_wide())
     }
 
-    pub fn registry(&self) -> &Registry {
-        &self.inner.registry
-    }
-
     fn is_enabled(&self, m: &EngineManifest) -> bool {
         let c = &self.inner.config;
-        if c.disabled.contains(&m.id) {
-            return false;
-        }
-        if m.disabled_by_default && !c.enabled.contains(&m.id) {
-            return false;
-        }
         if m.results_page && !c.results_pages {
             return false;
         }
@@ -1162,9 +1146,9 @@ impl Metasearch {
         };
 
         if matches!(response.status, 429 | 503) {
-            let retry = response
-                .header("retry-after")
-                .and_then(|v| http::parse_retry_after(v, Utc::now()));
+            let retry = response.header("retry-after").and_then(|v| {
+                crate::net::parse_retry_after(v, Utc::now(), Duration::from_secs(3600))
+            });
             if let Some(d) = retry {
                 self.inner.gate.block(&host, d);
             }

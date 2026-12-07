@@ -1005,7 +1005,7 @@ fn page_title(html: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("regex"))
         .captures(html)
-        .map(|c| decode_entities(c[1].trim()))
+        .map(|c| crate::providers::decode_entities(c[1].trim()))
         .unwrap_or_default()
 }
 
@@ -1023,18 +1023,8 @@ pub fn visible_text(html: &str) -> String {
     let tag = TAG.get_or_init(|| Regex::new(r"(?s)<[^>]*>").expect("regex"));
     let without = drop.replace_all(html, " ");
     let text = tag.replace_all(&without, " ");
-    decode_entities(&text)
+    crate::providers::decode_entities(&text)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn decode_entities(s: &str) -> String {
-    s.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
 }

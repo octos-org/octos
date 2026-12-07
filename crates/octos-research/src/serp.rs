@@ -103,7 +103,7 @@ fn hex_val(b: u8) -> Option<u8> {
 pub fn extract_attr(html: &str, prefix: &str) -> Option<String> {
     let start = html.find(prefix)? + prefix.len();
     let end = html[start..].find('"')? + start;
-    Some(decode_html_entities(&html[start..end]))
+    Some(crate::providers::decode_entities(&html[start..end]))
 }
 
 /// Strip HTML tags from a string.
@@ -118,18 +118,7 @@ pub fn strip_tags(html: &str) -> String {
             _ => {}
         }
     }
-    decode_html_entities(out.trim())
-}
-
-/// Decode common HTML entities.
-fn decode_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&nbsp;", " ")
+    crate::providers::decode_entities(out.trim())
 }
 
 /// Simple URL encoding for query parameters.

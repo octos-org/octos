@@ -217,17 +217,9 @@ type Slot = Arc<SlotInner>;
 /// one fetch. Entries expire: parsed/4xx after [`ROBOTS_TTL`], unreachable
 /// after [`UNREACHABLE_TTL`], so a transient outage does not block an
 /// origin for the life of the process.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct RobotsCache {
     slots: Arc<Mutex<HashMap<String, Slot>>>,
-    ttl: Duration,
-    unreachable_ttl: Duration,
-}
-
-impl Default for RobotsCache {
-    fn default() -> Self {
-        Self::with_ttls(ROBOTS_TTL, UNREACHABLE_TTL)
-    }
 }
 
 /// Decision for one URL.
@@ -244,23 +236,14 @@ impl RobotsCache {
         Self::default()
     }
 
-    /// Cache with custom expiry (tests, long-running services).
-    pub fn with_ttls(ttl: Duration, unreachable_ttl: Duration) -> Self {
-        Self {
-            slots: Arc::new(Mutex::new(HashMap::new())),
-            ttl,
-            unreachable_ttl,
-        }
-    }
-
     fn expired(&self, slot: &SlotInner) -> bool {
         match slot.cell.get() {
             None => false, // fetch in flight
             Some(status) => {
                 let ttl = if **status == RobotsStatus::Unreachable {
-                    self.unreachable_ttl
+                    UNREACHABLE_TTL
                 } else {
-                    self.ttl
+                    ROBOTS_TTL
                 };
                 slot.created.elapsed() >= ttl
             }
