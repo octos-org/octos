@@ -816,6 +816,16 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   model}` → `{slug, profile_id, model, applies: "next_turn"}`; an unknown
   lane is refused with `peer_model_unknown` and changes nothing; the profile
   default is untouched)
+- `peer/host/rotate` (accepted `UPCR-2026-071`: rotate a host-owned app
+  peer's host token. `{name, session_id, profile_id, old_token}` →
+  `{slug, profile_id, token}`. The owner presents the CURRENT token
+  (`peer_host_token_mismatch` otherwise); the kernel mints a fresh token,
+  persists the new digest atomically inside the same staging lock as
+  `peer/prepare` (a concurrent rotate loses with a mismatch), and the old
+  token stops matching immediately; the new token appears only in this
+  result and is never logged. A closed peer refuses (`peer_closed`); a
+  torn write fails closed (`peer_binding_write_failed`) with the previous
+  digest intact)
 - `peer/context/open`, `peer/context/close` (accepted `UPCR-2026-034`: bound
   request contexts of a host-owned app peer. `{session_id, peer,
   context_id, cwd?}`; open returns the kernel-minted `session_id`

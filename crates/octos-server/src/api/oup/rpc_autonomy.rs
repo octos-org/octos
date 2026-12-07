@@ -865,6 +865,9 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         APPUI_METHOD_PEER_CONTEXT_CLOSE => {
             raw_peer_context_close(state, request, connection_profile_id).await
         }
+        APPUI_METHOD_PEER_HOST_ROTATE => {
+            rpc_peer_rotate::raw_peer_host_rotate(state, request, connection_profile_id).await
+        }
         // Defence in depth behind `external_gate`: an external client of a
         // host-managed server never registers or answers host tools.
         APPUI_METHOD_PEER_TOOLS_REGISTER

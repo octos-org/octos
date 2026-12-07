@@ -272,6 +272,9 @@ mod rpc_peers;
 #[path = "oup/rpc_profile_secrets.rs"]
 mod rpc_profile_secrets;
 
+#[path = "oup/rpc_peer_rotate.rs"]
+mod rpc_peer_rotate;
+
 #[path = "oup/rpc_profile.rs"]
 mod rpc_profile;
 #[path = "oup/rpc_profile_llm.rs"]
