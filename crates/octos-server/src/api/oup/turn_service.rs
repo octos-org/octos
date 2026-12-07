@@ -10,6 +10,116 @@ pub(super) const WITHHELD_APP_CONTEXT_PROMPT: &str = "You are an assistant. This
     to an app, and this connection is not the app's host, so no app context, memory or \
     tools are available here.";
 
+/// Send `turn/started`. A connection-bound transport that cannot deliver it
+/// settles the turn as errored; `false` tells the caller to evict the turn's
+/// scope and stop. An accepted WebSocket turn keeps running even if this delivery
+/// races a disconnect: the ledger already contains `turn/started`.
+pub(super) async fn announce_turn_started(
+    ws: &dyn TurnConnection,
+    ledger: &UiProtocolLedger,
+    turn_state: &TokioMutex<TurnState>,
+    session_id: &SessionKey,
+    turn_id: &TurnId,
+    steer_buffer: Option<&octos_agent::SharedSteerBuffer>,
+    im_sender: Option<octos_ui_protocol::ui_protocol::ImGroupSender>,
+) -> bool {
+    let started = UiNotification::TurnStarted(octos_ui_protocol::ui_protocol::TurnStartedEvent {
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        timestamp: Utc::now(),
+        topic: None,
+        im_sender,
+    });
+    if send_notification_lifecycle(ws, ledger, started).is_ok() || ws.server_owns_turns() {
+        return true;
+    }
+    let _ = transition_to_terminal_settling_steers(
+        turn_state,
+        TerminalReason::Errored,
+        steer_buffer,
+        SteerReturnSink::Live { ws, ledger },
+        session_id,
+        turn_id,
+    )
+    .await;
+    false
+}
+
+/// Resolve a turn's effective permissions (epoch sampled first) and its cached
+/// session runtime. `Err((code, message))` is the errored terminal the caller
+/// emits.
+pub(super) async fn turn_session_runtime(
+    state: &Arc<AppState>,
+    profile_runtime: &Arc<crate::runtime::ProfileRuntime>,
+    session_id: &SessionKey,
+    active_profile_id: Option<&str>,
+    hint: Option<PathBuf>,
+) -> Result<Arc<crate::runtime::SessionRuntime>, (&'static str, String)> {
+    let permissions_epoch = state.session_cache.session_generation(session_id);
+    let permissions = effective_permissions_for_session(state, session_id, active_profile_id)
+        .await
+        .map_err(|error| ("permission_denied", error.message))?;
+    state
+        .session_cache
+        .get_or_init_with_permissions(
+            profile_runtime,
+            session_id.clone(),
+            hint,
+            permissions,
+            permissions_epoch,
+        )
+        .await
+        .map_err(|error| ("runtime_unavailable", error.to_string()))
+}
+
+/// Push a `session/goal/updated` JSON payload to `ws` (ephemeral, owning
+/// connection only); a payload that does not parse is logged with `what`.
+fn send_goal_updated_event(
+    ws: &dyn TurnConnection,
+    ledger: &UiProtocolLedger,
+    session_id: &SessionKey,
+    event: Value,
+    what: &'static str,
+) {
+    match serde_json::from_value::<octos_ui_protocol::ui_protocol::SessionGoalUpdatedEvent>(event) {
+        Ok(event) => {
+            let _ =
+                send_notification_ephemeral(ws, ledger, UiNotification::SessionGoalUpdated(event));
+        }
+        Err(err) => tracing::warn!(error = %err, session_id = %session_id, "{what}"),
+    }
+}
+
+/// Stamp a terminal progress event (`done` / `error`) with the turn's token
+/// counts. `tokens_cache` (#1650) carries cache reads + writes, which are
+/// disjoint from `tokens_in` but still count against a goal budget.
+fn with_token_usage(mut event: Value, usage: &octos_core::TokenUsage) -> Value {
+    event["tokens_in"] = json!(usage.input_tokens);
+    event["tokens_out"] = json!(usage.output_tokens);
+    event["tokens_cache"] =
+        json!(u64::from(usage.cache_read_tokens) + u64::from(usage.cache_write_tokens));
+    event["token_usage"] = json!(EnvelopeTokenUsage {
+        input_tokens: u64::from(usage.input_tokens),
+        output_tokens: u64::from(usage.output_tokens),
+        reasoning_tokens: u64::from(usage.reasoning_tokens),
+        cache_read_tokens: u64::from(usage.cache_read_tokens),
+        cache_write_tokens: u64::from(usage.cache_write_tokens),
+    });
+    event
+}
+
+/// Add a progress event's `tokens_in` + `tokens_out` + `tokens_cache` (each 0
+/// when absent) to `total`, returning `(tokens_in, tokens_out)`.
+fn add_event_tokens(event: &Value, total: &mut u64) -> (u64, u64) {
+    let field = |key: &str| event.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (tokens_in, tokens_out) = (field("tokens_in"), field("tokens_out"));
+    *total = total
+        .saturating_add(tokens_in)
+        .saturating_add(tokens_out)
+        .saturating_add(field("tokens_cache"));
+    (tokens_in, tokens_out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_standalone_turn(
     ws: Arc<dyn TurnConnection>,
@@ -128,31 +238,19 @@ pub(super) async fn run_standalone_turn(
             return;
         }};
     }
-    let started = UiNotification::TurnStarted(octos_ui_protocol::ui_protocol::TurnStartedEvent {
-        session_id: session_id.clone(),
-        turn_id: turn_id.clone(),
-        timestamp: Utc::now(),
-        // UPCR-2026-014 (M9-α-9): legacy WS turn-start path; topic is
-        // not in scope here (the SSE bridge surfaces it via α-9).
-        topic: None,
-        im_sender: ws.group().map(super::external_turns::AdmittedGroup::sender),
-    });
-    // An accepted WebSocket turn keeps running even if its initial lifecycle
-    // delivery races a disconnect. The ledger already contains turn/started.
-    // Connection-bound transports keep their existing fail-closed behavior.
-    if send_notification_lifecycle(&ws, &ledger, started).is_err() && !ws.server_owns_turns() {
-        let _ = transition_to_terminal_settling_steers(
-            &turn_state,
-            TerminalReason::Errored,
-            steer_buffer.as_ref(),
-            SteerReturnSink::Live {
-                ws: &ws,
-                ledger: &ledger,
-            },
-            &session_id,
-            &turn_id,
-        )
-        .await;
+    // UPCR-2026-014 (M9-α-9): legacy WS turn-start path; topic is not in
+    // scope here (the SSE bridge surfaces it via α-9).
+    if !announce_turn_started(
+        ws.as_ref(),
+        &ledger,
+        &turn_state,
+        &session_id,
+        &turn_id,
+        steer_buffer.as_ref(),
+        ws.group().map(super::external_turns::AdmittedGroup::sender),
+    )
+    .await
+    {
         contracts.scopes.evict_turn(&session_id, &turn_id);
         return;
     }
@@ -281,41 +379,18 @@ pub(super) async fn run_standalone_turn(
             }),
         );
     }
-    let permissions_epoch = state.session_cache.session_generation(&session_id);
-    let permissions =
-        match effective_permissions_for_session(&state, &session_id, active_profile_id.as_deref())
-            .await
-        {
-            Ok(permissions) => permissions,
-            Err(error) => {
-                let message = error.message.clone();
-                fail_turn!(
-                    "permission_denied",
-                    message.as_str(),
-                    steer_buffer.as_ref(),
-                    None
-                );
-            }
-        };
-    let session_runtime = match state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile_runtime,
-            session_id.clone(),
-            hint,
-            permissions,
-            permissions_epoch,
-        )
-        .await
+    let session_runtime = match turn_session_runtime(
+        &state,
+        &profile_runtime,
+        &session_id,
+        active_profile_id.as_deref(),
+        hint,
+    )
+    .await
     {
         Ok(rt) => rt,
-        Err(error) => {
-            fail_turn!(
-                "runtime_unavailable",
-                &error.to_string(),
-                steer_buffer.as_ref(),
-                None
-            );
+        Err((code, message)) => {
+            fail_turn!(code, message.as_str(), steer_buffer.as_ref(), None);
         }
     };
     #[cfg(unix)]
@@ -3994,21 +4069,10 @@ pub(super) async fn run_standalone_turn(
                     let message = format!(
                         "OUP transcript persistence failed; streamed text is partial/degraded and the turn is not durably complete: {error:#}"
                     );
-                    let error = json!({
+                    let error = with_token_usage(json!({
                         "type": "error", "code": "persistence_failed", "message": message,
                         "partial_result": TurnErrorPartialResult { session_result: None },
-                        "tokens_in": response.token_usage.input_tokens,
-                        "tokens_out": response.token_usage.output_tokens,
-                        "tokens_cache": u64::from(response.token_usage.cache_read_tokens)
-                            + u64::from(response.token_usage.cache_write_tokens),
-                        "token_usage": EnvelopeTokenUsage {
-                            input_tokens: u64::from(response.token_usage.input_tokens),
-                            output_tokens: u64::from(response.token_usage.output_tokens),
-                            reasoning_tokens: u64::from(response.token_usage.reasoning_tokens),
-                            cache_read_tokens: u64::from(response.token_usage.cache_read_tokens),
-                            cache_write_tokens: u64::from(response.token_usage.cache_write_tokens),
-                        },
-                    });
+                    }), &response.token_usage);
                     deliver_terminal_progress_event(
                         &progress_tx_for_result,
                         &progress_dropped_for_agent,
@@ -4025,21 +4089,10 @@ pub(super) async fn run_standalone_turn(
                                 message_id, committed_seq, client_message_id: None,
                             }),
                     };
-                    let error = json!({
+                    let error = with_token_usage(json!({
                         "type": "error", "code": terminal_error_code, "message": message,
                         "partial_result": partial_result,
-                        "tokens_in": response.token_usage.input_tokens,
-                        "tokens_out": response.token_usage.output_tokens,
-                        "tokens_cache": u64::from(response.token_usage.cache_read_tokens)
-                            + u64::from(response.token_usage.cache_write_tokens),
-                        "token_usage": EnvelopeTokenUsage {
-                            input_tokens: u64::from(response.token_usage.input_tokens),
-                            output_tokens: u64::from(response.token_usage.output_tokens),
-                            reasoning_tokens: u64::from(response.token_usage.reasoning_tokens),
-                            cache_read_tokens: u64::from(response.token_usage.cache_read_tokens),
-                            cache_write_tokens: u64::from(response.token_usage.cache_write_tokens),
-                        },
-                    });
+                    }), &response.token_usage);
                     deliver_terminal_progress_event(
                         &progress_tx_for_result,
                         &progress_dropped_for_agent,
@@ -4048,31 +4101,14 @@ pub(super) async fn run_standalone_turn(
                     .await;
                     return;
                 }
-                let done = json!({
+                let done = with_token_usage(json!({
                     "type": "done",
                     "content": response.content,
-                    "tokens_in": response.token_usage.input_tokens,
-                    "tokens_out": response.token_usage.output_tokens,
-                    // #1650 — cache reads/writes are DISJOINT from
-                    // `input_tokens` (anthropic: prompt = input + cache_read
-                    // + cache_creation). They are still real tokens the goal
-                    // budget must count, so carry them for the goal
-                    // accountant. `tokens_in`/`tokens_out` keep their prior
-                    // meaning for every other consumer of this event.
-                    "tokens_cache": (response.token_usage.cache_read_tokens as u64)
-                        + (response.token_usage.cache_write_tokens as u64),
-                    "token_usage": EnvelopeTokenUsage {
-                        input_tokens: u64::from(response.token_usage.input_tokens),
-                        output_tokens: u64::from(response.token_usage.output_tokens),
-                        reasoning_tokens: u64::from(response.token_usage.reasoning_tokens),
-                        cache_read_tokens: u64::from(response.token_usage.cache_read_tokens),
-                        cache_write_tokens: u64::from(response.token_usage.cache_write_tokens),
-                    },
                     "cursor": cursor,
                     "message_id": final_assistant_message_id,
                     "final_assistant_committed_seq": final_assistant_committed_seq,
                     "thread_id": turn_thread_id_for_done,
-                });
+                }), &response.token_usage);
                 deliver_terminal_progress_event(
                     &progress_tx_for_result,
                     &progress_dropped_for_agent,
@@ -4330,6 +4366,55 @@ pub(super) async fn run_standalone_turn(
         (None, None)
     };
 
+    // Terminal-branch tails shared by `done`, `error` and the lost-terminal path below.
+    macro_rules! record_peer_turn_result {
+        ($outcome:expr, $text:expr) => {{
+            let text: &str = $text;
+            if let Err(error) = state.ui_protocol.workspace_teams.record_result(
+                &session_runtime.profile.data_dir,
+                &session_runtime.workspace_root,
+                &session_id,
+                &turn_id.0.to_string(),
+                text,
+            ) {
+                tracing::warn!(%error, "failed to persist workspace peer result");
+            }
+            write_peer_result_if_peer_session(
+                &state,
+                &session_id,
+                &turn_id,
+                $outcome,
+                text,
+                final_tokens_consumed,
+                peer_lifetime_turn.as_ref(),
+            );
+            maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
+        }};
+    }
+    macro_rules! master_fleet_synthesis {
+        () => {
+            maybe_enqueue_peer_fleet_synthesis_for_master(
+                &state,
+                &session_id,
+                &session_runtime.profile.profile_id,
+            )
+            .await
+        };
+    }
+    macro_rules! turn_end_hooks {
+        () => {{
+            flush_replay_lossy(&ws, &ledger, &session_id, &progress_dropped);
+            crate::session_actor::emit_lifecycle_hook_payload(
+                turn_end_hooks.as_ref(),
+                &session_id,
+                octos_agent::HookPayload::on_turn_end(
+                    turn_end_summary.clone(),
+                    Some(&turn_end_hook_ctx),
+                ),
+            )
+            .await;
+        }};
+    }
     loop {
         // Race progress events against the interrupt signal so an interrupt
         // can wake us out of `progress_rx.recv()` even if the agent task is
@@ -4381,41 +4466,9 @@ pub(super) async fn run_standalone_turn(
                     turn = %turn_id.0,
                     "agent task ended without a terminal event; emitting terminal_lost"
                 );
-                if let Err(error) = state.ui_protocol.workspace_teams.record_result(
-                    &session_runtime.profile.data_dir,
-                    &session_runtime.workspace_root,
-                    &session_id,
-                    &turn_id.0.to_string(),
-                    lost_message,
-                ) {
-                    tracing::warn!(%error, "failed to persist workspace peer result");
-                }
-                write_peer_result_if_peer_session(
-                    &state,
-                    &session_id,
-                    &turn_id,
-                    TurnTerminalOutcome::Errored,
-                    lost_message,
-                    final_tokens_consumed,
-                    peer_lifetime_turn.as_ref(),
-                );
-                maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
-                maybe_enqueue_peer_fleet_synthesis_for_master(
-                    &state,
-                    &session_id,
-                    &session_runtime.profile.profile_id,
-                )
-                .await;
-                flush_replay_lossy(&ws, &ledger, &session_id, &progress_dropped);
-                crate::session_actor::emit_lifecycle_hook_payload(
-                    turn_end_hooks.as_ref(),
-                    &session_id,
-                    octos_agent::HookPayload::on_turn_end(
-                        turn_end_summary.clone(),
-                        Some(&turn_end_hook_ctx),
-                    ),
-                )
-                .await;
+                record_peer_turn_result!(TurnTerminalOutcome::Errored, lost_message);
+                master_fleet_synthesis!();
+                turn_end_hooks!();
                 try_emit_terminal(
                     &turn_state,
                     TerminalReason::Errored,
@@ -4465,20 +4518,7 @@ pub(super) async fn run_standalone_turn(
                 // observe the SAME numbers that flow through the cost
                 // accountant / supervisor hooks. Saturating add keeps the
                 // accumulator total-safe for malformed payloads.
-                let tokens_in = event.get("tokens_in").and_then(Value::as_u64).unwrap_or(0);
-                let tokens_out = event.get("tokens_out").and_then(Value::as_u64).unwrap_or(0);
-                // #1650 — include cache reads/writes (disjoint from
-                // `tokens_in`) so a cache-heavy turn charges the goal its
-                // TRUE token cost instead of just the uncached suffix +
-                // output. Absent on older/malformed payloads → treated as 0.
-                let tokens_cache = event
-                    .get("tokens_cache")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                final_tokens_consumed = final_tokens_consumed
-                    .saturating_add(tokens_in)
-                    .saturating_add(tokens_out)
-                    .saturating_add(tokens_cache);
+                let (tokens_in, tokens_out) = add_event_tokens(&event, &mut final_tokens_consumed);
                 // Issue #1332: thread `done` payload data into the
                 // `turn/completed` lifecycle event. Tokens come from the
                 // same `response.token_usage` values the cost accountant
@@ -4525,49 +4565,15 @@ pub(super) async fn run_standalone_turn(
                 // turn's accumulated spend (folded from this `done` event
                 // just above) rides along so a goal-bound peer charges the
                 // master goal's budget.
-                if let Err(error) = state.ui_protocol.workspace_teams.record_result(
-                    &session_runtime.profile.data_dir,
-                    &session_runtime.workspace_root,
-                    &session_id,
-                    &turn_id.0.to_string(),
-                    event.get("content").and_then(Value::as_str).unwrap_or(""),
-                ) {
-                    tracing::warn!(%error, "failed to persist workspace peer result");
-                }
-                write_peer_result_if_peer_session(
-                    &state,
-                    &session_id,
-                    &turn_id,
+                record_peer_turn_result!(
                     TurnTerminalOutcome::Completed,
-                    event.get("content").and_then(Value::as_str).unwrap_or(""),
-                    final_tokens_consumed,
-                    peer_lifetime_turn.as_ref(),
+                    event.get("content").and_then(Value::as_str).unwrap_or("")
                 );
-                // Peer-fleet auto-synthesis: a peer COMPLETING may be the last
-                // of its master's fleet — evaluate the fleet and, when every
-                // owned peer is done and the master is idle, fire ONE autonomous
-                // synthesis turn on the master (no user prompt). No-op for
-                // non-peer sessions and incomplete fleets. Only the Completed
-                // arm triggers the evaluation; an errored/interrupted peer's
-                // result still counts toward readiness (it does not block) but
-                // does not itself kick off a synthesis.
-                maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
                 // #2003 — also evaluate on the MASTER-idle edge. No-ops for a peer
                 // session (handled just above) and for a session with no fleet.
                 // FIX-04: flush any accumulated drops before the lifecycle
                 // terminal so the client knows the cursor is incomplete.
-                flush_replay_lossy(&ws, &ledger, &session_id, &progress_dropped);
-                // #2244 — the turn reached its outcome; fire `on_turn_end`
-                // BEFORE the terminal frame (see the binding above).
-                crate::session_actor::emit_lifecycle_hook_payload(
-                    turn_end_hooks.as_ref(),
-                    &session_id,
-                    octos_agent::HookPayload::on_turn_end(
-                        turn_end_summary.clone(),
-                        Some(&turn_end_hook_ctx),
-                    ),
-                )
-                .await;
+                turn_end_hooks!();
                 if let Some(capture) = turn_writes.as_ref() {
                     if tool_registry.spawn_only_was_invoked() {
                         octos_agent::progress::TurnWriteSink::invalidate(capture.as_ref());
@@ -4617,12 +4623,7 @@ pub(super) async fn run_standalone_turn(
                     tracing::warn!(?error, "failed to commit peer consumption receipts");
                 }
                 drop(admission);
-                maybe_enqueue_peer_fleet_synthesis_for_master(
-                    &state,
-                    &session_id,
-                    &session_runtime.profile.profile_id,
-                )
-                .await;
+                master_fleet_synthesis!();
                 break;
             }
             Some("error") => {
@@ -4642,16 +4643,7 @@ pub(super) async fn run_standalone_turn(
                 // turn that burned tokens before failing charges its real spend
                 // instead of under-charging 0. Absent (older/malformed payload,
                 // or a non-loop error with no carrier) → 0, as before.
-                let tokens_in = event.get("tokens_in").and_then(Value::as_u64).unwrap_or(0);
-                let tokens_out = event.get("tokens_out").and_then(Value::as_u64).unwrap_or(0);
-                let tokens_cache = event
-                    .get("tokens_cache")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                final_tokens_consumed = final_tokens_consumed
-                    .saturating_add(tokens_in)
-                    .saturating_add(tokens_out)
-                    .saturating_add(tokens_cache);
+                add_event_tokens(&event, &mut final_tokens_consumed);
                 // Voice fail-fast: a classified `TurnFailure` rode the side
                 // channel. Speak a short apology through the SAME TTS worker as
                 // a normal reply, and DRAIN the worker before the terminal so
@@ -4704,50 +4696,11 @@ pub(super) async fn run_standalone_turn(
                 // turn's real accumulated spend (folded from this event's token
                 // fields just above), so a goal-bound peer that rate-limited
                 // mid-run charges the master goal instead of 0.
-                if let Err(error) = state.ui_protocol.workspace_teams.record_result(
-                    &session_runtime.profile.data_dir,
-                    &session_runtime.workspace_root,
-                    &session_id,
-                    &turn_id.0.to_string(),
-                    &wire_msg,
-                ) {
-                    tracing::warn!(%error, "failed to persist workspace peer result");
-                }
-                write_peer_result_if_peer_session(
-                    &state,
-                    &session_id,
-                    &turn_id,
-                    turn_outcome,
-                    &wire_msg,
-                    final_tokens_consumed,
-                    peer_lifetime_turn.as_ref(),
-                );
-                // codex #2 — an ERRORED/interrupted/rate-limited peer still
-                // wrote a result.md; evaluate the fleet here too so a fleet
-                // whose LAST peer errors still triggers synthesis (the error
-                // body is part of what the master consolidates). Same fleet
-                // gate as the completed arm; no-op for non-peer sessions.
-                maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
+                record_peer_turn_result!(turn_outcome, &wire_msg);
                 // #2003 — also evaluate on the MASTER-idle edge. No-ops for a peer
                 // session (handled just above) and for a session with no fleet.
-                maybe_enqueue_peer_fleet_synthesis_for_master(
-                    &state,
-                    &session_id,
-                    &session_runtime.profile.profile_id,
-                )
-                .await;
-                flush_replay_lossy(&ws, &ledger, &session_id, &progress_dropped);
-                // #2244 — the turn reached its outcome; fire `on_turn_end`
-                // BEFORE the terminal frame (see the binding above).
-                crate::session_actor::emit_lifecycle_hook_payload(
-                    turn_end_hooks.as_ref(),
-                    &session_id,
-                    octos_agent::HookPayload::on_turn_end(
-                        turn_end_summary.clone(),
-                        Some(&turn_end_hook_ctx),
-                    ),
-                )
-                .await;
+                master_fleet_synthesis!();
+                turn_end_hooks!();
                 try_emit_terminal(
                     &turn_state,
                     TerminalReason::Errored,
@@ -4924,47 +4877,13 @@ pub(super) async fn run_standalone_turn(
             // ledger under the (profile-checked) owning profile's data dir.
             Some(session_runtime.profile.data_dir.as_path()),
         ) {
-            match serde_json::from_value::<octos_ui_protocol::ui_protocol::SessionGoalUpdatedEvent>(
+            send_goal_updated_event(
+                &ws,
+                &ledger,
+                &session_id,
                 goal_event_json,
-            ) {
-                Ok(event) => {
-                    // Deliver to the OWNING connection via an
-                    // ephemeral direct-send to `ws` (codex P1): a
-                    // durable ledger append is fanned to EVERY
-                    // session subscriber by their live forwarder,
-                    // which does not filter on `profile_id`, and
-                    // would leak this profile's goal state to a
-                    // different profile that co-opened the same
-                    // unprofiled session id. `ws` is the turn's own
-                    // connection, already proven by the charge-side
-                    // profile match to belong to the goal's owner.
-                    //
-                    // A backpressure drop of a token-count update
-                    // self-heals: the next interactive turn re-pushes
-                    // the fresh count while the goal stays `active`.
-                    // The one exception (codex P2, tracked as a
-                    // follow-up) is the `budget_limited` TRANSITION
-                    // push — once the goal leaves `active`,
-                    // `active_goal_id` returns `None` and no later
-                    // turn re-pushes, so a dropped transition frame
-                    // leaves the chip stale until an explicit
-                    // `goal/get`. A durable-but-owning-connection-only
-                    // delivery (or a retry of the terminal transition)
-                    // would close it without reopening the leak.
-                    let _ = send_notification_ephemeral(
-                        &ws,
-                        &ledger,
-                        UiNotification::SessionGoalUpdated(event),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        session_id = %session_id,
-                        "interactive goal charge produced an unparseable update event",
-                    );
-                }
-            }
+                "interactive goal charge produced an unparseable update event",
+            )
         }
         // #1935 — interactive sentinel detection: a completed
         // interactive turn whose final reply claims `<goal:complete>`
@@ -5307,12 +5226,7 @@ pub(super) async fn run_standalone_turn(
         maybe_enqueue_peer_fleet_synthesis(&state, &session_id).await;
         // #2003 — also evaluate on the MASTER-idle edge. No-ops for a peer
         // session (handled just above) and for a session with no fleet.
-        maybe_enqueue_peer_fleet_synthesis_for_master(
-            &state,
-            &session_id,
-            &session_runtime.profile.profile_id,
-        )
-        .await;
+        master_fleet_synthesis!();
     }
 
     agent_finished.await;
@@ -5533,49 +5447,22 @@ pub(super) async fn run_standalone_turn(
                     std::time::Duration::from_secs(180);
                 let produce = async {
                     let rels: Vec<String> = match directive.kind {
-                        VisualKind::Html => {
-                            let ctx = octos_agent::rich_output::RichHtmlContext {
-                                transcript: r_transcript,
-                                spoken_reply: r_spoken,
-                                brief: directive.brief,
-                                illustration: false,
-                            };
-                            match octos_agent::rich_output::author_html(r_provider.as_ref(), &ctx)
+                        VisualKind::Html | VisualKind::Illustrated => {
+                            let png_bytes = if matches!(directive.kind, VisualKind::Illustrated) {
+                                match crate::api::voice_turn::run_illustration_image(
+                                    &r_registry,
+                                    &directive.brief,
+                                    &r_dir,
+                                    &r_ref_images,
+                                )
                                 .await
-                            {
-                                Ok(html) => {
-                                    let name = format!("visual-{}.html", uuid::Uuid::now_v7());
-                                    match tokio::fs::write(r_dir.join(&name), html).await {
-                                        Ok(()) => vec![name],
-                                        Err(e) => {
-                                            tracing::warn!(error = %e, "voice rich: html write failed");
-                                            Vec::new()
-                                        }
-                                    }
+                                {
+                                    Some(p) => tokio::fs::read(&p).await.ok(),
+                                    None => None,
                                 }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "voice rich: author_html failed");
-                                    Vec::new()
-                                }
-                            }
-                        }
-                        VisualKind::Illustrated => {
-                            // Stage 1: generate a realistic illustration PNG.
-                            let png_bytes = match crate::api::voice_turn::run_illustration_image(
-                                &r_registry,
-                                &directive.brief,
-                                &r_dir,
-                                &r_ref_images,
-                            )
-                            .await
-                            {
-                                Some(p) => tokio::fs::read(&p).await.ok(),
-                                None => None,
+                            } else {
+                                None
                             };
-                            // Stage 2: author HTML that embeds it (model uses the
-                            // placeholder src), then inline the PNG as a data URI so
-                            // the artifact is a single self-contained file. If image
-                            // gen failed, fall back to a no-illustration document.
                             let ctx = octos_agent::rich_output::RichHtmlContext {
                                 transcript: r_transcript,
                                 spoken_reply: r_spoken,
@@ -5604,7 +5491,7 @@ pub(super) async fn run_standalone_turn(
                                     }
                                 }
                                 Err(e) => {
-                                    tracing::warn!(error = %e, "voice rich: author_html (illustrated) failed");
+                                    tracing::warn!(error = %e, kind = r_kind, "voice rich: author_html failed");
                                     Vec::new()
                                 }
                             }
@@ -5990,24 +5877,13 @@ pub(super) async fn run_standalone_turn(
         if let Some(goal_event_json) =
             orchestrator.session_goal_updated_event_json(goal_key, &goal_ctx.profile_id)
         {
-            match serde_json::from_value::<octos_ui_protocol::ui_protocol::SessionGoalUpdatedEvent>(
+            send_goal_updated_event(
+                &ws,
+                &ledger,
+                &session_id,
                 goal_event_json,
-            ) {
-                Ok(event) => {
-                    let _ = send_notification_ephemeral(
-                        &ws,
-                        &ledger,
-                        UiNotification::SessionGoalUpdated(event),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        session_id = %session_id,
-                        "autonomous goal accountant produced an unparseable update event",
-                    );
-                }
-            }
+                "autonomous goal accountant produced an unparseable update event",
+            )
         }
         // #1140 codex P2 re-review #5: do NOT call
         // `clear_goal_dispatch_in_flight` explicitly here. The RAII
@@ -6041,24 +5917,13 @@ pub(super) async fn run_standalone_turn(
         if let Some(goal_event_json) = default_agent_orchestrator()
             .session_goal_updated_event_json(&turn_pinned_goal_key, &usage_profile_id)
         {
-            match serde_json::from_value::<octos_ui_protocol::ui_protocol::SessionGoalUpdatedEvent>(
+            send_goal_updated_event(
+                &ws,
+                &ledger,
+                &session_id,
                 goal_event_json,
-            ) {
-                Ok(event) => {
-                    let _ = send_notification_ephemeral(
-                        &ws,
-                        &ledger,
-                        UiNotification::SessionGoalUpdated(event),
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        session_id = %session_id,
-                        "interactive goal chip repaint produced an unparseable update event",
-                    );
-                }
-            }
+                "interactive goal chip repaint produced an unparseable update event",
+            )
         }
     }
 

@@ -172,6 +172,11 @@ pub enum ProgressEvent {
         /// includes pre-turn history the per-turn reporter never saw).
         turn_input_tokens: u32,
         turn_output_tokens: u32,
+        /// TURN-cumulative cache-token totals (same metering contract as
+        /// `turn_input_tokens`): prompt bytes served from the provider's
+        /// cache and bytes written into it this turn.
+        turn_cache_read_tokens: u32,
+        turn_cache_write_tokens: u32,
         /// Cost of this response (None if pricing unknown).
         response_cost: Option<f64>,
         /// Cumulative session cost: each completed run and each response
