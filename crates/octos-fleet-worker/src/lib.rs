@@ -3,16 +3,11 @@
 //! This crate is the executor half of the fleet kernel (see `octos-fleet`
 //! for the durable store). It provides:
 //!
-//! - [`build_fleet_worker_registry`] — the **closed** replay-safe tool
-//!   registry (the crux: a worker that provably cannot park or fan out);
-//! - [`run_attempt`] — the per-attempt executor that runs one plan task
-//!   under a hard deadline, gates it on acceptance criteria, and records
-//!   the real outcome to the [`octos_fleet::FleetKernelStore`];
 //! - [`FleetWorkerPool`] — the bounded pool that launches a ready task and
 //!   runs its attempt under global + per-fleet concurrency permits.
 //!
 //! It deliberately does NOT own the pool lifecycle, consume the outbox,
-//! wake the keeper, or expose any LLM tool — those land in later PRs.
+//! wake the keeper, or expose any LLM tool — those live in the host.
 //!
 //! # The sandbox is the boundary (not the tool list)
 //!
@@ -29,7 +24,7 @@
 //!
 //! # Deadline enforcement
 //!
-//! [`run_attempt`] wraps the agent run in a hard [`tokio::time::timeout`],
+//! The per-attempt executor wraps the agent run in a hard [`tokio::time::timeout`],
 //! [`AgentFactory`] clamps the agent's per-tool timeouts to the deadline, the
 //! worker shell also carries a hard per-command CEILING at the deadline (so a
 //! foreground command cannot outlive it even if the LLM requests a larger
@@ -59,10 +54,11 @@ use octos_fleet::WorkerGrant;
 use octos_llm::LlmProvider;
 use octos_memory::EpisodeStore;
 
-pub use closed_registry::{ALLOWED, build_fleet_worker_registry};
-pub use escalate::{EscalateTool, EscalationSlot};
 pub use pool::{Dispatched, FleetWorkerPool, PoolConfig};
-pub use worker::{AttemptOutcome, WorktreeContext, run_attempt};
+
+use closed_registry::build_fleet_worker_registry;
+use escalate::EscalationSlot;
+use worker::{AttemptDisposition, WorktreeContext, run_attempt};
 
 /// The per-attempt sandbox scope beyond the isolating backend: what a single
 /// attempt's [`WorkerGrant`] widens on top of the base (network-off,
@@ -105,7 +101,7 @@ pub struct SandboxGrant {
 pub type SandboxFactory = Arc<dyn Fn(&Path, SandboxGrant) -> Arc<dyn Sandbox> + Send + Sync>;
 
 /// Default agent-loop iteration ceiling for a fleet task-worker.
-pub const DEFAULT_MAX_ITERATIONS: u32 = 50;
+const DEFAULT_MAX_ITERATIONS: u32 = 50;
 
 /// Builds fresh, closed-registry [`Agent`]s (and matching validator
 /// registries) for fleet task attempts.
@@ -122,8 +118,6 @@ pub struct AgentFactory {
     llm: Arc<dyn LlmProvider>,
     memory: Arc<EpisodeStore>,
     sandbox_factory: SandboxFactory,
-    max_iterations: u32,
-    max_tokens: Option<u32>,
     /// #1976 — optional `[denied]` write-grant violation sink, threaded onto
     /// every AGENT registry this factory builds. The host (serve.rs) wires it
     /// to the goal ledger so a fenced worker's refusal is durable, not just a
@@ -149,8 +143,6 @@ impl AgentFactory {
             llm,
             memory,
             sandbox_factory,
-            max_iterations: DEFAULT_MAX_ITERATIONS,
-            max_tokens: None,
             violation_sink: None,
         }
     }
@@ -222,8 +214,7 @@ impl AgentFactory {
         let deadline_secs = deadline.as_secs().max(1);
         let base = AgentConfig::default();
         AgentConfig {
-            max_iterations: self.max_iterations,
-            max_tokens: self.max_tokens,
+            max_iterations: DEFAULT_MAX_ITERATIONS,
             save_episodes: false,
             tool_timeout_secs: base.tool_timeout_secs.min(deadline_secs),
             default_interactive_tool_timeout_secs: base
@@ -238,7 +229,7 @@ impl AgentFactory {
     /// agent's per-tool timeouts AND caps every shell command at the deadline).
     ///
     /// Returns `Err` for an incoherent grant (see [`AgentFactory::build_registry_with`]).
-    pub fn build_agent(
+    pub(crate) fn build_agent(
         &self,
         cwd: &Path,
         sandbox: Arc<dyn Sandbox>,
