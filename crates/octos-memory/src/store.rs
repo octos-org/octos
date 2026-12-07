@@ -1,30 +1,19 @@
-//! Episode store: persistent storage for episodes using SQLite WAL (with
-//! automatic one-shot migration from legacy `episodes.redb`).
+//! Episode store: persistent storage for episodes using SQLite WAL.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 
 use eyre::{Result, WrapErr};
-use redb::{Database as RedbDatabase, ReadableTable, TableDefinition};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::episode::{Episode, EpisodeSource};
 use crate::hybrid_search::{HybridIndex, HybridScore};
 use crate::recall::{RecallStore, record_from_episode};
 
-/// Table for episodes: key = episode_id, value = JSON
-const EPISODES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("episodes");
-/// Table for episode embeddings: key = episode_id, value = bincode-serialized Vec<f32>
-const EMBEDDINGS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("embeddings");
-/// Table for store-level metadata (embedding provenance, etc.): key = meta key, value = JSON
-const METADATA_TABLE: TableDefinition<&str, &str> = TableDefinition::new("metadata");
 const EMBEDDING_PROVENANCE_KEY: &str = "embedding_provenance";
-const MIGRATED_FROM_REDB_KEY: &str = "migrated_from_redb";
 const SQLITE_DB_FILENAME: &str = "episodes.db";
-const LEGACY_REDB_FILENAME: &str = "episodes.redb";
-const LEGACY_REDB_BAK_FILENAME: &str = "episodes.redb.bak";
 
 /// Thread-safe handle to the SQLite WAL episode store (`episodes.db`).
 struct EpisodeSqliteDb {
@@ -58,129 +47,7 @@ impl EpisodeSqliteDb {
     }
 }
 
-fn read_redb_str_table(
-    txn: &redb::ReadTransaction,
-    def: TableDefinition<&str, &str>,
-) -> Result<Vec<(String, String)>> {
-    let mut rows = Vec::new();
-    if let Ok(table) = txn.open_table(def) {
-        for entry in table.iter()? {
-            let (k, v) = entry?;
-            rows.push((k.value().to_string(), v.value().to_string()));
-        }
-    }
-    Ok(rows)
-}
-
-/// Automatic one-shot migration from legacy `episodes.redb` into SQLite WAL
-/// `episodes.db`, renaming the migrated `.redb` file to `episodes.redb.bak`.
-///
-/// Uses `BEGIN IMMEDIATE` + `INSERT OR IGNORE` so concurrent openers racing on
-/// first boot cannot duplicate rows or fail the migration.
-fn migrate_legacy_redb_if_needed(db: &EpisodeSqliteDb, data_dir: &Path) -> Result<()> {
-    let legacy_path = data_dir.join(LEGACY_REDB_FILENAME);
-    if !legacy_path.exists() {
-        return Ok(());
-    }
-    let should_migrate = {
-        let conn = db.lock();
-        let migrated: Option<String> = conn
-            .query_row(
-                "SELECT value FROM metadata WHERE key = ?1",
-                params![MIGRATED_FROM_REDB_KEY],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM episodes", [], |row| row.get(0))?;
-        migrated.is_none() && count == 0
-    };
-    if !should_migrate {
-        return Ok(());
-    }
-
-    let legacy_db = match RedbDatabase::open(&legacy_path) {
-        Ok(db) => db,
-        Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
-            return Err(eyre::Report::new(EpisodeStoreLocked { path: legacy_path }));
-        }
-        Err(err) => {
-            return Err(eyre::Report::new(err).wrap_err(format!(
-                "failed to open legacy redb store at {} for SQLite WAL migration",
-                legacy_path.display()
-            )));
-        }
-    };
-
-    let (episodes, embeddings, metadata_rows) = {
-        let read_txn = legacy_db.begin_read()?;
-        let episodes = read_redb_str_table(&read_txn, EPISODES_TABLE)?;
-        let metadata_rows = read_redb_str_table(&read_txn, METADATA_TABLE)?;
-        let mut embeddings = Vec::new();
-        if let Ok(table) = read_txn.open_table(EMBEDDINGS_TABLE) {
-            for entry in table.iter()? {
-                let (k, v) = entry?;
-                embeddings.push((k.value().to_string(), v.value().to_vec()));
-            }
-        }
-        (episodes, embeddings, metadata_rows)
-    };
-    drop(legacy_db);
-
-    {
-        let mut conn = db.lock();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for (sql, rows) in [
-            (
-                "INSERT OR IGNORE INTO episodes (id, json) VALUES (?1, ?2)",
-                &episodes,
-            ),
-            (
-                "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, ?2)",
-                &metadata_rows,
-            ),
-        ] {
-            let mut stmt = tx.prepare(sql)?;
-            for (k, v) in rows {
-                stmt.execute(params![k, v])?;
-            }
-        }
-        {
-            let mut stmt =
-                tx.prepare("INSERT OR IGNORE INTO embeddings (id, data) VALUES (?1, ?2)")?;
-            for (k, v) in &embeddings {
-                stmt.execute(params![k, v])?;
-            }
-        }
-        tx.execute(
-            "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, ?2)",
-            params![MIGRATED_FROM_REDB_KEY, "1"],
-        )?;
-        tx.commit()?;
-    }
-
-    let bak_path = data_dir.join(LEGACY_REDB_BAK_FILENAME);
-    if !bak_path.exists() {
-        match std::fs::rename(&legacy_path, &bak_path) {
-            Ok(()) => info!(
-                from = %legacy_path.display(),
-                to = %bak_path.display(),
-                episodes = episodes.len(),
-                embeddings = embeddings.len(),
-                "migrated legacy episodes.redb to SQLite WAL episodes.db"
-            ),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => warn!(
-                from = %legacy_path.display(),
-                to = %bak_path.display(),
-                error = %err,
-                "migrated episodes to SQLite WAL but could not rename episodes.redb to .bak"
-            ),
-        }
-    }
-    Ok(())
-}
-
-/// Identity of the embedding space stored in `episodes.redb`.
+/// Identity of the embedding space stored in `episodes.db`.
 ///
 /// Two models can share the same dimension (e.g. two 1536-dim models) while
 /// producing incompatible cosine geometries. Persisting `(provider, model,
@@ -213,53 +80,6 @@ pub struct EmbeddingSpaceMismatch {
 
 /// Default embedding dimension (OpenAI text-embedding-3-small).
 pub const DEFAULT_DIMENSION: usize = 1536;
-
-/// Typed cause for "the redb episode store at `path` is already owned by
-/// another process".
-///
-/// redb is single-writer-single-process, so a second `octos serve` against the
-/// same data dir can never open it. That is a deployment/config mistake with a
-/// concrete fix, not an internal fault — but the strict opener used to report
-/// it as an untyped string, so every caller upstack could only re-wrap prose.
-/// Carrying a typed cause lets a caller *recognise* the condition
-/// ([`is_episode_store_locked`]) and render its own actionable message, the
-/// same way the API layer already downcasts to [`std::io::Error`] for
-/// permission-denied workspaces.
-#[derive(Debug, Clone)]
-struct EpisodeStoreLocked {
-    /// The `episodes.redb` path whose lock is held elsewhere.
-    path: PathBuf,
-}
-
-impl std::fmt::Display for EpisodeStoreLocked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Keep the redb wording ("Database already open. Cannot acquire
-        // lock.") — operators grep for it and it is what redb itself prints.
-        write!(
-            f,
-            "failed to open redb database at {}: Database already open. \
-             Cannot acquire lock. Another octos process (typically an `octos \
-             serve` daemon) already owns this data directory. Stop it, or \
-             start this instance against its own storage with \
-             `--instance-data-dir <dir>`.",
-            self.path.display(),
-        )
-    }
-}
-
-impl std::error::Error for EpisodeStoreLocked {}
-
-/// True when `error` carries an `EpisodeStoreLocked` anywhere in its eyre
-/// chain — i.e. the failure is redb lock contention rather than corruption,
-/// I/O, or a permission problem.
-///
-/// Structural (downcast), not string matching, so wrapping the error with
-/// extra context upstack cannot break the check.
-pub fn is_episode_store_locked(error: &eyre::Report) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.downcast_ref::<EpisodeStoreLocked>().is_some())
-}
 
 /// O(1) zero-allocation length check for bincode 1.x `Vec<f32>` blobs
 /// (`[len: u64 LE][len × f32]`).
@@ -540,18 +360,6 @@ fn rebuild_hybrid_index_snapshot(
 
 impl EpisodeStore {
     /// Open or create an episode store at the given path.
-    ///
-    /// **Strict mode** — fails if the redb file lock is already held
-    /// by another process. This is the right entry point for the
-    /// process that *must* own the canonical store (`octos serve`,
-    /// `octos chat`, the agent test suite). If the lock is held, the
-    /// caller likely has a deployment misconfiguration and should
-    /// surface the error rather than silently degrading.
-    ///
-    /// For the `octos gateway` subprocess (and anywhere else that
-    /// runs alongside an existing serve daemon and should keep going
-    /// when the canonical store is owned elsewhere), use
-    /// [`Self::open_or_degraded`].
     pub async fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
         Self::open_inner(data_dir.as_ref(), DEFAULT_DIMENSION, None).await
     }
@@ -568,53 +376,15 @@ impl EpisodeStore {
     /// should pass `embedder.dimension()`.
     ///
     /// Changing the dimension invalidates previously persisted embeddings:
-    /// they stay in redb but are skipped on rebuild (with a warning) until
+    /// they stay in SQLite but are skipped on rebuild (with a warning) until
     /// the episodes are re-embedded.
     pub async fn open_with_dimension(data_dir: impl AsRef<Path>, dimension: usize) -> Result<Self> {
         Self::open_inner(data_dir.as_ref(), dimension, None).await
     }
 
     /// Like [`Self::open_with_dimension`] while persisting and checking full
-    /// `(provider, model, dimension)` embedding provenance in `episodes.redb`.
+    /// `(provider, model, dimension)` embedding provenance in `episodes.db`.
     pub async fn open_with_provenance(
-        data_dir: impl AsRef<Path>,
-        provenance: EmbeddingSpace,
-    ) -> Result<Self> {
-        let dim = provenance.dimension;
-        Self::open_inner(data_dir.as_ref(), dim, Some(provenance)).await
-    }
-
-    /// Open or create an episode store at the given path, falling
-    /// back to a degraded in-memory store when the redb file lock is
-    /// already held by another process.
-    ///
-    /// This is the right entry point for the `octos gateway`
-    /// subprocess: `octos serve` always wins the lock in production
-    /// (process_manager spawns gateway after `ProfileRuntime` has
-    /// already bootstrapped every profile), so gateway always gets a
-    /// degraded handle when serve is the parent daemon. Writes on a
-    /// degraded handle silently no-op; reads return empty. See the
-    /// type-level docs on [`EpisodeStore`].
-    ///
-    /// **Other failure modes still bubble up.** Only the typed
-    /// `redb::DatabaseError::DatabaseAlreadyOpen` triggers the
-    /// degraded fallback; corruption / I/O / permission errors are
-    /// returned as `Err`.
-    pub async fn open_or_degraded(data_dir: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(data_dir.as_ref(), DEFAULT_DIMENSION, None).await
-    }
-
-    /// [`Self::open_or_degraded`] with an explicit vector-index width.
-    /// See [`Self::open_with_dimension`] for why this must track the embedder.
-    pub async fn open_or_degraded_with_dimension(
-        data_dir: impl AsRef<Path>,
-        dimension: usize,
-    ) -> Result<Self> {
-        Self::open_inner(data_dir.as_ref(), dimension, None).await
-    }
-
-    /// [`Self::open_or_degraded`] with persisted embedding provenance checking.
-    pub async fn open_or_degraded_with_provenance(
         data_dir: impl AsRef<Path>,
         provenance: EmbeddingSpace,
     ) -> Result<Self> {
@@ -637,7 +407,6 @@ impl EpisodeStore {
 
         let (db, snapshot) = tokio::task::spawn_blocking(move || -> Result<_> {
             let db = EpisodeSqliteDb::open(&db_path)?;
-            migrate_legacy_redb_if_needed(&db, &data_dir)?;
             if let Some(active) = active_for_open.as_ref() {
                 let mut conn = db.lock();
                 let tx =
@@ -722,15 +491,6 @@ impl EpisodeStore {
             .unwrap_or_else(|e| e.into_inner())
             .active
             .clone()
-    }
-
-    /// `true` when this store is operating in the degraded in-memory
-    /// fallback mode described on the type-level docs (the redb file
-    /// lock was already held when [`Self::open_or_degraded`] ran).
-    /// Callers can use this for diagnostics, metrics, or to skip
-    /// persistence-dependent codepaths.
-    pub fn is_degraded(&self) -> bool {
-        false
     }
 
     /// Present when the active embedding model/provider disagreed with the

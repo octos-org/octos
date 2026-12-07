@@ -788,33 +788,6 @@ pub struct ProfileRuntime {
     pub voice: crate::config::VoiceConfig,
 }
 
-/// Which OS process is calling [`ProfileRuntime::bootstrap`].
-///
-/// Used to decide whether [`EpisodeStore::open`] should fail loudly
-/// on redb lock contention (the canonical owner — `Serve`) or degrade
-/// gracefully (the companion process — `Gateway`).
-///
-/// See the type-level docs on
-/// [`octos_memory::EpisodeStore`](EpisodeStore) for why the role
-/// split exists: redb is single-writer-single-process, and `octos
-/// serve` + `octos gateway` are separate OS processes that both
-/// bootstrap the same profile. Serve owns the canonical store;
-/// gateway is allowed to degrade so channel polling stays alive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BootstrapRole {
-    /// Caller owns the canonical EpisodeStore. `EpisodeStore::open`
-    /// runs in strict mode and fails if the redb file lock is already
-    /// held. Use this from `octos serve` and other entry points whose
-    /// correctness depends on persistence being intact.
-    Serve,
-    /// Caller is a companion process that should keep running even
-    /// when the canonical EpisodeStore is owned elsewhere.
-    /// `EpisodeStore::open_or_degraded` runs and silently installs a
-    /// no-op store on lock contention. Use this from
-    /// `octos gateway` subprocesses.
-    Gateway,
-}
-
 async fn build_profile_plugin_layer(
     profile_id: &str,
     reload: &ProfilePluginReloadConfig,
@@ -1179,10 +1152,8 @@ impl ProfileRuntime {
         profile: &UserProfile,
         data_dir: &Path,
         octos_home: Option<&Path>,
-        role: BootstrapRole,
     ) -> Result<Arc<Self>> {
-        Self::bootstrap_with_host_plugins(profile, data_dir, octos_home, role, None, None, None)
-            .await
+        Self::bootstrap_with_host_plugins(profile, data_dir, octos_home, None, None, None).await
     }
 
     /// Section B (codex review round-3): bootstrap a profile runtime while
@@ -1196,7 +1167,6 @@ impl ProfileRuntime {
         profile: &UserProfile,
         data_dir: &Path,
         octos_home: Option<&Path>,
-        role: BootstrapRole,
         host_plugins: Option<&crate::config::PluginsConfig>,
         host_voice: Option<&crate::config::VoiceConfig>,
         host_memory: Option<&crate::config::MemoryConfig>,
@@ -1205,7 +1175,6 @@ impl ProfileRuntime {
             profile,
             data_dir,
             octos_home,
-            role,
             host_plugins,
             host_voice,
             host_memory,
@@ -1229,7 +1198,6 @@ impl ProfileRuntime {
         profile: &UserProfile,
         data_dir: &Path,
         octos_home: Option<&Path>,
-        role: BootstrapRole,
         host_plugins: Option<&crate::config::PluginsConfig>,
         host_voice: Option<&crate::config::VoiceConfig>,
         host_memory: Option<&crate::config::MemoryConfig>,
@@ -1261,7 +1229,7 @@ impl ProfileRuntime {
             }
         };
         Self::bootstrap_resolved_sharing(
-            profile, data_dir, octos_home, role, config, host_voice, false, None, shared, users,
+            profile, data_dir, octos_home, config, host_voice, false, None, shared, users,
         )
         .await
     }
@@ -1298,7 +1266,6 @@ impl ProfileRuntime {
         profile: &UserProfile,
         data_dir: &Path,
         octos_home: Option<&Path>,
-        role: BootstrapRole,
         config: Config,
         host_voice: Option<&crate::config::VoiceConfig>,
         no_retry: bool,
@@ -1308,7 +1275,6 @@ impl ProfileRuntime {
             profile,
             data_dir,
             octos_home,
-            role,
             config,
             host_voice,
             no_retry,
@@ -1324,7 +1290,6 @@ impl ProfileRuntime {
         profile: &UserProfile,
         data_dir: &Path,
         octos_home: Option<&Path>,
-        role: BootstrapRole,
         mut config: Config,
         host_voice: Option<&crate::config::VoiceConfig>,
         no_retry: bool,
@@ -1446,19 +1411,9 @@ impl ProfileRuntime {
                 .map_or(octos_memory::EPISODIC_INDEX_DIMENSION, |e| e.dimension());
             let provenance = episode_embedding_provenance(&config, embedder.as_deref());
 
-            let memory_open_result = match (role, provenance) {
-                (BootstrapRole::Serve, Some(prov)) => {
-                    EpisodeStore::open_with_provenance(data_dir, prov).await
-                }
-                (BootstrapRole::Serve, None) => {
-                    EpisodeStore::open_with_dimension(data_dir, index_dimension).await
-                }
-                (BootstrapRole::Gateway, Some(prov)) => {
-                    EpisodeStore::open_or_degraded_with_provenance(data_dir, prov).await
-                }
-                (BootstrapRole::Gateway, None) => {
-                    EpisodeStore::open_or_degraded_with_dimension(data_dir, index_dimension).await
-                }
+            let memory_open_result = match provenance {
+                Some(prov) => EpisodeStore::open_with_provenance(data_dir, prov).await,
+                None => EpisodeStore::open_with_dimension(data_dir, index_dimension).await,
             };
             let memory = Arc::new(memory_open_result.wrap_err_with(|| {
                 format!("failed to open episode store for profile '{}'", profile.id)

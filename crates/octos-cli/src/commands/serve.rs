@@ -1378,7 +1378,6 @@ impl ServeCommand {
                 profile,
                 &profile_data_dir,
                 Some(&data_dir),
-                crate::runtime::BootstrapRole::Serve,
                 Some(&config.plugins),
                 config.voice.as_ref(),
                 config.memory.as_ref(),

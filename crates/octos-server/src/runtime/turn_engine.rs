@@ -35,7 +35,7 @@ use octos_memory::{EpisodeStore, RecallStore};
 use octos_runtime_support::session_scope::SessionScope;
 use tracing::warn;
 
-use super::{BootstrapRole, ProfileRuntime, SessionRuntime};
+use super::{ProfileRuntime, SessionRuntime};
 use crate::config::Config;
 use crate::profiles::{ProfileConfig, UserProfile};
 
@@ -465,11 +465,6 @@ pub async fn bootstrap_local_profile_runtime(
         &options.profile,
         profile_data_dir,
         Some(&options.config_home),
-        if ephemeral {
-            BootstrapRole::Gateway
-        } else {
-            BootstrapRole::Serve
-        },
         options.config,
         None,
         options.no_retry,
