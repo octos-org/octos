@@ -70,8 +70,8 @@ Grounded in the code on `origin/main`. The kernel is **already ~80% shared**; th
 | **Worker model** | stateless external one-shot (`claude -p`/MCP, `external_unmanaged`) | stateless in-process one-shot (`Agent.run_task`) | **durable, interactive** session — parks mid-turn | **fault line** |
 | **Human-in-the-loop** | none in-band | defined but **dormant/unwired** (`ir.rs:94`) | **first-class** park + scheduler wake | **fault line** |
 | **Durable ledger** | `DispatchRecord` (redb): per-child status, attempts, idempotency fingerprint, resumable | `Checkpoint` (JSON): per-node outcome + resume | blackboard + `SupervisorStore` | **converges** (same idea ×3) |
-| **Budget** | reserve/commit on shared `CostAccountant` | reserve/commit on the **same** `CostAccountant` | per-goal token budget | **converges** (USD already shared) |
-| **Gate + validators** | shared `DispatchPolicy` + M4.3 validators | (shares `CostAccountant`) | — | **converges** (already literally shared) |
+| **Budget** | former shared reserve/commit implementation (retired by #3844) | same former implementation | per-goal token budget | **no current shared implementation** |
+| **Gate + validators** | shared `DispatchPolicy` + M4.3 validators | — | — | **converges** (validator design) |
 | **Status / retry** | 3-state + retry rounds | 4-state + per-node retries | running/done/closed/awaiting_input | **converges** |
 | **Decomposition** | static batch | mostly static DAG (one bounded fan-out) | **dynamic** spawn/close mid-flight | differs |
 
@@ -123,8 +123,8 @@ scheduler.
   ledger — the "goal drifts" fix, made structural.
 - Goal **doesn't wait on the swarm/pipeline convergence.** Goal drives the
   kernel's creation; swarm and pipeline adopt it afterward.
-- swarm + pipeline **converge cheaply** — they already share budget, gate, and
-  validators; only the ledger needs lifting.
+- swarm + pipeline **converge cheaply** — at the time of the original review they
+  already shared budget, gate, and validators; only the ledger needed lifting.
 
 **Costs & risks**
 
