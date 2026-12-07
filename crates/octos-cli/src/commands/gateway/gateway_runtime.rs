@@ -800,6 +800,33 @@ impl GatewayRuntime {
                 // builds against `data_dir`, gateway runs against `cwd`.
                 let sandbox_for_rebind = octos_agent::create_sandbox(&sandbox_config);
                 tools = tools.rebind_cwd(&cwd, sandbox_for_rebind);
+                tools.set_output_dir_hint(
+                    data_dir.join("skill-output").to_string_lossy().to_string(),
+                );
+                tools.inject_tool_config(tool_config.clone());
+
+                // Override browser tool with gateway-configured timeout
+                // (bootstrap wires it from `profile.config.gateway.browser_timeout_secs`,
+                // so this branch only re-runs when `gw_config` carries an
+                // override; the no-op case is harmless).
+                if let Some(secs) = gw_config.browser_timeout_secs {
+                    tools.register(
+                        octos_agent::BrowserTool::with_timeout(std::time::Duration::from_secs(
+                            secs,
+                        ))
+                        .with_config(tool_config.clone()),
+                    );
+                }
+
+                // Gateway-specific top-level MCP servers (separate from
+                // the per-profile / skill MCP servers bootstrap already
+                // started against the profile's data dir).
+                if !config.mcp_servers.is_empty() {
+                    match octos_agent::McpClient::start(&config.mcp_servers).await {
+                        Ok(client) => client.register_tools(&mut tools),
+                        Err(e) => warn!("gateway MCP initialization failed: {e}"),
+                    }
+                }
 
                 // Synthesize `plugin_result` from the bootstrap's
                 // recorded outputs so downstream gateway wiring (system
@@ -826,12 +853,32 @@ impl GatewayRuntime {
                 // so gateway is the sole owner of the registry build.
                 let sandbox = octos_agent::create_sandbox(&sandbox_config);
                 tools = ToolRegistry::with_builtins_and_sandbox(&cwd, sandbox);
+                tools.set_output_dir_hint(
+                    data_dir.join("skill-output").to_string_lossy().to_string(),
+                );
+                tools.inject_tool_config(tool_config.clone());
                 if !profile_search_keys.is_empty() {
                     tools.register(
                         octos_agent::WebSearchTool::new()
                             .with_config(tool_config.clone())
                             .with_provider_keys(profile_search_keys.clone()),
                     );
+                }
+
+                if let Some(secs) = gw_config.browser_timeout_secs {
+                    tools.register(
+                        octos_agent::BrowserTool::with_timeout(std::time::Duration::from_secs(
+                            secs,
+                        ))
+                        .with_config(tool_config.clone()),
+                    );
+                }
+
+                if !config.mcp_servers.is_empty() {
+                    match octos_agent::McpClient::start(&config.mcp_servers).await {
+                        Ok(client) => client.register_tools(&mut tools),
+                        Err(e) => warn!("MCP initialization failed: {e}"),
+                    }
                 }
 
                 let plugin_work_dir = data_dir.join("skill-output");
@@ -880,30 +927,6 @@ impl GatewayRuntime {
                     }
                 }
                 plugin_dirs_for_spawn = plugin_dirs;
-            }
-
-            tools.set_output_dir_hint(data_dir.join("skill-output").to_string_lossy().to_string());
-            tools.inject_tool_config(tool_config.clone());
-
-            // Override browser tool with gateway-configured timeout
-            // (bootstrap wires it from `profile.config.gateway.browser_timeout_secs`,
-            // so this branch only re-runs when `gw_config` carries an
-            // override; the no-op case is harmless).
-            if let Some(secs) = gw_config.browser_timeout_secs {
-                tools.register(
-                    octos_agent::BrowserTool::with_timeout(std::time::Duration::from_secs(secs))
-                        .with_config(tool_config.clone()),
-                );
-            }
-
-            // Gateway-specific top-level MCP servers (separate from
-            // the per-profile / skill MCP servers bootstrap already
-            // started against the profile's data dir).
-            if !config.mcp_servers.is_empty() {
-                match octos_agent::McpClient::start(&config.mcp_servers).await {
-                    Ok(client) => client.register_tools(&mut tools),
-                    Err(e) => warn!("gateway MCP initialization failed: {e}"),
-                }
             }
 
             // Apply tool policy from config (idempotent — bootstrap
