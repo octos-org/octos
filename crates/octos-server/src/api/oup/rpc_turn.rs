@@ -1140,6 +1140,20 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
         return false;
     };
     let scheduler = default_agent_orchestrator();
+    if let Err(reason) = crate::api::team_revocation::authorize_profile_workspace_run(
+        state,
+        &profile_id,
+        &session_id,
+    ) {
+        tracing::info!(
+            session_id = %session_id,
+            profile_id = %profile_id,
+            reason,
+            "skipping queued continuation due to revoked or read-only team workspace grant"
+        );
+        scheduler.mark_continuation_completed(&continuation, Some(reason.to_owned()));
+        return false;
+    }
     let activity = match workflow_activity::PeerActivity::from_item(&continuation) {
         Ok(activity) => activity,
         Err(error) => {

@@ -254,6 +254,12 @@ impl BrowserConnection {
         }
         let reference = string("session_ref")?;
         let target = resolve(state, &credential, self.profile.as_deref(), reference).await?;
+        crate::api::team_scope::authorize_path(
+            state,
+            Some(&target.identity),
+            &target.binding.workspace,
+            crate::api::team_revocation::team_browser_action(request.method.as_str()),
+        )?;
         if is_effects_rpc {
             return effects::dispatch_check(reference, target, self.conn_id).await;
         }

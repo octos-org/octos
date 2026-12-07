@@ -1102,19 +1102,19 @@ impl DispatchedTurnPrompt {
 #[derive(Clone)]
 pub(crate) struct ActiveTurn {
     pub(super) store: SessionKey,
-    pub(super) turn_id: TurnId,
+    pub(crate) turn_id: TurnId,
     /// Resolved profile the turn was admitted under (canonical: absent maps
     /// to `MAIN_PROFILE_ID`). `session/btw` verifies it before injecting the
     /// turn's live draft into an aside — the registry is process-global and
     /// keyed by bare `SessionKey`, so two profiles' same-named sessions would
     /// otherwise cross-read each other's stream.
-    pub(super) profile_id: String,
+    pub(crate) profile_id: String,
     /// Per-turn state guard; held by both the registry entry and by the turn
     /// task so interrupt + natural-completion races serialize on a single lock.
     pub(super) state: Arc<TokioMutex<TurnState>>,
     /// Single-shot wake-up so the turn loop can return from `progress_rx.recv`
     /// promptly when an interrupt arrives. `None` once consumed.
-    pub(super) interrupt_tx: Arc<TokioMutex<Option<mpsc::Sender<()>>>>,
+    pub(crate) interrupt_tx: Arc<TokioMutex<Option<mpsc::Sender<()>>>>,
     /// Per-turn pending-input buffer for `turn/steer` (codex
     /// `TurnState.pending_input` parity). `Some` for regular standalone
     /// turns — `turn/steer` pushes into it under the registry lock and the
@@ -1130,7 +1130,7 @@ pub(crate) struct ActiveTurn {
     /// terminate their subprocesses and record honest cancelled results
     /// instead of running to their own timeout after the client was told
     /// the turn stopped.
-    pub(super) turn_cancel: tokio_util::sync::CancellationToken,
+    pub(crate) turn_cancel: tokio_util::sync::CancellationToken,
     /// The connection whose request started the turn (`turn/start`,
     /// `review/start`); `None` for server-initiated turns (continuations).
     /// `octos serve --host-managed` lets an external connection steer,

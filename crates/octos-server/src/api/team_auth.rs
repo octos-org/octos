@@ -346,6 +346,20 @@ pub async fn delete_user_and_revoke(
     user_id: &str,
 ) -> Result<(usize, bool), axum::http::StatusCode> {
     revoke_team_for_user(state, user_id)?;
+    state.preview_tokens.revoke_for_user(user_id).await;
+    super::team_revocation::enforce_revocation(
+        state,
+        &TeamRevocationEvent {
+            membership_id: String::new(),
+            user_id: user_id.to_owned(),
+            workspace_id: None,
+            new_seat: None,
+            member_revision: 0,
+            grant_revision: 0,
+            reason: "account_deleted".into(),
+        },
+    )
+    .await;
     let sessions_revoked = if let Some(ref auth) = state.auth_manager {
         auth.revoke_sessions_for_user(user_id).await
     } else {
@@ -596,7 +610,7 @@ pub async fn rpc(
                 )
                 .map_err(team_err_to_rpc)?;
             if out.revoked_or_downgraded {
-                team.notify_revocation(TeamRevocationEvent {
+                let event = TeamRevocationEvent {
                     membership_id: out.membership_id.clone(),
                     user_id: out.user_id.clone(),
                     workspace_id: Some(out.workspace_id.clone()),
@@ -609,7 +623,9 @@ pub async fn rpc(
                         "downgraded"
                     }
                     .into(),
-                });
+                };
+                team.notify_revocation(event.clone());
+                super::team_revocation::enforce_revocation(state, &event).await;
             }
             Ok(json!({
                 "membership_id": out.membership_id, "workspace_id": out.workspace_id,
@@ -629,7 +645,7 @@ pub async fn rpc(
                     p.member_revision,
                 )
                 .map_err(team_err_to_rpc)?;
-            team.notify_revocation(TeamRevocationEvent {
+            let event = TeamRevocationEvent {
                 membership_id: out.membership_id.clone(),
                 user_id: out.user_id.clone(),
                 workspace_id: None,
@@ -637,7 +653,9 @@ pub async fn rpc(
                 member_revision: out.member_revision,
                 grant_revision: 0,
                 reason: "removed".into(),
-            });
+            };
+            team.notify_revocation(event.clone());
+            super::team_revocation::enforce_revocation(state, &event).await;
             Ok(
                 json!({ "membership_id": out.membership_id, "removed": true, "member_revision": out.member_revision }),
             )
