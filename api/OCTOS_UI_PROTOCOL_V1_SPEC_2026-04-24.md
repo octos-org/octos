@@ -10,6 +10,9 @@ This document describes the shared client/runtime boundary used by Octos
 clients. Historical milestone notes remain for context; the current wire
 contract is defined by the sections below and their referenced amendments.
 
+For how the browser negotiates capabilities and recovers sessions, see the
+[octoscode-web protocol integration guide](https://github.com/octos-org/octoscode-web/blob/main/docs/protocol.md).
+
 Protocol types:
 
 - Rust types live in [crates/octos-ui-protocol/src/ui_protocol.rs](../crates/octos-ui-protocol/src/ui_protocol.rs)
