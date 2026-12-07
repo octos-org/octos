@@ -1629,7 +1629,9 @@ async fn session_messages_response(
             if let Some(key) = chosen {
                 let session = sess.get_or_create(key).await;
                 let history = session.get_history(fetch_count);
-                let tool_names = resolve_tool_names_positionally(history.iter());
+                let tool_names = octos_core::transcript_projection::resolve_tool_names_positionally(
+                    history.iter(),
+                );
                 let messages: Vec<MessageInfo> = history
                     .iter()
                     .zip(&tool_names)
@@ -1702,54 +1704,14 @@ pub struct MessageInfo {
     pub source: Option<String>,
 }
 
-/// Position/owner-aware tool identity resolution: pair each tool-role row
-/// with the matching `tool_call` declared by an EARLIER assistant row, and
-/// CONSUME the pair — a reused call id (adjacent or across turns) binds each
-/// result to its own turn's declaration, never a global last-write-wins map
-/// and never a payload-shape guess. Returns one entry per input row: the
-/// resolved tool name for tool rows, `None` otherwise.
-fn resolve_tool_names_positionally<'a>(
-    history: impl IntoIterator<Item = &'a octos_core::Message>,
-) -> Vec<Option<&'a str>> {
-    use std::collections::{HashMap, VecDeque};
-    let mut pending: HashMap<&'a str, VecDeque<&'a str>> = HashMap::new();
-    let mut out = Vec::new();
-    for message in history {
-        match message.role {
-            octos_core::MessageRole::Assistant => {
-                if let Some(calls) = &message.tool_calls {
-                    for call in calls {
-                        pending
-                            .entry(call.id.as_str())
-                            .or_default()
-                            .push_back(call.name.as_str());
-                    }
-                }
-                out.push(None);
-            }
-            octos_core::MessageRole::Tool => {
-                let name = message
-                    .tool_call_id
-                    .as_deref()
-                    .and_then(|id| pending.get_mut(id))
-                    .and_then(|queue| queue.pop_front());
-                out.push(name);
-            }
-            _ => out.push(None),
-        }
-    }
-    out
-}
-
-/// Project one history row's content for the user transcript: media-view
-/// tool outputs lose their model-routing fields; everything else is
-/// byte-identical.
+/// Project one history row's content for the user transcript through the
+/// shared octos-core projection (the same implementation hydrate, rollback
+/// and the gateway path use): media-view tool outputs lose their
+/// model-routing fields; everything else is byte-identical.
 fn user_transcript_content(m: &octos_core::Message, tool_name: Option<&str>) -> String {
-    if m.role == octos_core::MessageRole::Tool
-        && let Some(name) = tool_name
-    {
-        return octos_agent::tools::coding_tools::strip_model_internal_media_fields(
-            name, &m.content,
+    if m.role == octos_core::MessageRole::Tool {
+        return octos_core::transcript_projection::strip_model_internal_media_fields(
+            tool_name, &m.content,
         );
     }
     m.content.clone()
@@ -4015,7 +3977,9 @@ async fn read_profile_session_messages(
         // `dedupe_history_rows`).
         let deduped: Vec<&Message> =
             dedupe_history_rows(session.get_history(fetch_count)).collect();
-        let tool_names = resolve_tool_names_positionally(deduped.iter().copied());
+        let tool_names = octos_core::transcript_projection::resolve_tool_names_positionally(
+            deduped.iter().copied(),
+        );
         let messages: Vec<MessageInfo> = deduped
             .iter()
             .zip(&tool_names)

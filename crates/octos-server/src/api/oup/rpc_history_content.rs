@@ -164,7 +164,15 @@ pub(super) async fn handle_session_rollback(
             .map(|(seq, (msg, tool_name))| HydratedMessage {
                 seq: seq as u64,
                 role: msg.role.as_str().to_owned(),
-                content: msg.content.clone(),
+                // Same user-transcript projection as hydrate (#3498).
+                content: if msg.role == MessageRole::Tool {
+                    octos_core::transcript_projection::strip_model_internal_media_fields(
+                        tool_name,
+                        &msg.content,
+                    )
+                } else {
+                    msg.content.clone()
+                },
                 turn_id: None,
                 thread_id: msg.thread_id.clone(),
                 client_message_id: msg.client_message_id.clone(),
