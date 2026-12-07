@@ -6,6 +6,7 @@
 //! corruption, or ambiguity leaves disk untouched and fails closed.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::io::Write;
 use std::path::Path;
 
@@ -16,16 +17,50 @@ use octos_core::{Message, MessageRole, SessionKey};
 use tracing::warn;
 
 use super::{
-    CURRENT_SESSION_SCHEMA, Session, SessionMeta, SessionTimelineItem,
-    active_meta_records_sealed_segments, fold_session_timeline_tracking_spill, fsync_dir,
-    parse_timeline_row, read_session_meta, replay_session_timeline, rewrite_tmp_path, segment_path,
-    segments_dir,
+    ActiveFileStamp, CURRENT_SESSION_SCHEMA, Session, SessionMeta, SessionTimelineItem,
+    active_meta_records_sealed_segments, committed_watermark_for, fold_session_timeline,
+    fold_session_timeline_tracking_spill, fsync_dir, parse_timeline_row, read_session_meta,
+    replay_session_timeline, rewrite_tmp_path, segment_path, segments_dir,
 };
 
 /// Counter emitted when a frozen legacy session state is observed, recovered,
 /// or refused. Labels: `path` (`load` | `append` | `rewrite`), `outcome`
 /// (`detected` | `recovered` | `refused`).
 pub const OCTOS_SESSION_FROZEN_STATE_TOTAL: &str = "octos_session_frozen_state_total";
+
+/// Typed error returned when a legacy frozen session cannot be safely
+/// recovered (overlap, ambiguity, non-monotonic timestamps, corrupt rows) or
+/// when a stale rewrite would drop committed rows from disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyFrozenSessionError {
+    pub session_key: String,
+    pub path: &'static str,
+    pub reason: &'static str,
+}
+
+impl fmt::Display for LegacyFrozenSessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.path {
+            "append" => write!(
+                f,
+                "session {} has sealed segments its meta line does not name ({}); refusing to append until the segments directory is reconciled",
+                self.session_key, self.reason
+            ),
+            "rewrite" if self.reason.starts_with("stale_") => write!(
+                f,
+                "refusing to overwrite rolled session {} with stale window ({})",
+                self.session_key, self.reason
+            ),
+            _ => write!(
+                f,
+                "session {} has sealed segments its meta line does not name ({}); reconcile the segments directory before rewriting",
+                self.session_key, self.reason
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LegacyFrozenSessionError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RecoveredLegacy {
@@ -64,15 +99,6 @@ impl AppendOutcome {
     }
 }
 
-pub(super) enum AppendLegacyState {
-    NotFrozen,
-    Recovered {
-        sealed_segments: u32,
-        base_seq: usize,
-    },
-    Refused,
-}
-
 pub(super) fn record_frozen_state(path: &'static str, outcome: &'static str) {
     counter!(
         OCTOS_SESSION_FROZEN_STATE_TOTAL,
@@ -89,23 +115,24 @@ pub(super) fn record_frozen_load(active: &Path) {
 }
 
 /// Inspect and, when demonstrably disjoint, repair a legacy frozen active file
-/// before an append or roll. The caller holds the per-key persist lock and the
-/// session lifecycle lock, and must not hold an open handle to `active`.
-pub(super) fn recover_for_append(active: &Path, key: &SessionKey) -> Result<AppendLegacyState> {
+/// before any write occurs on append. Returns `Ok(None)` when the session is
+/// not frozen, `Ok(Some((sealed_segments, base_seq)))` when repaired, or a
+/// typed `LegacyFrozenSessionError` without modifying disk on any refusal.
+pub(super) fn recover_for_append(active: &Path, key: &SessionKey) -> Result<Option<(u32, usize)>> {
     if active_meta_records_sealed_segments(active) {
-        return Ok(AppendLegacyState::NotFrozen);
+        return Ok(None);
     }
     let dir = segments_dir(active);
     let count = match inspect_segments_dir(&dir) {
-        Ok(None) => return Ok(AppendLegacyState::NotFrozen),
+        Ok(None) => return Ok(None),
         Ok(Some(count)) => count,
-        Err(reason) => return Ok(refuse_append(key, reason)),
+        Err(reason) => return Err(refuse_append(key, reason)),
     };
     let (sealed, candidate) = match check_sealed_chain(&dir, count, key)
         .and_then(|sealed| verify_active_disjoint(active, key, &sealed).map(|act| (sealed, act)))
     {
         Ok(pair) => pair,
-        Err(reason) => return Ok(refuse_append(key, reason)),
+        Err(reason) => return Err(refuse_append(key, reason)),
     };
     let repaired = SessionMeta {
         schema_version: CURRENT_SESSION_SCHEMA,
@@ -121,10 +148,7 @@ pub(super) fn recover_for_append(active: &Path, key: &SessionKey) -> Result<Appe
         "recovered legacy frozen session metadata before append"
     );
     record_frozen_state("append", "recovered");
-    Ok(AppendLegacyState::Recovered {
-        sealed_segments: count,
-        base_seq: sealed.visible_len,
-    })
+    Ok(Some((count, sealed.visible_len)))
 }
 
 /// Reconcile owned segment counts for `rewrite_active_from_window`. Returns
@@ -147,8 +171,17 @@ pub(super) fn reconcile_for_rewrite(
             return Err(refuse_rewrite(&session.key, "inconsistent_session_window"));
         }
         let sealed = match check_sealed_chain(&dir, count, &session.key).and_then(|sealed| {
-            verify_active_disjoint(active, &session.key, &sealed)?;
+            let candidate = verify_active_disjoint(active, &session.key, &sealed)?;
             verify_messages_disjoint(&session.messages, &sealed)?;
+            let disk_folded = fold_session_timeline(candidate.timeline);
+            if !messages_equal_exact(&disk_folded, &session.messages) {
+                return Err("stale_active_timeline");
+            }
+            verify_watermark_not_ahead(
+                active,
+                &session.key,
+                sealed.visible_len + session.messages.len(),
+            )?;
             Ok(sealed)
         }) {
             Ok(sealed) => sealed,
@@ -159,10 +192,10 @@ pub(super) fn reconcile_for_rewrite(
         return Ok(true);
     }
 
-    // A caller holding a pre-recovery `&self` handle can call `rewrite()` a
-    // second time after disk already recovered its owned counts. Preserve the
-    // on-disk owned prefix when `session.messages` is still disjoint from it;
-    // fail closed if they overlap so a stale handle cannot drop sealed history.
+    // A pre-recovery `&self` handle (`0/0/0`) may call `rewrite()` again after
+    // disk already recovered owned counts. Allow it ONLY when disk's active
+    // timeline and committed watermark still match `session.messages` verbatim
+    // (no new commits on disk would be lost).
     if session.sealed_segments == 0
         && session.loaded_sealed == 0
         && session.base_seq == 0
@@ -175,13 +208,25 @@ pub(super) fn reconcile_for_rewrite(
                     return Err("invalid_active_base_seq");
                 }
                 verify_messages_disjoint(&session.messages, &sealed)?;
+                verify_current_active_matches_window(
+                    active,
+                    &session.key,
+                    &sealed,
+                    &session.messages,
+                )?;
+                verify_watermark_not_ahead(
+                    active,
+                    &session.key,
+                    latest.base_seq + session.messages.len(),
+                )?;
                 Ok(sealed)
             })
             .map_err(|reason| {
-                eyre::eyre!(
-                    "refusing to overwrite rolled session {} with stale window ({reason})",
-                    session.key
-                )
+                eyre::Report::new(LegacyFrozenSessionError {
+                    session_key: session.key.0.clone(),
+                    path: "rewrite",
+                    reason,
+                })
             })?;
         *remaining_sealed = latest.sealed_segments;
         *base_seq = sealed.visible_len;
@@ -189,14 +234,18 @@ pub(super) fn reconcile_for_rewrite(
     Ok(false)
 }
 
-fn refuse_append(key: &SessionKey, reason: &'static str) -> AppendLegacyState {
+fn refuse_append(key: &SessionKey, reason: &'static str) -> eyre::Report {
     warn!(
         key = %key,
         reason,
         "refusing legacy frozen session recovery on append"
     );
     record_frozen_state("append", "refused");
-    AppendLegacyState::Refused
+    eyre::Report::new(LegacyFrozenSessionError {
+        session_key: key.0.clone(),
+        path: "append",
+        reason,
+    })
 }
 
 fn refuse_rewrite(key: &SessionKey, reason: &'static str) -> eyre::Report {
@@ -206,10 +255,78 @@ fn refuse_rewrite(key: &SessionKey, reason: &'static str) -> eyre::Report {
         "refusing to rewrite: the active meta does not name its sealed count while sealed segments are on disk"
     );
     record_frozen_state("rewrite", "refused");
-    eyre::eyre!(
-        "session {} has sealed segments its meta line does not name ({reason}); reconcile the segments directory before rewriting",
-        key
-    )
+    eyre::Report::new(LegacyFrozenSessionError {
+        session_key: key.0.clone(),
+        path: "rewrite",
+        reason,
+    })
+}
+
+fn verify_watermark_not_ahead(
+    active: &Path,
+    key: &SessionKey,
+    window_next_seq: usize,
+) -> std::result::Result<(), &'static str> {
+    if let Some(watermark) = committed_watermark_for(key)
+        && ActiveFileStamp::capture(active)
+            .ok()
+            .is_some_and(|current| current == watermark.stamp)
+        && watermark.next_seq != window_next_seq
+    {
+        return Err("stale_committed_watermark");
+    }
+    Ok(())
+}
+
+fn verify_current_active_matches_window(
+    active: &Path,
+    key: &SessionKey,
+    sealed: &SealedSummary,
+    messages: &[Message],
+) -> std::result::Result<(), &'static str> {
+    let file_meta = std::fs::symlink_metadata(active).map_err(|_| "missing_active_file")?;
+    if !file_meta.file_type().is_file() {
+        return Err("active_not_regular_file");
+    }
+    let bytes = std::fs::read(active).map_err(|_| "active_unreadable")?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "active_invalid_utf8")?;
+    let (_, header, timeline) = parse_strict_jsonl(text)?;
+    let meta: SessionMeta = serde_json::from_str(header).map_err(|_| "invalid_active_meta")?;
+    if meta.schema_version > CURRENT_SESSION_SCHEMA {
+        return Err("unsupported_active_schema");
+    }
+    if meta.session_key != key.0 {
+        return Err("session_key_mismatch");
+    }
+    if !timeline.is_empty() {
+        check_timeline_monotonic(&timeline, Some(sealed.max_ts))?;
+    }
+    let mut disk_messages = Vec::with_capacity(timeline.len());
+    for item in timeline {
+        if sealed.rows.overlaps_item(&item) {
+            return Err("overlapping_rows");
+        }
+        match item {
+            SessionTimelineItem::Message(msg) => disk_messages.push(*msg),
+            SessionTimelineItem::Rollback { .. } => return Err("stale_active_timeline"),
+        }
+    }
+    if !messages_equal_exact(&disk_messages, messages) {
+        return Err("stale_active_timeline");
+    }
+    Ok(())
+}
+
+fn messages_equal_exact(left: &[Message], right: &[Message]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter().zip(right.iter()).all(|(a, b)| {
+        matches!(
+            (serde_json::to_value(a), serde_json::to_value(b)),
+            (Ok(va), Ok(vb)) if va == vb
+        )
+    })
 }
 
 fn inspect_segments_dir(dir: &Path) -> std::result::Result<Option<u32>, &'static str> {
@@ -344,6 +461,7 @@ struct SealedSummary {
 
 struct ActiveCandidate {
     meta: SessionMeta,
+    timeline: Vec<SessionTimelineItem>,
     body: Vec<u8>,
 }
 
@@ -384,13 +502,7 @@ fn check_sealed_chain(
         {
             return Err("empty_sealed_segment");
         }
-        let (seg_min_ts, seg_max_ts) = timeline_ts_bounds(&timeline)?;
-        if let Some(prev_max) = prev_max_ts
-            && seg_min_ts < prev_max
-        {
-            return Err("non_monotonic_timestamps");
-        }
-        prev_max_ts = Some(seg_max_ts);
+        prev_max_ts = Some(check_timeline_monotonic(&timeline, prev_max_ts)?);
         for item in &timeline {
             rows.insert_item(item);
         }
@@ -443,16 +555,15 @@ fn verify_active_disjoint(
     if spilled {
         return Err("spilling_rollback");
     }
+    check_timeline_monotonic(&timeline, Some(sealed.max_ts))?;
     for item in &timeline {
-        if timeline_item_ts(item) < sealed.max_ts {
-            return Err("non_monotonic_timestamps");
-        }
         if sealed.rows.overlaps_item(item) {
             return Err("overlapping_rows");
         }
     }
     Ok(ActiveCandidate {
         meta,
+        timeline,
         body: bytes[rows_start..].to_vec(),
     })
 }
@@ -461,13 +572,44 @@ fn verify_messages_disjoint(
     messages: &[Message],
     sealed: &SealedSummary,
 ) -> std::result::Result<(), &'static str> {
+    check_messages_monotonic(messages, sealed.max_ts)?;
     for msg in messages {
-        if msg.timestamp < sealed.max_ts {
-            return Err("non_monotonic_timestamps");
-        }
         if sealed.rows.overlaps_message(msg) {
             return Err("overlapping_rows");
         }
+    }
+    Ok(())
+}
+
+fn check_timeline_monotonic(
+    timeline: &[SessionTimelineItem],
+    min_allowed: Option<DateTime<Utc>>,
+) -> std::result::Result<DateTime<Utc>, &'static str> {
+    let mut prev = min_allowed;
+    let mut last = None;
+    for item in timeline {
+        let ts = timeline_item_ts(item);
+        if let Some(prev_ts) = prev
+            && ts < prev_ts
+        {
+            return Err("non_monotonic_timestamps");
+        }
+        prev = Some(ts);
+        last = Some(ts);
+    }
+    last.ok_or("empty_sealed_segment")
+}
+
+fn check_messages_monotonic(
+    messages: &[Message],
+    min_allowed: DateTime<Utc>,
+) -> std::result::Result<(), &'static str> {
+    let mut prev = min_allowed;
+    for msg in messages {
+        if msg.timestamp < prev {
+            return Err("non_monotonic_timestamps");
+        }
+        prev = msg.timestamp;
     }
     Ok(())
 }
@@ -499,15 +641,6 @@ fn timeline_item_ts(item: &SessionTimelineItem) -> DateTime<Utc> {
         SessionTimelineItem::Message(msg) => msg.timestamp,
         SessionTimelineItem::Rollback { at, .. } => *at,
     }
-}
-
-fn timeline_ts_bounds(
-    timeline: &[SessionTimelineItem],
-) -> std::result::Result<(DateTime<Utc>, DateTime<Utc>), &'static str> {
-    let mut iter = timeline.iter().map(timeline_item_ts);
-    let first = iter.next().ok_or("empty_sealed_segment")?;
-    let (min_ts, max_ts) = iter.fold((first, first), |(lo, hi), ts| (lo.min(ts), hi.max(ts)));
-    Ok((min_ts, max_ts))
 }
 
 fn role_tag(role: &MessageRole) -> u8 {
