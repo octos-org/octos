@@ -3062,12 +3062,15 @@ impl ContextManager {
         let raw_artifact_ref = (truncation_reason.is_some()
             || original_bytes > self.tool_output_policy.inline_raw_threshold_bytes)
             .then(|| format!("tool-output/{raw_sha256}.txt"));
-        let ui_preview_content = tool_output_preview(&model_visible_content);
-        let ui_preview_content = if matches!(tool_name.as_str(), "view_image" | "view_video") {
-            strip_model_internal_media_fields(&ui_preview_content)
-        } else {
-            ui_preview_content
-        };
+        // Project the media-view model-routing fields out of the USER
+        // preview before truncation; `model_visible_content` (the model's
+        // history) keeps them. Identity is the real tool name.
+        let ui_preview_content = tool_output_preview(
+            &octos_agent::tools::coding_tools::strip_model_internal_media_fields(
+                &tool_name,
+                &model_visible_content,
+            ),
+        );
         let ui_preview = Some(ToolOutputPreviewLink {
             preview_ref: format!("appui/tool-output-preview/{tool_call_id}"),
             bytes: ui_preview_content.len(),
@@ -4770,27 +4773,6 @@ fn truncation_note(
         "[{coverage}. {recovery} If available, `recall` with tool_call_id \"{call_id}\" \
          (page=N for later pages) can retrieve the recorded output while this session still holds it.]",
     )
-}
-
-/// User-transcript projection for media-view tool outputs. `view_image` /
-/// `view_video` payloads carry model-routing fields (`shown_to_model`,
-/// `not_shown_because`, the model-facing `note`) the model needs but a user
-/// transcript should not duplicate; only those two tools emit the marker
-/// key, and only tool-role rows reach here. The model history is untouched.
-pub(crate) fn strip_model_internal_media_fields(content: &str) -> String {
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(content) else {
-        return content.to_string();
-    };
-    let Some(object) = value.as_object_mut() else {
-        return content.to_string();
-    };
-    if !object.contains_key("shown_to_model") {
-        return content.to_string();
-    }
-    object.remove("shown_to_model");
-    object.remove("not_shown_because");
-    object.remove("note");
-    value.to_string()
 }
 
 fn tool_output_preview(value: &str) -> String {
