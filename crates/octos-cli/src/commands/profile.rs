@@ -148,27 +148,21 @@ pub(crate) fn payload_from_config(
     payload.voice_default = config.voice.as_ref().map(|v| v.default_voice.clone());
 
     if include_secrets {
-        if let Some(provider) = provider {
-            let var = config
-                .api_key_env
-                .clone()
-                .or_else(|| Config::provider_default_env_var(provider));
-            if let Some(var) = var {
-                if let Some(key) = resolve_export_secret(config, &var) {
-                    payload.secrets.insert(var, key);
-                }
+        let mut add_secret = |explicit: Option<&String>, prov: &str| {
+            let var = explicit
+                .cloned()
+                .or_else(|| Config::provider_default_env_var(prov));
+            if let Some(var) = var
+                && let Some(key) = resolve_export_secret(config, &var)
+            {
+                payload.secrets.entry(var).or_insert(key);
             }
+        };
+        if let Some(provider) = provider {
+            add_secret(config.api_key_env.as_ref(), provider);
         }
         if let Some(ref emb) = config.embedding {
-            let var = emb
-                .api_key_env
-                .clone()
-                .or_else(|| Config::provider_default_env_var(&emb.provider));
-            if let Some(var) = var {
-                if let Some(key) = resolve_export_secret(config, &var) {
-                    payload.secrets.entry(var).or_insert(key);
-                }
-            }
+            add_secret(emb.api_key_env.as_ref(), &emb.provider);
         }
     }
 
@@ -284,10 +278,8 @@ fn run_decode(payload: &str, pin: Option<&str>, show_secrets: bool) -> Result<()
 
 /// Mask a secret: keep a short identifying prefix, hide the rest.
 fn mask(value: &str) -> String {
-    let prefix: String = value.chars().take(6).collect();
-    if value.chars().count() <= 6 {
-        "•".repeat(value.chars().count())
-    } else {
-        format!("{prefix}…")
+    match value.char_indices().nth(6) {
+        Some((idx, _)) => format!("{}…", &value[..idx]),
+        None => "•".repeat(value.chars().count()),
     }
 }

@@ -150,9 +150,8 @@ Key options:
 | `--data-dir <P>` | Data directory for episodes/memory/sessions (default `$OCTOS_HOME` or `~/.octos`) |
 | `--auth-token <T>` | Admin bearer token for API access. Visible in the process list (`ps`) — prefer the `OCTOS_AUTH_TOKEN` env var or the config file |
 | `--config <P>` | Config file path |
-| `--swarm-backend <stdio\|http>` | Enable the `/api/swarm/*` contract-authoring endpoints (pairs with `--swarm-backend-cmd` / `--swarm-backend-url`) |
 
-Serves the embedded SPAs at `/app/` (chat/studio) and `/admin/` (operator dashboard) plus the WS UI Protocol at `/api/ui-protocol/ws`. A `/metrics` endpoint provides Prometheus-format metrics (`octos_tool_calls_total`, `octos_tool_call_duration_seconds`, `octos_llm_tokens_total`). Multiple instances can run in parallel with distinct `--data-dir` + `--port`.
+Serves the embedded `/admin/` operator dashboard plus the WS UI Protocol at `/api/ui-protocol/ws`. A `/metrics` endpoint provides Prometheus-format metrics (`octos_tool_calls_total`, `octos_tool_call_duration_seconds`, `octos_llm_tokens_total`). Multiple instances can run in parallel with distinct `--data-dir` + `--port`.
 
 ---
 
@@ -271,7 +270,6 @@ Manage messaging channels.
 
 ```bash
 octos channels status    # Show channel compile/config status
-octos channels login     # WhatsApp QR code login
 ```
 
 The status command shows a table with channel name, compile status (feature flags), and config summary (env vars set/missing).

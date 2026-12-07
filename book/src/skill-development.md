@@ -64,13 +64,13 @@ These belong in **workspace contract** (`workspace_policy.toml`, see `crates/oct
 
 These belong as **plugin tools** (this guide):
 
-- **`fm_tts`**, **`mofa_slides`**, **`mofa_publish`**, **`search`** (formerly `deep_search`) — the work itself. Each is the capability implementation, often wraps an external runtime (Python, Chromium, native CLI), ships versioned independently of the host.
+- **`fm_tts`**, **`pptx_tool`**, **`mofa_publish`**, **`search`** (formerly `deep_search`) — the work itself. Each is the capability implementation, often wraps an external runtime (Python, Chromium, native CLI), ships versioned independently of the host.
 - **`qwen-tts`** voice clone — wraps an external HTTP API with auth; per-tenant credentials; ergonomic to update without recompiling octos.
 
 These belong as **plugin hooks** ONLY when they are **optional enrichment** (the tool would still work without them):
 
 - **Metrics / audit** hooks (after_tool_call): log cost / latency to an external system. Failure is fine — the tool still ran.
-- **Channel-side notifications**: ping Slack on completion. Optional.
+- **Channel-side notifications**: ping Telegram on completion. Optional.
 
 ### The pipeline-guard case study (historical)
 
@@ -82,7 +82,7 @@ The useful lesson is preserved: a small deterministic in-process function with a
 typed failure path is preferable to a separate binary, JSON IPC, and manifest
 parser for correctness-critical, non-customizable logic.
 
-**Generalization** — if future tools need similar pre-call mutation (e.g. `mofa_slides` enforcing a style default), the workspace contract framework should grow a new variant rather than each tool adding its own hook plugin:
+**Generalization** — if future tools need similar pre-call mutation (e.g. `mofa_comic` enforcing a style default), the workspace contract framework should grow a new variant rather than each tool adding its own hook plugin:
 
 ```rust
 pub enum ValidatorSpec {
@@ -918,16 +918,6 @@ Skills don't need to provide tools. Valid combinations:
 
 ## Examples
 
-### Example 1: Clock (Local, No Network)
-
-```
-crates/app-skills/time/
-├── Cargo.toml          # chrono, chrono-tz, serde, serde_json
-├── manifest.json       # 1 tool: get_time, timeout_secs: 5
-├── SKILL.md            # Triggers: time, clock
-└── src/main.rs         # System clock + timezone formatting
-```
-
 ### Example 2: Weather (Network API)
 
 ```
@@ -937,18 +927,6 @@ crates/app-skills/weather/
 ├── SKILL.md            # Triggers: weather, forecast
 └── src/main.rs         # Geocode city → Open-Meteo API
 ```
-
-### Example 3: Email (Environment Credentials)
-
-```
-crates/app-skills/send-email/
-├── Cargo.toml          # lettre, serde, serde_json
-├── manifest.json       # 1 tool: send_email
-├── SKILL.md            # requires_env: SMTP_HOST,SMTP_USERNAME,SMTP_PASSWORD
-└── src/main.rs         # SMTP with credential validation
-```
-
----
 
 ## Checklists
 

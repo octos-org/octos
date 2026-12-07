@@ -18,12 +18,6 @@ use sha2::{Digest, Sha256};
 
 const PROMPT_FINGERPRINT_SCHEMA: &str = "octos.prompt-cache-fingerprint.v1";
 
-#[cfg(test)]
-thread_local! {
-    static PROMPT_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PROMPT_ESTIMATE_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(super) struct PromptSegmentFingerprint {
     pub kind: String,
@@ -41,28 +35,6 @@ pub(super) struct PromptFingerprint {
     pub tool_segments: Vec<PromptSegmentFingerprint>,
     pub conversation_segments: Vec<PromptSegmentFingerprint>,
     pub estimated_tokens: usize,
-}
-
-impl PromptFingerprint {
-    pub fn message_count(&self) -> usize {
-        self.system_segments.len() + self.conversation_segments.len()
-    }
-
-    pub fn tool_count(&self) -> usize {
-        self.tool_segments.len()
-    }
-
-    /// Safe to log: the value contains no prompt, reasoning, media payload, or
-    /// tool-schema text. Hashes still correlate repeated content, so emit this
-    /// at TRACE rather than including it in normal user-visible diagnostics.
-    pub fn redacted_manifest(&self) -> Value {
-        serde_json::to_value(self).unwrap_or_else(|_| {
-            json!({
-                "schema": PROMPT_FINGERPRINT_SCHEMA,
-                "error": "manifest_serialization_failed",
-            })
-        })
-    }
 }
 
 fn uncached_tool_segments(tools: &[ToolSpec]) -> Vec<PromptSegmentFingerprint> {
@@ -373,8 +345,6 @@ fn hash_segments<'a>(segments: impl Iterator<Item = &'a PromptSegmentFingerprint
 }
 
 fn estimate_json_tokens(value: &Value) -> usize {
-    #[cfg(test)]
-    PROMPT_ESTIMATE_SERIALIZATIONS.with(|counter| counter.set(counter.get() + 1));
     serde_json::to_vec(value)
         .map(|bytes| bytes.len().div_ceil(4).max(1))
         .unwrap_or(1)
@@ -387,8 +357,6 @@ fn estimate_json_tokens(value: &Value) -> usize {
 /// that order, splitting one logical input across cache identities (the
 /// octos-agent face of the #2633 key-order class).
 fn hash_json(value: Value) -> String {
-    #[cfg(test)]
-    PROMPT_HASH_CALLS.with(|counter| counter.set(counter.get() + 1));
     let bytes = serde_json::to_vec(&canonical_object_keys(value)).unwrap_or_default();
     let digest = Sha256::digest(bytes);
     format!("sha256:{digest:x}")

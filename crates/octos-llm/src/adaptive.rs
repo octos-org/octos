@@ -18,10 +18,13 @@ use tracing::{debug, info, warn};
 use crate::config::ChatConfig;
 use crate::content_classifier::{ClassificationDecision, ContentClassifier};
 use crate::credential_pool::{CredentialPool, ErrorId, rotation_reason};
+use crate::error::{LlmError, LlmErrorKind};
 use crate::provider::{
-    LANE_FAILED_FAIL_FAST, LANES_EXHAUSTED, LaneFailure, LlmProvider, attribute_lane_failures,
+    LANE_FAILED_FAIL_FAST, LANE_FAILED_NOT_FAILOVER_WORTHY, LANES_EXHAUSTED, LaneFailure,
+    LlmProvider, attribute_lane_failures,
 };
 use crate::responsiveness::ResponsivenessObserver;
+use crate::retry::RetryProvider;
 use crate::types::{ChatResponse, ChatStream, ProviderMetadata, ToolSpec};
 
 // ---------------------------------------------------------------------------
@@ -371,6 +374,35 @@ pub struct MetricsSnapshot {
     pub failure_count: u32,
     pub consecutive_failures: u32,
     pub error_rate: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QosAttemptKind {
+    Initial,
+    Retry,
+    HedgePrimary,
+    HedgeAlternate,
+}
+
+/// Sanitized dispatch observation: no prompt, response text, endpoint, error
+/// message, or credential material is carried into persistence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QosAttemptEvent {
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub session_id: Option<String>,
+    pub run_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub success: bool,
+    pub latency_us: u64,
+    pub kind: QosAttemptKind,
+}
+
+pub trait QosHistoryRecorder: Send + Sync {
+    /// Hot-path handoff. Implementations must enqueue or drop promptly rather
+    /// than perform storage I/O inline with adaptive routing.
+    fn record_attempt(&self, event: QosAttemptEvent);
 }
 
 /// Baseline benchmark data for pre-seeding the adaptive router.
@@ -726,8 +758,13 @@ tokio::task_local! {
 /// `.await` thread boundary): `0` = unpinned; otherwise
 /// `((slot_index + 1) << 1) | (is_probe as u64)`.
 #[derive(Debug, Default)]
-pub struct TurnPin {
+pub(crate) struct TurnPin {
     slot: std::sync::atomic::AtomicU64,
+    /// Last slot index (+1, or 0 if unset) that actually served a response
+    /// inside this turn (e.g. after failover), so late-failure and stream
+    /// throughput reports attribute to the serving lane rather than the
+    /// initially pinned lane.
+    served_slot: std::sync::atomic::AtomicU64,
 }
 
 impl TurnPin {
@@ -745,6 +782,15 @@ impl TurnPin {
         let _ = self
             .slot
             .compare_exchange(0, encoded, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    fn set_served(&self, idx: usize) {
+        self.served_slot.store((idx as u64) + 1, Ordering::Relaxed);
+    }
+
+    fn served(&self) -> Option<usize> {
+        let raw = self.served_slot.load(Ordering::Relaxed);
+        (raw != 0).then(|| (raw - 1) as usize)
     }
 }
 
@@ -799,7 +845,7 @@ pub type StatusCallback = Arc<dyn Fn(String) + Send + Sync>;
 ///
 /// Invariant: this callback fires *before* the router picks a lane, so the
 /// decision is observable even when the subsequent lane selection fails.
-pub type RoutingDecisionCallback = Arc<dyn Fn(&ClassificationDecision) + Send + Sync>;
+pub(crate) type RoutingDecisionCallback = Arc<dyn Fn(&ClassificationDecision) + Send + Sync>;
 
 pub struct AdaptiveRouter {
     slots: Vec<AdaptiveSlot>,
@@ -822,6 +868,9 @@ pub struct AdaptiveRouter {
     classifier: RwLock<Option<Arc<ContentClassifier>>>,
     /// Observer fired with the classifier decision on each chat entry.
     decision_callback: RwLock<Option<RoutingDecisionCallback>>,
+    /// Optional durable attempt recorder. Adaptive routing and live metrics
+    /// remain authoritative even if the sink is slow or unavailable.
+    qos_history: RwLock<Option<Arc<dyn QosHistoryRecorder>>>,
     /// Optional per-slot credential pool. When attached, the router forwards
     /// rate-limit and auth failures to the pool so it can cool down or
     /// refresh the underlying credential. Empty vec means "no pools".
@@ -909,6 +958,7 @@ impl AdaptiveRouter {
             status_callback: RwLock::new(None),
             classifier: RwLock::new(None),
             decision_callback: RwLock::new(None),
+            qos_history: RwLock::new(None),
             credential_pools: RwLock::new(vec![None; slot_count]),
             current_credential_ids: Mutex::new(vec![None; slot_count]),
             failover_tx,
@@ -926,6 +976,36 @@ impl AdaptiveRouter {
     /// of channel; consider re-reading `adaptive_status()` to recover).
     pub fn subscribe_failover(&self) -> tokio::sync::broadcast::Receiver<FailoverEvent> {
         self.failover_tx.subscribe()
+    }
+
+    pub fn set_qos_history_recorder(&self, recorder: Arc<dyn QosHistoryRecorder>) {
+        *self
+            .qos_history
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(recorder);
+    }
+
+    fn record_qos_attempt(&self, idx: usize, kind: QosAttemptKind, latency_us: u64, success: bool) {
+        let recorder = self
+            .qos_history
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let Some(recorder) = recorder else {
+            return;
+        };
+        let context = current_router_context();
+        let slot = &self.slots[idx];
+        recorder.record_attempt(QosAttemptEvent {
+            timestamp: chrono::Utc::now(),
+            session_id: context.session_id,
+            run_id: context.turn_id,
+            provider: slot.provider.provider_name().to_string(),
+            model: slot.provider.model_id().to_string(),
+            success,
+            latency_us,
+            kind,
+        });
     }
 
     /// Wave4-A: publish a `FailoverEvent` (internal). `send` returns
@@ -957,28 +1037,6 @@ impl AdaptiveRouter {
             originating_turn_id,
         });
     }
-
-    /// Wave-4 B3: synthesize and broadcast a `FailoverEvent` to all
-    /// `subscribe_failover()` listeners. Wraps the internal
-    /// `publish_failover` so out-of-band callers — gateway tests,
-    /// synthetic monitoring — can drive the failover stream without
-    /// going through the chat loop.
-    ///
-    /// **Gated behind `feature = "test-utils"`** so production builds
-    /// can never synthesize false failovers. Downstream crates that
-    /// need the helper in their integration tests enable the feature
-    /// via `[dev-dependencies] octos-llm = { features = ["test-utils"] }`.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn publish_failover_for_subscribers(
-        &self,
-        from_provider: &str,
-        to_provider: &str,
-        reason: &str,
-        elapsed_ms: u64,
-    ) {
-        self.publish_failover(from_provider, to_provider, reason, elapsed_ms);
-    }
-
     /// Wave4-A: snapshot per-lane scores keyed by
     /// `"<provider_name>/<model_id>"`. Returned as a `BTreeMap` so the
     /// caller can hand it straight to the UI protocol layer without
@@ -1043,35 +1101,6 @@ impl AdaptiveRouter {
             pools[idx] = Some(pool);
         }
     }
-
-    /// Acquire the current credential for `idx` from the attached pool (if
-    /// any). Returns `None` when no pool is attached, when the slot is out
-    /// of range, or when every credential is in cooldown. Callers that don't
-    /// use credential pools can ignore this entirely.
-    pub async fn acquire_credential(&self, idx: usize, reason: &str) -> Option<String> {
-        let pool = {
-            let pools = self.credential_pools.read().unwrap();
-            pools.get(idx).and_then(|opt| opt.clone())
-        };
-        let pool = pool?;
-        match pool.acquire(reason).await {
-            Ok(cred) => {
-                let mut ids = self
-                    .current_credential_ids
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(slot) = ids.get_mut(idx) {
-                    *slot = Some(cred.id.clone());
-                }
-                Some(cred.id)
-            }
-            Err(e) => {
-                warn!(idx, error = %e, "credential pool acquire failed");
-                None
-            }
-        }
-    }
-
     /// Notify the attached credential pool (if any) that slot `idx` observed
     /// a recoverable failure so it can cool the credential down or refresh
     /// OAuth tokens. No-op when no pool is attached.
@@ -1112,37 +1141,6 @@ impl AdaptiveRouter {
             warn!(idx, cred_id, error = %e, "mark_rate_limited failed");
         }
     }
-
-    /// Report a successful request for slot `idx` to its credential pool.
-    pub async fn notify_credential_success(&self, idx: usize) {
-        let pool = {
-            let pools = self.credential_pools.read().unwrap();
-            pools.get(idx).and_then(|opt| opt.clone())
-        };
-        let Some(pool) = pool else {
-            return;
-        };
-        let cred_id = {
-            let ids = self
-                .current_credential_ids
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            ids.get(idx).and_then(|slot| slot.clone())
-        };
-        let Some(cred_id) = cred_id else {
-            return;
-        };
-        if let Err(e) = pool.mark_success(&cred_id).await {
-            warn!(idx, cred_id, error = %e, "mark_success failed");
-        }
-    }
-
-    /// Convenience: acquire the initial credential for slot `idx`.
-    pub async fn acquire_initial_credential(&self, idx: usize) -> Option<String> {
-        self.acquire_credential(idx, rotation_reason::INITIAL_ACQUIRE)
-            .await
-    }
-
     /// Set initial adaptive mode and QoS toggle from config.
     /// Uses atomic stores (interior mutability) so `mut` is not required.
     pub fn with_adaptive_config(self, mode: AdaptiveMode, qos_ranking: bool) -> Self {
@@ -1186,15 +1184,6 @@ impl AdaptiveRouter {
     pub fn auto_escalation_config(&self) -> AutoEscalationConfig {
         self.auto_escalation_config.read().unwrap().clone()
     }
-
-    /// Install a callback invoked when the router auto-escalates or
-    /// recovers. `None` clears it. Wired by gateway to send the
-    /// "⚡ Detected slow responses…" notification; wired by serve to feed
-    /// telemetry.
-    pub fn set_auto_escalation_callback(&self, cb: Option<AutoEscalationCallback>) {
-        *self.auto_escalation_callback.write().unwrap() = cb;
-    }
-
     /// Record a turn's end-to-end LLM latency for a session and let the
     /// router decide whether to self-promote (`Lane`/`Off` → `Hedge`) or
     /// recover. Returns the decision so callers can drive gateway-only
@@ -1318,34 +1307,6 @@ impl AdaptiveRouter {
         }
         latency_ms <= ceiling
     }
-
-    /// Latency baseline learned for `session_id`, if any. Exposed so
-    /// gateway-side code (the speculative-overflow "patience" computation
-    /// in `session_actor.rs`) can read the same baseline the router used
-    /// to decide on escalation, instead of carrying its own observer.
-    pub fn session_latency_baseline(&self, session_id: &str) -> Option<Duration> {
-        let state_map = self
-            .auto_escalation_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state_map
-            .get(session_id)
-            .and_then(|state| state.observer.baseline())
-    }
-
-    /// Number of latency samples recorded for `session_id`. Mirrors
-    /// `ResponsivenessObserver::sample_count` for the per-session entry.
-    pub fn session_latency_samples(&self, session_id: &str) -> usize {
-        let state_map = self
-            .auto_escalation_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        state_map
-            .get(session_id)
-            .map(|state| state.observer.sample_count())
-            .unwrap_or(0)
-    }
-
     /// Drop the per-session auto-escalation state. Callers should call
     /// this when a session terminates so the router doesn't grow
     /// unbounded under many short-lived sessions.
@@ -1409,13 +1370,6 @@ impl AdaptiveRouter {
     pub fn set_content_classifier(&self, classifier: Option<Arc<ContentClassifier>>) {
         *self.classifier.write().unwrap() = classifier;
     }
-
-    /// Install the routing-decision observer. The agent wires this to emit
-    /// the `routing.decision` harness event and bump the metric counter.
-    pub fn set_routing_decision_callback(&self, cb: Option<RoutingDecisionCallback>) {
-        *self.decision_callback.write().unwrap() = cb;
-    }
-
     /// Classify the latest user turn and notify observers.
     ///
     /// Returns the decision so callers (and future M6.5 credential-pool lane
@@ -1634,7 +1588,7 @@ impl AdaptiveRouter {
                         if v > 0 {
                             v
                         } else {
-                            crate::context::context_window_tokens(s.provider.model_id()) as u64
+                            u64::from(s.provider.context_window())
                         }
                     },
                     max_output: {
@@ -1642,7 +1596,9 @@ impl AdaptiveRouter {
                         if v > 0 {
                             v
                         } else {
-                            crate::context::max_output_tokens(s.provider.model_id()) as u64
+                            s.provider
+                                .resolved_output_limits()
+                                .map_or(0, |(_, output)| u64::from(output))
                         }
                     },
                 }
@@ -1687,43 +1643,6 @@ impl AdaptiveRouter {
             })
             .collect()
     }
-
-    /// Export metrics in the shared file format (sorted by score, lowest first).
-    pub fn export_shared_metrics(&self) -> SharedMetrics {
-        let mut providers: Vec<SharedProviderMetrics> = self
-            .slots
-            .iter()
-            .map(|s| SharedProviderMetrics {
-                provider: s.provider.provider_name().to_string(),
-                model: s.provider.model_id().to_string(),
-                score: self.score(s),
-                metrics: s.metrics.snapshot(),
-            })
-            .collect();
-        providers.sort_by(|a, b| {
-            a.score
-                .partial_cmp(&b.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        SharedMetrics {
-            updated_at: chrono::Utc::now().to_rfc3339(),
-            policy: SharedPolicy {
-                ema_alpha: self.config.ema_alpha,
-                failure_threshold: self.config.failure_threshold,
-                latency_threshold_ms: self.config.latency_threshold_ms,
-                error_rate_threshold: self.config.error_rate_threshold,
-                probe_probability: self.config.probe_probability,
-                probe_interval_secs: self.config.probe_interval_secs,
-                weight_latency: self.config.weight_latency,
-                weight_error_rate: self.config.weight_error_rate,
-                weight_priority: self.config.weight_priority,
-                weight_cost: self.config.weight_cost,
-            },
-            providers,
-        }
-    }
-
     /// Normalized cost for a slot (0..1). Providers with unknown cost (0.0) get 0.
     fn norm_cost(&self, slot: &AdaptiveSlot) -> f64 {
         if self.config.weight_cost <= 0.0 {
@@ -2219,7 +2138,7 @@ impl AdaptiveRouter {
         // The loser's metrics are NOT recorded (future dropped mid-flight) —
         // this is correct: we only score completed requests.
         tokio::select! {
-            result = self.try_chat(primary_idx, messages, tools, config) => {
+            result = self.try_chat(primary_idx, messages, tools, config, QosAttemptKind::HedgePrimary) => {
                 match &result {
                     Ok(_) => info!(
                         winner = self.slots[primary_idx].provider.provider_name(),
@@ -2236,6 +2155,17 @@ impl AdaptiveRouter {
                     Ok(resp) => Some(Ok(resp)),
                     // Primary failed — try alternate sequentially (it was
                     // cancelled by select); name both lanes if it fails too.
+                    Err(first) if !RetryProvider::should_failover(&first) => {
+                        let failures = [LaneFailure::capture(
+                            self.slots[primary_idx].provider.as_ref(),
+                            &first,
+                        )];
+                        Some(Err(attribute_lane_failures(
+                            first,
+                            LANE_FAILED_NOT_FAILOVER_WORTHY,
+                            &failures,
+                        )))
+                    }
                     Err(first) => Some(
                         self.hedge_alternate(
                             primary_idx,
@@ -2249,7 +2179,7 @@ impl AdaptiveRouter {
                     ),
                 }
             }
-            result = self.try_chat(alternate_idx, messages, tools, config) => {
+            result = self.try_chat(alternate_idx, messages, tools, config, QosAttemptKind::HedgeAlternate) => {
                 match &result {
                     Ok(_) => info!(
                         winner = self.slots[alternate_idx].provider.provider_name(),
@@ -2266,6 +2196,9 @@ impl AdaptiveRouter {
                     Ok(resp) => Some(Ok(resp)),
                     // Alternate failed — try primary sequentially; name both
                     // lanes if it fails too.
+                    // Alternate failed — always try primary sequentially (even if
+                    // the speculative alternate returned ModelNotFound, it must
+                    // never suppress a healthy primary).
                     Err(first) => Some(
                         self.hedge_alternate(
                             alternate_idx,
@@ -2294,7 +2227,16 @@ impl AdaptiveRouter {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        match self.try_chat(next_idx, messages, tools, config).await {
+        match self
+            .try_chat(
+                next_idx,
+                messages,
+                tools,
+                config,
+                QosAttemptKind::HedgeAlternate,
+            )
+            .await
+        {
             Ok(resp) => Ok(resp),
             Err(second) => {
                 let failures = [
@@ -2313,6 +2255,7 @@ impl AdaptiveRouter {
         messages: &[Message],
         tools: &[ToolSpec],
         config: &ChatConfig,
+        kind: QosAttemptKind,
     ) -> Result<ChatResponse> {
         // #2135 round-8 P1: every adaptive dispatch — primary selection,
         // stochastic probe, hedge racer, failover candidate — funnels
@@ -2329,11 +2272,18 @@ impl AdaptiveRouter {
             crate::context::RouteDecision::Fits => messages,
             crate::context::RouteDecision::Refit(refit) => refit,
             crate::context::RouteDecision::Skip => {
-                return Err(eyre::eyre!(
-                    "route {} skipped: request does not fit its context window ({} tokens)",
-                    self.slots[idx].provider.provider_name(),
-                    self.slots[idx].provider.context_window()
-                ));
+                let limit = self.slots[idx].provider.context_window();
+                return Err(LlmError::new(
+                    LlmErrorKind::ContextOverflow {
+                        limit: Some(limit),
+                        used: None,
+                    },
+                    format!(
+                        "route {} skipped: request does not fit its context window ({limit} tokens)",
+                        self.slots[idx].provider.provider_name(),
+                    ),
+                )
+                .into());
             }
         };
         let start = Instant::now();
@@ -2345,6 +2295,10 @@ impl AdaptiveRouter {
 
         match &result {
             Ok(resp) => {
+                self.last_selected.store(idx as u32, Ordering::Relaxed);
+                if let Some(pin) = current_turn_pin() {
+                    pin.set_served(idx);
+                }
                 self.slots[idx]
                     .metrics
                     .record_success_with_alpha(elapsed_us, self.config.ema_alpha);
@@ -2387,6 +2341,7 @@ impl AdaptiveRouter {
             }
         }
 
+        self.record_qos_attempt(idx, kind, elapsed_us, result.is_ok());
         result.map(|mut response| {
             response.provider_index = Some(self.flat_index(idx, response.provider_index));
             response
@@ -2419,6 +2374,7 @@ impl AdaptiveRouter {
         messages: &[Message],
         tools: &[ToolSpec],
         config: &ChatConfig,
+        kind: QosAttemptKind,
     ) -> Result<ChatStream> {
         // #2135 round-8 P1: every adaptive dispatch — primary selection,
         // stochastic probe, hedge racer, failover candidate — funnels
@@ -2434,11 +2390,18 @@ impl AdaptiveRouter {
             crate::context::RouteDecision::Fits => messages,
             crate::context::RouteDecision::Refit(refit) => refit,
             crate::context::RouteDecision::Skip => {
-                return Err(eyre::eyre!(
-                    "route {} skipped: request does not fit its context window ({} tokens)",
-                    self.slots[idx].provider.provider_name(),
-                    self.slots[idx].provider.context_window()
-                ));
+                let limit = self.slots[idx].provider.context_window();
+                return Err(LlmError::new(
+                    LlmErrorKind::ContextOverflow {
+                        limit: Some(limit),
+                        used: None,
+                    },
+                    format!(
+                        "route {} skipped: request does not fit its context window ({limit} tokens)",
+                        self.slots[idx].provider.provider_name(),
+                    ),
+                )
+                .into());
             }
         };
         let start = Instant::now();
@@ -2450,6 +2413,10 @@ impl AdaptiveRouter {
 
         match &result {
             Ok(_) => {
+                self.last_selected.store(idx as u32, Ordering::Relaxed);
+                if let Some(pin) = current_turn_pin() {
+                    pin.set_served(idx);
+                }
                 // For streaming, we only measure time-to-first-byte (stream init)
                 self.slots[idx]
                     .metrics
@@ -2461,6 +2428,7 @@ impl AdaptiveRouter {
             }
         }
 
+        self.record_qos_attempt(idx, kind, elapsed_us, result.is_ok());
         result.map(|stream| self.stream_with_provider_index(idx, stream))
     }
 
@@ -2525,16 +2493,22 @@ impl LlmProvider for AdaptiveRouter {
         // event's `elapsed_ms` reflects the user-visible latency before
         // the lane change, not just the time spent in the failover loop.
         let failover_started = Instant::now();
-        match self.try_chat(start_idx, messages, tools, config).await {
+        match self
+            .try_chat(start_idx, messages, tools, config, QosAttemptKind::Initial)
+            .await
+        {
             Ok(resp) => Ok(resp),
             Err(e) => {
                 let mut failures = vec![LaneFailure::capture(
                     self.slots[start_idx].provider.as_ref(),
                     &e,
                 )];
-                if self.slots.len() == 1 || fail_fast {
+                let failover_worthy = RetryProvider::should_failover(&e);
+                if self.slots.len() == 1 || fail_fast || !failover_worthy {
                     let outcome = if fail_fast {
                         LANE_FAILED_FAIL_FAST
+                    } else if !failover_worthy {
+                        LANE_FAILED_NOT_FAILOVER_WORTHY
                     } else {
                         LANES_EXHAUSTED
                     };
@@ -2583,7 +2557,10 @@ impl LlmProvider for AdaptiveRouter {
                             .as_millis()
                             .min(u128::from(u64::MAX)) as u64,
                     );
-                    match self.try_chat(idx, messages, tools, config).await {
+                    match self
+                        .try_chat(idx, messages, tools, config, QosAttemptKind::Retry)
+                        .await
+                    {
                         Ok(resp) => return Ok(resp),
                         Err(e) => {
                             warn!(
@@ -2593,6 +2570,13 @@ impl LlmProvider for AdaptiveRouter {
                             );
                             failures
                                 .push(LaneFailure::capture(self.slots[idx].provider.as_ref(), &e));
+                            if !RetryProvider::should_failover(&e) {
+                                return Err(attribute_lane_failures(
+                                    e,
+                                    LANE_FAILED_NOT_FAILOVER_WORTHY,
+                                    &failures,
+                                ));
+                            }
                             last_error = e;
                         }
                     }
@@ -2621,7 +2605,7 @@ impl LlmProvider for AdaptiveRouter {
         // in `chat()` above.
         let failover_started = Instant::now();
         match self
-            .try_chat_stream(start_idx, messages, tools, config)
+            .try_chat_stream(start_idx, messages, tools, config, QosAttemptKind::Initial)
             .await
         {
             Ok(stream) => Ok(stream),
@@ -2630,9 +2614,12 @@ impl LlmProvider for AdaptiveRouter {
                     self.slots[start_idx].provider.as_ref(),
                     &e,
                 )];
-                if self.slots.len() == 1 || fail_fast {
+                let failover_worthy = RetryProvider::should_failover(&e);
+                if self.slots.len() == 1 || fail_fast || !failover_worthy {
                     let outcome = if fail_fast {
                         LANE_FAILED_FAIL_FAST
+                    } else if !failover_worthy {
+                        LANE_FAILED_NOT_FAILOVER_WORTHY
                     } else {
                         LANES_EXHAUSTED
                     };
@@ -2674,7 +2661,10 @@ impl LlmProvider for AdaptiveRouter {
                             .as_millis()
                             .min(u128::from(u64::MAX)) as u64,
                     );
-                    match self.try_chat_stream(idx, messages, tools, config).await {
+                    match self
+                        .try_chat_stream(idx, messages, tools, config, QosAttemptKind::Retry)
+                        .await
+                    {
                         Ok(stream) => return Ok(stream),
                         Err(e) => {
                             warn!(
@@ -2684,6 +2674,13 @@ impl LlmProvider for AdaptiveRouter {
                             );
                             failures
                                 .push(LaneFailure::capture(self.slots[idx].provider.as_ref(), &e));
+                            if !RetryProvider::should_failover(&e) {
+                                return Err(attribute_lane_failures(
+                                    e,
+                                    LANE_FAILED_NOT_FAILOVER_WORTHY,
+                                    &failures,
+                                ));
+                            }
                             last_error = e;
                         }
                     }
@@ -2806,7 +2803,17 @@ impl LlmProvider for AdaptiveRouter {
     }
 
     fn report_late_failure(&self) {
-        let (idx, _) = self.pinned_slot();
+        let idx = current_turn_pin()
+            .and_then(|pin| pin.served())
+            .filter(|&i| i < self.slots.len())
+            .unwrap_or_else(|| {
+                let last = self.last_selected.load(Ordering::Relaxed) as usize;
+                if last < self.slots.len() {
+                    last
+                } else {
+                    self.pinned_slot().0
+                }
+            });
         self.slots[idx].metrics.record_failure();
         let consec = self.slots[idx]
             .metrics
@@ -2819,6 +2826,25 @@ impl LlmProvider for AdaptiveRouter {
                 "provider circuit breaker opened (late failure)"
             );
         }
+    }
+
+    fn report_stream_metrics(&self, output_tokens: u32, stream_duration_us: u64) {
+        let idx = current_turn_pin()
+            .and_then(|pin| pin.served())
+            .filter(|&i| i < self.slots.len())
+            .unwrap_or_else(|| {
+                let last = self.last_selected.load(Ordering::Relaxed) as usize;
+                if last < self.slots.len() {
+                    last
+                } else {
+                    self.pinned_slot().0
+                }
+            });
+        self.slots[idx].metrics.record_throughput(
+            output_tokens,
+            stream_duration_us,
+            self.config.ema_alpha,
+        );
     }
 }
 

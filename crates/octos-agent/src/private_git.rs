@@ -45,6 +45,8 @@ use std::process::Command;
 
 use eyre::{Result, WrapErr, eyre};
 
+pub mod turn_commit;
+
 /// The kernel-owned git directory for one call against one project.
 pub(crate) struct PrivateGitDir {
     dir: tempfile::TempDir,
@@ -212,10 +214,23 @@ impl PrivateGitDir {
             ));
         };
 
-        let dir = tempfile::Builder::new()
-            .prefix("octos-git-")
-            .tempdir()
-            .wrap_err("create private git dir failed")?;
+        Self::isolate(work_tree, project_git, head, tip, None)
+    }
+
+    fn isolate(
+        work_tree: &Path,
+        project_git: PathBuf,
+        head: ProjectHead,
+        tip: Option<String>,
+        scratch_parent: Option<&Path>,
+    ) -> Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("octos-git-");
+        let dir = match scratch_parent {
+            Some(parent) => builder.tempdir_in(parent),
+            None => builder.tempdir(),
+        }
+        .wrap_err("create private git dir failed")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -327,8 +342,12 @@ impl PrivateGitDir {
     /// A `git` command bound to the private dir and the project's worktree,
     /// objects and index, with every inherited `GIT_*` variable dropped.
     pub(crate) fn command(&self) -> Command {
+        self.command_with_git(Path::new("git"))
+    }
+
+    fn command_with_git(&self, git: &Path) -> Command {
         let root = self.dir.path();
-        let mut cmd = Command::new("git");
+        let mut cmd = Command::new(git);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("GIT_") {
                 cmd.env_remove(key);

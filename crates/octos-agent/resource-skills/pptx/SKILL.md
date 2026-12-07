@@ -8,6 +8,14 @@ description: "制作或修改可编辑 PPTX，尤其适用于沿用既有插画�
 制作模型负责内容、设计、看图与修复；独立评审会话负责复核实际交付稿。工具负责文件、字体计算、实际渲染、测量和证据整理；工具成功或检查项全绿不等于视觉通过。普通文案、解释或只读检查不自动启动整稿重做。
 
 有参考图的可编辑重建，协调员把用户点名的字形、倾角要求写入逐页计划的 `source_typography`，保留原图位置或测量 ID。审阅员放大对照原图和当前 PPTX 渲染图，分别核对字形倾斜、整行基线角度及原生文字对象。原图里看得见但读不清的笔画也要登记。局部返修只关闭已核实的问题，整页通过还需核对先前未解决项和其余原图细节。
+**强约束高效低轮次流程（还原、视觉复核与返修）：**
+1. **先查能力与参数：** 首次先调一次 `doctor`（Linux 下 `ocr.available == false`，切勿调用 `action: "ocr"`，直接使用提供的 OCR JSON）。不确定的参数先调 `{"action":"help","topic":"<action>"}`（支持 `review_sheet`/`source_lines`/`operations`/`cycle`/`patch`/`raster_overlap`/`fit`/`layout_region`）。
+2. **一次出稿 + `cycle` 自动附带对照预览：** 先算清坐标（用 `jq`/TSV 或一次 `write_file` 生成完整 spec），一次性跑一次 `cycle`（`width: 1376` 更快更清晰）。`cycle` 会自动生成并在 `model_media` 返回紧凑 JPEG 对照图 `review-overview.jpg`（有 `design` 时自动并排 `[原图 | 渲染图]`，仅 ~150–300 KB），不要再去逐张 `read_file` 3–4 MB 原始 PNG。核对无硬错后即用 `peer_publish` 交接，不要先自修几十轮。
+3. **用 `review_sheet` 批量拼图复核（顶层单次 `crop` 已禁用）：** 禁止逐张切图循环。统一用 `action: "review_sheet"` 输出 `.jpg`（自动在 `model_media` 返回）：
+   - **多页总览 1 次看完：** `{"action":"review_sheet","output":"work/overview.jpg","columns":2,"items":["delivery/P01-preview.png",...]}`
+   - **单页多处局部放大对照 1 次看完：** `{"action":"review_sheet","output":"work/p17-zoom.jpg","items":[{"label":"phone","left":"input/p17/original.png","right":"delivery/P17-preview.png","box":[0.05,0.22,0.48,0.65]}, ...]}`——`box` 用 `0..1` 归一化比例 `[x,y,w,h]` 会自动对齐不同分辨率的原图和渲染图（如 `2752x1536` 与 `1600x900`）。每页最多 **1–2 张 `review_sheet`**。
+4. **批量返修与精简 QA 预算：** 同页所有缺陷一次 `patch` + `cycle`（可用 `operations` 打包）修完，不要一轮只调一个文本框。独立 QA 子代理先做 1 张整批多页 `review_sheet` + 机械 `inspect`，仅对真正有视觉疑点的页面各出 1 张局部 `review_sheet`（目标总计 ≤ 20 轮，绝不切几十张零散 PNG）。
+5. **三条格式硬约束：** `box` 一律为 `[x, y, width, height]`（**不是** `[x1, y1, x2, y2]`）；`patch`/`cycle` 的 `output` 必须是**新路径**；`canvas.width_px / height_px` 必须与 `width_in / height_in` 比例一致。`source_lines` 的 `ocr` 文件须包含 `{source_sha256, canvas:[w,h], lines}`，否则请先规范化或改传 `additional_lines`。
 
 新环境首次制作时先按 [portable runtime](references/portable-runtime.md) 检查依赖，
 调用随包的 `pptx_tool`（`action: doctor`）；具体接口见 [Rust runtime](references/rust-runtime.md)，技能目录来自当前 catalog。
@@ -21,7 +29,7 @@ description: "制作或修改可编辑 PPTX，尤其适用于沿用既有插画�
 
 独立技术报告一经发布，交回原 reviewer 在原裁定上绑定。报告字段或路径写错只修登记；正在测量的同一问题只等现有 peer 回报。所有剩余页面均已登记受阻时，协调者写明未交付页和原因，关闭本任务已消费的监视器，并将已有目标置为 blocked。相同证据不再触发制作、仲裁或全稿复审。
 
-制作、重做或修复 PPTX 成品时，采用“协调主会话＋制作 peer＋独立评审 peer”，Rust 提供 QC 测量与证据校验；用户明确指定其他模式时以用户要求为准。启动前读 [peer 评审与退出](references/peer-review-exit.md)。Octos 必须实际调用 `peer_handoff`，保存真实会话回执并确认制作与评审双方能直接看图；不能以同一模型自评、普通后台脚本或仅写了分工说明冒充 peer。既有两会话运行保留其真实记录，不为改变角色名称中途重启。
+制作、重做或修复 PPTX 成品时，采用“协调主会话＋制作 peer＋独立评审 peer”，Rust 提供 QC 测量与证据校验；用户明确指定其他模式时以用户要求为准。启动前读 [peer 评审与退出](references/peer-review-exit.md)。已有参考图转可编辑 PPTX 时，如果本轮 `pptx_tool` 的 schema 含 `workflow_start`，一次提交页面和目标文件，例如 `{"action":"workflow_start","workflow":{"pages":[{"id":"P3","reference":"P3.jpg","background":"P3-blank.png"}],"deliverable":"editable.pptx"}}`。文件名按用户工作区填写。用户要求独立检查合并后的成品时，在 `workflow` 中设置 `require_final_review: true`。逐页签收后，独立审阅员须检查最终 PPTX 的渲染并提交 `assembly_review_submit`，协调者用这份裁决登记交付。单页任务也会登记一名独立仲裁员，遇到有争议的视觉缺陷时才派工。宿主登记并打开每页的制作和独审 peer，投递首批工作，后续消费发布回执。返回 `status: admitted` 只表示已派工。只读解释或看已有页时不启动制作。缺少该能力的交互宿主沿用已有 peer 交接。两条路径都保存真实会话回执，并核对所需图像的送达；不能以同一模型自评、普通后台脚本或仅写了分工说明冒充 peer。既有两会话运行保留其真实记录，不为改变角色名称中途重启。
 
 整稿多页制作或重建，默认在共享设计约定冻结后采用**一页一个制作 peer**，同页返修继续交给原 owner，独立 reviewer 不制作页面。先列出全部页面、真实 session ID、独占路径和依赖；共享母版/样式只设一个 writer。名额有限时保留每页独立 owner、按宿主能力分批运行，不静默退回一个 peer 包多页；用户明确选择其他分工时从其要求。实际并发用运行区间证明，不能用分工表冒充。局部修改复用未改页的有效验收，不为此重开整稿。具体做法见 [independent pages](references/independent-pages.md)。
 
@@ -49,7 +57,11 @@ description: "制作或修改可编辑 PPTX，尤其适用于沿用既有插画�
 
 Octos 制作流程按 [continuation evidence](references/continuation-evidence.md) 初始化并核验现有退出策略。共享工作区只有一个整稿策略 owner，由协调者管理；页面 maker 不各自覆盖同一策略。独立工作区可各自管理自己的策略。**技能已安装、policy 文件存在、peer 已启动，都不证明内核已消费检查证据。** 首个完整修复检查周期后必须确认运行时状态与该证据一致；缺口要明确报告并处理，不能继续声称阈值已启用。保留已运行任务的历史，不静默改写冻结实验。
 
+制作员交出带 `remove_ids` 或 `upsert_texts` 的单页修改清单时，工作流在应用修改前绑定清单的 `{path,sha256}`，作为同页 `cycle` 的 `repair_intent`。如果导出的 PPTX 还留着要求删除的对象，或修改后的原生文字、旋转角与清单不符，运行时会在送审前返回 `repair_execution_conflict`。把原裁决、冻结文案和这个错误一起交回制作员。冻结文案要求可编辑时，应保留可编辑文字并纠正其位置或提供等效替代。相同修改仍遇到相同冲突时，记录阻塞原因，等修法或执行器发生变化再重试。
+
 ## 先确定设计路径
+
+若同一处字形在 OCR、制作清单和底图之间有冲突，把原图和 `approved_background` 的同坐标局部交给本页独审员，在制作前用 `source_copy_review` 确定归属。应保留在插画的，用 `keep_in_artwork` 记录出现位置的稳定 ID 和两图依据，制作员据此还原局部插画。可读的必要文案由原生文字承载；无法确认的保留为未决项。导出时核对 `verified_text_rotations` 与本页原生文本框数。
 
 - **从文稿新建或重做图文丰富的稿件**：先读 [视觉设计与验收](references/visual-review.md)，把论点转成整页的图形、关系与标签布局，再进入构建。采用 image-first 设计时，有字参考图决定版式，图片层使用上游交付的底图。缺少底图时登记缺失页并继续准备文案和处理已有素材的页面。若用户已授权制作美术素材，由任务指定的生图工具或服务生成并交付底图，按项目要求完成美术验收后再重建该页。按[底图与原生文字](references/paired-workflow.md)放置可编辑内容。生成几个局部插画再塞入固定栏位，不等于完成整页设计。
 - **从已有底图制作可编辑页**：将该页提供的底图原样嵌入 PPTX，并在独立图层放置原生文字和所需的可编辑图形。
@@ -69,13 +81,14 @@ Octos 制作流程按 [continuation evidence](references/continuation-evidence.m
 
 1. 确定内容版本、页数、比例、字体和可编辑范围。最新文稿决定说什么，用户认可的参考决定如何画。固定的是内容与图文关系，不是旧稿的文本框数量、对象 ID 或一句话一个框的切法；在建立排版与验收约束前，先区分需要编辑的文字片段与底图已有的图形符号，保留可核对的内容映射。已记录的约束不能偷偷删除来绕过检查。让能直接看图的模型读取参考图，按原文、出现次数和周围图形核对。小字先看原分辨率局部；仍有歧义或需要文字框的像素坐标时，按需用原生 `ocr` 获取候选并核对。模型估出的框需经测量才能用于精确排版。保留被指定的旧版。
 2. 对“无字插画位图＋原生文字”，使用 [native builder](references/native-builder.md)，只编写页面数据。共享字体与构建实现复用一次。独立视觉对象的标签分别定位；不要把多个卡片的标签塞进一个靠空行对齐的文本框。
+   项目符号用于认条目。重建时逐项对照原图与实际底图，保留底图画好的点。文本框默认只排正文，隐藏文字时原有的点仍应各出现一次。底图漏掉的点用原图该处的图形补回；另行新建纯原生列表时才选 `marker_owner:"paragraph"`。先按栏、卡片和缩进分组；有新符号就另起一项。无符号且与上一项正文对齐的续行，核对原文后放在同一文本框的同一段。用 `bullet_lists` 指定栏的可用宽度和悬挂缩进，让 PowerPoint 自动换行。制作清单保留每行 OCR 编号，复审按完整条目核对编号、换行与缩进；下一项及相邻栏分别核对。详见 [原生列表输入](references/native-builder.md#native-wrapped-bullet-items)。
    遇到倾斜铭牌、斜向文字或透视面，按 [标签几何](references/label-geometry.md) 测量具体标签四角，重建局部文字框及旋转；检查字形与斜边、基线的关系。整个场景面板不能替代局部标签边界，旋转也不等于透视变形。
 3. 先从底图确定局部放字区域、方向及同类字号，再用 `pptx_tool` 的 `fit` 定位字形；同类文字声明 `typography_groups` 并使用 `group` 固定共同字号，放不下时看具体冲突，不按每个 OCR 框分别放大或缩小。跨多个图形的文字可用 `split_text` 保留原文映射后拆框。接口见 [字体提案与修订](references/fit-and-revise.md)。实际渲染与测量共用 DeckCraft 字体引擎，不以测量代替看图。
    同组标签已有明确局部 owner 时，用 `layout_region` 一次比较几个共同字号的完整方案；工具联合检查行数、邻接文字和声明的障碍，返回实际 PPTX 预览。底图已有的箭头/运算符可在冻结契约前用 `represent_symbol` 保留原文映射，不能重复叠字或删除原文；文字和数字不适用。见 [语义与区域排版](references/semantic-authoring.md)。
 4. 制作/返修阶段每个 maker 用带 `page` 选择器的单页 `cycle` 完成构建、重开、全稿/无字稿 PNG 和检查；全部页面独立验收通过后，优先用 `page_assemble` 按计划顺序合并已审核的实际单页 PPTX。逐页终审模式用 `evidence_assembled(assembly,qa)` 核验合并包并汇总各页签收，再读 `evidence_status` 核实宿主已接收。明确要求合并后终审的任务另按整稿路径提交 `assembly_review_submit`。批量修正数据用 `patch`，新候选用新目录。有参考设计的页必须声明 `design`；逐页完整分类差分标记与未标记区域，不只挑封面或已知缺陷。缺失、过期或未判定不能算通过。复用未改部分的有效证据，用 `crop` 看有上下文的局部；差分与零越界不能代替看图。无参考的原生页面不虚构参考。接口及旧稿补检见 [Rust runtime](references/rust-runtime.md)。
 5. 按 [三项独立核对](references/review-evidence.md) 检查最终 PPTX：原稿与原生文字的完整意思、有字设计与无字底图的图形变化、实际渲染的阅读与标签归属。另按 [视觉验收](references/visual-review.md) 比较整页图文关系、信息密度和全稿节奏。全页检查不局限于检测器标记的对象；密集区域用清晰的上下文裁图。检查结果中的未知项保留为未知，复用未改变部分的有效证据。首个可读 cycle 完成文件/构建检查就发布交接，不先进行完整逐对象视觉自审；完整审查由独立 Reviewer 负责。制作 peer 返修后只自查改动及相邻对象，再发布新候选，按退出标准完成，不要求用户逐轮批准。
 
-Maker 首次发布前只核对构建成功、文件存在与页数，不制作完整 review_pack、不填逐对象验收模板，也不等待“自己满意”。完整首轮视觉审查只由 Reviewer 执行；Maker 可直接查看必要的局部图来实施修复。在首次可读的 `cycle` 发布候选。已按页派工的宿主直接唤醒指定审阅员，Maker 按 `page_publication.next` 结束或补发。旧宿主由 Maker 用 `peer_publish` 提交交接数据，协调者读取后派发。该字段绑定实际文件；评审与后续制作复用同一组缺陷 ID，参见 peer 退出规则。
+Maker 首次发布前只核对构建成功、文件存在与页数，不制作完整 review_pack、不填逐对象验收模板，也不等待“自己满意”。完整首轮视觉审查只由 Reviewer 执行；Maker 可直接查看必要的局部图来实施修复。首次可读的 `cycle` 就把返回值中的 `peer_review_handoff` 数据交给评审主会话；它不是工具名，不要搜索或调用同名工具，也不自动发送通知。工作流按候选文件和回执直接派评审。采用交互路径时，Octos 制作 peer 用 `peer_publish` 发布中间成果，协调者用 `peer_gather` 读取并用 `peer_send_input` 派发评审，不能先自修几十轮。该字段绑定实际文件；评审与后续制作复用同一组缺陷 ID，参见 peer 退出规则。
 
 生成新插画属于用户另行指定的美术任务。已有底图的可编辑制作和文字返修直接使用绑定的素材，不调用图像生成或编辑工具处理底图。用户要求箭头、图标或表格也可编辑时，按约定使用原生形状、图表或矢量对象，并说明实际可编辑范围。
 
@@ -99,7 +112,6 @@ Maker 首次发布前只核对构建成功、文件存在与页数，不制作�
 | PPTX 打开失败或跨应用差异 | [PowerPoint compatibility](references/powerpoint-compatibility.md)、[PPTX-first audit](references/pptx-first-audit.md) |
 | 错字、漏标签、重复值、归属或布局错误 | [reconstruction repair](references/reconstruction-repair.md)、[text-region audit](references/text-region-audit.md)、[标签级图差与间距](references/label-comparison.md)、[text reinspection](references/text-layout-reinspection.md) |
 | 图标/连线上出现疑似 OCR 字符 | [OCR artifact sweep](references/ocr-artifact-sweep.md) |
-| Octos peer 制作/返修：退出策略初始化、证据及生效核验 | [continuation evidence](references/continuation-evidence.md) |
 | 需要可选结构检查或第二意见 | [host checks](references/host-checks.md) |
 
 无需加载所有参考、为每个对象写长报告或重新编写测量框架。技能和脚本不得包含固定稿件的页码、文案、坐标或已知答案；页面数据可以包含当前任务实际确定的内容与坐标。

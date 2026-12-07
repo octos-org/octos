@@ -115,6 +115,10 @@ pub(crate) fn plan(ctx: &Context) -> Result<Value> {
 }
 pub(crate) fn validate_per_page_plan(p: &Value, owner: &str) -> Result<()> {
     ensure!(
+        p.get("require_final_review").is_none_or(Value::is_boolean),
+        "require_final_review must be a boolean"
+    );
+    ensure!(
         p["schema_version"] == 2
             && identity(nonempty(p, "coordinator_session")?) == identity(owner),
         "per_page delivery requires the coordinator's version 2 page plan"
@@ -177,18 +181,6 @@ fn slide_count(ctx: &Context, path: &Path) -> Result<usize> {
     );
     Ok(count)
 }
-fn source_matches(ctx: &Context, actual: &Value, expected: &Value) -> bool {
-    actual["sha256"] == expected["sha256"]
-        && actual["path"]
-            .as_str()
-            .zip(expected["path"].as_str())
-            .is_some_and(|(a, b)| {
-                ctx.path(a)
-                    .ok()
-                    .zip(ctx.path(b).ok())
-                    .is_some_and(|(a, b)| a == b)
-            })
-}
 fn resolved_build(ctx: &Context, candidate: &Value, id: &str) -> Result<(Value, bool)> {
     let build = ctx
         .json(ctx.verify(&candidate["build_receipt"])?)
@@ -200,10 +192,10 @@ fn resolved_build(ctx: &Context, candidate: &Value, id: &str) -> Result<(Value, 
     ensure!(
         array(&build, "sources")?
             .iter()
-            .any(|s| source_matches(ctx, s, &candidate["source"])),
+            .any(|s| ctx.same_binding(s, &candidate["source"])),
         "candidate source is not bound by its build receipt"
     );
-    let resolved = ctx
+    let mut resolved = ctx
         .json(ctx.verify(&build["spec"])?)
         .context("native resolved spec is stale")?;
     ensure!(
@@ -212,16 +204,10 @@ fn resolved_build(ctx: &Context, candidate: &Value, id: &str) -> Result<(Value, 
     );
     // Derive artwork from the actual native build instead of trusting a manually
     // complete dependencies list. Other pages in an old root spec are irrelevant.
-    let page = &resolved["pages"][0];
-    ctx.verify(&page["background"])?;
-    if !page["design"].is_null() {
-        ctx.verify(&page["design"])?;
-    }
-    if let Some(layers) = page["artwork_layers"].as_array() {
-        for layer in layers {
-            ctx.verify(&layer["image"])?;
-        }
-    }
+    let dependencies = array(candidate, "dependencies")?
+        .iter()
+        .chain(array(&build, "sources")?);
+    crate::page_snapshot::verify_archived_page(ctx, &mut resolved["pages"][0], dependencies)?;
     let mut current = build["editable"].clone();
     let mut has_postbuild_edits = false;
     ctx.verify(&current)?;
@@ -284,7 +270,7 @@ pub(crate) fn validate_reviewed_package(
     );
     ensure!(
         array(&render_receipt, "pages")?.len() == 1
-            && source_matches(ctx, &render_receipt["pages"][0], &candidate["render"]),
+            && ctx.same_binding(&render_receipt["pages"][0], &candidate["render"]),
         "candidate preview differs from its actual native render receipt"
     );
     Ok(())
@@ -400,8 +386,7 @@ pub fn publish(ctx: &Context, request: &Value) -> Result<Value> {
             dependencies.push(layer["image"].clone());
         }
     }
-    // Resolved assets contain absolute paths; publish canonical workspace-relative
-    // bindings so event consumers need no host-path access or path exceptions.
+    // Canonicalize dependencies from both current and older build receipts.
     for binding in &mut dependencies {
         *binding = ctx.binding(ctx.verify(binding)?)?;
     }
@@ -441,6 +426,15 @@ pub fn publish(ctx: &Context, request: &Value) -> Result<Value> {
         Some(path) => ctx.binding(path)?,
         None => build["editable"].clone(),
     };
+    crate::repair_export::check_prior_cycle(ctx, &build, &artifact)?;
+    if let Some(intent) = build.get("repair_intent") {
+        ctx.verify(intent)?;
+        if artifact["sha256"] != build["editable"]["sha256"] {
+            let doc = crate::deck::open(ctx, &ctx.verify(&artifact)?)?;
+            crate::repair_export::check(ctx, &doc, intent)?;
+        }
+        dependencies.push(intent.clone());
+    }
     let candidate = json!({"page_id":id,"maker_session":maker,
         "source":source.context("native receipt does not bind a page source JSON")?,
         "build_receipt":ctx.binding(&cycle_path)?,"artifact":artifact,
@@ -464,6 +458,30 @@ pub fn publish(ctx: &Context, request: &Value) -> Result<Value> {
         let review_path = ctx.path(nonempty(row, "review")?)?;
         if review_path.exists() {
             let review = ctx.json(review_path)?;
+            if review["accepted"] == false
+                && review["candidate_sha256"] == previous["sha256"]
+                && review["repair_gate"] == crate::repair_gate::VERSION
+                && crate::repair_gate::findings(&review).any(|f| f["kind"] == "visible")
+            {
+                let original = ctx.json(&destination)?;
+                if original["render"]["sha256"] == candidate["render"]["sha256"]
+                    && original["artifact"]["sha256"] == candidate["artifact"]["sha256"]
+                    && original["source"]["sha256"] == candidate["source"]["sha256"]
+                    && original["dependencies"] == candidate["dependencies"]
+                {
+                    let (signed, _) = read_review_head(ctx, &p, row)?;
+                    let stage = page_state(ctx, &p, row)["work_stage"].clone();
+                    ensure!(
+                        signed["candidate_sha256"] == previous["sha256"],
+                        "visual rejection no longer names this candidate"
+                    );
+                    return Ok(json!({"page":id,"candidate_id":null,"handoff":null,
+                        "ready_for_independent_review":false,"notification_sent":false,
+                        "work_stage":stage,"quality_approved":false,
+                        "reason":"unchanged_rejected_visual",
+                        "next":"The PPTX, render and source are the same as the visually rejected candidate. Keep the current verdict. Submit a changed repair, or report the execution conflict."}));
+                }
+            }
             if review["repair_gate"] == crate::repair_gate::VERSION
                 && review["candidate_sha256"] == previous["sha256"]
                 && review.get("native_text_baseline").is_some()
@@ -493,6 +511,17 @@ pub fn publish(ctx: &Context, request: &Value) -> Result<Value> {
     // or asset edit invalidates this candidate instead of carrying acceptance.
     if !destination.exists() {
         crate::editable_copy::remember_publication(ctx, row, page)?;
+    }
+    if ctx.workflow_receipts_dir.is_some() {
+        let sha = if unchanged {
+            crate::fs::sha_file(&destination)?
+        } else {
+            crate::fs::digest(&serde_json::to_vec_pretty(&candidate)?)
+        };
+        let bound = json!({"path":row["candidate"],"sha256":sha});
+        let cid = crate::page_verdict::token("candidate", &bound)?;
+        ctx.prepare_workflow_receipt("page_publish", &sha, &json!({"candidate":bound,
+            "candidate_id":cid,"handoff":{"page_id":id,"maker_session":maker,"candidate_id":cid,"candidate":bound}}))?;
     }
     if !unchanged {
         ctx.replace_json(&destination, &candidate)?;
@@ -659,16 +688,20 @@ fn stable_state(ctx: &Context, binding: &Value, mut state: Value) -> Value {
         state["reason"] = json!(
             "candidate publication changed during assessment; assess the current pointer again"
         );
-        state.as_object_mut().unwrap().remove("score");
-        state.as_object_mut().unwrap().remove("reviewer_session");
-        state.as_object_mut().unwrap().remove("verdict_id");
-        state.as_object_mut().unwrap().remove("replaces_verdict_id");
-        state.as_object_mut().unwrap().remove("review_binding");
-        state.as_object_mut().unwrap().remove("disposition");
-        state
+        let fields = state
             .as_object_mut()
-            .unwrap()
-            .remove("review_disposition_needed");
+            .expect("page state is a JSON object: its fields were just assigned");
+        for stale in [
+            "score",
+            "reviewer_session",
+            "verdict_id",
+            "replaces_verdict_id",
+            "review_binding",
+            "disposition",
+            "review_disposition_needed",
+        ] {
+            fields.remove(stale);
+        }
     }
     state
 }
@@ -941,8 +974,10 @@ pub fn require_ready(
                 "page-first assembly shared canvas/styles differ from accepted page {}",
                 page["id"]
             );
+            let mut expected_page = serde_json::to_value(&spec.pages[index])?;
+            crate::page_snapshot::portable_page(ctx, &mut expected_page, Path::new(""))?;
             ensure!(
-                serde_json::to_value(&spec.pages[index])? == resolved["pages"][0],
+                expected_page == resolved["pages"][0],
                 "page-first assembly resolved page differs from accepted page {}",
                 page["id"]
             );

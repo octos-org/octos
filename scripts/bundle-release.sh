@@ -16,17 +16,12 @@ set -euo pipefail
 BINARIES=(
   octos
   octos-sandbox
-  news_fetch
   deep-search
   deep_crawl
-  send_email
-  account_manager
   voice
-  clock
   weather
   office
   smart_home
-  skill-evolve
 )
 
 out="${1:?usage: bundle-release.sh <output.tar.gz|output.zip>}"

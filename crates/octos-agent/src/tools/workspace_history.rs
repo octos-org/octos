@@ -144,11 +144,7 @@ impl Tool for WorkspaceLogTool {
         let repo_root = match resolve_workspace_git_root(&self.base_dir, &input.project) {
             Ok(r) => r,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: e.to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(e.to_string()));
             }
         };
 
@@ -157,11 +153,7 @@ impl Tool for WorkspaceLogTool {
         {
             Ok(o) => o,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("git log failed: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("git log failed: {e}")));
             }
         };
 
@@ -171,11 +163,7 @@ impl Tool for WorkspaceLogTool {
 
         octos_core::truncate_utf8(&mut output, MAX_OUTPUT, "\n... (truncated)");
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 
@@ -252,30 +240,18 @@ impl Tool for WorkspaceShowTool {
             || input.commit.contains("..")
             || input.commit.contains('/')
         {
-            return Ok(ToolResult {
-                output: "invalid commit hash".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("invalid commit hash"));
         }
 
         // Reject file paths with traversal
         if input.file.contains("..") {
-            return Ok(ToolResult {
-                output: "path traversal not allowed".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("path traversal not allowed"));
         }
 
         let repo_root = match resolve_workspace_git_root(&self.base_dir, &input.project) {
             Ok(r) => r,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: e.to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(e.to_string()));
             }
         };
 
@@ -283,21 +259,13 @@ impl Tool for WorkspaceShowTool {
         let mut output = match run_git(&repo_root, &["show", &ref_spec]) {
             Ok(o) => o,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("git show failed: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("git show failed: {e}")));
             }
         };
 
         octos_core::truncate_utf8(&mut output, MAX_OUTPUT, "\n... (truncated)");
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }
 
@@ -383,32 +351,20 @@ impl Tool for WorkspaceDiffTool {
         // option strings currently pass the traversal check.
         for ref_str in [&input.from_commit, &input.to_commit] {
             if ref_str.starts_with('-') || (ref_str.contains('/') && !ref_str.starts_with("HEAD")) {
-                return Ok(ToolResult {
-                    output: "invalid commit ref".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail("invalid commit ref"));
             }
         }
 
         if let Some(ref f) = input.file {
             if f.contains("..") {
-                return Ok(ToolResult {
-                    output: "path traversal not allowed".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail("path traversal not allowed"));
             }
         }
 
         let repo_root = match resolve_workspace_git_root(&self.base_dir, &input.project) {
             Ok(r) => r,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: e.to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(e.to_string()));
             }
         };
 
@@ -421,11 +377,7 @@ impl Tool for WorkspaceDiffTool {
         let mut output = match run_git(&repo_root, &git_args) {
             Ok(o) => o,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("git diff failed: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("git diff failed: {e}")));
             }
         };
 
@@ -435,10 +387,6 @@ impl Tool for WorkspaceDiffTool {
 
         octos_core::truncate_utf8(&mut output, MAX_OUTPUT, "\n... (truncated)");
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 }

@@ -63,6 +63,18 @@ Each maker can publish an existing one-page cycle in one call:
 {"action":"page_publish","page":"overview","cycle":"run/pages/overview/pass-current/cycle.json"}
 ```
 
+When a workflow applies a maker's page delta with `remove_ids` or `upsert_texts`, it passes the
+existing delta's `{path,sha256}` as `repair_intent` on the same one-page
+`cycle`. Bind the delta before applying it or rebuilding source-copy objects.
+The runtime checks removals, the presence of updated editable objects, and
+their explicitly requested text and shape-local rotation in the reopened PPTX.
+The same binding on a standalone `render` checks a post-build file before
+creating the preview. A discrepancy produces `repair_execution_conflict`
+with its ID. Keep the independent verdict open and return that diagnostic to
+the maker. If the frozen inventory requires the lettering, correct or replace
+the editable occurrence. Repeating identical inputs cannot clear this error.
+A reviewer's permission to delete an object alone creates no removal intent.
+
 Or set `publish_candidate:true` on a new one-page `cycle`. The current host
 identity must be the planned maker. The tool derives and verifies bindings,
 rejects changed sources/artwork and preserves accepted candidates until the
@@ -173,7 +185,7 @@ never assigns a score. `ready_for_assembly:true` is admission evidence;
 
 For a reconstruction, bind the labeled reference image and any original text measurements to the page. Freeze explicit user requirements for lettering in the page row's `source_typography` map. For example, `{"side-label":{"box":[100,210,70,28],"source_glyph":"italic","source_angle_deg":20}}` requires a native italic label with that baseline. The box uses original-image pixels and can be omitted for an ID in the measurements. Either style field can be supplied independently. The review template includes measured source regions and angled baselines. The independent reviewer records additional visible marks, including those missed by OCR.
 
-For per_page delivery, freeze one independent reviewer per page, submit delivery_checks on each candidate and finish with the assembly receipt as described in [assembled delivery](assembled-delivery.md). For a separately requested whole-deck review, the independent reviewer checks the actual final PPTX, native
+For per_page delivery, freeze one independent reviewer per page, submit delivery_checks on each candidate and finish with the assembly receipt as described in [assembled delivery](assembled-delivery.md). For a separately requested whole-deck review, set `require_final_review: true` at admission. The independent reviewer checks the actual final PPTX, native
 editability, page order/continuity and its renders against the accepted pages.
 Changed pages return to their existing makers and get fresh acceptance before
 another assembly. Preserve valid evidence for unchanged pages.

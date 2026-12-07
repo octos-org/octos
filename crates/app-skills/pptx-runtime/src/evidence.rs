@@ -34,6 +34,10 @@ fn lock(ctx: &Context) -> Result<crate::fs::WorkspaceLock> {
 }
 
 pub fn init(ctx: &Context, r: &Value) -> Result<Value> {
+    init_workflow_policy(ctx, r, false)
+}
+
+pub(crate) fn init_workflow_policy(ctx: &Context, r: &Value, resume: bool) -> Result<Value> {
     let _lock = ctx.wait_for_lock(LOCK)?;
     ensure!(
         [
@@ -44,7 +48,12 @@ pub fn init(ctx: &Context, r: &Value) -> Result<Value> {
             crate::review_routes::PLAN_PATH
         ]
         .iter()
-        .all(|p| ctx.path(p).is_ok_and(|p| !p.exists())),
+        .all(|p| (resume
+            && matches!(
+                *p,
+                ".octos/iteration-evidence.json" | crate::review_routes::PLAN_PATH
+            ))
+            || ctx.path(p).is_ok_and(|p| !p.exists())),
         "preserve existing task policy/history; use evidence_retarget for delivery path changes, never reinitialize to reset history"
     );
     let task = string(r, "task_id")?;
@@ -103,7 +112,7 @@ pub fn init(ctx: &Context, r: &Value) -> Result<Value> {
                 !crate::page_gate::identity(arbiter).trim().is_empty()
                     && pages["pages"]
                         .as_array()
-                        .unwrap()
+                        .expect("page_gate::independent checked the page roster")
                         .iter()
                         .all(|p| p["reviewer_session"]
                             .as_str()
@@ -120,15 +129,24 @@ pub fn init(ctx: &Context, r: &Value) -> Result<Value> {
     // Publish a pending snapshot BEFORE enabling the observer. Otherwise the
     // first tool batch sees a missing evidence file and can yield before the
     // producer has had a chance to build/check its first candidate.
-    ctx.write_json(
-        ".octos/iteration-evidence.json",
-        &json!({
-            "schema_version":1,"task_id":task,"attempt":0,"phase":"pending",
-            "artifacts":[],"checks":[]
-        }),
-    )?;
-    ctx.write_json(crate::review_routes::PLAN_PATH, &plan)?;
-    ctx.write_json(POLICY, &policy)?;
+    let pending = json!({
+        "schema_version":1,"task_id":task,"attempt":0,"phase":"pending",
+        "artifacts":[],"checks":[]
+    });
+    for (path, contents) in [
+        (".octos/iteration-evidence.json", &pending),
+        (crate::review_routes::PLAN_PATH, &plan),
+        (POLICY, &policy),
+    ] {
+        if resume && ctx.path(path)?.try_exists()? {
+            ensure!(
+                ctx.json(path)? == *contents,
+                "interrupted workflow has a different record at {path}"
+            );
+        } else {
+            ctx.write_json(path, contents)?;
+        }
+    }
     Ok(
         json!({"policy":ctx.binding(POLICY)?,"owner_agent":owner,"identity_source":if ctx.continuation_owner.is_some(){"runtime"}else{"explicit_cli"},"runtime_consumed_current_evidence":false,"quality_approved":false}),
     )

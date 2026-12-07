@@ -128,7 +128,7 @@ SessionTurnService（从 OUP handlers 抽取的内部服务，新增）
 
 ## 11. 配置与迁移
 
-- 新配置段 `serve.im`，一个 bot 一项：`type`（只有 `telegram`）、`token_env`、`allowed_senders`（数字 id）、`ttl_secs`（默认 600）和 `bindings`（每条写 `chat`、`sender`、`profile`、`session`）。
+- 新配置段 `serve.im`，一个 bot 一项：Telegram 条目使用 `type: telegram`、`token_env`、`allowed_senders`（数字 id）、`ttl_secs`（默认 600）和 `bindings`（每条写 `chat`、`sender`、`profile`、`session`）。飞书配置见 §16。
 - 配置只读：serve 启动时读一次。改 binding（包括撤销）要重启 serve 才生效。没有管理界面，也没有新 wire 方法。
 - 迁移：没有 `serve.im` 时什么都不变，配置写回时也不会多出这一段；已有的 gateway 渠道都归 gateway（§7）。
 - 不复用 `chat_profile_map`/`guild_profile_map`：它们未命中时会落到默认 profile（T-0633 B1）。`serve.im` 里出现这两个键，按未知字段拒绝。
@@ -240,7 +240,71 @@ SessionTurnService（从 OUP handlers 抽取的内部服务，新增）
 
 ## 15. 待 Claude / shu 定（本文不擅自决定）
 
-1. **首渠道**：Telegram（实现最简）还是飞书/企业微信（国内用户主阵地，WorkBuddy 对标）——T-0093 已明确此项归 shu。
+1. **渠道顺序已定**。按网页计划 §5，Telegram 首发，飞书第二。飞书方案见 §16。
 2. binding 管理面：首版只读配置文件，还是要管理 UI/命令（后者牵动 UPCR 边界）。
 3. 审批 TTL 的具体数值与渠道消息编辑能力的取舍。
 4. Discord 无回溯 API 时的断线语义是否接受"丢弃+loud 说明"。
+
+## 16. 飞书私聊（N25）
+
+### 回调入口与消息归属
+
+首版使用飞书事件订阅的 HTTP 回调。已有 TLS 反向代理把单一路径转给该应用专用的本机监听端口。这样的部署可以沿用飞书的签名验证、解密与 REST 回复代码，平台在服务短暂离线时也能按事件重投。桌面设备如果只有出站连接，需要后续接入长连接传输。[飞书事件订阅与重试](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/event-subscriptions)
+
+本版使用企业自建应用的租户凭据。为机器人开通接收私聊和发送消息权限，并订阅 `im.message.receive_v1`。每个应用一个 `serve.im` 条目。配置指定 `app_id`、应用密钥、Encrypt Key 和 Verification Token 所在的环境变量、`webhook_port`、允许的用户及绑定。回调端口仅监听 IPv4 loopback，代理只需转发 `POST /webhook/event`。serve 与 gateway 以同一 App ID 领取进程锁。登记回调地址时，飞书可以发送无签名的加密 challenge。服务解密、核对 Verification Token 后回显 challenge，此步骤不会创建回合。处理事件时还要校验签名、新鲜度、Verification Token 和事件头中的 App ID。
+
+私聊使用 `im.message.receive_v1`。以 `chat_type=p2p`、`sender_type=user`、`chat_id` 和用户的应用内 `open_id` 匹配静态绑定；目标 profile 和 Chat 在启动时验证。文本交给同一外部回合服务；消息体中的引用或命令不能选择另一个 Chat。平台的字符串 App ID、chat ID、open ID 和 message ID 共同决定幂等键。`message.create_time` 是消息 TTL 和命令先后顺序的依据，同一毫秒无法判明先后时，停止命令只影响严格更早的回合。[飞书消息标识](https://open.feishu.cn/document/server-docs/im-v1/message/intro)
+
+### 重投、断线与审批卡片
+
+回应有效消息之前，bridge 已经完成接收判定并向外部回合服务提交，模型可继续异步运行。平台超时重投、连接中断或 Core 重启时，同一消息仍映射到同一持久化 turn ID。结果通过原消息的 reply 接口发回。飞书明确返回成功和新消息 ID 才记为送达。gateway 共用的回复接口也会报告 HTTP 错误。发送结果不明时由用户在原 Chat 核对。平台重试期外无法保证收到离线期间的消息。
+
+本次交付私聊文本。审批卡片的后续接法沿用 §8。每个按钮只携带单次随机值；服务器将它与应用、绑定的 open ID、chat ID、卡片消息 ID、待决审批和十分钟期限关联。收到 `card.action.trigger` 时用平台认证的操作者身份匹配，原子消费后提交同一审批服务，更新原卡的已处理或过期状态。卡片回调的短响应时限与模型运行、卡片更新分开处理。在该处理器可用前，审批由 Octos 现有界面处理。[飞书卡片回调](https://open.feishu.cn/document/server-docs/im-v1/message-card/delay-update-message-card)
+
+以下配置把一位飞书用户的私聊绑定到已存在的 Octos Chat。将示例标识替换为应用、用户和会话的实际值。把飞书订阅的回调 URL 转发到本机端口 19321 的 `/webhook/event`。
+
+```yaml
+serve:
+  im:
+    - type: feishu
+      app_id: cli_example
+      app_secret_env: FEISHU_APP_SECRET
+      encrypt_key_env: FEISHU_ENCRYPT_KEY
+      verification_token_env: FEISHU_VERIFICATION_TOKEN
+      webhook_port: 19321
+      allowed_senders: [ou_example]
+      bindings:
+        - chat: oc_example
+          sender: ou_example
+          profile: coding
+          session: "coding:api:existing-chat-id"
+```
+
+## 17. 私聊通知订阅
+
+用 `octos serve --web-url https://web.example/` 配置接收者打开通知的网页。Telegram 或飞书的现有 `serve.im` 私聊绑定可增加 `notification_owner`。取值 `"local_admin"` 指没有关联用户的本地管理员档案，`{ "user": "alice" }` 指拥有该档案的指定用户。用户在网页上按会话或定时任务选择通知去向，初始订阅关闭。通知只包含固定事件摘要和需要登录的链接。审批到期后须重新查看会话里的当前审批。
+
+企微机器人也可作为出站去向。例如，先创建本地档案及机器人要绑定的 Octos Chat，再为这个绑定设置以下配置。机器人 ID 使用 ASCII 字母和数字，服务器从指定环境变量读取密钥。
+
+```json
+{
+  "serve": {
+    "im": [{
+      "type": "wecom",
+      "bot_id": "ExampleBot01",
+      "secret_env": "WECOM_BOT_SECRET",
+      "allowed_senders": ["example-user"],
+      "ttl_secs": 600,
+      "bindings": [{
+        "chat": "example-user",
+        "sender": "example-user",
+        "profile": "alice",
+        "session": "alice:api:example-chat",
+        "notification_owner": {"user": "alice"}
+      }]
+    }]
+  }
+}
+```
+
+企微和飞书在本次服务启动后收到绑定用户的首条私聊时确认会话类型。企微使用机器人 WebSocket 主动投递，只有同一请求收到服务端成功回执才显示已送达。丢失回执会显示结果未确认，服务重启后也不会重发该次通知。

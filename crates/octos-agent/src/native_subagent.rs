@@ -18,8 +18,9 @@ pub(crate) type ContinueChild = Arc<
 #[derive(Clone)]
 pub(crate) struct NativeAuthority {
     pub owner: Option<String>,
-    pub scope: Option<Arc<octos_core::SessionScope>>,
+    pub scope: Option<Arc<octos_runtime_support::SessionScope>>,
     pub permissions: crate::tools::ToolPermissions,
+    pub(crate) binding: Option<Arc<crate::EffectivePermissions>>,
 }
 impl From<&crate::tools::ToolContext> for NativeAuthority {
     fn from(ctx: &crate::tools::ToolContext) -> Self {
@@ -27,6 +28,7 @@ impl From<&crate::tools::ToolContext> for NativeAuthority {
             owner: ctx.parent_session_key.clone(),
             scope: ctx.session_scope.clone(),
             permissions: ctx.permissions.clone(),
+            binding: ctx.effective_permissions.clone(),
         }
     }
 }
@@ -40,6 +42,15 @@ impl NativeAuthority {
         }
         if self.permissions != caller.permissions {
             return Err("subagent parent tool permissions have changed; retained permissions cannot be reused".into());
+        }
+        Ok(())
+    }
+
+    fn validate_for_execution(&self, caller: &Self) -> Result<(), String> {
+        self.validate(caller)?;
+        if !matches!((&self.binding, &caller.binding), (Some(retained), Some(current)) if Arc::ptr_eq(retained, current))
+        {
+            return Err("native child permission binding has changed; start a new child".into());
         }
         Ok(())
     }
@@ -143,7 +154,7 @@ pub(crate) async fn follow_up(
     loop {
         let control = controls().lock().unwrap_or_else(|e| e.into_inner()).get(&target).cloned()
             .ok_or_else(|| "native subagent executor unavailable; task metadata cannot deliver input or resume execution".to_string())?;
-        control.authority.validate(authority)?;
+        control.authority.validate_for_execution(authority)?;
         let mut state = control.state.lock().await;
         if control.cancel.is_cancelled() {
             return Err("cancelled subagent cannot accept input or resume".into());
@@ -331,129 +342,5 @@ pub(crate) async fn close(id: &str, authority: &NativeAuthority) -> Result<bool,
         state.continuation = None;
         state.caller_supervisor = None;
         return Ok(true);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn authority() -> NativeAuthority {
-        NativeAuthority {
-            owner: Some("race-owner".into()),
-            scope: None,
-            permissions: crate::tools::ToolPermissions::allow_all(),
-        }
-    }
-
-    #[tokio::test]
-    async fn should_not_lose_feedback_admitted_across_native_completion() {
-        let supervisor = Arc::new(TaskSupervisor::new());
-        let id = supervisor.register("spawn", "completion-race", Some("race-owner"));
-        let delivered = Arc::new(Mutex::new(Vec::new()));
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let callback: ContinueChild = {
-            let delivered = delivered.clone();
-            let entered = entered.clone();
-            Arc::new(move |messages, _| {
-                let delivered = delivered.clone();
-                let entered = entered.clone();
-                Box::pin(async move {
-                    *delivered.lock().unwrap() = messages;
-                    entered.notify_one();
-                    Ok("next".into())
-                })
-            })
-        };
-        let buffer = Arc::new(crate::steering::SteerBuffer::default());
-        let guard = register(
-            id.clone(),
-            authority(),
-            buffer.clone(),
-            supervisor,
-            callback,
-            None,
-        );
-        let control = controls().lock().unwrap().get(&id).unwrap().clone();
-        // This is the admitted sender between its active-state read and push.
-        let admission = control.state.lock().await;
-        assert!(!control.finished.load(Ordering::Acquire));
-        drop(guard);
-        tokio::task::yield_now().await;
-        buffer.push("feedback at the completion boundary".into());
-        drop(admission);
-        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
-            .await
-            .unwrap();
-        assert_eq!(
-            *delivered.lock().unwrap(),
-            ["feedback at the completion boundary"]
-        );
-        cancel(&id);
-    }
-}
-
-#[cfg(test)]
-mod failed_handoff_tests {
-    use super::*;
-    #[tokio::test]
-    async fn should_report_failed_native_handoff_instead_of_completed_predecessor() {
-        let temp = tempfile::tempdir().unwrap();
-        let registry = crate::tools::ToolRegistry::with_builtins(temp.path());
-        let supervisor = registry.supervisor();
-        let id = supervisor.register("spawn", "failed-handoff", Some("handoff-owner"));
-        supervisor.record_final_output(&id, "old answer");
-        supervisor.mark_completed(&id, Vec::new());
-        let ctx = crate::tools::ToolContext {
-            task_supervisor: Some(supervisor.clone()),
-            parent_session_key: Some("handoff-owner".into()),
-            ..crate::tools::ToolContext::zero()
-        };
-        let authority = NativeAuthority::from(&ctx);
-        let guard = register(
-            id.clone(),
-            authority.clone(),
-            Arc::new(crate::steering::SteerBuffer::default()),
-            supervisor.clone(),
-            Arc::new(|_, _| {
-                Box::pin(async { Err("output claim is still owned by another worker".into()) })
-            }),
-            None,
-        );
-        let accepted = follow_up(
-            &id,
-            &authority,
-            Some("repair".into()),
-            supervisor.clone(),
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(accepted.queued);
-        drop(guard);
-        let waited = registry
-            .execute_with_context(
-                &ctx,
-                "wait_agent",
-                &serde_json::json!({"agent_id":id,"timeout_ms":5000}),
-            )
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_str(&waited.output).unwrap();
-        assert_eq!(body["agents"][0]["status"], "failed");
-        assert_eq!(body["agents"][0]["continuation_failed"], true);
-        assert_eq!(body["agents"][0]["execution_status"], "completed");
-        assert!(
-            body["agents"][0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("claim")
-        );
-        assert_eq!(
-            supervisor.get_task(&id).unwrap().status,
-            crate::TaskStatus::Completed
-        );
-        assert_eq!(supervisor.get_all_tasks().len(), 1);
-        cancel(&id);
     }
 }

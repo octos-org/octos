@@ -120,6 +120,23 @@ pub enum AdminAction {
     },
 }
 
+fn open_tenant_store(data_dir: Option<PathBuf>) -> Result<TenantStore> {
+    TenantStore::open(&super::resolve_data_dir(data_dir)?)
+}
+
+fn confirm_action(prompt: &str) -> Result<bool> {
+    print!("{prompt}");
+    std::io::stdout().flush().ok();
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input)?;
+    let answer = input.trim();
+    if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
+        println!("Cancelled.");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 impl Executable for AdminCommand {
     fn execute(self) -> Result<()> {
         match self.action {
@@ -132,8 +149,7 @@ impl Executable for AdminCommand {
                 auth_token: auth_token_arg,
                 data_dir,
             } => {
-                let data_dir = super::resolve_data_dir(data_dir)?;
-                let store = TenantStore::open(&data_dir)?;
+                let store = open_tenant_store(data_dir)?;
 
                 // Check for duplicate
                 if store.get(&name)?.is_some() {
@@ -181,9 +197,7 @@ impl Executable for AdminCommand {
                 Ok(())
             }
             AdminAction::ListTenants { data_dir } => {
-                let data_dir = super::resolve_data_dir(data_dir)?;
-                let store = TenantStore::open(&data_dir)?;
-                let tenants = store.list()?;
+                let tenants = open_tenant_store(data_dir)?.list()?;
 
                 if tenants.is_empty() {
                     println!("No tenants registered.");
@@ -209,10 +223,7 @@ impl Executable for AdminCommand {
                 Ok(())
             }
             AdminAction::DeleteTenant { name, data_dir } => {
-                let data_dir = super::resolve_data_dir(data_dir)?;
-                let store = TenantStore::open(&data_dir)?;
-
-                if store.delete(&name)? {
+                if open_tenant_store(data_dir)?.delete(&name)? {
                     println!("Tenant '{name}' deleted.");
                 } else {
                     println!("Tenant '{name}' not found.");
@@ -228,10 +239,7 @@ impl Executable for AdminCommand {
                 frps_token,
                 data_dir,
             } => {
-                let data_dir = super::resolve_data_dir(data_dir)?;
-                let store = TenantStore::open(&data_dir)?;
-
-                let tenant = store
+                let tenant = open_tenant_store(data_dir)?
                     .get(&name)?
                     .ok_or_else(|| eyre::eyre!("tenant '{name}' not found"))?;
 
@@ -243,24 +251,23 @@ impl Executable for AdminCommand {
                         )
                     })?;
 
-                let config = render_frpc_config(&tenant, &server, port, &domain, &frps_token);
-                println!("{config}");
+                println!(
+                    "{}",
+                    render_frpc_config(&tenant, &server, port, &domain, &frps_token)
+                );
 
                 Ok(())
             }
             AdminAction::ResetToken { data_dir, yes } => {
                 let data_dir = super::resolve_data_dir(data_dir)?;
                 let store = AdminTokenStore::new(&data_dir);
-                if !yes {
-                    print!("Reset admin token at {}? [y/N]: ", store.path().display());
-                    std::io::stdout().flush().ok();
-                    let mut input = String::new();
-                    std::io::stdin().read_line(&mut input)?;
-                    let answer = input.trim().to_lowercase();
-                    if answer != "y" && answer != "yes" {
-                        println!("Cancelled.");
-                        return Ok(());
-                    }
+                if !yes
+                    && !confirm_action(&format!(
+                        "Reset admin token at {}? [y/N]: ",
+                        store.path().display()
+                    ))?
+                {
+                    return Ok(());
                 }
                 run_reset_token(&data_dir)?;
                 println!(
@@ -271,20 +278,16 @@ impl Executable for AdminCommand {
             AdminAction::SetSmtpPassword { data_dir, yes } => {
                 let data_dir = super::resolve_data_dir(data_dir)?;
                 let store = SmtpSecretStore::new(&data_dir);
-                if !yes {
-                    print!("Set SMTP password in {}? [y/N]: ", store.path().display());
-                    std::io::stdout().flush().ok();
-                    let mut input = String::new();
-                    std::io::stdin().read_line(&mut input)?;
-                    let answer = input.trim().to_lowercase();
-                    if answer != "y" && answer != "yes" {
-                        println!("Cancelled.");
-                        return Ok(());
-                    }
+                if !yes
+                    && !confirm_action(&format!(
+                        "Set SMTP password in {}? [y/N]: ",
+                        store.path().display()
+                    ))?
+                {
+                    return Ok(());
                 }
                 use std::io::IsTerminal as _;
-                let is_tty = std::io::stdin().is_terminal();
-                let password = if is_tty {
+                if std::io::stdin().is_terminal() {
                     // rpassword isn't in the workspace yet. Warn the operator
                     // that the password will be echoed, and read a plain line.
                     eprintln!(
@@ -293,18 +296,14 @@ impl Executable for AdminCommand {
                     );
                     print!("SMTP password: ");
                     std::io::stdout().flush().ok();
-                    let mut pw = String::new();
-                    std::io::stdin().read_line(&mut pw)?;
-                    pw.trim_end_matches(['\r', '\n']).to_string()
-                } else {
-                    let mut pw = String::new();
-                    std::io::stdin().read_line(&mut pw)?;
-                    pw.trim_end_matches(['\r', '\n']).to_string()
-                };
+                }
+                let mut pw = String::new();
+                std::io::stdin().read_line(&mut pw)?;
+                let password = pw.trim_end_matches(['\r', '\n']);
                 if password.is_empty() {
                     bail!("empty password; aborting");
                 }
-                run_set_smtp_password(&data_dir, &password)?;
+                run_set_smtp_password(&data_dir, password)?;
                 println!("SMTP password saved at {}", store.path().display());
                 Ok(())
             }
@@ -384,7 +383,32 @@ fn print_operator_summary(base_url: &str, summary: &serde_json::Value) {
     print!("{}", render_operator_summary(base_url, summary));
 }
 
+fn render_section_header(output: &mut String, title: &str) {
+    output.push('\n');
+    writeln!(output, "{}", title.cyan().bold()).unwrap();
+    writeln!(output, "{}", "─".repeat(60).dimmed()).unwrap();
+}
+
+fn json_u64(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> u64 {
+    map.get(key)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+fn json_str<'a>(map: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> Option<&'a str> {
+    map.get(key).and_then(serde_json::Value::as_str)
+}
+
 fn render_operator_summary(base_url: &str, summary: &serde_json::Value) -> String {
+    const BREAKDOWNS: &[(&str, &str)] = &[
+        ("retry_reasons", "Retry Reasons"),
+        ("timeout_reasons", "Timeout Reasons"),
+        ("duplicate_suppressions", "Duplicate Suppressions"),
+        ("child_session_orphans", "Child Session Orphans"),
+        ("workflow_phase_transitions", "Workflow Phase Transitions"),
+        ("result_delivery", "Result Delivery"),
+        ("session_replay", "Session Replay"),
+    ];
     let mut output = String::new();
     writeln!(&mut output, "{}", "octos Operator Summary".cyan().bold()).unwrap();
     writeln!(&mut output, "{}", "═".repeat(60)).unwrap();
@@ -408,28 +432,9 @@ fn render_operator_summary(base_url: &str, summary: &serde_json::Value) -> Strin
     render_collection_section(&mut output, summary);
     render_source_activity_section(&mut output, summary);
     render_totals_section(&mut output, summary);
-    render_breakdown_section(&mut output, summary, "retry_reasons", "Retry Reasons");
-    render_breakdown_section(&mut output, summary, "timeout_reasons", "Timeout Reasons");
-    render_breakdown_section(
-        &mut output,
-        summary,
-        "duplicate_suppressions",
-        "Duplicate Suppressions",
-    );
-    render_breakdown_section(
-        &mut output,
-        summary,
-        "child_session_orphans",
-        "Child Session Orphans",
-    );
-    render_breakdown_section(
-        &mut output,
-        summary,
-        "workflow_phase_transitions",
-        "Workflow Phase Transitions",
-    );
-    render_breakdown_section(&mut output, summary, "result_delivery", "Result Delivery");
-    render_breakdown_section(&mut output, summary, "session_replay", "Session Replay");
+    for (key, title) in BREAKDOWNS {
+        render_breakdown_section(&mut output, summary, key, title);
+    }
     output
 }
 
@@ -441,9 +446,7 @@ fn render_collection_section(output: &mut String, summary: &serde_json::Value) {
         return;
     };
 
-    output.push('\n');
-    writeln!(output, "{}", "Coverage".cyan().bold()).unwrap();
-    writeln!(output, "{}", "─".repeat(60).dimmed()).unwrap();
+    render_section_header(output, "Coverage");
     for (label, key) in [
         ("running-gateways", "running_gateways"),
         (
@@ -457,11 +460,7 @@ fn render_collection_section(output: &mut String, summary: &serde_json::Value) {
         ("sources-with-metrics", "sources_with_metrics"),
         ("sources-without-metrics", "sources_without_metrics"),
     ] {
-        let value = collection
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        writeln!(output, "  {label:<28} {value}").unwrap();
+        writeln!(output, "  {label:<28} {}", json_u64(collection, key)).unwrap();
     }
 
     let partial = collection
@@ -482,52 +481,35 @@ fn render_collection_section(output: &mut String, summary: &serde_json::Value) {
 }
 
 fn render_source_activity_section(output: &mut String, summary: &serde_json::Value) {
-    let Some(rows) = summary.get("sources").and_then(serde_json::Value::as_array) else {
+    let Some(rows) = summary
+        .get("sources")
+        .and_then(serde_json::Value::as_array)
+        .filter(|r| !r.is_empty())
+    else {
         return;
     };
-    if rows.is_empty() {
-        return;
-    }
 
-    output.push('\n');
-    writeln!(output, "{}", "Runtime Sources".cyan().bold()).unwrap();
-    writeln!(output, "{}", "─".repeat(60).dimmed()).unwrap();
+    render_section_header(output, "Runtime Sources");
 
-    for row in rows {
-        let Some(object) = row.as_object() else {
-            continue;
-        };
-        let scope = object
-            .get("scope")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        let label = match object.get("profile_id").and_then(serde_json::Value::as_str) {
+    for object in rows.iter().filter_map(serde_json::Value::as_object) {
+        let scope = json_str(object, "scope").unwrap_or("unknown");
+        let label = match json_str(object, "profile_id") {
             Some(profile_id) => format!("{scope}:{profile_id}"),
             None => scope.to_string(),
         };
-        let scrape_status = object
-            .get("scrape_status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        let sample_count = object
-            .get("sample_count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let pid = object
-            .get("pid")
-            .and_then(serde_json::Value::as_u64)
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let api_port = object
-            .get("api_port")
-            .and_then(serde_json::Value::as_u64)
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "-".to_string());
+        let scrape_status = json_str(object, "scrape_status").unwrap_or("unknown");
+        let sample_count = json_u64(object, "sample_count");
+        let opt_u64 = |k| {
+            object
+                .get(k)
+                .and_then(serde_json::Value::as_u64)
+                .map_or_else(|| "-".to_string(), |v| v.to_string())
+        };
+        let (pid, api_port) = (opt_u64("pid"), opt_u64("api_port"));
         let uptime = object
             .get("uptime_secs")
             .and_then(serde_json::Value::as_i64)
-            .map(format_uptime)
-            .unwrap_or_else(|| "-".to_string());
+            .map_or_else(|| "-".to_string(), format_uptime);
         let totals = object
             .get("totals")
             .and_then(serde_json::Value::as_object)
@@ -541,20 +523,14 @@ fn render_source_activity_section(output: &mut String, summary: &serde_json::Val
         )
         .unwrap();
 
-        if let Some(error) = object
-            .get("scrape_error")
-            .and_then(serde_json::Value::as_str)
-            .filter(|error| !error.is_empty())
-        {
+        if let Some(error) = json_str(object, "scrape_error").filter(|e| !e.is_empty()) {
             writeln!(output, "  {:<24} error={}", "", error).unwrap();
         }
     }
 }
 
 fn render_totals_section(output: &mut String, summary: &serde_json::Value) {
-    output.push('\n');
-    writeln!(output, "{}", "Totals".cyan().bold()).unwrap();
-    writeln!(output, "{}", "─".repeat(60).dimmed()).unwrap();
+    render_section_header(output, "Totals");
     if let Some(totals) = summary.get("totals").and_then(serde_json::Value::as_object) {
         for (key, value) in totals {
             let count = value.as_u64().unwrap_or(0);
@@ -573,26 +549,15 @@ fn render_breakdown_section(
         .get("breakdowns")
         .and_then(|value| value.get(key))
         .and_then(serde_json::Value::as_array)
+        .filter(|r| !r.is_empty())
     else {
         return;
     };
 
-    if rows.is_empty() {
-        return;
-    }
+    render_section_header(output, title);
 
-    output.push('\n');
-    writeln!(output, "{}", title.cyan().bold()).unwrap();
-    writeln!(output, "{}", "─".repeat(60).dimmed()).unwrap();
-
-    for row in rows {
-        let Some(object) = row.as_object() else {
-            continue;
-        };
-        let count = object
-            .get("count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
+    for object in rows.iter().filter_map(serde_json::Value::as_object) {
+        let count = json_u64(object, "count");
         let dims = object
             .iter()
             .filter(|(name, _)| *name != "count")

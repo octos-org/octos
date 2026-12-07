@@ -12,6 +12,7 @@ use eyre::Result;
 use serde::Serialize;
 
 use super::Executable;
+use crate::autonomy::agent_orchestrator::InProcessAgentOrchestrator;
 
 #[derive(Debug, Args)]
 pub struct LedgerCommand {
@@ -50,23 +51,6 @@ pub(crate) struct LedgerTailView {
     pub decisions: Vec<octos_fleet::Decision>,
 }
 
-fn goal_ledger_db_path(data_dir: &Path, goal_id: &str) -> PathBuf {
-    // Same layout as `commands::goal` (goal-ledgers/<sanitized>.db).
-    let sanitized: String = goal_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    data_dir
-        .join("goal-ledgers")
-        .join(format!("{sanitized}.db"))
-}
-
 fn tail_vec<T>(mut items: Vec<T>, limit: usize) -> Vec<T> {
     if items.len() > limit {
         items.drain(..items.len() - limit);
@@ -82,7 +66,7 @@ pub(crate) fn load_ledger_tail(
     goal_id: &str,
     limit: usize,
 ) -> Result<LedgerTailView> {
-    let db_path = goal_ledger_db_path(data_dir, goal_id);
+    let db_path = InProcessAgentOrchestrator::goal_ledger_path(data_dir, goal_id);
     if !db_path.exists() {
         // 整改要求 2: never silently empty — report the resolved path.
         return Err(eyre::eyre!(
@@ -127,12 +111,14 @@ impl Executable for LedgerCommand {
         match self.action {
             LedgerAction::Tail(args) => {
                 // 整改: shared per-instance profile data root (see goal.rs).
-                let data_dir = super::obs::resolve_profile_data_root(
-                    &super::resolve_data_dir(None)?,
-                    &std::env::current_dir()?,
-                    super::obs::DEFAULT_PROFILE_ID,
-                );
-                let data_dir = args.data_dir.clone().unwrap_or(data_dir);
+                let data_dir = match args.data_dir {
+                    Some(dir) => dir,
+                    None => super::obs::resolve_profile_data_root(
+                        &super::resolve_data_dir(None)?,
+                        &std::env::current_dir()?,
+                        super::obs::DEFAULT_PROFILE_ID,
+                    ),
+                };
                 let view = load_ledger_tail(&data_dir, &args.goal_id, args.limit)?;
                 if args.json {
                     println!("{}", serde_json::to_string(&view).expect("tail json"));

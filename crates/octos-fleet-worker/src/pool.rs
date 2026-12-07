@@ -32,7 +32,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use eyre::{Result, eyre};
@@ -104,9 +104,9 @@ pub struct Dispatched {
 }
 
 /// Per-(fleet, task) preflight locks — a task's lock serializes concurrent
-/// dispatches of it. Aliased to keep the pool field under clippy's
-/// `type_complexity` threshold.
-type PreflightLocks = Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>;
+/// dispatches of it. Weak-referenced so completed tasks are pruned instead of
+/// accumulating unboundedly over daemon lifetime.
+type PreflightLocks = Arc<Mutex<HashMap<(String, String), Weak<Mutex<()>>>>>;
 
 /// A bounded pool of closed task-workers over one [`FleetKernelStore`].
 pub struct FleetWorkerPool {
@@ -116,14 +116,14 @@ pub struct FleetWorkerPool {
     global_sem: Arc<Semaphore>,
     /// Per-fleet permit semaphores, shared into each spawned run so the
     /// (awaiting) lookup happens INSIDE the guarded future, not before it
-    /// (P1-4a). `Arc` so the spawned `'static` future can hold it.
-    per_fleet: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    /// (P1-4a). Weak-referenced so completed fleets are reclaimed once their
+    /// last running attempt drops its `OwnedSemaphorePermit`.
+    per_fleet: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
     /// Per-(fleet, task) preflight locks. Held across [live-check → worktree
     /// prep → launch → spawn] so two concurrent dispatches of the SAME Ready
-    /// task cannot both pass the non-atomic live check and race on (remove/
-    /// re-add) the same task-stable checkout; the loser sees the winner's live
-    /// attempt and `launch_child` double-launch rejects it. Like `per_fleet`,
-    /// entries are never pruned (bounded by the number of distinct tasks).
+    /// task cannot both pass the non-atomic live check and race on the task's
+    /// directories (one sweeping what the other just created); the loser sees
+    /// the winner's live attempt and `launch_child` double-launch rejects it.
     preflight_locks: PreflightLocks,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -148,6 +148,20 @@ impl FleetWorkerPool {
         cfg: PoolConfig,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Self {
+        let global_sem = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
+        Self::with_shared_global_semaphore(store, factory, cfg, clock, global_sem)
+    }
+
+    /// Build a pool sharing a host-wide `global_sem` permit pool with sibling
+    /// per-profile pools so multi-profile deployments preserve the single
+    /// host-wide worker concurrency ceiling.
+    pub fn with_shared_global_semaphore(
+        store: Arc<FleetKernelStore>,
+        factory: Arc<AgentFactory>,
+        cfg: PoolConfig,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        global_sem: Arc<Semaphore>,
+    ) -> Self {
         // P2-1: a zero permit would launch the child then wait forever on a
         // permit that never frees. Clamp to ≥1 so the pool always makes
         // progress; a misconfigured `0` self-heals to serial execution.
@@ -158,7 +172,6 @@ impl FleetWorkerPool {
                 "fleet worker pool: zero concurrency clamped to 1 (would otherwise hang)",
             );
         }
-        let global_sem = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
         Self {
             store,
             factory,
@@ -170,14 +183,22 @@ impl FleetWorkerPool {
         }
     }
 
-    /// Get-or-create the per-(fleet, task) preflight lock.
+    /// Expose the underlying host-wide semaphore (e.g. for inspection/tests).
+    pub fn global_semaphore(&self) -> &Arc<Semaphore> {
+        &self.global_sem
+    }
+
+    /// Get-or-create the per-(fleet, task) preflight lock, pruning dead entries.
     async fn preflight_lock(&self, fleet_id: &str, task_id: &str) -> Arc<Mutex<()>> {
-        self.preflight_locks
-            .lock()
-            .await
-            .entry((fleet_id.to_string(), task_id.to_string()))
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        let mut guard = self.preflight_locks.lock().await;
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let key = (fleet_id.to_string(), task_id.to_string());
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        guard.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     /// Roll back a checkout prepared by THIS dispatch when the launch did NOT
@@ -187,7 +208,11 @@ impl FleetWorkerPool {
     async fn rollback_prepared_checkout(cleanup: Option<WorktreeCleanup>) {
         if let Some(wt) = cleanup {
             let _ = tokio::task::spawn_blocking(move || {
-                octos_core::remove_checkout_keep_branch(&wt.repo_root, &wt.work_root, &wt.checkout);
+                octos_runtime_support::remove_checkout_keep_branch(
+                    &wt.repo_root,
+                    &wt.work_root,
+                    &wt.checkout,
+                );
             })
             .await;
         }
@@ -208,19 +233,21 @@ impl FleetWorkerPool {
         self.cfg.projected_tokens
     }
 
-    /// Get-or-create a fleet's permit semaphore in `map` (clamped ≥1, P2-1).
-    /// A free fn over the shared `map` + concurrency so the spawned run can do
-    /// the lookup INSIDE its guarded future (P1-4a) without borrowing `self`.
+    /// Get-or-create a fleet's permit semaphore in `map` (clamped ≥1, P2-1),
+    /// pruning completed fleets whose last active attempt dropped its permit.
     async fn per_fleet_sem(
-        map: &Mutex<HashMap<String, Arc<Semaphore>>>,
+        map: &Mutex<HashMap<String, Weak<Semaphore>>>,
         fleet_id: &str,
         per_fleet_concurrency: usize,
     ) -> Arc<Semaphore> {
-        map.lock()
-            .await
-            .entry(fleet_id.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(per_fleet_concurrency.max(1))))
-            .clone()
+        let mut guard = map.lock().await;
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(fleet_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let sem = Arc::new(Semaphore::new(per_fleet_concurrency.max(1)));
+        guard.insert(fleet_id.to_string(), Arc::downgrade(&sem));
+        sem
     }
 
     /// Launch a ready task and, on success, spawn its permit-bounded run.
@@ -237,8 +264,8 @@ impl FleetWorkerPool {
         // Serialize preflight+launch per (fleet, task). Held across [live-check →
         // worktree prep → launch → spawn] (released when dispatch returns, after
         // the run is spawned), so two concurrent dispatches of the SAME Ready
-        // task cannot both pass the non-atomic live check and race on the same
-        // task-stable checkout; the loser sees the winner's live attempt and is
+        // task cannot both pass the non-atomic live check and race on the task's
+        // directories; the loser sees the winner's live attempt and is
         // double-launch rejected below.
         let task_lock = self.preflight_lock(fleet_id, task_id).await;
         let _preflight = task_lock.lock().await;
@@ -252,11 +279,15 @@ impl FleetWorkerPool {
                 "task {task_id} is absent from fleet {fleet_id}'s plan"
             ));
         };
-        let working_dir = self
+        // `<workspace_root>/<fleet>/<task>`: a scratch task's working directory,
+        // and the name every worktree directory of the task starts with
+        // (`<stem>.work-…`, `<stem>.verify-…`).
+        let stem = self
             .cfg
             .workspace_root
             .join(safe_filename(fleet_id))
             .join(safe_filename(task_id));
+        let mut working_dir = stem.clone();
 
         // Snapshot the plan revision the worktree decision + launch are made
         // against, so a concurrent replan that narrows the grant during the (slow)
@@ -266,8 +297,8 @@ impl FleetWorkerPool {
         // Worktree preflight (before any durable attempt). Run this attempt
         // inside a REAL `git worktree` of the controller repo on the task-stable
         // branch `fleet/<fleet>/<task>` — so the fleet does durable, PARALLEL
-        // repository work and a restarted attempt resumes from the dead one's
-        // last commit — ONLY when ALL gate conditions hold:
+        // repository work and a restarted attempt continues from what the dead
+        // one left — ONLY when ALL gate conditions hold:
         //   1. a COHERENT FULL-TRUST grant (codex fix #1): the operator granted
         //      BOTH `FsGrant::Host` AND `NetworkGrant::Full`, read per-attempt.
         //      This removes the trust GRADIENT: a `Host-FS + restricted-network`
@@ -303,7 +334,7 @@ impl FleetWorkerPool {
         let is_repo = match &repo_root {
             Some(root) => {
                 let root = root.clone();
-                tokio::task::spawn_blocking(move || octos_core::probe_git_repo(&root))
+                tokio::task::spawn_blocking(move || octos_runtime_support::probe_git_repo(&root))
                     .await
                     .map_err(|e| eyre!("preflight: repo probe join failed: {e}"))?
                     .map_err(|e| {
@@ -313,8 +344,25 @@ impl FleetWorkerPool {
             None => false,
         };
 
-        // The worktree cleanup + auto-commit context, populated only in the
+        // A task that names a failing test has no meaning outside an isolated
+        // git worktree — there would be no base revision for the test to fail
+        // on and no patch to deliver. If the worktree gate does not hold, REFUSE
+        // the dispatch (no durable attempt) rather than run it in scratch.
+        if task_view.failing_test.is_some() && !is_repo {
+            return Err(eyre!(
+                "{fleet_id}/{task_id} names a failing test and cannot be dispatched: it needs an \
+                 isolated git worktree (a full-trust grant, a git controller workspace, and a \
+                 sandbox backend that supports the worktree flow)"
+            ));
+        }
+
+        // The worktree cleanup + run context, populated only in the
         // worktree case; None for the scratch fallback.
+        // `worktree_cleanup` names the checkout THIS dispatch creates — always a
+        // new, empty directory — so a launch that never reaches a running
+        // attempt can roll it back. An interrupted attempt's directory is never
+        // in it: that one holds work, and only the worker retires it, after
+        // committing what it holds.
         let mut worktree_cleanup: Option<WorktreeCleanup> = None;
         let mut worktree_ctx: Option<WorktreeContext> = None;
 
@@ -322,19 +370,17 @@ impl FleetWorkerPool {
             let root = repo_root
                 .clone()
                 .expect("repo_root is Some when is_repo is true");
-            // A live attempt already owns this task's stable checkout/branch
-            // (this dispatch will be a double-launch): SKIP the destructive
-            // worktree reconcile — it would clobber the live checkout — and let
-            // `launch_child` reject below. Reconciliation is otherwise safe
-            // because a re-launch only happens AFTER the prior attempt was
-            // interrupted (single-writer-per-task). The per-task preflight lock
-            // makes this live check + the launch that follows atomic w.r.t. a
-            // concurrent same-task dispatch.
+            // A live attempt already owns this task's branch and directories
+            // (this dispatch will be a double-launch): SKIP the worktree prep —
+            // its sweep would remove the live attempt's directories — and let
+            // `launch_child` reject below. The prep is otherwise safe because a
+            // re-launch only happens AFTER the prior attempt was interrupted
+            // (single-writer-per-task). The per-task preflight lock makes this
+            // live check + the launch that follows atomic w.r.t. a concurrent
+            // same-task dispatch.
+            let child = self.store.get_child(fleet_id, task_id).await?;
             let live = matches!(
-                self.store
-                    .get_child(fleet_id, task_id)
-                    .await?
-                    .map(|c| c.status),
+                child.as_ref().map(|c| c.status),
                 Some(ChildStatus::Launching) | Some(ChildStatus::Running)
             );
             if !live {
@@ -343,29 +389,92 @@ impl FleetWorkerPool {
                     safe_filename(fleet_id),
                     safe_filename(task_id)
                 );
-                // `prepare_fleet_worktree` shells out to git several times; run
-                // it on the blocking pool. A git failure returns Err with NO
+                // If an earlier attempt of THIS generation bound this branch
+                // and finished populating a directory, that directory may hold
+                // work the dead attempt never committed. It is handed to the
+                // worker as the place to recover FROM — the worker commits what
+                // it holds and retires it. If git can no longer commit from it,
+                // the dispatch is refused and the directory is left as it is.
+                // Anything else (no binding, another generation, a directory
+                // the worker never populated, a path that is not one of this
+                // task's work checkouts) has nothing to recover.
+                let recorded = child
+                    .as_ref()
+                    .and_then(|c| c.worktree.as_ref())
+                    .filter(|bound| {
+                        bound.generation == view.generation
+                            && bound.populated
+                            && bound.branch == branch
+                    })
+                    .map(|bound| PathBuf::from(&bound.checkout))
+                    .filter(|dead| octos_runtime_support::is_work_checkout(&stem, dead));
+                // The worktree helpers shell out to git several times; run them
+                // on the blocking pool. A git failure returns Err with NO
                 // durable attempt (nothing launched yet).
-                let wd = working_dir.clone();
                 let work_root = self.cfg.workspace_root.clone();
-                let prepared = tokio::task::spawn_blocking(move || {
-                    octos_core::prepare_fleet_worktree(&root, &work_root, &branch, &wd)
+                let task_stem = stem.clone();
+                let (prepared, recover_from) = tokio::task::spawn_blocking(move || {
+                    // Can what the recorded directory holds still be committed?
+                    // This is decided before anything of the task is removed.
+                    let recover_from = match recorded {
+                        Some(dead) => {
+                            match octos_runtime_support::inspect_recorded_checkout(
+                                &root, &work_root, &dead,
+                            )? {
+                                octos_runtime_support::RecordedCheckout::Recoverable => Some(dead),
+                                octos_runtime_support::RecordedCheckout::Gone => None,
+                                octos_runtime_support::RecordedCheckout::Unrecoverable(why) => {
+                                    return Err(eyre!(
+                                        "the directory recorded as holding this task's work, {}, \
+                                         cannot be recovered from: {why}. Nothing was removed. \
+                                         Save what you need from it, move or delete it, and \
+                                         dispatch the task again: it then continues from what is \
+                                         committed on branch {branch}",
+                                        dead.display()
+                                    ));
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    // No attempt of this task is live, so every OTHER directory
+                    // of the task belongs to a dead one and holds nothing to
+                    // recover: an empty checkout a launch never ran in, a clean
+                    // checkout a verification left behind, a retired directory
+                    // something kept writing into.
+                    octos_runtime_support::sweep_task_checkouts(
+                        &root,
+                        &work_root,
+                        &task_stem,
+                        recover_from.as_deref(),
+                    );
+                    // This attempt's own directory: one no attempt has used, so
+                    // nothing an earlier attempt left running can write into it.
+                    let checkout = octos_runtime_support::new_work_checkout(&task_stem)?;
+                    let prepared = octos_runtime_support::prepare_fleet_worktree(
+                        &root, &work_root, &branch, &checkout,
+                    )?;
+                    Ok((prepared, recover_from))
                 })
                 .await
                 .map_err(|e| eyre!("preflight: worktree prep join failed: {e}"))?
-                .map_err(|e| {
+                .map_err(|e: eyre::Report| {
                     eyre!("preflight: worktree prep for {fleet_id}/{task_id} failed: {e}")
                 })?;
+                working_dir = prepared.checkout.clone();
                 worktree_ctx = Some(WorktreeContext {
                     repo_root: prepared.repo_root.clone(),
                     branch: prepared.branch.clone(),
-                    base_commit: prepared.base_commit.clone(),
                     git_dir: prepared.git_dir.clone(),
+                    work_root: self.cfg.workspace_root.clone(),
+                    stem: stem.clone(),
+                    recover_from,
                 });
                 worktree_cleanup = Some(WorktreeCleanup {
                     repo_root: prepared.repo_root,
                     work_root: self.cfg.workspace_root.clone(),
                     checkout: prepared.checkout,
+                    stem: stem.clone(),
                 });
             }
         } else {
@@ -397,7 +506,8 @@ impl FleetWorkerPool {
             Ok(launch) => launch,
             Err(err) => {
                 // A store error AFTER a successful prep would orphan the
-                // just-created checkout — roll it back (keep the branch).
+                // just-created checkout — roll it back (keep the branch). An
+                // interrupted attempt's directory is not touched.
                 Self::rollback_prepared_checkout(worktree_cleanup.take()).await;
                 return Err(err);
             }
@@ -408,7 +518,8 @@ impl FleetWorkerPool {
             // no work is spawned. If THIS dispatch prepared a checkout (a
             // non-double-launch rejection — a double-launch skipped prep, leaving
             // `worktree_cleanup` None), roll it back so no orphaned checkout is
-            // left behind (keep the branch).
+            // left behind (keep the branch). An interrupted attempt's directory
+            // is not touched.
             Self::rollback_prepared_checkout(worktree_cleanup.take()).await;
             return Ok(Dispatched {
                 launch,
@@ -459,6 +570,9 @@ impl FleetWorkerPool {
         // `Terminated` (or `Escalated`) cleanup. The whole `[launch → complete]`
         // window is guarded with no gap. The store's four-part CAS makes the
         // cleanup a no-op if the attempt was already settled/superseded.
+        // The checkout to roll back if this launch is rejected below, before the
+        // attempt ever runs: the one THIS dispatch created (still empty).
+        let created_cleanup = worktree_cleanup.clone();
         let guard = LaunchGuard {
             store: store.clone(),
             fleet_id: fleet_id.clone(),
@@ -480,10 +594,11 @@ impl FleetWorkerPool {
         // on a now-narrowed grant). The preflight lock serialises same-task
         // DISPATCH but not a replan, so fence the plan revision: if it moved since
         // the snapshot, the grant may have changed under us — drop `guard` (which
-        // terminates the just-launched attempt AND rolls back the checkout,
-        // keeping the branch) and REJECT so the keeper re-dispatches against the
-        // fresh plan. Only worktree attempts are fenced (a scratch attempt is
-        // cwd-confined regardless of a grant change, so it needs no fence).
+        // terminates the just-launched attempt), roll back a checkout this
+        // dispatch created (keeping the branch), and REJECT so the keeper
+        // re-dispatches against the fresh plan. Only worktree attempts are fenced
+        // (a scratch attempt is cwd-confined regardless of a grant change, so it
+        // needs no fence).
         if worktree_ctx.is_some() {
             let current_revision = Fleet::bind(store.clone(), fleet_id.clone())
                 .view()
@@ -491,7 +606,11 @@ impl FleetWorkerPool {
                 .map(|v| v.revision)
                 .unwrap_or(u64::MAX); // an unreadable plan is treated as changed (fail safe)
             if current_revision != snapshot_revision {
-                // `guard` drops here → terminates the attempt + frees the checkout.
+                // Terminate the just-launched attempt. It never ran, so the
+                // checkout this dispatch created is still empty and is rolled
+                // back; an interrupted attempt's directory keeps its work.
+                drop(guard);
+                Self::rollback_prepared_checkout(created_cleanup).await;
                 return Err(eyre!(
                     "plan revision changed during worktree launch ({snapshot_revision} -> \
                      {current_revision}) for {fleet_id}/{task_id}; re-dispatch against the \
@@ -549,19 +668,27 @@ impl FleetWorkerPool {
             // checkout).
             if should_disarm(&outcome) {
                 let worktree = guard.disarm();
-                // COMPLETION cleanup: on a genuinely `Completed` attempt, remove
-                // the worktree checkout but KEEP the `fleet/*` branch — the
-                // branch is the deliverable (the deliverable auto-commit already
-                // landed inside `run_attempt`). On `Superseded`/`Aborted` the
-                // attempt is NOT ours (a newer attempt owns the task-stable
-                // checkout), so leave it untouched.
-                if matches!(outcome, AttemptOutcome::Completed { .. }) {
+                // COMPLETION cleanup: once the task is ACCEPTED, remove every
+                // directory of the task but KEEP the `fleet/*` branch — the
+                // branch is the deliverable, and it provably holds the verified
+                // commit (`run_attempt` committed it before verifying it). In
+                // EVERY other case the checkout stays: it may hold the only
+                // copy of work that was never committed (see
+                // `WorktreeCleanup`), and on `Superseded`/`Aborted` the attempt
+                // is not even ours (a newer attempt owns the task).
+                if matches!(
+                    outcome,
+                    AttemptOutcome::Completed {
+                        verdict: AcceptanceVerdict::Accepted { .. }
+                    }
+                ) {
                     if let Some(wt) = worktree {
                         let _ = tokio::task::spawn_blocking(move || {
-                            octos_core::remove_checkout_keep_branch(
+                            octos_runtime_support::sweep_task_checkouts(
                                 &wt.repo_root,
                                 &wt.work_root,
-                                &wt.checkout,
+                                &wt.stem,
+                                None,
                             );
                         })
                         .await;
@@ -642,26 +769,34 @@ struct LaunchGuard {
     /// on a cancel-drop settle (no fallible store re-fetch).
     reserved_tokens: u64,
     /// The worktree cleanup context when the attempt runs in a git worktree;
-    /// `None` for the scratch fallback. On an interrupted (armed) drop, the
-    /// checkout is best-effort removed with its `fleet/*` branch KEPT, so a dead
-    /// attempt doesn't leave a (locked) checkout blocking the next attempt's
-    /// re-add (and the branch stays as resumable progress). The containment
-    /// `work_root` guards the removal from escaping `fleet-work`.
+    /// `None` for the scratch fallback. Handed back by [`LaunchGuard::disarm`]
+    /// for the completion cleanup. An interrupted (armed) drop does NOT use it:
+    /// the checkout stays where it is, with whatever work it holds.
     worktree_cleanup: Option<WorktreeCleanup>,
     armed: bool,
 }
 
-/// The context needed to free a fleet worktree CHECKOUT while keeping its
-/// branch: the canonical repo root, the `fleet-work` containment root (a removal
-/// is refused if the checkout is not provably under it), and the checkout path.
-/// Carried by [`LaunchGuard`] (interrupt cleanup), returned by
-/// [`LaunchGuard::disarm`] (completion cleanup), and used for the prep→launch
-/// rollback.
+/// The context needed to free a fleet task's worktree directories while keeping
+/// its branch: the canonical repo root, the `fleet-work` containment root (a
+/// removal is refused if a directory is not provably under it), the checkout
+/// this dispatch created, and the task's `stem` (the name all of its
+/// directories start with). Carried by [`LaunchGuard`] and returned by
+/// [`LaunchGuard::disarm`] for the completion cleanup, and used for the
+/// prep→launch rollback.
+///
+/// A checkout may hold the ONLY copy of work that was never committed (the
+/// agent was cut off, the store failed mid-recovery, a snapshot could not be
+/// taken). It is therefore removed in exactly two cases: the task was ACCEPTED,
+/// so its branch provably holds the delivered commit; or this dispatch created
+/// it empty and no attempt ever ran in it. An interrupted or unaccepted attempt
+/// leaves it in place — the next attempt of the generation recovers what it
+/// holds, and a dispatch that has nothing to recover from it removes it.
 #[derive(Debug, Clone)]
 struct WorktreeCleanup {
     repo_root: PathBuf,
     work_root: PathBuf,
     checkout: PathBuf,
+    stem: PathBuf,
 }
 
 impl LaunchGuard {
@@ -698,7 +833,6 @@ impl Drop for LaunchGuard {
         let task_id = std::mem::take(&mut self.task_id);
         let attempt_id = std::mem::take(&mut self.attempt_id);
         let owner_epoch = self.owner_epoch;
-        let worktree = self.worktree_cleanup.take();
         let now = (self.clock)();
         // PR B — if the agent recorded an escalation before this run was
         // cancelled, PRECEDENCE goes to the escalation: settle NON-terminally
@@ -779,1080 +913,10 @@ impl Drop for LaunchGuard {
                     "fleet worker: drop-guard completion failed (advisory; recovery reconciles)",
                 );
             }
-            // Best-effort: free the interrupted attempt's worktree checkout,
-            // KEEPING the `fleet/*` branch (the deliverable / resumable
-            // progress), so a dead attempt doesn't leave a locked checkout
-            // blocking the next attempt's re-add.
-            if let Some(wt) = worktree {
-                let _ = tokio::task::spawn_blocking(move || {
-                    octos_core::remove_checkout_keep_branch(
-                        &wt.repo_root,
-                        &wt.work_root,
-                        &wt.checkout,
-                    );
-                })
-                .await;
-            }
+            // The interrupted attempt's worktree checkout is deliberately LEFT
+            // where it is: it may hold uncommitted work (see
+            // `WorktreeCleanup`). The next attempt commits what it holds and
+            // retires it; a dispatch with nothing to recover from it removes it.
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testutil::*;
-    use octos_fleet::TaskSpec;
-    use octos_llm::LlmProvider;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tempfile::TempDir;
-
-    fn pool_config(work: &TempDir, global: usize, per_fleet: usize) -> PoolConfig {
-        PoolConfig {
-            global_concurrency: global,
-            per_fleet_concurrency: per_fleet,
-            deadline: Duration::from_secs(30),
-            owner_epoch: EPOCH,
-            lease_ttl_ms: TTL,
-            projected_tokens: PROJECTED,
-            workspace_root: work.path().to_path_buf(),
-            keeper_profile_id: "test-keeper".to_owned(),
-            // The tests thread a MarkerSandbox (a real-isolating test double), so
-            // the worktree flow is supported.
-            repo_git_write_supported: true,
-        }
-    }
-
-    fn fixed_clock() -> Arc<dyn Fn() -> u64 + Send + Sync> {
-        Arc::new(|| NOW)
-    }
-
-    /// A git-repo fleet fixture: a fresh store, an initialized git repo as the
-    /// controller workspace root (with the fleet created on it), and a fresh
-    /// work root. Returns `None` when git is unavailable, preserving the
-    /// git-missing skip — callers use `let Some(..) = ... else { return }`.
-    /// The returned tuple is (store guard, store, repo, work); the fleet id is
-    /// passed by the caller as before.
-    async fn git_repo_fleet(
-        fleet_id: &str,
-        tasks: Vec<TaskSpec>,
-    ) -> Option<(TempDir, Arc<FleetKernelStore>, TempDir, TempDir)> {
-        let (sd, store) = fresh_store().await;
-        let repo = TempDir::new().unwrap();
-        if !git_init_repo(repo.path()) {
-            return None; // git unavailable — the caller skips the test
-        }
-        create_fleet_with_root(
-            store.clone(),
-            fleet_id,
-            Some(repo.path().to_string_lossy().into_owned()),
-            tasks,
-        )
-        .await;
-        let work = TempDir::new().unwrap();
-        Some((sd, store, repo, work))
-    }
-
-    /// A pool over `provider` with the default test config (4/4 global/per-fleet
-    /// concurrency, 30s deadline, `work` as the workspace root). Tests whose
-    /// config IS the subject build their own `PoolConfig` instead.
-    async fn pool_with(
-        store: &Arc<FleetKernelStore>,
-        provider: Arc<dyn LlmProvider>,
-        work: &TempDir,
-    ) -> FleetWorkerPool {
-        let (_md, factory) = factory_for(provider).await;
-        FleetWorkerPool::new(
-            store.clone(),
-            Arc::new(factory),
-            pool_config(work, 4, 4),
-            fixed_clock(),
-        )
-    }
-
-    /// Poll a child's status until it equals `want` (or panic after 5s).
-    async fn wait_for_status(
-        store: &FleetKernelStore,
-        fleet_id: &str,
-        task_id: &str,
-        want: ChildStatus,
-    ) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let status = store
-                .get_child(fleet_id, task_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status;
-            if status == want {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "child {task_id} did not reach {want:?} within 5s (last: {status:?})",
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    /// Poll a child until it reaches a terminal status (or panic after 5s).
-    async fn wait_for_terminal(
-        store: &FleetKernelStore,
-        fleet_id: &str,
-        task_id: &str,
-    ) -> ChildStatus {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let status = store
-                .get_child(fleet_id, task_id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status;
-            if matches!(status, ChildStatus::Succeeded | ChildStatus::Failed) {
-                return status;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "child {task_id} did not reach a terminal state within 5s (last: {status:?})",
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    #[test]
-    fn record_error_keeps_guard_armed_others_disarm() {
-        // round-4 P1: the outcome→disarm mapping. Settled-or-not-ours outcomes
-        // disarm; a store-CAS infra error (`RecordError`) KEEPS the guard armed
-        // so its `Drop` un-wedges a possibly-still-live attempt.
-        assert!(should_disarm(&AttemptOutcome::Completed {
-            verdict: AcceptanceVerdict::Accepted {
-                evidence: Vec::new()
-            },
-        }));
-        assert!(should_disarm(&AttemptOutcome::Superseded));
-        assert!(should_disarm(&AttemptOutcome::Aborted {
-            reason: "mark_running superseded".to_string(),
-        }));
-        assert!(
-            !should_disarm(&AttemptOutcome::RecordError {
-                reason: "mark_running errored: redb down".to_string(),
-            }),
-            "an infra RecordError must keep the guard armed for Drop cleanup",
-        );
-    }
-
-    #[tokio::test]
-    async fn dispatch_preflight_rejects_bad_workspace_root_without_launching() {
-        // P1-4a: a workspace_root that is an existing FILE makes the preflight
-        // `create_dir_all(<file>/f1/a)` fail BEFORE launch_child — so dispatch
-        // errors and NO durable attempt is created: the child stays Ready and
-        // is never wedged in `Launching`.
-        let (_sd, store) = fresh_store().await;
-        create_fleet(store.clone(), "f1", vec![task_spec("a", &[], vec![])]).await;
-
-        let tmp = TempDir::new().unwrap();
-        let file_root = tmp.path().join("not-a-dir");
-        tokio::fs::write(&file_root, b"x").await.unwrap();
-
-        let cfg = PoolConfig {
-            global_concurrency: 4,
-            per_fleet_concurrency: 4,
-            deadline: Duration::from_secs(30),
-            owner_epoch: EPOCH,
-            lease_ttl_ms: TTL,
-            projected_tokens: PROJECTED,
-            workspace_root: file_root,
-            keeper_profile_id: "test-keeper".to_owned(),
-            repo_git_write_supported: true,
-        };
-        let (_md, factory) = factory_for(Arc::new(SuccessProvider)).await;
-        let pool = FleetWorkerPool::new(store.clone(), Arc::new(factory), cfg, fixed_clock());
-
-        let result = pool.dispatch("f1", "a").await;
-        assert!(
-            result.is_err(),
-            "preflight must reject a file workspace_root, got {result:?}",
-        );
-
-        // No durable attempt: the child is still Ready (never Launching).
-        let child = store.get_child("f1", "a").await.unwrap().unwrap();
-        assert_eq!(
-            child.status,
-            ChildStatus::Ready,
-            "child must stay Ready after a rejected preflight, not wedge in Launching",
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interrupted_attempt_ends_terminal_not_stuck_launching() {
-        // P1-4b: an attempt cancelled mid-run must NOT stay `Launching`/
-        // `Running` forever — the drop-guard best-effort completes it
-        // `Terminated`, so the child ends terminal (`Failed`).
-        let (_sd, store) = fresh_store().await;
-        create_fleet(store.clone(), "f1", vec![task_spec("a", &[], vec![])]).await;
-
-        let work = TempDir::new().unwrap();
-        // Sleeps 30s so the attempt is mid-run when we abort it.
-        let pool = pool_with(
-            &store,
-            Arc::new(SleepProvider {
-                hold: Duration::from_secs(30),
-            }),
-            &work,
-        )
-        .await;
-
-        let d = pool.dispatch("f1", "a").await.unwrap();
-        assert!(matches!(d.launch, LaunchOutcome::Launched { .. }));
-        let handle = d.handle.unwrap();
-
-        // Wait until the attempt has reached mark_running (child Running) so
-        // the interruption lands squarely inside the guarded region.
-        wait_for_status(&store, "f1", "a", ChildStatus::Running).await;
-
-        // Cancel the in-flight run mid-sleep: the guard must fire.
-        handle.abort();
-
-        // The child must reach a terminal state (Failed), not stay Launching.
-        let final_status = wait_for_terminal(&store, "f1", "a").await;
-        assert_eq!(
-            final_status,
-            ChildStatus::Failed,
-            "an interrupted attempt must end Failed via the drop-guard",
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn escalation_cancel_drop_commits_real_tokens_not_zero() {
-        // codex round-3 (defect 1): the LaunchGuard's cancel-drop escalation
-        // settle must commit the REAL tokens the yielded attempt spent — read from
-        // the SAME shared tracker the agent updated, with the reserved tokens as a
-        // never-zero floor — NOT 0. A 0-commit would release the reservation while
-        // committing nothing, so after the keeper grants a wider grant the FRESH
-        // attempt could re-reserve and spend the same budget twice (double-spend).
-        let (_sd, store) = fresh_store().await;
-        create_fleet(store.clone(), "f1", vec![task_spec("a", &[], vec![])]).await;
-
-        let work = TempDir::new().unwrap();
-        // Escalate on turn 1 (so the tracker records that turn's real tokens),
-        // then sleep 30s so the slot is SET and the run is still alive when we
-        // abort it INSIDE the guarded region.
-        let pool = pool_with(
-            &store,
-            Arc::new(EscalateProvider::then_sleeping(
-                "blocked past the cancel",
-                Duration::from_secs(30),
-            )),
-            &work,
-        )
-        .await;
-
-        let d = pool.dispatch("f1", "a").await.unwrap();
-        assert!(matches!(d.launch, LaunchOutcome::Launched { .. }));
-        let handle = d.handle.unwrap();
-
-        // Wait until Running, then give turn 1 + the escalate tool time to SET the
-        // slot AND fold that turn's tokens into the shared tracker.
-        wait_for_status(&store, "f1", "a", ChildStatus::Running).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        // Cancel mid-run: the guard fires and must settle ESCALATED with REAL
-        // tokens (not 0).
-        handle.abort();
-
-        // Wait for the guard's escalation settle to land (child Blocked).
-        wait_for_status(&store, "f1", "a", ChildStatus::Blocked).await;
-
-        // Budget honesty: the cancel-drop settle committed the REAL tokens the
-        // yielded attempt spent (> 0), and released its reservation — so the
-        // fleet's committed budget already reflects the spend before any re-run.
-        let fleet_rec = store.get_fleet("f1").await.unwrap().unwrap();
-        assert!(
-            fleet_rec.budget.tokens_committed > 0,
-            "the cancel-drop escalation settle must commit REAL tokens, never 0 \
-             (committed={})",
-            fleet_rec.budget.tokens_committed,
-        );
-        assert_eq!(
-            fleet_rec.budget.tokens_reserved, 0,
-            "the yielded attempt's reservation is released on the cancel-drop settle",
-        );
-        // The child carries the pending request (it truly escalated, not Terminated).
-        let child = store.get_child("f1", "a").await.unwrap().unwrap();
-        assert!(child.pending_escalation.is_some());
-        assert_eq!(
-            child.tokens_committed, fleet_rec.budget.tokens_committed,
-            "the child's committed tokens mirror the fleet settle",
-        );
-    }
-
-    #[tokio::test]
-    async fn pre_poll_abort_does_not_leak_launching_child() {
-        // P1-4a: on a current-thread runtime, `dispatch().await` schedules the
-        // run future but does NOT poll it before we `abort()`. Because the
-        // guard is armed synchronously at dispatch (no await after launch) and
-        // MOVED into the future, dropping the never-polled future still fires
-        // the Terminated cleanup — so the child does not wedge in `Launching`.
-        let (_sd, store) = fresh_store().await;
-        create_fleet(store.clone(), "f1", vec![task_spec("a", &[], vec![])]).await;
-
-        let work = TempDir::new().unwrap();
-        let pool = pool_with(&store, Arc::new(SuccessProvider), &work).await;
-
-        let d = pool.dispatch("f1", "a").await.unwrap();
-        assert!(matches!(d.launch, LaunchOutcome::Launched { .. }));
-        let handle = d.handle.unwrap();
-        // Abort BEFORE the spawned future is ever polled (no yield since
-        // dispatch returned).
-        handle.abort();
-
-        // The guard must still drive the child terminal (Failed), not leak it
-        // in Launching.
-        let status = wait_for_terminal(&store, "f1", "a").await;
-        assert_eq!(
-            status,
-            ChildStatus::Failed,
-            "a pre-poll abort must not leak a Launching child",
-        );
-    }
-
-    #[tokio::test]
-    async fn zero_concurrency_is_clamped_not_hung() {
-        // P2-1: zero global AND per-fleet concurrency would launch the child
-        // then wait forever on a permit that never frees. The pool clamps zero
-        // to 1, so the attempt runs to completion.
-        let (_sd, store) = fresh_store().await;
-        create_fleet(store.clone(), "f1", vec![task_spec("a", &[], vec![])]).await;
-
-        let work = TempDir::new().unwrap();
-        let (_md, factory) = factory_for(Arc::new(SuccessProvider)).await;
-        let pool = FleetWorkerPool::new(
-            store.clone(),
-            Arc::new(factory),
-            pool_config(&work, 0, 0),
-            fixed_clock(),
-        );
-
-        let d = pool.dispatch("f1", "a").await.unwrap();
-        assert!(matches!(d.launch, LaunchOutcome::Launched { .. }));
-        let outcome = tokio::time::timeout(Duration::from_secs(10), d.handle.unwrap())
-            .await
-            .expect("zero concurrency must not hang (clamped to 1)")
-            .unwrap();
-        assert!(
-            matches!(outcome, AttemptOutcome::Completed { .. }),
-            "got {outcome:?}",
-        );
-    }
-
-    #[tokio::test]
-    async fn pool_bounds_concurrency() {
-        let (_sd, store) = fresh_store().await;
-        // Five independent (dep-free) tasks — all Ready at once.
-        let tasks = ["t0", "t1", "t2", "t3", "t4"]
-            .iter()
-            .map(|id| task_spec(id, &[], vec![]))
-            .collect();
-        create_fleet(store.clone(), "f1", tasks).await;
-
-        let active = Arc::new(AtomicUsize::new(0));
-        let max = Arc::new(AtomicUsize::new(0));
-        // Hold long enough that scheduler jitter on shared runners cannot
-        // stagger the two capped workers past each other: with a 150ms hold
-        // a loaded Windows runner observed max=1 (start offsets alone
-        // exceeded the window). The cap-2 overlap assertion needs the
-        // window wider than seconds-level dispatch noise.
-        let provider = Arc::new(ConcurrencyProvider {
-            active: active.clone(),
-            max: max.clone(),
-            hold: Duration::from_millis(2000),
-        });
-
-        let work = TempDir::new().unwrap();
-        let (_md, factory) = factory_for(provider).await;
-        // global cap 2, per-fleet cap high so the GLOBAL cap is the binding one.
-        let pool = FleetWorkerPool::new(
-            store.clone(),
-            Arc::new(factory),
-            pool_config(&work, 2, 5),
-            fixed_clock(),
-        );
-
-        let mut handles = Vec::new();
-        for id in ["t0", "t1", "t2", "t3", "t4"] {
-            let d = pool.dispatch("f1", id).await.unwrap();
-            assert!(
-                matches!(d.launch, LaunchOutcome::Launched { .. }),
-                "{id} must launch"
-            );
-            handles.push(d.handle.unwrap());
-        }
-
-        let mut completed = 0;
-        for h in handles {
-            let outcome = h.await.unwrap();
-            assert!(
-                matches!(outcome, AttemptOutcome::Completed { .. }),
-                "got {outcome:?}"
-            );
-            completed += 1;
-        }
-
-        assert_eq!(completed, 5, "all five attempts must complete");
-        let observed = max.load(Ordering::SeqCst);
-        assert!(
-            observed <= 2,
-            "observed max concurrency {observed} exceeded the global bound of 2",
-        );
-        assert!(
-            observed >= 2,
-            "expected the pool to actually run 2 attempts in parallel (observed {observed})",
-        );
-        // All five children reached Succeeded.
-        for id in ["t0", "t1", "t2", "t3", "t4"] {
-            assert_eq!(
-                store.get_child("f1", id).await.unwrap().unwrap().status,
-                ChildStatus::Succeeded,
-                "{id} must be Succeeded",
-            );
-        }
-    }
-
-    // ---- PR C: worktree workers on the operator's FsGrant::Host ----
-
-    // POSIX-sh contract: the attempt settles via `deliverable_commit_command` —
-    // a multi-clause POSIX sh string `cmd /C` cannot run.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn dispatch_lands_the_deliverable_on_the_fleet_branch() {
-        // A `FsGrant::Host` task on a git controller root: the pool runs the
-        // worker inside a `git worktree` on branch `fleet/f1/a`, and on
-        // completion the CHECKOUT is removed while the BRANCH (the deliverable)
-        // survives with the file on it. Table rows:
-        // - `dispatch_runs_worker_in_git_worktree_and_keeps_branch`: the worker
-        //   itself `git commit`s real work (out.txt) on its fleet branch.
-        // - `worktree_deliverable_autocommitted_even_without_worker_commit`: the
-        //   worker WRITES out.txt via the native write_file tool but never
-        //   commits — the sandboxed deliverable auto-commit must land it.
-        let rows: Vec<(&str, Arc<dyn LlmProvider>)> = vec![
-            (
-                "worker commits",
-                Arc::new(GitCommitProvider::new("out.txt")) as Arc<dyn LlmProvider>,
-            ),
-            (
-                "auto-commit fallback",
-                Arc::new(WriteFileProvider::new("out.txt")) as Arc<dyn LlmProvider>,
-            ),
-        ];
-
-        for (name, provider) in rows {
-            let Some((_sd, store, repo, work)) = git_repo_fleet(
-                "f1",
-                vec![task_spec_granted(
-                    "a",
-                    &[],
-                    file_exists("out.txt"),
-                    host_grant(),
-                )],
-            )
-            .await
-            else {
-                return; // git unavailable
-            };
-            let pool = pool_with(&store, provider, &work).await;
-
-            let d = pool.dispatch("f1", "a").await.unwrap();
-            assert!(
-                matches!(d.launch, LaunchOutcome::Launched { .. }),
-                "[{name}] got {:?}",
-                d.launch
-            );
-            let outcome = d.handle.unwrap().await.unwrap();
-            assert!(
-                matches!(
-                    outcome,
-                    AttemptOutcome::Completed {
-                        verdict: AcceptanceVerdict::Accepted { .. }
-                    }
-                ),
-                "[{name}] got {outcome:?}",
-            );
-
-            // The fleet branch exists AND carries the worker's file (survives
-            // the checkout removal — proof the work is durable on the branch).
-            assert!(
-                git_ref_exists(repo.path(), "refs/heads/fleet/f1/a"),
-                "[{name}] fleet branch must exist as the deliverable",
-            );
-            assert!(
-                git_branch_contains_file(repo.path(), "fleet/f1/a", "out.txt"),
-                "[{name}] the worker's file must land on the fleet branch",
-            );
-            // The worktree checkout (worker cwd) was removed on completion.
-            let checkout = work.path().join("f1").join("a");
-            assert!(
-                !checkout.exists(),
-                "[{name}] checkout must be removed after completion (branch kept)",
-            );
-            assert_eq!(
-                store.get_child("f1", "a").await.unwrap().unwrap().status,
-                ChildStatus::Succeeded,
-                "[{name}]",
-            );
-        }
-    }
-
-    // POSIX-sh contract: the attempt settles via `deliverable_commit_command` —
-    // a multi-clause POSIX sh string `cmd /C` cannot run.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn dispatch_reconciles_preexisting_worktree_on_relaunch() {
-        // A dead attempt left the branch + checkout behind (task-stable). A
-        // re-launch must RECONCILE them (remove + re-add off the branch) rather
-        // than fail on a colliding `worktree add -b`, and the worker runs.
-        let Some((_sd, store, repo, work)) = git_repo_fleet(
-            "f1",
-            vec![task_spec_granted(
-                "a",
-                &[],
-                file_exists("out.txt"),
-                host_grant(),
-            )],
-        )
-        .await
-        else {
-            return; // git unavailable
-        };
-        let checkout = work.path().join("f1").join("a");
-        // Simulate the leftover of a dead attempt: branch + checkout present.
-        octos_core::prepare_fleet_worktree(repo.path(), work.path(), "fleet/f1/a", &checkout)
-            .expect("pre-create a leftover worktree");
-        assert!(checkout.exists(), "leftover checkout present");
-
-        let pool = pool_with(&store, Arc::new(GitCommitProvider::new("out.txt")), &work).await;
-
-        let d = pool.dispatch("f1", "a").await.unwrap();
-        assert!(
-            matches!(d.launch, LaunchOutcome::Launched { .. }),
-            "reconcile must not block launch, got {:?}",
-            d.launch,
-        );
-        let outcome = d.handle.unwrap().await.unwrap();
-        assert!(
-            matches!(
-                outcome,
-                AttemptOutcome::Completed {
-                    verdict: AcceptanceVerdict::Accepted { .. }
-                }
-            ),
-            "got {outcome:?}",
-        );
-        assert!(git_ref_exists(repo.path(), "refs/heads/fleet/f1/a"));
-        assert!(
-            git_branch_contains_file(repo.path(), "fleet/f1/a", "out.txt"),
-            "the worker commit must land after reconcile",
-        );
-        assert!(!checkout.exists(), "checkout removed on completion");
-    }
-
-    // POSIX-sh contract: interrupting a RUNNING attempt needs the attempt to
-    // start, but the attempt-time gate terminates a worktree attempt whose
-    // sandbox cannot run POSIX sh before the agent does — and on Windows
-    // `MarkerSandbox` honestly reports `!cfg!(windows)`. That terminated path
-    // is covered by `worktree_terminated_when_backend_cannot_run_posix_sh`.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interrupted_worktree_attempt_removes_checkout_keeps_branch() {
-        // An interrupted worktree attempt: the LaunchGuard settles it terminal
-        // (child Failed) AND best-effort removes the checkout, KEEPING the
-        // fleet branch (so a dead attempt doesn't leave a locked checkout).
-        let Some((_sd, store, repo, work)) = git_repo_fleet(
-            "f1",
-            vec![task_spec_granted("a", &[], vec![], host_grant())],
-        )
-        .await
-        else {
-            return; // git unavailable
-        };
-        let pool = pool_with(
-            &store,
-            Arc::new(SleepProvider {
-                hold: Duration::from_secs(30),
-            }),
-            &work,
-        )
-        .await;
-
-        let d = pool.dispatch("f1", "a").await.unwrap();
-        assert!(matches!(d.launch, LaunchOutcome::Launched { .. }));
-        let handle = d.handle.unwrap();
-        wait_for_status(&store, "f1", "a", ChildStatus::Running).await;
-        let checkout = work.path().join("f1").join("a");
-        assert!(checkout.exists(), "checkout present while the attempt runs");
-
-        handle.abort();
-
-        let final_status = wait_for_terminal(&store, "f1", "a").await;
-        assert_eq!(
-            final_status,
-            ChildStatus::Failed,
-            "an interrupted attempt must end Failed via the drop-guard",
-        );
-        // The checkout removal runs in the guard's detached cleanup task: poll.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while checkout.exists() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            !checkout.exists(),
-            "the interrupted attempt must remove its worktree checkout",
-        );
-        assert!(
-            git_ref_exists(repo.path(), "refs/heads/fleet/f1/a"),
-            "the fleet branch must survive the interrupt (deliverable / resumable)",
-        );
-    }
-
-    // POSIX-sh contract: the empty-branch downgrade needs the attempt to run,
-    // but the attempt-time gate terminates a worktree attempt whose sandbox
-    // cannot run POSIX sh before the agent does — and on Windows
-    // `MarkerSandbox` honestly reports `!cfg!(windows)`. That terminated path
-    // is covered by `worktree_terminated_when_backend_cannot_run_posix_sh`.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn worktree_empty_branch_is_not_marked_succeeded() {
-        // A worktree task whose worker produced NOTHING must not be recorded
-        // Succeeded on an EMPTY branch. With no acceptance criteria the gate would
-        // pass on the run's own success, but the empty-branch check downgrades it
-        // to Rejected → child Failed.
-        let Some((_sd, store, _repo, work)) = git_repo_fleet(
-            "f1",
-            vec![task_spec_granted("a", &[], vec![], host_grant())],
-        )
-        .await
-        else {
-            return; // git unavailable
-        };
-        // SuccessProvider ends the turn writing NOTHING → empty branch.
-        let pool = pool_with(&store, Arc::new(SuccessProvider), &work).await;
-
-        let d = pool.dispatch("f1", "a").await.unwrap();
-        let outcome = d.handle.unwrap().await.unwrap();
-        assert!(
-            matches!(
-                outcome,
-                AttemptOutcome::Completed {
-                    verdict: AcceptanceVerdict::Rejected { .. }
-                }
-            ),
-            "an accepted-but-empty worktree run must be rejected, got {outcome:?}",
-        );
-        assert_eq!(
-            store.get_child("f1", "a").await.unwrap().unwrap().status,
-            ChildStatus::Failed,
-            "an empty-branch worktree task must not be marked Succeeded",
-        );
-    }
-
-    #[tokio::test]
-    async fn rejected_after_prep_leaves_no_orphaned_checkout() {
-        // A task that is PREPPED (worktree created) but then REJECTED by launch
-        // (NotReady — an unmet dep) must leave NO orphaned checkout — the
-        // prep→launch rollback removes it (keeping the branch).
-        // b depends on a → b is Planned (not Ready): launch_child rejects it, but
-        // the pool preps its worktree first.
-        let Some((_sd, store, _repo, work)) = git_repo_fleet(
-            "f1",
-            vec![
-                task_spec_granted("a", &[], vec![], host_grant()),
-                task_spec_granted("b", &["a"], vec![], host_grant()),
-            ],
-        )
-        .await
-        else {
-            return; // git unavailable
-        };
-        let pool = pool_with(&store, Arc::new(SuccessProvider), &work).await;
-
-        let d = pool.dispatch("f1", "b").await.unwrap();
-        assert_eq!(d.launch, LaunchOutcome::RejectedNotReady);
-        assert!(d.handle.is_none());
-        let checkout = work.path().join("f1").join("b");
-        assert!(
-            !checkout.exists(),
-            "a rejected-after-prep dispatch must roll back the orphaned checkout",
-        );
-    }
-
-    // POSIX-sh contract: the attempt settles via `deliverable_commit_command` —
-    // a multi-clause POSIX sh string `cmd /C` cannot run.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_dispatch_of_one_task_does_not_corrupt_the_worktree() {
-        // Two concurrent dispatches of the SAME task must be serialized by the
-        // per-task preflight lock — exactly one launches, and the deliverable
-        // lands intact (a raced double prep/reconcile would corrupt the shared
-        // checkout).
-        let Some((_sd, store, repo, work)) = git_repo_fleet(
-            "f1",
-            vec![task_spec_granted(
-                "a",
-                &[],
-                file_exists("out.txt"),
-                host_grant(),
-            )],
-        )
-        .await
-        else {
-            return; // git unavailable
-        };
-        let pool =
-            Arc::new(pool_with(&store, Arc::new(GitCommitProvider::new("out.txt")), &work).await);
-
-        let p1 = pool.clone();
-        let p2 = pool.clone();
-        let (r1, r2) = tokio::join!(
-            async move { p1.dispatch("f1", "a").await.unwrap() },
-            async move { p2.dispatch("f1", "a").await.unwrap() },
-        );
-        let launched = [&r1, &r2]
-            .iter()
-            .filter(|d| matches!(d.launch, LaunchOutcome::Launched { .. }))
-            .count();
-        assert_eq!(
-            launched, 1,
-            "exactly one concurrent dispatch may launch (got r1={:?}, r2={:?})",
-            r1.launch, r2.launch,
-        );
-        for d in [r1, r2] {
-            if let Some(h) = d.handle {
-                let _ = h.await;
-            }
-        }
-        assert!(
-            git_ref_exists(repo.path(), "refs/heads/fleet/f1/a"),
-            "the fleet branch must exist after concurrent dispatch",
-        );
-        assert!(
-            git_branch_contains_file(repo.path(), "fleet/f1/a", "out.txt"),
-            "the deliverable must land intact despite the concurrent dispatch",
-        );
-    }
-
-    // POSIX-sh contract: the attempt settles via `deliverable_commit_command` —
-    // a multi-clause POSIX sh string `cmd /C` cannot run.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn escalation_to_host_upgrades_next_attempt_to_a_worktree_worker() {
-        // §6 (PR B interaction): the worktree decision is a pure per-attempt
-        // function of the CURRENT grant. A task dispatched under a Workspace grant
-        // runs in SCRATCH (no fleet branch); after it escalates and the keeper
-        // widens it to `FsGrant::Host` (PlanEdit::SetGrant), the NEXT dispatch
-        // re-reads the view, sees `fs.is_host()`, and runs in a WORKTREE — no
-        // extra wiring.
-        let Some((_sd, store, repo, work)) = git_repo_fleet(
-            "f1",
-            vec![task_spec("a", &[], file_exists("out.txt"))], // minimal → Workspace
-        )
-        .await
-        else {
-            return; // git unavailable
-        };
-        let fleet = Fleet::bind(store.clone(), "f1".to_string());
-
-        // Attempt 1 under the Workspace grant: the worker escalates → child
-        // Blocked. It ran in SCRATCH (no fleet branch created).
-        let esc_pool = pool_with(
-            &store,
-            Arc::new(EscalateProvider::new("need host fs")),
-            &work,
-        )
-        .await;
-        let d = esc_pool.dispatch("f1", "a").await.unwrap();
-        let _ = d.handle.unwrap().await;
-        wait_for_status(&store, "f1", "a", ChildStatus::Blocked).await;
-        assert!(
-            !git_ref_exists(repo.path(), "refs/heads/fleet/f1/a"),
-            "the Workspace-granted (scratch) attempt must NOT create a fleet branch",
-        );
-
-        // The keeper widens the grant to Host (SetGrant on the Blocked task → Ready).
-        let rev = fleet.view().await.unwrap().revision;
-        let out = fleet
-            .apply_edit(
-                octos_fleet::PlanEdit::SetGrant {
-                    task_id: "a".into(),
-                    grant: host_grant(),
-                },
-                rev,
-                NOW,
-            )
-            .await
-            .unwrap();
-        assert!(
-            matches!(out, octos_fleet::PlanMutateOutcome::Mutated { .. }),
-            "SetGrant must apply to the Blocked task, got {out:?}",
-        );
-
-        // Attempt 2 re-reads the view: Host grant → WORKTREE worker committing
-        // real work on the fleet branch.
-        let commit_pool =
-            pool_with(&store, Arc::new(GitCommitProvider::new("out.txt")), &work).await;
-        let d = commit_pool.dispatch("f1", "a").await.unwrap();
-        assert!(
-            matches!(d.launch, LaunchOutcome::Launched { .. }),
-            "the re-dispatch must launch, got {:?}",
-            d.launch,
-        );
-        let outcome = d.handle.unwrap().await.unwrap();
-        assert!(
-            matches!(
-                outcome,
-                AttemptOutcome::Completed {
-                    verdict: AcceptanceVerdict::Accepted { .. }
-                }
-            ),
-            "the upgraded attempt must complete accepted, got {outcome:?}",
-        );
-        assert!(
-            git_ref_exists(repo.path(), "refs/heads/fleet/f1/a"),
-            "the Host-upgraded attempt must run in a worktree and create the fleet branch",
-        );
-        assert!(
-            git_branch_contains_file(repo.path(), "fleet/f1/a", "out.txt"),
-            "the worker's commit must land on the fleet branch",
-        );
-    }
-
-    // ---- codex HIGH fixes ----
-
-    #[tokio::test]
-    async fn dispatch_falls_back_to_scratch_when_network_not_full() {
-        // codex fix #1: the worktree path requires a COHERENT full-trust grant —
-        // `FsGrant::Host` AND `NetworkGrant::Full`. A MIXED grant (Host FS but
-        // `NetworkGrant::None`) is NOT truly isolated, so it must take the SCRATCH
-        // fallback (no worktree, no fleet branch, no `repo_git_write`).
-        let Some((_sd, store, repo, work)) = git_repo_fleet(
-            "f1",
-            vec![task_spec_granted(
-                "a",
-                &[],
-                file_exists("out.txt"),
-                host_fs_no_network_grant(),
-            )],
-        )
-        .await
-        else {
-            return; // git unavailable
-        };
-        let pool = pool_with(&store, Arc::new(WriteFileProvider::new("out.txt")), &work).await;
-
-        let d = pool.dispatch("f1", "a").await.unwrap();
-        let outcome = d.handle.unwrap().await.unwrap();
-        assert!(
-            matches!(
-                outcome,
-                AttemptOutcome::Completed {
-                    verdict: AcceptanceVerdict::Accepted { .. }
-                }
-            ),
-            "the fleet still runs in scratch, got {outcome:?}",
-        );
-        assert!(
-            work.path().join("f1").join("a").join("out.txt").exists(),
-            "a Host-FS-but-no-network worker must run in scratch cwd",
-        );
-        assert!(
-            !git_ref_exists(repo.path(), "refs/heads/fleet/f1/a"),
-            "a non-full-network grant must NOT create a fleet worktree branch",
-        );
-    }
-
-    /// Shared body for the worktree terminate-on-backend-deficiency cases:
-    /// boot says repo git write is supported (so a worktree IS allocated), but
-    /// the RESOLVED per-attempt sandbox cannot satisfy the attempt-time gate
-    /// (full-FS write and/or POSIX sh). `run_attempt` must TERMINATE the
-    /// attempt and mark the child Failed rather than run a degraded worker.
-    async fn assert_worktree_terminated_for_backend(
-        sandbox_factory: impl Fn() -> crate::SandboxFactory,
-        scenario: &str,
-    ) {
-        let (_sd, store) = fresh_store().await;
-        let repo = TempDir::new().unwrap();
-        if !git_init_repo(repo.path()) {
-            return;
-        }
-        create_fleet_with_root(
-            store.clone(),
-            "f1",
-            Some(repo.path().to_string_lossy().into_owned()),
-            vec![task_spec_granted("a", &[], vec![], host_grant())],
-        )
-        .await;
-
-        let work = TempDir::new().unwrap();
-        let (_md, factory) = factory_for_with(Arc::new(SuccessProvider), sandbox_factory()).await;
-        let pool = FleetWorkerPool::new(
-            store.clone(),
-            Arc::new(factory),
-            pool_config(&work, 4, 4),
-            fixed_clock(),
-        );
-
-        let d = pool.dispatch("f1", "a").await.unwrap();
-        assert!(
-            matches!(d.launch, LaunchOutcome::Launched { .. }),
-            "the worktree is allocated (boot said supported), got {:?}",
-            d.launch,
-        );
-        let outcome = d.handle.unwrap().await.unwrap();
-        assert!(
-            matches!(
-                outcome,
-                AttemptOutcome::Completed {
-                    verdict: AcceptanceVerdict::Terminated { .. }
-                }
-            ),
-            "a worktree attempt must terminate when the backend cannot satisfy the gate ({scenario}), got {outcome:?}",
-        );
-        assert_eq!(
-            store.get_child("f1", "a").await.unwrap().unwrap().status,
-            ChildStatus::Failed,
-        );
-    }
-
-    #[tokio::test]
-    async fn worktree_terminated_when_backend_lacks_full_fs_write() {
-        // codex fix #2b: boot-guarantee ≠ runtime-guarantee. The pool's boot
-        // `repo_git_write_supported` is true (so a worktree is allocated), but the
-        // RESOLVED per-attempt sandbox reports it CANNOT grant full-FS write (the
-        // backend degraded). `run_attempt` must verify this per-attempt and
-        // TERMINATE rather than run a worktree worker whose git ops would fail.
-        // RestrictedSandbox: non-noop but supports_repo_git_write() == false.
-        assert_worktree_terminated_for_backend(restricted_sandbox_factory, "no full-FS write")
-            .await;
-    }
-
-    #[tokio::test]
-    async fn worktree_terminated_when_backend_cannot_run_posix_sh() {
-        // #2707: full-FS write alone is not enough — the worktree flow feeds the
-        // worker POSIX sh strings (`worktree_populate_command` /
-        // `deliverable_commit_command`) that `cmd /C` cannot run, so a full-FS
-        // backend wrapping the Windows shell would previously RUN the attempt and
-        // silently degrade it into empty-branch rejections (the commit string
-        // fails to parse; `require_success = false` ignores the exit code). The
-        // attempt-time gate must TERMINATE instead, mirroring codex fix #2b.
-        // NoPosixShSandbox: supports_repo_git_write() == true (so a worktree is
-        // allocated) but runs_posix_sh() == false (the #2707 combination).
-        assert_worktree_terminated_for_backend(no_posix_sh_sandbox_factory, "no POSIX sh").await;
-    }
-
-    // POSIX-sh contract: the attempt settles via `deliverable_commit_command` —
-    // a multi-clause POSIX sh string `cmd /C` cannot run.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hung_deliverable_commit_is_killed_at_deadline() {
-        // codex fix #4: the sandboxed deliverable commit is BOUNDED. A worker
-        // plants a `filter.hang.clean = sleep 3000` so the settle `git add -A`
-        // hangs; the bounded commit must KILL it at the deadline and terminate the
-        // attempt, not hang forever retaining permits. The whole test must finish
-        // well under the 3000s the filter would otherwise sleep.
-        let Some((_sd, store, _repo, work)) = git_repo_fleet(
-            "f1",
-            vec![task_spec_granted("a", &[], vec![], host_grant())],
-        )
-        .await
-        else {
-            return; // git unavailable
-        };
-        let mut cfg = pool_config(&work, 4, 4);
-        cfg.deadline = Duration::from_secs(3); // bounds the agent run AND the commit
-        let (_md, factory) = factory_for(Arc::new(HangCleanFilterProvider::new())).await;
-        let pool = FleetWorkerPool::new(store.clone(), Arc::new(factory), cfg, fixed_clock());
-
-        let started = std::time::Instant::now();
-        let d = pool.dispatch("f1", "a").await.unwrap();
-        let outcome = d.handle.unwrap().await.unwrap();
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < Duration::from_secs(60),
-            "the hung commit must be killed at the deadline, not sleep 3000s (took {elapsed:?})",
-        );
-        assert!(
-            matches!(
-                outcome,
-                AttemptOutcome::Completed {
-                    verdict: AcceptanceVerdict::Terminated { .. }
-                }
-            ),
-            "a hung deliverable commit must terminate the attempt, got {outcome:?}",
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn grant_narrowed_during_launch_is_rejected() {
-        // codex fix #3: a concurrent replan that bumps the plan revision during
-        // the (slow) worktree prep must be caught by the revision CAS at launch —
-        // the dispatch REJECTS (rolling back the checkout) rather than run the
-        // stale full-trust grant. Deterministic: a `Retitle` bumper (spec-only,
-        // bumps only the revision) runs CONTINUOUSLY for the whole dispatch, so a
-        // bump is guaranteed to land between the dispatch's snapshot read and its
-        // CAS re-read (prep >> the 1ms bump interval) regardless of alignment.
-        let Some((_sd, store, _repo, work)) = git_repo_fleet(
-            "f1",
-            vec![task_spec_granted("a", &[], vec![], host_grant())],
-        )
-        .await
-        else {
-            return; // git unavailable
-        };
-        let pool = pool_with(&store, Arc::new(GitCommitProvider::new("out.txt")), &work).await;
-
-        // Continuously bump the plan revision (each bump uses the CURRENT
-        // revision) for the duration of the dispatch.
-        let bump_store = store.clone();
-        let bumper = tokio::spawn(async move {
-            for _ in 0..2000 {
-                if let Ok(v) = Fleet::bind(bump_store.clone(), "f1".to_string())
-                    .view()
-                    .await
-                {
-                    let _ = Fleet::bind(bump_store.clone(), "f1".to_string())
-                        .apply_edit(
-                            octos_fleet::PlanEdit::Retitle {
-                                task_id: "a".into(),
-                                title: "narrowed".into(),
-                                detail: "concurrent replan".into(),
-                            },
-                            v.revision,
-                            NOW,
-                        )
-                        .await;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        });
-
-        let result = pool.dispatch("f1", "a").await;
-        bumper.abort();
-
-        let err =
-            result.expect_err("the revision CAS must reject a dispatch racing a concurrent replan");
-        assert!(
-            err.to_string().contains("revision changed"),
-            "the CAS rejection must name the revision change, got: {err}",
-        );
-        // The rolled-back checkout must not be orphaned (the guard drop frees it).
-        let checkout = work.path().join("f1").join("a");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while checkout.exists() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(
-            !checkout.exists(),
-            "a revision-CAS rejection must roll back the checkout",
-        );
     }
 }

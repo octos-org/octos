@@ -93,7 +93,10 @@ A connection that does not request it sees byte-identical replies.
     binding each folder between a writable working folder and it over itself,
     so a command cannot rename one to move a reserved folder out from under
     the next command. macOS denies reading and writing them, and writing the
-    folders between the working folder and them. Landlock, Docker and
+    folders between the working folder and them. Docker mounts only the
+    working folder, extra binds and the build-cache slot, so a reserved
+    folder outside every mount is absent from the container; one inside a
+    mount is covered with an empty `--tmpfs` (T-0681). Landlock and
     AppContainer cannot hide a folder inside one they grant, so there a
     command whose working folder (or a configured read path) holds one
     refuses to run. If a registered folder is missing when a command is
@@ -278,6 +281,13 @@ The file tools resolve every path through the scope:
   migrated. A rollback to an older binary cannot see chats stored under the
   server-level root, but those folders and records remain on disk and become
   visible again after upgrading.
+- "Existing" is decided by real pre-upgrade data, not by the profile record's
+  existence (T-0670): at startup a profile's legacy root counts only when it
+  holds content (an empty directory an older startup created, or no
+  directory, is not evidence). A profile without legacy data creates every
+  chat under the server-level root, including after a restart. A symlink or
+  non-directory entry at the legacy root counts as evidence so the root stays
+  reserved and reads of it fail closed.
 - Pre-release #3326 development instances that used `<server data root>/chats`
   as the server-level root are moved to `<server data root>/chat-workspaces` on
   startup. If that old path is also a startup profile's legacy chats root, it

@@ -1,7 +1,7 @@
 name: Publish Packages
 # Additive package publishers for the SERVER bundle. Wraps the per-triple
 # archives produced by release.yml (which this workflow does NOT modify) and
-# publishes a Homebrew formula + an npm wrapper.
+# publishes a Homebrew formula.
 #
 # The Homebrew formula now lives IN THIS REPO at Formula/octos.rb (this repo is
 # its own Homebrew tap — `brew tap octos-org/octos https://github.com/octos-org/octos`).
@@ -12,7 +12,6 @@ name: Publish Packages
 # Gated behind the repo variable PUBLISH_PACKAGES so it no-ops until the
 # maintainer opts in (avoids failing on missing tokens). To go live, set:
 #   - repo variable PUBLISH_PACKAGES = true
-#   - secret NPM_TOKEN           (npm automation token for @octos-org)
 #   - secret HOMEBREW_TAP_TOKEN  (bot/PAT token that can open formula PRs)
 # The Homebrew token is optional at the workflow boundary so manual diagnostics
 # still start, but it is required while the org forbids GITHUB_TOKEN-created PRs.
@@ -27,9 +26,6 @@ on:
     secrets:
       HOMEBREW_TAP_TOKEN:
         description: 'Bot/PAT token that can push branches and open formula PRs'
-        required: false
-      NPM_TOKEN:
-        description: 'npm automation token for @octos-org'
         required: false
   release:
     types: [published]
@@ -157,64 +153,4 @@ jobs:
             sleep 10
           done
           echo "::error::formula PR did not merge within 10 minutes"
-          exit 1
-
-  npm:
-    if: ${{ vars.PUBLISH_PACKAGES == 'true' }}
-    runs-on: ubuntu-latest
-    env:
-      TAG: ${{ inputs.tag || github.event.release.tag_name }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Set package version to the tag
-        working-directory: packaging/npm
-        run: |
-          set -euo pipefail
-          version="${TAG#v}"
-          npm version "$version" --no-git-tag-version --allow-same-version
-          echo "Publishing @octos-org/octos@${version}"
-
-      - name: Publish to npm
-        working-directory: packaging/npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "::error::NPM_TOKEN is not configured for this repository"
-            exit 1
-          fi
-          version="${TAG#v}"
-          # Prerelease versions (1.1.0-alpha.1, -rc.2, …) MUST NOT publish under
-          # the `latest` dist-tag, or `npm i -g @octos-org/octos` would install a
-          # prerelease. Derive the dist-tag from the prerelease label; stable →
-          # latest.
-          case "$version" in
-            *-*) dist_tag="${version#*-}"; dist_tag="${dist_tag%%.*}" ;;
-            *)   dist_tag="latest" ;;
-          esac
-          echo "npm publish @octos-org/octos@${version} --tag ${dist_tag}"
-          npm publish --access public --tag "$dist_tag"
-
-      - name: Verify npm publication
-        working-directory: packaging/npm
-        run: |
-          set -euo pipefail
-          version="${TAG#v}"
-          for attempt in $(seq 1 18); do
-            published=$(npm view "@octos-org/octos@${version}" version 2>/dev/null || true)
-            if [ "$published" = "$version" ]; then
-              echo "Verified @octos-org/octos@${version} on npm."
-              exit 0
-            fi
-            echo "attempt $attempt/18: waiting for npm registry visibility"
-            sleep 10
-          done
-          echo "::error::@octos-org/octos@${version} is not visible on npm"
           exit 1

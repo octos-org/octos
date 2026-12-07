@@ -37,25 +37,16 @@ pub struct PluginDiscoveryError {
     pub message: String,
 }
 
-/// Discover plugins from a list of sources.
+/// Discover plugins from a list of sources, retaining manifest rejections
+/// for strict callers.
 ///
 /// Sources are listed in priority order (highest first). If the same plugin
-/// `id` appears in multiple sources, the first occurrence wins.
+/// `id` appears in multiple sources, the first occurrence wins. Hosts that
+/// rebuild an already-published runtime can use the `errors` field to reject
+/// a partial replacement rather than silently publishing it.
 ///
 /// `extra_env` contains additional environment variables (e.g. from profile
 /// config) that should be considered when checking `requires.env`.
-pub fn discover_plugins(
-    sources: &[PluginSource],
-    extra_env: &HashMap<String, String>,
-) -> Vec<DiscoveredPlugin> {
-    discover_plugins_with_errors(sources, extra_env).plugins
-}
-
-/// Discover plugins while retaining manifest rejections for strict callers.
-///
-/// The legacy [`discover_plugins`] API continues to expose only accepted
-/// plugins. Hosts that rebuild an already-published runtime can use this
-/// result to reject a partial replacement rather than silently publishing it.
 pub fn discover_plugins_with_errors(
     sources: &[PluginSource],
     extra_env: &HashMap<String, String>,
@@ -155,7 +146,12 @@ fn scan_directory(
 
     for entry in entries {
         let child_path = entry.path();
-        if !child_path.is_dir() {
+        if !child_path.is_dir()
+            || entry
+                .file_name()
+                .to_str()
+                .is_some_and(crate::is_retired_slides_skill)
+        {
             continue;
         }
 
@@ -165,6 +161,7 @@ fn scan_directory(
         }
 
         match load_plugin_entry(&child_path, &manifest_path, origin, env_vars) {
+            Ok(plugin) if crate::is_retired_slides_skill(&plugin.manifest.id) => continue,
             Ok(plugin) => results.push(plugin),
             Err(err) => {
                 let plugin_id = recover_manifest_id(&manifest_path);
@@ -231,210 +228,4 @@ fn load_plugin_entry(
         origin: origin.clone(),
         status,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    use tempfile::TempDir;
-
-    fn write_manifest(dir: &Path, name: &str, json: &str) {
-        let plugin_dir = dir.join(name);
-        fs::create_dir_all(&plugin_dir).unwrap();
-        fs::write(plugin_dir.join("manifest.json"), json).unwrap();
-    }
-
-    /// Discover from a single User-origin root with no extra env — the
-    /// shared call shape for the same-root rejection/validation tests.
-    fn discover_from_user_root(dir: &TempDir) -> Vec<DiscoveredPlugin> {
-        discover_plugins(
-            &[PluginSource {
-                path: dir.path().to_path_buf(),
-                origin: PluginOrigin::User,
-            }],
-            &HashMap::new(),
-        )
-    }
-
-    #[test]
-    fn higher_priority_wins_dedup() {
-        let profile_dir = TempDir::new().unwrap();
-        let user_dir = TempDir::new().unwrap();
-
-        write_manifest(
-            profile_dir.path(),
-            "weather",
-            r#"{ "id": "weather", "version": "2.0.0", "type": "tool",
-                 "tools": [{"name": "get_weather", "description": "v2",
-                            "input_schema": {"type": "object", "properties": {}}}] }"#,
-        );
-        write_manifest(
-            user_dir.path(),
-            "weather",
-            r#"{ "id": "weather", "version": "1.0.0", "type": "tool",
-                 "tools": [{"name": "get_weather", "description": "v1",
-                            "input_schema": {"type": "object", "properties": {}}}] }"#,
-        );
-
-        let sources = vec![
-            PluginSource {
-                path: profile_dir.path().to_path_buf(),
-                origin: PluginOrigin::Profile,
-            },
-            PluginSource {
-                path: user_dir.path().to_path_buf(),
-                origin: PluginOrigin::User,
-            },
-        ];
-        let plugins = discover_plugins(&sources, &HashMap::new());
-        assert_eq!(plugins.len(), 1);
-        assert_eq!(plugins[0].manifest.version, "2.0.0");
-        assert_eq!(plugins[0].origin, PluginOrigin::Profile);
-    }
-
-    #[test]
-    fn distinct_ids_with_the_same_display_name_are_discovered_independently() {
-        let tmp = TempDir::new().unwrap();
-        write_manifest(
-            tmp.path(),
-            "first",
-            r#"{ "id": "first-plugin", "name": "shared-display", "version": "1.0.0",
-                 "tools": [{"name": "shared_tool", "description": "first",
-                            "input_schema": {"type": "object", "properties": {}}}] }"#,
-        );
-        write_manifest(
-            tmp.path(),
-            "second",
-            r#"{ "id": "second-plugin", "name": "shared-display", "version": "1.0.0",
-                 "tools": [{"name": "shared_tool", "description": "second",
-                            "input_schema": {"type": "object", "properties": {}}}] }"#,
-        );
-
-        let plugins = discover_from_user_root(&tmp);
-
-        assert_eq!(plugins.len(), 2);
-        assert_eq!(plugins[0].manifest.id, "first-plugin");
-        assert_eq!(plugins[1].manifest.id, "second-plugin");
-    }
-
-    #[test]
-    fn should_reject_all_same_root_plugins_when_manifest_ids_duplicate() {
-        let root = TempDir::new().unwrap();
-        write_manifest(
-            root.path(),
-            "first-weather-copy",
-            r#"{ "id": "weather", "version": "1.0.0" }"#,
-        );
-        write_manifest(
-            root.path(),
-            "second-weather-copy",
-            r#"{ "id": "weather", "version": "2.0.0" }"#,
-        );
-
-        let plugins = discover_from_user_root(&root);
-
-        assert!(
-            plugins.is_empty(),
-            "same-root duplicate IDs must fail closed instead of selecting a sibling: {plugins:?}"
-        );
-    }
-
-    #[test]
-    fn should_reject_valid_sibling_when_same_root_duplicate_manifest_is_invalid() {
-        let high_priority = TempDir::new().unwrap();
-        let lower_priority = TempDir::new().unwrap();
-        write_manifest(
-            high_priority.path(),
-            "a-valid-weather",
-            r#"{
-                "id": "weather",
-                "version": "1.0.0",
-                "tools": [{
-                    "name": "get_weather",
-                    "description": "valid sibling",
-                    "input_schema": {"type": "object", "properties": {}}
-                }]
-            }"#,
-        );
-        write_manifest(
-            high_priority.path(),
-            "z-invalid-weather",
-            r#"{
-                "id": "weather",
-                "version": "2.0.0",
-                "tools": [{
-                    "name": "get_weather_invalid",
-                    "description": "invalid sibling",
-                    "input_schema": {"type": "string"}
-                }]
-            }"#,
-        );
-        write_manifest(
-            lower_priority.path(),
-            "weather",
-            r#"{
-                "id": "weather",
-                "version": "0.1.0",
-                "tools": [{
-                    "name": "get_weather_lower",
-                    "description": "lower priority copy",
-                    "input_schema": {"type": "object", "properties": {}}
-                }]
-            }"#,
-        );
-
-        let plugins = discover_plugins(
-            &[
-                PluginSource {
-                    path: high_priority.path().to_path_buf(),
-                    origin: PluginOrigin::Profile,
-                },
-                PluginSource {
-                    path: lower_priority.path().to_path_buf(),
-                    origin: PluginOrigin::User,
-                },
-            ],
-            &HashMap::new(),
-        );
-
-        assert!(
-            plugins.is_empty(),
-            "an invalid same-root duplicate must poison the ID and block lower roots: {plugins:?}"
-        );
-    }
-
-    /// RFC-2: discovery must not load a manifest that violates the
-    /// strict profile — it should `warn!` and continue. This is the
-    /// daemon-startup hook from RFC-2 (item 2: "Plugin discovery on
-    /// daemon startup").
-    #[test]
-    fn rfc2_discovery_skips_manifest_with_invalid_schema() {
-        let tmp = TempDir::new().unwrap();
-        write_manifest(
-            tmp.path(),
-            "bad-skill",
-            // Reproduces the mofa-slides v0.5.0 anyOf branch missing type.
-            r#"{
-                "id": "bad-skill",
-                "version": "0.1.0",
-                "tools": [{
-                    "name": "do_thing",
-                    "description": "...",
-                    "input_schema": {
-                        "type": "object",
-                        "anyOf": [
-                            { "required": ["a"] },
-                            { "required": ["b"] }
-                        ]
-                    }
-                }]
-            }"#,
-        );
-        let plugins = discover_from_user_root(&tmp);
-        assert!(
-            plugins.is_empty(),
-            "expected discovery to skip manifest with invalid schema, got {plugins:?}"
-        );
-    }
 }

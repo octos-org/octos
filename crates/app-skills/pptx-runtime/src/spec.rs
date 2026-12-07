@@ -62,6 +62,8 @@ pub struct Page {
     pub regions: BTreeMap<String, Value>,
     pub texts: Vec<Text>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bullet_lists: Vec<crate::bullet_list::BulletList>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub typography_groups: Vec<crate::typography::Group>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artwork_symbols: Vec<crate::authoring::ArtworkSymbol>,
@@ -107,6 +109,8 @@ pub struct Text {
     pub rotation: f64,
     #[serde(default)]
     pub format: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullet: Option<crate::bullet_list::BulletFormat>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -239,7 +243,16 @@ impl Spec {
             }
             let mut ids = BTreeSet::new();
             let mut seen: BTreeMap<&String, Vec<([usize; 2], bool)>> = BTreeMap::new();
+            let mut covered_rows = BTreeSet::new();
             for t in &p.texts {
+                if let Some(bullet) = &t.bullet {
+                    for row in bullet.rows(t) {
+                        ensure!(
+                            !row.trim().is_empty() && covered_rows.insert(row),
+                            "empty or repeated source line {row}"
+                        );
+                    }
+                }
                 ensure!(
                     !t.id.is_empty() && ids.insert(&t.id),
                     "duplicate/empty text id in {}",
@@ -281,7 +294,23 @@ impl Spec {
                             .ok_or_else(|| anyhow::anyhow!("missing region {owner}"))?,
                     )?;
                 }
-                self.style(t)?;
+                let style = self.style(t)?;
+                if let Some(bullet) = &t.bullet {
+                    ensure!(
+                        !bullet.marker.is_control()
+                            && !bullet.marker.is_whitespace()
+                            && bullet.hanging_px.is_finite()
+                            && bullet.hanging_px > 0.
+                            && bullet.hanging_px + style.margins_px[0] + style.margins_px[2]
+                                < t.bounds[2]
+                            && style.wrap
+                            && style.align == "left"
+                            && style.anchor == "top"
+                            && !t.text.contains(['\r', '\n']),
+                        "bullet {} needs one paragraph, top-left alignment, wrap and usable body width",
+                        t.id
+                    );
+                }
             }
             for symbol in &p.artwork_symbols {
                 ensure!(ids.insert(&symbol.id), "duplicate native/artwork object id");
@@ -362,6 +391,11 @@ pub(crate) fn asset(ctx: &Context, v: &mut Value, base: &Path) -> Result<()> {
         .as_str()
         .or_else(|| v.get("path").and_then(Value::as_str))
         .ok_or_else(|| anyhow::anyhow!("asset needs a path"))?;
+    let base = match v.get("path_base") {
+        None => base,
+        Some(scope) if scope == "workspace" => ctx.root.as_path(),
+        _ => anyhow::bail!("unknown asset path_base"),
+    };
     let path = ctx.path(base.join(p))?;
     let b = ctx.binding(&path).with_context(|| format!(
         "asset reference {p:?}, resolved from {}; relative asset paths use the containing spec/page directory, not the workspace root", base.display()))?;
@@ -465,6 +499,25 @@ fn load_with_asset_scope(
         }
     }
     let mut spec: Spec = serde_json::from_value(v)?;
+    for p in &mut spec.pages {
+        for list in std::mem::take(&mut p.bullet_lists) {
+            crate::bullet_list::expand(p, list)?;
+        }
+        for text in &mut p.texts {
+            if let Some(bullet) = &mut text.bullet {
+                ensure!(
+                    bullet.list_row_ids.is_empty() || text.source_line_ids.is_empty(),
+                    "conflicting list and registered source rows on {}",
+                    text.id
+                );
+                if p.source_ocr.is_some() && !bullet.list_row_ids.is_empty() {
+                    text.source_line_ids = std::mem::take(&mut bullet.list_row_ids);
+                } else if p.source_ocr.is_none() && !text.source_line_ids.is_empty() {
+                    bullet.list_row_ids = std::mem::take(&mut text.source_line_ids);
+                }
+            }
+        }
+    }
     spec.validate()?;
     if let Some(id) = page {
         spec.pages.retain(|p| p.id == id);

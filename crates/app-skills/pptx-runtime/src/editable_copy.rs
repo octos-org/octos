@@ -66,6 +66,11 @@ pub(crate) fn draft(ctx: &Context, pages: &[spec::Page], doc: &Presentation) -> 
         return Ok(Copy::new());
     }
     if let Some(copy) = declared(row)? {
+        crate::repair_export::check_artwork_owned(
+            &crate::source_copy_review::artwork_owned(ctx, row)?,
+            doc,
+            page,
+        )?;
         return missing(&copy, doc, page);
     }
     let Some(bound) = measurements(row)? else {
@@ -144,7 +149,8 @@ pub(crate) fn check(ctx: &Context, row: &Value, artifact: &Value, resolved: &Val
             }
         }
     };
-    if copy.is_empty() {
+    let owned = crate::source_copy_review::artwork_owned(ctx, row)?;
+    if copy.is_empty() && owned.is_empty() {
         return Ok(());
     }
     let path = ctx.path(crate::string(artifact, "path")?)?;
@@ -154,10 +160,9 @@ pub(crate) fn check(ctx: &Context, row: &Value, artifact: &Value, resolved: &Val
         "editable candidate changed"
     );
     let page: spec::Page = serde_json::from_value(resolved.clone())?;
-    require_complete(
-        &page.id,
-        &missing(&copy, &deck::open_bytes(&path, &bytes)?, &page)?,
-    )
+    let doc = deck::open_bytes(&path, &bytes)?;
+    crate::repair_export::check_artwork_owned(&owned, &doc, &page)?;
+    require_complete(&page.id, &missing(&copy, &doc, &page)?)
 }
 
 fn collect(shapes: &[Shape], blocks: &mut Vec<(String, String)>) {
@@ -228,7 +233,9 @@ fn blocks(doc: &Presentation, page: &spec::Page) -> Result<Vec<String>> {
         let mut end = 0;
         let mut indexes = Vec::new();
         for t in parts {
-            let [start, next] = t.copy_range.unwrap();
+            let [start, next] = t
+                .copy_range
+                .expect("fragments only hold texts with a copy range");
             if start != end || next <= start || next > chars.len() {
                 break;
             }

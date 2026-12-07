@@ -92,7 +92,9 @@ pub(crate) fn validate(
                     )?;
                     native_reports = Some((original, measured));
                 }
-                let (original, measured) = native_reports.as_ref().unwrap();
+                let (original, measured) = native_reports
+                    .as_ref()
+                    .expect("native reports were measured above");
                 ensure!(
                     native_failure(original, candidate, id)
                         && native_failure(measured, candidate, id),
@@ -104,7 +106,7 @@ pub(crate) fn validate(
                 if dimensions.is_none() {
                     dimensions = Some(image::image_dimensions(ctx.verify(&candidate["render"])?)?);
                 }
-                let (w, h) = dimensions.unwrap();
+                let (w, h) = dimensions.expect("render dimensions were read above");
                 let rect = f["box"]
                     .as_array()
                     .context("visible finding needs box [x,y,width,height] in rendered pixels")?;
@@ -365,12 +367,38 @@ pub(crate) fn decide(ctx: &Context, request: &Value) -> Result<Value> {
         &decision,
     )?;
     let path = receipt_path(&binding)?;
-    if ctx.path(&path)?.try_exists()? {
+    let exists = ctx.path(&path)?.try_exists()?;
+    if exists {
         ensure!(
             ctx.json(&path)? == decision,
             "decision already recorded; refer the current verdict back to its reviewer"
         );
-    } else {
+    }
+    if ctx.workflow_receipts_dir.is_some() {
+        let digest = if exists {
+            crate::fs::sha_file(&ctx.path(&path)?)?
+        } else {
+            crate::fs::digest(&serde_json::to_vec_pretty(&decision)?)
+        };
+        let stage = if decision["decision"] == "confirm" {
+            "repair"
+        } else {
+            "review"
+        };
+        let event = transition(
+            row,
+            &review,
+            &binding,
+            stage,
+            Some(json!({"path":path,"sha256":digest})),
+        )?;
+        ctx.prepare_workflow_receipt(
+            "page_repair_decide",
+            &digest,
+            &json!({"repair_event":event}),
+        )?;
+    }
+    if !exists {
         ctx.write_json(&path, &decision)?;
     }
     let event = followup(ctx, &plan, row, &review, &binding)?

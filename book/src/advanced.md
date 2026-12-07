@@ -21,12 +21,6 @@ Tools can be configured at runtime using the `/config` slash command. Settings p
 
 | Tool | Setting | Type | Default | Description |
 |------|---------|------|---------|-------------|
-| `news_digest` | `language` | `"zh"` / `"en"` | `"zh"` | Output language for news digests |
-| `news_digest` | `hn_top_stories` | 5-100 | 30 | Hacker News stories to fetch |
-| `news_digest` | `max_rss_items` | 5-100 | 30 | Items per RSS feed |
-| `news_digest` | `max_deep_fetch_total` | 1-50 | 20 | Total articles to deep-fetch |
-| `news_digest` | `max_source_chars` | 1000-50000 | 12000 | Per-source HTML char limit |
-| `news_digest` | `max_article_chars` | 1000-50000 | 8000 | Per-article content limit |
 | `deep_crawl` | `page_settle_ms` | 500-10000 | 3000 | JS render wait time (ms) |
 | `deep_crawl` | `max_output_chars` | 10000-200000 | 50000 | Output truncation limit |
 | `web_search` | `count` | 1-10 | 5 | Default number of search results |
@@ -41,7 +35,6 @@ Tools can be configured at runtime using the `/config` slash command. Settings p
 /config                              # Show all tool settings
 /config web_search                   # Show web_search settings
 /config set web_search.count 10      # Set default result count to 10
-/config set news_digest.language en  # Switch news digests to English
 /config reset web_search.count       # Reset to default
 ```
 
@@ -488,7 +481,6 @@ Long responses are automatically split into channel-safe chunks before sending:
 |---------|-----------------------|
 | Telegram | 4000 |
 | Discord | 1900 |
-| Slack | 3900 |
 
 Split preference: paragraph boundary > newline > sentence end > space > hard cut. Messages exceeding 50 chunks are truncated with a marker.
 
@@ -522,6 +514,10 @@ What this means in practice:
 - **`octos mcp-serve`** wires no goal state at all. Goal tools are not registered and no goal notifications are emitted.
 - The **autonomous continuation loop** — the part that re-fires turns on its own until the goal's policy stops it — is `serve`-only. In the other modes a goal is a durable objective and budget, not a self-driving loop.
 
+#### Operator transitions
+
+`octos goal reopen` (admits `blocked`/`paused`/`budget_limited` → `active`) and `octos goal archive` (any status → `archived`, terminal and irreversible) drive `session/goal/operator_transition` over the local control socket of a running `octos serve`. The CLI's exit code reports the **commit** outcome: a pre-commit refusal (invalid transition, unknown goal) exits non-zero; a committed transition exits zero. After committing, serve reads back the live state, the supervisor store and the goal ledger; when that three-way reconciliation disagrees (for example the ledger file is missing), the command still exits zero and reports the committed status on stdout, plus a `warning: transition committed but three-way reconciliation failed: …` line on stderr — scripts can rely on the exit code for the commit and grep stderr for the degraded state.
+
 ### Loops
 
 A **loop** is a recurring agent run, in one of three modes: **fixed-interval** (fire every N seconds), **self-paced** (the model sets its own next cadence by emitting a `<<loop-next-in: …>>` hint; default 15 minutes when it doesn't), or **maintenance** (runs an upkeep prompt resolved fresh on each fire — a `loop.md` override file if one is found, otherwise a built-in default). A loop keeps firing until paused, deleted, the 10,000-fire cap — **or its 7-day expiry**: every loop is stamped with `expires_at_ms = now + 7 days` and the due-scan skips it once expired, even below the fire cap.
@@ -536,6 +532,8 @@ A **loop** is a recurring agent run, in one of three modes: **fixed-interval** (
 ### Task & turn control
 
 - **Background tasks** (spawned work, deep-search, pipelines) can be listed and cancelled: `task/list`, `task/cancel`, with output/artifacts via `task/output/read` and `task/artifact/list`. Cancel is also reachable over REST at `POST /api/tasks/{id}/cancel`. `task/restart_from_node` is **accepted but not yet functional for re-execution** — the relaunch callback isn't wired into the production runtime, so it registers a successor task without re-running the work.
+
+**Delivered files (Outputs)**: files handed back by `send_file` or background `files_to_send` results appear in the client's Outputs for preview and download, served profile-scoped via `/api/files`; copies survive reconnects until per-profile retention evicts them (50 GiB default bytes cap; entry count unlimited unless configured). See the [user guide](https://github.com/octos-org/octos/blob/main/docs/user-guide.md#1110b-delivered-files-outputs-preview-download-and-recovery) for the full flow.
 - **A running turn** can be interrupted mid-flight with `turn/interrupt` (the in-flight LLM call and tools are aborted). Any messages already committed to the session survive (recoverable via replay/hydration); only the uncommitted streaming remainder of the interrupted turn is lost. `turn/start` and `turn/interrupt` are **not** capability-gated — they're always available. The separate **sub-agent** controls (`agent/list`, `agent/status/read`, `agent/interrupt`, `agent/close`) and task artifacts (`task/artifact/list|read`) require `coding.autonomy.v1` + `coding.agent_control.v1`.
 
 ### Capability negotiation

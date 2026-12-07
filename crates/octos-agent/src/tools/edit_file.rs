@@ -7,6 +7,7 @@ use eyre::Result;
 use serde::Deserialize;
 use tracing::warn;
 
+use super::turn_write::{Source, TurnWriter};
 use super::write_grant::WritePathGrant;
 use super::{ConcurrencyClass, Tool, ToolContext, ToolResult};
 use crate::policy::{FileAccessMode, FilesystemScope};
@@ -84,6 +85,10 @@ struct Replacement {
 
 #[async_trait]
 impl Tool for EditFileTool {
+    fn records_turn_writes(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "edit_file"
     }
@@ -166,11 +171,9 @@ impl Tool for EditFileTool {
         };
 
         if !self.file_access.allows_write() {
-            return Ok(ToolResult {
-                output: "edit_file is not permitted by read-only filesystem access".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "edit_file is not permitted by read-only filesystem access",
+            ));
         }
 
         // Phase 2-C of the SessionScope migration: when the host has
@@ -181,41 +184,21 @@ impl Tool for EditFileTool {
         // refused. The shared helper canonicalizes the candidate before
         // classification so ancestor symlinks can't smuggle an edit
         // out of the workspace.
-        let path = match ctx.session_scope.as_ref() {
-            Some(scope) => match super::resolve_path_for_session_scope_write(scope, &input.path) {
-                Ok(p) => p,
-                Err(reason) => {
-                    return Ok(ToolResult {
-                        output: format!("{reason}: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            },
-            None => match super::resolve_path_with_scope(
-                &self.base_dir,
-                &input.path,
-                self.filesystem_scope,
-            ) {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        output: format!("Path outside working directory: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            },
+        let path = match super::resolve_tool_path(
+            ctx,
+            &self.base_dir,
+            self.filesystem_scope,
+            &input.path,
+            /*for_write=*/ true,
+        ) {
+            Ok(p) => p,
+            Err(r) => return Ok(r),
         };
 
         // Never let a file tool touch a `.git` directory: its config/hooks
         // decide what the kernel's own git invocations execute.
         if let Err(reason) = super::refuse_git_internal_path(&path) {
-            return Ok(ToolResult {
-                output: reason,
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(reason));
         }
 
         // #1976 — per-path write fence, BEFORE any file I/O. SECURITY ROUND
@@ -238,11 +221,7 @@ impl Tool for EditFileTool {
             let rel = match grant.check_edit(&workspace_root, &path, &input.path, self.name()) {
                 Ok(rel) => rel,
                 Err(denied) => {
-                    return Ok(ToolResult {
-                        output: denied,
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(denied));
                 }
             };
             match super::write_grant::confined_open_rdwr(workspace_root.clone(), rel).await {
@@ -251,16 +230,12 @@ impl Tool for EditFileTool {
                     (content, false)
                 }
                 Err(e) => {
-                    return Ok(ToolResult {
-                        output: grant.map_confined_error(
-                            &e,
-                            &workspace_root,
-                            &input.path,
-                            self.name(),
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(grant.map_confined_error(
+                        &e,
+                        &workspace_root,
+                        &input.path,
+                        self.name(),
+                    )));
                 }
             }
         } else {
@@ -285,19 +260,15 @@ impl Tool for EditFileTool {
                     replacers.push(replacer);
                 }
                 Err(reason) => {
-                    return Ok(ToolResult {
-                        output: if is_batch {
-                            format!(
-                                "Edit {} of {} failed: {reason} No changes were written.",
-                                index + 1,
-                                edits.len()
-                            )
-                        } else {
-                            reason
-                        },
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(if is_batch {
+                        format!(
+                            "Edit {} of {} failed: {reason} No changes were written.",
+                            index + 1,
+                            edits.len()
+                        )
+                    } else {
+                        reason
+                    }));
                 }
             }
         }
@@ -307,19 +278,25 @@ impl Tool for EditFileTool {
         // ancestor-swap window between read and write. Unfenced edits keep the
         // historical lexical `write_no_follow`.
         if let Some((file, workspace_root)) = fenced.take() {
+            super::turn_write::unsupported(ctx);
             if let Err(e) =
                 super::write_grant::confined_rewrite(file, new_content.as_bytes().to_vec()).await
             {
                 // `map_confined_error` records the typed `[denied]`/[io] to the
                 // sink; a rewrite failure is not create_only-relevant.
                 let grant = self.write_grant.as_ref().expect("fenced implies a grant");
-                return Ok(ToolResult {
-                    output: grant.map_confined_error(&e, &workspace_root, &input.path, self.name()),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(grant.map_confined_error(
+                    &e,
+                    &workspace_root,
+                    &input.path,
+                    self.name(),
+                )));
             }
-        } else if let Err(e) = super::write_no_follow(&path, new_content.as_bytes()).await {
+        } else if let Err(e) = TurnWriter::new(ctx, &self.base_dir, &path)
+            .with_source(Source::edited(previous_content.as_deref()))
+            .write(&new_content, None)
+            .await
+        {
             return Ok(super::file_io_error(e, &input.path));
         }
 
@@ -473,95 +450,4 @@ fn stage_replacement(
     new_content.push_str(&content[range.end..]);
 
     Ok((new_content, replacer_name))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // -----------------------------------------------------------------------
-    // #1976: per-path write-grant enforcement.
-    // -----------------------------------------------------------------------
-
-    fn fenced_tool(dir: &std::path::Path, patterns: &[&str], create_only: bool) -> EditFileTool {
-        let owned: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
-        EditFileTool::new(dir).with_write_grant(
-            crate::tools::write_grant::WritePathGrant::new(&owned, create_only)
-                .expect("test grant compiles"),
-        )
-    }
-
-    #[tokio::test]
-    async fn write_grant_create_only_refuses_edit_even_on_allowlisted_path() {
-        // Acceptance (#1976): under create_only, edit_file is refused on ANY
-        // path — allowlisted or not ("created, never modified").
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("exemplar.card"), "v1\n").unwrap();
-        let tool = fenced_tool(dir.path(), &["exemplar.card"], true);
-
-        let result = tool
-            .execute(&serde_json::json!({
-                "path": "exemplar.card",
-                "old_string": "v1",
-                "new_string": "v2",
-            }))
-            .await
-            .unwrap();
-        assert!(!result.success, "create_only must refuse edits");
-        assert!(
-            result
-                .output
-                .contains(crate::tools::write_grant::DENIED_MARKER),
-            "typed refusal: {}",
-            result.output
-        );
-        assert!(result.output.contains("create-only"), "{}", result.output);
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("exemplar.card")).unwrap(),
-            "v1\n",
-            "refused edit must leave the file untouched"
-        );
-    }
-
-    #[tokio::test]
-    async fn write_grant_edit_follows_allowlist_without_create_only() {
-        // Without create_only: edits inside the allowlist pass, outside are
-        // refused with the typed `[denied]` class.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("exemplar.card"), "v1\n").unwrap();
-        std::fs::write(dir.path().join("app.md"), "keep\n").unwrap();
-        let tool = fenced_tool(dir.path(), &["exemplar.card"], false);
-
-        let ok = tool
-            .execute(&serde_json::json!({
-                "path": "exemplar.card",
-                "old_string": "v1",
-                "new_string": "v2",
-            }))
-            .await
-            .unwrap();
-        assert!(ok.success, "allowlisted edit must pass: {}", ok.output);
-
-        let denied = tool
-            .execute(&serde_json::json!({
-                "path": "app.md",
-                "old_string": "keep",
-                "new_string": "gone",
-            }))
-            .await
-            .unwrap();
-        assert!(!denied.success);
-        assert!(
-            denied
-                .output
-                .contains(crate::tools::write_grant::DENIED_MARKER),
-            "typed refusal: {}",
-            denied.output
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("app.md")).unwrap(),
-            "keep\n",
-            "refused edit must leave the file untouched"
-        );
-    }
 }

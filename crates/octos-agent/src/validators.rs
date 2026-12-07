@@ -41,7 +41,7 @@ use crate::workspace_policy::{
 };
 
 /// Current schema version for [`ValidatorOutcome`] persistence.
-pub const VALIDATOR_RESULT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const VALIDATOR_RESULT_SCHEMA_VERSION: u32 = 1;
 
 const EVIDENCE_SUBDIR: &str = ".octos/validator-evidence";
 const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
@@ -50,8 +50,6 @@ const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 30_000;
 /// stalling the whole contract gate.
 const DEFAULT_HTTP_PROBE_TIMEOUT_MS: u64 = 5_000;
 const MAX_EVIDENCE_BYTES: usize = 512 * 1024;
-#[cfg(unix)]
-const KILL_GRACE_PERIOD: Duration = Duration::from_millis(300);
 
 /// Default ominix-api URL when the `OMINIX_API_URL` env override is absent.
 const DEFAULT_OMINIX_API_URL: &str = "http://127.0.0.1:8081";
@@ -66,30 +64,9 @@ fn default_required_tier() -> String {
     String::new()
 }
 
-/// Test-only override for the ominix-api base URL.
-///
-/// Production reads the URL from the `OMINIX_API_URL` env var (or falls
-/// back to [`DEFAULT_OMINIX_API_URL`]). Tests cannot safely mutate env vars
-/// in 2024 edition under `deny(unsafe_code)`, so they install the address
-/// of an in-test HTTP server here instead.
-#[cfg(test)]
-static TEST_OMINIX_URL_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
-    std::sync::OnceLock::new();
-
-#[cfg(test)]
-fn test_ominix_url_override() -> &'static std::sync::Mutex<Option<String>> {
-    TEST_OMINIX_URL_OVERRIDE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
+/// The ominix-api base URL: the `OMINIX_API_URL` env var, falling back to
+/// [`DEFAULT_OMINIX_API_URL`].
 fn ominix_api_base_url() -> String {
-    #[cfg(test)]
-    {
-        if let Ok(guard) = test_ominix_url_override().lock() {
-            if let Some(ref url) = *guard {
-                return url.clone();
-            }
-        }
-    }
     std::env::var("OMINIX_API_URL").unwrap_or_else(|_| DEFAULT_OMINIX_API_URL.to_string())
 }
 
@@ -203,28 +180,6 @@ impl ValidatorInvocation {
             spawn_only_files: Vec::new(),
         }
     }
-
-    /// Attach spawn task input args for `${args.<key>}` template
-    /// interpolation by domain validators.
-    pub fn with_input_args(mut self, args: serde_json::Value) -> Self {
-        self.input_args = Some(args);
-        self
-    }
-
-    /// Attach spawn task tool output (the `named_outputs` map) for
-    /// `${output.<key>}` template interpolation by domain validators.
-    pub fn with_tool_output(mut self, output: serde_json::Value) -> Self {
-        self.tool_output = Some(output);
-        self
-    }
-
-    /// Attach the plugin-reported `files_to_send` list so file-list-driven
-    /// validators with `source = "spawn_only_files"` (issue octos #1034)
-    /// can consume the authoritative path set the spawn_only tool emitted.
-    pub fn with_spawn_only_files(mut self, files: Vec<PathBuf>) -> Self {
-        self.spawn_only_files = files;
-        self
-    }
 }
 
 /// Typed durable outcome of a single validator run.
@@ -271,13 +226,6 @@ impl ValidatorOutcome {
         matches!(self.status, ValidatorStatus::Pass)
     }
 
-    /// True iff this outcome's gate strength is the soft tier (added in
-    /// Wave-3a so partial-artifact contracts can warn-and-continue without
-    /// demoting the spawn task).
-    pub fn is_soft_warning(&self) -> bool {
-        self.required_tier == "soft" && !matches!(self.status, ValidatorStatus::Pass)
-    }
-
     /// Backfill `required_tier` on records emitted before Wave-3a.
     ///
     /// Pre-Wave-3a ledger rows have no `required_tier` field, so
@@ -311,10 +259,6 @@ impl ValidatorLedger {
         Ok(Self {
             path: Arc::new(path),
         })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// Append a single outcome record to the ledger.
@@ -364,7 +308,7 @@ impl ValidatorLedger {
 /// so test harnesses and short-lived call sites can provide a lightweight
 /// implementation without cloning the registry.
 #[async_trait::async_trait]
-pub trait ValidatorToolDispatcher: Send + Sync {
+pub(crate) trait ValidatorToolDispatcher: Send + Sync {
     async fn dispatch(&self, tool: &str, args: &serde_json::Value) -> Result<ToolResult>;
 }
 
@@ -379,7 +323,7 @@ impl ValidatorToolDispatcher for ToolRegistry {
 ///
 /// Suitable for short-lived call sites that only hold a `&ToolRegistry`
 /// reference but need a `ValidatorRunner` without cloning the full registry.
-pub struct MapToolDispatcher {
+pub(crate) struct MapToolDispatcher {
     tools: std::collections::HashMap<String, std::sync::Arc<dyn crate::tools::Tool>>,
 }
 
@@ -398,7 +342,7 @@ impl MapToolDispatcher {
         self.tools.insert(name.into(), tool);
     }
 
-    pub fn from_registry(registry: &ToolRegistry) -> Self {
+    pub(crate) fn from_registry(registry: &ToolRegistry) -> Self {
         let mut me = Self::new();
         for name in registry.tool_names() {
             // #1607 (P2): only snapshot tools the active provider policy would
@@ -469,7 +413,7 @@ impl ValidatorRunner {
     }
 
     /// Create a runner that dispatches tool validators through `dispatcher`.
-    pub fn with_dispatcher(
+    pub(crate) fn with_dispatcher(
         dispatcher: Arc<dyn ValidatorToolDispatcher>,
         workspace_root: impl Into<PathBuf>,
     ) -> Self {
@@ -481,12 +425,6 @@ impl ValidatorRunner {
             ledger: None,
             sandbox: None,
         }
-    }
-
-    /// Override the directory where evidence files are written.
-    pub fn with_evidence_root(mut self, path: impl Into<PathBuf>) -> Self {
-        self.evidence_root = path.into();
-        self
     }
 
     /// Run **command** validators under `sandbox` (wraps each via
@@ -523,7 +461,7 @@ impl ValidatorRunner {
     /// validator child. Intended for tests that prove
     /// [`BLOCKED_ENV_VARS`] sanitization strips vars even if they were set
     /// explicitly on the `Command`. Not wired into production code paths.
-    pub async fn run_all_with_seeded_env(
+    pub(crate) async fn run_all_with_seeded_env(
         &self,
         invocation: &ValidatorInvocation,
         validators: &[Validator],
@@ -2034,35 +1972,49 @@ fn input_arg(input_args: Option<&serde_json::Value>, key: &str) -> Option<String
     }
 }
 
+/// Maximum response body size read by [`probe_http`] (256 KiB).
+const MAX_HTTP_PROBE_BODY_BYTES: usize = 256 * 1024;
+
 /// Perform an HTTP GET probe and assert the response shape.
+///
+/// Validates the URL through `octos_research::net::pinned_client` (http/https
+/// only, SSRF private/metadata/Teredo/NAT64 blocking, DNS pinning, no proxy,
+/// no redirects) and caps response body reads to [`MAX_HTTP_PROBE_BODY_BYTES`].
 async fn probe_http(
     url: &str,
     timeout_ms: u64,
     expected_status: u16,
     expected_contains: Option<&str>,
 ) -> Result<String, HttpProbeFailure> {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(timeout_ms))
-        .build()
-    {
-        Ok(client) => client,
-        Err(err) => {
-            return Err(HttpProbeFailure::Error(format!(
-                "build http client failed: {err}"
-            )));
-        }
+    let budget = Duration::from_millis(timeout_ms);
+    let fut = async {
+        let client = match octos_research::net::pinned_client(url, budget).await {
+            Ok(client) => client,
+            Err(err) => {
+                return Err(HttpProbeFailure::Error(format!(
+                    "http probe blocked or invalid for {url}: {err}"
+                )));
+            }
+        };
+        let response = match client.get(url).send().await {
+            Ok(response) => response,
+            Err(err) if err.is_timeout() => return Err(HttpProbeFailure::Timeout),
+            Err(err) => {
+                return Err(HttpProbeFailure::Error(format!(
+                    "http probe request failed for {url}: {err}"
+                )));
+            }
+        };
+        let actual = response.status().as_u16();
+        let body = octos_research::net::read_capped(response, MAX_HTTP_PROBE_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        Ok((actual, body))
     };
-    let response = match client.get(url).send().await {
-        Ok(response) => response,
-        Err(err) if err.is_timeout() => return Err(HttpProbeFailure::Timeout),
-        Err(err) => {
-            return Err(HttpProbeFailure::Error(format!(
-                "http probe request failed for {url}: {err}"
-            )));
-        }
+    let (actual, body) = match tokio::time::timeout(budget, fut).await {
+        Ok(res) => res?,
+        Err(_) => return Err(HttpProbeFailure::Timeout),
     };
-    let actual = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
     if actual != expected_status {
         let preview = preview_body(&body);
         return Err(HttpProbeFailure::Fail(format!(
@@ -2289,7 +2241,7 @@ fn glob_files(workspace_root: &Path, pattern: &str) -> Result<Vec<PathBuf>, Stri
 }
 
 /// Read the first 32 bytes of a file for magic-byte sniffing.
-fn read_magic_prefix(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_magic_prefix(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(|err| format!("open failed: {err}"))?;
     let mut buf = [0u8; 32];
@@ -2599,10 +2551,19 @@ fn record_counter(outcome: &ValidatorOutcome, kind_label: &'static str) {
 /// the real containment there; this reaps the common tree.
 pub async fn kill_child_process(pid: u32) {
     debug!(pid, "killing validator child on timeout");
+    kill_process_tree(pid, Duration::from_millis(300), false).await;
+}
 
+/// [`kill_child_process`] with a caller-chosen SIGTERM→SIGKILL grace period.
+/// `always_group` signals the process group `-pid` unconditionally (callers
+/// that spawned the child with `process_group(0)` and may run after the leader
+/// was already reaped); otherwise the group is signalled only while `pid`
+/// still leads it.
+pub(crate) async fn kill_process_tree(pid: u32, grace: Duration, always_group: bool) {
     #[cfg(unix)]
     {
-        let has_own_process_group = process_group_id(pid).is_some_and(|pgid| pgid == pid);
+        let has_own_process_group =
+            always_group || process_group_id(pid).is_some_and(|pgid| pgid == pid);
         let mut descendants = collect_descendant_pids(pid);
 
         if has_own_process_group {
@@ -2611,7 +2572,7 @@ pub async fn kill_child_process(pid: u32) {
         signal_pids(&descendants, "-15");
         signal_process(pid, "-15");
 
-        tokio::time::sleep(KILL_GRACE_PERIOD).await;
+        tokio::time::sleep(grace).await;
 
         descendants.extend(collect_descendant_pids(pid));
         descendants.sort_unstable();
@@ -2633,6 +2594,9 @@ pub async fn kill_child_process(pid: u32) {
 
     #[cfg(windows)]
     {
+        // Grace/always_group only apply to the Unix SIGTERM→SIGKILL ladder;
+        // Windows taskkill is immediate (/F) and tree-wide (/T).
+        let _ = (grace, always_group);
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .status();
@@ -2668,7 +2632,7 @@ fn resolve_system_binary(candidates: &[&str], fallback: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn signal_process_group(pid: u32, signal: &str) -> bool {
+pub(crate) fn signal_process_group(pid: u32, signal: &str) -> bool {
     use std::process::Command as StdCommand;
 
     let group = format!("-{pid}");
@@ -2681,7 +2645,7 @@ fn signal_process_group(pid: u32, signal: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn signal_process(pid: u32, signal: &str) -> bool {
+pub(crate) fn signal_process(pid: u32, signal: &str) -> bool {
     use std::process::Command as StdCommand;
 
     StdCommand::new(&*KILL_BIN)

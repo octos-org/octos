@@ -1718,6 +1718,11 @@ fn run_twenty_pages(per_page: bool) {
                         assert_eq!(repair_job["peer"], "maker-3");
                         assert!(repair_job["message"].as_str().unwrap().contains(first["verdict_id"].as_str().unwrap()));
                         let spec_path = format!("{id}.json");
+                        let duplicate = maker.execute(json!({"action":"page_publish","page":id,"cycle":cycle_receipt})).unwrap();
+                        assert_eq!(duplicate["reason"], "unchanged_rejected_visual");
+                        assert_eq!(duplicate["ready_for_independent_review"], false);
+                        assert!(duplicate["handoff"].is_null());
+                        assert_eq!(assignment()["phase"], "repair");
                         let mut repaired = maker.json(&spec_path).unwrap();
                         repaired["pages"][0]["copy"]["title"] = json!("Repaired title");
                         repaired["pages"][0]["texts"][0]["text"] = json!("Repaired title");
@@ -1808,11 +1813,58 @@ fn run_twenty_pages(per_page: bool) {
             .is_err()
         );
         assert!(!root.join("renders/render.json").exists());
+        let mut render_request = json!({"action":"render","input":"complete.pptx","width":96,
+            "output":"renders","assembly":result["receipt"]["path"]});
+        std::fs::copy(root.join("complete.pptx"), root.join("other.pptx")).unwrap();
+        render_request["input"] = json!("other.pptx");
+        assert!(ctx.execute(render_request.clone()).is_err());
+        render_request["input"] = json!("complete.pptx");
+        let rendered = ctx.execute(render_request).unwrap();
+        for i in 0..20 {
+            assert_eq!(
+                rendered["pages"][i]["sha256"],
+                result["pages"][i]["render"]["sha256"]
+            );
+        }
+        let template = json!({"action":"assembly_review_submit","assembly":result["receipt"]["path"],
+            "render_receipt":"renders/render.json","template_output":"final-notes.json"});
+        let mut reviewer = Context::new(root).unwrap();
+        for unauthorized in ["outer", "maker-2", "unassigned"] {
+            reviewer.continuation_owner = Some(unauthorized.into());
+            assert!(reviewer.execute(template.clone()).is_err());
+        }
+        reviewer.continuation_owner = Some("reviewer-4".into());
+        reviewer.execute(template).unwrap();
+        let mut notes = ctx.json("final-notes.json").unwrap();
+        for page in notes["pages"].as_object_mut().unwrap().values_mut() {
+            for domain in page.as_object_mut().unwrap().values_mut() {
+                *domain = json!({"status":"pass","basis":"Compared the fixture's final and signed render and native slide."});
+            }
+        }
+        ctx.replace_json("final-notes.json", &notes).unwrap();
+        ctx.write_new(
+            "final-report.md",
+            b"All twenty native fixtures and rendered pages compared.",
+        )
+        .unwrap();
+        let signed = reviewer.execute(json!({"action":"assembly_review_submit",
+            "assembly":result["receipt"]["path"],"render_receipt":"renders/render.json",
+            "observations":"final-notes.json","report":"final-report.md","output":"whole-verdict.json"})).unwrap();
+        let summary = ctx.execute(json!({"action":"evidence_assembled","review":signed["review"]["path"],"qa":"qa.json"})).unwrap();
+        assert_eq!(summary["all_checks_pass"], true);
+        assert!(
+            ctx.execute(collect.clone()).is_err(),
+            "a final verdict cannot be omitted"
+        );
         let changed = ctx.path("slide-3-verdict.json").unwrap();
         std::fs::write(changed, b"{}").unwrap();
         assert!(
             ctx.execute(collect).is_err(),
             "delivery cannot reuse a stale page verdict"
+        );
+        assert!(
+            ctx.execute(json!({"action":"evidence_assembled","review":signed["review"]["path"],"qa":"qa.json"})).is_err(),
+            "a signed final review also requires current independently accepted page inputs"
         );
         return;
     }
@@ -1870,6 +1922,8 @@ fn regional_measurements_use_one_pair_of_originals_without_creating_probe_images
 fn verified_repair_requires_a_reproduced_failure_of_the_published_page() {
     let tmp = tempfile::tempdir().unwrap();
     let mut ctx = Context::new(tmp.path()).unwrap();
+    let mailbox = tempfile::tempdir().unwrap();
+    ctx.workflow_receipts_dir = Some(mailbox.path().to_owned());
     image::RgbImage::from_pixel(640, 360, image::Rgb([255, 255, 255]))
         .save(tmp.path().join("paper.png"))
         .unwrap();
@@ -1922,6 +1976,22 @@ fn verified_repair_requires_a_reproduced_failure_of_the_published_page() {
     assert!(!tmp.path().join("review.json").exists());
     rejected["verdict"]["open_required_findings"] = json!([{"id":"both-years","kind":"requirement","rule":"years","impact":"Second year extends beyond the edge"}]);
     let referred = ctx.execute(rejected.clone()).unwrap();
+    let digest = referred["review"]["sha256"].as_str().unwrap();
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(
+            mailbox
+                .path()
+                .join(format!("page_review_submit-{digest}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded["owner"], "reviewer");
+    assert_eq!(recorded["result"]["repair_event"], referred["repair_event"]);
+    assert_eq!(
+        recorded["result"]["review"],
+        ctx.binding("review.json").unwrap()
+    );
     assert_eq!(gate(&ctx)["pages"][0]["confirmation_peer"], "other");
     rejected["replaces_verdict_id"] = referred["verdict_id"].clone();
     rejected["verdict"]["open_required_findings"] =

@@ -536,6 +536,87 @@ fn per_page_freezes_distinct_reviewer_sessions_and_coordinator_before_production
 }
 
 #[test]
+fn one_page_with_compiled_review_requires_its_own_current_render_and_recovers_pending_progress() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ctx = fixture(temp.path());
+    ctx.continuation_owner = Some("coordinator".into());
+    let path = ".octos/pptx-page-plan.json";
+    let mut plan = ctx.json(path).unwrap();
+    plan["schema_version"] = json!(2);
+    plan["rubric"] = json!({"quality":100});
+    plan["require_final_review"] = json!(true);
+    plan["pages"].as_array_mut().unwrap().truncate(1);
+    plan["pages"][0]["reviewer_session"] = json!("reviewer");
+    ctx.replace_json(path, &plan).unwrap();
+    ctx.execute(json!({"action":"evidence_init","verification_mode":"per_page","arbiter_agent":"arbiter","task_id":"single","stagnant_attempts":2,"deliverables":["final.pptx"]})).unwrap();
+    let gate = ctx
+        .execute(json!({"action":"page_gate","only_page":"alpha"}))
+        .unwrap();
+    let mut decision = gate["review_request_template"].clone();
+    let notes: serde_json::Map<_, _> = ["copy", "readability", "editability", "artwork"]
+        .into_iter()
+        .map(|key| {
+            (
+                key.into(),
+                json!({"status":"pass","basis":"synthetic regression fixture"}),
+            )
+        })
+        .collect();
+    decision["verdict"] = json!({"accepted":true,"score":97,"component_scores":{"quality":97},"critical_defects":[],"open_required_findings":[],"evidence":["evidence.json"],"delivery_checks":notes});
+    let lock = ctx.path(".octos/pptx-progress/publish.lock").unwrap();
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(lock).unwrap();
+    fs2::FileExt::lock_exclusive(&file).unwrap();
+    ctx.continuation_owner = Some("reviewer".into());
+    let signed = ctx.execute(decision).unwrap();
+    assert_eq!(signed["progress_path"], ".octos/pptx-progress/ready.pptx");
+    assert!(
+        ctx.path(".octos/pptx-progress/pending-generation.json")
+            .unwrap()
+            .is_file()
+    );
+    assert!(
+        !ctx.path(".octos/pptx-progress/ready.pptx")
+            .unwrap()
+            .exists()
+    );
+    drop(file);
+    ctx.continuation_owner = Some("coordinator".into());
+    assert_eq!(
+        ctx.execute(json!({"action":"page_progress"})).unwrap()["pages"],
+        json!(["alpha"])
+    );
+    let assembly = ctx
+        .execute(json!({"action":"page_assemble","output":"final.pptx"}))
+        .unwrap();
+    assert_eq!(assembly["requires_final_review"], true);
+    let record = json!({"action":"evidence_assembled","assembly":assembly["receipt"]["path"],"qa":"qa.json"});
+    assert!(
+        ctx.execute(record.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("requires an independent review")
+    );
+    assert!(!temp.path().join("qa.json").exists());
+    let rendered = ctx
+        .execute(json!({"action":"render","input":"final.pptx","output":"render","width":64}))
+        .unwrap();
+    assert_eq!(rendered["input"], assembly["output"]);
+    ctx.write_json("final-notes.json", &json!({"assembly_sha256":assembly["receipt"]["sha256"],"render_receipt_sha256":ctx.binding("render/render.json").unwrap()["sha256"],"pages":{"alpha":notes},"critical_defects":[],"open_required_findings":[]})).unwrap();
+    ctx.write_new("report.md", b"Synthetic independent QA fixture")
+        .unwrap();
+    let qa = json!({"action":"assembly_review_submit","assembly":assembly["receipt"]["path"],"render_receipt":"render/render.json","observations":"final-notes.json","report":"report.md","output":"whole-review.json"});
+    assert!(ctx.execute(qa.clone()).is_err());
+    ctx.continuation_owner = Some("reviewer".into());
+    ctx.execute(qa).unwrap();
+    let mut record = record;
+    record.as_object_mut().unwrap().remove("assembly");
+    record["review"] = json!("whole-review.json");
+    ctx.continuation_owner = Some("coordinator".into());
+    assert_eq!(ctx.execute(record).unwrap()["all_checks_pass"], true);
+}
+
+#[test]
 fn signed_pages_stream_in_plan_order_and_withdrawals_update_the_same_editable_file() {
     use std::io::Read;
     const LIVE: &str = ".octos/pptx-progress/ready.pptx";

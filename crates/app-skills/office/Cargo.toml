@@ -15,17 +15,24 @@ name = "office"
 path = "src/main.rs"
 
 [dependencies]
+octos-core = { workspace = true }
+octos-runtime-support = { workspace = true }
+chrono = { workspace = true }
+colored = { workspace = true }
+dirs = { workspace = true }
 eyre = { workspace = true }
 image = { workspace = true }
 quick-xml = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 # Keep the skill's compression feature set minimal. Declaring the version here
 # (rather than inheriting) also supports Cargo's older workspace-dependency rules.
 zip = { version = "9.2.2", default-features = false, features = ["deflate"] }
 
-[dev-dependencies]
-tempfile = { workspace = true }
-
 [package.metadata.release]
 release = false
+
+[lints]
+workspace = true

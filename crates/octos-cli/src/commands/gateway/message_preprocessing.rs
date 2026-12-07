@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use eyre::WrapErr;
 use octos_bus::ChannelManager;
-use octos_core::{InboundMessage, OutboundMessage};
+use octos_core::InboundMessage;
 use tracing::warn;
 
 const MAX_SCANNED_PDF_FALLBACK_BYTES: u64 = 25 * 1024 * 1024;
@@ -23,9 +23,6 @@ pub struct MediaResult {
     pub attachment_media: Vec<String>,
     /// Transient attachment summary for the current turn only.
     pub attachment_prompt: Option<String>,
-    /// Whether any audio attachment was detected (for auto-TTS downstream).
-    #[allow(dead_code)]
-    pub is_voice_message: bool,
     /// All audio inputs returned a successful empty transcript, with no typed
     /// prompt or non-audio attachment to process. This is a normal ASR reject.
     pub rejected_audio_only: bool,
@@ -43,78 +40,56 @@ pub async fn process_media(
 ) -> MediaResult {
     let mut image_media = Vec::new();
     let mut attachment_media = Vec::new();
-    let mut is_voice_message = false;
     let mut audio_filenames = Vec::new();
     let mut attachment_filenames = Vec::new();
     let mut attachment_notes = Vec::new();
-    let mut saw_audio = false;
     let mut all_audio_transcripts_rejected = asr_binary.is_some();
 
-    if let Some(asr_bin) = asr_binary {
-        for path in &inbound.media {
-            let resolved_path = resolve_media_reference(path);
-            if octos_bus::media::is_audio(path) {
-                saw_audio = true;
-                is_voice_message = true;
-                attachment_media.push(resolved_path.clone());
-                audio_filenames.push(attachment_display_name(path));
-                // Show "listening" indicator while transcribing voice
-                if let Some(ch) = channel_mgr.get_channel(&inbound.channel) {
-                    let _ = ch.send_listening(&inbound.chat_id).await;
-                }
-                let mut input = serde_json::json!({"audio_path": resolved_path});
-                if let Some(lang) = asr_language {
-                    input["language"] = serde_json::Value::String(lang.to_string());
-                }
-                match transcribe_via_skill(asr_bin, &input.to_string()).await {
-                    Ok(text) if text.trim().is_empty() => {
-                        tracing::info!(audio = %resolved_path, "ASR rejected audio without speech");
-                    }
-                    Ok(text) => {
-                        all_audio_transcripts_rejected = false;
-                        if let Some(obj) = inbound.metadata.as_object_mut() {
-                            obj.insert(
-                                "voice_transcript".into(),
-                                serde_json::Value::String(text.clone()),
-                            );
-                        }
-                        inbound.content = merge_transcript_into_content(&inbound.content, &text);
-                    }
-                    Err(e) => {
-                        all_audio_transcripts_rejected = false;
-                        warn!("transcription failed: {e}");
-                    }
-                }
-            } else {
-                route_non_audio_attachment(
-                    &resolved_path,
-                    path,
-                    &mut image_media,
-                    &mut attachment_media,
-                    &mut attachment_filenames,
-                    &mut attachment_notes,
-                )
-                .await;
-            }
+    for path in &inbound.media {
+        let resolved_path = resolve_media_reference(path);
+        if !octos_bus::media::is_audio(path) {
+            route_non_audio_attachment(
+                &resolved_path,
+                path,
+                &mut image_media,
+                &mut attachment_media,
+                &mut attachment_filenames,
+                &mut attachment_notes,
+            )
+            .await;
+            continue;
         }
-    } else {
-        // Check for audio even without transcriber (for voice_message flag)
-        for path in &inbound.media {
-            let resolved_path = resolve_media_reference(path);
-            if octos_bus::media::is_audio(path) {
-                is_voice_message = true;
-                attachment_media.push(resolved_path.clone());
-                audio_filenames.push(attachment_display_name(path));
-            } else {
-                route_non_audio_attachment(
-                    &resolved_path,
-                    path,
-                    &mut image_media,
-                    &mut attachment_media,
-                    &mut attachment_filenames,
-                    &mut attachment_notes,
-                )
-                .await;
+
+        audio_filenames.push(attachment_display_name(path));
+        attachment_media.push(resolved_path.clone());
+        let Some(asr_bin) = asr_binary else {
+            continue;
+        };
+        // Show "listening" indicator while transcribing voice
+        if let Some(ch) = channel_mgr.get_channel(&inbound.channel) {
+            let _ = ch.send_listening(&inbound.chat_id).await;
+        }
+        let mut input = serde_json::json!({"audio_path": resolved_path});
+        if let Some(lang) = asr_language {
+            input["language"] = serde_json::Value::String(lang.to_string());
+        }
+        match transcribe_via_skill(asr_bin, &input.to_string()).await {
+            Ok(text) if text.trim().is_empty() => {
+                tracing::info!(audio = %resolved_path, "ASR rejected audio without speech");
+            }
+            Ok(text) => {
+                all_audio_transcripts_rejected = false;
+                if let Some(obj) = inbound.metadata.as_object_mut() {
+                    obj.insert(
+                        "voice_transcript".into(),
+                        serde_json::Value::String(text.clone()),
+                    );
+                }
+                inbound.content = merge_transcript_into_content(&inbound.content, &text);
+            }
+            Err(e) => {
+                all_audio_transcripts_rejected = false;
+                warn!("transcription failed: {e}");
             }
         }
     }
@@ -133,14 +108,15 @@ pub async fn process_media(
         .join("\n\n");
 
     // Tag voice messages in metadata for auto-TTS downstream
-    if is_voice_message {
+    let has_audio = !audio_filenames.is_empty();
+    if has_audio {
         if let Some(obj) = inbound.metadata.as_object_mut() {
             obj.insert("voice_message".into(), serde_json::Value::Bool(true));
         }
     }
 
     let rejected_audio_only = should_skip_rejected_audio_only_turn(
-        saw_audio && all_audio_transcripts_rejected,
+        has_audio && all_audio_transcripts_rejected,
         &inbound.content,
         !image_media.is_empty() || !attachment_filenames.is_empty(),
     );
@@ -153,7 +129,6 @@ pub async fn process_media(
         } else {
             Some(attachment_prompt)
         },
-        is_voice_message,
         rejected_audio_only,
     }
 }
@@ -243,7 +218,10 @@ async fn classify_pdf_text(path: &Path) -> PdfTextStatus {
 }
 
 fn has_meaningful_pdf_text(text: &str) -> bool {
-    text.chars().filter(|ch| ch.is_alphanumeric()).count() >= MIN_MEANINGFUL_PDF_ALNUM_CHARS
+    text.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .nth(MIN_MEANINGFUL_PDF_ALNUM_CHARS - 1)
+        .is_some()
 }
 
 fn has_pdf_magic(path: &Path) -> bool {
@@ -454,24 +432,21 @@ pub fn resolve_reply_target(
     default_cron_chat_id: &str,
 ) -> (String, String) {
     if inbound.channel == "system" {
-        let ch = inbound
-            .metadata
-            .get("deliver_to_channel")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+        let meta_str = |key: &str| {
+            inbound
+                .metadata
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        };
+        let ch = meta_str("deliver_to_channel")
             .unwrap_or(default_cron_channel)
             .to_string();
-        let cid = inbound
-            .metadata
-            .get("deliver_to_chat_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if !default_cron_chat_id.is_empty() {
-                    default_cron_chat_id
-                } else {
-                    &inbound.chat_id
-                }
+        let cid = meta_str("deliver_to_chat_id")
+            .unwrap_or(if default_cron_chat_id.is_empty() {
+                &inbound.chat_id
+            } else {
+                default_cron_chat_id
             })
             .to_string();
         (ch, cid)
@@ -480,17 +455,7 @@ pub fn resolve_reply_target(
     }
 }
 
-/// Build a simple text reply to send back on the same channel/chat.
-pub fn make_reply(channel: &str, chat_id: &str, content: impl Into<String>) -> OutboundMessage {
-    OutboundMessage {
-        channel: channel.to_string(),
-        chat_id: chat_id.to_string(),
-        content: content.into(),
-        reply_to: None,
-        media: vec![],
-        metadata: serde_json::json!({}),
-    }
-}
+pub(crate) use crate::gateway_dispatcher::make_reply;
 
 /// Transcribe audio by spawning the voice platform skill binary.
 async fn transcribe_via_skill(voice_binary: &Path, input_json: &str) -> eyre::Result<String> {

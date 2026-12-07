@@ -122,11 +122,15 @@ pub(crate) fn prepare(ctx: &Context, request: &Value) -> Result<Value> {
             "complete" => &[],
             _ => {
                 let mut referral = json!({"page":id,"stage":stage});
-                if let Some(peer) = state.get("confirmation_peer") {
-                    referral["peer"] = peer.clone();
+                if let Some(peer) = state["confirmation_peer"].as_str() {
+                    referral["peer"] = json!(peer);
                     referral["request"] = json!({"action":"page_repair_decide","page":id,"candidate_id":state["candidate_id"],"verdict_id":state["verdict_id"]});
                     referral["review_path"] = row["review"].clone();
                     referral["required"] = json!(["decision", "finding_observations"]);
+                }
+                if stage == "arbitrate" && state["confirmation_peer"].is_null() {
+                    referral["blocked_reason"] =
+                        json!("no independent confirmation peer was frozen for this page");
                 }
                 specialist.push(referral);
                 continue;
@@ -221,4 +225,63 @@ pub(crate) fn prepare(ctx: &Context, request: &Value) -> Result<Value> {
         );
     }
     Ok(receipt)
+}
+
+/// Materialize a host-bound roster and prepare its initial messages. The host
+/// separately verifies every stage and reports what actually entered its queue.
+pub(crate) fn start(ctx: &Context, request: &Value) -> Result<Value> {
+    let owner = ctx
+        .continuation_owner
+        .as_deref()
+        .context("a host coordinator is required")?;
+    let roster = &request["page_plan"];
+    page_gate::validate_per_page_plan(roster, owner)?;
+    let _lock = ctx.wait_for_lock(".octos/pptx-workflow-start.lock")?;
+    let intent = ".octos/pptx-workflow-start.json";
+    let resuming = ctx.path(intent)?.try_exists()?;
+    if resuming {
+        ensure!(
+            ctx.json(intent)? == *request,
+            "different workflow already owns this workspace"
+        );
+    } else {
+        for file in [
+            ".octos/continuation.json",
+            ".octos/iteration-evidence.json",
+            ".octos/pptx-evidence-history.json",
+            ".octos/continuation-state.json",
+            review_routes::PLAN_PATH,
+            page_gate::PLAN,
+        ] {
+            ensure!(
+                !ctx.path(file)?.try_exists()?,
+                "existing workflow at {file}"
+            );
+        }
+        ctx.write_json(intent, request)?;
+    }
+    if ctx.path(page_gate::PLAN)?.try_exists()? {
+        ensure!(
+            ctx.json(page_gate::PLAN)? == *roster,
+            "different page plan already exists"
+        );
+    } else {
+        ctx.write_json(page_gate::PLAN, roster)?;
+    }
+    let policy_file = ".octos/continuation.json";
+    if ctx.path(policy_file)?.try_exists()? {
+        let policy = ctx.json(policy_file)?;
+        ensure!(
+            policy["owner_agent"] == owner
+                && policy["task_id"] == request["task_id"]
+                && policy["stagnant_attempts"] == request["stagnant_attempts"]
+                && policy["deliverables"] == request["deliverables"],
+            "existing workflow policy differs"
+        );
+    } else {
+        let mut admission = request.clone();
+        admission["verification_mode"] = json!("per_page");
+        crate::evidence::init_workflow_policy(ctx, &admission, resuming)?;
+    }
+    prepare(ctx, &json!({"action":"page_assignments"}))
 }

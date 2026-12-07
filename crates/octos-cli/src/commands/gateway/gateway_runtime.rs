@@ -19,7 +19,7 @@ use octos_agent::{AgentConfig, HookContext, HookExecutor, ToolRegistry};
 use octos_bus::{
     ActiveSessionStore, ChannelManager, CronService, HeartbeatService, SessionManager, create_bus,
 };
-use octos_llm::{AdaptiveRouter, LlmProvider, ProviderRouter, RetryProvider, SwappableProvider};
+use octos_llm::{AdaptiveRouter, LlmProvider, ProviderRouter, RetryProvider};
 use octos_memory::{EpisodeStore, MemoryStore};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use tracing::{info, warn};
@@ -27,12 +27,13 @@ use tracing::{info, warn};
 use super::build_system_prompt;
 use super::message_preprocessing;
 use super::profile_factory::{
-    ProfileActorFactoryBuilder, build_plugin_env, build_research_synthesis_config,
-    profile_plugin_env, profile_search_provider_keys,
+    ProfileActorFactoryBuilder, apply_config_tool_filters, build_plugin_env,
+    build_research_synthesis_config, profile_plugin_env, profile_search_provider_keys,
+    register_fallback_sub_providers,
 };
 use super::{account_handler, adapters, skills_handler};
 use super::{build_profiled_session_key, resolve_dispatch_profile_id};
-use crate::commands::chat::{self, create_embedder_async, resolve_provider_policy};
+use crate::commands::chat::{self, create_embedder_async};
 use crate::commands::load_prompt;
 use crate::config::{Config, detect_provider};
 use crate::config_watcher::{ConfigChange, ConfigWatcher};
@@ -157,29 +158,26 @@ async fn apply_profile_runtime_contracts(
     profile: &UserProfile,
     tool_config: &octos_agent::ToolConfigStore,
 ) -> Result<()> {
-    if let Some(deep_crawl) = profile.config.deep_crawl.as_ref() {
-        match deep_crawl.page_settle_ms {
-            Some(value) => {
-                tool_config
-                    .set("deep_crawl", "page_settle_ms", serde_json::json!(value))
-                    .await?;
-            }
-            None => tool_config.remove("deep_crawl", "page_settle_ms").await?,
+    let deep_crawl = profile.config.deep_crawl.as_ref();
+    for (key, value) in [
+        (
+            "page_settle_ms",
+            deep_crawl
+                .and_then(|c| c.page_settle_ms)
+                .map(|v| serde_json::json!(v)),
+        ),
+        (
+            "max_output_chars",
+            deep_crawl
+                .and_then(|c| c.max_output_chars)
+                .map(|v| serde_json::json!(v)),
+        ),
+    ] {
+        match value {
+            Some(v) => tool_config.set("deep_crawl", key, v).await?,
+            None => tool_config.remove("deep_crawl", key).await?,
         }
-
-        match deep_crawl.max_output_chars {
-            Some(value) => {
-                tool_config
-                    .set("deep_crawl", "max_output_chars", serde_json::json!(value))
-                    .await?;
-            }
-            None => tool_config.remove("deep_crawl", "max_output_chars").await?,
-        }
-    } else {
-        tool_config.remove("deep_crawl", "page_settle_ms").await?;
-        tool_config.remove("deep_crawl", "max_output_chars").await?;
     }
-
     Ok(())
 }
 
@@ -277,41 +275,27 @@ impl GatewayRuntime {
             admin_mode = profile.config.admin_mode;
 
             // Sub-account: inherit the parent's structured config sections.
-            if let Some(ref parent_path) = cmd.parent_profile {
-                if let Ok(parent_content) = std::fs::read_to_string(parent_path) {
-                    if let Ok(parent) =
-                        serde_json::from_str::<crate::profiles::UserProfile>(&parent_content)
-                    {
-                        info!(
-                            parent = %parent.id,
-                            sub_account = %profile.id,
-                            "inheriting llm contract from parent profile"
-                        );
-                        profile.config.llm = parent.config.llm;
-                        if profile.config.search.is_none() {
-                            profile.config.search = parent.config.search;
-                        }
-                        if profile.config.deep_crawl.is_none() {
-                            profile.config.deep_crawl = parent.config.deep_crawl;
-                        }
-                        if profile.config.apps.is_none() {
-                            profile.config.apps = parent.config.apps;
-                        }
-                        if profile.config.email.is_none() {
-                            profile.config.email = parent.config.email;
-                        }
-                    }
-                }
+            if let Some(ref parent_path) = cmd.parent_profile
+                && let Ok(parent_content) = std::fs::read_to_string(parent_path)
+                && let Ok(parent) =
+                    serde_json::from_str::<crate::profiles::UserProfile>(&parent_content)
+            {
+                info!(
+                    parent = %parent.id,
+                    sub_account = %profile.id,
+                    "inheriting llm contract from parent profile"
+                );
+                profile.config.llm = parent.config.llm;
+                profile.config.search = profile.config.search.or(parent.config.search);
+                profile.config.deep_crawl = profile.config.deep_crawl.or(parent.config.deep_crawl);
+                profile.config.apps = profile.config.apps.or(parent.config.apps);
+                profile.config.email = profile.config.email.or(parent.config.email);
             }
 
             profile.config.normalize_llm_contract();
             resolved_profile = Some(profile.clone());
 
-            crate::profiles::config_from_profile(
-                &profile,
-                cmd.bridge_url.as_deref(),
-                cmd.feishu_port,
-            )
+            crate::profiles::config_from_profile(&profile, cmd.feishu_port)
         } else if let Some(config_path) = &cmd.config {
             Config::from_file(config_path)?
         } else {
@@ -324,6 +308,13 @@ impl GatewayRuntime {
         // `OCTOS_PLUGINS_REQUIRE_SIGNED=1` (set by `ProcessManager`).
         crate::config::merge_env_plugin_policy_pub(&mut config);
 
+        config.spend_profile = Some((
+            profile_id
+                .as_deref()
+                .unwrap_or(octos_core::MAIN_PROFILE_ID)
+                .to_owned(),
+            data_dir.clone(),
+        ));
         // Track whether any CLI override (`--model`, `--provider`,
         // `--base-url`) was supplied; `ProfileRuntime::bootstrap` is
         // profile-driven and resolves these from `profile.config`
@@ -509,11 +500,10 @@ impl GatewayRuntime {
         // `profile_runtime.runtime_qos_catalog` — single source of
         // truth, no second chain built. Non-profile paths construct
         // the chain inline (the legacy behavior).
-        let (model_id, adaptive_router_ref, runtime_qos_catalog, swappable, llm) = if let Some(rt) =
+        let (model_id, adaptive_router_ref, runtime_qos_catalog, llm) = if let Some(rt) =
             profile_runtime.as_ref()
         {
-            let swappable = Arc::new(SwappableProvider::new(rt.llm.clone()));
-            let llm: Arc<dyn LlmProvider> = swappable.clone();
+            let llm: Arc<dyn LlmProvider> = rt.llm.clone();
             eprintln!(
                 "[gateway] LLM provider sourced from ProfileRuntime, model={}",
                 rt.primary_model_id,
@@ -522,7 +512,6 @@ impl GatewayRuntime {
                 rt.primary_model_id.clone(),
                 rt.adaptive_router.clone(),
                 rt.runtime_qos_catalog.clone(),
-                swappable,
                 llm,
             )
         } else {
@@ -558,20 +547,19 @@ impl GatewayRuntime {
             let adaptive_router_ref: Option<Arc<AdaptiveRouter>> = bundle.adaptive_router;
             let runtime_qos_catalog = bundle.runtime_qos_catalog;
 
-            // Wrap LLM in SwappableProvider for runtime model switching
-            let swappable = Arc::new(SwappableProvider::new(bundle.llm));
-            let llm: Arc<dyn LlmProvider> = swappable.clone();
-            (
-                model_id,
-                adaptive_router_ref,
-                runtime_qos_catalog,
-                swappable,
-                llm,
-            )
+            // Keep the gateway-level provider immutable; each session actor
+            // wraps its own `SwappableProvider` handle via `ActorFactory` so
+            // runtime model swaps stay strictly session-scoped.
+            let llm: Arc<dyn LlmProvider> = bundle.llm;
+            (model_id, adaptive_router_ref, runtime_qos_catalog, llm)
         };
 
-        let memory: Arc<EpisodeStore> = if let Some(rt) = profile_runtime.as_ref() {
-            rt.memory.clone()
+        let (memory, memory_store, recall) = if let Some(rt) = profile_runtime.as_ref() {
+            (
+                rt.memory.clone(),
+                rt.memory_store.clone(),
+                rt.recall.clone(),
+            )
         } else {
             // Non-profile / CLI-override inline path. This is still
             // an `octos gateway` host process, so it shares the same
@@ -580,41 +568,31 @@ impl GatewayRuntime {
             // lock on this `data_dir`, fall back to a degraded store
             // instead of crashlooping. (Issue #899.)
             eprintln!("[gateway] opening episode store at {}", data_dir.display());
-            let store = Arc::new(
+            let memory = Arc::new(
                 EpisodeStore::open_or_degraded(&data_dir)
                     .await
                     .wrap_err("failed to open episode store")?,
             );
             eprintln!(
                 "[gateway] episode store opened (degraded={})",
-                store.is_degraded(),
+                memory.is_degraded(),
             );
-            store
-        };
-
-        let memory_store: Arc<MemoryStore> = if let Some(rt) = profile_runtime.as_ref() {
-            rt.memory_store.clone()
-        } else {
             eprintln!("[gateway] opening memory store");
-            let store = Arc::new(
+            let memory_store = Arc::new(
                 MemoryStore::open(&data_dir)
                     .await
                     .wrap_err("failed to open memory store")?,
             );
             eprintln!("[gateway] memory store opened");
-            store
-        };
-        let recall: Arc<octos_memory::RecallStore> = if let Some(rt) = profile_runtime.as_ref() {
-            rt.recall.clone()
-        } else {
             let embedder_for_recall = create_embedder_async(&config).await;
-            crate::runtime::profile::open_recall_store(
+            let recall = crate::runtime::profile::open_recall_store(
                 &data_dir,
                 &config,
                 embedder_for_recall.as_deref(),
             )
             .await
-            .wrap_err("failed to open recall store")?
+            .wrap_err("failed to open recall store")?;
+            (memory, memory_store, recall)
         };
 
         // Derive project_dir from octos_home (when launched by process_manager)
@@ -709,10 +687,10 @@ impl GatewayRuntime {
         let out_tx = agent_handle.outbound_sender();
 
         // Initialize cron service
-        let cron_service = Arc::new(CronService::new(
-            data_dir.join("cron.json"),
-            cron_inbound_tx,
-        ));
+        let cron_service = Arc::new(
+            CronService::new(data_dir.join("cron.json"), cron_inbound_tx)
+                .with_outbound(out_tx.clone()),
+        );
         cron_service.start();
 
         // Initialize heartbeat service
@@ -905,13 +883,14 @@ impl GatewayRuntime {
 
                 let plugin_work_dir = data_dir.join("skill-output");
                 let mut plugin_dirs = crate::skills_scope::build_account_plugin_dirs(&data_dir);
-                let bundled_dir = project_dir.join(octos_agent::bootstrap::BUNDLED_APP_SKILLS_DIR);
-                if bundled_dir.exists() && !plugin_dirs.contains(&bundled_dir) {
-                    plugin_dirs.push(bundled_dir);
-                }
-                let platform_dir = project_dir.join(octos_agent::bootstrap::PLATFORM_SKILLS_DIR);
-                if platform_dir.exists() && !plugin_dirs.contains(&platform_dir) {
-                    plugin_dirs.push(platform_dir);
+                for subdir in [
+                    octos_agent::bootstrap::BUNDLED_APP_SKILLS_DIR,
+                    octos_agent::bootstrap::PLATFORM_SKILLS_DIR,
+                ] {
+                    let dir = project_dir.join(subdir);
+                    if dir.exists() && !plugin_dirs.contains(&dir) {
+                        plugin_dirs.push(dir);
+                    }
                 }
                 plugin_result = octos_agent::PluginLoadResult::default();
                 if !plugin_dirs.is_empty() {
@@ -928,7 +907,6 @@ impl GatewayRuntime {
                             // is `false` (backward compatible — unsigned plugins
                             // still load with a warning).
                             require_signed: config.plugins.require_signed,
-                            verified_cache_dir: None,
                         },
                         skill_filter.as_ref(),
                     ) {
@@ -955,19 +933,7 @@ impl GatewayRuntime {
             // already ran this on the profile path; re-applying here
             // catches new tools registered by gateway-only branches
             // above e.g. the browser timeout override).
-            if let Some(ref policy) = config.tool_policy {
-                tools.apply_policy(policy);
-            }
-
-            // Apply context-based tag filter
-            if !config.context_filter.is_empty() {
-                tools.set_context_filter(config.context_filter.clone());
-            }
-
-            // Apply provider-specific tool policy
-            if let Some(policy) = resolve_provider_policy(&config, &provider_name, &model_id) {
-                tools.set_provider_policy(policy);
-            }
+            apply_config_tool_filters(&mut tools, &config, &provider_name, &model_id);
 
             // Session-specific tools (cron, message, send_file, spawn, pipeline)
             // are created per-session by the ActorFactory — not in base registry.
@@ -1029,46 +995,8 @@ impl GatewayRuntime {
                     registered += 1;
 
                     // Register each fallback — use model name as key.
-                    let mut key_counts: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-                    for fb in &config.fallback_models {
-                        match crate::qos_catalog::create_fallback_provider(
-                            &config,
-                            &provider_name,
-                            fb,
-                        ) {
-                            Ok(p) => {
-                                // Build a unique key from model name
-                                let base_key =
-                                    fb.model.as_deref().unwrap_or(&fb.provider).to_string();
-                                let count = key_counts.entry(base_key.clone()).or_insert(0);
-                                let key = if *count == 0 {
-                                    base_key.clone()
-                                } else {
-                                    format!("{base_key}-{count}")
-                                };
-                                *count += 1;
-
-                                router.register_with_full_meta(
-                                    &key,
-                                    Arc::new(RetryProvider::new(p)),
-                                    None,
-                                    None,
-                                    None,
-                                );
-                                println!(
-                                    "  {}: {}/{}",
-                                    "Auto sub-provider".cyan(),
-                                    key,
-                                    fb.model.as_deref().unwrap_or("default")
-                                );
-                                registered += 1;
-                            }
-                            Err(e) => {
-                                warn!(provider = %fb.provider, error = %e, "skipping fallback as sub-provider");
-                            }
-                        }
-                    }
+                    registered +=
+                        register_fallback_sub_providers(&router, &config, &provider_name, None);
                 }
 
                 if registered > 0 { Some(router) } else { None }
@@ -1127,21 +1055,16 @@ impl GatewayRuntime {
                 tools.register(octos_agent::MemoryNoteTool::new(memory_store.clone()));
             }
 
-            // Runtime model switching tool
-            tools.register(crate::tools::SwitchModelTool::new(
-                swappable.clone(),
-                config.clone(),
-                cmd.profile.clone(),
-            ));
+            // Runtime model switching tool (`model_check`) is registered per
+            // session in `ActorFactory::spawn` with a session-scoped
+            // `SwappableProvider` so one session's swap never affects others.
         }
 
         // admin_mode adds admin API tools on top of the full tool set
         // (profile management, server diagnostics via REST).
         if admin_mode {
-            let serve_url_env = std::env::var("OCTOS_SERVE_URL").ok();
-            let serve_url = serve_url_env
-                .clone()
-                .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+            let serve_url = std::env::var("OCTOS_SERVE_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
             let admin_token = std::env::var("OCTOS_ADMIN_TOKEN").unwrap_or_default();
             let admin_ctx = Arc::new(octos_agent::AdminApiContext {
                 http: reqwest::Client::new(),
@@ -1164,7 +1087,7 @@ impl GatewayRuntime {
         // moment construction returns.
         let memory_refresh = if memory_refresh_enabled {
             let refresh_cfg = config.memory.as_ref().and_then(|m| m.refresh.as_ref());
-            crate::memory_refresh::MemoryRefreshService::try_start(
+            crate::memory_refresh::MemoryRefreshService::try_start_with_filter(
                 data_dir.clone(),
                 memory_store.clone(),
                 crate::memory_refresh::resolve_refresh_provider(
@@ -1178,6 +1101,10 @@ impl GatewayRuntime {
                     refresh_cfg.and_then(|r| r.consolidate_model.as_deref()),
                 ),
                 crate::config::MemoryRefreshConfig::knobs(config.memory.as_ref()),
+                Some(Arc::new(|peers_root, key| {
+                    crate::peers::app_binding::resolve_session_app_binding(peers_root, key)
+                        .is_bound_or_refused()
+                })),
             )
         } else {
             None
@@ -1309,6 +1236,16 @@ impl GatewayRuntime {
                 .await
                 .wrap_err("failed to open usage ledger")?,
         );
+        if let Some(ref router) = adaptive_router_ref {
+            router.set_qos_history_recorder(Arc::new(
+                crate::qos_history::PersistentQosHistoryRecorder::new(
+                    profile_id
+                        .clone()
+                        .unwrap_or_else(|| octos_core::MAIN_PROFILE_ID.to_owned()),
+                    usage_ledger.clone(),
+                ),
+            ));
+        }
 
         // Build ActorFactory with all shared resources
         let actor_factory = ActorFactory {
@@ -1322,8 +1259,15 @@ impl GatewayRuntime {
             hooks,
             hook_context_template,
             data_dir: data_dir.clone(),
+            spend: crate::session_actor::GatewaySpend::from_config(
+                &config,
+                profile_id.as_deref().unwrap_or(octos_core::MAIN_PROFILE_ID),
+                &usage_ledger,
+                &effective_octos_home,
+                out_tx.clone(),
+            )
+            .await?,
             usage_ledger: Some(usage_ledger.clone()),
-            session_mgr: session_mgr.clone(),
             out_tx: out_tx.clone(),
             spawn_inbound_tx,
             cron_service: Some(cron_service.clone()),
@@ -1388,6 +1332,7 @@ impl GatewayRuntime {
             ),
             task_query_store: task_query_store.clone(),
             subagent_output_router: subagent_output_router.clone(),
+            switch_model_config: Some(config.clone()),
         };
         let profile_factory_builder =
             profile_store
@@ -1407,7 +1352,6 @@ impl GatewayRuntime {
                     memory_store: memory_store.clone(),
                     recall: recall.clone(),
                     agent_config: actor_factory.agent_config.clone(),
-                    session_mgr: session_mgr.clone(),
                     out_tx: out_tx.clone(),
                     spawn_inbound_tx: actor_factory.spawn_inbound_tx.clone(),
                     cron_service: cron_service.clone(),
@@ -1495,11 +1439,11 @@ impl GatewayRuntime {
         let mut channel_mgr = ChannelManager::new();
         // T-0654: the bots this gateway's channels consume stay locked to it
         // until it exits.
-        #[cfg(feature = "telegram")]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let mut bot_owners = Vec::new();
-        #[cfg(feature = "telegram")]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let bot_owner_dir = crate::bot_owner::default_dir();
-        #[cfg(feature = "telegram")]
+        #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
         let bot_holder = format!(
             "octos gateway, profile {}",
             profile_id.as_deref().unwrap_or("(none)")
@@ -1560,14 +1504,13 @@ impl GatewayRuntime {
                 metrics_handle,
                 gateway_profile_id: profile_id.as_deref(),
                 api_port_override: cmd.api_port,
-                wechat_bridge_url: cmd.wechat_bridge_url.as_deref(),
                 shutdown_notify: &shutdown_notify,
                 on_session_deleted: Some(Arc::new(move |id: &str| {
                     let _ = delete_tx.send(id.to_string());
                 })),
                 #[cfg(feature = "matrix")]
                 matrix_channel: &mut matrix_channel,
-                #[cfg(feature = "telegram")]
+                #[cfg(any(feature = "telegram", feature = "feishu", feature = "wecom-bot"))]
                 bot_owners: adapters::BotOwners {
                     dir: bot_owner_dir.as_deref(),
                     holder: &bot_holder,
@@ -1578,42 +1521,30 @@ impl GatewayRuntime {
         }
 
         // Determine default channel and chat_id for cron delivery fallback
-        let default_cron_channel: String = gw_config
-            .channels
-            .iter()
-            .map(|e| e.channel_type.as_str())
-            .find(|t| *t != "cli")
-            .unwrap_or("cli")
+        let first_non_cli = gw_config.channels.iter().find(|e| e.channel_type != "cli");
+        let default_cron_channel = first_non_cli
+            .map_or("cli", |e| e.channel_type.as_str())
             .to_string();
-
-        // Default chat_id: first allowed_sender from the first non-CLI channel
-        let default_cron_chat_id: String = gw_config
-            .channels
-            .iter()
-            .find(|e| e.channel_type != "cli")
+        let default_cron_chat_id = first_non_cli
             .and_then(|e| e.allowed_senders.first())
             .cloned()
             .unwrap_or_default();
 
         // Attach bot manager to Matrix channel for slash command handling
         #[cfg(feature = "matrix")]
-        if admin_mode {
-            if let Some(ref channel) = matrix_channel {
-                if let Some(ref store) = profile_store {
-                    let bot_mgr = Arc::new(GatewayBotManager {
-                        store: store.clone(),
-                        channel: channel.clone(),
-                        parent_profile_id: profile_id
-                            .clone()
-                            .unwrap_or_else(|| MAIN_PROFILE_ID.to_string()),
-                        cron_service: cron_service.clone(),
-                    });
-                    channel.set_bot_manager(bot_mgr);
-                    info!(
-                        "matrix slash commands enabled (/createbot, /deletebot, /listbots, /schedule, /allbots)"
-                    );
-                }
-            }
+        if admin_mode && let (Some(channel), Some(store)) = (&matrix_channel, &profile_store) {
+            let bot_mgr = Arc::new(GatewayBotManager {
+                store: store.clone(),
+                channel: channel.clone(),
+                parent_profile_id: profile_id
+                    .clone()
+                    .unwrap_or_else(|| MAIN_PROFILE_ID.to_string()),
+                cron_service: cron_service.clone(),
+            });
+            channel.set_bot_manager(bot_mgr);
+            info!(
+                "matrix slash commands enabled (/createbot, /deletebot, /listbots, /schedule, /allbots)"
+            );
         }
 
         // Start channels and dispatcher
@@ -2092,51 +2023,38 @@ impl GatewayRuntime {
                 continue;
             }
 
-            // Handle /config command inline
-            if cmd == "/config" || cmd.starts_with("/config ") {
-                let args = cmd.strip_prefix("/config").unwrap_or("").trim();
-                let response = self.tool_config.handle_config_command(args).await;
-                let _ = self
-                    .agent_handle
-                    .send_outbound(message_preprocessing::make_reply(
-                        &reply_channel,
-                        &reply_chat_id,
-                        response,
-                    ))
-                    .await;
-                continue;
-            }
-
-            // Handle /account command inline — sub-account management
-            if cmd == "/account" || cmd.starts_with("/account ") {
-                let args = cmd.strip_prefix("/account").unwrap_or("").trim();
-                let response = account_handler::handle_account_command(
-                    args,
-                    self.profile_id.as_deref(),
-                    &self.profile_store,
+            // Handle /config command inline; /account — sub-account management;
+            // /skills — skill management.
+            let command_args = |name: &str| {
+                cmd.strip_prefix(name)
+                    .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+                    .map(str::trim)
+            };
+            let response = if let Some(args) = command_args("/config") {
+                Some(self.tool_config.handle_config_command(args).await)
+            } else if let Some(args) = command_args("/account") {
+                Some(
+                    account_handler::handle_account_command(
+                        args,
+                        self.profile_id.as_deref(),
+                        &self.profile_store,
+                    )
+                    .await,
                 )
-                .await;
-                let _ = self
-                    .agent_handle
-                    .send_outbound(message_preprocessing::make_reply(
-                        &reply_channel,
-                        &reply_chat_id,
-                        response,
-                    ))
-                    .await;
-                continue;
-            }
-
-            // Handle /skills command inline — skill management
-            if cmd == "/skills" || cmd.starts_with("/skills ") {
-                let args = cmd.strip_prefix("/skills").unwrap_or("").trim();
-                let response = skills_handler::handle_skills_command(
-                    args,
-                    self.profile_id.as_deref(),
-                    &self.data_dir,
-                    &self.profile_store,
+            } else if let Some(args) = command_args("/skills") {
+                Some(
+                    skills_handler::handle_skills_command(
+                        args,
+                        self.profile_id.as_deref(),
+                        &self.data_dir,
+                        &self.profile_store,
+                    )
+                    .await,
                 )
-                .await;
+            } else {
+                None
+            };
+            if let Some(response) = response {
                 let _ = self
                     .agent_handle
                     .send_outbound(message_preprocessing::make_reply(
@@ -2166,30 +2084,28 @@ impl GatewayRuntime {
             {
                 let prompt = if self.actor_registry.has_profile_factory(pid) {
                     None
-                } else if !profile_prompt_cache.contains_key(pid.as_str()) {
-                    let loaded = if let Some(ref store) = self.profile_store {
-                        match store.get(pid) {
-                            Ok(Some(p)) => Some(p.config.gateway.system_prompt),
-                            Ok(None) => {
-                                warn!(profile_id = %pid, "target profile not found");
-                                None
-                            }
-                            Err(e) => {
-                                warn!(profile_id = %pid, error = %e, "failed to load profile");
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    let prompt_val = loaded.flatten();
+                } else if let Some(cached) = profile_prompt_cache.get(pid.as_str()) {
+                    cached.clone()
+                } else {
+                    let prompt_val =
+                        self.profile_store
+                            .as_ref()
+                            .and_then(|store| match store.get(pid) {
+                                Ok(Some(p)) => p.config.gateway.system_prompt,
+                                Ok(None) => {
+                                    warn!(profile_id = %pid, "target profile not found");
+                                    None
+                                }
+                                Err(e) => {
+                                    warn!(profile_id = %pid, error = %e, "failed to load profile");
+                                    None
+                                }
+                            });
                     if profile_prompt_cache.len() >= PROFILE_PROMPT_CACHE_CAP {
                         profile_prompt_cache.clear();
                     }
                     profile_prompt_cache.insert(pid.clone(), prompt_val.clone());
                     prompt_val
-                } else {
-                    profile_prompt_cache.get(pid.as_str()).cloned().flatten()
                 };
 
                 #[cfg(feature = "matrix")]
@@ -2209,19 +2125,14 @@ impl GatewayRuntime {
             };
 
             // Check for session-specific prompt override (e.g. /new slides <name>)
-            let prompt_override = if let Some(topic) = session_key.topic() {
-                if let Some(session_prompt) =
-                    crate::project_templates::read_session_prompt(&self.data_dir, topic)
-                {
-                    match prompt_override {
-                        Some(base) => Some(format!("{base}\n\n{session_prompt}")),
-                        None => Some(session_prompt),
-                    }
-                } else {
-                    prompt_override
-                }
-            } else {
-                prompt_override
+            let prompt_override = match session_key.topic().and_then(|topic| {
+                crate::project_templates::read_session_prompt(&self.data_dir, topic)
+            }) {
+                Some(session_prompt) => Some(match prompt_override {
+                    Some(base) => format!("{base}\n\n{session_prompt}"),
+                    None => session_prompt,
+                }),
+                None => prompt_override,
             };
 
             // Dispatch to per-session actor (creates one if needed)

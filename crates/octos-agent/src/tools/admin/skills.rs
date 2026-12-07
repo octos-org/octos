@@ -81,16 +81,10 @@ impl Tool for ManageSkillsTool {
             "list" => {
                 let path = format!("/api/admin/profiles/{}/skills", input.profile_id);
                 match self.ctx.get(&path).await {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Failed to list skills: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Failed to list skills: {e}"))),
                 }
             }
             "install" => {
@@ -105,16 +99,10 @@ impl Tool for ManageSkillsTool {
                 });
                 let path = format!("/api/admin/profiles/{}/skills", input.profile_id);
                 match self.ctx.post(&path, Some(&body)).await {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Install failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Install failed: {e}"))),
                 }
             }
             "remove" => {
@@ -124,23 +112,15 @@ impl Tool for ManageSkillsTool {
                     .ok_or_else(|| eyre::eyre!("name is required for remove"))?;
                 let path = format!("/api/admin/profiles/{}/skills/{}", input.profile_id, name);
                 match self.ctx.delete(&path).await {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Remove failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Remove failed: {e}"))),
                 }
             }
-            other => Ok(ToolResult {
-                output: format!("Unknown action: {other}. Use list, install, or remove."),
-                success: false,
-                ..Default::default()
-            }),
+            other => Ok(ToolResult::fail(format!(
+                "Unknown action: {other}. Use list, install, or remove."
+            ))),
         }
     }
 }

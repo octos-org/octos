@@ -41,7 +41,6 @@ use metrics::counter;
 use octos_core::{TASK_RESULT_SCHEMA_VERSION, TaskId, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 
 use rmcp::model::{
@@ -58,12 +57,8 @@ use crate::harness_events::HarnessEvent;
 use crate::task_supervisor::{TaskLifecycleState, TaskSupervisor};
 use crate::validators::ValidatorOutcome;
 
-/// MCP protocol version negotiated by `octos mcp-serve`. Stays in sync with
-/// the client implementation in [`crate::mcp`].
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-
 /// The single session-level MCP tool exposed by the server.
-pub const RUN_OCTOS_SESSION_TOOL: &str = "run_octos_session";
+pub(crate) const RUN_OCTOS_SESSION_TOOL: &str = "run_octos_session";
 
 /// Environment variable name that the HTTP transport reads for its bearer token.
 pub const OCTOS_MCP_SERVER_TOKEN_ENV: &str = "OCTOS_MCP_SERVER_TOKEN";
@@ -456,51 +451,6 @@ impl McpServer {
         *self.event_sink.write().await = Some(sink);
     }
 
-    /// Handle a single JSON-RPC request and return the JSON-RPC response.
-    ///
-    /// `transport` is the label reported in emitted `McpServerCall` events
-    /// (`stdio` or `http`).
-    pub async fn handle_request(&self, request: &Value, transport: &str) -> Value {
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-
-        match method {
-            "initialize" => json_rpc_result(id, build_initialize_response(self)),
-            "tools/list" => json_rpc_result(id, build_tools_list_response(self)),
-            "tools/call" => {
-                let empty = Value::Object(Default::default());
-                let params = request.get("params").unwrap_or(&empty);
-                self.handle_tools_call(id, params, transport).await
-            }
-            "notifications/initialized" | "ping" => {
-                // MCP notifications don't require a reply.
-                json!({"jsonrpc": "2.0", "id": id, "result": {}})
-            }
-            other => render_mcp_error(
-                id,
-                McpServerError::ProtocolError(format!("unknown method '{other}'")),
-            ),
-        }
-    }
-
-    async fn handle_tools_call(&self, id: Value, params: &Value, transport: &str) -> Value {
-        let tool_name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if tool_name != RUN_OCTOS_SESSION_TOOL {
-            return render_mcp_error(id, McpServerError::UnknownTool(tool_name.to_string()));
-        }
-
-        let result = dispatch_run_octos_session(&*self.dispatch, &self.supervisor, params).await;
-        let sink = self.event_sink.read().await.clone();
-        emit_call_outcome(&sink, transport, &result);
-        match result {
-            Ok(value) => json_rpc_result(id, value),
-            Err(err) => render_mcp_error(id, err),
-        }
-    }
-
     /// Build the rmcp Streamable HTTP tower service for this server.
     ///
     /// The service factory clones a fresh [`OctosMcpHandler`] (tagged `http`)
@@ -809,48 +759,6 @@ fn emit_call_outcome(
     .increment(1);
 }
 
-/// Build the `initialize` response. Public so transports outside this module
-/// (notably the CLI integration layer) can reuse it.
-pub fn build_initialize_response(_server: &McpServer) -> Value {
-    json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
-        "capabilities": {
-            "tools": {"listChanged": false},
-        },
-        "serverInfo": {
-            "name": "octos",
-            "version": env!("CARGO_PKG_VERSION"),
-        },
-    })
-}
-
-/// Build the `tools/list` response advertising the single session-level tool.
-pub fn build_tools_list_response(_server: &McpServer) -> Value {
-    json!({
-        "tools": [{
-            "name": RUN_OCTOS_SESSION_TOOL,
-            "description": "Run a complete octos session. The caller supplies a workspace contract name and an input payload; octos runs its normal loop to completion (including workspace-contract enforcement) and returns the resulting artifact. Internal tool calls and progress events are not streamed to the caller.",
-            "inputSchema": run_octos_session_schema()
-        }]
-    })
-}
-
-/// Render an [`McpServerError`] into a JSON-RPC error envelope.
-pub fn render_mcp_error(id: Value, error: McpServerError) -> Value {
-    let (code, message) = match &error {
-        McpServerError::ProtocolError(msg) => (-32600, msg.clone()),
-        McpServerError::UnknownTool(name) => (-32601, format!("unknown tool: {name}")),
-        McpServerError::InvalidParams(msg) => (-32602, msg.clone()),
-        McpServerError::SessionFailed(msg) => (-32000, msg.clone()),
-        McpServerError::Unauthorized => (-32001, "authentication required".into()),
-    };
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {"code": code, "message": message}
-    })
-}
-
 /// Parse `Authorization: Bearer <token>`, returning the raw token.
 ///
 /// Accepts mixed case `Bearer` (case-insensitive) per RFC 6750 §2.1. Returns
@@ -870,7 +778,7 @@ pub fn parse_bearer_token(header: Option<&str>) -> Option<String> {
 
 /// Dispatch a `run_octos_session` call by forwarding to the trait, then
 /// format the outcome into the standard MCP `tools/call` result.
-pub async fn dispatch_run_octos_session(
+pub(crate) async fn dispatch_run_octos_session(
     dispatch: &dyn McpSessionDispatch,
     supervisor: &TaskSupervisor,
     params: &Value,
@@ -1010,24 +918,6 @@ fn caller_id_for_transport(transport: &str) -> String {
     }
 }
 
-/// Fingerprint a token (SHA-256, hex, truncated to 12 chars) for event logs.
-/// The raw token NEVER appears in events or metrics.
-pub fn fingerprint_token(token: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(token.as_bytes());
-    let digest = hasher.finalize();
-    let hex: String = digest
-        .iter()
-        .take(6)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("sha256:{hex}")
-}
-
-fn json_rpc_result(id: Value, result: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "result": result})
-}
-
 struct SupervisorObserver<'a> {
     supervisor: &'a TaskSupervisor,
     task_id: String,
@@ -1066,36 +956,3 @@ impl SessionLifecycleObserver for SupervisorObserver<'_> {
 }
 
 // ---- simple pass-through observer wrapper for the Arc<Mutex<_>> flavour ----
-
-/// Lock-based observer that records lifecycle transitions into a shared
-/// vector. Exposed for integration tests.
-pub struct RecordingObserver {
-    states: Mutex<Vec<TaskLifecycleState>>,
-}
-
-impl RecordingObserver {
-    pub fn new() -> Self {
-        Self {
-            states: Mutex::new(Vec::new()),
-        }
-    }
-
-    pub async fn states(&self) -> Vec<TaskLifecycleState> {
-        self.states.lock().await.clone()
-    }
-}
-
-impl Default for RecordingObserver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SessionLifecycleObserver for RecordingObserver {
-    fn mark_state(&self, state: TaskLifecycleState) {
-        // Lock is always local; blocking for microseconds is acceptable.
-        if let Ok(mut guard) = self.states.try_lock() {
-            guard.push(state);
-        }
-    }
-}

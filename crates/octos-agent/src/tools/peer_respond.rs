@@ -59,7 +59,7 @@ use super::{Tool, ToolResult};
 
 /// Hard cap on a single free-text answer payload (bytes) — an answer is a short
 /// human reply, not a document.
-pub const PEER_RESPOND_ANSWER_MAX_BYTES: usize = 8 * 1024;
+pub(crate) const PEER_RESPOND_ANSWER_MAX_BYTES: usize = 8 * 1024;
 
 /// One structured answer to ONE of the peer's pending questions — mirrors the
 /// server's `UserQuestionAnswer` so a multi-question prompt (1–4 questions) can
@@ -136,11 +136,7 @@ struct Input {
 }
 
 fn fail(output: impl Into<String>) -> ToolResult {
-    ToolResult {
-        output: output.into(),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(output)
 }
 
 #[async_trait]
@@ -351,11 +347,9 @@ impl Tool for PeerRespondTool {
                     Some(d) => format!("approval {d}d"),
                     None => "answer delivered".to_string(),
                 };
-                Ok(ToolResult {
-                    output: format!("peer {slug} unblocked — {what}; it will resume its turn"),
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(format!(
+                    "peer {slug} unblocked — {what}; it will resume its turn"
+                )))
             }
             Err(e) => Ok(fail(format!("failed to respond to peer {slug}: {e}"))),
         }

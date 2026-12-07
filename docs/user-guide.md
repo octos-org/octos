@@ -18,17 +18,10 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
 10. [In-Chat Provider Management](#10-in-chat-provider-management)
 11. [In-Chat Features & Commands](#11-in-chat-features--commands)
 12. [Bundled App Skills](#12-bundled-app-skills)
-    - [News Fetch](#121-news-fetch)
     - [Deep Search](#122-deep-search)
     - [Deep Crawl](#123-deep-crawl)
-    - [Send Email](#124-send-email)
-    - [Account Manager](#125-account-manager)
-    - [Clock](#126-clock)
     - [Weather](#127-weather)
-    - [WeChat Bridge](#128-wechat-bridge)
     - [Smart Home](#129-smart-home)
-    - [Skill Evolve](#1210-skill-evolve)
-    - [Harness Starters](#1211-harness-starters)
 13. [Platform Skills (ASR/TTS)](#13-platform-skills-asrtts)
 14. [Custom Skill Installation](#14-custom-skill-installation)
 15. [Configuration Reference](#15-configuration-reference)
@@ -40,8 +33,8 @@ A comprehensive guide for deploying, configuring, and using the Octos AI agent p
 
 Octos is a Rust-native AI agent platform that runs in three modes:
 
-- **`octos serve`** — Control plane with admin dashboard + ~140 REST endpoints. Manages multiple **profiles** (bot instances), each running as an isolated gateway child process with its own config, memory, sessions, and messaging channels. On first launch with no admin profile, the embedded dashboard runs the **setup wizard**.
-- **`octos gateway`** — A single gateway instance serving messaging channels (Telegram, Discord, DingTalk, Slack, WhatsApp, Matrix, Feishu, Email, WeChat, WeCom, WeCom Bot, QQ Bot, Twilio).
+- **`octos serve`** — Control plane with administration APIs used by octoscode-web. Manages multiple **profiles** (bot instances), each running as an isolated gateway child process with its own config, memory, sessions, and messaging channels.
+- **`octos gateway`** — A single gateway instance serving messaging channels (Telegram, Discord, Matrix, Feishu, Email, WeCom, WeCom Bot).
 - **`octos chat`** — Interactive CLI chat for development and testing.
 
 Chat and `octos acp` use the same OUP session runtime as OctosCode, via an
@@ -55,8 +48,8 @@ permissions; structured OUP user questions remain a terminal/OctosCode feature.
 ```
 octos serve (control plane + dashboard, ~140 REST endpoints)
   ├── First-run wizard /api/admin/setup/{state,step,complete,skip}
-  ├── Profile A → gateway process (Telegram, WhatsApp)
-  ├── Profile B → gateway process (Feishu, Slack, Matrix)
+  ├── Profile A → gateway process (Telegram, Discord)
+  ├── Profile B → gateway process (Feishu, Matrix)
   └── Profile C → gateway process (CLI)
        │
        ├── LLM Provider (15 providers via AdaptiveRouter → ProviderChain → RetryProvider)
@@ -64,7 +57,6 @@ octos serve (control plane + dashboard, ~140 REST endpoints)
        │     Full enabled tool set sent each turn; spawn_only auto-routes to background
        ├── Sandbox (bwrap / sandbox-exec / Docker / Windows AppContainer)
        ├── Pipeline Engine (DOT graphs, per-node model, bounded fan-out)
-       ├── Swarm Dispatcher (/api/swarm/dispatch — fan-out to N sub-agents)
        ├── Sub-agent Output Router (M8.7 — summarize + persist transcript)
        ├── Task Supervisor (bounded fan-out, orphan-task reaper, runtime recovery)
        ├── Session Store (JSONL, sticky thread_id, committed_seq, three-tier compaction)
@@ -78,7 +70,7 @@ Each profile has its own data directory, memory, sessions, skills, and API keys 
 
 ## 2. Dashboard & OTP Onboarding
 
-The admin dashboard is a React web application embedded in the `octos serve` binary. It provides a visual interface for managing profiles, monitoring gateway status, and configuring the system.
+Administration is available in [octoscode-web](https://github.com/octos-org/octoscode-web).
 
 ### 2.1 Accessing the Dashboard
 
@@ -86,8 +78,8 @@ The admin dashboard is a React web application embedded in the `octos serve` bin
 # Start the control plane
 octos serve --host 0.0.0.0
 
-# Dashboard is available at:
-# http://localhost:50080
+# Administration bookmark:
+# http://localhost:50080/admin/
 ```
 
 If you're running behind a reverse proxy (e.g., Caddy or Nginx), configure it to forward to the serve port.
@@ -95,8 +87,8 @@ If you're running behind a reverse proxy (e.g., Caddy or Nginx), configure it to
 Deployment behavior depends on `config.mode`:
 
 - `local` — Standalone machine. `/` redirects to `/app/` (the octos-web app); when the web bundle isn't embedded it falls back to `/admin/`.
-- `tenant` — Default end-user machine setup. Direct installs land on `/app/` the same way; managed registration setup can also configure the machine's public tunnel. `/admin/` remains the admin dashboard.
-- `cloud` — Advanced relay-host setup. `/` serves the landing page, `/app/` serves the octos-web app, and `/admin/` remains the admin dashboard.
+- `tenant` — Default end-user machine setup. Direct installs land on `/app/` the same way; managed registration setup can also configure the machine's public tunnel. `/admin/` redirects to web administration.
+- `cloud` — Advanced relay-host setup. `/` serves the landing page, `/app/` serves the octos-web app, and `/admin/` redirects to web administration.
 
 > **Deprecation (RFC #3262):** the `/app` web client (octos-web) is deprecated and will be removed in a future release — use [octoscode-web](https://github.com/octos-org/octoscode-web) as the web client instead. Until removal, `/app` loads with a visible deprecation banner announcing the replacement.
 
@@ -222,28 +214,16 @@ export SMTP_PASSWORD="your-app-password"
 
 **Dev mode:** If no SMTP is configured, the OTP code is printed to the server console log instead of emailed. This is useful for local development.
 
-### 2.3 Dashboard Features
+### 2.3 Web administration
 
-Once logged in, the dashboard provides:
+Open `/admin/` on the Core listener to reach administration in octoscode-web.
+For a self-hosted web client, start Core with `octos serve --web-url https://web.example.com`.
+The default destination is the local web client at `http://127.0.0.1:4173`.
+Bookmarks such as `/admin/users` and `/admin/audit` open their corresponding settings.
 
-- **Overview** — Total profiles, running/stopped counts, quick status of all bots
-- **Profile Management** — Create, edit, start, stop, restart, and delete profiles
-- **Log Viewer** — Real-time SSE log streaming for each gateway process
-- **Provider Testing** — Test LLM provider/model/API key combinations before deploying
-- **WhatsApp QR** — Scan QR code to link a WhatsApp number
-- **Platform Skills** — Monitor and manage ASR/TTS services; mofa-fm voice-clone registration via the voice_profiles deploy script
-- **Swarm Dispatch** — Inspect running fan-out dispatches, artifacts, and per-dispatch ledger
-- **Pipeline Runs** — Node tree, per-node cost, cancel/restart for in-flight runs
-- **Metrics** — Per-profile LLM provider QoS metrics (latency, error rates)
+### 2.4 First-run setup
 
-### 2.4 First-Run Setup Wizard
-
-When `octos serve` boots for the first time without an admin profile, the embedded dashboard launches a **setup wizard** that walks the operator through:
-
-1. **Deployment mode** — choose between local-only, self-hosted cloud + tenant, or Octos Cloud signup. Guidance text differs per mode.
-2. **SMTP configuration** — needed for OTP email login (skippable for local-only deployments).
-3. **LLM provider** — pick a provider, enter the API key, and run a live test before saving.
-4. **Admin profile** — name, channels, and optional Family Plan setup.
+Open Server setup in the web client to configure the server.
 
 Progress is tracked server-side via:
 
@@ -252,7 +232,7 @@ Progress is tracked server-side via:
 - `POST /api/admin/setup/complete` — finalize and create the admin profile
 - `POST /api/admin/setup/skip` — operator escape hatch (skips remaining optional steps)
 
-Source: `crates/octos-cli/src/api/admin_setup.rs`, `dashboard/src/pages/wizard/`.
+Source: `crates/octos-cli/src/api/admin_setup.rs`.
 
 ### 2.5 Stopping the Server
 
@@ -315,7 +295,8 @@ Octos supports 18 LLM provider families out of the box. Cloud providers require 
 | `r9s` | `R9S_API_KEY` | claude-sonnet-4-6 | Anthropic / OpenAI auto-detected | `r9s.ai` |
 | `deepseek` | `DEEPSEEK_API_KEY` | deepseek-chat | OpenAI-compatible | — |
 | `groq` | `GROQ_API_KEY` | llama-3.3-70b-versatile | OpenAI-compatible | — |
-| `moonshot` | `MOONSHOT_API_KEY` | kimi-k2.5 | OpenAI-compatible | `kimi` |
+| `moonshot` | `MOONSHOT_API_KEY` | kimi-k2.5 | OpenAI-compatible (`https://api.moonshot.ai/v1`) | `kimi` |
+| `moonshot-coding` | `KIMI_CODING_API_KEY` | k3 | OpenAI-compatible (`https://api.kimi.com/coding/v1`, Kimi Coding Plan) | `kimi-coding` |
 | `dashscope` | `DASHSCOPE_API_KEY` | qwen-max | OpenAI-compatible | `qwen` |
 | `minimax` | `MINIMAX_API_KEY` | MiniMax-Text-01 | OpenAI-compatible | — |
 | `minimax-cn` | `MINIMAX_CN_API_KEY` | MiniMax-M3 | OpenAI-compatible | `minimaxi` |
@@ -356,6 +337,19 @@ Octos supports 18 LLM provider families out of the box. Cloud providers require 
 3. Click "Create new API key" (新建 API Key)
 4. Copy the key
 5. Set it: `export MOONSHOT_API_KEY="your-key"`
+
+**Kimi Coding Plan (`moonshot-coding`, model `k3`):**
+1. Subscribe to the Kimi Coding Plan and get its `sk-kimi-…` key from the
+   [Kimi coding console](https://www.kimi.com/coding)
+2. Set it: `export KIMI_CODING_API_KEY="sk-kimi-…"`
+3. The family targets `https://api.kimi.com/coding/v1` and defaults to the
+   `k3` model (aliases: `kimi-coding`; key env fallbacks: `KIMI_API_KEY`,
+   `MOONSHOT_API_KEY`).
+4. Coding-plan keys and standard Moonshot keys are NOT interchangeable: the
+   coding endpoint rejects ordinary Moonshot keys, and the standard Moonshot
+   endpoint rejects coding-plan keys. Pick the family that matches your key —
+   the two are never auto-detected from a model name, so a coding key cannot
+   be silently routed to the wrong endpoint.
 
 **OpenAI:**
 1. Go to [OpenAI API Keys](https://platform.openai.com/api-keys)
@@ -413,7 +407,7 @@ Set `provider` and `model` in your config:
 ```json
 {
   "provider": "moonshot",
-  "model": "kimi-2.5",
+  "model": "kimi-k2.5",
   "api_key_env": "KIMI_API_KEY"
 }
 ```
@@ -559,7 +553,7 @@ Configure a priority-ordered fallback chain. If the primary provider fails (401,
 ```json
 {
   "provider": "moonshot",
-  "model": "kimi-2.5",
+  "model": "kimi-k2.5",
   "fallback_models": [
     {
       "provider": "deepseek",
@@ -618,11 +612,12 @@ The `web_search` tool uses multiple search providers with automatic fallback.
 | DuckDuckGo | *(none)* | Free | Always available, HTML scraping fallback |
 | Brave Search | `BRAVE_API_KEY` | Free tier: 2K queries/month | REST API |
 | You.com | `YDC_API_KEY` | Paid | Rich JSON results with snippets |
+| Keenable | `KEENABLE_API_KEY` | 100,000 free requests/month, then $4 per 1,000 ([pricing](https://docs.keenable.ai/pricing)) | Independent web index; results with page excerpts. Inert while the key is unset or empty |
 | Perplexity Sonar | `PERPLEXITY_API_KEY` | Paid | AI-synthesized answers with citations |
 
 ### 5.2 Provider Selection
 
-Providers are tried in order: **DuckDuckGo → Brave → You.com → Perplexity**. The first provider returning non-empty results wins. If all fail, DuckDuckGo results are returned as fallback.
+Providers are tried in order: **DuckDuckGo → Brave → You.com → Keenable → Perplexity**. The first provider returning non-empty results wins. If all fail, DuckDuckGo results are returned as fallback.
 
 **Auto-rotate on quota / rate-limit errors** (M8.10b, #578): if the active provider returns a quota-exhaustion or rate-limit error (HTTP 402, 429, or provider-specific error strings), `web_search` rotates to the next configured provider mid-call rather than surfacing the error. This makes the tool robust against quota churn without requiring agent-side retry logic.
 
@@ -661,12 +656,6 @@ Tools can be configured at runtime using the `/config` slash command. Settings p
 
 | Tool | Setting | Type | Default | Description |
 |------|---------|------|---------|-------------|
-| `news_digest` | `language` | `"zh"` / `"en"` | `"zh"` | Output language for news digests |
-| `news_digest` | `hn_top_stories` | 5-100 | 30 | Hacker News stories to fetch |
-| `news_digest` | `max_rss_items` | 5-100 | 30 | Items per RSS feed |
-| `news_digest` | `max_deep_fetch_total` | 1-50 | 20 | Total articles to deep-fetch |
-| `news_digest` | `max_source_chars` | 1000-50000 | 12000 | Per-source HTML char limit |
-| `news_digest` | `max_article_chars` | 1000-50000 | 8000 | Per-article content limit |
 | `deep_crawl` | `page_settle_ms` | 500-10000 | 3000 | JS render wait time (ms) |
 | `deep_crawl` | `max_output_chars` | 10000-200000 | 50000 | Output truncation limit |
 | `web_search` | `count` | 1-10 | 5 | Default number of search results |
@@ -681,7 +670,6 @@ Tools can be configured at runtime using the `/config` slash command. Settings p
 /config                              # Show all tool settings
 /config web_search                   # Show web_search settings
 /config set web_search.count 10      # Set default result count to 10
-/config set news_digest.language en  # Switch news digests to English
 /config reset web_search.count       # Reset to default (5)
 ```
 
@@ -788,7 +776,7 @@ Profiles are bot instances managed through the admin dashboard or API. Each prof
 
 1. Click "New Profile" on the dashboard
 2. Fill in: ID (slug), display name, provider, model, API key env var
-3. Add channels (Telegram token, WhatsApp bridge URL, etc.)
+3. Add channels (Telegram token, Feishu app credentials, etc.)
 4. Set system prompt
 5. Click "Create"
 
@@ -803,7 +791,7 @@ curl -X POST http://localhost:50080/api/admin/profiles \
     "enabled": false,
     "config": {
       "provider": "moonshot",
-      "model": "kimi-2.5",
+      "model": "kimi-k2.5",
       "api_key_env": "KIMI_API_KEY",
       "gateway": {
         "channels": [
@@ -938,7 +926,7 @@ curl -X POST http://localhost:50080/api/admin/test-provider \
   -H "Content-Type: application/json" \
   -d '{
     "provider": "moonshot",
-    "model": "kimi-2.5",
+    "model": "kimi-k2.5",
     "api_key_env": "KIMI_API_KEY"
   }'
 ```
@@ -956,77 +944,7 @@ Sub-accounts are child bot instances that inherit their parent profile's LLM pro
 - **Inherits from parent:** LLM provider, model, API keys, fallback chain
 - **Has its own:** Data directory, sessions, memory, skills, system prompt, channels
 - **ID format:** `{parent-id}--{slug}` (e.g., `dspfac--work-bot`)
-- **Managed via:** The `manage_account` tool (available in-chat) or the admin API
-
-### 9.2 In-Chat Sub-Account Management
-
-The `account-manager` bundled skill provides the `manage_account` tool. Users can manage sub-accounts by chatting with their bot naturally:
-
-#### List Sub-Accounts
-
-```
-User: Show me all my sub-accounts
-
-Bot: [uses manage_account tool with action="list"]
-     Here are your sub-accounts:
-     1. work-bot (dspfac--work-bot) - Running
-     2. news-bot (dspfac--news-bot) - Stopped
-```
-
-#### Create a Sub-Account
-
-```
-User: Create a new sub-account called "coding assistant" with the system prompt
-      "You are a coding expert specializing in Rust and Python."
-      Connect it to Telegram with token 123:ABC...
-
-Bot: [uses manage_account tool with action="create"]
-     Created sub-account "coding assistant" (dspfac--coding-assistant).
-     Telegram channel configured. Starting...
-```
-
-#### Start / Stop / Restart
-
-```
-User: Stop the work-bot sub-account
-Bot: [uses manage_account with action="stop", sub_account_id="dspfac--work-bot"]
-     Stopped work-bot.
-
-User: Restart the news-bot
-Bot: [uses manage_account with action="restart", sub_account_id="dspfac--news-bot"]
-     Restarted news-bot.
-```
-
-#### Update Configuration
-
-```
-User: Update my work-bot to only allow messages from Telegram user 5460262597
-
-Bot: [uses manage_account with action="update", sub_account_id="dspfac--work-bot",
-      telegram_senders="5460262597"]
-     Updated work-bot: Telegram sender whitelist set to [5460262597].
-```
-
-#### Delete a Sub-Account
-
-```
-User: Delete the old-bot sub-account
-
-Bot: [uses manage_account with action="delete", sub_account_id="dspfac--old-bot"]
-     Deleted sub-account old-bot and all its data.
-```
-
-#### Get Sub-Account Info
-
-```
-User: Show me details about the work-bot
-
-Bot: [uses manage_account with action="info", sub_account_id="dspfac--work-bot"]
-     work-bot (dspfac--work-bot):
-     - Status: Running
-     - Channels: Telegram (allowed: 5460262597)
-     - System prompt: "You are a work assistant."
-```
+- **Managed via:** The admin API
 
 ---
 
@@ -1040,7 +958,7 @@ The `switch_model` tool allows users to list available LLM providers and switch 
 User: What models are available?
 
 Bot: [uses switch_model tool with action="list"]
-     Current model: moonshot/kimi-2.5
+     Current model: moonshot/kimi-k2.5
 
      Available providers:
        - anthropic (default: claude-sonnet-4-20250514) [ready]
@@ -1062,7 +980,7 @@ User: Switch to deepseek-chat
 
 Bot: [uses switch_model tool with action="switch", model="deepseek-chat"]
      Switched to deepseek/deepseek-chat.
-     Previous model (moonshot/kimi-2.5) is kept as fallback.
+     Previous model (moonshot/kimi-k2.5) is kept as fallback.
 ```
 
 ```
@@ -1070,7 +988,7 @@ User: Use GPT-4o instead
 
 Bot: [uses switch_model tool with action="switch", model="gpt-4o"]
      Switched to openai/gpt-4o.
-     Previous model (moonshot/kimi-2.5) is kept as fallback.
+     Previous model (moonshot/kimi-k2.5) is kept as fallback.
 ```
 
 ### 10.3 How Fallback Works
@@ -1226,7 +1144,6 @@ There are three sub-agent surfaces:
 | `spawn` (`mode: "sync"`) | One child, parent blocks | Inline in same turn |
 | `spawn` (`mode: "background"`) | One child, parent continues | New inbound message via gateway |
 | `delegate` | One scoped child, parent blocks | Summary inline + transcript file (M8.7 sub-agent output router) |
-| `/api/swarm/dispatch` | N parallel sub-agents | Aggregated artifacts, validator-gated, per-dispatch ledger |
 
 ```
 User: Research this topic in depth using a sub-agent
@@ -1251,8 +1168,6 @@ Sub-agents can use different LLM models via `sub_providers`:
 ```
 
 **Sub-agent output router (M8.7)**: long sub-agent transcripts are summarized by `AgentSummaryGenerator` and the compact summary is surfaced in parent context, while the full transcript is persisted to disk for later inspection. This keeps parent context small even when delegating large research tasks.
-
-**Swarm dispatch**: for fan-out workloads use the swarm API instead of multiple spawns. A swarm dispatch fans a contract to N sub-agents, aggregates artifacts, runs them through a validator, and rolls cost up to the parent. State persisted at `crates/octos-swarm/src/persistence.rs`; ledger at `crates/octos-swarm/src/ledger.rs`.
 
 **`spawn_only` skill tools auto-route to background**: any plugin tool whose manifest declares `spawn_only: true` is intercepted at the execution layer (`crates/octos-agent/src/agent/execution.rs`) and forced into background mode regardless of caller intent. The agent gets an immediate "task started" acknowledgement, and the result is delivered later as a new inbound message. Sub-agents cannot spawn further sub-agents (deny-wins via `group:delegated`).
 
@@ -1295,78 +1210,47 @@ The heartbeat service reads `.octos/HEARTBEAT.md` every 30 minutes and sends its
 Check for new issues in the GitHub repo and summarize any urgent ones.
 ```
 
+### 11.10b Delivered Files: Outputs, Preview, Download and Recovery
+
+Tools that hand files back to you (`send_file`, and background tool results
+surfaced as `files_to_send`) produce **delivered files**. The server keeps a
+tenant-owned copy of each delivered file under per-profile retention-bounded
+storage, and the client's **Outputs** area lists them for preview and
+download (see the [Octoscode Web](https://github.com/octos-org/octoscode-web)
+client for the actual UI; this guide covers the server behaviour).
+
+**Download**: `GET /api/files/{filename}` (or the query variant) serves the
+file. Delivered files are profile-scoped: the server resolves them only when
+the requesting profile actually owns the delivered path — a file another
+profile delivered is never served (`403 access denied`), and there is no
+cross-profile fallback. Ordinary workspace files go through the same scoped
+resolution and are read with no-follow semantics.
+
+**Retention and eviction**: delivered copies are bounded per profile by
+total bytes — 50 GiB by default; the entry count is **unlimited by default**
+and only capped if you configure `max_entries` (no TTL or implicit count
+limit exists). When retention evicts a copy, the download endpoint answers
+`410` with `artifact_cleaned` — the copy is gone for good and the content
+must be regenerated from its source. Retention never touches your original
+workspace files, only the served copies.
+
+**Recovery after reopen/reconnect**: delivered copies persist on disk and do
+not depend on a live socket. The delivery event itself (`file/attached`,
+negotiated as `event.file_attached.v1`) is a durable ledger record: after a
+reconnect it is replayed as part of the event catch-up, and the client
+de-duplicates it against the manifest or you simply re-open the file from
+Outputs. Ownership stays profile- and exact-path-scoped — no cross-profile
+or cross-workspace sharing — and a copy remains recoverable until retention
+evicts it.
+
 ---
 
 ## 12. Bundled App Skills
 
 Bundled app skills ship as compiled binaries alongside the `octos` binary. On gateway startup they are written into `<octos_home>/bundled-app-skills/<name>/`, while operator or user customizations are installed into the active profile's `~/.octos/profiles/<profile>/data/skills/` directory so a re-deploy never overwrites them. The full list lives in `BUNDLED_APP_SKILLS` (`crates/octos-agent/src/bundled_app_skills.rs`):
 
-> **Bundled (auto-installed):** news, deep-search, deep-crawl, send-email, account-manager, time (binary `clock`), weather, smart-home, skill-evolve. Plus the platform-skill `voice`.
+> **Bundled (auto-installed):** deep-search, deep-crawl, weather, smart-home. Plus the platform-skill `voice`.
 
-Sections 12.8 (WeChat Bridge) and 12.11 (Harness Starters) below describe **workspace example crates** under `crates/app-skills/` that are *not* in `BUNDLED_APP_SKILLS` — they ship in the source tree as templates / transport helpers, not as auto-installed runtime skills.
-
-### 12.1 News Fetch
-
-**Tool name:** `news_fetch`
-**Always active:** Yes (automatically included in every conversation)
-
-Fetches raw news headlines and full article content from Google News RSS, Hacker News API, Yahoo News, Substack, and Medium. The tool returns raw data — the agent synthesizes it into a formatted digest.
-
-#### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `categories` | array of strings | all | News categories to fetch |
-| `language` | `"zh"` / `"en"` | `"zh"` | Language for the output digest |
-
-**Available categories:** `politics`, `world` / `international`, `business` / `commerce`, `technology` / `tech`, `science`, `entertainment` / `social`, `health`, `sports`
-
-#### Sample Chat Usage
-
-```
-User: Give me today's tech and world news in English
-
-Bot: [uses news_fetch with categories=["tech", "world"], language="en"]
-     📰 Tech News:
-     1. AI startup raises $500M in Series C funding...
-     2. New quantum computing breakthrough at MIT...
-
-     🌍 World News:
-     1. EU passes new digital regulations...
-     ...
-```
-
-```
-User: 请生成今日新闻速递
-
-Bot: [uses news_fetch with language="zh"]
-     📰 今日新闻速递
-
-     🔬 科技:
-     1. OpenAI发布新模型...
-
-     💼 商业:
-     ...
-```
-
-#### Cron Scheduling
-
-```
-User: Schedule a daily news digest at 8am Shanghai time
-
-Bot: [creates cron job]
-     Done! I'll send a news digest every morning at 8:00 AM (Asia/Shanghai).
-```
-
-#### Configuration
-
-```
-/config set news_digest.language en          # English output
-/config set news_digest.hn_top_stories 50    # Fetch 50 HN stories
-/config set news_digest.max_deep_fetch_total 30  # Deep-fetch 30 articles
-```
-
----
 
 ### 12.2 Deep Search
 
@@ -1492,136 +1376,6 @@ Bot: [uses deep_crawl with url="https://docs.example.com", max_depth=4, max_page
 
 ---
 
-### 12.4 Send Email
-
-**Tool name:** `send_email`
-
-Sends emails via SMTP or Feishu/Lark Mail API.
-
-#### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `to` | string | *(required)* | Recipient email address |
-| `subject` | string | *(required)* | Email subject |
-| `body` | string | *(required)* | Email body (plain text or HTML) |
-| `provider` | `"smtp"` / `"feishu"` | auto | Auto-detected from available env vars |
-| `html` | boolean | false | Treat body as HTML |
-| `attachments` | array | none | File attachments (SMTP only) |
-
-#### SMTP Environment Variables
-
-```bash
-export SMTP_HOST="smtp.gmail.com"
-export SMTP_PORT="465"
-export SMTP_USERNAME="your-email@gmail.com"
-export SMTP_PASSWORD="your-app-password"
-export SMTP_FROM="your-email@gmail.com"
-```
-
-#### Feishu Mail Environment Variables
-
-```bash
-export LARK_APP_ID="cli_..."
-export LARK_APP_SECRET="..."
-export LARK_FROM_ADDRESS="your-feishu-email@company.com"
-# Optional: LARK_REGION="global" for larksuite.com (default: feishu.cn)
-```
-
-#### Sample Chat Usage
-
-```
-User: Send an email to john@example.com with the subject "Meeting Notes"
-      and include today's meeting summary
-
-Bot: [uses send_email tool]
-     Email sent to john@example.com with subject "Meeting Notes".
-```
-
-```
-User: Send an HTML newsletter to newsletter@example.com
-
-Bot: [uses send_email with html=true]
-     Sent HTML email to newsletter@example.com.
-```
-
-```
-User: Email the report.pdf to the team lead
-
-Bot: [uses send_email with attachments=[{path: "/path/to/report.pdf"}]]
-     Sent email with attachment report.pdf to team-lead@example.com.
-```
-
----
-
-### 12.5 Account Manager
-
-**Tool name:** `manage_account`
-
-Manages sub-accounts under the current profile. See [Section 9](#9-sub-account-management) for detailed usage and examples.
-
-#### Actions
-
-| Action | Description |
-|--------|-------------|
-| `list` | List all sub-accounts |
-| `create` | Create a new sub-account |
-| `update` | Update sub-account settings |
-| `delete` | Delete a sub-account |
-| `info` | Get detailed sub-account info |
-| `start` | Start the sub-account's gateway |
-| `stop` | Stop the sub-account's gateway |
-| `restart` | Restart the sub-account's gateway |
-
-#### Sample Chat Usage
-
-```
-User: Create a sub-account for my work team with a Telegram bot
-
-Bot: [uses manage_account with action="create", name="work team",
-      system_prompt="You are a work assistant for the engineering team.",
-      telegram_token="123:ABC...", enable=true]
-     Created sub-account "work team" (mybot--work-team) and started it.
-     Telegram bot is now active.
-```
-
----
-
-### 12.6 Clock
-
-**Tool name:** `get_time`
-**Timeout:** 5 seconds
-**Requires network:** No
-**Context-triggered:** Activated when conversation mentions "time", "clock", "what time", "几点", "现在时间"
-
-Returns current date, time, day of week, and UTC offset for any timezone.
-
-#### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `timezone` | string | server local | IANA timezone name |
-
-**Common timezones:** `UTC`, `US/Eastern`, `US/Central`, `US/Pacific`, `Europe/London`, `Europe/Paris`, `Europe/Stockholm`, `Europe/Berlin`, `Asia/Shanghai`, `Asia/Tokyo`, `Asia/Seoul`, `Asia/Singapore`, `Australia/Sydney`
-
-#### Sample Chat Usage
-
-```
-User: What time is it in Tokyo?
-
-Bot: [uses get_time with timezone="Asia/Tokyo"]
-     It's currently 2:30 PM on Thursday, March 6, 2026 in Tokyo (JST, UTC+9).
-```
-
-```
-User: 现在纽约几点？
-
-Bot: [uses get_time with timezone="US/Eastern"]
-     纽约现在是凌晨12:30，2026年3月6日，星期五 (EST, UTC-5)。
-```
-
----
-
 ### 12.7 Weather
 
 **Tools:** `get_weather`, `get_forecast`
@@ -1678,12 +1432,6 @@ Bot: [uses get_forecast with city="New York, US", days=5]
      Looks like Saturday might have some light rain, but Sunday should be clear!
 ```
 
-### 12.8 WeChat Bridge
-
-**Binary:** `wechat-bridge`
-
-WebSocket bridge for WeChat personal accounts. Connects to the WeChat client via WebSocket and forwards messages to the gateway.
-
 ### 12.9 Smart Home
 
 **Tools:** `smart_home_list_devices`, `smart_home_control_device`
@@ -1722,37 +1470,6 @@ User: 把客厅的灯调暗一点
 Bot: [uses smart_home_control_device with device_id="lamp_1", params={"brightness": 30}]
      Sent to lamp_1: brightness=30
 ```
-
-### 12.10 Skill Evolve
-
-**Binary:** `skill-evolve`
-**Tool:** `skill_evolve` (single tool, foreground — not `spawn_only`)
-
-Manages **skill-evolution patches** that the runtime auto-generates whenever a plugin tool fails. Patches are proposed edits to a skill's `SKILL.md` that would have prevented the failure (clarified argument descriptions, missing trigger keywords, etc.). The agent invokes `skill_evolve` to inspect and act on the queue.
-
-`action` field selects the operation:
-
-| action | Effect |
-|---|---|
-| `list` | Show pending patches across all skills |
-| `apply` | Apply a queued patch to its target `SKILL.md` |
-| `discard` | Drop a queued patch without applying |
-| `consolidate` | Fold multiple related patches into a single edit |
-
-Patches are reviewed/applied through this tool — the skill does not self-modify silently. Useful when adapting a starter template to a specific deployment, or when a long-running deep-search session generated repeated friction-pattern feedback.
-
-### 12.11 Harness Starters
-
-Four starter-template skills under `crates/app-skills/harness-starter-{audio, coding, generic, report}/`. Each is a working example of a harnessed skill (with the contract tests, manifest, and SKILL.md) that you can copy and adapt for a custom domain skill:
-
-- `harness-starter-generic` — minimal echo-style harness for any text task
-- `harness-starter-coding` — code-task harness with worktree integration
-- `harness-starter-report` — report-generation harness with artifact production
-- `harness-starter-audio` — audio-task harness with attachment validation
-
-These are intended as templates — the `SKILL.md` for each says "Replace with a real ... when adapting the starter." See [docs/app-skill-dev-guide.md](./app-skill-dev-guide.md) for the full skill development guide.
-
----
 
 ## 13. Platform Skills (ASR/TTS)
 
@@ -2084,7 +1801,7 @@ The tool binary receives JSON input on stdin and outputs JSON on stdout:
 Profile gateways load skills from these directories, in priority order:
 
 1. `~/.octos/profiles/<profile>/data/skills/` (profile-scoped custom skills)
-2. `<octos_home>/bundled-app-skills/` (bundled: news, deep-search, etc.)
+2. `<octos_home>/bundled-app-skills/` (bundled: deep-search, etc.)
 3. `<octos_home>/platform-skills/` (admin-loaded platform skills, such as ASR/TTS)
 
 Standalone project runs can also load `<project>/.octos/plugins/` and
@@ -2370,28 +2087,16 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 | `BRAVE_API_KEY` | Brave Search API key |
 | `PERPLEXITY_API_KEY` | Perplexity Sonar API key |
 | `YDC_API_KEY` | You.com API key |
+| `KEENABLE_API_KEY` | Keenable Search API key |
 | **Channels** | |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token |
 | `DISCORD_BOT_TOKEN` | Discord bot token |
-| `DINGTALK_BOT_WEBHOOK` | DingTalk custom robot webhook URL |
-| `DINGTALK_BOT_SECRET` | DingTalk robot signing secret |
-| `SLACK_BOT_TOKEN` | Slack bot token |
-| `SLACK_APP_TOKEN` | Slack app-level token |
 | `FEISHU_APP_ID` | Feishu/Lark app ID |
 | `FEISHU_APP_SECRET` | Feishu/Lark app secret |
 | `WECOM_CORP_ID` | WeCom corp ID |
 | `WECOM_AGENT_SECRET` | WeCom agent secret |
 | `EMAIL_USERNAME` | Email account username |
 | `EMAIL_PASSWORD` | Email account password |
-| **Email (send-email skill)** | |
-| `SMTP_HOST` | SMTP server hostname |
-| `SMTP_PORT` | SMTP server port |
-| `SMTP_USERNAME` | SMTP username |
-| `SMTP_PASSWORD` | SMTP password |
-| `SMTP_FROM` | SMTP from address |
-| `LARK_APP_ID` | Feishu mail app ID |
-| `LARK_APP_SECRET` | Feishu mail app secret |
-| `LARK_FROM_ADDRESS` | Feishu mail from address |
 | **Voice** | |
 | `ASR_API_URL` | Dedicated batch-ASR service base URL; overrides OMiniX for transcription |
 | `OMINIX_API_URL` | OminiX ASR/TTS API URL |
@@ -2439,15 +2144,10 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
 │   │                           #  crates/octos-agent/src/bundled_app_skills.rs).
 │   │                           # Re-deploy refreshes this; user edits here are
 │   │                           # overwritten — put customizations under skills/.
-│   ├── news/                   # news_fetch
 │   ├── deep-search/            # multi-step research (plugin protocol v2)
 │   ├── deep-crawl/             # site crawl + synthesis (plugin protocol v2)
-│   ├── send-email/             # SMTP send
-│   ├── account-manager/        # sub-account ops
-│   ├── time/                   # time / timezone (binary "clock")
 │   ├── weather/                # Open-Meteo weather
 │   ├── smart-home/             # List/control devices via profile bridge
-│   └── skill-evolve/           # SKILL.md patch queue (foreground)
 ├── skills/                     # User-installed custom skills (precedence:
 │   │                           #  project > profile > global; not overwritten
 │   │                           #  by re-deploy).
@@ -2461,7 +2161,6 @@ Bot: [uses translate tool with text="Hello world", target_lang="JA"]
     └── chat_history            # Readline history (CLI)
 ```
 
-> **Not present in the runtime tree:** `harness-starter-{audio,coding,generic,report}` and `wechat-bridge` are workspace-only example/utility crates under `crates/app-skills/`. They build with `cargo build --workspace` but are not part of `BUNDLED_APP_SKILLS`, so the gateway never copies them into `~/.octos/bundled-app-skills/`. Don't expect to find them at runtime — open the source tree if you want the templates.
 
 ---
 

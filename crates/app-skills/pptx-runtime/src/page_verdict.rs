@@ -481,8 +481,11 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
         if !same && !evidence.contains(&bound) {
             evidence.push(bound);
         }
+        let fields = v
+            .as_object_mut()
+            .expect("verdict is a JSON object: its disposition was just assigned");
         for field in reserved {
-            v.as_object_mut().unwrap().remove(field);
+            fields.remove(field);
         }
         v
     } else {
@@ -590,6 +593,17 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
             }
         }
     }
+    let review_binding =
+        json!({"path":dest.strip_prefix(&ctx.root)?.to_string_lossy(),"sha256":digest});
+    let mut receipt = json!({"page":id,"candidate_id":request["candidate_id"],"verdict_id":verdict_id,
+        "review":review_binding,"archive":{"path":archive,"sha256":digest},"accepted":verdict["accepted"],
+        "score":verdict["score"],"notification_sent":false,"quality_approved":false});
+    match crate::repair_gate::followup(ctx, &plan, row, &verdict, &review_binding) {
+        Ok(Some(event)) => receipt["repair_event"] = event,
+        Ok(None) => {}
+        Err(error) => receipt["repair_route_error"] = json!(error.to_string()),
+    }
+    ctx.prepare_workflow_receipt("page_review_submit", &digest, &receipt)?;
     // Save the immutable version first. A retry after a crash can finish replacing the head.
     if ctx.path(&archive)?.exists() {
         ensure!(ctx.read(&archive)? == bytes, "archived verdict changed");
@@ -603,16 +617,6 @@ pub fn submit(ctx: &Context, request: &Value) -> Result<Value> {
         } else {
             ctx.write_new(&dest, &bytes)?;
         }
-    }
-    let mut receipt = json!({"page":id,"candidate_id":request["candidate_id"],"verdict_id":verdict_id,
-        "review":ctx.binding(&dest)?,"archive":ctx.binding(archive)?,"accepted":verdict["accepted"],
-        "score":verdict["score"],"notification_sent":false,"quality_approved":false});
-    // The verdict is already committed. If routing evidence is unavailable, the
-    // coordinator can reconcile it without asking the reviewer to sign again.
-    match crate::repair_gate::followup(ctx, &plan, row, &verdict, &receipt["review"]) {
-        Ok(Some(event)) => receipt["repair_event"] = event,
-        Ok(None) => {}
-        Err(error) => receipt["repair_route_error"] = json!(error.to_string()),
     }
     drop(_lock);
     crate::page_assembly::progress::after_publication(ctx, &plan, &mut receipt);

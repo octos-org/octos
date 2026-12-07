@@ -75,7 +75,9 @@ pub(crate) fn register(
         .as_ref()
         .or(observed)
         .context("source lines require a registered input with a canvas")?;
-    let canvas: [f64; 2] = serde_json::from_value(seed["canvas"].clone())?;
+    let canvas: [f64; 2] = serde_json::from_value(seed["canvas"].clone()).with_context(|| {
+        "source_lines ocr JSON must contain {source_sha256, canvas:[width_px,height_px], lines:[{text,box:[x,y,w,h]}]}; or omit ocr and pass additional_lines:[{text,box:[x,y,w,h]}] in original image pixels"
+    })?;
     ensure!(
         canvas.iter().all(|n| n.is_finite() && *n > 0.),
         "invalid source canvas"
@@ -181,7 +183,7 @@ pub(crate) fn intake(ctx: &Context, r: &Value) -> Result<Value> {
         data.as_ref(),
         additions.map(Vec::as_slice).unwrap_or_default(),
     )?
-    .context("supply the source OCR file on first admission")?;
+    .context("supply ocr (JSON with {source_sha256, canvas:[w,h], lines:[{text,box:[x,y,w,h]}]}) or additional_lines:[{text,box:[x,y,w,h]}] on first admission")?;
     if !pinned
         && let Err(error) = ctx.write_json(page_pin(page), &design)
         && original(ctx, page, Some(&design))?.is_none()

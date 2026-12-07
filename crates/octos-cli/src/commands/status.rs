@@ -44,6 +44,12 @@ const PROVIDER_ENV_VARS: &[(&str, &str)] = &[
     ("Zhipu", "ZHIPU_API_KEY"),
 ];
 
+fn print_section(title: &str) {
+    println!();
+    println!("{}", title.cyan().bold());
+    println!("{}", "─".repeat(50).dimmed());
+}
+
 fn show_system_status(cwd: &std::path::Path) -> Result<()> {
     println!("{}", "octos Status".cyan().bold());
     println!("{}", "═".repeat(50));
@@ -123,9 +129,7 @@ fn show_system_status(cwd: &std::path::Path) -> Result<()> {
     }
 
     // API keys
-    println!();
-    println!("{}", "API Keys".cyan().bold());
-    println!("{}", "─".repeat(50).dimmed());
+    print_section("API Keys");
 
     // #2415 — where `octos auth set-key` writes on this platform; the same
     // backend name `octos auth keys` prints, so both surfaces agree.
@@ -162,9 +166,7 @@ fn show_system_status(cwd: &std::path::Path) -> Result<()> {
     }
 
     // Bootstrap files
-    println!();
-    println!("{}", "Bootstrap Files".cyan().bold());
-    println!("{}", "─".repeat(50).dimmed());
+    print_section("Bootstrap Files");
 
     for name in &["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md"] {
         let path = data_dir.join(name);
@@ -178,9 +180,7 @@ fn show_system_status(cwd: &std::path::Path) -> Result<()> {
 
     // Gateway config
     if let Some(ref gw) = config.gateway {
-        println!();
-        println!("{}", "Gateway".cyan().bold());
-        println!("{}", "─".repeat(50).dimmed());
+        print_section("Gateway");
         println!(
             "  {}: {}",
             "Channels".dimmed(),

@@ -17,7 +17,7 @@ truth. See [independent pages](independent-pages.md) for coordinator behavior.
 For current visual evidence, `review_pack` includes full-page context plus matched
 native-pixel crops for every text object, even with no detector finding. Follow
 [object visual review](object-visual-review.md); merge the generated template's
-`object_reviews` into the cycle review. Use `review_submit` to bind authored observations to the reviewed pack without copying hashes; inspect and disposition `relation_signals` before submission. `evidence_record` reports missing/stale
+`object_reviews` into the cycle review. Use `review_submit` to bind authored observations to the reviewed pack without copying hashes; inspect and disposition `relation_signals` before submission. `review_submit` reports missing/stale
 object observations as `object_coverage` unknowns. Existing comparison/QA checks
 remain required; the template is intentionally not an approval.
 
@@ -26,8 +26,8 @@ template, identifying each page/region/label finding. Rust binds `comparison_key
 and `evidence_sha256` rather than asking the model to transcribe hidden digests.
 Changed panels, stale receipts and unknown IDs are rejected. Missing observations
 stay unknown; a valid receipt does not establish visual quality. For a separate
-`compare_cycle` report, pass its manifest as `comparisons` to `review_pack` and
-to the later `evidence_record`; preserve that exact report during review.
+`compare_cycle` report, pass its manifest as `comparisons` to `review_pack`;
+preserve that exact report during review.
 
 ## Build and render
 
@@ -72,16 +72,45 @@ unknown. Grouped text, chart labels, raster text, semantic glyph ownership and
 occlusion require the model's visual review. Font substitution is reported.
 Never convert these limitations into a successful check.
 
-## Fewer model round trips
+## Fewer model round trips (`review_sheet`, auto-preview `cycle`, and `operations`)
 
-Use `operations` for mechanical steps whose arguments are already known. They run
+- **`cycle` auto-preview:** Every `cycle` automatically emits `review-overview.jpg` (side-by-side `[design | render]` compact JPEG when `design` is set, ~150–300 KB) and attaches it directly in `model_media` (pass `"attach_preview": false` to disable).
+- **`review_sheet` (preferred over `crop`):** Standalone top-level `crop` is disabled. Use `review_sheet` with `.jpg` output to pack up to 16 tiles or side-by-side `(left / [middle] / right)` cropped comparisons into ONE compact JPEG returned directly in `model_media`:
+
+```json
+{"action":"review_sheet","output":"work/overview.jpg","columns":2,"items":["delivery/P01-preview.png","delivery/P03-preview.png","delivery/P10-preview.png","delivery/P17-preview.png"]}
+{"action":"review_sheet","output":"work/p17-zoom.jpg","items":[{"label":"phone","left":"input/p17/original.png","right":"delivery/P17-preview.png","box":[0.05,0.22,0.48,0.65]},{"label":"cards","left":"input/p17/original.png","right":"delivery/P17-preview.png","box":[0.55,0.22,0.42,0.60]}]}
+```
+
+`box` accepts `[x, y, width, height]` in `0..1` normalized fractions (automatically mapping across mismatched original/render dimensions such as `2752x1536` vs `1600x900`) or pixel coordinates in `left`'s space. Top border stripe: blue = left (reference), amber = middle (plate), green = right (candidate).
+
+Use `operations` to bundle mechanical `patch` + `cycle` + `review_sheet` (or `crop`) steps in one call. They run
 in order under the ordinary validators. A failure returns `completed_steps`,
 `failed_step` and the successful prefix; it is **not a rollback**. Do not repeat
 completed edits blindly. Nested operations are rejected.
 
 ```json
-{"action":"operations","steps":[{"action":"crop","input":"render.png","box":[100,200,500,180],"output":"review/current.png"},{"action":"ocr","input":"review/current.png"}],"images":["reference.png","review/current.png"]}
+{"action":"operations","steps":[{"action":"patch","spec":"work/d1.json","output":"work/d2.json","edits":[]},{"action":"cycle","spec":"work/d2.json","output":"work/c2","width":1376},{"action":"review_sheet","output":"work/c2/zoom.jpg","items":[{"label":"header","left":"input/original.png","right":"work/c2/rendered/slide-001.png","box":[0.0,0.0,1.0,0.22]}]}]}
 ```
+
+Note: `box` is always `[x, y, width, height]` in source image pixels (never `[x1, y1, x2, y2]`). Only include `{"action":"ocr",...}` when `doctor` reports `ocr.available: true` (macOS Vision); on Linux, use supplied OCR JSON files instead.
+
+### Source-line registration (`source_lines`) and `raster_overlap`
+
+Register original text lines before drafting only when you have either an `octos-source-lines-v1` OCR JSON (`{"source_sha256":"<sha256 of design>","canvas":[w,h],"lines":[{"text":"...","box":[x,y,w,h]}]}`) or explicit `additional_lines`:
+
+```json
+{"action":"source_lines","page":"p1","design":"input/original.png","ocr":"work/p1-source-ocr.json"}
+{"action":"source_lines","page":"p1","design":"input/original.png","additional_lines":[{"text":"Title","box":[100,50,600,70]}]}
+```
+
+For `raster_overlap`, pass both `cycle` (path to `cycle.json`) and a fresh `output` path:
+
+```json
+{"action":"raster_overlap","cycle":"work/cyc1/cycle.json","output":"work/cyc1/overlap.json","objects":["p1/t01"]}
+```
+
+For any action schema on the fly, call `{"action":"help","topic":"<action>"}`.
 
 This returns measurements AND real image attachments in one tool result. `images`
 are workspace paths, validated and snapshotted by Octos. A failed media attachment
@@ -99,10 +128,8 @@ Group indexes are zero-based. Select related regions that can be evaluated toget
 retain separate findings for each object. Keep full-page sweeps for unexpected
 regressions. Grouping does not waive independent review or compare quality scores.
 
-To reuse completed checks, pass `previous_cycle` and `previous_review` to the next
-`review_pack`. Rust reuses only passing evidence with unchanged local pixels,
-text/style, neighbor declarations and required checks. Changed regions stay in
-`objects_requiring_review`. Cached processing is not a cached visual verdict. For a repeated crop, set `receipt` to save the
+Pass `previous_cycle` to the next `review_pack` for matched before/current crops.
+Cached processing is not a cached visual verdict. For a repeated crop, set `receipt` to save the
 processing record, then pass its `{path,sha256}` binding as `reuse` in a later
 crop request. Exact source bytes, algorithm and viewport must match; changed
 inputs recompute, tampered receipts/artifacts fail. The new output remains a
@@ -304,7 +331,7 @@ Older cycles can be checked without rebuilding or modifying them:
 ```
 
 Supply `"comparisons":"checks/old-comparisons/manifest.json"` on their
-`evidence_record` call. Keep the same task and history.
+`review_pack` call.
 
 For older cycles, first run `inspect` with that `cycle` and a fresh `output` if
 isolated native glyph bounds are needed, then pass `"inspection":"checks/inspection.json"`
@@ -350,12 +377,8 @@ only explain ink position/extent findings, not line clearance, peer alignment or
 uncertain geometry. Missing findings stay unknown; wrong/stale context hashes fail.
 These checks establish evidence coverage, not correctness of the model's judgment.
 
-`evidence_record` automatically carries forward recorded judgments when all three
-image hashes, label inputs and analysis versions are unchanged. Submit fresh entries only for changed pages or revised
-judgments, plus the current `cycle_sha256` and ordinary review coverage. Omitted
-unchanged defects stay active. Stale explicit entries fail; stale retained entries
-become unreviewed. Do not discard references or reset the task to clear evidence.
-The returned `comparison_coverage` identifies missing pages/regions and defects.
+Stale explicit entries fail. Do not discard references to clear evidence. The
+returned `comparison_coverage` identifies missing pages/regions and defects.
 
 `inspect`/`cycle` also report `ownership_unverified_objects` and
 `visual_review_groups`. The report's `visual_review_queue` groups flagged labels
@@ -401,48 +424,25 @@ Native rotation cannot reproduce arbitrary perspective text.
 ## Review and completion
 
 Keep the peer workflow in [peer review and exit](peer-review-exit.md).
-`evidence_init` takes task_id, explicit stagnant_attempts and
-workspace-relative deliverable files (not directories). Under Octos, omit owner_agent: the host injects the execution identity (full session ID for peers; agent ID for native workers), including CLI helpers launched through its shell tools. A conflicting nickname is rejected. Prefer the registered `pptx_tool` for evidence operations; a helper launched by Octos is not a standalone CLI. Only an independently launched standalone CLI supplies the real owner explicitly. Never pass a nickname to make `owner_matches` appear true; require `runtime_consumed_current_evidence` before claiming that the outer loop consumed evidence. It preserves existing task policy/history.
-It connects to Octos's existing continuation observer, not another scheduler.
 
-Declare stable final delivery paths, not a temporary attempt's PNG name. Before
-recording, copy the checked PPTX and preview bytes to those final paths. A fresh
-`cycle` binds its source manifest and external page JSON as well as its outputs;
-changed source files require a new cycle. Old cycles without source provenance
-cannot certify an editable source JSON delivery.
+Declare stable final delivery paths, not a temporary attempt's PNG name. Copy the
+checked PPTX and preview bytes to those final paths. A fresh `cycle` binds its
+source manifest and external page JSON as well as its outputs; changed source
+files require a new cycle.
 
-If an existing policy names obsolete delivery paths, call `evidence_retarget`
-with `deliverables` and a concrete `reason`. It changes only file locations and
-publishes an audited revision; the task, owner, checks, thresholds, findings and
-stagnation history remain unchanged. Never call `evidence_init` again, delete
-state, or rename the task to repair a path mismatch. After retargeting, record the
-current checked cycle and require `delivery_bindings_current: true` in status.
-Retargeting does not approve a page or change a cover-only review into a full-deck
-review. After all checks for the current batch pass, include
-`extend_scope_reason` on `evidence_record` with a new cycle containing every old
-page plus the next authorized pages. This archives the previous policy, snapshot
-and findings, keeps attempt numbering and records the larger scope. It does not
-approve the new pages: missing review coverage stays unknown. The observer uses
-the larger batch as the new comparison baseline, retaining the old state in an
-archive. Removing pages or expanding an unfinished batch is rejected. For an
-unchanged scope, just record a fresh cycle; do not restore stale source bytes to
-match a past snapshot. Do not end the task after each batch: finish review, then
-continue the already authorized remaining pages.
-
-Every `cycle` now includes `native_qa`. `evidence_record` independently reopens
-and measures the actual PPTX, and combines the machine result with the review.
-A model-authored `pass`, dismissal, altered inspection JSON, or old QA report
-cannot clear machine findings. `qa_check` can also run separately; its standalone
-CLI exits 2 for fail/unknown. Tool invocation success is not QA acceptance.
-Use `qa_help` for the embedded schema, retained constraints and enforcement limits.
-Repair the actual text against its independent artwork owner; do not move or
-remove the acceptance target. Missing ownership/measurement stays unknown.
-Native geometry passing does not approve aesthetics or replace image comparison.
+Every `cycle` includes `native_qa`. A model-authored `pass`, dismissal, altered
+inspection JSON, or old QA report cannot clear machine findings. `qa_check` can
+also run separately; its standalone CLI exits 2 for fail/unknown. Tool invocation
+success is not QA acceptance. Use `qa_help` for the embedded schema and
+enforcement limits. Repair the actual text against its independent artwork owner;
+do not move or remove the acceptance target. Missing ownership/measurement stays
+unknown. Native geometry passing does not approve aesthetics or replace image
+comparison.
 
 After each checked cycle, write a model/human review. For reference pages also
-include the `comparisons` entries described above; the minimal example below
-only supplies the ordinary coverage/findings. Missing comparison entries reuse
-unchanged recorded judgments, otherwise remain unknown.
+include the `comparisons` entries described above. Finding states are open,
+unknown, resolved and dismissed; each finding needs current rendered evidence and
+a reason. Missing review coverage is unknown.
 
 ```json
 {
@@ -451,16 +451,6 @@ unchanged recorded judgments, otherwise remain unknown.
   "findings":[{"id":"caption-baseline","check":"readability","state":"open","note":"Caption baseline does not follow its local sign","evidence":"attempts/a/rendered/slide-001.png"}]
 }
 ```
-
-Call `evidence_record` with cycle and review paths. States: open, unknown,
-resolved, dismissed. Each finding needs current rendered evidence and a reason.
-Omitted unresolved findings remain unresolved. Missing review coverage is unknown.
-Identical evidence is idempotent and does not count as another attempt.
-`evidence_status` reports configured_owner, runtime_owner and owner_matches, then checks whether the kernel consumed
-the exact policy/evidence hashes. It does not infer process liveness or approval.
-It also returns `unbound_deliverables`; fix those before handing off. Recording
-rejects unmatched delivery files immediately rather than deferring this error to
-the end of the agent turn.
 
 Rendering success never means the deck is done. Reconcile copy, artwork and actual
 readability separately, retain unresolved defects, and follow the existing peer

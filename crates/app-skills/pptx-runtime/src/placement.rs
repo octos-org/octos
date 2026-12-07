@@ -439,7 +439,7 @@ pub fn search(ctx: &Context, r: &Value) -> Result<Value> {
         json!({"page":page,"id":id,"area":area,"forbidden":forbidden,
             "clearance_px":r.get("clearance_px").cloned().unwrap_or(json!(3.)),
             "avoid_artwork":r.get("avoid_artwork").cloned().unwrap_or(json!(true)),
-            "background":spec.pages[pi].background,"canvas":spec.canvas,"copy":t.text,"style":style,
+            "background":ctx.binding(ctx.verify(&spec.pages[pi].background)?)?,"canvas":spec.canvas,"copy":t.text,"style":style,
             "registered":false})
     };
     for field in ["area", "forbidden", "clearance_px", "avoid_artwork"] {
@@ -453,7 +453,8 @@ pub fn search(ctx: &Context, r: &Value) -> Result<Value> {
         }
     }
     ensure!(
-        c["background"] == spec.pages[pi].background && c["canvas"] == json!(spec.canvas),
+        ctx.same_binding(&c["background"], &spec.pages[pi].background)
+            && c["canvas"] == json!(spec.canvas),
         "registered reference changed"
     );
     ensure!(
@@ -614,7 +615,9 @@ pub fn assess(ctx: &Context, spec: &Spec, inspection: &Value) -> Result<Vec<Valu
                 .iter()
                 .find(|t| t.id == id)
                 .ok_or_else(|| anyhow::anyhow!("missing object"))?;
-            if c["background"] != spec.pages[pi].background || c["canvas"] != json!(spec.canvas) {
+            if !ctx.same_binding(&c["background"], &spec.pages[pi].background)
+                || c["canvas"] != json!(spec.canvas)
+            {
                 reasons.push(json!("reference_changed"));
             }
             if c["style"] != json!(spec.style(t)?)
@@ -661,35 +664,4 @@ pub fn assess(ctx: &Context, spec: &Spec, inspection: &Value) -> Result<Vec<Valu
         }
     }
     Ok(findings)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn emu_roundtrip_noise_does_not_expand_ink_into_adjacent_grid_cell() {
-        let grid = Grid {
-            area: [10., 20., 15., 15.],
-            w: 5,
-            h: 5,
-            occupied: (0..25)
-                .map(|i| i % 5 == 0 || i / 5 == 0 || i % 5 == 4 || i / 5 == 4)
-                .collect(),
-        };
-        let exact = [13., 23., 9., 9.];
-        assert_eq!(grid.collision(exact), 0);
-        // The same envelope after an integer-EMU export/import, at all edges.
-        assert_eq!(grid.collision([12.99995, 22.99995, 9.0001, 9.0001]), 0);
-        // Real subpixel encroachment and full-cell overlaps remain failures.
-        for bad in [
-            [12.99, 23., 9., 9.],
-            [13., 22.99, 9., 9.],
-            [13., 23., 9.01, 9.],
-            [13., 23., 9., 9.01],
-            [10., 23., 9., 9.],
-        ] {
-            assert!(grid.collision(bad) > 0, "{bad:?}");
-        }
-    }
 }

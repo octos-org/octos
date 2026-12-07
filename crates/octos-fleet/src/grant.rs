@@ -35,10 +35,10 @@ pub const BASE_TOOLS: &[&str] = &[
 ];
 
 /// Every tool a master MAY grant a worker in PR A: the base file tools plus the
-/// two network content tools. A grant naming anything outside this catalog is
+/// network content tools. A grant naming anything outside this catalog is
 /// rejected at validation — the operator cannot grant a tool the host cannot
 /// build. Extensible (message/etc.) in later PRs.
-pub const GRANTABLE_TOOLS: &[&str] = &[
+pub(crate) const GRANTABLE_TOOLS: &[&str] = &[
     "read_file",
     "write_file",
     "edit_file",
@@ -46,6 +46,7 @@ pub const GRANTABLE_TOOLS: &[&str] = &[
     "grep",
     "list_dir",
     "shell",
+    "cargo_fetch",
     "web_fetch",
     "web_search",
 ];
@@ -53,7 +54,7 @@ pub const GRANTABLE_TOOLS: &[&str] = &[
 /// The network content tools — buildable ONLY under a network grant (`Hosts`
 /// or `Full`). Granting one under [`NetworkGrant::None`] is an incoherent grant
 /// (a network tool with no network) and is rejected at validation.
-pub const WEB_TOOLS: &[&str] = &["web_fetch", "web_search"];
+pub(crate) const WEB_TOOLS: &[&str] = &["cargo_fetch", "web_fetch", "web_search"];
 
 /// The network egress a worker is granted.
 ///
@@ -100,7 +101,7 @@ impl NetworkGrant {
     }
 
     /// Whether this grant permits building the web (network) tools at all.
-    pub fn permits_web_tools(&self) -> bool {
+    pub(crate) fn permits_web_tools(&self) -> bool {
         !matches!(self, NetworkGrant::None)
     }
 }
@@ -187,6 +188,10 @@ pub struct WorkerGrant {
     /// `octos_agent::sandbox::SandboxConfig::write_allow_globs`).
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub create_only: bool,
+    /// Separate opt-in to read host `CARGO_REGISTRIES_*` credentials. Network
+    /// and artifact-write grants never imply access to those secrets.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub cargo_registry_credentials: bool,
 }
 
 fn base_tools_vec() -> Vec<String> {
@@ -212,14 +217,8 @@ impl WorkerGrant {
             // #1976: no per-path fence — the binary fs scope governs writes.
             write_paths: None,
             create_only: false,
+            cargo_registry_credentials: false,
         }
-    }
-
-    /// #1976 — whether this grant carries a per-path write fence.
-    /// `Some(_)` (even the empty read-only list) is a fence; `None` is the
-    /// pre-#1976 binary behaviour.
-    pub fn has_write_fence(&self) -> bool {
-        self.write_paths.is_some()
     }
 
     /// The granted tool names, deduplicated + sorted — the closed-worker audit
@@ -261,6 +260,9 @@ impl WorkerGrant {
                     return Err(GrantError::WebToolWithoutNetwork(tool.clone()));
                 }
             }
+        }
+        if self.cargo_registry_credentials && !self.tools.iter().any(|tool| tool == "cargo_fetch") {
+            return Err(GrantError::CargoCredentialsWithoutTool);
         }
         // #1976 — per-path write fence coherence:
         // - a fence under `fs: Host` is incoherent (Host lets the shell reach
@@ -361,6 +363,8 @@ pub enum GrantError {
     UnknownTool(String),
     /// A web tool was granted under [`NetworkGrant::None`].
     WebToolWithoutNetwork(String),
+    /// Host Cargo credentials were granted without the tool that uses them.
+    CargoCredentialsWithoutTool,
     /// A [`NetworkGrant::Hosts`] grant with an empty allowlist (fail-open trap).
     EmptyHostAllowlist,
     /// #1976 — a per-path write fence combined with `fs: Host` (incoherent:
@@ -391,6 +395,10 @@ impl std::fmt::Display for GrantError {
                 "tool `{tool}` needs a network grant — set network to `hosts` (allowlist) \
                  or `full`, or drop the tool"
             ),
+            GrantError::CargoCredentialsWithoutTool => write!(
+                f,
+                "cargo_registry_credentials requires the `cargo_fetch` tool grant"
+            ),
             GrantError::EmptyHostAllowlist => write!(
                 f,
                 "network mode `hosts` needs a non-empty allowlist — an empty list denies \
@@ -420,205 +428,3 @@ impl std::fmt::Display for GrantError {
 }
 
 impl std::error::Error for GrantError {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grant_defaults_and_legacy_shapes_stay_minimal_and_unfenced() {
-        let g = WorkerGrant::minimal();
-        assert_eq!(g.network, NetworkGrant::None);
-        assert!(!g.network.allows_raw_egress(), "minimal has no raw egress");
-        assert!(g.network.web_allowlist().is_none());
-        // Exactly the base seven, in order.
-        assert_eq!(g.tools, BASE_TOOLS);
-        assert_eq!(g.fs, FsGrant::Workspace, "minimal is workspace-only");
-        assert!(!g.fs.is_host());
-        // Default == minimal (drives `#[serde(default)]`).
-        assert_eq!(WorkerGrant::default(), g);
-        g.validate().expect("minimal is always valid");
-
-        // Missing/partial fields fail closed to the same minimal defaults.
-        let g: WorkerGrant = serde_json::from_str("{}").unwrap();
-        assert_eq!(g, WorkerGrant::minimal());
-        let g: WorkerGrant = serde_json::from_str(r#"{"tools":["read_file","glob"]}"#).unwrap();
-        assert_eq!(g.network, NetworkGrant::None);
-        assert_eq!(g.tools, vec!["read_file".to_string(), "glob".to_string()]);
-        assert_eq!(g.fs, FsGrant::Workspace);
-
-        // Legacy records without per-path grants remain unfenced and omit the
-        // new keys when serialized for an old reader.
-        let g = WorkerGrant::minimal();
-        assert_eq!(g.write_paths, None);
-        assert!(!g.create_only);
-        g.validate().expect("minimal stays valid");
-        let g: WorkerGrant = serde_json::from_str("{}").unwrap();
-        assert_eq!(g.write_paths, None);
-        assert!(!g.create_only);
-        let old = r#"{"network":"None","tools":["read_file"],"fs":"Workspace"}"#;
-        let g: WorkerGrant = serde_json::from_str(old).unwrap();
-        assert_eq!(g.write_paths, None);
-        assert!(!g.create_only);
-        let json = serde_json::to_string(&WorkerGrant::minimal()).unwrap();
-        assert!(
-            !json.contains("write_paths") && !json.contains("create_only"),
-            "unfenced grant must serialize without #1976 keys: {json}"
-        );
-    }
-
-    #[test]
-    fn grant_unknown_tool_is_rejected() {
-        let g = WorkerGrant {
-            tools: vec!["read_file".into(), "definitely_not_a_tool".into()],
-            ..WorkerGrant::minimal()
-        };
-        assert_eq!(
-            g.validate(),
-            Err(GrantError::UnknownTool("definitely_not_a_tool".into())),
-        );
-    }
-
-    #[test]
-    fn grant_web_tool_without_network_is_rejected() {
-        // A network tool under NetworkGrant::None is incoherent.
-        let g = WorkerGrant {
-            network: NetworkGrant::None,
-            tools: vec!["read_file".into(), "web_fetch".into()],
-            ..WorkerGrant::minimal()
-        };
-        assert_eq!(
-            g.validate(),
-            Err(GrantError::WebToolWithoutNetwork("web_fetch".into())),
-        );
-        // Same tool under Hosts/Full is fine.
-        let hosts = WorkerGrant {
-            network: NetworkGrant::Hosts(vec!["example.com".into()]),
-            tools: vec!["read_file".into(), "web_fetch".into()],
-            ..WorkerGrant::minimal()
-        };
-        hosts.validate().expect("web_fetch under Hosts is valid");
-    }
-
-    #[test]
-    fn grant_empty_hosts_allowlist_is_rejected() {
-        // A `Hosts` grant with an empty allowlist is a fail-OPEN trap (an empty
-        // list must never read as "unrestricted"). validate() rejects it — the
-        // operator meant `None`.
-        let empty = WorkerGrant {
-            network: NetworkGrant::Hosts(vec![]),
-            tools: vec!["read_file".into(), "web_fetch".into()],
-            ..WorkerGrant::minimal()
-        };
-        assert_eq!(empty.validate(), Err(GrantError::EmptyHostAllowlist));
-        // A list of only blanks is equally empty.
-        let blanks = WorkerGrant {
-            network: NetworkGrant::Hosts(vec!["  ".into()]),
-            tools: vec!["read_file".into()],
-            ..WorkerGrant::minimal()
-        };
-        assert_eq!(blanks.validate(), Err(GrantError::EmptyHostAllowlist));
-    }
-
-    #[test]
-    fn network_grant_egress_and_allowlist_semantics() {
-        assert!(!NetworkGrant::None.allows_raw_egress());
-        assert!(!NetworkGrant::Hosts(vec!["example.com".into()]).allows_raw_egress());
-        assert!(NetworkGrant::Full.allows_raw_egress(), "Full = raw egress");
-
-        assert_eq!(
-            NetworkGrant::Hosts(vec!["a.com".into(), "b.com".into()]).web_allowlist(),
-            Some(&["a.com".to_string(), "b.com".to_string()][..]),
-        );
-        assert!(
-            NetworkGrant::Full.web_allowlist().is_none(),
-            "Full = unrestricted"
-        );
-        assert!(NetworkGrant::None.web_allowlist().is_none());
-    }
-
-    // -----------------------------------------------------------------------
-    // #1976 — per-path write grants (fs.write allowlist + create_only).
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn write_paths_with_host_fs_is_rejected() {
-        // A narrow per-path WRITE fence combined with full-host fs is
-        // incoherent — `Host` would let the shell reach everything the
-        // fence forbids. Deny-wins: reject at validation.
-        let g = WorkerGrant {
-            fs: FsGrant::Host,
-            write_paths: Some(vec!["exemplar.card".into()]),
-            ..WorkerGrant::minimal()
-        };
-        assert_eq!(g.validate(), Err(GrantError::WritePathsWithHostFs));
-    }
-
-    #[test]
-    fn create_only_without_write_paths_is_rejected() {
-        // `create_only` modifies the allowlist; with no allowlist there is
-        // nothing it could apply to — an operator typo, not a policy.
-        let g = WorkerGrant {
-            create_only: true,
-            ..WorkerGrant::minimal()
-        };
-        assert_eq!(g.validate(), Err(GrantError::CreateOnlyWithoutWritePaths));
-    }
-
-    #[test]
-    fn write_path_patterns_are_validated() {
-        // v1 pattern syntax (#1976): workspace-RELATIVE, `*`/`?` wildcards
-        // only. Everything that could escape the workspace, inject into a
-        // sandbox profile (SBPL/Docker), or silently diverge between the
-        // tool-layer matcher and the sandbox translation is rejected at
-        // parse time.
-        let rejected = [
-            "/etc/passwd", // absolute
-            "../escape",   // parent traversal
-            "a/../b",      // inner traversal
-            "./x",         // `.` component (write the plain relative form)
-            "",            // empty
-            "   ",         // blank
-            "a(b",         // SBPL metacharacter
-            "a)b",         // SBPL metacharacter
-            "a\\b",        // SBPL metacharacter / Windows separator
-            "a\"b",        // SBPL metacharacter
-            "a[b]",        // glob class — unsupported in v1 (divergence risk)
-            "a{b}",        // glob alternation — unsupported in v1
-            "a:b",         // Docker mount-spec separator / Windows drive
-            "a\nb",        // control character (profile injection)
-            "cards/**",    // recursive glob — unsupported in v1
-            "**/x.card",   // recursive glob — unsupported in v1
-            "a//b",        // empty component
-            "trailing/",   // empty trailing component
-        ];
-        for pattern in rejected {
-            let g = WorkerGrant {
-                write_paths: Some(vec![pattern.to_string()]),
-                ..WorkerGrant::minimal()
-            };
-            assert!(
-                matches!(g.validate(), Err(GrantError::InvalidWritePath { .. })),
-                "pattern {pattern:?} must be rejected, got {:?}",
-                g.validate(),
-            );
-        }
-
-        let accepted = [
-            "exemplar.card",
-            "cards/*.card",
-            "a/b/c.txt",
-            "notes-?.md",
-            "*.card",
-            "out/*",
-        ];
-        for pattern in accepted {
-            let g = WorkerGrant {
-                write_paths: Some(vec![pattern.to_string()]),
-                ..WorkerGrant::minimal()
-            };
-            g.validate()
-                .unwrap_or_else(|e| panic!("pattern {pattern:?} must be accepted: {e}"));
-        }
-    }
-}

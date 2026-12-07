@@ -2,10 +2,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use eyre::WrapErr;
 use octos_bus::ChannelManager;
 
-use super::settings_str;
+use super::require_env_setting;
 use crate::config::ChannelEntry;
 
 pub fn register(
@@ -14,9 +13,7 @@ pub fn register(
     shutdown: &Arc<AtomicBool>,
     media_dir: &Path,
 ) -> eyre::Result<()> {
-    let env = settings_str(&entry.settings, "token_env", "DISCORD_BOT_TOKEN");
-    let token =
-        std::env::var(&env).wrap_err_with(|| format!("{env} environment variable not set"))?;
+    let token = require_env_setting(&entry.settings, "token_env", "DISCORD_BOT_TOKEN")?;
     // #1506 — explicit channel/guild → profile map. A malformed map is a
     // hard config error (channel refused at startup), never a silent
     // fall-back to the default profile.

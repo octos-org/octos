@@ -45,19 +45,19 @@
 
 下列属于 **插件工具**（本指南）：
 
-- **`fm_tts`**、**`mofa_slides`**、**`mofa_publish`**、**`search`**（原 `deep_search`）— 能力本身。每个都是具体实现，常包装外部运行时（Python、Chromium、原生 CLI），版本独立于宿主。
+- **`fm_tts`**、**`pptx_tool`**、**`mofa_publish`**、**`search`**（原 `deep_search`）— 能力本身。每个都是具体实现，常包装外部运行时（Python、Chromium、原生 CLI），版本独立于宿主。
 - **`qwen-tts`** 声音克隆 — 包装外部 HTTP API + 鉴权；按租户凭据；无需重编 octos 即可更新。
 
 下列才适合作为**插件 hook**（仅在它属于**可选增强**、缺失也不影响工具本身的情况下）：
 
 - **指标 / 审计** hooks（after_tool_call）：把 cost / latency 上报到外部系统。失败也没事 — 工具该跑还是跑了。
-- **频道侧通知**：完成时 ping Slack。可选。
+- **频道侧通知**：完成时 ping Telegram。可选。
 
 ### pipeline-guard 案例研究（历史）
 
 `pipeline-guard` 曾是一个插件 hook，其失败模式具体展示了正确性关键的不变量与尽力而为增强之间的类别错位。它的内联替代实现以及后来未使用的 `octos-pipeline` crate 均已删除；crate 删除于 #3044，早期代码可从 git 历史查阅。值得保留的经验是：对于正确性关键、不可定制的逻辑，小型确定性的进程内函数与类型化失败路径，胜过独立二进制、JSON IPC 和 manifest 解析器。
 
-**推广** — 如果将来其他工具也需要类似的调用前参数加工（比如 `mofa_slides` 强制套用默认 style），应该让 workspace 契约框架新增变体，而不是每个工具自己加一个 hook 插件：
+**推广** — 如果将来其他工具也需要类似的调用前参数加工（比如 `mofa_comic` 强制套用默认 style），应该让 workspace 契约框架新增变体，而不是每个工具自己加一个 hook 插件：
 
 ```rust
 pub enum ValidatorSpec {
@@ -422,20 +422,6 @@ octos gateway
 
 ## 示例
 
-### 示例 1：纯本地技能（时钟）
-
-不需要网络，不需要环境变量。使用 `chrono` + `chrono-tz`。
-
-```
-crates/app-skills/time/
-├── Cargo.toml          # deps: chrono, chrono-tz, serde, serde_json
-├── manifest.json       # 1 tool: get_time, timeout_secs: 5
-├── SKILL.md            # Triggers: time, clock, 几点
-└── src/main.rs         # Reads system clock, formats with timezone
-```
-
-**关键模式：** 未指定时区时默认使用本地时间。
-
 ### 示例 2：网络技能（天气）
 
 调用外部 API，需要网络。使用 `reqwest`（blocking）。
@@ -453,30 +439,6 @@ crates/app-skills/weather/
 - 优雅处理 API 错误（返回 `success: false`）
 - 对用户输入进行 URL 编码
 - 一个二进制文件中包含多个工具（根据 `argv[1]` 匹配）
-
-### 示例 3：需要环境变量的技能（发送邮件）
-
-需要从环境变量获取凭据。
-
-```
-crates/app-skills/send-email/
-├── Cargo.toml          # deps: lettre, serde, serde_json, reqwest
-├── manifest.json       # 1 tool: send_email
-├── SKILL.md            # requires_env: SMTP_HOST,SMTP_USERNAME,SMTP_PASSWORD
-└── src/main.rs         # Reads SMTP_* env vars, sends via SMTP
-```
-
-**关键模式：** 尽早检查环境变量，用清晰的错误消息报错。
-
-```rust
-fn get_smtp_config() -> SmtpConfig {
-    let host = std::env::var("SMTP_HOST")
-        .unwrap_or_else(|_| fail("SMTP_HOST env var not set"));
-    // ...
-}
-```
-
----
 
 ## 清单扩展：MCP 服务器、钩子和提示片段
 
@@ -887,11 +849,12 @@ scp target/release/weather remote:~/.octos/profiles/alice/data/skills/weather/ma
       SKILL.md
       manifest.json
       styles/*.toml     ← 打包的资源文件
-    mofa-slides/
-      main
+    pptx/
       SKILL.md
+      references/
+    pptx-runtime/
+      main
       manifest.json
-      styles/*.toml
 ```
 
 **重要：** 技能二进制文件以 `main` 的形式保留在其技能目录中。它们**不会**被复制到 `~/.cargo/bin/` 或任何全局位置。插件加载器在 `<skill-dir>/main` 处找到它们。

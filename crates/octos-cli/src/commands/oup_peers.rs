@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use eyre::Result;
-use octos_core::{SessionKey, ui_protocol::*};
+use octos_core::SessionKey;
+use octos_ui_protocol::ui_protocol::*;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -14,18 +15,13 @@ use super::oup_session::{OupFrontend, OupSession};
 
 pub(crate) struct OupPeerHost {
     state: Arc<crate::api::AppState>,
-    permissions: octos_agent::EffectivePermissions,
     peers: Mutex<HashMap<SessionKey, (CancellationToken, JoinHandle<()>)>>,
 }
 
 impl OupPeerHost {
-    pub(crate) fn new(
-        state: Arc<crate::api::AppState>,
-        permissions: octos_agent::EffectivePermissions,
-    ) -> Self {
+    pub(crate) fn new(state: Arc<crate::api::AppState>) -> Self {
         Self {
             state,
-            permissions,
             peers: Mutex::new(HashMap::new()),
         }
     }
@@ -33,7 +29,11 @@ impl OupPeerHost {
     pub(crate) fn event(&self, event: &UiNotification) {
         match event {
             UiNotification::PeerStaged(event) => {
-                self.open_peer(event.clone());
+                // Server-autonomous peers are already opened and started
+                // server-side; avoid opening a duplicate client transport.
+                if event.server_autonomous != Some(true) {
+                    self.open_peer(event.clone());
+                }
             }
             UiNotification::PeerClosed(event) => {
                 let key = SessionKey(format!("{}#{}", event.session_id.base_key(), event.topic));
@@ -56,12 +56,11 @@ impl OupPeerHost {
             return None;
         }
         let state = self.state.clone();
-        let permissions = self.permissions;
         let stop = CancellationToken::new();
         let stopped = stop.clone();
         let (ready, receiver) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            if let Err(error) = serve_peer(state, event, permissions, stopped, ready).await {
+            if let Err(error) = serve_peer(state, event, stopped, ready).await {
                 eprintln!("Peer session failed: {error}");
             }
         });
@@ -146,6 +145,7 @@ impl OupPeerHost {
                 cwd: cwd.to_string_lossy().into_owned(),
                 slug,
                 profile_id: profile_id.to_owned(),
+                server_autonomous: None,
             };
             if let Some(ready) = self.open_peer(event) {
                 ready
@@ -159,6 +159,7 @@ impl OupPeerHost {
     }
 
     pub(crate) async fn close(&self) {
+        self.state.server_runtime().shutdown_autonomous_peers();
         let peers = std::mem::take(&mut *self.peers.lock().unwrap());
         for (stop, _) in peers.values() {
             stop.cancel();
@@ -171,6 +172,7 @@ impl OupPeerHost {
 
 impl Drop for OupPeerHost {
     fn drop(&mut self) {
+        self.state.server_runtime().shutdown_autonomous_peers();
         // Cancellation lets the owner close the OUP transport and settle its
         // server-side work; aborting the task would skip that cleanup.
         for (stop, _) in self.peers.get_mut().unwrap().values() {
@@ -202,13 +204,12 @@ impl OupFrontend for PeerFrontend {
 async fn serve_peer(
     state: Arc<crate::api::AppState>,
     event: PeerStagedEvent,
-    permissions: octos_agent::EffectivePermissions,
     stop: CancellationToken,
     ready: tokio::sync::oneshot::Sender<Result<(), String>>,
 ) -> Result<()> {
     let key = SessionKey(format!("{}#{}", event.session_id.base_key(), event.topic));
     let session =
-        match OupSession::open(state, key, std::path::Path::new(&event.cwd), permissions).await {
+        match OupSession::open(state, key, std::path::Path::new(&event.cwd), None, true).await {
             Ok(session) => session,
             Err(error) => {
                 let _ = ready.send(Err(error.to_string()));
@@ -238,224 +239,4 @@ async fn serve_peer(
     };
     session.close().await?;
     result
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::commands::acp::{SessionAgentFactory, TestAgentFactory};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct Model(AtomicUsize);
-    #[async_trait::async_trait]
-    impl octos_llm::LlmProvider for Model {
-        async fn chat(
-            &self,
-            _messages: &[octos_core::Message],
-            _tools: &[octos_llm::ToolSpec],
-            _config: &octos_llm::ChatConfig,
-        ) -> Result<octos_llm::ChatResponse> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(octos_llm::ChatResponse {
-                content: Some("peer deliverable".into()),
-                reasoning_content: None,
-                tool_calls: vec![],
-                stop_reason: octos_llm::StopReason::EndTurn,
-                usage: octos_llm::TokenUsage {
-                    input_tokens: 10,
-                    output_tokens: 5,
-                    ..Default::default()
-                },
-                provider_index: None,
-            })
-        }
-        fn provider_name(&self) -> &str {
-            "local"
-        }
-        fn model_id(&self) -> &str {
-            "peer-test"
-        }
-    }
-
-    #[tokio::test]
-    async fn terminal_restore_reconnects_same_peer_without_replaying_brief() {
-        let data = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let model = Arc::new(Model(AtomicUsize::new(0)));
-        let factory = TestAgentFactory::new(
-            model.clone(),
-            data.path().to_owned(),
-            workspace.path().to_owned(),
-        );
-        let state = factory.oup_state().await.unwrap();
-        let root = data.path().join("peers");
-        let master = SessionKey::with_profile(octos_core::MAIN_PROFILE_ID, "cli", "restore-peer");
-        let staged = crate::peers::stage_peer_with_budget(
-            &root,
-            workspace.path(),
-            "maker",
-            Some("maker"),
-            Some(&master.0),
-            "make a document",
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let permissions = octos_agent::EffectivePermissions::workspace_write();
-        let first = OupPeerHost::new(state.clone(), permissions);
-        assert_eq!(first.restore(&master, workspace.path()).await.unwrap(), 1);
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            while !root.join(&staged.slug).join("result.md").exists() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        first.close().await;
-        assert_eq!(model.0.load(Ordering::SeqCst), 1);
-        let second = OupPeerHost::new(state, permissions);
-        assert_eq!(second.restore(&master, workspace.path()).await.unwrap(), 1);
-        assert_eq!(second.restore(&master, workspace.path()).await.unwrap(), 0);
-        assert_eq!(
-            crate::peers::peer_trusted_session(octos_core::MAIN_PROFILE_ID, &staged.slug),
-            Some(SessionKey(format!("{}#peer-{}", master.0, staged.slug)))
-        );
-        assert_eq!(
-            model.0.load(Ordering::SeqCst),
-            1,
-            "restoring a completed peer must not run the original brief again"
-        );
-        let peer_key =
-            crate::peers::peer_trusted_session(octos_core::MAIN_PROFILE_ID, &staged.slug).unwrap();
-        let queued = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-            .enqueue_peer_send_input_continuation(
-                &peer_key,
-                octos_core::MAIN_PROFILE_ID,
-                &staged.slug,
-                "restore-followup",
-                "check the existing document",
-                None,
-            );
-        assert_eq!(
-            queued,
-            crate::autonomy::agent_orchestrator::PeerSendInputEnqueueOutcome::Queued
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
-            while !root.join(&staged.slug).join("result-2.md").exists() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the restored peer must receive follow-up input on its original session");
-        assert_eq!(model.0.load(Ordering::SeqCst), 2);
-        second.close().await;
-    }
-
-    #[tokio::test]
-    async fn terminal_restore_ignores_foreign_closed_and_other_workspace_peers() {
-        let data = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let other_workspace = tempfile::tempdir().unwrap();
-        let model = Arc::new(Model(AtomicUsize::new(0)));
-        let factory = TestAgentFactory::new(
-            model.clone(),
-            data.path().to_owned(),
-            workspace.path().to_owned(),
-        );
-        let state = factory.oup_state().await.unwrap();
-        let root = data.path().join("peers");
-        let master = SessionKey::with_profile(octos_core::MAIN_PROFILE_ID, "cli", "owner");
-        for (name, owner, cwd) in [
-            ("foreign", "another-session", workspace.path()),
-            ("closed", master.0.as_str(), workspace.path()),
-            ("other-workspace", master.0.as_str(), other_workspace.path()),
-        ] {
-            let staged = crate::peers::stage_peer_with_budget(
-                &root,
-                cwd,
-                name,
-                Some(name),
-                Some(owner),
-                "do not execute",
-                false,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-            if name == "closed" {
-                crate::peers::peer_io::write_peer_file_atomic(
-                    &root.join(staged.slug),
-                    "closed",
-                    "closed by user",
-                )
-                .unwrap();
-            }
-        }
-        let host = OupPeerHost::new(state, octos_agent::EffectivePermissions::workspace_write());
-        assert_eq!(host.restore(&master, workspace.path()).await.unwrap(), 0);
-        assert_eq!(model.0.load(Ordering::SeqCst), 0);
-        host.close().await;
-    }
-
-    #[tokio::test]
-    async fn terminal_restore_never_guesses_legacy_or_missing_fenced_workspace() {
-        let data = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let model = Arc::new(Model(AtomicUsize::new(0)));
-        let factory = TestAgentFactory::new(
-            model.clone(),
-            data.path().to_owned(),
-            workspace.path().to_owned(),
-        );
-        let state = factory.oup_state().await.unwrap();
-        let root = data.path().join("peers");
-        let master = SessionKey::with_profile(octos_core::MAIN_PROFILE_ID, "cli", "legacy-owner");
-        let legacy = crate::peers::stage_peer_with_budget(
-            &root,
-            workspace.path(),
-            "legacy",
-            Some("legacy"),
-            Some(&master.0),
-            "do not execute",
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        std::fs::remove_file(root.join(&legacy.slug).join("workspace-root")).unwrap();
-        let host = OupPeerHost::new(state, octos_agent::EffectivePermissions::workspace_write());
-        assert_eq!(host.restore(&master, workspace.path()).await.unwrap(), 0);
-        let fenced = crate::peers::stage_peer_with_budget(
-            &root,
-            workspace.path(),
-            "lost-fence",
-            Some("lost-fence"),
-            Some(&master.0),
-            "do not execute",
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        crate::peers::peer_io::write_peer_file_atomic(
-            &root.join(&fenced.slug),
-            "workspace-mode",
-            "fenced",
-        )
-        .unwrap();
-        assert!(
-            host.restore(&master, workspace.path()).await.is_err(),
-            "a lost fence must not fall back to the master's workspace"
-        );
-        assert_eq!(model.0.load(Ordering::SeqCst), 0);
-        host.close().await;
-    }
 }

@@ -1,6 +1,16 @@
 # Independent source-copy review
 
-Use this action when a separate audit of source wording was requested before production. The assigned reviewer can reconcile draft `editable_copy` with the original before the coordinator freezes the plan. Standard reconstruction starts with the maker and triggers independent review when the rendered candidate is available.
+Use this action before production when an audit was requested or when two sources
+disagree about a specific occurrence. Give the assigned reviewer the original and
+the prepared plate in `approved_background`. Open the same region of both. If
+the lettering belongs in the illustration, submit
+`{"action":"keep_in_artwork","id":"…","reason":"observations from both crops"}`
+in the report's `changes`. This decision removes that occurrence from the draft
+editable copy and the reopened candidate is checked for its native overlay.
+Record damage to the plate in the handoff for the maker. If essential wording
+is unreadable, record it in `unresolved`. A source decision does not certify
+the finished artwork. Pages without a source dispute can use the ordinary
+maker and independent render review.
 
 1. In the assigned review session call `{"action":"source_copy_review","page":"overview"}`. Inspect the returned original image, using native crops when details are small. Walk the page spatially before comparing with the prepared copy. Inspect repeated regions individually, including table row and column headings, diagram labels, units, legends and embedded lettering where present.
 2. Compare that reading against the draft row. Write a report file in this page’s review directory. For each visual region give its location and observation. Record short or repeated standalone labels in `labels`, one full occurrence per item, with duplicates. Each occurrence consumes one editable-copy entry across the page. The runtime adds any remaining confirmed standalone occurrences to the copy with distinct IDs. Place each occurrence in just one region. List unchanged draft IDs actually verified in `confirmed_ids`; the runtime accounts separately for entries in `changes`. Use a full entry when a unit or letter belongs inside a longer label. Use an empty list for a region with no independently counted labels. Record questions affecting essential wording or occurrence counts in `unresolved`. Typography, spacing and stylistic notes with agreed wording belong in optional `notes`.

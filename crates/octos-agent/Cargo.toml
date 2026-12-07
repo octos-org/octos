@@ -7,7 +7,11 @@ license.workspace = true
 description = "Agent runtime, tool execution, and coordination for octos"
 
 [dependencies]
+sysinfo = "0.34"
+walkdir = "2"
 octos-core = { workspace = true }
+octos-ui-protocol = { workspace = true }
+octos-runtime-support = { workspace = true }
 octos-memory = { workspace = true }
 octos-llm = { workspace = true }
 octos-plugin = { workspace = true }
@@ -16,6 +20,7 @@ octos-plugin = { workspace = true }
 # codex-linux-sandbox = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
+uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
@@ -75,6 +80,7 @@ html5ever = { workspace = true }
 markup5ever_rcdom = { workspace = true }
 dirs = { workspace = true }
 sha2 = { workspace = true }
+semver = { workspace = true }
 fs2 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 flate2 = { workspace = true }
@@ -92,7 +98,6 @@ portable-pty = "0.9"
 chromiumoxide = { workspace = true }
 pdf-extract = { workspace = true }
 tempfile = { workspace = true }
-lettre = { workspace = true }
 redb = { workspace = true }
 hound = { workspace = true }
 symphonia = { workspace = true, optional = true }
@@ -111,12 +116,15 @@ keyring = { workspace = true, features = ["linux-native"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { workspace = true, features = ["windows-native"] }
+fs_at = "0.2.1"
+windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
 # #1976 — safe openat/mkdirat for the write-grant component-wise confined walk
 # (closes the ancestor-symlink TOCTOU under the workspace-wide
 # deny(unsafe_code) lint). Unix only; the Windows path uses the symlink-check
 # fallback documented in `tools::write_grant`.
 [target.'cfg(unix)'.dependencies]
+octos-store.workspace = true
 rustix = { workspace = true }
 
 [features]
@@ -142,18 +150,6 @@ ast = ["dep:tree-sitter", "dep:tree-sitter-rust", "dep:tree-sitter-python", "dep
 # WAV decoding is always-on via `hound`; MP3 pulls in `symphonia` which is
 # heavier so we keep it opt-in for non-audio workspaces.
 audio_mp3 = ["dep:symphonia"]
-# Test-only helpers exposed to downstream crates' test builds (e.g. the
-# octos-cli #2353 observer-cycle regression test). Off in production builds.
-test-utils = []
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-ed25519-dalek = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
-# Integration coverage for ResumePolicy itself; production code uses core DTOs.
-octos-bus = { workspace = true }
-tokio-test = { workspace = true }
-tempfile = { workspace = true }
-wiremock = { workspace = true }

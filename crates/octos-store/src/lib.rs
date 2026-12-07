@@ -11,8 +11,14 @@
 pub mod admin_audit_store;
 pub mod admin_token_store;
 pub mod approvals_audit;
+pub mod background_runs;
+pub mod im_group_bindings;
 pub mod login_allowlist;
+pub mod notification_outbox;
+pub mod private_file;
+pub mod resource_rules;
 pub mod setup_state_store;
 pub mod smtp_secret_store;
+pub mod snapshot_share_auth;
 pub mod usage_ledger;
 pub mod user_store;

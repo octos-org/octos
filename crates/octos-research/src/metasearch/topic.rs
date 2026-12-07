@@ -117,12 +117,6 @@ impl QueryMatcher {
         Self { phrase, required }
     }
 
-    /// Whether the query has anything to match (a query of only
-    /// one-letter words has not; every text then matches).
-    pub fn is_empty(&self) -> bool {
-        self.required.is_empty()
-    }
-
     /// Whether `text` (a title and snippet) is about the query.
     pub fn matches(&self, text: &str) -> bool {
         if self.required.is_empty() {

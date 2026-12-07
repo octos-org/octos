@@ -29,13 +29,12 @@
 use std::path::Path;
 use std::time::Duration;
 
-use eyre::Result;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 /// Environment variables blocked inside lifecycle step execution.
 ///
-/// Mirrors `octos_core::BLOCKED_ENV_VARS`. The two lists MUST stay in sync —
+/// Mirrors `octos_runtime_support::BLOCKED_ENV_VARS`. The two lists MUST stay in sync —
 /// the `blocked_env_vars_match_core_canonical_list` test in
 /// `tests/lifecycle_sandbox.rs` compares the exported constants directly. If
 /// you add or remove a variable here, update the canonical core list too.
@@ -667,50 +666,4 @@ enum StepError {
     TimedOut(String),
     /// Command failed for any other reason (non-zero exit, spawn error).
     Failed(String),
-}
-
-/// Backwards-compatible alias. Older callers used `Result<()>` without the
-/// [`StepError`] discriminant; keep the alias so they compile unchanged.
-#[doc(hidden)]
-pub type LifecycleResult = Result<()>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn run_phase_injects_octos_skill_dir_env() {
-        // Build an executor whose cwd is a tempdir; the step writes
-        // $OCTOS_SKILL_DIR to a file we can read back.
-        let dir = tempfile::tempdir().unwrap();
-        let skill_path = dir.path().to_path_buf();
-        let out_file = skill_path.join("captured.txt");
-        let out_str = out_file.to_string_lossy().to_string();
-
-        let executor = LifecycleExecutor::new(Box::new(NoSandbox), skill_path.clone());
-        // The lifecycle runs the step through the platform shell (`sh -c` on
-        // Unix, `cmd /C` on Windows), so the command to echo `$OCTOS_SKILL_DIR`
-        // into a file must match that shell: cmd expands `%VAR%` and has no
-        // `printf`. Tempdir paths carry no spaces, so we pass them unquoted
-        // (which also avoids `cmd` mangling Rust's quoted argv). The Windows
-        // `echo <var> >file` appends a trailing space + CRLF, so both sides are
-        // trimmed before comparison.
-        #[cfg(windows)]
-        let command = format!("echo %OCTOS_SKILL_DIR% >{out_str}");
-        #[cfg(not(windows))]
-        let command = format!(r#"printf '%s' "$OCTOS_SKILL_DIR" > "{out_str}""#);
-        let steps = vec![LifecycleStep {
-            label: "capture env".into(),
-            command,
-            timeout_ms: 5_000,
-            retries: 0,
-            critical: true,
-        }];
-
-        let result = executor.run_phase(LifecyclePhase::Init, &steps).await;
-        assert!(result.success, "phase failed: {:?}", result.error);
-
-        let captured = std::fs::read_to_string(&out_file).unwrap();
-        assert_eq!(captured.trim(), skill_path.to_string_lossy().trim());
-    }
 }

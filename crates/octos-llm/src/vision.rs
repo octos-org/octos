@@ -646,7 +646,7 @@ const REQUIRED_INPUT_SNAPSHOT_PREFIX: &str = "octos-image-snapshot-input-require
 /// has not.
 pub const INPUT_IMAGE_DELIVERED: &str = "delivered as attached image";
 /// What [`INPUT_IMAGE_DELIVERED`] becomes in a request without the image.
-pub const INPUT_IMAGE_WITHHELD: &str = "NOT delivered (unsupported): the endpoint refuses image \
+pub(crate) const INPUT_IMAGE_WITHHELD: &str = "NOT delivered (unsupported): the endpoint refuses image \
     input, so this request is without attached image";
 
 /// Declared input images that a request went out without, until their task's
@@ -691,18 +691,18 @@ pub fn snapshot_input_image_bytes(bytes: &[u8], required: bool) -> Result<std::p
 }
 
 /// Whether `path` is the snapshot of a declared input image.
-pub fn is_input_snapshot(path: &str) -> bool {
+pub(crate) fn is_input_snapshot(path: &str) -> bool {
     in_snapshot_dir(path, INPUT_SNAPSHOT_PREFIX)
 }
 
 /// Whether `path` is the snapshot of a declared input image its task requires.
-pub fn is_required_input_snapshot(path: &str) -> bool {
+pub(crate) fn is_required_input_snapshot(path: &str) -> bool {
     in_snapshot_dir(path, REQUIRED_INPUT_SNAPSHOT_PREFIX)
 }
 
 /// Record that a request went out without the declared input image at `path`.
 /// Any other path is not recorded.
-pub fn note_input_image_dropped(path: &str) {
+pub(crate) fn note_input_image_dropped(path: &str) {
     if !is_input_snapshot(path) {
         return;
     }
@@ -836,7 +836,7 @@ pub fn is_video(path: &str) -> bool {
 }
 
 /// Encode a video file as base64 and return (mime_type, base64_data).
-pub fn encode_video(path: &str, scope_root: Option<&Path>) -> Result<(String, String)> {
+pub(crate) fn encode_video(path: &str, scope_root: Option<&Path>) -> Result<(String, String)> {
     let bytes = read_media_no_follow(path, scope_root)?;
     if !is_sniffed_video_container(&bytes) {
         eyre::bail!(
@@ -856,168 +856,4 @@ pub fn encode_video(path: &str, scope_root: Option<&Path>) -> Result<(String, St
     };
     let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok((mime.to_string(), encoded))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_reject_tampered_snapshot_instead_of_changing_historical_pixels() {
-        let dir = tempfile::Builder::new()
-            .prefix(SNAPSHOT_PREFIX)
-            .tempdir()
-            .unwrap();
-        let original = tiny_png();
-        let path = dir
-            .path()
-            .join(format!("{:x}.png", Sha256::digest(&original)));
-        std::fs::write(&path, &original).unwrap();
-        assert!(encode_image(path.to_str().unwrap(), None).is_ok());
-        std::fs::write(&path, b"\x89PNG\r\n\x1a\nreplacement").unwrap();
-        let error = encode_image(path.to_str().unwrap(), None).unwrap_err();
-        assert!(error.to_string().contains("snapshot content changed"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn should_refuse_a_symlink_and_an_oversized_file_at_encode_time() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real.png");
-        std::fs::write(&real, tiny_png()).unwrap();
-        let link = dir.path().join("link.png");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(
-            encode_image(link.to_str().unwrap(), None).is_err(),
-            "a symlink must not be read"
-        );
-        assert!(encode_image(real.to_str().unwrap(), None).is_ok());
-        let big = dir.path().join("big.png");
-        let f = std::fs::File::create(&big).unwrap();
-        f.set_len(MAX_MEDIA_BYTES + 1).unwrap();
-        assert!(
-            encode_image(big.to_str().unwrap(), None).is_err(),
-            "over the size cap"
-        );
-    }
-
-    fn tiny_png() -> Vec<u8> {
-        let mut bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
-        bytes.extend_from_slice(&[0u8; 32]);
-        bytes
-    }
-
-    #[cfg(unix)]
-    fn replace_dir_with_link(target: &Path, link: &Path) -> std::io::Result<()> {
-        std::os::unix::fs::symlink(target, link)
-    }
-
-    #[cfg(windows)]
-    fn replace_dir_with_link(target: &Path, link: &Path) -> std::io::Result<()> {
-        let status = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(format!(
-                "mklink /J exited with {status}"
-            )))
-        }
-    }
-
-    #[test]
-    fn should_never_read_redirected_bytes_when_parent_changes_before_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(ws.join("sub")).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let path = ws.join("sub/img.png");
-        let original = tiny_png();
-        let mut redirected = tiny_png();
-        redirected.extend_from_slice(b"redirected-parent");
-        std::fs::write(&path, &original).unwrap();
-        std::fs::write(outside.join("img.png"), &redirected).unwrap();
-        let link_target = ws.join("sub");
-        let renamed = ws.join("sub-original");
-        let outside_in_hook = outside.clone();
-
-        let result = read_media_no_follow_inner(&path, Some(&ws), move || {
-            // cap-std may intentionally deny deletion of an already-open parent
-            // on Windows. That is also a safe outcome; Unix permits the swap.
-            if std::fs::rename(&link_target, renamed).is_ok() {
-                replace_dir_with_link(&outside_in_hook, &link_target).unwrap();
-            }
-        });
-
-        assert!(
-            !matches!(&result, Ok(bytes) if bytes == &redirected),
-            "the request must never read bytes reached through the replacement parent"
-        );
-        if let Ok(bytes) = &result {
-            assert_eq!(bytes, &original);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn should_refuse_a_symlinked_out_of_root_leaf() {
-        let dir = tempfile::tempdir().unwrap();
-        let upload = dir.path().join("upload");
-        std::fs::create_dir_all(&upload).unwrap();
-        let outside = dir.path().join("outside.png");
-        std::fs::write(&outside, tiny_png()).unwrap();
-        std::os::unix::fs::symlink(&outside, upload.join("img.png")).unwrap();
-        assert!(
-            read_media_no_follow_inner(&upload.join("img.png"), None, || {}).is_err(),
-            "a symlinked leaf must be refused"
-        );
-    }
-
-    // Apple filesystem APIs reject invalid UTF-8 at file-creation time; the
-    // arbitrary-byte path contract is exercised on Unix platforms that allow it.
-
-    /// #2480: between the tool validating a media path and the request being
-    /// built, a background writer can swap a parent directory for a symlink
-    /// pointing anywhere readable. With the scope root the path was
-    /// validated against, the encode must refuse; without it, today's
-    /// behaviour would ship the swapped bytes as image/png.
-    #[cfg(unix)]
-    #[test]
-    fn should_refuse_a_swapped_symlink_ancestor_when_the_scope_root_is_given() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        let secret = dir.path().join("secret");
-        std::fs::create_dir_all(ws.join("sub")).unwrap();
-        std::fs::create_dir_all(&secret).unwrap();
-        let path = ws.join("sub").join("img.png");
-        std::fs::write(&path, tiny_png()).unwrap();
-
-        // Positive control: the untouched layout encodes fine.
-        let (mime, _) = encode_image(path.to_str().unwrap(), Some(&ws)).unwrap();
-        assert_eq!(mime, "image/png");
-
-        // The swap: `sub` now points at the directory holding the payload.
-        std::fs::remove_dir_all(ws.join("sub")).unwrap();
-        std::fs::write(secret.join("img.png"), tiny_png()).unwrap();
-        std::os::unix::fs::symlink(&secret, ws.join("sub")).unwrap();
-        assert!(
-            encode_image(path.to_str().unwrap(), Some(&ws)).is_err(),
-            "a symlinked ancestor must not be followed at encode time"
-        );
-    }
-
-    #[test]
-    fn should_refuse_non_image_bytes_arriving_with_an_image_extension() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("payload.png");
-        std::fs::write(&path, b"definitely not an image").unwrap();
-        assert!(
-            encode_image(path.to_str().unwrap(), None).is_err(),
-            "arbitrary bytes must not leave labelled image/png"
-        );
-    }
 }

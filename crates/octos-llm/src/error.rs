@@ -68,6 +68,7 @@ pub struct LlmError {
     /// status-code errors name the concrete lane the same way transport and
     /// operational errors do. `provider` itself is unchanged for consumers.
     pub api_style: Option<crate::provider::ApiStyle>,
+    pub(crate) rate_limit_retries_exhausted: bool,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
@@ -78,6 +79,7 @@ impl LlmError {
             message: message.into(),
             provider: String::new(),
             api_style: None,
+            rate_limit_retries_exhausted: false,
             source: None,
         }
     }
@@ -92,6 +94,46 @@ impl LlmError {
     pub fn with_api_style(mut self, api_style: crate::provider::ApiStyle) -> Self {
         self.api_style = Some(api_style);
         self
+    }
+
+    /// Builder: attach a parsed `Retry-After` delay (seconds) when this error
+    /// represents a rate-limited response.
+    pub fn with_retry_after(mut self, retry_after_secs: Option<u64>) -> Self {
+        if let LlmErrorKind::RateLimited {
+            retry_after_secs: slot,
+        } = &mut self.kind
+        {
+            if retry_after_secs.is_some() {
+                *slot = retry_after_secs;
+            }
+        }
+        self
+    }
+
+    /// Parse an HTTP `Retry-After` header (delta-seconds or RFC 2822 HTTP-date)
+    /// into a non-negative delay in whole seconds.
+    pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+        let raw = headers
+            .get(reqwest::header::RETRY_AFTER)?
+            .to_str()
+            .ok()?
+            .trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Ok(secs) = raw.parse::<u64>() {
+            return Some(secs);
+        }
+        if let Ok(secs_f) = raw.parse::<f64>() {
+            if secs_f.is_finite() && secs_f >= 0.0 {
+                return Some(secs_f.ceil() as u64);
+            }
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+            let delta = dt.with_timezone(&chrono::Utc) - chrono::Utc::now();
+            return Some(delta.num_seconds().max(0) as u64);
+        }
+        None
     }
 
     pub fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
@@ -120,6 +162,13 @@ impl LlmError {
     /// Convenience: create a Network error.
     pub fn network(message: impl Into<String>) -> Self {
         Self::new(LlmErrorKind::Network, message)
+    }
+
+    /// A provider has spent its configured retry budget on this rate limit.
+    pub fn rate_limit_retries_exhausted(report: &eyre::Report) -> bool {
+        report
+            .downcast_ref::<Self>()
+            .is_some_and(|e| e.rate_limit_retries_exhausted)
     }
 
     /// Returns true if this error is retryable (rate limit, server error, network, timeout).
@@ -230,8 +279,21 @@ impl LlmError {
             404 => LlmErrorKind::ModelNotFound {
                 model: String::new(),
             },
+            // 413 Payload Too Large (e.g. DeepSeek `payload_too_large_error` or
+            // gateway body-limit exceeded) is a request-size overflow rather
+            // than an unavailable provider; route to ContextOverflow so callers
+            // can compact context or fail over to a larger lane.
+            413 => LlmErrorKind::ContextOverflow {
+                limit: None,
+                used: None,
+            },
             400 => {
-                if body.contains("context_length") || body.contains("max_tokens") {
+                if body_lower.contains("context_length")
+                    || body_lower.contains("max_tokens")
+                    || body_lower.contains("payload_too_large")
+                    || body_lower.contains("request entity too large")
+                    || body_lower.contains("length limit exceeded")
+                {
                     LlmErrorKind::ContextOverflow {
                         limit: None,
                         used: None,
@@ -260,6 +322,7 @@ impl LlmError {
             message,
             provider,
             api_style: None,
+            rate_limit_retries_exhausted: false,
             source: None,
         }
     }
@@ -451,19 +514,4 @@ impl From<StreamError> for LlmError {
         };
         LlmError::new(kind, message).with_source(err)
     }
-}
-
-#[cfg(test)]
-mod tests {
-
-    // ──────────────────────────────────────────────────────────────────────
-    // Codex round-2 MAJOR 1: 429 quota disambiguation. 429 is overloaded
-    // — providers use it for both throttling and exhausted billing. The
-    // body markers tell them apart.
-    // ──────────────────────────────────────────────────────────────────────
-
-    // ──────────────────────────────────────────────────────────────────────
-    // StreamError — typed boundary for the streaming layer. See ADR
-    // docs/STREAMING-TRANSACTIONAL-BOUNDARY-ADR.md.
-    // ──────────────────────────────────────────────────────────────────────
 }

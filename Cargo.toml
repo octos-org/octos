@@ -1,7 +1,13 @@
+[profile.release.package.octos-pptx]
+# The skill loader caps the installed executable including its embedded fonts.
+strip = "symbols"
+
 [workspace]
 resolver = "2"
 members = [
     "crates/octos-core",
+    "crates/octos-ui-protocol",
+    "crates/octos-runtime-support",
     "crates/octos-diagnostics",
     "crates/octos-research",
     "crates/octos-memory",
@@ -9,41 +15,26 @@ members = [
     "crates/octos-agent",
     "crates/octos-bus",
     "crates/octos-workflows",
-    "crates/octos-server",
     "crates/octos-store",
     "crates/octos-services",
+    "crates/octos-server",
     "crates/octos-cli",
-    "crates/app-skills/news",
     "crates/app-skills/deep-search",
     "crates/app-skills/deep-crawl",
-    "crates/app-skills/send-email",
-    "crates/app-skills/account-manager",
-    "crates/app-skills/time",
     "crates/app-skills/weather",
     "crates/app-skills/office",
     "crates/app-skills/pptx-runtime",
     "crates/app-skills/smart-home",
-    "crates/app-skills/wechat-bridge",
-    "crates/app-skills/skill-evolve",
-    "crates/app-skills/harness-starter-generic",
-    "crates/app-skills/harness-starter-report",
-    "crates/app-skills/harness-starter-audio",
-    "crates/app-skills/harness-starter-coding",
     "crates/platform-skills/voice",
-    "crates/octos-dora-mcp",
     "crates/octos-plugin",
     "crates/octos-sandbox",
-    "crates/octos-swarm",
     "crates/octos-fleet",
     "crates/octos-fleet-worker",
     "crates/octos-embed-llama",
     "crates/octos-ffi",
-    "crates/octos-uniffi",
-    "crates/octos-wasm",
-    "crates/octos-pyo3",
 ]
 [workspace.package]
-version = "2.1.0-rc.1"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.85.0"
 authors = ["octos team"]
@@ -54,28 +45,26 @@ unsafe_code = "deny"
 [workspace.dependencies]
 # #2234/45c — echo-free interactive secret input (safe termios wrapper; the workspace denies unsafe_code, blocking a hand-rolled termios arm)
 rpassword = "7"
+criterion = "0.5"
 # Internal crates
 octos-core = { path = "crates/octos-core" }
+octos-ui-protocol = { path = "crates/octos-ui-protocol" }
+octos-runtime-support = { path = "crates/octos-runtime-support" }
 octos-diagnostics = { path = "crates/octos-diagnostics" }
 octos-research = { path = "crates/octos-research" }
 octos-memory = { path = "crates/octos-memory" }
+oasp-sdk = { git = "https://github.com/OminiX-ai/oasp-sdk-rs.git", tag = "v0.1.0" }
 octos-llm = { path = "crates/octos-llm" }
 octos-agent = { path = "crates/octos-agent" }
 octos-bus = { path = "crates/octos-bus" }
 octos-workflows = { path = "crates/octos-workflows" }
-octos-server = { path = "crates/octos-server" }
 octos-store = { path = "crates/octos-store" }
 octos-services = { path = "crates/octos-services" }
+octos-server = { path = "crates/octos-server", default-features = false }
 octos-plugin = { path = "crates/octos-plugin" }
-octos-swarm = { path = "crates/octos-swarm" }
 octos-fleet = { path = "crates/octos-fleet" }
 octos-fleet-worker = { path = "crates/octos-fleet-worker" }
 octos-embed-llama = { path = "crates/octos-embed-llama" }
-# codex-rs crates (reused)
-codex-execpolicy = { git = "https://github.com/openai/codex", path = "codex-rs/execpolicy" }
-codex-state = { git = "https://github.com/openai/codex", path = "codex-rs/state" }
-codex-file-search = { git = "https://github.com/openai/codex", path = "codex-rs/file-search" }
-codex-linux-sandbox = { git = "https://github.com/openai/codex", path = "codex-rs/linux-sandbox" }
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
@@ -198,7 +187,6 @@ mailparse = "0.16"
 # Web API (optional)
 axum = { version = "0.8", features = ["multipart", "ws"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
-rust-embed = "8"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.16"
 # Tracing

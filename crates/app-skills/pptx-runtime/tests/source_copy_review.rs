@@ -38,6 +38,73 @@ fn report() -> Value {
 }
 
 #[test]
+fn retaining_an_occurrence_in_the_plate_binds_it_and_blocks_recreation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = setup(tmp.path(), &["chart"]);
+    let reviewer = peer(&ctx, "check-chart");
+    let decision = json!({"regions":[{"location":"mockup","observation":"Decorative marks in both images","labels":[]}],
+        "confirmed_ids":["unit","one"],"changes":[{"action":"keep_in_artwork","id":"noise","reason":"Both crops show the same illustration marks"}],"unresolved":[]});
+    ctx.write_json("source.json", &decision).unwrap();
+    assert!(
+        submit(&reviewer, "chart", &open(&reviewer, "chart"), "source.json")
+            .unwrap_err()
+            .to_string()
+            .contains("bound background plate")
+    );
+    std::fs::copy(
+        tmp.path().join("original.png"),
+        tmp.path().join("plate.png"),
+    )
+    .unwrap();
+    let plate = ctx.binding("plate.png").unwrap();
+    let mut plan = ctx.json(PLAN).unwrap();
+    plan["pages"][0]["approved_background"] = plate.clone();
+    ctx.replace_json(PLAN, &plan).unwrap();
+    let token = open(&reviewer, "chart");
+    assert_eq!(token["plate"], plate);
+    let signed = submit(&reviewer, "chart", &token, "source.json").unwrap();
+    assert_eq!(signed["ready_to_freeze"], true);
+    let record = ctx.json(ctx.verify(&signed["receipt"]).unwrap()).unwrap();
+    assert_eq!(record["artwork_owned_ids"], json!(["noise"]));
+    let bytes = ctx.read("plate.png").unwrap();
+    image::RgbImage::from_pixel(120, 80, image::Rgb([5, 6, 7]))
+        .save(tmp.path().join("plate.png"))
+        .unwrap();
+    assert!(
+        init(&ctx)
+            .unwrap_err()
+            .to_string()
+            .contains("plate changed")
+    );
+    std::fs::write(tmp.path().join("plate.png"), bytes).unwrap();
+    init(&ctx).unwrap();
+    let mut page = json!({"id":"chart","background":"plate.png","copy":{"one":"low","unit":"mm","noise":"o","another":"o"},
+        "texts":[{"id":"one","text":"low","style":"t","box":[5,5,25,20]},
+          {"id":"unit","text":"mm","style":"t","box":[40,5,25,20]},
+          {"id":"renamed-overlay","copy_id":"noise","text":"o","style":"t","box":[70,5,25,20]},
+          {"id":"another","text":"o","style":"t","box":[5,40,25,20]}]});
+    ctx.write_json("chart.json", &page).unwrap();
+    ctx.write_json("deck.json",&json!({"schema_version":1,"canvas":ctx.json(".octos/pptx-verification-plan.json").unwrap()["canvas"],
+        "styles":{"t":{"font":"Inter","size_pt":10}},"pages":[{"path":"chart.json"}]})).unwrap();
+    let maker = peer(&ctx, "make-chart");
+    let build = |out: &str| {
+        maker.execute(json!({"action":"cycle","publish_candidate":true,"spec":"deck.json","output":out,"width":120}))
+    };
+    let err = build("reappeared").unwrap_err().to_string();
+    assert!(
+        err.contains("native overlays") && err.contains("renamed-overlay"),
+        "{err}"
+    );
+    page["texts"].as_array_mut().unwrap().remove(2);
+    page["copy"].as_object_mut().unwrap().remove("noise");
+    ctx.replace_json("chart.json", &page).unwrap();
+    assert_eq!(
+        build("corrected").unwrap()["page_publication"]["ready_for_independent_review"],
+        true
+    );
+}
+
+#[test]
 fn reconstruction_starts_its_makers_without_a_source_review() {
     let tmp = tempfile::tempdir().unwrap();
     let ctx = setup(tmp.path(), &["chart", "photo"]);

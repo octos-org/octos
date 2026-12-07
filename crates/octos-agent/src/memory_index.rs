@@ -17,8 +17,8 @@ use std::sync::Arc;
 use eyre::{Result, WrapErr};
 use octos_llm::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider};
 use octos_memory::{
-    MemoryStore, NoteKind, NoteOrigin, RecallStore, Record, RecordKind, SearchFilter, StagingNote,
-    UpsertReport, record_from_bank_page,
+    Hit, MemoryStore, NoteKind, NoteOrigin, RecallStore, Record, RecordKind, SearchFilter,
+    StagingNote, UpsertReport, record_from_bank_page,
 };
 
 /// Records embedded per provider call.
@@ -194,18 +194,15 @@ pub async fn backfill_vectors(
     Ok(stored)
 }
 
-/// Bank page slugs ordered by relevance to `query` (best first), at most
-/// `limit`. Empty when the index holds no pages or the query is blank.
-pub async fn rank_bank_pages(
+/// Knowledge-record hits for `query` (best first, at most `limit`): hybrid
+/// when an embedder is available and the query embeds, BM25-only otherwise.
+/// A failed search reads as no hits.
+pub(crate) async fn search_knowledge(
     recall: &Arc<RecallStore>,
     embedder: Option<&dyn EmbeddingProvider>,
     query: &str,
     limit: usize,
-) -> Vec<String> {
-    let query = query.trim();
-    if query.is_empty() || limit == 0 {
-        return Vec::new();
-    }
+) -> Vec<Hit> {
     let vector = match embedder {
         Some(e) => e
             .embed(&[query])
@@ -231,9 +228,25 @@ pub async fn rank_bank_pages(
     .ok()
     .and_then(Result::ok)
     .unwrap_or_default()
-    .into_iter()
-    .filter_map(|h| h.id.strip_prefix("bank:").map(str::to_string))
-    .collect()
+}
+
+/// Bank page slugs ordered by relevance to `query` (best first), at most
+/// `limit`. Empty when the index holds no pages or the query is blank.
+pub(crate) async fn rank_bank_pages(
+    recall: &Arc<RecallStore>,
+    embedder: Option<&dyn EmbeddingProvider>,
+    query: &str,
+    limit: usize,
+) -> Vec<String> {
+    let query = query.trim();
+    if query.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    search_knowledge(recall, embedder, query, limit)
+        .await
+        .into_iter()
+        .filter_map(|h| h.id.strip_prefix("bank:").map(str::to_string))
+        .collect()
 }
 
 /// Promotion, step one: nominate hot app records (visited at least

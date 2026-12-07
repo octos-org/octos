@@ -17,7 +17,13 @@ Inventory every final page. Assign each page to exactly one distinct maker,
 using real host session/task receipts and exclusive page source/output paths.
 The maker keeps that page through all repairs. Supply authoritative copy,
 design/blank pixels, shared styles, current skill/runtime paths and acceptance
-criteria. Both maker and reviewer need actual images. Workers read
+criteria. Both maker and reviewer need actual images. Declare the current page
+data, source/render images, and any OCR or repair findings needed in that turn
+together in `inputs` when using `peer_handoff` or `peer_send_input`. Workflow
+clients can use the same declarations on `peer/prepare` when the server
+advertises `peer.prepare.inputs.v1`. Use paths in the receiving peer's workspace
+and the current artifact hashes when available. Check the input delivery report
+before relying on an image for review. Workers read
 [page worker](page-worker.md); reuse a single compiled builder and renderer.
 
 Give each page its own input bundle, conversation and working files. Frozen

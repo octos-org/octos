@@ -74,7 +74,28 @@ pub fn text_shape(doc: &mut Presentation, spec: &Spec, t: &Text) -> Result<Shape
             "justify" => Align::Justify,
             _ => Align::Left,
         });
-        p.props.bullet = Some(Bullet::None);
+        p.props.bullet = Some(if let Some(bullet) = &t.bullet {
+            let indent = bullet.hanging_px * scale;
+            p.props.margin_left = Some(indent);
+            match bullet.marker_owner {
+                crate::bullet_list::MarkerOwner::Artwork => {
+                    p.props.indent = Some(0.);
+                    Bullet::None
+                }
+                crate::bullet_list::MarkerOwner::Paragraph => {
+                    // A full-em marker wider than its gutter pushes only the first line.
+                    if indent < s.size_pt {
+                        p.props.bullet_size = Some(indent / s.size_pt);
+                    }
+                    p.props.indent = Some(-indent);
+                    Bullet::Char {
+                        char: bullet.marker.to_string(),
+                    }
+                }
+            }
+        } else {
+            Bullet::None
+        });
         p.props.line_spacing = Some(Spacing::Pct(s.line_spacing));
         p.props.space_before = Some(Spacing::Pts(s.space_before_pt));
         p.props.space_after = Some(Spacing::Pts(s.space_after_pt));
@@ -270,11 +291,21 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
         }
         sources = crate::page_snapshot::freeze(ctx, &spec)?;
     }
+    let authored_rotations = crate::repair_export::authored_rotations(&spec);
     let ocr_placement = crate::ocr_placement::apply(ctx, &mut spec)?;
     let doc = from_spec(ctx, &spec)?;
     let full = out.join("editable.pptx");
     let full_bytes = file::save_bytes(&doc, "pptx")?;
     let full_doc = open_bytes(&full, &full_bytes)?;
+    let checked_rotations = crate::repair_export::verify_rotations(
+        authored_rotations,
+        &spec,
+        &full_doc,
+        &ocr_placement,
+    )?;
+    if let Some(intent) = r.get("repair_intent") {
+        crate::repair_export::check(ctx, &full_doc, intent)?;
+    }
     let missing = crate::editable_copy::draft(ctx, &spec.pages, &full_doc)?;
     if r["publish_candidate"] == true {
         crate::editable_copy::require_complete(&spec.pages[0].id, &missing)?;
@@ -288,10 +319,17 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
         out.join("blank.pptx"),
         &file::save_bytes(&blank(&doc), "pptx")?,
     )?;
-    let resolved = ctx.write_json(
-        out.join("resolved-spec.json"),
-        &serde_json::to_value(&spec)?,
-    )?;
+    let mut resolved = serde_json::to_value(&spec)?;
+    for page in resolved["pages"]
+        .as_array_mut()
+        .context("missing resolved pages")?
+    {
+        crate::page_snapshot::portable_page(ctx, page, Path::new(""))?;
+    }
+    for source in &mut sources {
+        *source = ctx.binding(ctx.verify(source)?)?;
+    }
+    let resolved = ctx.write_json(out.join("resolved-spec.json"), &resolved)?;
     let blank_doc = open(ctx, &blank)?;
     ensure!(
         full_doc.slides.len() == spec.pages.len() && blank_doc.slides.len() == spec.pages.len(),
@@ -299,6 +337,10 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     );
     let mut result = json!({"schema_version":1,"engine_revision":crate::ENGINE_REV,"runtime":"rust","spec":ctx.binding(resolved)?,"editable":ctx.binding(&full)?,"blank":ctx.binding(&blank)?,"pages":spec.pages.iter().map(|p|&p.id).collect::<Vec<_>>(),"quality_approved":false});
     result["sources"] = json!(sources);
+    result["verified_text_rotations"] = json!(checked_rotations);
+    if let Some(intent) = r.get("repair_intent") {
+        result["repair_intent"] = intent.clone();
+    }
     if !missing.is_empty() {
         result["missing_editable_copy"] = json!(missing);
     }
@@ -308,6 +350,10 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     }
     if !ocr_placement.is_empty() {
         result["ocr_placement"] = json!(ocr_placement);
+    }
+    let bullets = crate::bullet_list::verify_export(&spec, &full_doc)?;
+    if !bullets.is_empty() {
+        result["native_bullets"] = json!(bullets);
     }
     if let Some(width) = render_width {
         result["renders"] = json!({"editable":render_to(ctx,&full_doc,&full,&out.join("rendered"),width)?,"blank":render_to(ctx,&blank_doc,&blank,&out.join("blank-rendered"),width)?});
@@ -328,6 +374,11 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
             &out.join("comparisons"),
             r["reuse_comparisons"].as_str(),
         )?;
+        if let Some(pages) = result["renders"]["editable"]["pages"].as_array()
+            && let Some(overview) = crate::review::build_cycle_overview(ctx, &out, &spec, pages)?
+        {
+            result["review_overview"] = overview;
+        }
     }
     let receipt = ctx.write_json(out.join("cycle.json"), &result)?;
     let publication = if r["publish_candidate"] == true {
@@ -340,7 +391,7 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
         && publication["ready_for_independent_review"] != false
     {
         json!({"kind":"review_data_not_a_tool","cycle":ctx.binding(&receipt)?,"editable":result["editable"],
-            "renders":result["renders"]["editable"]["pages"],"ready_for_independent_review":true,
+            "renders":result["renders"]["editable"]["pages"],"review_overview":result["review_overview"],"ready_for_independent_review":true,
             "quality_approved":false,"notification_sent":false,
             "next":"This is data in the cycle response, not a tool named peer_review_handoff. Send this first readable cycle through existing peer messaging now; keep issue IDs and compare repairs on the same criteria. No notification has been sent automatically."})
     } else {
@@ -354,8 +405,14 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
             handoff["review_request_template"] = template.clone();
         }
     }
+    let attach_preview = r["attach_preview"].as_bool().unwrap_or(true);
+    let media = if attach_preview && let Some(path) = result["review_overview"]["path"].as_str() {
+        vec![json!(path)]
+    } else {
+        vec![]
+    };
     Ok(
-        json!({"receipt":ctx.binding(receipt)?,"editable":result["editable"],"blank":result["blank"],"renders":result["renders"],"comparisons":result["comparisons"],"inspection":result["inspection"],"native_qa":result["native_qa"],"page_publication":publication,"missing_editable_copy":missing,"peer_review_handoff":handoff,"quality_approved":false}),
+        json!({"receipt":ctx.binding(receipt)?,"editable":result["editable"],"blank":result["blank"],"renders":result["renders"],"review_overview":result["review_overview"],"comparisons":result["comparisons"],"inspection":result["inspection"],"native_qa":result["native_qa"],"page_publication":publication,"missing_editable_copy":missing,"peer_review_handoff":handoff,"model_media":media,"quality_approved":false}),
     )
 }
 fn cycle_width(ctx: &Context, r: &Value, spec: &Spec, doc: &Presentation) -> Result<u32> {
@@ -466,10 +523,19 @@ pub fn render(ctx: &Context, r: &Value) -> Result<Value> {
     let input = json!({"path":src.strip_prefix(&ctx.root)?.to_string_lossy(),"sha256":crate::fs::digest(&bytes)});
     let doc = open_bytes(&src, &bytes)?;
     drop(bytes);
-    ensure!(
-        doc.slides.len() <= 1 || !crate::review_routes::per_page(ctx)?,
-        "per_page renders the individual candidate before compilation"
-    );
+    if let Some(intent) = r.get("repair_intent") {
+        crate::repair_export::check(ctx, &doc, intent)?;
+    }
+    if doc.slides.len() > 1 && crate::review_routes::per_page(ctx)? {
+        let name = r["assembly"].as_str().context(
+            "rendering a compiled per_page deck requires its native assembly receipt in assembly",
+        )?;
+        let receipt = crate::page_assembly::verified_receipt(ctx, &ctx.binding(name)?)?;
+        ensure!(
+            receipt["output"] == input,
+            "final render input differs from approved assembly output"
+        );
+    }
     let receipt = ctx.path(out.join("render.json"))?;
     if !receipt.exists() {
         return render_bound(ctx, &doc, input, &out, w);

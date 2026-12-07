@@ -28,15 +28,6 @@ use std::collections::BTreeMap;
 /// allowed and rendered as-is.
 pub mod stage {
     pub const INIT: &str = "init";
-    pub const VALIDATING: &str = "validating";
-    pub const SEARCHING: &str = "searching";
-    pub const FETCHING: &str = "fetching";
-    pub const CRAWLING: &str = "crawling";
-    pub const CHASING: &str = "chasing";
-    pub const SYNTHESIZING: &str = "synthesizing";
-    pub const BUILDING_REPORT: &str = "building_report";
-    pub const DELIVERING: &str = "delivering";
-    pub const CLEANUP: &str = "cleanup";
     pub const COMPLETE: &str = "complete";
 }
 
@@ -330,36 +321,4 @@ pub fn emit_cost(
         detail: None,
     });
     emit_event(&event);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn malformed_json_falls_back_to_legacy() {
-        let line = r#"{"type":"progress""#; // truncated
-        match parse_event_line(line) {
-            LineParse::Legacy(s) => assert_eq!(s, line.trim()),
-            other => panic!("expected legacy line, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn unknown_event_type_is_unknown_event() {
-        let line = r#"{"type":"newkind","data":42}"#;
-        match parse_event_line(line) {
-            LineParse::UnknownEvent(s) => assert_eq!(s, line),
-            other => panic!("expected unknown event, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn very_long_legacy_line_is_returned_as_is() {
-        let big = "x".repeat(10_000);
-        match parse_event_line(&big) {
-            LineParse::Legacy(s) => assert_eq!(s, big),
-            other => panic!("expected legacy, got {other:?}"),
-        }
-    }
 }

@@ -15,11 +15,51 @@
 
 | 依赖 | 用途 | 安装方式 |
 |------|------|----------|
-| Node.js | WhatsApp 桥接、PPTX 创建技能 | `brew install node` / `apt install nodejs` |
+| Node.js | PPTX 创建技能 | `brew install node` / `apt install nodejs` |
 | ffmpeg | 媒体/视频技能 | `brew install ffmpeg` / `apt install ffmpeg` |
 | Chrome/Chromium | 浏览器自动化工具 | `brew install --cask chromium` |
 | LibreOffice | Office 文档转换 | `brew install --cask libreoffice` |
 | Poppler | PDF 渲染（`pdftoppm`） | `brew install poppler` / `apt install poppler-utils` |
+
+## 预编译发行资产
+
+最快的安装路径是已发布的 bundle——无需克隆仓库、Rust 或 Node.js。发行版提供
+`install.sh`、各平台 `octos-bundle-<target>` 压缩包（Linux x86-64/ARM64、macOS
+ARM64、Windows x86-64）、每个压缩包对应的 `.sha256` 校验文件，以及
+`octos-doctor.sh`。
+
+```bash
+# 安装 v2.1.0 预览 bundle 并注册后台服务：
+curl -fsSL https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/install.sh | bash -s -- --version v2.1.0-rc.1
+
+# 用 --version 固定到某个发行版（默认 latest）：
+curl -fsSL https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/install.sh \
+  | bash -s -- --version v2.1.0-rc.1 --prefix ~/.octos/bin --port 8080
+```
+
+脚本依次执行：下载 `octos-bundle-<target>` 及其 `.sha256` 校验文件、按校验文件
+验证压缩包、解压到 `~/.octos/bin`（可用 `--prefix` 覆盖）、写入配置并注册服务。
+
+**sudo 边界：** 二进制安装全部在你的主目录内完成，但服务注册（Linux 的
+`octos-serve` systemd 单元、macOS 的 `io.octos.serve` LaunchDaemon）需要
+`sudo systemctl` / `sudo launchctl`。没有 sudo 的机器请跳过服务直接运行——
+校验文件随每个 bundle 一起发布：
+
+```bash
+set -e   # 任一下载或校验失败即停止
+TAG=v2.1.0-rc.1
+TARGET=x86_64-unknown-linux-gnu   # 平台目标见发行页
+curl -fSLO "https://github.com/octos-org/octos/releases/download/${TAG}/octos-bundle-${TARGET}.tar.gz"
+curl -fSLO "https://github.com/octos-org/octos/releases/download/${TAG}/octos-bundle-${TARGET}.tar.gz.sha256"
+sha256sum -c "octos-bundle-${TARGET}.tar.gz.sha256"
+mkdir -p ~/.octos/bin
+tar xzf "octos-bundle-${TARGET}.tar.gz" -C ~/.octos/bin
+~/.octos/bin/octos serve --port 8080   # 管理仪表板 http://127.0.0.1:8080/admin/
+```
+
+`install.sh --uninstall` 移除服务与二进制；`install.sh --doctor` 检查安装与服务健康。
+升级就是用新 bundle 替换二进制——精确的替换/回滚命令和 v2.1.0 Chat 工作区布局约束见
+[升级到 Octos v2.1.0](../../docs/UPGRADE-v2.1.0.md)。
 
 ## 从源码编译
 
@@ -27,13 +67,13 @@
 git clone https://github.com/octos-org/octos
 cd octos
 
-# 推荐：规范特性集（与 scripts/milestone-ci.sh 一致）。
+# 推荐：规范特性集。
 # 包含 REST API + 仪表板（`octos serve`）以及常用的消息渠道适配器——
 # 这是 CI 所构建的集合。（发布工作流使用相近的集合；确切的发布特性
-# 请查看 .github/workflows。）如需其他渠道（slack、email、matrix、
-# line、qq-bot、wechat），从下方列表按需添加。
+# 请查看 .github/workflows。）如需其他渠道（email、matrix），
+# 从下方列表按需添加。
 cargo install --path crates/octos-cli \
-    --features "api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3"
+    --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
 
 # 最小：仅 CLI + chat + gateway（仅 CLI 渠道）。
 # 该二进制不含 `octos serve`（是 api 特性注册了该子命令），
@@ -41,13 +81,12 @@ cargo install --path crates/octos-cli \
 cargo install --path crates/octos-cli
 
 # 按需裁剪特性列表。可用的渠道特性：
-#   telegram、discord、dingtalk、slack、whatsapp、feishu、email、wecom、wecom-bot、
-#   matrix、line、qq-bot、twilio、wechat
+#   telegram、discord、feishu、email、wecom、wecom-bot、matrix
 # `octos serve` 必需：api
 # 其他特性：git（gitoxide）、ast（tree-sitter）、
 #   audio_mp3（用于音频工作区契约校验的 MP3 解码）
 # 注意：浏览器工具（通过 CDP 的无头 Chrome）始终编译在内——没有 `browser` 特性。
-cargo install --path crates/octos-cli --features "api,telegram,slack"
+cargo install --path crates/octos-cli --features "api,telegram"
 
 # 验证安装
 octos --version
@@ -191,7 +230,7 @@ rustup-init.exe
 git clone https://github.com/octos-org/octos.git
 cd octos
 cargo install --path crates/octos-cli `
-    --features "api,telegram,discord,dingtalk,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3"
+    --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
 
 # 3. 设置 API 密钥并运行
 $env:ANTHROPIC_API_KEY = "sk-ant-..."
@@ -231,7 +270,7 @@ docker compose --profile gateway up -d
 Options:
   --minimal          仅 CLI + 对话（不含渠道和仪表板）
   --full             所有渠道 + 仪表板 + 应用技能
-  --channels LIST    逗号分隔的渠道列表：telegram,discord,slack,whatsapp,feishu,email,twilio,wecom
+  --channels LIST    逗号分隔的渠道列表：telegram,discord,feishu,email,wecom
   --no-skills        跳过编译应用技能
   --no-service       跳过 launchd/systemd 服务配置
   --uninstall        移除二进制文件和服务文件

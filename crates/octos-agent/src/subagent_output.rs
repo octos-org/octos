@@ -26,19 +26,16 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 /// Default total-byte budget across all tasks (5 GB).
-pub const DEFAULT_MAX_BYTES_TOTAL: u64 = 5 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_BYTES_TOTAL: u64 = 5 * 1024 * 1024 * 1024;
 
 /// Default per-task byte budget (500 MB).
-pub const DEFAULT_MAX_BYTES_PER_TASK: u64 = 500 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_BYTES_PER_TASK: u64 = 500 * 1024 * 1024;
 
 /// Default preview window kept in memory for task status displays (4 KB).
-pub const DEFAULT_PREVIEW_BYTES: usize = 4 * 1024;
-
-/// Default GC age threshold — terminal files older than this are swept.
-pub const DEFAULT_GC_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(crate) const DEFAULT_PREVIEW_BYTES: usize = 4 * 1024;
 
 /// Outcome of an `append` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,27 +116,6 @@ impl SubAgentOutputRouter {
         }
     }
 
-    /// Override the total byte cap (builder-style).
-    #[must_use]
-    pub fn with_max_bytes_total(mut self, max: u64) -> Self {
-        self.max_bytes_total = max;
-        self
-    }
-
-    /// Override the per-task byte cap (builder-style).
-    #[must_use]
-    pub fn with_max_bytes_per_task(mut self, max: u64) -> Self {
-        self.max_bytes_per_task = max;
-        self
-    }
-
-    /// Override the in-memory preview cap (builder-style).
-    #[must_use]
-    pub fn with_preview_bytes(mut self, cap: usize) -> Self {
-        self.preview_cap = cap;
-        self
-    }
-
     /// Root directory under which per-session subtrees live.
     pub fn root(&self) -> &Path {
         &self.root
@@ -158,7 +134,7 @@ impl SubAgentOutputRouter {
     /// filesystem. This is the single source of truth for the on-disk path;
     /// `ensure_handle` derives its directory from here, so writes and reads
     /// always resolve to the same file on every platform.
-    pub fn path_for(&self, session_id: &str, task_id: &str) -> PathBuf {
+    pub(crate) fn path_for(&self, session_id: &str, task_id: &str) -> PathBuf {
         self.root
             .join(octos_core::safe_filename(session_id))
             .join(format!("{}.out", octos_core::safe_filename(task_id)))
@@ -286,7 +262,7 @@ impl SubAgentOutputRouter {
 
     /// Return the last N lines currently written to disk for `task_id`.
     /// Used by `AgentSummaryGenerator` to summarize recent activity.
-    pub fn tail_lines(&self, task_id: &str, lines: usize) -> std::io::Result<Vec<String>> {
+    pub(crate) fn tail_lines(&self, task_id: &str, lines: usize) -> std::io::Result<Vec<String>> {
         let path = {
             let handles = self.open_handles.lock().unwrap_or_else(|e| e.into_inner());
             match handles.get(task_id) {
@@ -315,12 +291,6 @@ impl SubAgentOutputRouter {
         handles.get(task_id).map(|h| h.bytes_written).unwrap_or(0)
     }
 
-    /// Return the overflow (truncated) byte count for `task_id`.
-    pub fn overflow_bytes(&self, task_id: &str) -> u64 {
-        let handles = self.open_handles.lock().unwrap_or_else(|e| e.into_inner());
-        handles.get(task_id).map(|h| h.overflow_bytes).unwrap_or(0)
-    }
-
     /// Sum of per-task bytes currently tracked.
     pub fn total_bytes(&self) -> u64 {
         *self.total_bytes.lock().unwrap_or_else(|e| e.into_inner())
@@ -333,37 +303,6 @@ impl SubAgentOutputRouter {
             .get(task_id)
             .map(|h| matches!(h.phase, Phase::Terminal))
             .unwrap_or(false)
-    }
-
-    /// Sweep terminal files older than `older_than` off disk. Returns the
-    /// number of files removed.
-    pub fn gc_old_terminal(&self, older_than: Duration) -> std::io::Result<usize> {
-        let now = SystemTime::now();
-        let mut handles = self.open_handles.lock().unwrap_or_else(|e| e.into_inner());
-        let mut total = self.total_bytes.lock().unwrap_or_else(|e| e.into_inner());
-        let mut removed = 0usize;
-        let victims: Vec<String> = handles
-            .iter()
-            .filter_map(|(id, h)| {
-                if !matches!(h.phase, Phase::Terminal) {
-                    return None;
-                }
-                match now.duration_since(h.last_updated) {
-                    Ok(age) if age >= older_than => Some(id.clone()),
-                    _ => None,
-                }
-            })
-            .collect();
-        for id in victims {
-            if let Some(handle) = handles.remove(&id) {
-                if handle.path.exists() {
-                    let _ = std::fs::remove_file(&handle.path);
-                }
-                *total = total.saturating_sub(handle.bytes_written);
-                removed += 1;
-            }
-        }
-        Ok(removed)
     }
 
     fn ensure_handle(

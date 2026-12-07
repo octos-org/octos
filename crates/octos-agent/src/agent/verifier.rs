@@ -5,7 +5,6 @@
 //! EndTurn/tool-use behaviour and does not write a sidecar ledger.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use eyre::Result;
@@ -19,7 +18,6 @@ use super::Agent;
 use super::turn_state::LoopTurnState;
 use crate::TokenTracker;
 
-pub const TURN_LEDGER_SCHEMA_VERSION: u32 = 1;
 const MAX_LEDGER_ENTRIES_IN_MEMORY: usize = 64;
 const VERIFIER_MAX_TOKENS: u32 = 512;
 
@@ -33,7 +31,6 @@ pub struct AgentVerifierConfig {
     pub provider: Arc<dyn LlmProvider>,
     pub model_label: String,
     pub lane_context: LaneContext,
-    pub ledger_path: Option<PathBuf>,
     pub max_quiet_turns: u32,
 }
 
@@ -47,19 +44,8 @@ impl AgentVerifierConfig {
                 lane: Some(Lane::FastChat),
                 config: None,
             },
-            ledger_path: None,
             max_quiet_turns: 0,
         }
-    }
-
-    pub fn with_ledger_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.ledger_path = Some(path.into());
-        self
-    }
-
-    pub fn with_max_quiet_turns(mut self, turns: u32) -> Self {
-        self.max_quiet_turns = turns;
-        self
     }
 
     pub fn with_lane_context(mut self, lane_context: LaneContext) -> Self {
@@ -70,7 +56,7 @@ impl AgentVerifierConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TurnOutcome {
+pub(crate) enum TurnOutcome {
     Ok,
     Err,
 }
@@ -106,8 +92,7 @@ impl ErrorClass {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnLedgerEntry {
-    pub schema_version: u32,
+pub(crate) struct TurnLedgerEntry {
     pub turn: u32,
     pub stated_intent: String,
     pub tool: String,
@@ -116,7 +101,6 @@ pub struct TurnLedgerEntry {
     pub error_class: Option<ErrorClass>,
     pub result_digest: String,
     pub repeating: bool,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,52 +139,30 @@ impl VerifierVerdict {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VerifierRecord {
-    pub schema_version: u32,
-    pub turn: u32,
-    pub verdict: VerifierVerdict,
-    pub model: String,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
-}
-
 #[derive(Debug)]
 pub(crate) struct TurnLedger {
     entries: VecDeque<TurnLedgerEntry>,
     latest_verdict: Option<VerifierVerdict>,
     last_verified_turn: Option<u32>,
-    path: Option<PathBuf>,
-    write_error_logged: bool,
 }
 
 impl TurnLedger {
-    pub(crate) fn new(path: Option<PathBuf>) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: VecDeque::with_capacity(MAX_LEDGER_ENTRIES_IN_MEMORY),
             latest_verdict: None,
             last_verified_turn: None,
-            path,
-            write_error_logged: false,
         }
     }
 
     pub(crate) fn push_entry(&mut self, entry: TurnLedgerEntry) {
-        self.append_jsonl(&entry);
         self.entries.push_back(entry);
         while self.entries.len() > MAX_LEDGER_ENTRIES_IN_MEMORY {
             self.entries.pop_front();
         }
     }
 
-    pub(crate) fn record_verdict(&mut self, turn: u32, verdict: VerifierVerdict, model: &str) {
-        let record = VerifierRecord {
-            schema_version: TURN_LEDGER_SCHEMA_VERSION,
-            turn,
-            verdict: verdict.clone(),
-            model: model.to_string(),
-            timestamp: chrono::Utc::now(),
-        };
-        self.append_jsonl(&record);
+    pub(crate) fn record_verdict(&mut self, turn: u32, verdict: VerifierVerdict) {
         self.latest_verdict = Some(verdict);
         self.last_verified_turn = Some(turn);
     }
@@ -270,51 +232,6 @@ impl TurnLedger {
             .collect::<Vec<_>>()
             .join("\n")
     }
-
-    fn append_jsonl<T: Serialize>(&mut self, row: &T) {
-        let Some(path) = self.path.clone() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                self.log_write_error(&path, error);
-                return;
-            }
-        }
-        let line = match serde_json::to_string(row) {
-            Ok(line) => line,
-            Err(error) => {
-                self.log_write_error(&path, error);
-                return;
-            }
-        };
-        let mut line = line;
-        line.push('\n');
-        if let Err(error) = append_line(&path, &line) {
-            self.log_write_error(&path, error);
-        }
-    }
-
-    fn log_write_error(&mut self, path: &std::path::Path, error: impl std::fmt::Display) {
-        if !self.write_error_logged {
-            warn!(
-                path = %path.display(),
-                error = %error,
-                "failed to append turn ledger sidecar; continuing without durable verifier ledger"
-            );
-            self.write_error_logged = true;
-        }
-    }
-}
-
-fn append_line(path: &std::path::Path, line: &str) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    file.write_all(line.as_bytes())
 }
 
 pub(crate) fn ledger_entry_from_tool_result(
@@ -328,7 +245,6 @@ pub(crate) fn ledger_entry_from_tool_result(
 ) -> TurnLedgerEntry {
     let error_class = classify_tool_result(success, result);
     TurnLedgerEntry {
-        schema_version: TURN_LEDGER_SCHEMA_VERSION,
         turn,
         stated_intent: compact_intent(stated_intent.unwrap_or_default()),
         tool: tool.to_string(),
@@ -341,7 +257,6 @@ pub(crate) fn ledger_entry_from_tool_result(
         error_class,
         result_digest: digest_result(result),
         repeating,
-        timestamp: chrono::Utc::now(),
     }
 }
 
@@ -422,7 +337,7 @@ impl Agent {
         self.verifier_config
             .as_ref()
             .filter(|config| config.enabled)
-            .map(|config| TurnLedger::new(config.ledger_path.clone()))
+            .map(|_| TurnLedger::new())
     }
 
     pub(super) async fn maybe_run_verifier_after_tool_batch(
@@ -509,40 +424,26 @@ impl Agent {
     ) -> Result<VerifierVerdict> {
         let prompt = verifier_prompt(ledger, proposed_answer);
         let messages = vec![
-            Message {
-                role: MessageRole::System,
-                content: "You are the Octos verifier. Return only the requested JSON verdict."
-                    .to_string(),
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: chrono::Utc::now(),
-                source: None,
-                participant: None,
-            },
-            Message {
-                role: MessageRole::User,
-                content: prompt,
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: chrono::Utc::now(),
-                source: None,
-                participant: None,
-            },
+            Message::system(
+                "You are the Octos verifier. Return only the requested JSON verdict.".to_string(),
+            ),
+            Message::user(prompt),
         ];
         let verifier_config = verifier_chat_config();
+        // Open until the call returns; its usage is recorded below before the
+        // next await (see `call_llm_with_hooks`).
+        if let Some(tracker) = tracker {
+            tracker.begin_spend();
+        }
         let response = octos_llm::with_lane_context(
             config.lane_context.clone(),
             config.provider.chat(&messages, &[], &verifier_config),
         )
-        .await?;
+        .await;
+        if let Some(tracker) = tracker {
+            tracker.end_spend();
+        }
+        let response = response?;
         // The verifier runs on its own provider — price its usage at the
         // model that actually answered, resolved from the provider (which
         // also handles verifier-side failover). `config.model_label` is a
@@ -575,7 +476,7 @@ impl Agent {
                 reason: "verifier returned an unparsable verdict".to_string(),
             }
         });
-        ledger.record_verdict(iteration, verdict.clone(), &config.model_label);
+        ledger.record_verdict(iteration, verdict.clone());
         Ok(verdict)
     }
 }

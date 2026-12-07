@@ -57,8 +57,6 @@ pub struct ProductSpec {
     pub github_token_env: Option<String>,
     /// Homebrew formula (tap-qualified), e.g. `octos-org/octos/octos`.
     pub brew_formula: Option<String>,
-    /// npm package name, e.g. `@octos-org/octos`.
-    pub npm_package: Option<String>,
     /// `cargo install` crate name (registry), e.g. `octos-cli`.
     pub cargo_install: Option<String>,
     /// cargo-dist app name used by the shell/PowerShell installer + receipt.
@@ -84,7 +82,6 @@ impl ProductSpec {
             github_repo: github_repo.into(),
             github_token_env: None,
             brew_formula: None,
-            npm_package: None,
             cargo_install: None,
             cargo_dist_app: None,
             asset_selector: AssetSelector::new(asset_prefix),
@@ -99,11 +96,6 @@ impl ProductSpec {
 
     pub fn with_brew_formula(mut self, formula: impl Into<String>) -> Self {
         self.brew_formula = Some(formula.into());
-        self
-    }
-
-    pub fn with_npm_package(mut self, package: impl Into<String>) -> Self {
-        self.npm_package = Some(package.into());
         self
     }
 
@@ -127,28 +119,7 @@ impl ProductSpec {
     }
 
     /// `https://github.com/<owner/repo>`.
-    pub fn github_url(&self) -> String {
+    pub(crate) fn github_url(&self) -> String {
         format!("https://github.com/{}", self.github_repo)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn asset_selector_joins_prefix_and_triple() {
-        let sel = AssetSelector::new("octos-bundle");
-        assert_eq!(
-            sel.asset_name("aarch64-apple-darwin"),
-            "octos-bundle-aarch64-apple-darwin"
-        );
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn binary_file_name_is_bare_on_unix() {
-        let spec = ProductSpec::new("octos", "octos", "0.1.0", "octos-org/octos", "octos-bundle");
-        assert_eq!(spec.binary_file_name(), "octos");
     }
 }

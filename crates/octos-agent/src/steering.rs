@@ -2,12 +2,6 @@
 //!
 //! Allows external callers (UI, API, hooks) to inject follow-up messages
 //! into a running agent loop without waiting for the current turn to finish.
-//!
-//! TODO: Wire `SteeringReceiver` into the agent loop (`agent.rs`) to drain
-//! pending messages between iterations and handle Cancel/RequestPause.
-
-use octos_core::Message;
-use tokio::sync::mpsc;
 
 /// Per-turn pending-input buffer for mid-turn prompt injection ("steer").
 ///
@@ -41,7 +35,7 @@ impl SteerBuffer {
 
     /// Wake the current model request without polling. Register before checking
     /// the buffer so input arriving at the check/await boundary is not missed.
-    pub async fn wait_for_input(&self) {
+    pub(crate) async fn wait_for_input(&self) {
         loop {
             let changed = self.changed.notified();
             if !self.is_empty() {
@@ -80,40 +74,3 @@ pub type SteerDrainedCallback = std::sync::Arc<
         + Send
         + Sync,
 >;
-
-/// Sender half — held by callers who want to inject messages.
-pub type SteeringSender = mpsc::Sender<SteeringMessage>;
-
-/// Receiver half — consumed by the agent loop.
-pub type SteeringReceiver = mpsc::Receiver<SteeringMessage>;
-
-/// A message injected into the agent loop mid-session.
-#[derive(Debug, Clone)]
-pub enum SteeringMessage {
-    /// Inject a user-role follow-up message into the conversation. Boxed so
-    /// the rare follow-up does not size every steering signal like a `Message`.
-    FollowUp(Box<Message>),
-    /// Inject a system-role reminder (prepended to next LLM call).
-    SystemReminder(String),
-    /// Request the agent to pause and await input.
-    RequestPause,
-    /// Request the agent to cancel the current task.
-    Cancel,
-}
-
-/// Create a steering channel with the given buffer size.
-pub fn channel(buffer: usize) -> (SteeringSender, SteeringReceiver) {
-    mpsc::channel(buffer)
-}
-
-/// Default buffer size for steering channels.
-pub const DEFAULT_BUFFER: usize = 16;
-
-/// Drain all pending steering messages from the receiver (non-blocking).
-pub fn drain_pending(rx: &mut SteeringReceiver) -> Vec<SteeringMessage> {
-    let mut messages = Vec::new();
-    while let Ok(msg) = rx.try_recv() {
-        messages.push(msg);
-    }
-    messages
-}

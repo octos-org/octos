@@ -32,21 +32,8 @@ node_modules/
 # Playwright/tmux test artifacts
 e2e/test-results*/
 
-# Dashboard build output.
-#
-# Policy: ephemeral bundle — the compiled dashboard lives in a release binary
-# via `rust-embed` (baked in at compile time) and is produced on demand by
-# `scripts/build-dashboard.sh`. It is NOT committed to the repo, to avoid
-# per-PR noise from minified hash-named files and merge conflicts on
-# rebuilt assets. CI + `scripts/install.sh` (via release tarball) + any
-# source-clone build are responsible for regenerating it.
+# Ignore local assets left by builds with the embedded dashboard.
 crates/octos-cli/static/admin/
-
-# Swarm-app build output
-crates/octos-cli/static/swarm/
-
-# octos-web build output (scripts/build-web-app.sh; embedded at /app)
-crates/octos-cli/static/web/
 
 # Environment
 .env
@@ -86,6 +73,7 @@ test_a2.md
 # User-facing docs only (internal analysis/audits stay local)
 !docs/user-guide.md
 !docs/user-guide-zh.md
+!docs/UPGRADE-v2.1.0.md
 !workstreams/
 !workstreams/open-issue-closure-contract-2026-05-23.md
 !docs/app-skill-dev-guide.md
@@ -112,7 +100,6 @@ test_a2.md
 !docs/OCTOS_HARNESS_SKILL_COMPAT.md
 !docs/SANDBOX.md
 !docs/SECURITY_ARCHITECTURE.md
-!docs/OCTOS_ROBOTICS_PR270_RP06_NOTE.md
 !docs/OCTOS_FAILURE_MODES_INVENTORY.md
 !docs/m8-runtime-parity-prd.md
 !docs/m8-runtime-contract.md
@@ -178,10 +165,6 @@ test_a2.md
 !crates/octos-plugin/docs/*.md
 # Crate test fixtures (sample reports, fake API payloads)
 !crates/app-skills/**/tests/fixtures/*.md
-# Harness M4.4 compat-gate fixture (SKILL.md + manifest.json must be tracked)
-!e2e/fixtures/compat-test-skill/SKILL.md
-!e2e/fixtures/compat-test-skill/manifest.json
-!e2e/fixtures/compat-test-skill/main
 tsconfig.tsbuildinfo
 .superpowers/
 .claude/scheduled_tasks.lock

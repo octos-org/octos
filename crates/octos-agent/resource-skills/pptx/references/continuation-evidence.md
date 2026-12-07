@@ -18,8 +18,8 @@ kernel-enforced page scopes unless the actual host supports and consumes them.
   attempt numbers. New or unchecked pages remain unknown; shrinking scope or
   extending an unfinished batch is rejected. A new current cycle may replace
   stale source bindings without restoring old source bytes.
-- For `per_page` delivery each page reviewer submits the final checks on its own candidate. The coordinator calls `page_assemble`, then `evidence_assembled(assembly,qa)` and reads `evidence_status`. Page previews and signed verdicts remain bound.
-- For delivery with a separate whole-deck review, give the assembly receipt and the final
+- For default `per_page` delivery each page reviewer submits the final checks on its own candidate. The coordinator calls `page_assemble`, then `evidence_assembled(assembly,qa)` and reads `evidence_status`. Page previews and signed verdicts remain bound.
+- For delivery with a separate whole-deck review, freeze `require_final_review: true` at admission. Give the assembly receipt and the final
   `render.json` to the designated independent peer. After inspecting the
   assembled slides the peer publishes its report using `assembly_review_submit`.
   The owner passes that verdict to `evidence_assembled` along with the policy's
