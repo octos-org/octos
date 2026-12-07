@@ -883,7 +883,7 @@ pub use policy::{PolicyDecision, ToolPolicy, keep_tool_in_slides_session};
 // crate root so [`SpawnTool::with_dispatch_policy`] callers can pull
 // the type alongside the other `tools::*` re-exports.
 pub use crate::dispatch_policy::{
-    DispatchBackendMetadata, DispatchPolicy, DispatchTarget, GateDenial, enforce_dispatch_gates,
+    DispatchBackendMetadata, DispatchPolicy, DispatchTarget, GateDenial,
     enforce_dispatch_gates_for_backend,
 };
 
@@ -981,11 +981,7 @@ pub use grep_tool::GrepTool;
 pub use http::HttpTool;
 pub use list_dir::ListDirTool;
 pub use manage_skills::ManageSkillsTool;
-pub use mcp_agent::{
-    DispatchContextContract, DispatchOutcome, DispatchRequest, DispatchResponse, HttpMcpAgent,
-    McpAgentBackend, McpAgentBackendConfig, SharedBackend, StdioMcpAgent,
-    build_backend_from_config, record_dispatch,
-};
+pub use mcp_agent::{DispatchContextContract, DispatchOutcome, record_dispatch};
 pub use memory_load::MemoryLoadTool;
 pub use memory_note::MemoryNoteTool;
 pub use memory_search::MemorySearchTool;

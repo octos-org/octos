@@ -1,15 +1,5 @@
-//! Pre-dispatch policy gate shared by every MCP-agent dispatch site —
-//! [`crate::tools::SpawnTool`]'s `agent_mcp` branch (#714) and the former
-//! `octos-swarm` dispatcher (#710 / #713).
-//!
-//! Pre-#714, [`crate::tools::SpawnTool`] dispatched to its configured
-//! MCP backend via [`crate::tools::mcp_agent::dispatch_with_metrics`]
-//! with no policy gate at all — even when `octos serve` had wired one
-//! into the swarm side, the direct spawn path was a bypass. Lifting
-//! the gate out of `octos-swarm` and into this crate lets both call
-//! sites enforce the same shape of gates against the same shared
-//! types ([`crate::ToolPolicy`], [`crate::ToolApprovalRequester`],
-//! [`crate::tools::mcp_agent::McpAgentBackend`]).
+//! Pre-dispatch policy gate for external child-agent launches (the
+//! `octos serve` CLI specialists).
 //!
 //! [`DispatchPolicy`] **exposes** the same shape of gates the native
 //! [`crate::ToolRegistry::execute_with_context`] path applies: tool
@@ -21,10 +11,8 @@
 //! per-skill manifest env are intentionally not mirrored, see that
 //! constructor's rustdoc for the full boundary).
 //!
-//! The gate is **opt-in**: callers wire it via
-//! [`crate::tools::SpawnTool::with_dispatch_policy`]. Without a
-//! configured policy the dispatcher's behaviour is unchanged so
-//! existing M7.1 callers and tests do not regress.
+//! The gate is **opt-in**: without a configured policy the launch is
+//! unchanged.
 //!
 //! ## Failure surfacing
 //!
@@ -51,7 +39,6 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use crate::tools::mcp_agent::McpAgentBackend;
 use crate::{
     PolicyDecision, ToolApprovalDecision, ToolApprovalRequest, ToolApprovalRequester, ToolPolicy,
 };
@@ -60,10 +47,9 @@ use crate::{
 ///
 /// The gate only needs display labels for diagnostics, whether the
 /// caller can prove the dispatch will run under a sandbox, and the env
-/// keys the backend will set on the spawned child (#1601). Keeping
-/// this metadata independent from [`McpAgentBackend`] lets direct CLI
-/// or native-specialist launchers reuse the same gate instead of
-/// open-coding parallel checks.
+/// keys the backend will set on the spawned child (#1601), so direct CLI
+/// or native-specialist launchers share one gate instead of open-coding
+/// parallel checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchBackendMetadata {
     backend_label: String,
@@ -99,18 +85,6 @@ impl DispatchBackendMetadata {
 
     pub fn sandboxed(backend_label: impl Into<String>, endpoint_label: impl Into<String>) -> Self {
         Self::new(backend_label, endpoint_label, true)
-    }
-
-    pub fn from_mcp_backend(backend: &dyn McpAgentBackend) -> Self {
-        Self::unsandboxed(backend.backend_label(), backend.endpoint_label())
-            .with_env_keys(backend.configured_env_keys())
-    }
-
-    /// Record the env keys the backend will set on the spawned child so
-    /// the env gates can inspect them.
-    pub(crate) fn with_env_keys(mut self, env_keys: Vec<String>) -> Self {
-        self.env_keys = env_keys;
-        self
     }
 
     pub fn backend_label(&self) -> &str {
@@ -167,10 +141,8 @@ pub struct DispatchPolicy {
     /// upper-cased (as [`Self::from_agent_gates`] does). `None` means
     /// the denylist gate is off.
     pub env_denylist: Option<HashSet<String>>,
-    /// When `true`, the wired backend must self-report as sandboxed. No
-    /// [`McpAgentBackend`] does today, so this field is provided for
-    /// forward compatibility — setting it true on a non-sandboxed
-    /// backend fails closed every time.
+    /// When `true`, the backend must be sandboxed; setting it true on a
+    /// non-sandboxed backend fails closed every time.
     pub require_sandboxed: bool,
 }
 
@@ -223,8 +195,7 @@ impl DispatchPolicy {
     ///   task-local; there is no global requester to clone at server
     ///   startup. Operators that want dispatch-level approval can
     ///   layer it on by mutating the public fields after construction.
-    /// - `require_sandboxed` — no [`McpAgentBackend`] self-reports as
-    ///   sandboxed today; the field is forward-compat.
+    /// - `require_sandboxed` — off; the field is forward-compat.
     /// - `env_allowlist` — the native side uses denylist semantics
     ///   (drop blocked names) plus secret-detection, not an allowlist.
     ///   This constructor populates the parallel `env_denylist` field
@@ -314,17 +285,6 @@ pub struct DispatchTarget<'a> {
 ///    a permissive allowlist cannot let a known-bad key through).
 /// 4. Env allowlist (synchronous, same inputs).
 /// 5. Approval (last; may block on user interaction).
-pub async fn enforce_dispatch_gates(
-    policy: &DispatchPolicy,
-    backend: &dyn McpAgentBackend,
-    target: DispatchTarget<'_>,
-) -> Result<(), GateDenial> {
-    let metadata = DispatchBackendMetadata::from_mcp_backend(backend);
-    enforce_dispatch_gates_for_backend(policy, &metadata, target).await
-}
-
-/// Same policy gate as [`enforce_dispatch_gates`], but parameterized by
-/// backend metadata so non-MCP launchers do not bypass the central path.
 pub async fn enforce_dispatch_gates_for_backend(
     policy: &DispatchPolicy,
     backend: &DispatchBackendMetadata,
