@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use hnsw_rs::prelude::*;
 
 /// Hybrid search index combining BM25 keyword search with HNSW vector similarity.
-pub struct HybridIndex {
+pub(crate) struct HybridIndex {
     /// BM25 inverted index: term -> [(doc_idx, raw_term_count)]
     inverted: HashMap<String, Vec<(usize, u32)>>,
     /// Document lengths (number of tokens per doc)
@@ -24,10 +24,6 @@ pub struct HybridIndex {
     has_embedding: Vec<bool>,
     /// Expected vector dimension.
     dimension: usize,
-    /// Weight for vector similarity in hybrid scoring (0.0-1.0).
-    vector_weight: f32,
-    /// Weight for BM25 text relevance in hybrid scoring (0.0-1.0).
-    bm25_weight: f32,
     dimension_mismatches: usize,
     mismatch_logged: bool,
     tombstoned_vectors: usize,
@@ -79,14 +75,11 @@ const DEFAULT_VECTOR_WEIGHT: f32 = 0.7;
 const DEFAULT_BM25_WEIGHT: f32 = 0.3;
 
 ///
-/// `combined` is the same weighted-sum score [`HybridIndex::search`] would
-/// return — preserved here so the caller can keep using the existing
-/// ranking semantics (operator-configured `with_weights` still controls
-/// ranking). `bm25` and `vector` expose the underlying per-modality
-/// similarity in `[0, 1]` so downstream gates can be modality-aware,
-/// admitting a strong single-modality match (e.g. a keyword-perfect
-/// episode without a stored embedding) that the combined score would
-/// down-weight below the gate.
+/// `combined` is the weighted-sum score (vector + BM25). `bm25` and `vector`
+/// expose the underlying per-modality similarity in `[0, 1]` so downstream
+/// gates can be modality-aware, admitting a strong single-modality match (e.g.
+/// a keyword-perfect episode without a stored embedding) that the combined
+/// score would down-weight below the gate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HybridScore {
     pub combined: f32,
@@ -113,8 +106,6 @@ const HNSW_CAPACITY: usize = 10_000;
 const HNSW_EF_CONSTRUCTION: usize = 200;
 /// HNSW max_layer: maximum graph layers.
 const HNSW_MAX_LAYER: usize = 16;
-/// Minimum tombstones before automatic index compaction is recommended.
-const COMPACT_MIN_TOMBSTONES: usize = 64;
 /// Minimum HNSW `ef_search` floor for small candidate pools.
 const HNSW_MIN_EF_SEARCH: usize = 30;
 
@@ -138,7 +129,7 @@ const HNSW_MIN_EF_SEARCH: usize = 30;
 /// `search(..., 10_000, ...)` call per query, which is bounded by the
 /// real document count (HNSW caps at HNSW_CAPACITY anyway) and only
 /// runs when a caller explicitly asks for the floor.
-pub(crate) const FLOOR_PREFILTER_POOL: usize = HNSW_CAPACITY;
+const FLOOR_PREFILTER_POOL: usize = HNSW_CAPACITY;
 
 /// Compute the BM25 per-modality candidate pool size for a single
 /// `search_scored_filtered` call.
@@ -173,7 +164,7 @@ fn hnsw_ef_search(requested_k: usize, live_vectors: usize) -> usize {
 
 impl HybridIndex {
     /// Create a new hybrid index with the given vector dimension.
-    pub fn new(dimension: usize) -> Self {
+    pub(crate) fn new(dimension: usize) -> Self {
         Self {
             inverted: HashMap::new(),
             doc_lengths: Vec::new(),
@@ -184,8 +175,6 @@ impl HybridIndex {
             hnsw: None,
             has_embedding: Vec::new(),
             dimension,
-            vector_weight: DEFAULT_VECTOR_WEIGHT,
-            bm25_weight: DEFAULT_BM25_WEIGHT,
             dimension_mismatches: 0,
             mismatch_logged: false,
             tombstoned_vectors: 0,
@@ -214,36 +203,12 @@ impl HybridIndex {
         })
     }
 
-    /// True when tombstones have accumulated past the compaction threshold
-    /// (at least 64 tombstones and >25% of live vectors or live docs).
-    pub fn needs_compaction(&self) -> bool {
-        (self.tombstoned_vectors >= COMPACT_MIN_TOMBSTONES
-            && self.tombstoned_vectors * 4 > self.live_vector_points().max(1))
-            || (self.tombstoned_docs >= COMPACT_MIN_TOMBSTONES
-                && self.tombstoned_docs * 4 > self.live_docs().max(1))
-    }
-
-    /// Returns true if no documents have been indexed.
-    pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
-    }
-
-    /// Total number of documents inserted into the index (including
-    /// tombstoned ones — the BM25 inverted index still has them).
-    ///
-    /// Returned to callers like
-    /// [`crate::store::EpisodeStore::find_relevant_filtered`] that need
-    /// to size an inner-fetch pool exhaustively. Because BM25-only
-    /// inserts continue beyond `HNSW_CAPACITY` (HNSW gracefully
-    /// degrades to BM25-only insertion), the BM25 inverted index can
-    /// outgrow the HNSW graph; callers MUST NOT assume the corpus
-    /// size is capped at `HNSW_CAPACITY`.
     /// Snapshot of how much of this index is reachable by vector search.
     ///
     /// `len()` counts DOCUMENTS; this counts how many of them actually carry a
     /// vector, which is the number that degrades silently when the embedding
     /// model and the index disagree.
-    pub fn vector_coverage(&self) -> VectorCoverage {
+    pub(crate) fn vector_coverage(&self) -> VectorCoverage {
         VectorCoverage {
             total: self.live_docs(),
             vectorized: self
@@ -257,15 +222,8 @@ impl HybridIndex {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.ids.len()
-    }
-
-    /// Set custom hybrid scoring weights. Weights should sum to 1.0.
-    pub fn with_weights(mut self, vector_weight: f32, bm25_weight: f32) -> Self {
-        self.vector_weight = vector_weight;
-        self.bm25_weight = bm25_weight;
-        self
     }
 
     /// Index a document's BM25 tokens using caller-owned scratch buffers.
@@ -327,7 +285,7 @@ impl HybridIndex {
     }
 
     /// Insert a document with optional embedding.
-    pub fn insert(&mut self, episode_id: &str, text: &str, embedding: Option<&[f32]>) {
+    pub(crate) fn insert(&mut self, episode_id: &str, text: &str, embedding: Option<&[f32]>) {
         if self.id_to_slot.contains_key(episode_id) {
             return;
         }
@@ -382,14 +340,12 @@ impl HybridIndex {
         self.id_to_slot.contains_key(id)
     }
 
-    /// Points currently held by the HNSW graph (tombstones included).
-    pub(crate) fn hnsw_points(&self) -> usize {
-        self.hnsw.as_ref().map_or(0, Hnsw::get_nb_point)
-    }
-
     /// Graph points that still belong to a live (non-tombstoned) entry.
     pub(crate) fn live_vector_points(&self) -> usize {
-        self.hnsw_points().saturating_sub(self.tombstoned_vectors)
+        self.hnsw
+            .as_ref()
+            .map_or(0, Hnsw::get_nb_point)
+            .saturating_sub(self.tombstoned_vectors)
     }
 
     /// Vector-bearing entries removed since this index was built.
@@ -410,7 +366,7 @@ impl HybridIndex {
     /// Insertion-ordered `(id, has_vector)` pairs, tombstones as empty ids.
     /// This is the manifest a persisted graph needs: HNSW point ids are the
     /// positions in this list.
-    pub fn layout(&self) -> Vec<(String, bool)> {
+    pub(crate) fn layout(&self) -> Vec<(String, bool)> {
         self.ids
             .iter()
             .cloned()
@@ -420,7 +376,7 @@ impl HybridIndex {
 
     /// Write the HNSW graph and its vectors to `dir/<basename>.hnsw.{graph,data}`.
     /// Returns `false` when the index holds no vectors (nothing written).
-    pub fn dump_hnsw(&self, dir: &std::path::Path, basename: &str) -> eyre::Result<bool> {
+    pub(crate) fn dump_hnsw(&self, dir: &std::path::Path, basename: &str) -> eyre::Result<bool> {
         let Some(hnsw) = &self.hnsw else {
             return Ok(false);
         };
@@ -434,7 +390,7 @@ impl HybridIndex {
     ///
     /// `hnsw_rs` ties the reloaded graph's lifetime to its loader, so the
     /// loader is leaked once per open; a store opens once per process.
-    pub fn load_hnsw(
+    pub(crate) fn load_hnsw(
         dir: &std::path::Path,
         basename: &str,
     ) -> eyre::Result<Hnsw<'static, f32, DistCosine>> {
@@ -448,20 +404,6 @@ impl HybridIndex {
     /// layout: `layout` must be the exact `(id, has_vector)` sequence the
     /// graph was dumped with, so point ids line up with positions. The index
     /// must be empty.
-    pub fn attach_hnsw(
-        &mut self,
-        hnsw: Hnsw<'static, f32, DistCosine>,
-        layout: &[(String, bool)],
-        text_of: impl Fn(&str) -> Option<String>,
-    ) -> eyre::Result<()> {
-        self.attach_hnsw_with(hnsw, layout, |id, out| {
-            out.clear();
-            if let Some(text) = text_of(id) {
-                out.push_str(&text);
-            }
-        })
-    }
-
     pub(crate) fn attach_hnsw_with(
         &mut self,
         hnsw: Hnsw<'static, f32, DistCosine>,
@@ -508,7 +450,7 @@ impl HybridIndex {
     /// Tombstone an entry by clearing its ID so search skips it, and update
     /// BM25 `doc_lengths`/`total_len`/`avg_dl` over the remaining live docs.
     /// Returns true if the episode was found and removed.
-    pub fn remove(&mut self, episode_id: &str) -> bool {
+    pub(crate) fn remove(&mut self, episode_id: &str) -> bool {
         let Some(pos) = self.id_to_slot.remove(episode_id) else {
             return false;
         };
@@ -555,34 +497,15 @@ impl HybridIndex {
         true
     }
 
-    /// Search the index, returning (episode_id, score) pairs sorted by descending score.
-    pub fn search(
-        &self,
-        query_text: &str,
-        query_embedding: Option<&[f32]>,
-        limit: usize,
-    ) -> Vec<(String, f32)> {
-        self.search_scored_filtered(query_text, query_embedding, limit, None)
-            .into_iter()
-            .map(|(id, s)| (id, s.combined))
-            .collect()
-    }
-
     /// Search the index and return per-modality score breakdowns.
     ///
-    /// Like [`Self::search`] but exposes the underlying BM25 and vector
-    /// similarity scores separately so downstream gates can be
-    /// modality-aware. This lets callers admit a strong single-modality
-    /// match (e.g. an older episode without a stored embedding, scoring
-    /// 1.0 on BM25 but 0.0 on vector similarity) that would otherwise be
-    /// down-weighted by the configured `bm25_weight` / `vector_weight`
-    /// — useful for the agent loop's "Relevant Past Experiences"
-    /// similarity gate that must not strand keyword-perfect matches
-    /// (NEW-06 follow-up).
-    ///
-    /// Ranking still uses the same configured weighted sum as
-    /// [`Self::search`] — this method only adds the per-modality
-    /// breakdown so callers can gate independently from ranking.
+    /// Exposes the underlying BM25 and vector similarity scores separately so
+    /// downstream gates can be modality-aware. This lets callers admit a strong
+    /// single-modality match (e.g. an older episode without a stored embedding,
+    /// scoring 1.0 on BM25 but 0.0 on vector similarity) that would otherwise
+    /// be down-weighted by `DEFAULT_BM25_WEIGHT` / `DEFAULT_VECTOR_WEIGHT` —
+    /// useful for the agent loop's "Relevant Past Experiences" similarity gate
+    /// that must not strand keyword-perfect matches (NEW-06 follow-up).
     pub(crate) fn search_scored(
         &self,
         query_text: &str,
@@ -645,7 +568,7 @@ impl HybridIndex {
         let has_vectors = !vector_scores.is_empty();
         let make_score = |bm25: f32, vector: f32| HybridScore {
             combined: if has_vectors {
-                self.vector_weight * vector + self.bm25_weight * bm25
+                DEFAULT_VECTOR_WEIGHT * vector + DEFAULT_BM25_WEIGHT * bm25
             } else {
                 bm25
             },
@@ -778,7 +701,7 @@ impl HybridIndex {
     }
 }
 
-pub(crate) fn lowercase_into(text: &str, buf: &mut String) {
+fn lowercase_into(text: &str, buf: &mut String) {
     buf.clear();
     if text.is_ascii() {
         buf.push_str(text);
