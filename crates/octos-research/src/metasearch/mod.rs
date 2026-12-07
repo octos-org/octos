@@ -311,19 +311,6 @@ pub struct SearchResponse {
 }
 
 impl SearchResponse {
-    /// Engines that returned at least one kept item.
-    pub fn used_engines(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for i in &self.items {
-            for e in &i.engines {
-                if !out.contains(e) {
-                    out.push(e.clone());
-                }
-            }
-        }
-        out
-    }
-
     pub fn hits(&self) -> Vec<SearchHit> {
         self.items.iter().map(MetaItem::to_hit).collect()
     }
@@ -500,16 +487,6 @@ impl Metasearch {
         &self.inner.registry
     }
 
-    /// Engines that would run for `category` (enabled, keyed if needed).
-    pub fn engines_for(&self, category: &str) -> Vec<&EngineManifest> {
-        self.inner
-            .registry
-            .engines()
-            .map(|e| &e.manifest)
-            .filter(|m| m.serves(category) && self.is_enabled(m))
-            .collect()
-    }
-
     fn is_enabled(&self, m: &EngineManifest) -> bool {
         let c = &self.inner.config;
         if c.disabled.contains(&m.id) {
@@ -539,10 +516,12 @@ impl Metasearch {
     /// Whether general search is only the encyclopedias here: no keyed
     /// engine and no results-page engine for this request.
     fn general_is_thin(&self, req: &SearchRequest) -> bool {
-        !self
-            .engines_for("general")
-            .iter()
-            .any(|m| m.needs_key || (m.results_page && req.results_pages))
+        !self.inner.registry.engines().any(|engine| {
+            let manifest = &engine.manifest;
+            manifest.serves("general")
+                && self.is_enabled(manifest)
+                && (manifest.needs_key || (manifest.results_page && req.results_pages))
+        })
     }
 
     fn plan<'a>(&'a self, req: &SearchRequest) -> Vec<Call<'a>> {
