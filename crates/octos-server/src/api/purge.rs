@@ -198,10 +198,7 @@ pub async fn purge_by_node_handler(
     State(state): State<Arc<AppState>>,
     Path(node_name): Path<String>,
 ) -> Result<Json<PurgeReport>, (StatusCode, String)> {
-    let ts = state.tenant_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "tenant store not configured".into(),
-    ))?;
+    let ts = state.tenants()?;
 
     let tenant = ts
         .find_by_subdomain(&node_name)
