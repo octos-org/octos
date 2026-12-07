@@ -17,12 +17,16 @@
 //! (`smart_home/camera.*`).
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+
+#[path = "../../../bundled_skill_cli.rs"]
+mod bundled_skill_cli;
+
+use bundled_skill_cli::{fail, read_tool_input};
 
 #[derive(Deserialize)]
 struct UserProfile {
@@ -76,26 +80,14 @@ struct DeviceListResponse {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let tool_name = args.get(1).map(|s| s.as_str()).unwrap_or("unknown");
-
-    let mut buf = String::new();
-    if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
-        fail(&format!("Failed to read stdin: {e}"));
-    }
-
-    match tool_name {
+    let (tool_name, buf) = read_tool_input();
+    match tool_name.as_str() {
         "smart_home_list_devices" => handle_list_devices(&buf),
         "smart_home_control_device" => handle_control_device(&buf),
         _ => fail(&format!(
             "Unknown tool '{tool_name}'. Expected: smart_home_list_devices, smart_home_control_device"
         )),
     }
-}
-
-fn fail(msg: &str) -> ! {
-    println!("{}", json!({"output": msg, "success": false}));
-    std::process::exit(1);
 }
 
 fn http_client() -> reqwest::blocking::Client {

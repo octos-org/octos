@@ -18,6 +18,11 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
+#[path = "../../research_progress.rs"]
+mod research_progress;
+
+use research_progress::emit_v2_progress;
+
 // ---------------------------------------------------------------------------
 // Cancellation (W3.D1)
 // ---------------------------------------------------------------------------
@@ -1005,20 +1010,6 @@ async fn robots_check(
 // ---------------------------------------------------------------------------
 // Plugin protocol v2 stderr emitters
 // ---------------------------------------------------------------------------
-
-/// Emit a v2 `progress` event on stderr.
-fn emit_v2_progress(stage: &str, message: &str, progress_fraction: Option<f64>) {
-    let event = serde_json::json!({
-        "type": "progress",
-        "stage": stage,
-        "message": message,
-        "progress": progress_fraction,
-    });
-    match serde_json::to_string(&event) {
-        Ok(line) => eprintln!("{line}"),
-        Err(_) => eprintln!("[{stage}] {message}"),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Main

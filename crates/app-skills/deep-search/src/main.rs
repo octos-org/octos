@@ -17,6 +17,11 @@ use serde::{Deserialize, Serialize};
 
 mod research;
 
+#[path = "../../research_progress.rs"]
+mod research_progress;
+
+use research_progress::emit_v2_progress;
+
 // ---------------------------------------------------------------------------
 // Input / Output types
 // ---------------------------------------------------------------------------
@@ -2758,22 +2763,6 @@ fn project_usd(model: &str, tokens_in: u32, tokens_out: u32) -> Option<f64> {
 // ---------------------------------------------------------------------------
 // Plugin-protocol-v2 stderr events
 // ---------------------------------------------------------------------------
-
-/// Emit a v2 `progress` event on stderr. Best-effort: serialization is
-/// infallible for these small structs in practice; if it ever does fail
-/// we fall back to a legacy free-form line.
-fn emit_v2_progress(stage: &str, message: &str, progress: Option<f64>) {
-    let event = serde_json::json!({
-        "type": "progress",
-        "stage": stage,
-        "message": message,
-        "progress": progress,
-    });
-    match serde_json::to_string(&event) {
-        Ok(line) => eprintln!("{line}"),
-        Err(_) => eprintln!("[{stage}] {message}"),
-    }
-}
 
 /// Emit a v2 `cost` event on stderr.
 fn emit_v2_cost(provider: &str, model: &str, tokens_in: u32, tokens_out: u32, usd: Option<f64>) {

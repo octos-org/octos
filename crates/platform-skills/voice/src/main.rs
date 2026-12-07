@@ -16,6 +16,11 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 
+#[path = "../../../bundled_skill_cli.rs"]
+mod bundled_skill_cli;
+
+use bundled_skill_cli::{fail, read_tool_input};
+
 // ── Input types ──────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -360,12 +365,6 @@ fn check_health(client: &reqwest::blocking::Client, base_url: &str) -> Result<()
              Start it with: ominix-api --port 8080"
         )),
     }
-}
-
-fn fail(msg: &str) -> ! {
-    let out = json!({"output": msg, "success": false});
-    println!("{out}");
-    std::process::exit(1);
 }
 
 fn succeed(msg: &str) -> ! {
@@ -1151,15 +1150,8 @@ fn main() {
         fail("voice skill requires macOS (ominix-api runs on Apple Silicon only)");
     }
 
-    let args: Vec<String> = std::env::args().collect();
-    let tool_name = args.get(1).map(|s| s.as_str()).unwrap_or("unknown");
-
-    let mut buf = String::new();
-    if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
-        fail(&format!("Failed to read stdin: {e}"));
-    }
-
-    match tool_name {
+    let (tool_name, buf) = read_tool_input();
+    match tool_name.as_str() {
         "voice_transcribe" => handle_transcribe(&buf),
         "voice_synthesize" => handle_synthesize(&buf),
         "list_models" => handle_list_models(&buf),
