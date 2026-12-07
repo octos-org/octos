@@ -40,7 +40,7 @@ pub struct TenantConfig {
     #[serde(default)]
     pub auth_token: String,
     /// User ID of the owner who registered this tenant (empty for admin-created).
-    #[serde(default, alias = "email")]
+    #[serde(default)]
     pub owner: String,
     /// Current tunnel status.
     #[serde(default)]

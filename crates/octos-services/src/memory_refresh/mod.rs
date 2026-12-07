@@ -12,7 +12,7 @@ pub mod service;
 
 pub use service::{
     MemoryRefreshService, PassReport, RefreshKnobs, SessionAppBindingFilter, refresh_status,
-    run_once, run_once_with_filter,
+    run_once_with_filter,
 };
 
 /// Resolve the provider for background memory passes.

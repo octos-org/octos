@@ -150,29 +150,12 @@ impl Drop for MemoryRefreshService {
 }
 
 impl MemoryRefreshService {
-    /// Try to become the profile's refresh owner and start the sweep loop.
+    /// Try to become the profile's refresh owner and start the sweep loop,
+    /// accepting an optional host-app-binding filter so profile-level sweeps
+    /// exclude host-owned app peers.
     ///
     /// Returns `None` (with an info log) when another process already
     /// holds `memory/.refresh.lock` — the winner is arbitrary by design.
-    pub fn try_start(
-        data_dir: PathBuf,
-        memory_store: Arc<MemoryStore>,
-        provider: Arc<dyn LlmProvider>,
-        consolidate_provider: Arc<dyn LlmProvider>,
-        knobs: RefreshKnobs,
-    ) -> Option<Self> {
-        Self::try_start_with_filter(
-            data_dir,
-            memory_store,
-            provider,
-            consolidate_provider,
-            knobs,
-            None,
-        )
-    }
-
-    /// Variant of [`Self::try_start`] accepting an optional host-app-binding
-    /// filter so profile-level sweeps exclude host-owned app peers.
     pub fn try_start_with_filter(
         data_dir: PathBuf,
         memory_store: Arc<MemoryStore>,
@@ -393,26 +376,8 @@ pub struct PassReport {
 }
 
 /// One-shot manual pass (`octos memory refresh`): acquire the profile
-/// lock non-blocking or report the live owner and bail.
-pub async fn run_once(
-    data_dir: &Path,
-    memory_store: &Arc<MemoryStore>,
-    provider: &dyn LlmProvider,
-    consolidate_provider: Arc<dyn LlmProvider>,
-    knobs: &RefreshKnobs,
-) -> Result<PassReport> {
-    run_once_with_filter(
-        data_dir,
-        memory_store,
-        provider,
-        consolidate_provider,
-        knobs,
-        None,
-    )
-    .await
-}
-
-/// Variant of [`run_once`] accepting an optional host-app-binding filter.
+/// lock non-blocking or report the live owner and bail, accepting an
+/// optional host-app-binding filter.
 pub async fn run_once_with_filter(
     data_dir: &Path,
     memory_store: &Arc<MemoryStore>,
