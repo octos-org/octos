@@ -912,8 +912,8 @@ impl OctosRuntime {
             .persist_index()
             .map_err(|e| self.memory_err(format!("memory index persist failed: {e}")))?;
         Ok(format!(
-            "{{\"embedded\":{embedded},\"inserted\":{},\"unchanged\":{},\"updated\":{},\"vectors_stored\":{}}}",
-            report.inserted, report.unchanged, report.updated, report.vectors_stored
+            "{{\"inserted\":{},\"updated\":{},\"unchanged\":{},\"vectors_stored\":{},\"embedded\":{embedded}}}",
+            report.inserted, report.updated, report.unchanged, report.vectors_stored
         ))
     }
 
@@ -1284,13 +1284,13 @@ pub fn embedding_model_status(data_dir: &Path) -> Result<String, CoreError> {
     let status = embed_model::model_status(checked_data_dir(data_dir)?);
     let path = serde_json::to_string(&status.path.to_string_lossy()).expect("path json");
     Ok(format!(
-        "{{\"bytes\":{},\"complete\":{},\"license_url\":\"{}\",\"path\":{path},\"present\":{},\"sha256\":\"{}\",\"url\":\"{}\"}}",
+        "{{\"path\":{path},\"present\":{},\"bytes\":{},\"complete\":{},\"url\":\"{}\",\"license_url\":\"{}\",\"sha256\":\"{}\"}}",
+        status.present,
         status.bytes,
         status.complete,
-        embed_model::DEFAULT_MODEL_LICENSE_URL,
-        status.present,
-        embed_model::DEFAULT_MODEL_SHA256,
         embed_model::DEFAULT_MODEL_URL,
+        embed_model::DEFAULT_MODEL_LICENSE_URL,
+        embed_model::DEFAULT_MODEL_SHA256,
     ))
 }
 
@@ -1415,8 +1415,8 @@ fn task_result_json(result: &TaskResult) -> String {
     let output = serde_json::to_string(&result.output).expect("string json");
     let t = &result.tokens;
     format!(
-        "{{\"iterations\":{},\"output\":{output},\"tokens\":{{\"cache_read\":{},\"cache_write\":{},\"input\":{},\"output\":{},\"reasoning\":{}}}}}",
-        result.iterations, t.cache_read, t.cache_write, t.input, t.output, t.reasoning
+        "{{\"output\":{output},\"iterations\":{},\"tokens\":{{\"input\":{},\"output\":{},\"reasoning\":{},\"cache_read\":{},\"cache_write\":{}}}}}",
+        result.iterations, t.input, t.output, t.reasoning, t.cache_read, t.cache_write
     )
 }
 
