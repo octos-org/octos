@@ -163,6 +163,7 @@ async fn model(
     } else {
         "stop"
     };
+    let body = |delta: Value, finish: Value| json!({"id":"probe","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
     if request["stream"] == true {
         let mut delta = message;
         if let Some(calls) = delta["tool_calls"].as_array_mut() {
@@ -170,14 +171,7 @@ async fn model(
                 call["index"] = json!(index);
             }
         }
-        let chunk = json!({
-            "id": "probe", "object": "chat.completion.chunk", "model": "mock-model",
-            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
-        });
-        let done = json!({
-            "id": "probe", "object": "chat.completion.chunk", "model": "mock-model",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
-        });
+        let (chunk, done) = (body(delta, Value::Null), body(json!({}), json!(finish)));
         (
             [("content-type", "text/event-stream")],
             format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n"),

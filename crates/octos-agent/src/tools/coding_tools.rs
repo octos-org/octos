@@ -2883,6 +2883,30 @@ impl ViewImageTool {
     }
 }
 
+/// User-transcript projection for media-view tool outputs. `view_image` /
+/// `view_video` payloads carry model-routing fields (`shown_to_model`,
+/// `not_shown_because`, the model-facing `note`) the model needs but a user
+/// transcript must not duplicate. Identity is the real tool name — an
+/// ordinary tool whose output happens to contain those keys is never
+/// touched. The model-visible history keeps the payload intact; call this
+/// only where a preview/transcript is projected for users, and before any
+/// truncation (a truncated payload no longer parses).
+pub fn strip_model_internal_media_fields(tool_name: &str, content: &str) -> String {
+    if !matches!(tool_name, "view_image" | "view_video") {
+        return content.to_string();
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(content) else {
+        return content.to_string();
+    };
+    let Some(object) = value.as_object_mut() else {
+        return content.to_string();
+    };
+    object.remove("shown_to_model");
+    object.remove("not_shown_because");
+    object.remove("note");
+    value.to_string()
+}
+
 /// Detected image format reported back to the model. Recognized purely from
 /// magic header bytes — no `image` crate dependency is pulled in, which keeps
 /// the tool surface free of binary parsing risk.

@@ -1,12 +1,6 @@
-//! Integration test: `octos serve --host-managed` (UPCR-2026-036) with the REAL
-//! binary. The host owns the process: closing its end of stdin (or dying,
-//! even by SIGKILL) stops the server, no pairing code is printed, and an
-//! inherited listener descriptor is served instead of a freshly bound port.
-//!
-//! Serial CI step (the broad integration step skips it):
-//! `cargo test -p octos-cli --features api --test serve_host_managed -- --test-threads=1`
-//!
-//! Unix-only (descriptor passing and process control), like `serve_sigterm`.
+//! Integration test: `octos serve --host-managed` (UPCR-2026-036), real binary.
+//! Unix-only (descriptor passing, process control). Serial CI step:
+//! `cargo test -p octos-cli --features api --test serve_host_managed -- --test-threads=1`.
 
 #[cfg(all(unix, feature = "api"))]
 #[path = "support/serve_process.rs"]
@@ -300,12 +294,7 @@ mod serve_host_managed {
             "the external turn gets every allowlisted tool the host has"
         );
         // #2862: the host's own turn runs the fixed compact dispatcher
-        // surface (the six fixed tools; spawn/shell/peer_* route through
-        // `run_tool` discovery instead of being directly visible), so the
-        // pre-dispatcher "host keeps its full surface" assertions are
-        // superseded: assert the host turn keeps the core read/write tools
-        // and stays the ceiling for the external turn (already asserted
-        // above via got == expected_sorted).
+        // surface; assert it keeps the core read/write tools.
         assert!(
             host.iter().any(|t| t == "read_file")
                 && host.iter().any(|t| t == "write_file")

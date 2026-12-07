@@ -424,105 +424,72 @@ pub(super) async fn authorize<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octos_store::resource_rules::{Entry, Policy, Source};
 
-    fn argv(cmd: &str) -> Vec<String> {
-        parse_managed_argv(cmd).unwrap()
-    }
-    fn status_rule() -> ResourceRule {
-        ResourceRule {
-            operation: Operation::Execute,
-            selector: Selector::Command {
-                program: "git".into(),
-                argv_prefix: vec!["git".into(), "status".into()],
-            },
-            decision: Decision::Allow,
-        }
-    }
+    // A saved `git status` allow rule, through the store's serde shape.
+    const POLICY: &str = r#"{"managed":true,"revision":0,"rules":{"00000000-0000-0000-0000-000000000000":{"rule":{"operation":"execute","selector":{"Command":{"program":"git","argv_prefix":["git","status"]}},"decision":"allow"},"revision":0,"source":"Settings"}}}"#;
+
     fn approval(root: &std::path::Path) -> Arc<Approval> {
-        let mut policy = Policy {
-            managed: true,
-            ..Policy::default()
-        };
-        policy.rules.insert(
-            uuid::Uuid::nil(),
-            Entry {
-                rule: status_rule(),
-                revision: 0,
-                source: Source::Settings,
-            },
-        );
+        let lookup: LoadPolicy =
+            Arc::new(move |_| Ok(Some(("ws".into(), serde_json::from_str(POLICY).unwrap()))));
+        let scope = serde_json::from_str::<octos_store::resource_rules::Policy>(POLICY)
+            .unwrap()
+            .rules
+            .into_values()
+            .next()
+            .unwrap()
+            .rule;
         Arc::new(Approval {
-            lookup: Arc::new(move |_| {
-                Ok(Some((
-                    "ws".into(),
-                    serde_json::from_slice(&serde_json::to_vec(&policy).unwrap()).unwrap(),
-                )))
-            }),
+            lookup,
             root: root.into(),
             workspace: "ws".into(),
             revision: 0,
-            scope: status_rule(),
+            scope,
             file: None,
         })
     }
 
     #[test]
     fn managed_argv_is_structured_and_refuses_shell_widening() {
-        assert_eq!(argv("git status"), ["git", "status"]);
-        assert_eq!(argv("pnpm test 'a b'"), ["pnpm", "test", "a b"]);
-        for cmd in [
-            "git status | cat",
-            "git status; rm -f x",
-            "git push --force &",
-            "echo $(id)",
-            "echo `id`",
-            "ls *.rs",
-            "cat f?ile",
-            "cd ~",
-            "echo $HOME",
-            "git status > out",
-            "echo 'unterminated",
-            "",
-            "-x y",
-        ] {
-            assert!(parse_managed_argv(cmd).is_err(), "must refuse: {cmd}");
+        const CASES: &str = "+git status\n+pnpm test 'a b'\n-git status | cat\n-git status; rm -f x\n-git push --force &\n-echo $(id)\n-echo `id`\n-ls *.rs\n-cat f?ile\n-cd ~\n-echo $HOME\n-git status > out\n-echo 'unterminated\n-\n--x y";
+        for case in CASES.lines() {
+            assert_eq!(
+                parse_managed_argv(&case[1..]).is_ok(),
+                case.starts_with('+'),
+                "{case}"
+            );
         }
     }
 
     #[tokio::test]
     async fn prefix_rule_governs_real_execution() {
         let tmp = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        let init = std::process::Command::new("git")
             .args(["init", "-q", "-b", "main"])
             .current_dir(tmp.path())
-            .output()
-            .unwrap();
+            .output();
+        init.unwrap();
         let ctx = crate::tools::ToolContext::zero();
         let approval = approval(tmp.path());
+        let allowed = run_if_managed(&ctx, "git status --short --branch", "exec_command");
         let result = APPROVAL
-            .scope(
-                approval.clone(),
-                run_if_managed(&ctx, "git status --short --branch", "exec_command"),
-            )
+            .scope(approval.clone(), allowed)
             .await
             .unwrap()
             .unwrap();
+        let out = result.output;
         assert!(
-            result.success
-                && result.output.contains("main")
-                && result.output.contains("Exit code: 0"),
-            "output: {}",
-            result.output
+            result.success && out.contains("main") && out.contains("Exit code: 0"),
+            "{out}"
         );
-        assert!(approval.check_command(&argv("git status")).is_ok());
+        // The live re-check passes the saved prefix and refuses a miss without executing it.
+        let status = parse_managed_argv("git status").unwrap();
+        let push = parse_managed_argv("git push").unwrap();
+        assert!(approval.check_command(&status).is_ok() && approval.check_command(&push).is_err());
         assert!(
-            approval.check_command(&argv("git push")).is_err(),
-            "unapproved argv must not execute"
+            APPROVAL
+                .scope(approval, run_if_managed(&ctx, "git push", "exec_command"))
+                .await
+                .is_err()
         );
-        let denied = APPROVAL
-            .scope(approval, run_if_managed(&ctx, "git push", "exec_command"))
-            .await;
-        assert!(denied.is_err(), "unapproved argv must not execute");
     }
 }

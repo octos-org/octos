@@ -1304,19 +1304,16 @@ pub(super) async fn dispatch_ui_command(
         command @ (UiCommand::MemoryRecords(_)
         | UiCommand::MemoryRecordSources(_)
         | UiCommand::MemoryRecordDelete(_)) => {
-            if is_ws {
-                memory_records::handle(
-                    ws,
-                    state,
-                    connection_headers,
-                    connection_identity,
-                    id,
-                    command,
-                )
-                .await;
-            } else {
-                let _ = send_rpc_error(ws, Some(id), auth_unavailable_error(command.method()));
-            }
+            memory_records::handle(
+                ws,
+                state,
+                connection_headers,
+                connection_identity,
+                is_ws,
+                id,
+                command,
+            )
+            .await;
         }
         UiCommand::MemoryDelete(params) => {
             handle_memory_delete(
