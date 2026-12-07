@@ -94,10 +94,24 @@ fn env_team_enabled() -> bool {
     })
 }
 
+fn normalize_lexical(path: &Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub fn is_team_storage_path(data_dir: &Path, path: &Path) -> bool {
     let base = data_dir.join("team-workspaces");
-    let canonical_base = std::fs::canonicalize(&base).unwrap_or(base);
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical_base = std::fs::canonicalize(&base).unwrap_or_else(|_| normalize_lexical(&base));
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path));
     canonical.starts_with(&canonical_base)
 }
 
@@ -256,21 +270,71 @@ impl TeamRuntime {
         Ok(grant)
     }
 
-    pub fn revoke_deleted_user(&self, user_id: &str) {
-        if let Ok(removed) = self.store.revoke_user_account(user_id) {
-            for item in removed {
-                self.notify_revocation(TeamRevocationEvent {
-                    membership_id: item.membership_id,
-                    user_id: item.user_id,
-                    workspace_id: None,
-                    new_seat: None,
-                    member_revision: item.member_revision,
-                    grant_revision: 0,
-                    reason: "account_deleted".into(),
-                });
+    pub fn require_deployment_admin(
+        state: &AppState,
+        identity: Option<&AuthIdentity>,
+    ) -> Result<(), RpcError> {
+        match identity {
+            Some(AuthIdentity::Admin) => Ok(()),
+            Some(AuthIdentity::User { .. }) => {
+                let (user, _) = Self::resolve_named_user(state, identity)?;
+                if user.role != UserRole::Admin {
+                    return Err(RpcError::permission_denied(
+                        "deployment admin authority required",
+                    ));
+                }
+                Ok(())
             }
+            None => Err(RpcError::permission_denied(
+                "deployment admin authority required",
+            )),
         }
     }
+
+    pub fn revoke_deleted_user(&self, user_id: &str) -> Result<(), TeamAuthError> {
+        let removed = self.store.revoke_user_account(user_id)?;
+        for item in removed {
+            self.notify_revocation(TeamRevocationEvent {
+                membership_id: item.membership_id,
+                user_id: item.user_id,
+                workspace_id: None,
+                new_seat: None,
+                member_revision: item.member_revision,
+                grant_revision: 0,
+                reason: "account_deleted".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Authoritative login-user deletion boundary: revokes auth sessions,
+/// revokes team memberships/grants/open invitations/tokens (fail-closed),
+/// and deletes the user record from `UserStore`.
+pub async fn delete_user_and_revoke(
+    state: &AppState,
+    user_id: &str,
+) -> Result<(usize, bool), axum::http::StatusCode> {
+    let sessions_revoked = if let Some(ref auth) = state.auth_manager {
+        auth.revoke_sessions_for_user(user_id).await
+    } else {
+        0
+    };
+    if let Some(ref team) = state.team_workspaces {
+        team.revoke_deleted_user(user_id).map_err(|error| {
+            tracing::error!(user_id = %user_id, %error, "failed to revoke team access for deleted user");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    }
+    let deleted = if let Some(ref us) = state.user_store {
+        us.delete(user_id).map_err(|error| {
+            tracing::error!(user_id = %user_id, %error, "failed to delete user from UserStore");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        })?
+    } else {
+        false
+    };
+    Ok((sessions_revoked, deleted))
 }
 
 pub fn team_err_to_rpc(err: TeamAuthError) -> RpcError {
@@ -345,20 +409,7 @@ pub async fn rpc(
     };
     match request.method.as_str() {
         "team/owner/set" => {
-            if !matches!(
-                identity,
-                Some(
-                    AuthIdentity::Admin
-                        | AuthIdentity::User {
-                            role: UserRole::Admin,
-                            ..
-                        }
-                )
-            ) {
-                return Err(RpcError::permission_denied(
-                    "deployment admin authority required",
-                ));
-            }
+            TeamRuntime::require_deployment_admin(state, identity)?;
             let uid = req_field(p.user_id, "user_id")?;
             let us = state
                 .user_store

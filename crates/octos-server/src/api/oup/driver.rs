@@ -1748,7 +1748,7 @@ pub(super) async fn ui_protocol_connection(
                     connection_identity.as_ref(),
                     connection_profile_id.or(routed_profile_id).or(session_open_profile_id.as_deref()),
                     &revocation,
-                    (&live_forwarders, &active_turns, &connection_turns),
+                    (&live_forwarders, &active_turns, &connection_turns, &contracts, &ledger),
                 )
                 .await;
                 continue;

@@ -350,6 +350,17 @@ pub async fn create_profile(
         ));
     }
 
+    if req
+        .data_dir
+        .as_deref()
+        .is_some_and(|dir| super::team_scope::is_reserved_team_data_dir(&state, dir))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "profile data_dir cannot target managed team-workspaces storage".into(),
+        ));
+    }
+
     let now = Utc::now();
     let mut profile = UserProfile {
         id: req.id,
@@ -444,6 +455,15 @@ pub async fn update_profile(
         profile.enabled = enabled;
     }
     if let Some(data_dir) = req.data_dir {
+        if data_dir
+            .as_deref()
+            .is_some_and(|dir| super::team_scope::is_reserved_team_data_dir(&state, dir))
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "profile data_dir cannot target managed team-workspaces storage".into(),
+            ));
+        }
         profile.data_dir = data_dir;
     }
     merge_profile_config_from_body(&mut profile.config, &body, false)

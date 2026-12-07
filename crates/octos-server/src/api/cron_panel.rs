@@ -844,6 +844,37 @@ impl CronApplicationService {
         Ok(serde_json::json!({ "job_id": params.job_id, "runs": runs, "next_cursor": next }))
     }
 
+    pub(crate) async fn resolve_job_session_id(
+        &self,
+        identity: &AuthIdentity,
+        headers: &HeaderMap,
+        job_id: &str,
+        session_id: Option<&octos_core::SessionKey>,
+    ) -> Result<Option<octos_core::SessionKey>, CronApplicationError> {
+        let profile_id = self.resolve_profile_id(identity, headers, session_id)?;
+        let data_dir = self.profile_data_dir(&profile_id)?;
+        if super::folder_jobs::is_event_job(job_id) {
+            let id = job_id.to_owned();
+            return super::folder_jobs::event_job(data_dir, job_id, move |s| Ok(s.session_id(&id)))
+                .await;
+        }
+        if let Some(service) = live_cron_service(&self.state, &profile_id)
+            && let Some(job) = service.list_all_jobs().into_iter().find(|j| j.id == job_id)
+        {
+            return Ok(job.origin.session_id.map(octos_core::SessionKey));
+        }
+        let store = read_cron_store(&cron_path_for(&data_dir))
+            .await
+            .map_err(|_| CronApplicationError::CronStoreIo)?
+            .unwrap_or_default();
+        Ok(store
+            .jobs
+            .into_iter()
+            .find(|j| j.id == job_id)
+            .and_then(|j| j.origin.session_id)
+            .map(octos_core::SessionKey))
+    }
+
     pub(crate) async fn delete(
         &self,
         identity: &AuthIdentity,

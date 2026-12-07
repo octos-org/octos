@@ -369,46 +369,30 @@ pub async fn delete_user(
         delete_user_profiles(&state, ps, &id).await?;
     }
 
-    // T-0923: deleting the account must end its sessions immediately —
-    // the next request with an old token is rejected, not honoured until
-    // the session expires. The id is tombstoned by the store delete, so a
-    // surviving invitation can re-register only a NEW identity.
-    let sessions_revoked = if let Some(ref auth) = state.auth_manager {
-        auth.revoke_sessions_for_user(&id).await
+    // T-0923 / N175: deleting the account must end its sessions and revoke all
+    // team memberships, grants, open invitations, and preview tokens atomically
+    // before removing the user record.
+    let (sessions_revoked, deleted) = super::team_auth::delete_user_and_revoke(&state, &id).await?;
+    if deleted {
+        tracing::info!(user_id = %id, "delete_user: user deleted");
+        super::admin_audit::record_admin_action(
+            &state,
+            identity.as_ref().map(|identity| &identity.0),
+            "user.delete",
+            id.clone(),
+            before_user
+                .as_ref()
+                .and_then(super::admin_audit::summary_value),
+            Some(serde_json::json!({ "sessions_revoked": sessions_revoked })),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(Json(ActionResponse {
+            ok: true,
+            message: None,
+        }))
     } else {
-        0
-    };
-    if let Some(ref team) = state.team_workspaces {
-        team.revoke_deleted_user(&id);
-    }
-
-    match us.delete(&id) {
-        Ok(true) => {
-            tracing::info!(user_id = %id, "delete_user: user deleted");
-            super::admin_audit::record_admin_action(
-                &state,
-                identity.as_ref().map(|identity| &identity.0),
-                "user.delete",
-                id.clone(),
-                before_user
-                    .as_ref()
-                    .and_then(super::admin_audit::summary_value),
-                Some(serde_json::json!({ "sessions_revoked": sessions_revoked })),
-            )
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            Ok(Json(ActionResponse {
-                ok: true,
-                message: None,
-            }))
-        }
-        Ok(false) => {
-            tracing::warn!(user_id = %id, "delete_user: user not found");
-            Err(StatusCode::NOT_FOUND)
-        }
-        Err(e) => {
-            tracing::error!(user_id = %id, error = %e, "delete_user: failed to delete");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
+        tracing::warn!(user_id = %id, "delete_user: user not found");
+        Err(StatusCode::NOT_FOUND)
     }
 }
 
@@ -428,27 +412,12 @@ async fn delete_user_profiles(
         delete_profile_record(state, profile_store, &sub).await?;
         // Sub-accounts can have their own login users (created with
         // `id == sub.id` in admin.rs / auth_handlers.rs). Delete those rows
-        // too — a stale user row survives the parent otherwise, and with
-        // self-registration enabled `verify` would auto-create a fresh
-        // TOP-LEVEL profile for it, resurrecting the deleted sub-account
-        // with broken parentage.
-        if let Some(ref auth) = state.auth_manager {
-            auth.revoke_sessions_for_user(&sub.id).await;
-        }
-        if let Some(ref us) = state.user_store {
-            match us.delete(&sub.id) {
-                Ok(true) => {
-                    tracing::info!(user_id = %sub.id, "delete_user: cascaded sub-account login user");
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        user_id = %sub.id,
-                        error = %e,
-                        "delete_user: failed to delete sub-account login user"
-                    );
-                }
-            }
+        // and revoke their auth sessions + team memberships/invitations too.
+        if super::team_auth::delete_user_and_revoke(state, &sub.id)
+            .await?
+            .1
+        {
+            tracing::info!(user_id = %sub.id, "delete_user: cascaded sub-account login user");
         }
     }
 

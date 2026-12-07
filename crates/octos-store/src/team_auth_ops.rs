@@ -156,6 +156,12 @@ fn mark_member_removed(
         params![mid],
     )
     .map_err(map_sql)?;
+    tx.execute(
+        "UPDATE team_invitations SET state = 'revoked', revoked_ms = ?1
+         WHERE issuer_member_id = ?2 AND state = 'open'",
+        params![now, mid],
+    )
+    .map_err(map_sql)?;
     Ok(())
 }
 

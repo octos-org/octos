@@ -3480,14 +3480,13 @@ pub async fn serve_file_by_query(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let identity = identity.as_ref().map(|ext| &ext.0);
-    if !super::team_scope::allow_http_file(&state, identity, std::path::Path::new(filename), false)
-    {
-        return StatusCode::FORBIDDEN.into_response();
-    }
     let data_dir = match resolve_file_access_data_dir(&state, &headers, identity).await {
         Ok(data_dir) => data_dir,
         Err(response) => return response,
     };
+    if !super::team_scope::allow_http_file(&state, identity, &data_dir, false) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     // #1377: the authenticated requester's profile gates upload-tmpdir downloads
     // (no cross-tenant) and authorizes a session-relative `uploads/<name>` path.
     let auth_profile = request_owner_profile(&state, &headers, identity);
@@ -3529,6 +3528,8 @@ pub async fn serve_file_by_query(
     };
     let delivered = delivered_copy_for_request(&state, delivery_profile, &params, filename);
     serve_file_impl(
+        &state,
+        identity,
         &data_dir,
         filename,
         auth_profile.as_deref(),
@@ -3590,7 +3591,7 @@ pub async fn serve_file(
         Ok(data_dir) => data_dir,
         Err(response) => return response,
     };
-    if !super::team_scope::allow_http_file(&state, identity, &data_dir.join(&filename), false) {
+    if !super::team_scope::allow_http_file(&state, identity, &data_dir, false) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let auth_profile = request_owner_profile(&state, &headers, identity);
@@ -3608,6 +3609,8 @@ pub async fn serve_file(
     };
     let delivered = delivered_copy_for_request(&state, delivery_profile, &params, &filename);
     serve_file_impl(
+        &state,
+        identity,
         &data_dir,
         &filename,
         auth_profile.as_deref(),
@@ -3808,6 +3811,8 @@ async fn read_file_chunk_no_follow(
 }
 
 async fn serve_file_impl(
+    state: &AppState,
+    identity: Option<&AuthIdentity>,
     data_dir: &std::path::Path,
     filename: &str,
     auth_profile: Option<&str>,
@@ -3818,6 +3823,9 @@ async fn serve_file_impl(
         .then(|| resolve_scoped_download_path(data_dir, filename, auth_profile, session))
         .flatten();
     let (path, data) = if let Some(path) = resolved {
+        if !super::team_scope::allow_http_file(state, identity, &path, false) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         // Keep the existing nofollow read for ordinary profile/workspace files.
         let data = match read_file_no_follow(path.clone()).await {
             Ok(data) => data,
@@ -4734,7 +4742,10 @@ fn resolve_preview_asset_path(
 /// shape passed `output_dir` and the walk only re-checked the
 /// asset-relative segment, missing the swap-`output_dir`-itself
 /// variant.
-async fn serve_preview_file(project_dir: &std::path::Path, path: std::path::PathBuf) -> Response {
+pub(crate) async fn serve_preview_file(
+    project_dir: &std::path::Path,
+    path: std::path::PathBuf,
+) -> Response {
     let project_root = project_dir.to_path_buf();
     let leaf_for_headers = path.clone();
     let data = match crate::api::preview::serve_preview_no_follow(project_root, path).await {
@@ -5206,6 +5217,9 @@ pub async fn list_content_files(
         Ok(data_dir) => data_dir,
         Err(response) => return response,
     };
+    if !super::team_scope::allow_http_file(&state, identity, &data_dir, false) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
 
     let dirs_param = params
         .get("dirs")
@@ -5679,6 +5693,14 @@ pub async fn sign_preview(
         Ok(d) => d,
         Err(response) => return response,
     };
+    if !super::team_scope::allow_session_preview(
+        &state,
+        &identity,
+        &req.profile_id,
+        &req.session_id,
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let site_exists = api_session_workspace_dirs(&data_dir, &req.session_id)
         .into_iter()
         .map(|workspace| workspace.join("sites").join(&req.site_slug))
@@ -5847,6 +5869,14 @@ async fn serve_signed_preview_impl(
     // `/api/site-preview/...` use. PR #1000's `serve_preview_no_follow`
     // is invoked inside `serve_site_preview_impl`; we must NOT inline a
     // fresh serve path here or we re-introduce the traversal bug.
+    if !super::team_scope::allow_session_preview(
+        &state,
+        &identity,
+        &grant.profile_id,
+        &grant.session_id,
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let data_dir = match resolve_profile_data_dir_by_id(&state, &grant.profile_id) {
         Ok(d) => d,
         Err(response) => return response,
