@@ -79,6 +79,9 @@ type WorkflowFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolResult>> + Send>>;
 type WorkflowEntry = dyn Fn(serde_json::Value, ToolContext) -> WorkflowFuture + Send + Sync;
 
+type PluginResultHandler =
+    dyn Fn(&str, &serde_json::Value, &mut serde_json::Value) -> bool + Send + Sync;
+
 /// A tool backed by a plugin executable.
 ///
 /// Protocol: write JSON args to stdin, read JSON result from stdout.
@@ -86,6 +89,7 @@ type WorkflowEntry = dyn Fn(serde_json::Value, ToolContext) -> WorkflowFuture + 
 #[derive(Clone)]
 pub struct PluginTool {
     workflow_entry: Option<(Arc<WorkflowEntry>, String)>,
+    result_handler: Option<Arc<PluginResultHandler>>,
     workflow_receipts_dir: Option<PathBuf>,
     plugin_name: String,
     tool_def: PluginToolDef,
@@ -136,6 +140,7 @@ impl PluginTool {
     pub fn new(plugin_name: String, tool_def: PluginToolDef, executable: PathBuf) -> Self {
         Self {
             workflow_entry: None,
+            result_handler: None,
             workflow_receipts_dir: None,
             plugin_name,
             tool_def,
@@ -233,6 +238,7 @@ impl PluginTool {
             work_dir: Some(work_dir),
             // A workspace rebind starts without another session's delivery capability.
             workflow_entry: None,
+            result_handler: None,
             workflow_receipts_dir: None,
             ..self.clone()
         }
@@ -284,6 +290,21 @@ impl PluginTool {
     }
 
     /// Bind a trusted native plugin's write-ahead receipts to this peer lifetime.
+    /// Attach a turn-local handler for a structured result from this concrete plugin.
+    /// The identity argument comes from the executing agent's tool context.
+    pub fn with_result_handler(
+        &self,
+        handler: impl Fn(&str, &serde_json::Value, &mut serde_json::Value) -> bool
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            result_handler: Some(Arc::new(handler)),
+            ..self.clone()
+        }
+    }
+
     pub fn with_workflow_receipts_dir(mut self, directory: PathBuf) -> Self {
         self.workflow_receipts_dir = Some(directory);
         self
@@ -2452,6 +2473,19 @@ impl Tool for PluginTool {
         if let Some(directory) = &self.workflow_receipts_dir {
             cmd.env("OCTOS_WORKFLOW_RECEIPTS_DIR", directory);
         }
+        if self
+            .tool_def
+            .env
+            .iter()
+            .any(|name| name == "OCTOS_CONTINUATION_OWNER")
+        {
+            if let Some(owner) = ctx
+                .as_ref()
+                .and_then(|ctx| ctx.continuation_owner.as_deref())
+            {
+                cmd.env("OCTOS_CONTINUATION_OWNER", owner);
+            }
+        }
 
         if let Some(sink) = ctx
             .as_ref()
@@ -2776,7 +2810,7 @@ impl Tool for PluginTool {
         );
 
         // Try to parse structured output
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
             let mut output = parsed
                 .get("output")
                 .and_then(|v| v.as_str())
@@ -2786,6 +2820,15 @@ impl Tool for PluginTool {
                 .get("success")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(exit_status.success());
+            if let (Some(handler), Some(owner), Some(result)) = (
+                self.result_handler.as_ref(),
+                ctx.as_ref().and_then(|c| c.continuation_owner.as_deref()),
+                parsed.get_mut("result"),
+            ) {
+                if handler(owner, &effective_args, result) {
+                    output = result.to_string();
+                }
+            }
             let structured_metadata = parsed.get("structured_metadata").cloned();
             // Plugins can return visual evidence directly, just like read_file.
             // Paths are untrusted plugin output: authorize against the active

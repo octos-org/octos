@@ -156,6 +156,13 @@ fn attach_conversation_progress(
 }
 
 /// Preserve handoff artifacts as well as the existing transcript/usage carrier.
+/// The conversation identity for host workflows and native plugins. OUP
+/// constructs a fresh Agent for each turn, so the session key is the stable
+/// owner; native run_task workers keep their own AgentId.
+fn conversation_evidence_owner(agent_id: &str, session_key: Option<&str>) -> String {
+    session_key.map_or_else(|| agent_id.to_owned(), |key| format!("session:{key}"))
+}
+
 fn attach_evidence_progress(
     error: eyre::Report,
     turn: &LoopTurnState,
@@ -2544,7 +2551,15 @@ impl Agent {
                 }
                 }),
             );
-        run.await
+        crate::tools::CONTINUATION_OWNER
+            .scope(
+                conversation_evidence_owner(
+                    &self.id.to_string(),
+                    self.parent_session_key.as_deref(),
+                ),
+                run,
+            )
+            .await
     }
     /// Run a task to completion (used by spawn tool).
     pub async fn run_task(&self, task: &Task) -> Result<TaskResult> {
@@ -3134,7 +3149,9 @@ impl Agent {
             }
             })
             .instrument(span);
-        run.await
+        crate::tools::CONTINUATION_OWNER
+            .scope(self.id.to_string(), run)
+            .await
     }
 
     fn build_result(

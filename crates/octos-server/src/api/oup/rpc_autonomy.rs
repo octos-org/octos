@@ -1798,9 +1798,11 @@ pub(super) fn filter_peer_prepare_inputs_capability(capabilities: &mut UiProtoco
         .iter()
         .any(|m| m == APPUI_METHOD_PEER_PREPARE)
     {
-        capabilities
-            .supported_features
-            .retain(|f| f != APPUI_FEATURE_PEER_PREPARE_INPUTS);
+        // Features that qualify `peer/prepare` (declared inputs, workflow
+        // result routing) are advertised only where the connection can call it.
+        capabilities.supported_features.retain(|f| {
+            f != APPUI_FEATURE_PEER_PREPARE_INPUTS && f != APPUI_FEATURE_PEER_WORKFLOW_DISPATCH_V1
+        });
     }
 }
 
