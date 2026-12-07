@@ -128,19 +128,18 @@ fn digest_token(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
-fn load_active_member(
+fn load_member(
     tx: &Transaction<'_>,
     tenant: &str,
     mid: &str,
-) -> Result<(String, bool, i64), TeamAuthError> {
+) -> Result<Option<(String, bool, String, i64)>, TeamAuthError> {
     tx.query_row(
-        "SELECT user_id, is_owner, revision FROM team_members WHERE id = ?1 AND tenant_id = ?2 AND status = 'active'",
+        "SELECT user_id, is_owner, status, revision FROM team_members WHERE id = ?1 AND tenant_id = ?2",
         params![mid, tenant],
-        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?, r.get(3)?)),
     )
     .optional()
-    .map_err(map_sql)?
-    .ok_or_else(|| TeamAuthError::NotFound("active member not found".into()))
+    .map_err(map_sql)
 }
 
 fn mark_member_removed(
@@ -426,12 +425,12 @@ impl TeamStore {
         })
     }
 
-    /// Re-issue a selected invitation with a fresh single-use token and TTL.
-    /// The row must still be open or revoked on the server: an accepted row
-    /// (accept raced the resend) conflicts, and the resend never silently
-    /// replaces another live invitation for the same recipient+workspace
-    /// (a concurrent fresh create wins; this row stays its own row).
-    /// The plaintext token appears only in this success receipt.
+    /// Re-issue the latest invitation for `(recipient_email, workspace_id)` with
+    /// a fresh single-use token, TTL, and current active owner as issuer.
+    /// Rejects with `Conflict` if the row was accepted or superseded by a newer
+    /// (or another open) invitation for the same recipient+workspace so at most
+    /// one open invitation exists and a superseded higher-privilege invitation
+    /// can never resurrect. The plaintext token appears only in this receipt.
     pub fn resend_invitation(
         &self,
         owner: TeamActor<'_>,
@@ -452,26 +451,64 @@ impl TeamStore {
         let (now, tenant) = (now_ms(), self.tenant_id());
         let expires_ms = now + ttl * 1000;
         self.tx(|tx| {
-            let _ = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
-            let (email, workspace_id, workspace_label, seat_raw): (String, String, String, String) =
-                tx.query_row(
-                    "SELECT i.recipient_email, i.workspace_id, w.label, i.seat
+            let issuer_id = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
+            let (inv_rowid, email, workspace_id, workspace_label, seat_raw, state): (
+                i64,
+                String,
+                String,
+                String,
+                String,
+                String,
+            ) = tx
+                .query_row(
+                    "SELECT i.rowid, i.recipient_email, i.workspace_id, w.label, i.seat, i.state
                      FROM team_invitations i JOIN team_workspaces w ON w.id = i.workspace_id
                      WHERE i.id = ?1 AND i.tenant_id = ?2",
                     params![invitation_id, tenant],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()
                 .map_err(map_sql)?
                 .ok_or_else(|| TeamAuthError::NotFound("invitation not found".into()))?;
+            if state == "accepted" {
+                return Err(TeamAuthError::Conflict(
+                    "invitation was accepted concurrently; reload the roster".into(),
+                ));
+            }
+            let superseded = tx
+                .query_row(
+                    "SELECT 1 FROM team_invitations
+                     WHERE tenant_id = ?1 AND recipient_email = ?2 AND workspace_id = ?3
+                       AND id != ?4 AND (rowid > ?5 OR state = 'open')
+                     LIMIT 1",
+                    params![tenant, &email, &workspace_id, invitation_id, inv_rowid],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(map_sql)?
+                .is_some();
+            if superseded {
+                return Err(TeamAuthError::Conflict(
+                    "invitation was superseded by a newer invitation; reload the roster".into(),
+                ));
+            }
             let seat = TeamSeat::parse_grant(&seat_raw)
                 .ok_or_else(|| TeamAuthError::Internal("invalid stored seat".into()))?;
             let rotated = tx
                 .execute(
                     "UPDATE team_invitations
-                     SET token_digest = ?1, expires_ms = ?2, state = 'open', revoked_ms = NULL
-                     WHERE id = ?3 AND state != 'accepted'",
-                    params![&digest, expires_ms, invitation_id],
+                     SET token_digest = ?1, expires_ms = ?2, issuer_member_id = ?3, state = 'open', revoked_ms = NULL
+                     WHERE id = ?4 AND state != 'accepted'",
+                    params![&digest, expires_ms, &issuer_id, invitation_id],
                 )
                 .map_err(map_sql)?;
             if rotated == 0 {
@@ -526,7 +563,7 @@ impl TeamStore {
                 let (invitation_id, email, workspace_id, workspace_label, seat_raw, exp_ms, issuer_member_id, raw_state) =
                     row.map_err(map_sql)?;
                 if let Some(seat) = TeamSeat::parse_grant(&seat_raw) {
-                    let state = if raw_state == "revoked" {
+                    let state = if raw_state == "revoked" || issuer_member_id != owner_id {
                         "revoked"
                     } else if exp_ms <= now {
                         "expired"
@@ -565,7 +602,20 @@ impl TeamStore {
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
             let _ = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
-            let (user_id, is_owner, old_rev) = load_active_member(tx, tenant, membership_id)?;
+            let Some((user_id, is_owner, status, old_rev)) =
+                load_member(tx, tenant, membership_id)?
+            else {
+                return Err(TeamAuthError::NotFound("active member not found".into()));
+            };
+            if status != "active" {
+                return if expected.is_some() {
+                    Err(TeamAuthError::Conflict(format!(
+                        "roster changed since it was read (member is {status}, revision {old_rev}); reload and retry"
+                    )))
+                } else {
+                    Err(TeamAuthError::NotFound("active member not found".into()))
+                };
+            }
             if is_owner {
                 return Err(TeamAuthError::InvalidInput("cannot reassign owner seat".into()));
             }
@@ -633,7 +683,20 @@ impl TeamStore {
         let (now, tenant) = (now_ms(), self.tenant_id());
         self.tx(|tx| {
             let _ = Self::require_owner(tx, tenant, owner.user_id, owner.created_ms)?;
-            let (user_id, is_owner, old_rev) = load_active_member(tx, tenant, membership_id)?;
+            let Some((user_id, is_owner, status, old_rev)) =
+                load_member(tx, tenant, membership_id)?
+            else {
+                return Err(TeamAuthError::NotFound("active member not found".into()));
+            };
+            if status != "active" {
+                return if expected_member_revision.is_some() {
+                    Err(TeamAuthError::Conflict(format!(
+                        "roster changed since it was read (member is {status}, revision {old_rev}); reload and retry"
+                    )))
+                } else {
+                    Err(TeamAuthError::NotFound("active member not found".into()))
+                };
+            }
             if is_owner {
                 return Err(TeamAuthError::CannotRemoveOwner);
             }

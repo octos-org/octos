@@ -199,6 +199,22 @@ spec and UPCR documents. The authoritative source remains code:
 | `turn/steer` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `session/compact` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `session/compact/mode/set` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
+| `team/owner/set` | opt-in team workspaces (`team.workspaces.v1`), deployment admin designates team owner, UPCR-2026-N175 |
+| `team/workspace/create` | opt-in team workspaces (`team.workspaces.v1`), owner creates managed workspace root, UPCR-2026-N175 |
+| `team/workspace/list` | opt-in team workspaces (`team.workspaces.v1`), authenticated caller's effective workspace grants, UPCR-2026-N175 |
+| `team/invitation/create` | opt-in team workspaces (`team.workspaces.v1`), owner issues single-use invite (revokes prior open row), UPCR-2026-N175 |
+| `team/invitation/preview` | opt-in team workspaces (`team.workspaces.v1`), named-account state preview (`open`/`accepted`/`expired`/`revoked`/`wrong_account`), UPCR-2026-N175 |
+| `team/invitation/accept` | opt-in team workspaces (`team.workspaces.v1`), atomic single-use invite consumption, UPCR-2026-N175 |
+| `team/invitation/revoke` | opt-in team workspaces (`team.workspaces.v1`), owner revokes open invite, UPCR-2026-N175 |
+| `team/invitation/resend` | opt-in conditional team writes (`team.conditional-writes.v1`), rotates token/TTL and rebinds current owner issuer on latest non-accepted row, UPCR-2026-N175 |
+| `team/roster/get` | opt-in team workspaces (`team.workspaces.v1`, `team.conditional-writes.v1`), owner roster with revisions and invitation states, UPCR-2026-N175 |
+| `team/member/seat/set` | opt-in conditional team writes (`team.conditional-writes.v1`), paired `member_revision`/`grant_revision` check (`team_revision_conflict`), UPCR-2026-N175 |
+| `team/member/remove` | opt-in conditional team writes (`team.conditional-writes.v1`), conditional `member_revision` check (`team_revision_conflict`), UPCR-2026-N175 |
+| `team/workspace/files/list` | opt-in team workspaces (`team.workspaces.v1`), scoped workspace directory listing, UPCR-2026-N175 |
+| `team/workspace/files/search` | opt-in team workspaces (`team.workspaces.v1`), scoped search (empty for non-members), UPCR-2026-N175 |
+| `team/workspace/file/read` | opt-in team workspaces (`team.workspaces.v1`), scoped file read, UPCR-2026-N175 |
+| `team/workspace/file/write` | opt-in team workspaces (`team.workspaces.v1`), owner/editor write with commit-time revision re-check, UPCR-2026-N175 |
+| `team/workspace/preview/sign` | opt-in team workspaces (`team.workspaces.v1`), short-lived signed preview/download URLs, UPCR-2026-N175 |
 
 ## Notifications
 
@@ -266,6 +282,7 @@ form an additional live stream. See the [spec §14](OCTOS_UI_PROTOCOL_V1_SPEC_20
 | `peer/closed` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `background/activity` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `peer/team/message_received` | durable record of a delivered workspace peer message; gated by `peer.team_message_record.v1` (UPCR-2026-RF506E103) |
+| `team/grant/revoked` | opt-in team workspaces (`team.workspaces.v1`), live downgrade/removal/deletion revocation notice, UPCR-2026-N175 |
 
 > **Audit note (2026-08-21):** commands were backfilled from the code constants of
 > truth (`UI_PROTOCOL_COMMAND_METHODS` in `crates/octos-ui-protocol/src/ui_protocol.rs` plus
