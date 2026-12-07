@@ -134,17 +134,72 @@ pub fn sanitize_download_filename(raw: &str) -> String {
     bounded
 }
 
+const TARGET_RESOLVER_JS: &str = r#"
+const isSubmitEl = (node) => {
+  if (!node || !node.closest) return false;
+  const b = node.closest('button,input[type="submit"],input[type="image"],[formaction]');
+  if (!b) return false;
+  const t = (b.tagName || '').toUpperCase();
+  const ty = (b.getAttribute('type') || '').toLowerCase();
+  if (t === 'INPUT' && (ty === 'submit' || ty === 'image')) return true;
+  if (t === 'BUTTON' && (ty === '' || ty === 'submit') && (b.form || b.closest('form') || b.hasAttribute('formaction'))) return true;
+  return !!(b.hasAttribute && b.hasAttribute('formaction'));
+};
+const isDownloadEl = (node) => !!(node && node.closest && node.closest('a[download]'));
+const isJsLinkEl = (node) => {
+  const a = node && node.closest ? node.closest('a[href]') : null;
+  if (!a) return false;
+  const raw = (a.getAttribute('href') || a.href || '').trim().toLowerCase();
+  return raw.startsWith('javascript:');
+};
+const resolveLabelTargets = (start) => {
+  const targets = [];
+  const seen = new Set();
+  let unresolved = false;
+  let cur = start && start.closest ? start.closest('label') : null;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    const hasFor = !!(cur.hasAttribute && cur.hasAttribute('for'));
+    const htmlFor = (cur.htmlFor || (hasFor ? cur.getAttribute('for') : '') || '').trim();
+    const ctrl = cur.control || null;
+    let byId = null;
+    if (htmlFor) {
+      const root = cur.getRootNode ? cur.getRootNode() : document;
+      byId = (root && typeof root.getElementById === 'function' ? root.getElementById(htmlFor) : null)
+        || document.getElementById(htmlFor);
+    }
+    if (ctrl) targets.push(ctrl);
+    if (byId && byId !== ctrl) {
+      if ((byId.tagName || '').toUpperCase() === 'LABEL') unresolved = true;
+      else targets.push(byId);
+    }
+    if (!hasFor && cur.querySelectorAll) {
+      for (const d of cur.querySelectorAll('button,input[type="submit"],input[type="image"],[formaction],a[download]')) {
+        if (!targets.includes(d)) targets.push(d);
+      }
+    }
+    if (!ctrl && !byId) unresolved = true;
+    cur = cur.parentElement && cur.parentElement.closest ? cur.parentElement.closest('label') : null;
+  }
+  return { targets, unresolved };
+};
+"#;
+
 pub async fn classify_click_target(page: &Page, selector: &str) -> Result<ClickEffectKind> {
     let sel = serde_json::to_string(selector)?;
     let script = format!(
-        "(()=>{{const e=document.querySelector({sel});if(!e)return'missing';\
-        if(e.closest('a[download]'))return'download';\
-        const b=e.closest('button,input[type=\"submit\"],input[type=\"image\"],[formaction]');\
-        if(b){{\
-        const t=(b.tagName||'').toUpperCase(),ty=(b.getAttribute('type')||'').toLowerCase();\
-        if(t==='INPUT'&&(ty==='submit'||ty==='image'))return'submit';\
-        if(t==='BUTTON'&&(ty===''||ty==='submit')&&(b.form||b.closest('form')||b.hasAttribute('formaction')))return'submit';\
-        if(b.hasAttribute&&b.hasAttribute('formaction'))return'submit';}}\
+        "(()=>{{{TARGET_RESOLVER_JS}\
+        const e=document.querySelector({sel});if(!e)return'missing';\
+        if(isDownloadEl(e))return'download';\
+        if(isJsLinkEl(e))return'javascript_link';\
+        if(isSubmitEl(e))return'submit';\
+        if(e.closest('label')){{\
+          const r=resolveLabelTargets(e);\
+          if(r.targets.some(isSubmitEl))return'submit';\
+          if(r.targets.some(isDownloadEl))return'download';\
+          if(r.targets.some(isJsLinkEl))return'javascript_link';\
+          if(r.unresolved)return'unresolved_label';\
+        }}\
         return'normal';}})()"
     );
     let kind = page
@@ -158,6 +213,12 @@ pub async fn classify_click_target(page: &Page, selector: &str) -> Result<ClickE
         "download" => Ok(ClickEffectKind::Download),
         "normal" => Ok(ClickEffectKind::Normal),
         "missing" => Err(eyre::eyre!("element not found for selector: {selector}")),
+        "unresolved_label" => Err(eyre::eyre!(
+            "cannot resolve label activation target for selector: {selector}"
+        )),
+        "javascript_link" => Err(eyre::eyre!(
+            "javascript: links are refused when browser effects approval is enabled"
+        )),
         other => Err(eyre::eyre!(
             "unexpected click target classification: {other}"
         )),
@@ -186,20 +247,30 @@ pub async fn inspect_submit_target(
         .ok_or_else(|| eyre::eyre!("current page origin is outside the configured allowlist"))?;
     let sel = serde_json::to_string(selector)?;
     let script = format!(
-        "(()=>{{const e=document.querySelector({sel});\
-        if(!e)return{{found:false,ok:false,method:'',action:'',fields:0,label:''}};\
+        "(()=>{{{TARGET_RESOLVER_JS}\
+        const raw=document.querySelector({sel});\
+        if(!raw)return{{found:false,ok:false,method:'',action:'',fields:0,label:''}};\
+        let e=raw;\
+        const rt=(raw.tagName||'').toUpperCase();\
+        if(rt!=='FORM'){{\
+          const direct=raw.closest('button,input[type=\"submit\"],input[type=\"image\"],[formaction]');\
+          if(direct&&isSubmitEl(direct)){{e=direct;}}\
+          else if(raw.closest('label')){{\
+            const r=resolveLabelTargets(raw);\
+            const hit=r.targets.find(isSubmitEl);\
+            if(hit)e=hit;\
+          }}\
+        }}\
         const t=(e.tagName||'').toUpperCase(),f=t==='FORM'?e:(e.form||e.closest('form'));\
-        const ty=(e.getAttribute('type')||'').toLowerCase();\
-        const sub=t==='FORM'||(t==='INPUT'&&(ty==='submit'||ty==='image'))\
-        ||(t==='BUTTON'&&(ty===''||ty==='submit')&&!!f)||e.hasAttribute('formaction');\
-        if(!f&&!sub)return{{found:true,ok:false,method:'',action:'',fields:0,label:''}};\
+        const sub=t==='FORM'||isSubmitEl(e);\
+        if(!sub||(!f&&!e.hasAttribute('formaction')))return{{found:true,ok:false,method:'',action:'',fields:0,label:''}};\
         const method=(e.getAttribute('formmethod')||(f&&f.getAttribute('method'))||'GET').toUpperCase();\
         const action=e.getAttribute('formaction')||(f&&f.getAttribute('action'))||'';\
         let fields=0;\
         if(f&&f.elements)for(const c of Array.from(f.elements)){{\
         const ct=(c.tagName||'').toUpperCase(),cy=(c.getAttribute('type')||'').toLowerCase();\
         if(['INPUT','TEXTAREA','SELECT'].includes(ct)&&!['submit','button','reset','image'].includes(cy))fields++;}}\
-        const label=t==='FORM'?'':(e.innerText||e.getAttribute('value')||e.getAttribute('aria-label')||'');\
+        const label=t==='FORM'?'':(e.innerText||e.getAttribute('value')||e.getAttribute('aria-label')||raw.innerText||'');\
         return{{found:true,ok:true,method,action,fields,label}};}})()"
     );
     let info: RawSubmitInfo = page
@@ -270,14 +341,11 @@ pub async fn inspect_download_target(
     let (download_url, download_attr, label) = if let Some(sel_raw) = selector {
         let sel = serde_json::to_string(sel_raw)?;
         let script = format!(
-            "(()=>{{const e=document.querySelector({sel});\
+            "(()=>{{{TARGET_RESOLVER_JS}\
+            const e=document.querySelector({sel});\
             if(!e)return{{found:false,is_submit:false,is_link:false,href:'',dl:'',label:''}};\
-            const b=e.closest('button,input[type=\"submit\"],input[type=\"image\"],[formaction]');\
-            let is_submit=false;\
-            if(b){{const t=(b.tagName||'').toUpperCase(),ty=(b.getAttribute('type')||'').toLowerCase();\
-            is_submit=(t==='INPUT'&&(ty==='submit'||ty==='image'))\
-            ||(t==='BUTTON'&&(ty===''||ty==='submit')&&!!(b.form||b.closest('form')||b.hasAttribute('formaction')))\
-            ||b.hasAttribute('formaction');}}\
+            const lbl=e.closest('label')?resolveLabelTargets(e):{{targets:[],unresolved:false}};\
+            const is_submit=isSubmitEl(e)||lbl.targets.some(isSubmitEl)||lbl.unresolved;\
             const a=e.closest('a[href]');\
             return{{found:true,is_submit,is_link:!!a,\
             href:a?(a.href||a.getAttribute('href')||''):'',\
