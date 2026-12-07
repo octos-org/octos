@@ -837,6 +837,8 @@ pub struct MetricsReporter {
     /// value (a reporter reused across turns) is treated as a reset.
     last_turn_input_tokens: std::sync::atomic::AtomicU32,
     last_turn_output_tokens: std::sync::atomic::AtomicU32,
+    last_turn_cache_read_tokens: std::sync::atomic::AtomicU32,
+    last_turn_cache_write_tokens: std::sync::atomic::AtomicU32,
 }
 
 impl MetricsReporter {
@@ -845,6 +847,8 @@ impl MetricsReporter {
             inner,
             last_turn_input_tokens: std::sync::atomic::AtomicU32::new(0),
             last_turn_output_tokens: std::sync::atomic::AtomicU32::new(0),
+            last_turn_cache_read_tokens: std::sync::atomic::AtomicU32::new(0),
+            last_turn_cache_write_tokens: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -870,6 +874,8 @@ impl octos_agent::ProgressReporter for MetricsReporter {
             octos_agent::ProgressEvent::CostUpdate {
                 turn_input_tokens,
                 turn_output_tokens,
+                turn_cache_read_tokens,
+                turn_cache_write_tokens,
                 ..
             } => {
                 // Meter the delta of the TURN-cumulative counters (see
@@ -884,6 +890,14 @@ impl octos_agent::ProgressReporter for MetricsReporter {
                 record_llm_tokens(
                     "output",
                     Self::meter_delta(&self.last_turn_output_tokens, *turn_output_tokens),
+                );
+                record_llm_tokens(
+                    "cache_read",
+                    Self::meter_delta(&self.last_turn_cache_read_tokens, *turn_cache_read_tokens),
+                );
+                record_llm_tokens(
+                    "cache_write",
+                    Self::meter_delta(&self.last_turn_cache_write_tokens, *turn_cache_write_tokens),
                 );
             }
             _ => {}
