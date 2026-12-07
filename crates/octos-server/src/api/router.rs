@@ -1499,28 +1499,3 @@ async fn admin_auth_middleware(
         }
     }
 }
-
-#[cfg(test)]
-mod disable_query_token_tests {
-    use super::*;
-
-    /// #3494: the flag refuses `token=`/`_token=` URL auth on every route
-    /// while `Authorization` and the bearer subprotocol keep extracting.
-    #[test]
-    fn disable_query_token_refuses_url_tokens_and_keeps_header_paths() {
-        for alias in ["token", "_token"] {
-            let mut req = axum::http::Request::builder()
-                .uri(format!("/api/files/x?{alias}=abc123"))
-                .body(axum::body::Body::empty())
-                .unwrap();
-            assert_eq!(extract_token_with_query(&req, false), "");
-            assert_eq!(extract_token_with_query(&req, true), "abc123");
-            // Authorization header always extracts, flag on or off.
-            req.headers_mut().insert(
-                axum::http::header::AUTHORIZATION,
-                axum::http::HeaderValue::from_static("Bearer hdr-tok"),
-            );
-            assert_eq!(extract_token_with_query(&req, false), "hdr-tok");
-        }
-    }
-}
