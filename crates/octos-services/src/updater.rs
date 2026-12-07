@@ -82,48 +82,51 @@ impl Updater {
         })
     }
 
-    /// Build a GET request with optional GitHub token auth.
-    fn github_get(&self, url: &str) -> reqwest::RequestBuilder {
-        let mut req = self
-            .http
-            .get(url)
-            .header("Accept", "application/vnd.github+json");
-        if let Some(token) = &self.github_token {
-            req = req.bearer_auth(token);
+    /// Build a GET request with the requested Accept header and optional GitHub token auth.
+    fn authed_get(&self, url: &str, accept: &str) -> reqwest::RequestBuilder {
+        let req = self.http.get(url).header("Accept", accept);
+        match &self.github_token {
+            Some(token) => req.bearer_auth(token),
+            None => req,
         }
-        req
+    }
+
+    async fn fetch_release(
+        &self,
+        url: &str,
+        fetch_err: &str,
+        status_err: &str,
+    ) -> Result<ReleaseInfo> {
+        let resp: serde_json::Value = self
+            .authed_get(url, "application/vnd.github+json")
+            .send()
+            .await
+            .wrap_err_with(|| fetch_err.to_string())?
+            .error_for_status()
+            .wrap_err_with(|| status_err.to_string())?
+            .json()
+            .await?;
+        Self::parse_release(&resp)
     }
 
     /// Check the latest release on GitHub.
     pub async fn check_latest(&self) -> Result<ReleaseInfo> {
-        let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-        let resp: serde_json::Value = self
-            .github_get(&url)
-            .send()
-            .await
-            .wrap_err("failed to fetch latest release")?
-            .error_for_status()
-            .wrap_err("GitHub API error")?
-            .json()
-            .await?;
-
-        Self::parse_release(&resp)
+        self.fetch_release(
+            &format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"),
+            "failed to fetch latest release",
+            "GitHub API error",
+        )
+        .await
     }
 
     /// Fetch a specific release by tag (e.g. "v0.2.0").
     pub async fn check_version(&self, tag: &str) -> Result<ReleaseInfo> {
-        let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{tag}");
-        let resp: serde_json::Value = self
-            .github_get(&url)
-            .send()
-            .await
-            .wrap_err("failed to fetch release")?
-            .error_for_status()
-            .wrap_err("GitHub API error (tag not found?)")?
-            .json()
-            .await?;
-
-        Self::parse_release(&resp)
+        self.fetch_release(
+            &format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{tag}"),
+            "failed to fetch release",
+            "GitHub API error (tag not found?)",
+        )
+        .await
     }
 
     fn parse_release(resp: &serde_json::Value) -> Result<ReleaseInfo> {
@@ -160,6 +163,13 @@ impl Updater {
 
     /// Download and install a release. Returns the update result on success.
     pub async fn update(&self, release: &ReleaseInfo) -> Result<UpdateResult> {
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         let old_version = env!("CARGO_PKG_VERSION").to_string();
         let tmp_dir = std::env::temp_dir().join(format!("octos-update-{}", release.tag));
 
@@ -168,63 +178,50 @@ impl Updater {
             std::fs::remove_dir_all(&tmp_dir)?;
         }
         std::fs::create_dir_all(&tmp_dir)?;
+        let _cleanup = DirGuard(tmp_dir.clone());
 
         let tarball_path = tmp_dir.join(ASSET_NAME);
 
         // 1. Stream-download the tarball
         tracing::info!(url = %release.asset_url, "downloading release tarball");
-        let download = self.download_file(&release.asset_url, &tarball_path).await;
-        let download = match download {
-            Ok(status) if status.is_success() => Ok(()),
-            Ok(status) => Err(eyre::eyre!("download HTTP error: {status}")),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = download {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(e.wrap_err("failed to download release tarball"));
+        let status = self
+            .download_file(&release.asset_url, &tarball_path)
+            .await
+            .wrap_err("failed to download release tarball")?;
+        if !status.is_success() {
+            return Err(eyre::eyre!("download HTTP error: {status}")
+                .wrap_err("failed to download release tarball"));
         }
 
         // 2. Verify the download before anything is installed
-        if let Err(e) = self.verify_download(release, &tarball_path).await {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(e.wrap_err("update refused before install"));
-        }
+        self.verify_download(release, &tarball_path)
+            .await
+            .wrap_err("update refused before install")?;
 
         // 3. Extract tarball
         tracing::info!(path = %tarball_path.display(), "extracting tarball");
         let extract_dir = tmp_dir.join("extracted");
-        let extracted = (|| -> Result<()> {
-            std::fs::create_dir_all(&extract_dir)?;
-            Self::extract_tarball(&tarball_path, &extract_dir)
-        })();
-        if let Err(e) = extracted {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(e.wrap_err("failed to extract release tarball"));
-        }
+        std::fs::create_dir_all(&extract_dir).wrap_err("failed to extract release tarball")?;
+        Self::extract_tarball(&tarball_path, &extract_dir)
+            .wrap_err("failed to extract release tarball")?;
 
         // 4. Replace binaries with backup + rollback support
         let mut updated = Vec::new();
         let mut backed_up = Vec::new();
-
-        let result = self.replace_binaries(&extract_dir, &mut updated, &mut backed_up);
-        if let Err(e) = result {
+        if let Err(e) = self.replace_binaries(&extract_dir, &mut updated, &mut backed_up) {
             // Rollback: restore all backed up files
             tracing::error!(error = %e, "update failed, rolling back");
             self.rollback(&backed_up);
-            // Clean up tmp
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(e.wrap_err("update failed, rolled back"));
         }
 
         // 5. Clean skill dirs (bootstrap recreates them on next start)
         self.clean_skills();
 
-        // 6. Clean up .bak files and tmp dir
+        // 6. Clean up .bak files (tmp_dir is cleaned by `_cleanup`)
         for name in &backed_up {
-            let bak = self.bin_dir.join(format!("{name}.bak"));
-            let _ = std::fs::remove_file(bak);
+            let _ = std::fs::remove_file(self.bin_dir.join(format!("{name}.bak")));
         }
-        let _ = std::fs::remove_dir_all(&tmp_dir);
 
         Ok(UpdateResult {
             old_version,
@@ -236,14 +233,10 @@ impl Updater {
     /// Stream-download a URL to a file path, returning the final HTTP status
     /// so callers can distinguish a clean miss from other failures.
     async fn download_file(&self, url: &str, dest: &Path) -> Result<reqwest::StatusCode> {
-        let mut req = self
-            .http
-            .get(url)
-            .header("Accept", "application/octet-stream");
-        if let Some(token) = &self.github_token {
-            req = req.bearer_auth(token);
-        }
-        let resp = req.send().await?;
+        let resp = self
+            .authed_get(url, "application/octet-stream")
+            .send()
+            .await?;
 
         let status = resp.status();
         if !status.is_success() {

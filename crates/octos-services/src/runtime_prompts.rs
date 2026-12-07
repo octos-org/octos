@@ -176,6 +176,15 @@ pub fn render_client_commands(commands: &[String]) -> String {
     )
 }
 
+fn push_section(prompt: &mut String, heading: &str, body: &str) {
+    if !body.is_empty() {
+        prompt.push_str("\n\n## ");
+        prompt.push_str(heading);
+        prompt.push_str("\n\n");
+        prompt.push_str(body);
+    }
+}
+
 pub async fn build_system_prompt(
     base: Option<&str>,
     data_dir: &Path,
@@ -207,8 +216,7 @@ pub async fn build_system_prompt(
 
     // Inject dynamically generated persona (from persona.md) if available
     if let Some(persona) = PersonaService::read_persona(data_dir) {
-        prompt.push_str("\n\n## Communication Style\n\n");
-        prompt.push_str(&persona);
+        push_section(&mut prompt, "Communication Style", &persona);
     }
 
     // Append bootstrap files (AGENTS.md, SOUL.md, USER.md, etc.)
@@ -220,8 +228,7 @@ pub async fn build_system_prompt(
 
     // Per-user soul override (takes precedence over shared SOUL.md)
     if let Some(user_soul) = crate::soul_service::read_soul(data_dir) {
-        prompt.push_str("\n\n## Soul\n\n");
-        prompt.push_str(&user_soul);
+        push_section(&mut prompt, "Soul", &user_soul);
     }
 
     // ---- memory slot ----------------------------------------------------
@@ -233,31 +240,24 @@ pub async fn build_system_prompt(
     let pre_memory = std::mem::take(&mut prompt);
 
     // Append always-on skills
-    if let Ok(always_names) = skills_loader.get_always_skills().await {
-        if !always_names.is_empty() {
-            if let Ok(skills_content) = skills_loader.load_skills_for_context(&always_names).await {
-                if !skills_content.is_empty() {
-                    prompt.push_str("\n\n## Active Skills\n\n");
-                    prompt.push_str(&skills_content);
-                }
-            }
-        }
+    if let Ok(always_names) = skills_loader.get_always_skills().await
+        && !always_names.is_empty()
+        && let Ok(skills_content) = skills_loader.load_skills_for_context(&always_names).await
+    {
+        push_section(&mut prompt, "Active Skills", &skills_content);
     }
 
     // Append skills summary
     if let Ok(summary) = skills_loader.build_skills_summary().await {
-        if !summary.is_empty() {
-            prompt.push_str("\n\n## Available Skills\n\n");
-            prompt.push_str(&summary);
-        }
+        push_section(&mut prompt, "Available Skills", &summary);
     }
 
     // Append tool preferences summary
-    let config_summary = tool_config.summary().await;
-    if !config_summary.is_empty() {
-        prompt.push_str("\n\n## Tool Preferences\n\n");
-        prompt.push_str(&config_summary);
-    }
+    push_section(
+        &mut prompt,
+        "Tool Preferences",
+        &tool_config.summary().await,
+    );
 
     GatewayPromptParts {
         pre_memory,
