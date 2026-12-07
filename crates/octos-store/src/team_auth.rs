@@ -14,6 +14,10 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::team_audit::{
+    TeamAuditInput, configured_audit_retention_days, insert_audit_tx, prune_expired_audit_tx,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TeamSeat {
@@ -214,13 +218,33 @@ impl TeamStore {
                  accepted_by_member_id TEXT, accepted_ms INTEGER, revoked_ms INTEGER
              );
              CREATE INDEX IF NOT EXISTS team_inv_open_lookup
-                 ON team_invitations(tenant_id, recipient_email, workspace_id, state);",
+                 ON team_invitations(tenant_id, recipient_email, workspace_id, state);
+             CREATE TABLE IF NOT EXISTS team_ownership_transfers (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+                 from_member_id TEXT NOT NULL REFERENCES team_members(id),
+                 to_member_id TEXT NOT NULL REFERENCES team_members(id),
+                 state TEXT NOT NULL, created_ms INTEGER NOT NULL,
+                 expires_ms INTEGER NOT NULL, resolved_ms INTEGER
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS team_ownership_one_pending
+                 ON team_ownership_transfers(tenant_id) WHERE state = 'pending';
+             CREATE TABLE IF NOT EXISTS team_audit_log (
+                 id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, ts_ms INTEGER NOT NULL,
+                 actor_user_id TEXT NOT NULL, actor_member_id TEXT, workspace_id TEXT,
+                 action TEXT NOT NULL, target_id TEXT, outcome TEXT NOT NULL,
+                 reason_kind TEXT, correlation_id TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS team_audit_tenant_ts
+                 ON team_audit_log(tenant_id, ts_ms DESC);
+             CREATE INDEX IF NOT EXISTS team_audit_ws_ts
+                 ON team_audit_log(tenant_id, workspace_id, ts_ms DESC);",
         )?;
         // Upgrade cleanup: an `open` invitation may remain open only if it is
         // the latest row (across ALL states: open, accepted, revoked, expired)
         // for `(tenant_id, recipient_email, workspace_id)`. Revoke any older
         // superseded `open` rows atomically before enforcing the unique index.
         let now = now_ms();
+        let tenant_id = tenant_id.into();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE team_invitations
@@ -237,12 +261,13 @@ impl TeamStore {
              WHERE state = 'open'",
             [],
         )?;
+        let _ = prune_expired_audit_tx(&tx, &tenant_id, now, configured_audit_retention_days());
         tx.commit()?;
         let roots_dir = std::fs::canonicalize(&roots_dir).unwrap_or(roots_dir);
         Ok(Self {
             connection: Mutex::new(db),
             roots_dir,
-            tenant_id: tenant_id.into(),
+            tenant_id,
         })
     }
 
@@ -432,6 +457,12 @@ impl TeamStore {
                     params![email, next_rev, &id],
                 )
                 .map_err(map_sql)?;
+                insert_audit_tx(
+                    tx,
+                    &self.tenant_id,
+                    now,
+                    TeamAuditInput::allowed(user_id, Some(&id), None, "owner.set", Some(&id)),
+                )?;
                 return Ok((id, next_rev));
             }
             let id = format!("mem_{}", Uuid::new_v4().simple());
@@ -442,6 +473,12 @@ impl TeamStore {
                 params![&id, &self.tenant_id, user_id, account_created_ms, email, now],
             )
             .map_err(map_sql)?;
+            insert_audit_tx(
+                tx,
+                &self.tenant_id,
+                now,
+                TeamAuditInput::allowed(user_id, Some(&id), None, "owner.set", Some(&id)),
+            )?;
             Ok((id, 1))
         })
     }
@@ -468,9 +505,21 @@ impl TeamStore {
             tx.execute(
                 "INSERT INTO team_workspaces (id, tenant_id, label, created_by_member_id, created_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![&workspace_id, &self.tenant_id, label, owner_id, now],
+                params![&workspace_id, &self.tenant_id, label, &owner_id, now],
             )
             .map_err(map_sql)?;
+            insert_audit_tx(
+                tx,
+                &self.tenant_id,
+                now,
+                TeamAuditInput::allowed(
+                    owner_user_id,
+                    Some(&owner_id),
+                    Some(&workspace_id),
+                    "workspace.create",
+                    Some(&workspace_id),
+                ),
+            )?;
             Ok(())
         })?;
         Ok(TeamWorkspace {
