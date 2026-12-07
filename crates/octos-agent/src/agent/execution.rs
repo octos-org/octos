@@ -1095,6 +1095,28 @@ impl Agent {
                             .spawn_watcher(bg_session_id_for_watcher.as_str(), task_id.as_str());
                     }
                     let bg_started_at = std::time::SystemTime::now();
+                    // Every terminal background-result path (C1 step 3) sends a
+                    // notification for this task that differs only in content,
+                    // media, envelope media and terminal status.
+                    let bg_payload =
+                        |content: String,
+                         media: Vec<String>,
+                         envelope_media: Vec<String>,
+                         status: crate::task_supervisor::TaskStatus| {
+                            BackgroundResultPayload {
+                                task_label: bg_name.clone(),
+                                content,
+                                kind: BackgroundResultKind::Notification,
+                                media,
+                                envelope_media,
+                                originating_thread_id: bg_originating_thread_id.clone(),
+                                task_id: Some(task_id.clone()),
+                                originating_client_message_id: bg_originating_client_message_id
+                                    .clone(),
+                                tool_call_id: Some(bg_tc_id.clone()),
+                                terminal_status: Some(status),
+                            }
+                        };
 
                     // Helper to create TOOL_CTX for plugin stderr progress streaming.
                     // Base it on the zero-value context so M8.x placeholder fields
@@ -1406,24 +1428,14 @@ impl Agent {
                                     // being recorded as Failed.
                                     let delivery = if let Some(ref sender) = bg_sender {
                                         Some(
-                                            sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: bubble_content,
-                                                kind: BackgroundResultKind::Notification,
-                                                media: output_files.clone(),
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            sender(bg_payload(
                                                 // C1 step 3: contract-Satisfied success path
                                                 // (mark_completed below).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Completed,
-                                                ),
-                                            })
+                                                bubble_content,
+                                                output_files.clone(),
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Completed,
+                                            ))
                                             .await,
                                         )
                                     } else {
@@ -1475,26 +1487,14 @@ impl Agent {
                                                     )
                                                 {
                                                     let _ =
-                                                        sender(BackgroundResultPayload {
-                                                            task_label: bg_name.clone(),
-                                                            content: produced_msg,
-                                                            kind:
-                                                                BackgroundResultKind::Notification,
-                                                            media: vec![],
-                                                            envelope_media: vec![],
-                                                            originating_thread_id:
-                                                                bg_originating_thread_id.clone(),
-                                                            task_id: Some(task_id.clone()),
-                                                            originating_client_message_id:
-                                                                bg_originating_client_message_id
-                                                                    .clone(),
-                                                            tool_call_id: Some(bg_tc_id.clone()),
+                                                        sender(bg_payload(
                                                             // C1 step 3: produced-files
                                                             // follow-up after mark_completed.
-                                                            terminal_status: Some(
-                                                                crate::task_supervisor::TaskStatus::Completed,
-                                                            ),
-                                                        })
+                                                            produced_msg,
+                                                            vec![],
+                                                            vec![],
+                                                            crate::task_supervisor::TaskStatus::Completed,
+                                                        ))
                                                         .await;
                                                 }
                                             }
@@ -1527,23 +1527,14 @@ impl Agent {
                                                 format!("✗ {bg_name} failed: {error}")
                                             }
                                         };
-                                        let _ = sender(BackgroundResultPayload {
-                                            task_label: bg_name.clone(),
-                                            content,
-                                            kind: BackgroundResultKind::Notification,
-                                            media: vec![],
-                                            envelope_media: vec![],
-                                            originating_thread_id: bg_originating_thread_id.clone(),
-                                            task_id: Some(task_id.clone()),
-                                            originating_client_message_id:
-                                                bg_originating_client_message_id.clone(),
-                                            tool_call_id: Some(bg_tc_id.clone()),
+                                        let _ = sender(bg_payload(
                                             // C1 step 3: contract-rejected failure
                                             // (mark_failed above).
-                                            terminal_status: Some(
-                                                crate::task_supervisor::TaskStatus::Failed,
-                                            ),
-                                        })
+                                            content,
+                                            vec![],
+                                            vec![],
+                                            crate::task_supervisor::TaskStatus::Failed,
+                                        ))
                                         .await;
                                     }
                                 }
@@ -1556,24 +1547,14 @@ impl Agent {
                                         });
                                         bg_supervisor.mark_failed(&task_id, err_msg.clone());
                                         if let Some(ref sender) = bg_sender {
-                                            let _ = sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: format!("✗ {bg_name} failed: {err_msg}"),
-                                                kind: BackgroundResultKind::Notification,
-                                                media: vec![],
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            let _ = sender(bg_payload(
                                                 // C1 step 3: required-but-unconfigured
                                                 // contract failure (mark_failed above).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Failed,
-                                                ),
-                                            })
+                                                format!("✗ {bg_name} failed: {err_msg}"),
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
                                             .await;
                                         }
                                         // M8.7 (item 4): early-return path
@@ -1619,24 +1600,14 @@ impl Agent {
                                             );
                                             bg_supervisor.mark_completed(&task_id, Vec::new());
                                             if let Some(ref sender) = bg_sender {
-                                                let _ = sender(BackgroundResultPayload {
-                                                    task_label: bg_name.clone(),
-                                                    content: r.output.clone(),
-                                                    kind: BackgroundResultKind::Notification,
-                                                    media: vec![],
-                                                    envelope_media: vec![],
-                                                    originating_thread_id: bg_originating_thread_id
-                                                        .clone(),
-                                                    task_id: Some(task_id.clone()),
-                                                    originating_client_message_id:
-                                                        bg_originating_client_message_id.clone(),
-                                                    tool_call_id: Some(bg_tc_id.clone()),
+                                                let _ = sender(bg_payload(
                                                     // C1 step 3: text-only success
                                                     // (mark_completed above).
-                                                    terminal_status: Some(
-                                                        crate::task_supervisor::TaskStatus::Completed,
-                                                    ),
-                                                })
+                                                    r.output.clone(),
+                                                    vec![],
+                                                    vec![],
+                                                    crate::task_supervisor::TaskStatus::Completed,
+                                                ))
                                                 .await;
                                             }
                                             if let Some(ref router) = bg_output_router {
@@ -1658,26 +1629,16 @@ impl Agent {
                                         );
                                         bg_supervisor.mark_failed(&task_id, err_msg);
                                         if let Some(ref sender) = bg_sender {
-                                            let _ = sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: format!(
-                                                    "✗ {bg_name} failed: no output files produced"
-                                                ),
-                                                kind: BackgroundResultKind::Notification,
-                                                media: vec![],
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            let _ = sender(bg_payload(
                                                 // C1 step 3: no-files-no-text failure
                                                 // (mark_failed above).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Failed,
+                                                format!(
+                                                    "✗ {bg_name} failed: no output files produced"
                                                 ),
-                                            })
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
                                             .await;
                                         }
                                         // M8.7 (item 4): early-return path
@@ -1802,24 +1763,14 @@ impl Agent {
                                         );
                                         bg_supervisor.mark_failed(&task_id, err_msg.clone());
                                         if let Some(ref sender) = bg_sender {
-                                            let _ = sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: format!("✗ {bg_name} failed: {err_msg}"),
-                                                kind: BackgroundResultKind::Notification,
-                                                media: vec![],
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            let _ = sender(bg_payload(
                                                 // C1 step 3: file-delivery failure
                                                 // (mark_failed above).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Failed,
-                                                ),
-                                            })
+                                                format!("✗ {bg_name} failed: {err_msg}"),
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
                                             .await;
                                         }
                                     } else {
@@ -1894,24 +1845,14 @@ impl Agent {
                                                 } else {
                                                     r.output.clone()
                                                 };
-                                                let _ = sender(BackgroundResultPayload {
-                                                    task_label: bg_name.clone(),
-                                                    content: bubble_content,
-                                                    kind: BackgroundResultKind::Notification,
-                                                    media: vec![],
-                                                    envelope_media: sent_files.clone(),
-                                                    originating_thread_id: bg_originating_thread_id
-                                                        .clone(),
-                                                    task_id: Some(task_id.clone()),
-                                                    originating_client_message_id:
-                                                        bg_originating_client_message_id.clone(),
-                                                    tool_call_id: Some(bg_tc_id.clone()),
+                                                let _ = sender(bg_payload(
                                                     // C1 step 3: file-delivery success
                                                     // (mark_completed above).
-                                                    terminal_status: Some(
-                                                        crate::task_supervisor::TaskStatus::Completed,
-                                                    ),
-                                                })
+                                                    bubble_content,
+                                                    vec![],
+                                                    sent_files.clone(),
+                                                    crate::task_supervisor::TaskStatus::Completed,
+                                                ))
                                                 .await;
 
                                                 // Issue #896: append an
@@ -1971,26 +1912,14 @@ impl Agent {
                                                             bg_tools.workspace_root(),
                                                         )
                                                     {
-                                                        let _ = sender(BackgroundResultPayload {
-                                                            task_label: bg_name.clone(),
-                                                            content: produced_msg,
-                                                            kind:
-                                                                BackgroundResultKind::Notification,
-                                                            media: vec![],
-                                                            envelope_media: vec![],
-                                                            originating_thread_id:
-                                                                bg_originating_thread_id.clone(),
-                                                            task_id: Some(task_id.clone()),
-                                                            originating_client_message_id:
-                                                                bg_originating_client_message_id
-                                                                    .clone(),
-                                                            tool_call_id: Some(bg_tc_id.clone()),
+                                                        let _ = sender(bg_payload(
                                                             // C1 step 3: produced-files
                                                             // follow-up after mark_completed.
-                                                            terminal_status: Some(
-                                                                crate::task_supervisor::TaskStatus::Completed,
-                                                            ),
-                                                        })
+                                                            produced_msg,
+                                                            vec![],
+                                                            vec![],
+                                                            crate::task_supervisor::TaskStatus::Completed,
+                                                        ))
                                                         .await;
                                                     }
                                                 }
@@ -2009,23 +1938,14 @@ impl Agent {
                             bg_supervisor.mark_failed(&task_id, r.output.clone());
                             // Notify session of failure
                             if let Some(ref sender) = bg_sender {
-                                let _ = sender(BackgroundResultPayload {
-                                    task_label: bg_name.clone(),
-                                    content: format!("✗ {} failed: {}", bg_name, r.output),
-                                    kind: BackgroundResultKind::Notification,
-                                    media: vec![],
-                                    envelope_media: vec![],
-                                    originating_thread_id: bg_originating_thread_id.clone(),
-                                    task_id: Some(task_id.clone()),
-                                    originating_client_message_id: bg_originating_client_message_id
-                                        .clone(),
-                                    tool_call_id: Some(bg_tc_id.clone()),
+                                let _ = sender(bg_payload(
                                     // C1 step 3: tool returned non-success
                                     // (mark_failed above).
-                                    terminal_status: Some(
-                                        crate::task_supervisor::TaskStatus::Failed,
-                                    ),
-                                })
+                                    format!("✗ {} failed: {}", bg_name, r.output),
+                                    vec![],
+                                    vec![],
+                                    crate::task_supervisor::TaskStatus::Failed,
+                                ))
                                 .await;
                             }
                         }
@@ -2037,23 +1957,14 @@ impl Agent {
                             );
                             bg_supervisor.mark_failed(&task_id, e.to_string());
                             if let Some(ref sender) = bg_sender {
-                                let _ = sender(BackgroundResultPayload {
-                                    task_label: bg_name.clone(),
-                                    content: format!("✗ {bg_name} error: {e}"),
-                                    kind: BackgroundResultKind::Notification,
-                                    media: vec![],
-                                    envelope_media: vec![],
-                                    originating_thread_id: bg_originating_thread_id.clone(),
-                                    task_id: Some(task_id.clone()),
-                                    originating_client_message_id: bg_originating_client_message_id
-                                        .clone(),
-                                    tool_call_id: Some(bg_tc_id.clone()),
+                                let _ = sender(bg_payload(
                                     // C1 step 3: tool execution errored
                                     // (mark_failed above).
-                                    terminal_status: Some(
-                                        crate::task_supervisor::TaskStatus::Failed,
-                                    ),
-                                })
+                                    format!("✗ {bg_name} error: {e}"),
+                                    vec![],
+                                    vec![],
+                                    crate::task_supervisor::TaskStatus::Failed,
+                                ))
                                 .await;
                             }
                         }
