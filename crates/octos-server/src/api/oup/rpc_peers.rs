@@ -1524,6 +1524,7 @@ pub(super) fn deliver_peer_send_input(
     turn_id: &TurnId,
     req: octos_agent::PeerSendInputRequest,
     input_scope: Option<std::sync::Arc<octos_runtime_support::SessionScope>>,
+    caller_connection: u64,
 ) -> Result<octos_agent::PeerSendInputDelivery, String> {
     // Resolve the identifier (peer NAME or slug) to the actual
     // slug BEFORE any auth / path / wire op — names are the
@@ -1542,6 +1543,25 @@ pub(super) fn deliver_peer_send_input(
     // #436 P1 #6 — authorize before any delivery path: only the
     // peer's recorded originator may inject.
     peer_send_input_authorized(peers_root, &slug, origin_session)?;
+    // Issue #3494: for a HOST-OWNED app peer the originator STRING alone
+    // authorizes nothing — any external client can adopt the originator
+    // base key. The caller must be the peer's CURRENT host connection
+    // (`host_route_connection`): the route dies on disconnect and a stale
+    // or spoofed caller fails here before anything is recorded or queued.
+    if crate::peers::app_binding::peer_is_host_owned(peers_root, &slug) {
+        let Some(route_connection) =
+            crate::peers::host_tools::host_route_connection(peers_root, &slug)
+        else {
+            return Err(format!(
+                "peer '{slug}' has no live host connection; input cannot be delivered"
+            ));
+        };
+        if route_connection != caller_connection {
+            return Err(format!(
+                "peer '{slug}' accepts input only from its current host connection"
+            ));
+        }
+    }
     // A closed peer (retired via peer_close) refuses input on
     // BOTH delivery paths — check here, before the Path 1
     // fast-path inbox send, not just the continuation queue.
