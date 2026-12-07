@@ -2374,6 +2374,10 @@ pub(super) async fn run_standalone_turn(
                 .apply_tool_envelope(&mut tool_registry);
         }
     }
+    // N117: a group turn gets the workspace-write authorization recheck on
+    // the registry and the inline approval wrapper routed to the owner.
+    let group_inline_approval =
+        super::external_turns::configure_group_tools(&approval_requester, &mut tool_registry);
     let approval_requester: Arc<dyn octos_agent::ToolApprovalRequester> = approval_requester;
     if mailbox_turn {
         crate::api::automation_mailbox::restrict_tools(&mut tool_registry);
@@ -3557,10 +3561,13 @@ pub(super) async fn run_standalone_turn(
                     lane_ctx,
                     octos_agent::tools::TOOL_APPROVAL_CTX.scope(
                         approval_requester,
-                        octos_llm::openai::with_turn_billing(
+                        octos_agent::Agent::with_inline_tool_approval(
+                            group_inline_approval,
+                            octos_llm::openai::with_turn_billing(
                             Some(billing),
                             connect_timeout,
                             scoped_message_future,
+                        ),
                         ),
                     ),
                 ),
