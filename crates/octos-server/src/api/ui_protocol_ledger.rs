@@ -1485,6 +1485,10 @@ impl UiProtocolLedger {
             String,
             octos_ui_protocol::ui_protocol::AgentUpdatedEvent,
         > = std::collections::HashMap::new();
+        // Issue #3494: durable pending prompts — tracked with the same
+        // generation rule as `external_prompts` and swept below (see
+        // `ledger_pending_prompts`).
+        let mut pending_prompts = super::ledger_pending_prompts::PendingPrompts::default();
         for event in &events {
             let UiProtocolLedgerEvent::Notification(notification) = &event.event else {
                 continue;
@@ -1523,7 +1527,7 @@ impl UiProtocolLedger {
                 UiNotification::AgentUpdated(agent) => {
                     agents.insert(agent.agent.agent_id.clone(), agent.clone());
                 }
-                _ => {}
+                other => super::ledger_pending_prompts::track(&mut pending_prompts, other),
             }
         }
         let mut swept = 0usize;
@@ -1581,6 +1585,7 @@ impl UiProtocolLedger {
             )?;
             swept += 1;
         }
+        swept += super::ledger_pending_prompts::sweep(self, session_id, pending_prompts)?;
         Ok(swept)
     }
 
@@ -2766,7 +2771,7 @@ impl UiProtocolLedger {
     /// SAME (possibly `~cwd-`-scoped) ring/dir as the orphaned rows they
     /// close — resolving through the registry would divert them to the
     /// unscoped dir and leave phantom running turns behind.
-    fn append_with_storage_id(
+    pub(crate) fn append_with_storage_id(
         &self,
         storage_id: SessionKey,
         event: UiProtocolLedgerEvent,
