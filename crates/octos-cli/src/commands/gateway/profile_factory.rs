@@ -280,8 +280,14 @@ pub(crate) fn build_plugin_env(
         let Some((key_var, url_var)) = secondary_provider_env_vars(fb.provider.as_str()) else {
             continue; // don't overwrite primary OPENAI_API_KEY
         };
-        let key_env = fb.api_key_env.as_deref().or(config.api_key_env.as_deref());
-        if let Ok(key) = config.get_api_key_with_env(&fb.provider, key_env) {
+        let fb_key = if fb.api_key_env.is_some() {
+            let mut c = config.clone();
+            c.api_key_env = fb.api_key_env.clone();
+            c.get_api_key(&fb.provider)
+        } else {
+            config.get_api_key(&fb.provider)
+        };
+        if let Ok(key) = fb_key {
             push_if_absent(&mut env, key_var, key);
         }
         if let Some(ref url) = fb.base_url {
