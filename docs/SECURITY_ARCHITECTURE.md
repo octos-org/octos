@@ -442,12 +442,14 @@ tokens, and they must not be conflated with the plain-serve admin token:
 
 - **serve admin token** (`--auth-token` / rotated admin token on a plain
   serve) is the operator credential for the whole API surface.
-- **host token** (`OCTOS_HOST_MANAGED_TOKEN`, stdin-only) gates the host's
-  own admin operations (pairing control, host-only routes). It never leaves
-  the host process's stdin.
-- **peer/host external token** (`OCTOS_HOST_EXTERNAL_TOKEN`, optional) is the
-  limited credential the host hands to browser peers; it only opens the UI
-  Protocol socket and nothing else.
+- **host token** (the FIRST stdin line of the serve process) gates the
+  host's own admin operations (pairing control, host-only routes). It never
+  enters the environment or a config file: `OCTOS_AUTH_TOKEN` is only the
+  *rejected* env-var name shown in error text.
+- **external token** (the SECOND stdin line; an empty line means none) is
+  the limited credential the host hands to browser peers; it only opens the
+  UI Protocol socket and nothing else. Its env var
+  (`OCTOS_HOST_EXTERNAL_TOKEN`) is likewise refused.
 
 URL-token compatibility (`?token=`/`?_token=`) can be disabled explicitly for
 a host-managed serve via `--disable-query-token`, removing the credential
