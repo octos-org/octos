@@ -26,18 +26,69 @@ static SESSION_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 static REPO_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
-static WORKTREE_MUTATING_SESSIONS: LazyLock<StdMutex<HashMap<SessionKey, usize>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
+#[derive(Default)]
+struct WorktreeMutatingState {
+    sessions: HashMap<SessionKey, usize>,
+    roots: HashMap<PathBuf, usize>,
+}
+
+static WORKTREE_MUTATING_SESSIONS: LazyLock<StdMutex<WorktreeMutatingState>> =
+    LazyLock::new(|| StdMutex::new(WorktreeMutatingState::default()));
+
+pub(in super::super) fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn canon_path(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn collect_worktree_roots(t: &Target) -> Vec<PathBuf> {
+    let mut roots = vec![canon_path(&t.parent_root)];
+    let default_wt = canon_path(&t.dir().join("wt"));
+    if !roots.iter().any(|r| r == &default_wt) {
+        roots.push(default_wt);
+    }
+    if let Some(rec) = t.read() {
+        for p in [rec.parent_repo_root, rec.worktree_path] {
+            let c = canon_path(&p);
+            if !roots.iter().any(|r| r == &c) {
+                roots.push(c);
+            }
+        }
+    }
+    roots
+}
 
 pub(in super::super) fn blocking_turns(session: &SessionKey) -> bool {
     WORKTREE_MUTATING_SESSIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .sessions
         .contains_key(session)
+}
+
+pub(in super::super) fn is_mutating_session_or_roots(
+    wire_id: &SessionKey,
+    store_id: &SessionKey,
+    roots: &[PathBuf],
+) -> bool {
+    let mutating = WORKTREE_MUTATING_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if mutating.sessions.contains_key(wire_id)
+        || (store_id != wire_id && mutating.sessions.contains_key(store_id))
+    {
+        return true;
+    }
+    roots
+        .iter()
+        .any(|r| mutating.roots.keys().any(|active| paths_overlap(active, r)))
 }
 
 struct WorktreeTurnGuard {
     keys: Vec<SessionKey>,
+    roots: Vec<PathBuf>,
 }
 
 impl WorktreeTurnGuard {
@@ -45,6 +96,7 @@ impl WorktreeTurnGuard {
         runtime: &ServerRuntime,
         wire_id: &SessionKey,
         store_id: &SessionKey,
+        roots: Vec<PathBuf>,
     ) -> Result<Self, RpcError> {
         let active = runtime.active_turns.lock().await;
         for (sid, turn) in active.iter() {
@@ -54,11 +106,20 @@ impl WorktreeTurnGuard {
                 return Err(err(-32004, "turn_in_progress", "Wait for turn to finish"));
             }
         }
-        if turn_commit::publishing(runtime, wire_id) {
+        if turn_commit::publishing(runtime, wire_id)
+            || (store_id != wire_id && turn_commit::publishing(runtime, store_id))
+        {
             return Err(err(
                 -32004,
                 "turn_in_progress",
                 "Wait for local commit to finish",
+            ));
+        }
+        if super::snapshot_toggle::is_configuring_session_or_roots(wire_id, store_id, &roots) {
+            return Err(err(
+                -32004,
+                "snapshot_configure_in_progress",
+                "Wait for snapshot configuration to finish before changing worktree",
             ));
         }
         let mut keys = vec![wire_id.clone()];
@@ -70,10 +131,13 @@ impl WorktreeTurnGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for k in &keys {
-                *mutating.entry(k.clone()).or_insert(0) += 1;
+                *mutating.sessions.entry(k.clone()).or_insert(0) += 1;
+            }
+            for r in &roots {
+                *mutating.roots.entry(r.clone()).or_insert(0) += 1;
             }
         }
-        Ok(Self { keys })
+        Ok(Self { keys, roots })
     }
 }
 
@@ -83,9 +147,18 @@ impl Drop for WorktreeTurnGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for k in &self.keys {
-            if let Some(count) = mutating.get_mut(k) {
+            if let Some(count) = mutating.sessions.get_mut(k) {
                 if *count <= 1 {
-                    mutating.remove(k);
+                    mutating.sessions.remove(k);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        for r in &self.roots {
+            if let Some(count) = mutating.roots.get_mut(r) {
+                if *count <= 1 {
+                    mutating.roots.remove(r);
                 } else {
                     *count -= 1;
                 }
@@ -238,7 +311,8 @@ pub(in super::super) async fn dispatch(
         None => None,
     };
     let _turn_guard = if mutating {
-        Some(WorktreeTurnGuard::acquire(st.server_runtime(), &t.key, &storage_key).await?)
+        let roots = collect_worktree_roots(&t);
+        Some(WorktreeTurnGuard::acquire(st.server_runtime(), &t.key, &storage_key, roots).await?)
     } else {
         None
     };
