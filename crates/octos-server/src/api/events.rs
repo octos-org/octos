@@ -115,7 +115,7 @@ pub(crate) fn event_to_json(event: &ProgressEvent, thread_id: Option<&str>) -> s
                 // model-routing fields for the model, not the transcript.
                 let output_preview = if matches!(name.as_str(), "view_image" | "view_video") {
                     std::borrow::Cow::Owned(
-                        crate::api::handlers::strip_model_internal_media_fields(output_preview),
+                        crate::context_manager::strip_model_internal_media_fields(output_preview),
                     )
                 } else {
                     std::borrow::Cow::Borrowed(output_preview)

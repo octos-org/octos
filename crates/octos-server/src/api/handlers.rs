@@ -1677,7 +1677,7 @@ async fn session_messages_response(
                     .map(|m| MessageInfo {
                         role: m.role.to_string(),
                         content: if m.role == octos_core::MessageRole::Tool {
-                            strip_model_internal_media_fields(&m.content)
+                            crate::context_manager::strip_model_internal_media_fields(&m.content)
                         } else {
                             m.content.clone()
                         },
@@ -1743,27 +1743,6 @@ pub struct MessageInfo {
     /// omit it so legacy clients keep round-tripping cleanly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-}
-
-/// User-transcript projection for media-view tool outputs. `view_image` /
-/// `view_video` payloads carry model-routing fields (`shown_to_model`,
-/// `not_shown_because`, the model-facing `note`) the model needs but a user
-/// transcript should not duplicate; only those two tools emit the marker
-/// key, and only tool-role rows reach here. The model history is untouched.
-pub(crate) fn strip_model_internal_media_fields(content: &str) -> String {
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(content) else {
-        return content.to_string();
-    };
-    let Some(object) = value.as_object_mut() else {
-        return content.to_string();
-    };
-    if !object.contains_key("shown_to_model") {
-        return content.to_string();
-    }
-    object.remove("shown_to_model");
-    object.remove("not_shown_because");
-    object.remove("note");
-    value.to_string()
 }
 
 async fn session_status_response(
@@ -4021,7 +4000,7 @@ async fn read_profile_session_messages(
             .map(|m| MessageInfo {
                 role: m.role.to_string(),
                 content: if m.role == octos_core::MessageRole::Tool {
-                    strip_model_internal_media_fields(&m.content)
+                    crate::context_manager::strip_model_internal_media_fields(&m.content)
                 } else {
                     m.content.clone()
                 },
