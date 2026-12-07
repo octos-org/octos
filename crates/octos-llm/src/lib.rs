@@ -16,7 +16,6 @@ pub mod credential_pool;
 pub mod discovery;
 pub mod embedding;
 mod failover;
-mod fallback;
 pub mod lane;
 mod local_context_probe;
 pub mod local_discovery;
@@ -26,17 +25,13 @@ pub mod responsiveness;
 mod retry;
 pub mod router;
 pub mod sse;
-pub mod stream_accumulator;
 mod swappable;
-mod throttle;
 pub mod tool_media;
 mod types;
 pub mod vision;
 
 mod cache_manifest;
-pub mod catalog;
 pub mod error;
-pub mod high_level;
 pub mod host;
 pub mod middleware;
 
@@ -63,7 +58,6 @@ pub use cache_manifest::{
     canonical_object_keys, register_tool_spec_cache,
 };
 pub use call_policy::{LlmCallPolicy, current_llm_call_policy, with_llm_call_policy};
-pub use catalog::{ModelCapabilities, ModelCatalog, ModelCost, ModelInfo};
 pub use config::{
     CacheRetention, ChatConfig, PromptCacheContext, ReasoningEffort, ResponseFormat,
     SemanticCheckpointHint, ToolChoice,
@@ -83,14 +77,12 @@ pub use credential_pool::{
 pub use embedding::{EmbedQueueFull, EmbeddingPriority, EmbeddingProvider, OpenAIEmbedder};
 pub use error::{LlmError, LlmErrorKind, StreamError};
 pub use failover::ProviderChain;
-pub use fallback::FallbackProvider;
-pub use high_level::LlmClient;
 pub use lane::{
     LANE_CONTEXT, Lane, LaneContext, LaneRoutingConfig, current_lane_context,
     default_lane_candidates, resolve_lane_for_topic, topic_prefix, with_lane_context,
 };
 pub use local_context_probe::LocalContextProbe;
-pub use middleware::{LlmMiddleware, MiddlewareStack};
+pub use middleware::MiddlewareStack;
 pub use oasp::OaspProvider;
 pub use ominix::{OminixClient, PlatformModels};
 pub use provider::{
@@ -102,9 +94,7 @@ pub use provider::{
 pub use responsiveness::ResponsivenessObserver;
 pub use retry::{RetryConfig, RetryProvider};
 pub use router::{ProviderRouter, SubProviderMeta};
-pub use stream_accumulator::StreamAccumulator;
 pub use swappable::SwappableProvider;
-pub use throttle::SemaphoreThrottledProvider;
 pub use types::{
     CacheLane, ChatResponse, ChatStream, ProviderMetadata, SemanticCheckpointReport, StopReason,
     StreamEvent, ThinkTagStreamSplitter, TokenUsage, ToolSpec, strip_think_tags,

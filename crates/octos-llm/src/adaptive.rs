@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::ChatConfig;
 use crate::content_classifier::{ClassificationDecision, ContentClassifier};
-use crate::credential_pool::{CredentialPool, ErrorId, rotation_reason};
+use crate::credential_pool::{CredentialPool, ErrorId};
 use crate::error::{LlmError, LlmErrorKind};
 use crate::provider::{
     LANE_FAILED_FAIL_FAST, LANE_FAILED_NOT_FAILOVER_WORTHY, LANES_EXHAUSTED, LaneFailure,
