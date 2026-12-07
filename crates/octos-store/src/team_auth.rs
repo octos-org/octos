@@ -210,7 +210,17 @@ impl TeamStore {
                  accepted_by_member_id TEXT, accepted_ms INTEGER, revoked_ms INTEGER
              );
              CREATE INDEX IF NOT EXISTS team_inv_open_lookup
-                 ON team_invitations(tenant_id, recipient_email, workspace_id, state);",
+                 ON team_invitations(tenant_id, recipient_email, workspace_id, state);
+             UPDATE team_invitations
+                 SET state = 'revoked', revoked_ms = COALESCE(revoked_ms, created_ms)
+                 WHERE state = 'open' AND rowid NOT IN (
+                     SELECT MAX(rowid) FROM team_invitations
+                     WHERE state = 'open'
+                     GROUP BY tenant_id, recipient_email, workspace_id
+                 );
+             CREATE UNIQUE INDEX IF NOT EXISTS team_inv_one_open_per_recipient_ws
+                 ON team_invitations(tenant_id, recipient_email, workspace_id)
+                 WHERE state = 'open';",
         )?;
         let roots_dir = std::fs::canonicalize(&roots_dir).unwrap_or(roots_dir);
         Ok(Self {

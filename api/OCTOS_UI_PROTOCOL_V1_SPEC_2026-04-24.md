@@ -997,6 +997,13 @@ Runtime, auth, profile, and onboarding inspection (server-handled
 - `mcp/chat/set_access`, `mcp/chat/forget_tool` (negotiated `mcp.chat_consent.v1` and `approval.typed.v1`)
 - `mcp/oauth/start`, `mcp/oauth/complete`, `mcp/oauth/cancel`, `mcp/oauth/revoke`
   (gate `mcp.oauth.v1`, UPCR-2026-062)
+- `team/owner/set`, `team/workspace/create`, `team/workspace/list`,
+  `team/invitation/create`, `team/invitation/preview`, `team/invitation/accept`,
+  `team/invitation/revoke`, `team/invitation/resend`, `team/roster/get`,
+  `team/member/seat/set`, `team/member/remove`, `team/workspace/files/list`,
+  `team/workspace/files/search`, `team/workspace/file/read`,
+  `team/workspace/file/write`, `team/workspace/preview/sign`
+  (gates `team.workspaces.v1` and `team.conditional-writes.v1`, `UPCR-2026-N175`)
 - `onboarding/local_models` (accepted UPCR-2026-R86FDE405) takes `{}`.
   An unscoped, authenticated administrator WebSocket on a local solo server with
   profile and user stores can call it before or after creating a profile.
@@ -4753,3 +4760,50 @@ The corresponding owner-private `shared-instance.json` adds `pid`, `endpoint`
 and `auth_token`. Clients validate the local endpoint and runtime path before
 sending the token, then compare the authenticated returned identity. The
 process-lifetime local credential is separate from dashboard admin rotation.
+
+### Team workspaces (`team.workspaces.v1`, `team.conditional-writes.v1`, UPCR-2026-N175)
+
+Advertised on authenticated, non-stdio, non-external WebSocket connections only
+when `OCTOS_TEAM_WORKSPACES=1` is enabled and neither `--solo` nor
+`--host-managed` is active; solo and unenabled deployments never advertise
+these features or methods and refuse direct calls with `data.kind = "team_disabled"`.
+
+- **Management & conditional writes**: `team/roster/get` (owner-only) returns
+  `{tenant_id, owner_member_id, members, pending_invitations}` where each
+  member carries `revision`, each grant carries `revision`, and each invitation
+  carries `issuer_member_id` and `state` (`"pending" | "expired" | "revoked"`).
+  `team/member/seat/set` takes `{membership_id, workspace_id, seat,
+  member_revision?, grant_revision?}` (`member_revision` and `grant_revision`
+  must be sent together or both omitted; partial pair returns `-32602`) and
+  returns `{membership_id, workspace_id, seat, member_revision, grant_revision}`.
+  `team/member/remove` takes `{membership_id, member_revision?}` and returns
+  `{membership_id, removed: true, member_revision}`. Inside the same SQLite
+  `IMMEDIATE` transaction, Core re-checks active owner authority, loads the
+  target member row (including `removed` rows), and validates the expected
+  revisions: any revision mismatch or already-removed target on a conditional
+  write fails with `-32600` (`data.kind = "team_revision_conflict"`) with no
+  mutation and no `team/grant/revoked` notification. Truly nonexistent
+  `membership_id` or unconditional removal of a removed member returns
+  `data.kind = "not_found"`.
+- **Invitations & invariants**: `team/invitation/create` takes
+  `{email, workspace_id, seat, expires_in_secs?}` and atomically revokes any
+  prior `open` row for `(tenant_id, recipient_email, workspace_id)` before
+  inserting the new row. `team/invitation/resend` takes `{invitation_id,
+  expires_in_secs?}` and returns `{invitation_id, token, workspace_id,
+  workspace_label, email, seat, expires_at}`. Plaintext tokens appear only in
+  `create`/`resend` success receipts and are stored as SHA-256 digests.
+  **Single-open invariant**: at most one `open` invitation exists per
+  `(tenant_id, recipient_email, workspace_id)` (enforced in the `IMMEDIATE`
+  transaction and by a DB partial unique index); `resend` rejects `accepted` or
+  superseded rows with `data.kind = "team_revision_conflict"` so an older
+  higher-privilege invitation can never resurrect. **Current-issuer
+  invariant**: `resend` rebinds `issuer_member_id` to the current active owner
+  so resent invitations remain valid for `team/invitation/preview` and
+  `team/invitation/accept` after owner replacement.
+- **Scoped workspace access & revocation**: `team/workspace/{files/list,
+  files/search,file/read,file/write,preview/sign}` enforce active membership,
+  seat (`editor` vs read-only `reviewer` -> `team_seat_read_only`), and live
+  revisions. Downgrades, removals, and account deletions emit
+  `team/grant/revoked` (`{membership_id, workspace_id?, new_seat?,
+  member_revision, grant_revision, reason}`). See `UPCR-2026-N175` for the full
+  method table and error kinds.
