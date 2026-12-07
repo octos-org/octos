@@ -236,22 +236,16 @@ struct Args {
 fn main() -> ExitCode {
     let args = Args::parse();
 
-    #[cfg(target_os = "linux")]
-    if args.probe_linux {
-        return match probe_linux() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("octos-sandbox probe error: {e}");
-                ExitCode::from(1)
-            }
-        };
-    }
-
-    match run_command(&args) {
+    let (error_label, outcome) = match args.probe_linux {
+        #[cfg(target_os = "linux")]
+        true => ("probe error", probe_linux().map(|()| 0)),
+        _ => ("error", run_command(&args)),
+    };
+    match outcome {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("octos-sandbox error: {e}");
-            ExitCode::from(1)
+            eprintln!("octos-sandbox {error_label}: {e}");
+            ExitCode::FAILURE
         }
     }
 }
