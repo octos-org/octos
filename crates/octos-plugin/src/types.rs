@@ -21,14 +21,6 @@ pub enum PluginStatus {
     Available,
     /// One or more requirements not met.
     Unavailable { reason: String },
-    /// Explicitly disabled by profile config.
-    Disabled,
-}
-
-impl PluginStatus {
-    pub fn is_available(&self) -> bool {
-        matches!(self, PluginStatus::Available)
-    }
 }
 
 /// A fully-resolved plugin discovered during scanning.
