@@ -13,9 +13,9 @@ use reqwest::Client as HttpClient;
 use serenity::Client;
 use serenity::all::{
     Context, EditMessage, EventHandler, GatewayIntents, Http, Message as DiscordMessage, MessageId,
-    ReactionType, Ready,
+    Ready,
 };
-use serenity::builder::{CreateAttachment, CreateEmbed, CreateMessage};
+use serenity::builder::{CreateAttachment, CreateMessage};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -59,27 +59,6 @@ impl DiscordChannel {
     pub fn with_profile_map(mut self, profile_map: crate::profile_map::ChatProfileMap) -> Self {
         self.profile_map = profile_map;
         self
-    }
-
-    /// Parse an emoji string into a serenity ReactionType.
-    /// Supports Unicode emoji (e.g. "👍") and custom emoji format "<:name:id>".
-    fn parse_emoji(emoji: &str) -> Result<ReactionType> {
-        // Custom emoji format: <:name:id> or <a:name:id>
-        if emoji.starts_with('<') && emoji.ends_with('>') {
-            let inner = &emoji[1..emoji.len() - 1];
-            let parts: Vec<&str> = inner.split(':').collect();
-            if parts.len() == 3 {
-                let animated = parts[0] == "a";
-                let name = parts[1].to_string();
-                let id: u64 = parts[2].parse().wrap_err("invalid custom emoji ID")?;
-                return Ok(ReactionType::Custom {
-                    animated,
-                    id: serenity::model::id::EmojiId::new(id),
-                    name: Some(name),
-                });
-            }
-        }
-        Ok(ReactionType::Unicode(emoji.to_string()))
     }
 }
 
@@ -274,57 +253,6 @@ impl Channel for DiscordChannel {
             .wrap_err("failed to delete Discord message")?;
 
         Ok(())
-    }
-
-    async fn react_to_message(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<()> {
-        let (channel, msg_id) = parse_ids(chat_id, message_id)?;
-
-        let reaction = Self::parse_emoji(emoji)?;
-        self.http
-            .create_reaction(channel, msg_id, &reaction)
-            .await
-            .wrap_err("failed to add Discord reaction")?;
-        Ok(())
-    }
-
-    async fn remove_reaction(&self, chat_id: &str, message_id: &str, emoji: &str) -> Result<()> {
-        let (channel, msg_id) = parse_ids(chat_id, message_id)?;
-
-        let reaction = Self::parse_emoji(emoji)?;
-        self.http
-            .delete_reaction_me(channel, msg_id, &reaction)
-            .await
-            .wrap_err("failed to remove Discord reaction")?;
-        Ok(())
-    }
-
-    async fn send_embed(
-        &self,
-        chat_id: &str,
-        title: &str,
-        description: &str,
-        fields: &[(String, String, bool)],
-        color: Option<u32>,
-    ) -> Result<Option<String>> {
-        let channel = parse_channel(chat_id)?;
-
-        let mut embed = CreateEmbed::new().title(title).description(description);
-
-        if let Some(c) = color {
-            embed = embed.color(c);
-        }
-
-        for (name, value, inline) in fields {
-            embed = embed.field(name, value, *inline);
-        }
-
-        let builder = CreateMessage::new().embed(embed);
-        let sent = channel
-            .send_message(&*self.http, builder)
-            .await
-            .wrap_err("failed to send Discord embed")?;
-
-        Ok(Some(sent.id.to_string()))
     }
 
     fn is_allowed(&self, sender_id: &str) -> bool {

@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
 
-use crate::channel::{Channel, ChannelHealth};
+use crate::channel::Channel;
 use crate::dedup::MessageDedup;
 use crate::markdown_html::markdown_to_matrix_html;
 use crate::matrix_channel::percent_encode_path;
@@ -77,8 +77,8 @@ pub enum MatrixAutoJoin {
 impl MatrixAutoJoin {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "always" | "on" | "true" => Self::Always,
-            "allowlist" | "allow_list" | "allowed" => Self::Allowlist,
+            "always" => Self::Always,
+            "allowlist" => Self::Allowlist,
             _ => Self::Off,
         }
     }
@@ -96,8 +96,8 @@ pub enum MatrixGroupPolicy {
 impl MatrixGroupPolicy {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "open" | "all" => Self::Open,
-            "disabled" | "off" | "false" => Self::Disabled,
+            "open" => Self::Open,
+            "disabled" => Self::Disabled,
             _ => Self::Allowlist,
         }
     }
@@ -1068,14 +1068,7 @@ impl MatrixUserChannel {
             MatrixAutoJoin::Off => false,
             MatrixAutoJoin::Always => true,
             MatrixAutoJoin::Allowlist => {
-                let targets = if self.auto_join_allowlist.is_empty() {
-                    // Backward compatibility for early user-mode configs where
-                    // `rooms` doubled as the invite allowlist.
-                    &self.rooms
-                } else {
-                    &self.auto_join_allowlist
-                };
-                for target in targets {
+                for target in &self.auto_join_allowlist {
                     let trimmed = target.trim();
                     if !is_stable_join_target(trimmed) {
                         warn!(
@@ -1511,24 +1504,5 @@ impl Channel for MatrixUserChannel {
             }
         }
         Ok(())
-    }
-
-    async fn health_check(&self) -> Result<ChannelHealth> {
-        let resolved = match self.resolved.lock().await.clone() {
-            Some(r) => r,
-            None => return Ok(ChannelHealth::Unknown),
-        };
-        let url = self.api_url("/_matrix/client/v3/account/whoami");
-        match self
-            .http
-            .get(&url)
-            .bearer_auth(&resolved.access_token)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => Ok(ChannelHealth::Healthy),
-            Ok(resp) => Ok(ChannelHealth::Down(format!("status={}", resp.status()))),
-            Err(e) => Ok(ChannelHealth::Down(e.to_string())),
-        }
     }
 }
