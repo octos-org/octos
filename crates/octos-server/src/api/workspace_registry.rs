@@ -240,7 +240,7 @@ pub(super) fn workspace_allowed(state: &AppState, path: &Path) -> bool {
         .any(|root| path == root || path.starts_with(root))
 }
 
-fn workspace_id(path: &Path) -> String {
+pub(super) fn workspace_id(path: &Path) -> String {
     let digest = Sha256::digest(path.to_string_lossy().as_bytes());
     format!(
         "ws_{:x}",

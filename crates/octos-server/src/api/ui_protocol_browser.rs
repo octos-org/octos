@@ -146,6 +146,10 @@ impl BrowserConnection {
         }
     }
 
+    pub(super) fn credential(&self) -> Option<&super::super::router::BrowserCredential> {
+        self.credential.as_ref()
+    }
+
     pub(super) fn end(&mut self, ws: &WsConnection, reason: &str) {
         if let Some(old) = self.active.take()
             && !old.valid.is_cancelled()
@@ -570,7 +574,10 @@ async fn resolve(
             Err("executable_missing")
         } else {
             let b = pool.for_store(binding.clone());
-            b.sync_remember_status(&handoff::owner_subject(&identity));
+            let subject = handoff::owner_subject(&identity);
+            if !b.bind_owner(&subject) {
+                return Err(denied());
+            }
             Ok(b)
         }
     } else {
@@ -583,4 +590,90 @@ async fn resolve(
         config,
         limits,
     })
+}
+
+pub(super) async fn bind_session_owner(
+    state: &Arc<AppState>,
+    credential: Option<&super::super::router::BrowserCredential>,
+    profile_scope: Option<&str>,
+    fallback_profile: &str,
+    session_id: &str,
+    session_ref: Option<&str>,
+) {
+    let Some(credential) = credential else {
+        return;
+    };
+    if let Some(reference) = session_ref {
+        let _ = resolve(state, credential, profile_scope, reference).await;
+        return;
+    }
+    let Some(identity) = super::super::router::resolve_identity_public(state, &credential.0).await
+    else {
+        return;
+    };
+    let owner_scope = match &identity {
+        AuthIdentity::Admin if state.solo_login_enabled => profile_scope,
+        AuthIdentity::User {
+            id,
+            account_created_at: Some(_),
+            ..
+        } if profile_scope.is_none_or(|p| p == id) => Some(id.as_str()),
+        _ => return,
+    };
+    if session_id.is_empty() || owner_scope.is_some_and(|id| id != fallback_profile) {
+        return;
+    }
+    let key = SessionKey(session_id.to_owned());
+    let Some(profile) = resolve_session_profile_runtime(state, Some(fallback_profile)) else {
+        return;
+    };
+    if key.profile_id().is_some_and(|id| id != fallback_profile)
+        || key.channel() != "api"
+        || key.topic().is_some()
+        || crate::peers::app_binding::resolve_session_app_binding(
+            &profile.data_dir.join("peers"),
+            &key,
+        )
+        .is_bound_or_refused()
+    {
+        return;
+    }
+    let hint = state
+        .server_runtime()
+        .session_workspaces
+        .runtime_hint(fallback_profile, &key);
+    if matches!(identity, AuthIdentity::User { .. }) {
+        let Some(ref path) = hint else {
+            return;
+        };
+        if dunce::canonicalize(path).ok().as_ref() != Some(path)
+            || !super::super::workspace_registry::workspace_allowed(state, path)
+        {
+            return;
+        }
+        let wid = super::super::workspace_registry::workspace_id(path);
+        let Some(auth) = state.auth_manager.as_ref() else {
+            return;
+        };
+        if !auth
+            .owns_browser_workspace(&credential.0, fallback_profile, &wid)
+            .await
+        {
+            return;
+        }
+    }
+    let store = state
+        .session_cache
+        .sessions_root_for_hint(&profile, hint.as_deref());
+    if octos_bus::SessionManager::session_was_deleted_in_data_dir(&store, &key).unwrap_or(true) {
+        return;
+    }
+    if let Some(runtime) = state
+        .session_cache
+        .get_cached_with_hint(&profile, key, hint)
+        .await
+        && let Some(browser) = &runtime.browser
+    {
+        browser.bind_owner(&handoff::owner_subject(&identity));
+    }
 }

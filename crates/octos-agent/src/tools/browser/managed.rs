@@ -18,7 +18,9 @@ use super::handoff::{
     BrowserInputEvent, ControlMode, ControlSnapshot, HandoffError, dispatch_cdp_input,
     origins_match,
 };
-use super::profiles::{PersistentProfileStore, checkpoint_cookies, restore_cookies};
+use super::profiles::{
+    PersistentProfilePaths, PersistentProfileStore, checkpoint_cookies, restore_cookies,
+};
 use super::view::{BrowserViewConfig, FrameViewport, capture, document};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -60,13 +62,16 @@ impl SessionBrowsers {
         tools: &mut crate::tools::ToolRegistry,
         config: Arc<crate::tools::tool_config::ToolConfigStore>,
         binding: BrowserBinding,
-    ) {
+    ) -> Option<Arc<SessionBrowser>> {
         if tools.get_tool("browser").is_some() {
+            let browser = self.for_store(binding);
             let tool = super::BrowserTool::new()
                 .with_config(config)
-                .with_session_browser(self.for_store(binding));
+                .with_session_browser(browser.clone());
             tools.register(tool);
+            return Some(browser);
         }
+        None
     }
 
     /// Retire tool handles and watches for the transcript that was deleted.
@@ -106,18 +111,11 @@ impl SessionBrowsers {
             return browser;
         }
         map.retain(|_, browser| browser.strong_count() > 0);
-        let remembered = self
-            .profiles
-            .as_ref()
-            .and_then(|p| p.lookup_active(&binding, None));
-        let mut initial = BrowserUpdate::idle(None);
-        if let Some(paths) = remembered {
-            initial.control.remember_login = true;
-            initial.control.remember_login_expires_at = Some(paths.expires_at);
-        }
+        let initial = BrowserUpdate::idle(None);
         let browser = Arc::new(SessionBrowser {
             config: self.config.clone(),
             binding: binding.clone(),
+            owner: StdMutex::new(None),
             profiles: self.profiles.clone(),
             processes: self.processes.clone(),
             generations: self.generations.clone(),
@@ -198,9 +196,18 @@ impl Drop for StorageUsage {
     }
 }
 
+struct ClearFlag<'a>(&'a AtomicBool);
+
+impl Drop for ClearFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct SessionBrowser {
     pub(super) config: Arc<BrowserViewConfig>,
     binding: BrowserBinding,
+    owner: StdMutex<Option<String>>,
     profiles: Option<Arc<PersistentProfileStore>>,
     processes: Arc<Semaphore>,
     generations: Arc<AtomicU64>,
@@ -229,21 +236,59 @@ impl SessionBrowser {
             || self.state.borrow().control.mode != ControlMode::Agent
     }
 
-    pub fn remember_login_available(&self) -> bool {
-        self.config.handoff_enabled
-            && self
-                .profiles
-                .as_ref()
-                .is_some_and(|p| p.is_isolated_from(&self.binding))
+    pub fn bound_owner(&self) -> Option<String> {
+        self.owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|s| !s.is_empty())
     }
 
-    pub fn sync_remember_status(&self, owner_subject: &str) {
-        let active = self
+    /// Bind the authenticated owner to this session browser. Once bound,
+    /// a different owner cannot replace or reuse this browser handle.
+    pub fn bind_owner(&self, owner_subject: &str) -> bool {
+        if owner_subject.is_empty() {
+            return false;
+        }
+        let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_deref() {
+            None => {
+                *slot = Some(owner_subject.to_owned());
+                drop(slot);
+                self.sync_remember_status();
+                true
+            }
+            Some(existing) if existing == owner_subject => {
+                drop(slot);
+                self.sync_remember_status();
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn active_profile_for_bound_owner(&self) -> Option<(String, PersistentProfilePaths)> {
+        let owner = self.bound_owner()?;
+        let paths = self
             .profiles
-            .as_ref()
-            .and_then(|p| p.lookup_active(&self.binding, Some(owner_subject)));
+            .as_ref()?
+            .lookup_active(&self.binding, &owner)?;
+        Some((owner, paths))
+    }
+
+    pub fn remember_login_available(&self) -> bool {
+        self.config.handoff_enabled
+            && self.bound_owner().is_some_and(|owner| {
+                self.profiles
+                    .as_ref()
+                    .is_some_and(|p| p.can_use(&self.binding, &owner))
+            })
+    }
+
+    pub fn sync_remember_status(&self) {
+        let active = self.active_profile_for_bound_owner();
         let (rem, exp) = match active {
-            Some(p) => (true, Some(p.expires_at)),
+            Some((_, p)) => (true, Some(p.expires_at)),
             None => (false, None),
         };
         self.state.send_if_modified(|s| {
@@ -254,6 +299,30 @@ impl SessionBrowser {
             s.control.remember_login_expires_at = exp;
             true
         });
+    }
+
+    async fn live_verified_origin(&self, running: &Running) -> Option<String> {
+        let origin = document(&running.chrome.page).await.ok().and_then(|doc| {
+            self.config
+                .allows(&doc.address)
+                .then(|| doc.origin())
+                .flatten()
+        });
+        if self.state.borrow().origin != origin {
+            let generation = running.generation;
+            let next_origin = origin.clone();
+            self.state.send_if_modified(|s| {
+                if s.browser_generation != Some(generation) {
+                    return false;
+                }
+                s.page_generation = Some(self.generations.fetch_add(1, Ordering::Relaxed));
+                s.origin = next_origin;
+                s.frame = None;
+                s.updated_at = chrono::Utc::now();
+                true
+            });
+        }
+        origin
     }
 
     pub fn watch(&self) -> Option<(OwnedSemaphorePermit, watch::Receiver<BrowserUpdate>)> {
@@ -283,13 +352,10 @@ impl SessionBrowser {
                 .send_replace(BrowserUpdate::idle(Some("at_capacity")));
             eyre::eyre!("Session browser limit reached")
         })?;
-        let persisted = self
-            .profiles
-            .as_ref()
-            .and_then(|p| p.lookup_active(&self.binding, None));
+        let persisted = self.active_profile_for_bound_owner();
         let mut chrome = BrowserSession::launch(
             Some(&self.config.limits),
-            persisted.as_ref().map(|p| p.chrome_dir.clone()),
+            persisted.as_ref().map(|(_, p)| p.chrome_dir.clone()),
         )
         .await
         .map_err(|_| {
@@ -308,10 +374,14 @@ impl SessionBrowser {
             bail!("Session was deleted");
         }
         let page = chrome.page.clone();
-        if let Some(paths) = &persisted {
+        if let Some((owner_subject, paths)) = &persisted {
             restore_cookies(&page, &paths.cookies_file).await;
             if let Some(store) = &self.profiles {
-                store.touch(&self.binding, self.config.remembered_login_ttl_days);
+                store.touch(
+                    &self.binding,
+                    owner_subject,
+                    self.config.remembered_login_ttl_days,
+                );
             }
         }
         let pid = chrome
@@ -373,10 +443,7 @@ impl SessionBrowser {
                 reason
             };
             if !matches!(reason, Some("forgotten" | "session_deleted"))
-                && let Some(paths) = self
-                    .profiles
-                    .as_ref()
-                    .and_then(|p| p.lookup_active(&self.binding, None))
+                && let Some((_, paths)) = self.active_profile_for_bound_owner()
             {
                 checkpoint_cookies(&running.chrome.page, &paths.cookies_file).await;
             }
@@ -406,29 +473,25 @@ impl SessionBrowser {
             if cur.control.lease_id.is_some() && cur.control.controller_conn != Some(conn_id) {
                 return Err(HandoffError::ControlHeld);
             }
-            if private && !origins_match(cur.origin.as_deref(), confirmed_origin) {
-                return Err(HandoffError::OriginMismatch {
-                    current_origin: cur.origin,
-                });
-            }
         }
         self.pausing.store(true, Ordering::Release);
+        let _clear = ClearFlag(&self.pausing);
         let _settle = self.action.lock().await;
         let mut live = self.live.lock().await;
         let Some(running) = live.as_mut() else {
-            self.pausing.store(false, Ordering::Release);
             return Err(HandoffError::NotRunning);
         };
         let cur = self.state.borrow().clone();
         if cur.control.lease_id.is_some() && cur.control.controller_conn != Some(conn_id) {
-            self.pausing.store(false, Ordering::Release);
             return Err(HandoffError::ControlHeld);
         }
-        if private && !origins_match(cur.origin.as_deref(), confirmed_origin) {
-            self.pausing.store(false, Ordering::Release);
-            return Err(HandoffError::OriginMismatch {
-                current_origin: cur.origin,
-            });
+        if private {
+            let live_origin = self.live_verified_origin(running).await;
+            if !origins_match(live_origin.as_deref(), confirmed_origin) {
+                return Err(HandoffError::OriginMismatch {
+                    current_origin: live_origin,
+                });
+            }
         }
         let now = chrono::Utc::now();
         let expires_at = now + chrono::Duration::seconds(self.config.control_lease_seconds as i64);
@@ -455,7 +518,6 @@ impl SessionBrowser {
             }
             s.updated_at = now;
         });
-        self.pausing.store(false, Ordering::Release);
         Ok(self.state.borrow().clone())
     }
 
@@ -506,21 +568,20 @@ impl SessionBrowser {
         {
             return Err(HandoffError::ControlNotHeld);
         }
-        if resume
-            && cur.control.resume_requires_origin_confirm
-            && !origins_match(cur.origin.as_deref(), confirmed_origin)
-        {
-            return Err(HandoffError::OriginMismatch {
-                current_origin: cur.origin,
-            });
+        if resume && cur.control.resume_requires_origin_confirm {
+            let live_origin = match live.as_ref() {
+                Some(running) => self.live_verified_origin(running).await,
+                None => None,
+            };
+            if !origins_match(live_origin.as_deref(), confirmed_origin) {
+                return Err(HandoffError::OriginMismatch {
+                    current_origin: live_origin,
+                });
+            }
         }
         if let Some(running) = live.as_mut() {
             running.last_action = Instant::now();
-            if let Some(paths) = self
-                .profiles
-                .as_ref()
-                .and_then(|p| p.lookup_active(&self.binding, None))
-            {
+            if let Some((_, paths)) = self.active_profile_for_bound_owner() {
                 checkpoint_cookies(&running.chrome.page, &paths.cookies_file).await;
             }
         }
@@ -555,22 +616,24 @@ impl SessionBrowser {
         self.expire_lease_if_needed().await;
         let mut live = self.live.lock().await;
         let cur = self.state.borrow().clone();
+        let Some(running) = live.as_mut() else {
+            return Err(HandoffError::NotRunning);
+        };
         if cur.browser_generation.is_none() {
             return Err(HandoffError::NotRunning);
         }
         if cur.control.lease_id.is_some() {
             return Err(HandoffError::ControlHeld);
         }
-        if cur.control.resume_requires_origin_confirm
-            && !origins_match(cur.origin.as_deref(), confirmed_origin)
-        {
-            return Err(HandoffError::OriginMismatch {
-                current_origin: cur.origin,
-            });
+        if cur.control.resume_requires_origin_confirm {
+            let live_origin = self.live_verified_origin(running).await;
+            if !origins_match(live_origin.as_deref(), confirmed_origin) {
+                return Err(HandoffError::OriginMismatch {
+                    current_origin: live_origin,
+                });
+            }
         }
-        if let Some(running) = live.as_mut() {
-            running.last_action = Instant::now();
-        }
+        running.last_action = Instant::now();
         let now = chrono::Utc::now();
         self.state.send_modify(|s| {
             s.control.mode = ControlMode::Agent;
@@ -673,32 +736,31 @@ impl SessionBrowser {
         if !self.config.handoff_enabled {
             return Err(HandoffError::Disabled);
         }
+        if !self.bind_owner(owner_subject) {
+            return Err(HandoffError::RememberLoginUnavailable);
+        }
         let Some(store) = &self.profiles else {
             return Err(HandoffError::RememberLoginUnavailable);
         };
         if !store.is_isolated_from(&self.binding) {
             return Err(HandoffError::RememberLoginUnavailable);
         }
+        let live = self.live.lock().await;
         let (rem, exp) = if remember {
             let paths = store.enable(
                 &self.binding,
                 owner_subject,
                 self.config.remembered_login_ttl_days,
             )?;
-            let page = self
-                .live
-                .lock()
-                .await
-                .as_ref()
-                .map(|r| r.chrome.page.clone());
-            if let Some(page) = page {
-                checkpoint_cookies(&page, &paths.cookies_file).await;
+            if let Some(running) = live.as_ref() {
+                checkpoint_cookies(&running.chrome.page, &paths.cookies_file).await;
             }
             (true, Some(paths.expires_at))
         } else {
-            store.forget(&self.binding);
+            store.forget(&self.binding, owner_subject);
             (false, None)
         };
+        drop(live);
         let now = chrono::Utc::now();
         self.state.send_modify(|s| {
             s.control.remember_login = rem;
@@ -708,9 +770,12 @@ impl SessionBrowser {
         Ok((rem, exp, self.state.borrow().clone()))
     }
 
-    pub async fn forget(&self) -> Result<BrowserUpdate, HandoffError> {
+    pub async fn forget(&self, owner_subject: &str) -> Result<BrowserUpdate, HandoffError> {
         if !self.config.handoff_enabled {
             return Err(HandoffError::Disabled);
+        }
+        if !self.bind_owner(owner_subject) {
+            return Err(HandoffError::RememberLoginUnavailable);
         }
         self.forgotten_epoch.fetch_add(1, Ordering::AcqRel);
         let clean = BrowserUpdate::idle(None);
@@ -722,7 +787,7 @@ impl SessionBrowser {
             }
         }
         if let Some(store) = &self.profiles {
-            store.forget(&self.binding);
+            store.forget(&self.binding, owner_subject);
         }
         Ok(clean)
     }
@@ -883,11 +948,7 @@ async fn monitor_process(browser: Weak<SessionBrowser>, generation: u64) {
             _ => Some("crashed"),
         };
         if let Some(running) = guard.take() {
-            if let Some(paths) = owner
-                .profiles
-                .as_ref()
-                .and_then(|p| p.lookup_active(&owner.binding, None))
-            {
+            if let Some((_, paths)) = owner.active_profile_for_bound_owner() {
                 checkpoint_cookies(&running.chrome.page, &paths.cookies_file).await;
             }
             let prev = owner.state.borrow().control.clone();

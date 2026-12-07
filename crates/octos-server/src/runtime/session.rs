@@ -126,6 +126,8 @@ pub struct SessionRuntime {
     /// leak across sessions of the same profile.
     pub tools: Arc<ToolRegistry>,
 
+    pub browser: Option<Arc<octos_agent::tools::browser::managed::SessionBrowser>>,
+
     /// Cached actual-backend/tool probe. Rebuilt with this runtime after an
     /// effective permission or environment change, never shared across sessions.
     pub execution_environment: ExecutionEnvironmentCache,
@@ -626,15 +628,17 @@ impl SessionRuntime {
             had_workspace_hint,
             sessions_in_cwd,
         );
-        if let Some(pool) = browser_views {
+        let browser = if let Some(pool) = browser_views {
             let binding = octos_agent::tools::browser::managed::BrowserBinding {
                 profile: profile.profile_id.clone(),
                 session: session_key.to_string(),
                 workspace: workspace_root.clone(),
                 store: sessions_root.clone(),
             };
-            pool.bind_tool(&mut tools, profile.tool_config.clone(), binding);
-        }
+            pool.bind_tool(&mut tools, profile.tool_config.clone(), binding)
+        } else {
+            None
+        };
         tools.set_output_dir_hint(plugin_work_dir.to_string_lossy().into_owned());
         tools.rebind_plugin_work_dirs(if profile.session_defaults.is_some() {
             &workspace_root
@@ -1143,6 +1147,7 @@ impl SessionRuntime {
             sandbox,
             permissions,
             tools,
+            browser,
             execution_environment: ExecutionEnvironmentCache::default(),
             agent,
             agent_deps,

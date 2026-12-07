@@ -312,7 +312,7 @@ pub(super) async fn dispatch(
             }
         }
         "session/browser/forget" => {
-            let upd = browser.forget().await.map_err(map_err)?;
+            let upd = browser.forget(&subject).await.map_err(map_err)?;
             held.retain(|w| {
                 w.upgrade()
                     .is_some_and(|existing| !Arc::ptr_eq(&existing, &browser))
