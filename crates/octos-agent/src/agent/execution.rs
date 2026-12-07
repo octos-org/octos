@@ -2277,8 +2277,17 @@ impl Agent {
                         }
                     }
 
-                    let output_preview =
-                        octos_core::truncated_utf8(&tool_result.output, 200, "...");
+                    // Project the media-view model-routing fields out of the
+                    // USER preview BEFORE the 200-byte truncation — after it
+                    // the payload no longer parses and the fields would leak.
+                    let output_preview = octos_core::truncated_utf8(
+                        &crate::tools::coding_tools::strip_model_internal_media_fields(
+                            &tc_name,
+                            &tool_result.output,
+                        ),
+                        200,
+                        "...",
+                    );
 
                     reporter.report(ProgressEvent::ToolCompleted {
                         name: tc_name.clone(),

@@ -133,11 +133,14 @@ pub(super) async fn handle(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     identity: Option<&AuthIdentity>,
+    close_on_auth_unavailable: bool,
     id: String,
     command: UiCommand,
 ) {
     let method = command.method();
-    let Some(identity) = memory_profile::auth_or_error(ws, identity, true, &id, method) else {
+    let Some(identity) =
+        memory_profile::auth_or_error(ws, identity, close_on_auth_unavailable, &id, method)
+    else {
         return;
     };
     let result = async {

@@ -1,8 +1,5 @@
-//! Shared process-control helpers for the serial `octos serve` integration tests.
-//!
-//! This file lives in a nested directory so Cargo does not compile it as a
-//! separate integration-test target. Each including test binary gets its own
-//! serial mutex, matching the per-target serialization of the original helpers.
+//! Shared process-control helpers for the serial `octos serve` integration
+//! tests (nested so Cargo does not compile it as its own test target).
 
 #![allow(dead_code)]
 #![allow(unsafe_code)]
@@ -12,9 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-/// Serve tests spawn real processes that contend for shared resources
-/// (model catalog, profile store) — serialize them. A poisoned lock carries
-/// no broken invariant here, so recover it instead of cascading failures.
+/// Serialize the real-process serve tests; a poisoned lock carries no
+/// broken invariant here, so recover it instead of cascading failures.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 pub fn serial_guard() -> MutexGuard<'static, ()> {
@@ -24,12 +20,8 @@ pub fn serial_guard() -> MutexGuard<'static, ()> {
     }
 }
 
-/// Path to a real octos binary that includes the `serve` subcommand.
-///
-/// When the test harness is compiled WITH the `api` feature, Cargo already
-/// built `CARGO_BIN_EXE_octos` with `serve` — reuse it directly. Without
-/// `api`, always run Cargo's incremental build into a dedicated target dir so
-/// the spawned process is the current, real production binary.
+/// Path to a real octos binary with `serve`: `CARGO_BIN_EXE_octos` under the
+/// `api` feature, else a dedicated incremental build (always current).
 pub fn octos_binary() -> PathBuf {
     if cfg!(feature = "api") {
         return env!("CARGO_BIN_EXE_octos").into();
@@ -51,11 +43,8 @@ pub fn octos_binary() -> PathBuf {
     bin
 }
 
-/// Build the base serve Command with a private instance data dir.
-///
-/// Callers add their scenario-specific flags and environment. `setsid`
-/// detaches the child from the test runner's process group, so signals reach
-/// the real octos process directly and `child.id()` is that process's PID.
+/// The base serve Command on private data dirs. `setsid` detaches the child
+/// so signals reach the real octos process and `child.id()` is its PID.
 pub fn serve_command(port: u16, data_dir: &Path) -> Command {
     let mut cmd = Command::new(octos_binary());
     cmd.args([

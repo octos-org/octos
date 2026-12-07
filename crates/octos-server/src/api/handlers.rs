@@ -1669,18 +1669,15 @@ async fn session_messages_response(
             }
             if let Some(key) = chosen {
                 let session = sess.get_or_create(key).await;
-                let messages: Vec<MessageInfo> = session
-                    .get_history(fetch_count)
+                let history = session.get_history(fetch_count);
+                let tool_names = tool_names_by_call_id(history.iter());
+                let messages: Vec<MessageInfo> = history
                     .iter()
                     .skip(offset)
                     .take(limit)
                     .map(|m| MessageInfo {
                         role: m.role.to_string(),
-                        content: if m.role == octos_core::MessageRole::Tool {
-                            crate::context_manager::strip_model_internal_media_fields(&m.content)
-                        } else {
-                            m.content.clone()
-                        },
+                        content: user_transcript_content(m, &tool_names),
                         timestamp: m.timestamp.to_rfc3339(),
                         media: m.media.clone(),
                         thread_id: m.thread_id.clone(),
@@ -1743,6 +1740,40 @@ pub struct MessageInfo {
     /// omit it so legacy clients keep round-tripping cleanly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+}
+
+/// Resolve a history window's `tool_call_id → tool name` map from the
+/// assistant rows' declared tool calls, so tool-role rows can be projected
+/// with their REAL tool identity (never a payload-shape guess).
+fn tool_names_by_call_id<'a>(
+    history: impl IntoIterator<Item = &'a octos_core::Message>,
+) -> std::collections::HashMap<String, String> {
+    let mut names = std::collections::HashMap::new();
+    for message in history {
+        if let Some(calls) = &message.tool_calls {
+            for call in calls {
+                names.insert(call.id.clone(), call.name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// Project one history row's content for the user transcript: media-view
+/// tool outputs lose their model-routing fields; everything else is
+/// byte-identical.
+fn user_transcript_content(
+    m: &octos_core::Message,
+    tool_names: &std::collections::HashMap<String, String>,
+) -> String {
+    if m.role == octos_core::MessageRole::Tool
+        && let Some(name) = m.tool_call_id.as_ref().and_then(|id| tool_names.get(id))
+    {
+        return octos_agent::tools::coding_tools::strip_model_internal_media_fields(
+            name, &m.content,
+        );
+    }
+    m.content.clone()
 }
 
 async fn session_status_response(
@@ -3993,17 +4024,14 @@ async fn read_profile_session_messages(
         // required so legitimately repeated user text in different turns is
         // never collapsed.
         let deduped = dedupe_history_rows(session.get_history(fetch_count));
+        let tool_names = tool_names_by_call_id(deduped.iter());
         let messages: Vec<MessageInfo> = deduped
             .iter()
             .skip(offset)
             .take(limit)
             .map(|m| MessageInfo {
                 role: m.role.to_string(),
-                content: if m.role == octos_core::MessageRole::Tool {
-                    crate::context_manager::strip_model_internal_media_fields(&m.content)
-                } else {
-                    m.content.clone()
-                },
+                content: user_transcript_content(m, &tool_names),
                 timestamp: m.timestamp.to_rfc3339(),
                 media: m.media.clone(),
                 thread_id: m.thread_id.clone(),
