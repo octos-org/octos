@@ -3534,7 +3534,7 @@ impl ActorFactory {
                 //   clear stays as the safety floor underneath.
                 let is_child = session_handle.is_child_session();
                 session_handle.clear_messages_for_unsafe_resume();
-                let octos_bus::SanitizeError::WorktreeMissing { path, .. } = &error;
+                let path = &error.path;
                 let mut parent_marked_failed = false;
                 if is_child {
                     let failure_reason = format!(

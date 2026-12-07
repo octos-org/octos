@@ -29,23 +29,14 @@ pub fn truncated_utf8(s: &str, max_len: usize, suffix: &str) -> String {
     format!("{}{}", &s[..limit], suffix)
 }
 
-/// Which limit cut the output in a [`TruncationReport`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TruncatedBy {
-    /// The byte limit (`max_len`) was hit.
-    Bytes,
-}
-
-/// Structured result of a head/tail truncation, modeled on pi's
-/// `TruncationResult` (`packages/coding-agent/src/core/tools/truncate.ts`).
+/// Structured result of a head/tail truncation.
 ///
 /// [`truncate_head_tail`] keeps only [`TruncationReport::content`] and throws
-/// the rest away; callers that need to ADVISE the model about the cut (how
-/// much is gone, which limit fired) use [`truncate_head_tail_report`] and
-/// read it from here instead of re-deriving it from string lengths — the
-/// re-derivation `total - content.len()` undercounts by the elision marker's
-/// own length.
-#[derive(Debug, Clone, PartialEq)]
+/// the rest away; callers that need to advise the model about the cut use
+/// [`truncate_head_tail_report`] and read `omitted_bytes` directly instead of
+/// re-deriving it from string lengths (which undercounts by the elision
+/// marker's own length).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TruncationReport {
     /// The (possibly truncated) output. When truncated this embeds the
     /// `\n\n... [N bytes omitted] ...\n\n` elision marker between the kept
@@ -53,25 +44,9 @@ pub struct TruncationReport {
     pub content: String,
     /// Whether any input bytes were dropped.
     pub truncated: bool,
-    /// Which limit fired; `None` when not truncated. Only
-    /// [`TruncatedBy::Bytes`] is reachable from
-    /// [`truncate_head_tail_report`].
-    pub truncated_by: Option<TruncatedBy>,
-    /// Byte length of the original input.
-    pub total_bytes: usize,
-    /// Byte length of `content`. When truncated this INCLUDES the elision
-    /// marker, so `output_bytes != total_bytes - omitted_bytes` — the marker
-    /// adds ~30 bytes. In the degenerate `max_len`-below-marker-overhead
-    /// regime it can even exceed `max_len` (pre-existing
-    /// [`truncate_head_tail`] behaviour, unchanged).
-    pub output_bytes: usize,
     /// Exact number of input bytes dropped between head and tail — the same
     /// `N` printed in the elision marker. `0` when not truncated.
     pub omitted_bytes: usize,
-    /// The applied byte limit, as passed.
-    pub max_len: usize,
-    /// The applied head fraction, after clamping to `[0.1, 0.9]`.
-    pub head_ratio: f32,
 }
 
 /// Truncate output with head/tail split, preserving both ends.
@@ -90,9 +65,8 @@ pub fn truncate_head_tail(s: &str, max_len: usize, head_ratio: f32) -> String {
 /// instead of a bare `String`.
 ///
 /// The `content` field is byte-identical to what [`truncate_head_tail`]
-/// returns for the same inputs; the rest of the report tells the caller what
-/// the cut did (`omitted_bytes`, `truncated_by`, the applied limits) without
-/// re-deriving it from string lengths.
+/// returns for the same inputs; `truncated` and `omitted_bytes` report the
+/// exact cut without re-deriving it from string lengths.
 pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> TruncationReport {
     let total_bytes = s.len();
     let head_ratio = head_ratio.clamp(0.1, 0.9);
@@ -101,12 +75,7 @@ pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> Tr
         return TruncationReport {
             content: s.to_string(),
             truncated: false,
-            truncated_by: None,
-            total_bytes,
-            output_bytes: total_bytes,
             omitted_bytes: 0,
-            max_len,
-            head_ratio,
         };
     }
 
@@ -132,14 +101,9 @@ pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> Tr
     let sep = format!("\n\n... [{omitted} bytes omitted] ...\n\n");
     let content = format!("{}{}{}", &s[..head_end], sep, &s[tail_start..]);
     TruncationReport {
-        output_bytes: content.len(),
         content,
         truncated: true,
-        truncated_by: Some(TruncatedBy::Bytes),
-        total_bytes,
         omitted_bytes: omitted,
-        max_len,
-        head_ratio,
     }
 }
 
@@ -175,8 +139,6 @@ pub fn tool_output_limit(tool_name: &str) -> usize {
     }
 }
 
-/// Maximum byte length of a [`safe_filename`] result.
-pub const SAFE_FILENAME_MAX_BYTES: usize = 80;
 /// Byte budget for the encoded stem before the hash suffix kicks in.
 const SAFE_FILENAME_STEM_BYTES: usize = 64;
 
@@ -188,8 +150,8 @@ const SAFE_FILENAME_STEM_BYTES: usize = 64;
 /// - Results longer than [`SAFE_FILENAME_STEM_BYTES`] are clamped (never
 ///   splitting a `%XX` triplet) and suffixed with `-<8 hex>` of the
 ///   original name's SHA-256, so clamped names stay collision-resistant.
-/// - The result never exceeds [`SAFE_FILENAME_MAX_BYTES`] bytes, contains
-///   no path separators or dots, and is never empty.
+/// - The result never exceeds 80 bytes, contains no path separators or dots,
+///   and is never empty.
 ///
 /// Shared naming helper for memory artifacts (staging notes/extractions,
 /// backups); callers append their own extension.

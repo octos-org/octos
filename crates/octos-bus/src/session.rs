@@ -4419,7 +4419,7 @@ impl SessionHandle {
     /// `self.session.messages` with the sanitized list, and returns the
     /// typed report so callers can log it or forward it to a harness event
     /// sink. A missing worktree is reported via
-    /// [`crate::SanitizeError::WorktreeMissing`] — the session's in-memory
+    /// [`crate::SanitizeError`] — the session's in-memory
     /// messages are NOT mutated in that case so callers retain the
     /// original transcript for operator inspection.
     ///
@@ -4446,10 +4446,9 @@ impl SessionHandle {
                 Ok((outcome.report, outcome.content_replacements))
             }
             Err(error) => {
-                let crate::SanitizeError::WorktreeMissing { report, .. } = &error;
                 warn!(
                     key = %self.session.key,
-                    report = %report,
+                    report = %error.report,
                     "resume sanitize refused: worktree missing"
                 );
                 Err(error)

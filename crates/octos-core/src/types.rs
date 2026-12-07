@@ -36,52 +36,8 @@ pub struct ClientMessageId(pub String);
 
 impl ClientMessageId {
     /// Wrap an existing client-message-id string.
-    ///
-    /// Accepts any non-empty string. Empty strings are rejected at the
-    /// `try_new` boundary; this infallible variant is for paths where the
-    /// caller has already validated the input or where the empty case is
-    /// statically impossible (e.g. `Uuid::to_string()`).
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
-    }
-
-    /// Fallible constructor that rejects the empty string.
-    ///
-    /// Routing code in `session_actor` and `add_message_with_seq` already
-    /// treats the empty string as "absent" — guarding here means an upstream
-    /// layer that drops a cmid down to `Some("")` cannot accidentally claim
-    /// to have a cmid through the type system.
-    pub fn try_new(id: impl Into<String>) -> Result<Self, IdentityError> {
-        let s = id.into();
-        if s.is_empty() {
-            Err(IdentityError::Empty {
-                kind: IdentityKind::ClientMessageId,
-            })
-        } else {
-            Ok(Self(s))
-        }
-    }
-
-    /// Mint a fresh ID (used by tests and synthetic call paths).
-    pub fn generate() -> Self {
-        Self(Uuid::now_v7().to_string())
-    }
-
-    /// Borrow the inner string.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for ClientMessageId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<String> for ClientMessageId {
-    fn from(s: String) -> Self {
-        Self(s)
     }
 }
 
@@ -101,90 +57,13 @@ pub struct ThreadId(pub String);
 
 impl ThreadId {
     /// Wrap an existing thread-id string.
-    ///
-    /// Accepts any non-empty string; see `try_new` for fallible construction
-    /// that rejects the empty string.
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
-    }
-
-    /// Fallible constructor that rejects the empty string.
-    pub fn try_new(id: impl Into<String>) -> Result<Self, IdentityError> {
-        let s = id.into();
-        if s.is_empty() {
-            Err(IdentityError::Empty {
-                kind: IdentityKind::ThreadId,
-            })
-        } else {
-            Ok(Self(s))
-        }
-    }
-
-    /// Mint a [`ThreadId`] from the [`ClientMessageId`] of the rooting user
-    /// message. This is the canonical "thread inherits from the rooting user
-    /// message" rule expressed as a named conversion (clearer than the
-    /// blanket `From<&ClientMessageId>` impl, which is retained for back-compat).
-    pub fn rooted_at(cmid: &ClientMessageId) -> Self {
-        Self(cmid.0.clone())
     }
 
     /// Borrow the inner string.
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-/// Distinguishes the three identity kinds in [`IdentityError`] messages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdentityKind {
-    ClientMessageId,
-    ThreadId,
-}
-
-impl std::fmt::Display for IdentityKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::ClientMessageId => "ClientMessageId",
-            Self::ThreadId => "ThreadId",
-        })
-    }
-}
-
-/// Error returned by the fallible `try_new` constructors on the identity
-/// newtypes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IdentityError {
-    Empty { kind: IdentityKind },
-}
-
-impl std::fmt::Display for IdentityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Empty { kind } => write!(f, "{kind} cannot be empty"),
-        }
-    }
-}
-
-impl std::error::Error for IdentityError {}
-
-impl std::fmt::Display for ThreadId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<String> for ThreadId {
-    fn from(s: String) -> Self {
-        Self(s)
-    }
-}
-
-impl From<&ClientMessageId> for ThreadId {
-    /// A user message roots a thread under its own [`ClientMessageId`]. This
-    /// conversion is the canonical "thread inherits from the rooting user
-    /// message" rule; it uses the same implementation as [`ThreadId::rooted_at`].
-    fn from(cmid: &ClientMessageId) -> Self {
-        Self::rooted_at(cmid)
     }
 }
 
@@ -307,17 +186,13 @@ impl Message {
         }
     }
 
-    /// Create a user message that roots its own thread.
-    ///
-    /// Convenience constructor for the canonical rule "user message's thread
-    /// equals its `client_message_id`" — saves the caller from re-stating the
-    /// invariant at every site. This is the recommended entry point for
-    /// inbound persistence paths that have a typed [`ClientMessageId`] in
-    /// hand. See Codex's PR-A review (`/tmp/codex-pra-review.log`) for the
-    /// rationale.
+    /// Create a user message that roots its own thread (`thread_id == client_message_id`).
     pub fn user_rooting_thread(content: impl Into<String>, cmid: ClientMessageId) -> Self {
-        let thread_id = ThreadId::rooted_at(&cmid);
-        Self::user_with_cmid(content, cmid).with_thread_id(thread_id)
+        Self {
+            client_message_id: Some(cmid.0.clone()),
+            thread_id: Some(cmid.0),
+            ..Self::user(content)
+        }
     }
 
     /// Create an assistant message bound to an explicit [`ThreadId`].
@@ -329,7 +204,10 @@ impl Message {
     /// user" heuristic — the structural fix that closes the #649 → #740 bug
     /// chain.
     pub fn assistant_with_thread(content: impl Into<String>, thread_id: ThreadId) -> Self {
-        Self::assistant(content).with_thread_id(thread_id)
+        Self {
+            thread_id: Some(thread_id.0),
+            ..Self::assistant(content)
+        }
     }
 
     /// Create a user message.
@@ -401,12 +279,6 @@ impl Message {
             timestamp: Utc::now(),
         }
     }
-    /// Attach a typed [`ThreadId`].
-    #[must_use]
-    pub fn with_thread_id(mut self, thread_id: ThreadId) -> Self {
-        self.thread_id = Some(thread_id.0);
-        self
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,14 +316,6 @@ pub struct ToolCall {
     /// Provider-specific metadata (e.g. Gemini thought_signature).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
-}
-
-/// Reference to an episode in episodic memory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EpisodeRef {
-    pub id: String,
-    pub summary: String,
-    pub relevance_score: f32,
 }
 
 /// Unique key identifying a conversation session (channel:chat_id).

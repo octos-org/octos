@@ -484,7 +484,6 @@ pub async fn run_attempt(
                     TaskContext {
                         working_dir: working_dir.to_path_buf(),
                         working_memory: vec![first],
-                        ..Default::default()
                     },
                 );
 

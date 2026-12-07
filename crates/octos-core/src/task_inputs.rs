@@ -167,7 +167,7 @@ pub struct InputRecord {
 }
 
 impl InputRecord {
-    pub fn is_delivered(&self) -> bool {
+    fn is_delivered(&self) -> bool {
         matches!(self.outcome, InputOutcome::Delivered { .. })
     }
 }
@@ -269,9 +269,16 @@ pub fn parse_declared_inputs(value: Option<&Value>) -> Result<Vec<DeclaredInput>
     for (index, item) in items.iter().enumerate() {
         let input = match item {
             Value::String(path) => DeclaredInput::required(path.as_str()),
-            Value::Object(_) => serde_json::from_value::<StrictInput>(item.clone())
-                .map(DeclaredInput::from)
-                .map_err(|err| format!("inputs[{index}]: {err}"))?,
+            Value::Object(_) => {
+                let strict: StrictInput = serde_json::from_value(item.clone())
+                    .map_err(|err| format!("inputs[{index}]: {err}"))?;
+                DeclaredInput {
+                    path: strict.path,
+                    kind: strict.kind,
+                    required: strict.required,
+                    sha256: strict.sha256,
+                }
+            }
             _ => {
                 return Err(format!(
                     "inputs[{index}] must be a path or an object with a path"
@@ -310,17 +317,6 @@ struct StrictInput {
     required: bool,
     #[serde(default)]
     sha256: Option<String>,
-}
-
-impl From<StrictInput> for DeclaredInput {
-    fn from(input: StrictInput) -> Self {
-        Self {
-            path: input.path,
-            kind: input.kind,
-            required: input.required,
-            sha256: input.sha256,
-        }
-    }
 }
 
 /// The JSON schema of an `inputs` tool argument. Every tool that lets a task
