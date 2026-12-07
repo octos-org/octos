@@ -3352,7 +3352,14 @@ pub(super) async fn handle_cron_delete(
             send_aux_rpc_result(ws, id, method, json!({ "deleted": true }));
         }
         Err(error) => {
-            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("cron_job", "delete"));
+            send_rest_error(
+                ws,
+                id,
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("cron_job", "delete"),
+            );
         }
     }
 }
@@ -3390,7 +3397,14 @@ pub(super) async fn handle_cron_toggle(
             // Forward the typed reason as the error detail so clients can tell
             // the gateway-owns-the-store refusal (`detail: "gateway_running"`,
             // `rest_status: 409`) from a plain miss without matching messages.
-            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("cron_job", job_id));
+            send_rest_error(
+                ws,
+                id,
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("cron_job", job_id),
+            );
         }
     }
 }
@@ -4174,7 +4188,14 @@ pub(super) async fn handle_smart_home_status_get(
     match result {
         Ok(body) => send_aux_rpc_result(ws, id, method, body),
         Err(error) => {
-            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("smart_home", ""));
+            send_rest_error(
+                ws,
+                id,
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("smart_home", ""),
+            );
         }
     }
 }
@@ -4198,7 +4219,14 @@ pub(super) async fn handle_smart_home_device_list(
     match result {
         Ok(devices) => send_aux_rpc_result(ws, id, method, json!({ "devices": devices })),
         Err(error) => {
-            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("smart_home_device", ""));
+            send_rest_error(
+                ws,
+                id,
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("smart_home_device", ""),
+            );
         }
     }
 }
@@ -4231,7 +4259,14 @@ pub(super) async fn handle_smart_home_device_command(
         Ok(_) => send_aux_rpc_result(ws, id, method, json!({})),
         Err(error) => {
             crate::api::smart_home_panel::log_smart_home_command_error(&error, method);
-            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("smart_home_device", params.device_id));
+            send_rest_error(
+                ws,
+                id,
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("smart_home_device", params.device_id),
+            );
         }
     }
 }
@@ -4256,7 +4291,14 @@ pub(super) async fn handle_smart_home_camera_stream_start(
         Ok(stream) => send_aux_rpc_result(ws, id, method, json!({ "stream": stream })),
         Err(error) => {
             crate::api::smart_home_panel::log_smart_home_command_error(&error, method);
-            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("smart_home_camera", params.device_id));
+            send_rest_error(
+                ws,
+                id,
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("smart_home_camera", params.device_id),
+            );
         }
     }
 }
@@ -4281,7 +4323,14 @@ pub(super) async fn handle_smart_home_camera_stream_stop(
         Ok(_) => send_aux_rpc_result(ws, id, method, json!({})),
         Err(error) => {
             crate::api::smart_home_panel::log_smart_home_command_error(&error, method);
-            send_rest_error(ws, id, method, error.status(), error.reason(), RestResourceContext::resource("smart_home_camera", params.device_id));
+            send_rest_error(
+                ws,
+                id,
+                method,
+                error.status(),
+                error.reason(),
+                RestResourceContext::resource("smart_home_camera", params.device_id),
+            );
         }
     }
 }
