@@ -38,17 +38,6 @@ pub fn terminal_checks() -> Vec<Check> {
     ]
 }
 
-/// Whether a `TERM` value has a loadable terminfo entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TerminfoProbe {
-    /// `infocmp` confirmed the terminfo entry loads.
-    Found,
-    /// `infocmp` ran but reported the entry is missing (non-zero exit).
-    Missing,
-    /// `infocmp` itself isn't available — we can't probe, so don't hard-fail.
-    ProberAbsent,
-}
-
 fn term_check(term: Option<&str>) -> Check {
     match term {
         Some("dumb") => Check::warn(
@@ -57,18 +46,16 @@ fn term_check(term: Option<&str>) -> Check {
             "TERM=dumb has no terminfo capabilities",
             "export TERM=xterm-256color",
         ),
-        Some(t) if !t.is_empty() => match probe_terminfo(t) {
-            TerminfoProbe::Found | TerminfoProbe::ProberAbsent => {
-                Check::pass(CAT_TERM, "TERM set", t).with_value(t)
-            }
-            TerminfoProbe::Missing => Check::warn(
-                CAT_TERM,
-                "TERM set",
-                format!("TERM=`{t}` has no terminfo entry (the TUI will report 'can't find terminfo database')"),
-                "set TERM=xterm-256color or install the terminfo package for your terminal",
-            )
-            .with_value(t),
-        },
+        Some(t) if !t.is_empty() && terminfo_missing(t) => Check::warn(
+            CAT_TERM,
+            "TERM set",
+            format!(
+                "TERM=`{t}` has no terminfo entry (the TUI will report 'can't find terminfo database')"
+            ),
+            "set TERM=xterm-256color or install the terminfo package for your terminal",
+        )
+        .with_value(t),
+        Some(t) if !t.is_empty() => Check::pass(CAT_TERM, "TERM set", t).with_value(t),
         _ => Check::warn(
             CAT_TERM,
             "TERM set",
@@ -78,19 +65,16 @@ fn term_check(term: Option<&str>) -> Check {
     }
 }
 
-/// Probe whether `term`'s terminfo entry is loadable via `infocmp`.
-fn probe_terminfo(term: &str) -> TerminfoProbe {
-    match std::process::Command::new("infocmp")
+/// True only when `infocmp` ran and confirmed `term` has no terminfo entry.
+/// When `infocmp` is absent, return `false` so we don't hard-warn.
+fn terminfo_missing(term: &str) -> bool {
+    std::process::Command::new("infocmp")
         .arg("-1")
         .arg(term)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-    {
-        Ok(status) if status.success() => TerminfoProbe::Found,
-        Ok(_) => TerminfoProbe::Missing,
-        Err(_) => TerminfoProbe::ProberAbsent,
-    }
+        .is_ok_and(|status| !status.success())
 }
 
 fn locale_check(lang: Option<&str>, lc_all: Option<&str>, lc_ctype: Option<&str>) -> Check {
@@ -153,7 +137,7 @@ pub fn data_writability_check(dir: &Path) -> Check {
 /// Check that a directory exists and is writable (or creatable). A missing dir
 /// that can be created is a `[!]` warn with a `mkdir -p` fix; a path that exists
 /// but isn't a directory is a `[✗]` failure (the `mkdir -p` hint would fail).
-pub fn writability_check(name: &'static str, dir: &Path) -> Check {
+fn writability_check(name: &'static str, dir: &Path) -> Check {
     if dir.is_dir() {
         if is_writable(dir) {
             Check::pass(CAT_CONFIG, name, "present and writable")
