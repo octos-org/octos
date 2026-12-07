@@ -22,6 +22,137 @@ static CONFIGURE_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mute
 static IN_FLIGHT_CANCELS: LazyLock<StdMutex<HashMap<PathBuf, Arc<AtomicBool>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 
+#[derive(Default)]
+struct ConfiguringGuardState {
+    sessions: HashMap<SessionKey, usize>,
+    workspaces: HashMap<PathBuf, usize>,
+}
+
+static SNAPSHOT_CONFIGURING: LazyLock<StdMutex<ConfiguringGuardState>> =
+    LazyLock::new(|| StdMutex::new(ConfiguringGuardState::default()));
+
+pub(in super::super) fn blocking_turns(runtime: &ServerRuntime, session: &SessionKey) -> bool {
+    let workspaces: Vec<PathBuf> = {
+        let guard = SNAPSHOT_CONFIGURING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.sessions.contains_key(session) {
+            return true;
+        }
+        if guard.workspaces.is_empty() {
+            return false;
+        }
+        guard.workspaces.keys().cloned().collect()
+    };
+    let entries = runtime
+        .session_workspaces
+        .entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    entries.iter().any(|((_, sid), entry)| {
+        if sid != session {
+            return false;
+        }
+        let canon =
+            dunce::canonicalize(&entry.value.root).unwrap_or_else(|_| entry.value.root.clone());
+        workspaces.iter().any(|w| w == &canon)
+    })
+}
+
+struct SnapshotConfigureGuard {
+    keys: Vec<SessionKey>,
+    workspace: PathBuf,
+}
+
+impl SnapshotConfigureGuard {
+    async fn acquire(
+        st: &AppState,
+        wire_id: &SessionKey,
+        store_id: &SessionKey,
+        canon_root: &Path,
+    ) -> Result<Self, RpcError> {
+        let runtime = st.server_runtime();
+        let active = runtime.active_turns.lock().await;
+        for (sid, turn) in active.iter() {
+            if matches!(&*turn.state.lock().await, TurnState::Terminal(_)) {
+                continue;
+            }
+            let same_session = sid == wire_id || turn.store == *store_id;
+            let same_workspace = !same_session
+                && session_workspace_root_for_profile(runtime, Some(&turn.profile_id), sid)
+                    .or_else(|| session_workspace_root_for_state(st, sid))
+                    .map(|parent| {
+                        let eff = super::session_worktree::effective_git_root(
+                            st,
+                            &turn.profile_id,
+                            &parent,
+                            sid,
+                        );
+                        dunce::canonicalize(&eff).unwrap_or(eff)
+                    })
+                    .is_some_and(|root| root == canon_root);
+            if same_session || same_workspace {
+                return Err(err(
+                    -32004,
+                    "turn_in_progress",
+                    "Wait for the current turn to finish before changing snapshots",
+                ));
+            }
+        }
+        if turn_commit::publishing(runtime, wire_id) {
+            return Err(err(
+                -32004,
+                "turn_in_progress",
+                "Wait for the current local commit to finish before changing snapshots",
+            ));
+        }
+        let mut keys = vec![wire_id.clone()];
+        if store_id != wire_id {
+            keys.push(store_id.clone());
+        }
+        {
+            let mut guard = SNAPSHOT_CONFIGURING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for k in &keys {
+                *guard.sessions.entry(k.clone()).or_insert(0) += 1;
+            }
+            *guard
+                .workspaces
+                .entry(canon_root.to_path_buf())
+                .or_insert(0) += 1;
+        }
+        Ok(Self {
+            keys,
+            workspace: canon_root.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for SnapshotConfigureGuard {
+    fn drop(&mut self) {
+        let mut guard = SNAPSHOT_CONFIGURING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for k in &self.keys {
+            if let Some(count) = guard.sessions.get_mut(k) {
+                if *count <= 1 {
+                    guard.sessions.remove(k);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        if let Some(count) = guard.workspaces.get_mut(&self.workspace) {
+            if *count <= 1 {
+                guard.workspaces.remove(&self.workspace);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 pub(in super::super) fn is_method(m: &str) -> bool {
     METHODS.contains(&m)
 }
@@ -255,16 +386,9 @@ pub(in super::super) async fn dispatch(
             };
             let lock = configure_lock(&canon_root);
             let _guard = lock.lock().await;
-            if active_turn_sessions(&st.server_runtime().active_turns)
-                .await
-                .contains(&op.wire_id)
-            {
-                return Err(err(
-                    -32004,
-                    "turn_in_progress",
-                    "Wait for the current turn to finish before changing snapshots",
-                ));
-            }
+            let storage_key = op.ledger.storage_session_id(&op.wire_id);
+            let _turn_guard =
+                SnapshotConfigureGuard::acquire(st, &op.wire_id, &storage_key, &canon_root).await?;
             let mut cfg = effective_snapshot_config(&data_dir, &canon_root, profile_cfg.as_ref());
             if let Some(limit) = p.max_bytes {
                 cfg.max_bytes = limit;

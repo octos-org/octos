@@ -1268,18 +1268,40 @@ pub(crate) fn bearer_subprotocol_token(headers: &axum::http::HeaderMap) -> Optio
 /// session ⇒ `None` ⇒ 403, which is how logout / session-delete
 /// invalidates outstanding previews "for free".
 pub(crate) async fn resolve_identity_public(state: &AppState, token: &str) -> Option<AuthIdentity> {
-    resolve_identity(state, token).await
+    resolve_identity(state, token).await.into_identity()
+}
+
+/// Outcome of resolving a bearer token (issue #3494).
+#[derive(Debug)]
+pub(crate) enum AuthResolution {
+    Valid(AuthIdentity),
+    /// A session token that existed but expired — the only distinguishable
+    /// auth failure (RFC 6750-style hint). Unknown/malformed/forged and
+    /// revoked credentials stay on the uniform generic rejection.
+    ExpiredSession,
+    Rejected,
+}
+
+impl AuthResolution {
+    fn into_identity(self) -> Option<AuthIdentity> {
+        match self {
+            AuthResolution::Valid(identity) => Some(identity),
+            AuthResolution::ExpiredSession | AuthResolution::Rejected => None,
+        }
+    }
 }
 
 /// Resolve token to an AuthIdentity.
-async fn resolve_identity(state: &AppState, token: &str) -> Option<AuthIdentity> {
+async fn resolve_identity(state: &AppState, token: &str) -> AuthResolution {
     // A host-managed server knows exactly two credentials (see
     // `host_managed`): no admin-token store, test token or user sessions.
     if let Some(host_managed) = &state.host_managed {
-        return host_managed.resolve(token);
+        return host_managed
+            .resolve(token)
+            .map_or(AuthResolution::Rejected, AuthResolution::Valid);
     }
     if token.is_empty() {
-        return None;
+        return AuthResolution::Rejected;
     }
 
     // A --shared solo listener is bound to loopback and publishes this
@@ -1291,7 +1313,7 @@ async fn resolve_identity(state: &AppState, token: &str) -> Option<AuthIdentity>
         .get()
         .is_some_and(|expected| constant_time_eq(token.as_bytes(), expected.as_bytes()))
     {
-        return Some(AuthIdentity::Admin);
+        return AuthResolution::Valid(AuthIdentity::Admin);
     }
 
     // 1. Check hashed admin-token store. When the file is present, it is
@@ -1301,14 +1323,14 @@ async fn resolve_identity(state: &AppState, token: &str) -> Option<AuthIdentity>
     match state.admin_token_store.load() {
         Ok(Some(record)) => {
             if record.verify(token) {
-                return Some(AuthIdentity::Admin);
+                return AuthResolution::Valid(AuthIdentity::Admin);
             }
         }
         Ok(None) => {
             // 1a. No rotation yet — fall back to the config/env bootstrap token.
             if let Some(expected) = &state.auth_token {
                 if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
-                    return Some(AuthIdentity::Admin);
+                    return AuthResolution::Valid(AuthIdentity::Admin);
                 }
             }
         }
@@ -1321,7 +1343,7 @@ async fn resolve_identity(state: &AppState, token: &str) -> Option<AuthIdentity>
     #[cfg(any(test, feature = "transport-test-fixtures"))]
     if let Ok(test_token) = std::env::var("OCTOS_TEST_TOKEN") {
         if !test_token.is_empty() && constant_time_eq(token.as_bytes(), test_token.as_bytes()) {
-            return Some(AuthIdentity::User {
+            return AuthResolution::Valid(AuthIdentity::User {
                 id: "e2e-test".into(),
                 account_created_at: None,
                 role: UserRole::User,
@@ -1331,16 +1353,20 @@ async fn resolve_identity(state: &AppState, token: &str) -> Option<AuthIdentity>
 
     // 2. Check user session
     if let Some(ref auth_mgr) = state.auth_manager {
-        if let Some(user) = auth_mgr.validated_session_user(token).await {
-            return Some(AuthIdentity::User {
-                id: user.id,
-                role: user.role,
-                account_created_at: Some(user.created_at),
-            });
+        match auth_mgr.validated_session_user(token).await {
+            crate::otp::SessionAuth::Valid(user) => {
+                return AuthResolution::Valid(AuthIdentity::User {
+                    id: user.id,
+                    role: user.role,
+                    account_created_at: Some(user.created_at),
+                });
+            }
+            crate::otp::SessionAuth::Expired => return AuthResolution::ExpiredSession,
+            crate::otp::SessionAuth::Unknown => {}
         }
     }
 
-    None
+    AuthResolution::Rejected
 }
 
 /// Record a user-auth rejection without logging URI query parameters or token
@@ -1374,7 +1400,7 @@ async fn user_auth_middleware(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     mut req: axum::http::Request<axum::body::Body>,
     next: Next,
-) -> Result<axum::response::Response, StatusCode> {
+) -> Result<axum::response::Response, axum::response::Response> {
     let token = extract_token_with_query(&req, query_token_allowed(&state));
     let method = req.method().clone();
     let uri = req.uri().clone();
@@ -1386,7 +1412,16 @@ async fn user_auth_middleware(
         .to_string();
 
     // 1. Try token-based auth (admin token or OTP session)
-    if let Some(identity) = resolve_identity(&state, &token).await {
+    let mut expired_session_hint = false;
+    let resolved_identity = match resolve_identity(&state, &token).await {
+        AuthResolution::Valid(identity) => Some(identity),
+        AuthResolution::ExpiredSession => {
+            expired_session_hint = true;
+            None
+        }
+        AuthResolution::Rejected => None,
+    };
+    if let Some(identity) = resolved_identity {
         // Host-managed: the external token opens the UI Protocol socket and
         // nothing else (no uploads, files, profile or task REST routes).
         if state.host_managed.is_some()
@@ -1394,7 +1429,9 @@ async fn user_auth_middleware(
             && uri.path() != host_managed::EXTERNAL_ROUTE
         {
             log_user_auth_rejection(&method, request_log_path(&req), &token);
-            return Err(StatusCode::FORBIDDEN);
+            return Err(axum::response::IntoResponse::into_response(
+                StatusCode::FORBIDDEN,
+            ));
         }
         if uri.path() == "/api/ui-protocol/ws" {
             req.extensions_mut().insert(BrowserCredential(token));
@@ -1407,7 +1444,9 @@ async fn user_auth_middleware(
     // reach loopback, so a loopback hop proves nothing here.
     if state.host_managed.is_some() {
         log_user_auth_rejection(&method, request_log_path(&req), &token);
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(axum::response::IntoResponse::into_response(
+            StatusCode::UNAUTHORIZED,
+        ));
     }
 
     // 2. Accept X-Profile-Id header for chat API routes (proxy auth).
@@ -1431,7 +1470,9 @@ async fn user_auth_middleware(
         if let Some(ref store) = state.profile_store {
             if store.get(&profile_id).ok().flatten().is_none() {
                 tracing::warn!(profile_id = %profile_id, "X-Profile-Id references non-existent profile");
-                return Err(StatusCode::UNAUTHORIZED);
+                return Err(axum::response::IntoResponse::into_response(
+                    StatusCode::UNAUTHORIZED,
+                ));
             }
         }
 
@@ -1470,7 +1511,23 @@ async fn user_auth_middleware(
     }
 
     log_user_auth_rejection(&method, request_log_path(&req), &token);
-    Err(StatusCode::UNAUTHORIZED)
+    if expired_session_hint {
+        // Issue #3494: the ONLY distinguishable 401 — a credential that
+        // existed and expired. Unknown/malformed/forged/revoked stay on
+        // the uniform bare rejection.
+        let mut response = axum::response::Response::new(axum::body::Body::empty());
+        *response.status_mut() = StatusCode::UNAUTHORIZED;
+        response.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static(
+                "Bearer error=\"invalid_token\", error_description=\"The access token expired\"",
+            ),
+        );
+        return Err(response);
+    }
+    Err(axum::response::IntoResponse::into_response(
+        StatusCode::UNAUTHORIZED,
+    ))
 }
 
 /// Auth middleware for admin-level access (admin token only, or admin role user).
@@ -1478,11 +1535,11 @@ async fn admin_auth_middleware(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     mut req: axum::http::Request<axum::body::Body>,
     next: Next,
-) -> Result<axum::response::Response, StatusCode> {
+) -> Result<axum::response::Response, axum::response::Response> {
     let token = extract_token_with_query(&req, query_token_allowed(&state));
     let method = req.method().clone();
 
-    match resolve_identity(&state, &token).await {
+    match resolve_identity(&state, &token).await.into_identity() {
         Some(
             identity @ (AuthIdentity::Admin
             | AuthIdentity::User {
@@ -1495,7 +1552,9 @@ async fn admin_auth_middleware(
         }
         _ => {
             log_admin_auth_rejection(&method, request_log_path(&req), &token);
-            Err(StatusCode::UNAUTHORIZED)
+            Err(axum::response::IntoResponse::into_response(
+                StatusCode::UNAUTHORIZED,
+            ))
         }
     }
 }

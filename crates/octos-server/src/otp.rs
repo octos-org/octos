@@ -79,6 +79,14 @@ pub struct AuthManager {
     data_dir: Option<PathBuf>,
 }
 
+/// Outcome of validating a bearer session token (issue #3494).
+#[derive(Debug)]
+pub(crate) enum SessionAuth {
+    Valid(User),
+    Expired,
+    Unknown,
+}
+
 impl AuthManager {
     pub fn new(config: Option<DashboardAuthConfig>, user_store: Arc<UserStore>) -> Self {
         let (smtp_config, session_expiry_hours, allow_self_registration, static_tokens) =
@@ -591,10 +599,12 @@ impl AuthManager {
     }
 
     /// Return the account whose identity and role were checked for this token.
-    pub(crate) async fn validated_session_user(&self, token: &str) -> Option<User> {
+    pub(crate) async fn validated_session_user(&self, token: &str) -> SessionAuth {
         let (user_id, account_created_at, issued_at) = {
             let sessions = self.sessions.read().await;
-            let session = sessions.get(token)?;
+            let Some(session) = sessions.get(token) else {
+                return SessionAuth::Unknown;
+            };
             if Utc::now() > session.expires_at {
                 drop(sessions);
                 // Eagerly remove expired session
@@ -603,7 +613,10 @@ impl AuthManager {
                 if let Some(ref path) = self.sessions_path {
                     Self::persist_sessions_blocking(&sessions, path);
                 }
-                return None;
+                // Issue #3494: the ONLY distinguishable auth failure — a
+                // credential that existed and expired. Unknown/forged and
+                // revoked tokens stay on the uniform generic path.
+                return SessionAuth::Expired;
             }
             (
                 session.user_id.clone(),
@@ -621,8 +634,9 @@ impl AuthManager {
         });
         if user.is_none() {
             self.sessions.write().await.remove(token);
+            return SessionAuth::Unknown;
         }
-        user
+        SessionAuth::Valid(user.unwrap())
     }
 
     /// Revoke EVERY session of a user (T-0923): deleting an account must

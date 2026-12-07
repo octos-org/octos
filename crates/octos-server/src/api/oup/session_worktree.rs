@@ -20,11 +20,79 @@ const METHODS: [&str; 4] = [
     "session/worktree/cleanup",
 ];
 
-/// Lock hierarchy: always acquire `SESSION_LOCKS` before `REPO_LOCKS`.
+/// Lock hierarchy: always acquire `SESSION_LOCKS` before `active_turns` or `REPO_LOCKS`.
+/// `WORKTREE_MUTATING_SESSIONS` is a leaf mutex never held across another lock or `.await`.
 static SESSION_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
 static REPO_LOCKS: LazyLock<StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>> =
     LazyLock::new(|| StdMutex::new(HashMap::new()));
+static WORKTREE_MUTATING_SESSIONS: LazyLock<StdMutex<HashMap<SessionKey, usize>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+pub(in super::super) fn blocking_turns(session: &SessionKey) -> bool {
+    WORKTREE_MUTATING_SESSIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(session)
+}
+
+struct WorktreeTurnGuard {
+    keys: Vec<SessionKey>,
+}
+
+impl WorktreeTurnGuard {
+    async fn acquire(
+        runtime: &ServerRuntime,
+        wire_id: &SessionKey,
+        store_id: &SessionKey,
+    ) -> Result<Self, RpcError> {
+        let active = runtime.active_turns.lock().await;
+        for (sid, turn) in active.iter() {
+            if (sid == wire_id || turn.store == *store_id)
+                && !matches!(&*turn.state.lock().await, TurnState::Terminal(_))
+            {
+                return Err(err(-32004, "turn_in_progress", "Wait for turn to finish"));
+            }
+        }
+        if turn_commit::publishing(runtime, wire_id) {
+            return Err(err(
+                -32004,
+                "turn_in_progress",
+                "Wait for local commit to finish",
+            ));
+        }
+        let mut keys = vec![wire_id.clone()];
+        if store_id != wire_id {
+            keys.push(store_id.clone());
+        }
+        {
+            let mut mutating = WORKTREE_MUTATING_SESSIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for k in &keys {
+                *mutating.entry(k.clone()).or_insert(0) += 1;
+            }
+        }
+        Ok(Self { keys })
+    }
+}
+
+impl Drop for WorktreeTurnGuard {
+    fn drop(&mut self) {
+        let mut mutating = WORKTREE_MUTATING_SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for k in &self.keys {
+            if let Some(count) = mutating.get_mut(k) {
+                if *count <= 1 {
+                    mutating.remove(k);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
 
 fn session_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
     let mut map = SESSION_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -152,6 +220,7 @@ pub(in super::super) async fn dispatch(
         .ok_or_else(|| err(-32003, "workspace_unavailable", "Worktree unavailable"))?;
     let rt = resolve_session_profile_runtime(st, Some(&op.profile))
         .ok_or_else(|| err(-32004, "profile_unavailable", "Profile unavailable"))?;
+    let storage_key = op.ledger.storage_session_id(&op.wire_id);
     let t = Target {
         profile: op.profile,
         data_dir: rt.data_dir.clone(),
@@ -168,13 +237,11 @@ pub(in super::super) async fn dispatch(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
-    if matches!(m, "session/worktree/handoff" | "session/worktree/cleanup")
-        && active_turn_sessions(&st.server_runtime().active_turns)
-            .await
-            .contains(&t.key)
-    {
-        return Err(err(-32004, "turn_in_progress", "Wait for turn to finish"));
-    }
+    let _turn_guard = if mutating {
+        Some(WorktreeTurnGuard::acquire(st.server_runtime(), &t.key, &storage_key).await?)
+    } else {
+        None
+    };
     let inv = matches!(m, "session/worktree/create" | "session/worktree/cleanup")
         || (m == "session/worktree/handoff" && p.cleanup);
     let (prof, key, mo) = (t.profile.clone(), t.key.clone(), req.method.clone());
@@ -330,9 +397,73 @@ fn verify_branch_ownership(
     }
 }
 
-/// Non-force session fetch: fetches objects into `FETCH_HEAD` only, verifies
-/// fast-forward ancestry when updating, and updates `refs/heads/<branch>` via
-/// atomic compare-and-swap (`git update-ref`). Never force-overwrites foreign refs.
+fn is_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_source_branch_oid(wt_path: &Path, branch: &str) -> Result<String, RpcError> {
+    let expected_ref = format!("refs/heads/{branch}");
+    let head_ref = git_text(wt_path, &["symbolic-ref", "--quiet", "HEAD"]).ok_or_else(|| {
+        ownership_conflict(
+            branch,
+            None,
+            None,
+            format!("Worktree HEAD is detached instead of branch '{branch}'"),
+        )
+    })?;
+    if head_ref != expected_ref {
+        return Err(ownership_conflict(
+            branch,
+            None,
+            None,
+            format!("Worktree switched from '{branch}' to '{head_ref}'; refusing handoff"),
+        ));
+    }
+    let ref_oid = git_text(
+        wt_path,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{expected_ref}^{{commit}}"),
+        ],
+    )
+    .filter(|s| is_hex_oid(s))
+    .ok_or_else(|| {
+        err(
+            -32004,
+            "handoff_failed",
+            "failed to resolve worktree branch commit",
+        )
+    })?;
+    let head_oid = git_text(
+        wt_path,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+    )
+    .filter(|s| is_hex_oid(s))
+    .ok_or_else(|| {
+        err(
+            -32004,
+            "handoff_failed",
+            "failed to resolve worktree HEAD commit",
+        )
+    })?;
+    if ref_oid != head_oid {
+        return Err(ownership_conflict(
+            branch,
+            Some(&head_oid),
+            Some(&ref_oid),
+            format!("Worktree branch '{branch}' changed during handoff; refusing update"),
+        ));
+    }
+    Ok(ref_oid)
+}
+
+/// Non-force session fetch: resolves and locks the expected commit OID directly
+/// in the source worktree (never reading shared parent `FETCH_HEAD`), transfers
+/// objects via `git fetch`, verifies the source branch did not move and the
+/// exact OID exists as a commit in the parent repo, checks fast-forward
+/// ancestry when updating, and updates `refs/heads/<branch>` via atomic CAS.
 fn fetch_session_branch_owned(
     parent_repo: &Path,
     wt_path: &Path,
@@ -340,6 +471,7 @@ fn fetch_session_branch_owned(
     expected_parent_oid: Option<&str>,
 ) -> Result<String, RpcError> {
     verify_branch_ownership(parent_repo, branch, expected_parent_oid)?;
+    let expected_src_oid = resolve_source_branch_oid(wt_path, branch)?;
     let src_ref = format!("refs/heads/{branch}");
     let fetch = git_cmd(parent_repo, false)
         .args(["fetch", "--no-tags", "--quiet"])
@@ -357,13 +489,32 @@ fn fetch_session_branch_owned(
             ),
         ));
     }
-    let new_oid = git_text(parent_repo, &["rev-parse", "--verify", "FETCH_HEAD"])
-        .ok_or_else(|| err(-32004, "handoff_failed", "failed to resolve fetched commit"))?;
+    let after_src_oid = resolve_source_branch_oid(wt_path, branch)?;
+    if after_src_oid != expected_src_oid {
+        return Err(ownership_conflict(
+            branch,
+            Some(&expected_src_oid),
+            Some(&after_src_oid),
+            format!("Worktree branch '{branch}' moved during fetch; refusing handoff"),
+        ));
+    }
+    let obj_ok = git_out(
+        parent_repo,
+        true,
+        &["cat-file", "-e", &format!("{expected_src_oid}^{{commit}}")],
+    )?;
+    if !obj_ok.status.success() {
+        return Err(err(
+            -32004,
+            "handoff_failed",
+            format!("Expected worktree commit {expected_src_oid} was not fetched into parent"),
+        ));
+    }
     if let Some(old_oid) = expected_parent_oid {
         let ff = git_out(
             parent_repo,
             true,
-            &["merge-base", "--is-ancestor", old_oid, &new_oid],
+            &["merge-base", "--is-ancestor", old_oid, &expected_src_oid],
         )?;
         if !ff.status.success() {
             return Err(ownership_conflict(
@@ -381,7 +532,7 @@ fn fetch_session_branch_owned(
     let upd = git_out(
         parent_repo,
         false,
-        &["update-ref", &full_ref, &new_oid, cas_old],
+        &["update-ref", &full_ref, &expected_src_oid, cas_old],
     )?;
     if !upd.status.success() {
         return Err(ownership_conflict(
@@ -394,7 +545,7 @@ fn fetch_session_branch_owned(
             ),
         ));
     }
-    Ok(new_oid)
+    Ok(expected_src_oid)
 }
 
 fn counts(wt: &Path, base: &str) -> (u32, u32, u32, u32) {
