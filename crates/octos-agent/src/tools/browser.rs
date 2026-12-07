@@ -3,6 +3,10 @@
 //! Launches headless Chrome on first use via `chromiumoxide::Browser`.
 //! Feature-gated behind `browser`.
 
+pub mod handoff;
+pub mod managed;
+pub mod view;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,22 +40,44 @@ struct BrowserSession {
 }
 
 impl BrowserSession {
-    async fn launch() -> Result<Self> {
+    async fn launch(limits: Option<&view::BrowserViewLimits>) -> Result<Self> {
         let temp_dir = tempfile::Builder::new()
             .prefix("octos-browser-")
             .tempdir()
             .wrap_err("failed to create temp dir for Chrome")?;
 
-        let mut builder = BrowserConfig::builder()
-            .user_data_dir(temp_dir.path())
-            .arg("--headless=new")
-            .arg("--disable-dev-shm-usage")
-            .arg("--disable-extensions")
-            .arg("--disable-background-networking");
-
-        // Sanitize environment: set blocked vars to empty string
+        let builder = BrowserConfig::builder().user_data_dir(temp_dir.path());
+        let mut builder = if let Some(limits) = limits {
+            builder
+                .new_headless_mode()
+                .arg(("remote-debugging-address", "127.0.0.1"))
+                .arg("disable-dev-shm-usage")
+                .arg("disable-extensions")
+                .arg("disable-background-networking")
+                .viewport(chromiumoxide::handler::viewport::Viewport {
+                    width: limits.max_frame_width,
+                    height: limits.max_frame_height,
+                    device_scale_factor: Some(1.0),
+                    ..Default::default()
+                })
+        } else {
+            builder
+                .arg("--headless=new")
+                .arg("--disable-dev-shm-usage")
+                .arg("--disable-extensions")
+                .arg("--disable-background-networking")
+        };
+        // Sanitize environment: clear injection vars and inherited secret env vars.
         for var in BLOCKED_ENV_VARS {
             builder = builder.env(*var, "");
+        }
+        for (name, _) in std::env::vars_os() {
+            if let Some(name_str) = name.to_str()
+                && (octos_runtime_support::is_secret_env_name(name_str)
+                    || octos_runtime_support::is_registered_secret_env_name(name_str))
+            {
+                builder = builder.env(name_str, "");
+            }
         }
 
         let config = builder
@@ -87,7 +113,13 @@ impl BrowserSession {
     }
 
     async fn shutdown(mut self) {
-        let _ = self.browser.close().await;
+        if tokio::time::timeout(Duration::from_secs(2), self.browser.close())
+            .await
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.browser.wait()).await;
+        }
+        let _ = self.browser.kill().await;
         self._handler.abort();
     }
 }
@@ -121,6 +153,7 @@ struct Input {
 // --- Tool ---
 
 pub struct BrowserTool {
+    managed: Option<Arc<managed::SessionBrowser>>,
     session: Arc<Mutex<Option<BrowserSession>>>,
     /// Per-action timeout. If any single `execute()` call exceeds this, it returns
     /// a timeout error and kills the browser session to avoid blocking the agent.
@@ -131,6 +164,7 @@ pub struct BrowserTool {
 impl BrowserTool {
     pub fn new() -> Self {
         Self {
+            managed: None,
             session: Arc::new(Mutex::new(None)),
             action_timeout: DEFAULT_ACTION_TIMEOUT,
             config: None,
@@ -140,10 +174,16 @@ impl BrowserTool {
     /// Create a browser tool with a custom per-action timeout.
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
+            managed: None,
             session: Arc::new(Mutex::new(None)),
             action_timeout: timeout,
             config: None,
         }
+    }
+
+    pub fn with_session_browser(mut self, browser: Arc<managed::SessionBrowser>) -> Self {
+        self.managed = Some(browser);
+        self
     }
 
     pub fn with_config(mut self, config: Arc<super::tool_config::ToolConfigStore>) -> Self {
@@ -161,9 +201,13 @@ impl BrowserTool {
                 s.shutdown().await;
             }
         }
-        *guard = Some(BrowserSession::launch().await?);
+        *guard = Some(BrowserSession::launch(None).await?);
         Ok(())
     }
+}
+
+fn failed_action(message: &str) -> ToolResult {
+    ToolResult::fail(message.to_owned())
 }
 
 impl Default for BrowserTool {
@@ -236,28 +280,22 @@ impl Tool for BrowserTool {
             "close",
         ];
         if !VALID_ACTIONS.contains(&input.action.as_str()) {
-            return Ok(ToolResult {
-                output: format!(
-                    "Unknown action: {}. Valid: {}",
-                    input.action,
-                    VALID_ACTIONS.join(", ")
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Unknown action: {}. Valid: {}",
+                input.action,
+                VALID_ACTIONS.join(", ")
+            )));
         }
 
         // Close action doesn't need a session
         if input.action == "close" {
-            let mut guard = self.session.lock().await;
-            if let Some(session) = guard.take() {
+            if let Some(browser) = &self.managed {
+                let _action = browser.action.lock().await;
+                browser.stop(None, None).await;
+            } else if let Some(session) = self.session.lock().await.take() {
                 session.shutdown().await;
             }
-            return Ok(ToolResult {
-                output: "Browser session closed".to_string(),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok("Browser session closed"));
         }
 
         // Validate navigate parameters BEFORE launching Chrome (avoid expensive startup for bad URLs)
@@ -265,37 +303,23 @@ impl Tool for BrowserTool {
             let url = match &input.url {
                 Some(u) => u,
                 None => {
-                    return Ok(ToolResult {
-                        output: "'url' parameter is required for navigate".to_string(),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail("'url' parameter is required for navigate"));
                 }
             };
             let parsed_url = match reqwest::Url::parse(url) {
                 Ok(u) => u,
                 Err(_) => {
-                    return Ok(ToolResult {
-                        output: "Invalid URL".to_string(),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail("Invalid URL"));
                 }
             };
             let scheme = parsed_url.scheme();
             if scheme != "http" && scheme != "https" {
-                return Ok(ToolResult {
-                    output: format!("Only http:// and https:// URLs are allowed, got {scheme}://"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Only http:// and https:// URLs are allowed, got {scheme}://"
+                )));
             }
             if let Some(msg) = check_ssrf(url).await {
-                return Ok(ToolResult {
-                    output: msg,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(msg));
             }
             // KNOWN RESIDUAL (tracked separately): this validates only the
             // INITIAL navigation URL. Headless Chrome then follows HTTP 30x,
@@ -308,6 +332,18 @@ impl Tool for BrowserTool {
             // real-browser validation and is out of scope for this SSRF pass.
         }
 
+        if let Some(browser) = &self.managed
+            && input.action == "navigate"
+            && !input
+                .url
+                .as_deref()
+                .is_some_and(|url| browser.config.allows(url))
+        {
+            return Ok(failed_action(
+                "Navigation is outside the configured browser origins",
+            ));
+        }
+
         // Resolve timeout from config, falling back to constructor value
         let timeout = match &self.config {
             Some(c) => {
@@ -318,6 +354,41 @@ impl Tool for BrowserTool {
         };
         // Wrap the entire session-holding section with a timeout to prevent
         // a stuck Chrome from blocking the agent indefinitely.
+        if let Some(browser) = &self.managed {
+            let _action = browser.action.lock().await;
+            let run = async {
+                let page = browser.tool_page().await?;
+                let prior = browser
+                    .rejected_navigation
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let result = Self::perform_action(&page, input).await?;
+                let committed = view::document(&page).await?;
+                if committed.address != "about:blank" && !browser.config.allows(&committed.address)
+                {
+                    page.goto("about:blank").await?;
+                    return Ok(failed_action(
+                        "Navigation left the configured browser origins",
+                    ));
+                }
+                if browser
+                    .rejected_navigation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != prior
+                {
+                    return Ok(failed_action(
+                        "Navigation left the configured browser origins",
+                    ));
+                }
+                Ok(result)
+            };
+            return match tokio::time::timeout(timeout, run).await {
+                Ok(result) => result,
+                Err(_) => {
+                    browser.stop(None, Some("crashed")).await;
+                    Ok(failed_action("Session browser action timed out"))
+                }
+            };
+        }
         let session_arc = self.session.clone();
         match tokio::time::timeout(timeout, self.execute_action(input)).await {
             Ok(result) => result,
@@ -327,15 +398,11 @@ impl Tool for BrowserTool {
                 if let Some(session) = guard.take() {
                     session.shutdown().await;
                 }
-                Ok(ToolResult {
-                    output: format!(
-                        "Browser action timed out after {}s. Session killed. \
+                Ok(ToolResult::fail(format!(
+                    "Browser action timed out after {}s. Session killed. \
                          Try a simpler approach or use web_fetch/web_search instead.",
-                        timeout.as_secs()
-                    ),
-                    success: false,
-                    ..Default::default()
-                })
+                    timeout.as_secs()
+                )))
             }
         }
     }
@@ -345,162 +412,133 @@ impl BrowserTool {
     async fn execute_action(&self, input: Input) -> Result<ToolResult> {
         let mut guard = self.session.lock().await;
         if let Err(e) = Self::ensure_session(&mut guard).await {
-            return Ok(ToolResult {
-                output: format!("Failed to launch browser: {e}"),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!("Failed to launch browser: {e}")));
         }
         let session = guard.as_mut().unwrap();
         session.touch();
 
+        Self::perform_action(&session.page, input).await
+    }
+
+    async fn perform_action(page: &Page, input: Input) -> Result<ToolResult> {
         match input.action.as_str() {
             "navigate" => {
                 // URL already validated above
                 let url = input.url.as_ref().unwrap();
-                match session.page.goto(url).await {
+                match page.goto(url).await {
                     Ok(_) => {
                         // Best-effort wait for navigation
                         let _ = tokio::time::timeout(
                             Duration::from_secs(30),
-                            session.page.wait_for_navigation(),
+                            page.wait_for_navigation(),
                         )
                         .await;
-                        Ok(ToolResult {
-                            output: format!("Navigated to {url}"),
-                            success: true,
-                            ..Default::default()
-                        })
+                        Ok(ToolResult::ok(format!("Navigated to {url}")))
                     }
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Navigation failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Err(e) => Ok(ToolResult::fail(format!("Navigation failed: {e}"))),
                 }
             }
-            "get_text" => match session.page.evaluate("document.body.innerText").await {
+            "get_text" => match page.evaluate("document.body.innerText").await {
                 Ok(result) => {
                     let mut text = result.into_value::<String>().unwrap_or_default();
                     octos_core::truncate_utf8(&mut text, MAX_OUTPUT_CHARS, "\n\n... (truncated)");
-                    Ok(ToolResult {
-                        output: text,
-                        success: true,
-                        ..Default::default()
-                    })
+                    Ok(ToolResult::ok(text))
                 }
-                Err(e) => Ok(ToolResult {
-                    output: format!("Failed to get text: {e}"),
-                    success: false,
-                    ..Default::default()
-                }),
+                Err(e) => Ok(ToolResult::fail(format!("Failed to get text: {e}"))),
             },
-            "get_html" => match session.page.content().await {
+            "get_html" => match page.content().await {
                 Ok(mut html) => {
                     octos_core::truncate_utf8(&mut html, MAX_OUTPUT_CHARS, "\n\n... (truncated)");
-                    Ok(ToolResult {
-                        output: html,
-                        success: true,
-                        ..Default::default()
-                    })
+                    Ok(ToolResult::ok(html))
                 }
-                Err(e) => Ok(ToolResult {
-                    output: format!("Failed to get HTML: {e}"),
-                    success: false,
-                    ..Default::default()
-                }),
+                Err(e) => Ok(ToolResult::fail(format!("Failed to get HTML: {e}"))),
             },
             "click" => {
                 let selector = match &input.selector {
                     Some(s) => s,
                     None => {
-                        return Ok(ToolResult {
-                            output: "'selector' parameter is required for click".to_string(),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(
+                            "'selector' parameter is required for click",
+                        ));
                     }
                 };
-                match session.page.find_element(selector).await {
+                match page.find_element(selector).await {
                     Ok(element) => match element.click().await {
-                        Ok(_) => Ok(ToolResult {
-                            output: "clicked".to_string(),
-                            success: true,
-                            ..Default::default()
-                        }),
-                        Err(e) => Ok(ToolResult {
-                            output: format!("Click failed: {e}"),
-                            success: false,
-                            ..Default::default()
-                        }),
+                        Ok(_) => Ok(ToolResult::ok("clicked")),
+                        Err(e) => Ok(ToolResult::fail(format!("Click failed: {e}"))),
                     },
-                    Err(_) => Ok(ToolResult {
-                        output: format!("ERROR: element not found for selector: {selector}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Err(_) => Ok(ToolResult::fail(format!(
+                        "ERROR: element not found for selector: {selector}"
+                    ))),
                 }
             }
             "type" => {
                 let selector = match &input.selector {
                     Some(s) => s,
                     None => {
-                        return Ok(ToolResult {
-                            output: "'selector' parameter is required for type".to_string(),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(
+                            "'selector' parameter is required for type",
+                        ));
                     }
                 };
                 let text = match &input.text {
                     Some(t) => t,
                     None => {
-                        return Ok(ToolResult {
-                            output: "'text' parameter is required for type".to_string(),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail("'text' parameter is required for type"));
                     }
                 };
-                match session.page.find_element(selector).await {
+                match page.find_element(selector).await {
                     Ok(element) => {
                         // Click to focus, then type
                         if let Err(e) = element.click().await {
-                            return Ok(ToolResult {
-                                output: format!("Focus failed: {e}"),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(format!("Focus failed: {e}")));
                         }
                         match element.type_str(text).await {
-                            Ok(_) => Ok(ToolResult {
-                                output: "typed".to_string(),
-                                success: true,
-                                ..Default::default()
-                            }),
-                            Err(e) => Ok(ToolResult {
-                                output: format!("Type failed: {e}"),
-                                success: false,
-                                ..Default::default()
-                            }),
+                            Ok(_) => Ok(ToolResult::ok("typed")),
+                            Err(e) => Ok(ToolResult::fail(format!("Type failed: {e}"))),
                         }
                     }
-                    Err(_) => Ok(ToolResult {
-                        output: format!("ERROR: element not found for selector: {selector}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Err(_) => Ok(ToolResult::fail(format!(
+                        "ERROR: element not found for selector: {selector}"
+                    ))),
                 }
             }
             "screenshot" => {
                 let params = ScreenshotParams::builder().full_page(true).build();
-                match session.page.screenshot(params).await {
+                match page.screenshot(params).await {
                     Ok(bytes) => {
-                        let tmp = tempfile::Builder::new()
-                            .prefix("octos-screenshot-")
-                            .suffix(".png")
-                            .tempfile()
-                            .wrap_err("failed to create screenshot temp file")?;
+                        let screenshot_dir = super::TOOL_CTX
+                            .try_with(|ctx| {
+                                ctx.session_scope
+                                    .as_ref()
+                                    .map(|s| s.workspace().join(".octos").join("screenshots"))
+                            })
+                            .ok()
+                            .flatten();
+                        let tmp = if let Some(dir) = screenshot_dir {
+                            tokio::fs::create_dir_all(&dir)
+                                .await
+                                .wrap_err("failed to create session screenshot directory")?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    &dir,
+                                    std::fs::Permissions::from_mode(0o700),
+                                );
+                            }
+                            tempfile::Builder::new()
+                                .prefix("octos-screenshot-")
+                                .suffix(".png")
+                                .tempfile_in(&dir)
+                                .wrap_err("failed to create session screenshot file")?
+                        } else {
+                            tempfile::Builder::new()
+                                .prefix("octos-screenshot-")
+                                .suffix(".png")
+                                .tempfile()
+                                .wrap_err("failed to create screenshot temp file")?
+                        };
                         let path = tmp.path().to_path_buf();
                         tokio::fs::write(&path, &bytes)
                             .await
@@ -508,31 +546,24 @@ impl BrowserTool {
                         tmp.keep().map_err(|e| {
                             eyre::eyre!("failed to persist screenshot: {}", e.error)
                         })?;
-                        Ok(ToolResult {
-                            output: format!("Screenshot saved to {}", path.display()),
-                            success: true,
-                            ..Default::default()
-                        })
+                        Ok(ToolResult::ok(format!(
+                            "Screenshot saved to {}",
+                            path.display()
+                        )))
                     }
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Screenshot failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Err(e) => Ok(ToolResult::fail(format!("Screenshot failed: {e}"))),
                 }
             }
             "evaluate" => {
                 let expr = match &input.expression {
                     Some(e) => e,
                     None => {
-                        return Ok(ToolResult {
-                            output: "'expression' parameter is required for evaluate".to_string(),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(
+                            "'expression' parameter is required for evaluate",
+                        ));
                     }
                 };
-                match session.page.evaluate(expr.as_str()).await {
+                match page.evaluate(expr.as_str()).await {
                     Ok(result) => {
                         let mut output = match result.value() {
                             Some(Value::String(s)) => s.clone(),
@@ -544,42 +575,27 @@ impl BrowserTool {
                             MAX_OUTPUT_CHARS,
                             "\n\n... (truncated)",
                         );
-                        Ok(ToolResult {
-                            output,
-                            success: true,
-                            ..Default::default()
-                        })
+                        Ok(ToolResult::ok(output))
                     }
-                    Err(e) => Ok(ToolResult {
-                        output: format!("JavaScript error: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Err(e) => Ok(ToolResult::fail(format!("JavaScript error: {e}"))),
                 }
             }
             "find_elements" => {
                 let selector = match &input.selector {
                     Some(s) => s,
                     None => {
-                        return Ok(ToolResult {
-                            output: "'selector' parameter is required for find_elements"
-                                .to_string(),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(
+                            "'selector' parameter is required for find_elements",
+                        ));
                     }
                 };
-                match session.page.find_elements(selector).await {
+                match page.find_elements(selector).await {
                     Ok(elements) => {
                         let count = elements.len();
                         let mut summaries = Vec::new();
                         for (i, el) in elements.iter().take(50).enumerate() {
                             let text = el.inner_text().await.ok().flatten().unwrap_or_default();
-                            let truncated = if text.len() > 200 {
-                                format!("{}...", &text[..200])
-                            } else {
-                                text
-                            };
+                            let truncated = truncate_browser_element_text(text);
                             summaries.push(format!("[{i}] {truncated}"));
                         }
                         let mut output = format!("Found {count} elements matching '{selector}':\n");
@@ -592,17 +608,9 @@ impl BrowserTool {
                             MAX_OUTPUT_CHARS,
                             "\n\n... (truncated)",
                         );
-                        Ok(ToolResult {
-                            output,
-                            success: true,
-                            ..Default::default()
-                        })
+                        Ok(ToolResult::ok(output))
                     }
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Find elements failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Err(e) => Ok(ToolResult::fail(format!("Find elements failed: {e}"))),
                 }
             }
             "get_links" => {
@@ -613,7 +621,7 @@ impl BrowserTool {
                         text: (a.innerText || '').trim().substring(0, 200)
                     })).filter(l => l.href && !l.href.startsWith('javascript:'))
                 "#;
-                match session.page.evaluate(js).await {
+                match page.evaluate(js).await {
                     Ok(result) => {
                         let mut output = match result.value() {
                             Some(Value::Array(links)) => {
@@ -642,21 +650,18 @@ impl BrowserTool {
                             MAX_OUTPUT_CHARS,
                             "\n\n... (truncated)",
                         );
-                        Ok(ToolResult {
-                            output,
-                            success: true,
-                            ..Default::default()
-                        })
+                        Ok(ToolResult::ok(output))
                     }
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Get links failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Err(e) => Ok(ToolResult::fail(format!("Get links failed: {e}"))),
                 }
             }
             // VALID_ACTIONS check above ensures we never reach here
             _ => unreachable!(),
         }
     }
+}
+
+fn truncate_browser_element_text(mut text: String) -> String {
+    octos_core::truncate_utf8(&mut text, 200, "...");
+    text
 }

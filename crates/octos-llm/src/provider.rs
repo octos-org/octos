@@ -49,25 +49,76 @@ pub trait LlmProvider: Send + Sync {
         Ok(Box::pin(futures::stream::iter(events)))
     }
 
+    /// Live `(context_window, max_output)` limits discovered from the serving
+    /// endpoint's `/models` metadata route, when available.
+    ///
+    /// Takes precedence over static `model_catalog.json` entries so vendor
+    /// capacity updates and stricter per-route caps take effect automatically.
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        (None, None)
+    }
+
+    /// Effective `(context_window, max_output)` for wire requests, preferring live
+    /// endpoint metadata learned from `/models` and falling back to the static
+    /// catalog field-by-field. Returns `None` when neither source advertises an
+    /// output limit (so optional wire limits stay omitted).
+    fn resolved_output_limits(&self) -> Option<(u32, u32)> {
+        let (probed_window, probed_output) = self.probed_model_limits();
+        let catalog = context::native_output_limits(self.provider_name(), self.model_id());
+        let output = probed_output.or_else(|| catalog.map(|(_, output)| output))?;
+        let window = probed_window
+            .or_else(|| catalog.map(|(window, _)| window))
+            .unwrap_or(0);
+        Some((window, output))
+    }
+
     /// Get the context window size in tokens for this model.
     fn context_window(&self) -> u32 {
+        if let Some(window) = self.probed_model_limits().0 {
+            return window;
+        }
         context::context_window_tokens(self.model_id())
     }
 
     /// Complete any asynchronous initialization that feeds the SYNC
-    /// accessors (notably [`Self::context_window`]). Default: no-op.
+    /// accessors (notably [`Self::context_window`] and [`Self::max_output_tokens`]).
+    /// Default: no-op.
     ///
     /// The agent loop and the prompt-context bridges await this before
-    /// their first window-dependent decision of a turn, so a provider that
-    /// learns its true window asynchronously — the local context probe —
-    /// resolves BEFORE compaction reads the window, not after the first
-    /// chat. Implementations must return immediately once resolved and be
-    /// bounded (a few seconds at most) when not. Wrappers delegate.
+    /// their first window-dependent decision of a turn, so providers that
+    /// learn their true limits asynchronously — local context probes and
+    /// `/models` metadata discovery — resolve BEFORE compaction or sizing
+    /// reads the limits, not after the first chat. Implementations must
+    /// return immediately once resolved and be bounded (a few seconds at most)
+    /// when not. Wrappers delegate.
     async fn ensure_ready(&self) {}
 
     /// Get the maximum output tokens this model supports per call.
     fn max_output_tokens(&self) -> u32 {
-        context::max_output_tokens(self.model_id())
+        self.resolved_output_limits().map_or_else(
+            || context::max_output_tokens(self.model_id()),
+            |(_, output)| output,
+        )
+    }
+
+    /// Resolve at the leaf so fallback requests use the model that actually serves them.
+    /// Leave an unknown optional wire limit to the endpoint. Explicit budgets for
+    /// short tasks remain meaningful even for an unlisted model.
+    fn request_output_tokens(
+        &self,
+        config: &ChatConfig,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Option<u32> {
+        let Some((window, native)) = self.resolved_output_limits() else {
+            return config.max_tokens;
+        };
+        let limit = config.max_tokens.unwrap_or(native).min(native);
+        Some(context::fit_output(
+            limit,
+            window,
+            self.estimate_request_tokens(messages, tools),
+        ))
     }
 
     /// Whether a user message's images are sent to the model as images.
@@ -179,6 +230,7 @@ pub enum ApiStyle {
     OpenAiResponses,
     GeminiGenerateContent,
     OpenRouterChatCompletions,
+    Oasp,
 }
 
 impl ApiStyle {
@@ -189,6 +241,7 @@ impl ApiStyle {
             Self::OpenAiResponses => "openai_responses",
             Self::GeminiGenerateContent => "gemini_generate_content",
             Self::OpenRouterChatCompletions => "openrouter_chat_completions",
+            Self::Oasp => "oasp",
         }
     }
 }
@@ -412,7 +465,7 @@ pub const DEFAULT_LLM_TIMEOUT_SECS: u64 = 300;
 /// It bounds the initial header-wait and any genuine stall, but a stream that
 /// keeps producing tokens is never capped, no matter how long the full
 /// generation runs — mirroring Pi's `timeoutMs`-as-stream-idleness model.
-pub const DEFAULT_LLM_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
+pub(crate) const DEFAULT_LLM_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Default LLM connect timeout in seconds.
 /// Reduced from 30s: if a provider can't connect in 10s, fail over sooner.
 pub const DEFAULT_LLM_CONNECT_TIMEOUT_SECS: u64 = 10;
@@ -448,7 +501,7 @@ pub fn build_http_client(timeout_secs: u64, connect_timeout_secs: u64) -> reqwes
 /// progress. The tunable, typed stream-timeout system (TTFT / inter-chunk idle
 /// / overall wall-clock cap → `StreamError::IdleTimeout`) lives in
 /// `octos-agent`'s `streaming.rs` on top of this.
-pub fn build_streaming_http_client(connect_timeout_secs: u64) -> reqwest::Client {
+pub(crate) fn build_streaming_http_client(connect_timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .read_timeout(std::time::Duration::from_secs(
             DEFAULT_LLM_STREAM_IDLE_TIMEOUT_SECS,

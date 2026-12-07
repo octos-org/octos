@@ -7,38 +7,31 @@ octos is a 39-member Rust workspace (Edition 2024, rust-version 1.85.0) providin
 For the background-task delivery model used by web chat, see [SESSION_EVENT_ARCHITECTURE.md](SESSION_EVENT_ARCHITECTURE.md).
 For the next hardening/generalization round after the runtime refactor, see [OCTOS_RUNTIME_PHASE2.md](OCTOS_RUNTIME_PHASE2.md).
 
-**Workspace members**:
-- **23 octos-* crates**:
-  - Foundation and integrations: `octos-core`, `octos-diagnostics`, `octos-research`, `octos-plugin`, `octos-sandbox`
-  - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`, `octos-swarm`
-  - Host and execution: `octos-cli`, `octos-server` (**scaffold only**), `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`, `octos-dora-mcp`
-  - Bindings: `octos-ffi`, `octos-uniffi`, `octos-pyo3`, `octos-wasm`
-- **15 app-skill workspace crates**, of which **9 are auto-bootstrapped at gateway startup** (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`):
-  - **Bundled (9)**: news, deep-search, deep-crawl, send-email, account-manager, time (binary `clock`), weather, smart-home, skill-evolve
-  - **Not bundled (6)**: `office`, `wechat-bridge`, and the `harness-starter-{audio, coding, generic, report}` templates
-- **1 platform-skill crate**: voice (auto-bootstrapped)
+**Workspace members** (the `members` list in `Cargo.toml` is the source of truth — do not copy a count into this document):
+- Foundation and integrations: `octos-core`, `octos-ui-protocol`, `octos-runtime-support`, `octos-diagnostics`, `octos-research`, `octos-plugin`, `octos-sandbox`
+- Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`
+- Host and execution: `octos-server`, `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
+- Bindings: `octos-ffi` (C ABI)
+- App-skill workspace crates (auto-bootstrapped at gateway startup are exactly the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs` — deep-search, deep-crawl, weather, office, smart-home; `pptx-runtime` is a member but not auto-bootstrapped)
+- Platform-skill crate: voice (auto-bootstrapped)
 
 Current internal dependency directions (consumer → dependency), including the two layering exceptions still being removed:
 
 ```
-octos-pyo3 / octos-uniffi → octos-ffi → octos-cli
-octos-wasm ───────────────────────────────→ octos-core
-
 octos-cli ──→ octos-agent ──→ octos-bus ──→ octos-core
     │             │   │                         ↑
     │             │   └──→ octos-llm ───────────┤
     │             └──────→ octos-memory ────────┤
     ├─→ octos-services / octos-store ───────────┤
     ├─→ octos-fleet / octos-fleet-worker        │
-    └─→ octos-workflows / octos-swarm           │
-
-octos-server: manifest and feature scaffold only; no runtime modules and no consumers
+    └─→ octos-workflows                         │
 ```
 
-`octos-agent → octos-bus` and `octos-ffi → octos-cli` are present in the current graph, not desired target-state dependencies. `octos-server` must not be described as an extracted server until real runtime modules move into it.
+`octos-agent → octos-bus` and `octos-ffi → octos-cli` are present in the current graph, not desired target-state dependencies.
 
 ---
 
+<!-- ANCHOR: arch-octos-core-a -->
 ## octos-core — Foundation Types
 
 Shared types with no internal dependencies. Only depends on serde, chrono, uuid, eyre.
@@ -140,6 +133,9 @@ pub enum AgentMessage {           // tagged: "type", snake_case
 }
 ```
 
+<!-- ANCHOR_END: arch-octos-core-a -->
+
+<!-- ANCHOR: arch-octos-core-b -->
 ### Error System
 
 ```rust
@@ -157,6 +153,8 @@ pub struct Error {
 `truncate_utf8(s: &mut String, max_len: usize, suffix: &str)` — in-place truncation at UTF-8 char boundaries. Appends suffix after truncation. Used across all tool outputs.
 
 ---
+
+<!-- ANCHOR_END: arch-octos-core-b -->
 
 ## octos-llm — LLM Provider Abstraction
 
@@ -414,13 +412,30 @@ Two implementations:
 
 ### EpisodeStore
 
-redb database at `.octos/episodes.redb` with three tables:
+SQLite database in WAL mode at `<data_dir>/episodes.db` (rusqlite). On first
+open after an upgrade, a legacy `episodes.redb` store is migrated one-shot
+into SQLite and renamed to `episodes.redb.bak`. Tables:
 
 | Table | Key | Value | Purpose |
 |---|---|---|---|
-| episodes | &str (episode_id) | &str (JSON) | Full episode records |
-| cwd_index | &str (working_dir) | &str (JSON array of IDs) | Directory-scoped lookup |
-| embeddings | &str (episode_id) | &[u8] (bincode Vec<f32>) | Vector embeddings |
+| episodes | TEXT (episode_id) | TEXT (JSON) | Full episode records |
+| cwd_index | TEXT (working_dir) | TEXT (JSON array of IDs) | Directory-scoped lookup |
+| embeddings | TEXT (episode_id) | BLOB (bincode Vec<f32>) | Vector embeddings |
+
+SQLite is opened with `journal_mode=WAL`, `synchronous=NORMAL` and a
+5-second `busy_timeout`. WAL supports **concurrent readers and writers
+across `octos serve` and `octos gateway`** (store.rs `open_inner`):
+opening always succeeds on the persistent `episodes.db` and returns a live
+`db` handle — there is **no lock-contention fallback to memory** on this
+path and no writes are dropped. (`open_or_degraded`/`is_degraded()` remain
+for API compatibility but currently always report non-degraded here.)
+
+The recall store is the real contrast: `RecallStore` keeps its single-writer
+redb database `recall.redb`, and `RecallStore::open_or_degraded` **does**
+fall back to an in-memory store when another process holds the redb lock
+(`DatabaseAlreadyOpen` — e.g. `octos gateway` beside `octos serve`). In that
+mode searches cover only what this process ingests, nothing is persisted,
+and the HNSW graph is never dumped; `is_degraded()` reports it.
 
 ```rust
 pub struct Episode {
@@ -453,10 +468,11 @@ File-based persistent memory at `{data_dir}/memory/`:
 - `MEMORY.md` — long-term memory (full overwrite)
 - `YYYY-MM-DD.md` — daily notes (append with date header)
 
-**`get_memory_context()`** builds system prompt injection:
-1. `## Long-term Memory` — full MEMORY.md
+**`get_injectable_context(max_tokens)`** assembles the memory block within a token budget:
+1. `## Long-term Memory` — MEMORY.md, truncated if needed
 2. `## Recent Activity` — 7-day rolling window of daily notes
 3. `## Today's Notes` — current day
+4. `## Memory Bank` — entity summaries
 
 ### HybridIndex — BM25 + Vector Search
 
@@ -512,7 +528,6 @@ Plus M8-era top-level modules in `crates/octos-agent/src/`:
 - `profile/` — M8.3 profile system (per-profile prompts, models, tool policies)
 - `agents/` — M8.2 agent definition manifest, agent assembly
 - `prompts/` — Layered system-prompt assembly
-- `compaction_tiered.rs` — M8.5 three-tier compaction (working / cold / archived)
 - `task_supervisor.rs` — Bounded supervisor with orphan-task reaper (#609)
 - `subagent_output.rs`, `subagent_summary.rs` — M8.7 sub-agent output router + summary generator
 - `file_state_cache.rs` — M8.4 file state cache
@@ -522,7 +537,6 @@ Plus M8-era top-level modules in `crates/octos-agent/src/`:
 - `validators.rs`, `permissions.rs`, `progress.rs`, `summarizer.rs` — Helpers
 - `workspace_contract.rs`, `workspace_git.rs`, `workspace_policy.rs` — Worktree integrity
 - `prompt_guard.rs` — Prompt-injection detection (`ThreatKind`)
-- `event_bus.rs` — In-process pub/sub for live events
 
 ### Agent Core
 
@@ -584,7 +598,7 @@ Before feeding tool results back to the LLM, `sanitize_tool_output()` (in `sanit
 
 ### Context Compaction (three-tier — M8.5)
 
-`compaction_tiered.rs` introduces three tiers of history retention:
+History retention has three tiers:
 
 1. **Working** — most recent N messages kept verbatim (don't split tool pairs)
 2. **Cold** — older messages summarized to first line (200 chars), tool args stripped
@@ -599,23 +613,16 @@ Triggered when estimated tokens exceed 80% of context window / 1.2 safety margin
 
 ### Bundled App Skills (`bundled_app_skills.rs`)
 
-`BUNDLED_APP_SKILLS` is a `&[(dir_name, binary_name, SKILL.md, manifest.json)]` slice of nine entries — the only app-skills that ship inside the `octos` binary and get auto-installed at gateway startup:
+`BUNDLED_APP_SKILLS` is a `&[(dir_name, binary_name, SKILL.md, manifest.json)]` slice of five entries — the only app-skills that ship inside the `octos` binary and get auto-installed at gateway startup:
 
 | dir | binary | purpose |
 |---|---|---|
-| `news` | `news_fetch` | News digest |
 | `deep-search` | `deep-search` | Multi-step research (plugin protocol v2) |
 | `deep-crawl` | `deep_crawl` | Site crawl + synthesis (plugin protocol v2) |
-| `send-email` | `send_email` | SMTP send |
-| `account-manager` | `account_manager` | Sub-account ops |
-| `time` | `clock` | Time/timezone |
 | `weather` | `weather` | Weather API |
 | `smart-home` | `smart_home` | List/control smart-home devices via profile bridge |
-| `skill-evolve` | `skill-evolve` | Patch-management for skill SKILL.md drift |
 
 `PLATFORM_SKILLS` adds one more entry — `voice` — bootstrapped once by `octos serve` at admin-bot startup and shared across all gateway profiles. Its ASR leg uses `ASR_API_URL` when configured or OminiX otherwise; TTS and model-management operations remain on OminiX. Voice cloning is **not** part of the platform voice skill — it is handled by the separate `mofa-fm` skill (`fm_tts`).
-
-The other workspace `app-skills/*` crates (`harness-starter-{audio,coding,generic,report}`, `wechat-bridge`) are **not** in `BUNDLED_APP_SKILLS`. They build as part of `cargo build --workspace` but are not auto-installed by the gateway; harness-starters are templates new skill authors copy, and `wechat-bridge` is a WebSocket transport helper rather than a tool-providing skill.
 
 ### Bootstrap (`bootstrap.rs`)
 
@@ -967,7 +974,7 @@ pub struct PluginToolDef {
 pub struct PluginLoader;  // stateless, all methods are associated functions
 ```
 
-**`load_into(registry, dirs)`**:
+**`load_into_with_options(registry, dirs, extra_env, options)`**:
 1. Scan each directory for subdirectories
 2. For each subdirectory, look for `manifest.json`
 3. Parse manifest, find executable (try manifest name, dir name, `main`, or any executable in dir)
@@ -1050,38 +1057,9 @@ pub enum ProgressEvent {
 }
 ```
 
-#### Implementations (3)
+#### Implementations (2)
 
 **SilentReporter** — no-op, used as default when no reporter is configured.
-
-**ConsoleReporter** — CLI output with ANSI colors and streaming support:
-
-```rust
-pub struct ConsoleReporter {
-    use_colors: bool,
-    verbose: bool,
-    stdout: Mutex<BufWriter<Stdout>>,  // buffered for streaming chunks
-}
-```
-
-| Event | Output |
-|---|---|
-| Thinking | `\r⟳ Thinking... (iteration N)` (overwrites line, yellow) |
-| Response | `◆ first 3 lines...` (cyan, clears Thinking line) |
-| ToolStarted | `\r⚙ Running tool_name...` (overwrites line, yellow) |
-| ToolCompleted | `✓ tool_name (duration)` green or `✗ tool_name` red; verbose: 5 lines of output + `...` |
-| FileModified | `📝 Modified: path` (green) |
-| TokenUsage | `Tokens: N in, N out` (verbose only, dim) |
-| TaskCompleted | `✓ Completed N iterations, Xs` or `✗ Failed after N iterations` |
-| TaskInterrupted | `⚠ Interrupted after N iterations.` (yellow) |
-| MaxIterationsReached | `⚠ Reached max iterations limit (N).` (yellow) |
-| TokenBudgetExceeded | `⚠ Token budget exceeded (used, limit).` (yellow) |
-| StreamChunk | Write to buffered stdout; flush only on `\n` (reduces syscalls) |
-| StreamDone | Flush + newline |
-| CostUpdate | `Tokens: N in / N out \| Cost: $X.XXXX` |
-| TaskStarted | `▶ Task: id` (verbose only, dim) |
-
-**Duration formatting**: >1s → `{:.1}s`, ≤1s → `{N}ms`.
 
 **EventBroadcaster** (feature: `api`, `octos-cli/src/api/events.rs:32`) — process-wide broadcaster that converts progress events to JSON and publishes them on a `tokio::sync::broadcast` channel. No SSE wire path remains in the chat transport; the JSON frames feed the harness/admin `/api/events/harness` endpoint, the swarm event publishers, and the UI Protocol v1 WS bridge:
 
@@ -1103,21 +1081,9 @@ pub struct EventBroadcaster {
 
 Subscribers receive events via `EventBroadcaster::subscribe() -> broadcast::Receiver<String>`. Send errors (no subscribers) are silently ignored.
 
-### Execution Environments (`exec_env.rs`)
-
-`ExecEnvironment` trait with `exec(cmd, args, env)`, `read_file(path)`, `write_file(path, content)`, `file_exists(path)`, `list_dir(path)`. Two implementations: `LocalEnvironment` (tokio::process::Command) and `DockerEnvironment` (docker exec). Environment variables sanitized via shared `BLOCKED_ENV_VARS`. Docker paths validated against injection characters (`\0`, `\n`, `\r`, `:`). Docker env vars forwarded via `--env` flags.
-
-### Provider Toolsets (`provider_tools.rs`)
-
-`ToolAdjustment` (prefer, demote, aliases, extras) per LLM provider. `ProviderToolsets` registry with `with_defaults()` for openai/anthropic/google. Used to optimize tool presentation per provider (e.g., OpenAI prefers shell/read_file, demotes diff_edit).
-
 ### Typed Turns (`turn.rs`)
 
 `Turn` wraps `Message` with `TurnKind` (UserInput, AssistantResponse, ToolResult, SteeringFollowUp, SystemReminder, RetrievedContext) and iteration number. `turns_to_messages()` converts back to `Vec<Message>` for LLM calls. Enables semantic analysis of conversation history.
-
-### Event Bus (`event_bus.rs`)
-
-`EventBus` with typed `EventSubscriber` for pub/sub within the agent. Decouples event producers (tool execution, LLM calls) from consumers (logging, metrics, UI updates).
 
 ### Loop Detection (`loop_detect.rs`)
 
@@ -1129,11 +1095,7 @@ Detects repetitive agent behavior (e.g., calling the same tool with same args). 
 
 ### Steering (`steering.rs`)
 
-`SteeringMessage` with `SteeringSender`/`SteeringReceiver` (mpsc channel). Allows external control of agent behavior mid-conversation (e.g., injecting guidance, changing strategy).
-
-### Prompt Layers (`prompt_layer.rs`)
-
-`PromptLayerBuilder` for composing system prompts from multiple sources (base prompt, persona, user context, memory, skills). Layers are concatenated in order with configurable separators.
+`SteerBuffer` (shared as `SharedSteerBuffer`) queues user input that arrives mid-turn; the agent loop drains it FIFO at the top of each iteration and appends the items as plain user messages. Steering is not an interrupt.
 
 ---
 
@@ -1171,17 +1133,11 @@ pub trait Channel: Send + Sync {
 | **API** | HTTP/SSE (axum) | (always) | Bearer token | seq number |
 | **Telegram** | teloxide long-poll | `telegram` | Bot token (env) | teloxide built-in |
 | **Discord** | serenity gateway | `discord` | Bot token (env) | serenity built-in |
-| **DingTalk** | custom robot send + outgoing robot webhook | `dingtalk` | Webhook URL + signing secret | msgId |
-| **Slack** | Socket Mode (tokio-tungstenite) | `slack` | Bot token + App token | message_ts |
-| **WhatsApp** | WebSocket bridge (ws://localhost:3001) | `whatsapp` | Baileys bridge | HashSet (10K cap, clear on overflow) |
 | **Matrix** | Matrix Application Service (MSC4357 finish_stream) | `matrix` | AS token + HS URL | event_id |
 | **Feishu** | WebSocket (tokio-tungstenite) | `feishu` | App ID + Secret → tenant token (TTL 6000s) | HashSet (10K cap, clear on overflow) |
 | **Email** | IMAP poll + SMTP send | `email` | Username/password, rustls TLS | IMAP UNSEEN flag |
-| **WeChat** | WeChat OA (via `wechat-bridge` skill) | `wechat` | Bridged credentials | message_id |
 | **WeCom** | WeCom/WeChat Work API (corp app) | `wecom` | Corp ID + Agent Secret | message_id |
 | **WeCom Bot** | WeCom group-bot webhook | `wecom_bot` | Webhook key | seq |
-| **QQ Bot** | QQ Open Platform bot | `qq_bot` | App ID + Token | message_id |
-| **Twilio** | Twilio SMS/MMS | `twilio` | Account SID + Auth Token | message SID |
 
 **Email specifics**: IMAP `async-imap` with rustls for inbound (poll unseen, mark \Seen). SMTP `lettre` for outbound (port 465=implicit TLS, other=STARTTLS). `mailparse` for RFC822 body extraction. Body truncated via `truncate_utf8(max_body_chars)`.
 
@@ -1201,7 +1157,6 @@ Splits oversized messages into channel-safe chunks:
 |---|---|
 | Telegram | 4000 |
 | Discord | 1900 |
-| Slack | 3900 |
 
 **Break preference**: paragraph (`\n\n`) > newline (`\n`) > sentence (`. `) > space (` `) > hard cut.
 
@@ -1246,7 +1201,7 @@ Periodic check of `HEARTBEAT.md` (default: 30 min interval). Sends content to ag
 | `status` | Show config, provider, API keys, bootstrap files |
 | `auth login/logout/status` | OAuth PKCE (OpenAI), device code, paste-token |
 | `cron list/add/remove/enable` | CLI cron job management |
-| `channels status/login` | Channel compilation status, WhatsApp bridge setup |
+| `channels status` | Channel compilation status |
 | `skills list/install/remove` | Skill management, GitHub fetch |
 | `office` | Office/workspace management |
 | `account` | Account management |
@@ -1405,24 +1360,6 @@ The unused `octos-pipeline` crate was removed in #3044; see git history.
 
 ---
 
-## octos-swarm — Swarm / PM Dispatcher
-
-Fan-out / sequence / pipeline orchestrator over MCP-backed sub-agents.
-
-```
-crates/octos-swarm/src/
-├── lib.rs
-├── dispatcher.rs   # Fan-out a contract to N sub-agents, gather artifacts
-├── ledger.rs       # Per-dispatch ledger of inputs / outputs / cost
-├── topology.rs     # Sequence vs. fan-out vs. pipeline shapes
-├── persistence.rs  # Resume support
-└── result.rs       # SwarmResult — artifacts, cost, validator verdict
-```
-
-Wired into REST under `/api/swarm/dispatch` and `/api/swarm/dispatches/*`.
-
----
-
 ## octos-sandbox — Windows AppContainer Helper
 
 Standalone helper binary (`crates/octos-sandbox/src/main.rs`) that wraps a child process inside a Windows AppContainer using the `rappct` library. The agent invokes this binary on Windows when `SandboxMode::AppContainer` is selected (or via `Auto` on Windows). The bwrap / sandbox-exec / Docker code paths still live in `octos-agent/src/sandbox/` — `octos-sandbox` is specifically the Windows complement.
@@ -1469,8 +1406,6 @@ System messages (cron, heartbeat, spawn results) flow through the same bus with 
 # octos-bus
 telegram = ["teloxide"]
 discord  = ["serenity"]
-slack    = ["tokio-tungstenite"]
-whatsapp = ["tokio-tungstenite"]
 feishu   = ["tokio-tungstenite"]
 email    = ["async-imap", "tokio-rustls", "rustls", "webpki-roots", "lettre", "mailparse"]
 
@@ -1481,18 +1416,14 @@ admin-bot = [...]                   # admin/ directory tools
 
 # octos-bus (additional)
 wecom    = [...]                    # WeCom/WeChat Work channel
-twilio   = [...]                    # Twilio SMS/MMS channel
 
 # octos-cli
 api      = ["axum", "tower-http", "futures"]
 telegram = ["octos-bus/telegram"]
 discord  = ["octos-bus/discord"]
-slack    = ["octos-bus/slack"]
-whatsapp = ["octos-bus/whatsapp"]
 feishu   = ["octos-bus/feishu"]
 email    = ["octos-bus/email"]
 wecom    = ["octos-bus/wecom"]
-twilio   = ["octos-bus/twilio"]
 ```
 
 ---
@@ -1513,11 +1444,11 @@ crates/
 │   └── lib.rs, episode.rs, store.rs, memory_store.rs, hybrid_search.rs
 ├── octos-agent/src/
 │   ├── lib.rs, behaviour.rs, bootstrap.rs, builtin_skills.rs,
-│   │  bundled_app_skills.rs, compaction.rs, compaction_tiered.rs,
-│   │  cost_ledger.rs, event_bus.rs, exec_env.rs, file_state_cache.rs,
+│   │  bundled_app_skills.rs, compaction.rs,
+│   │  cost_ledger.rs, file_state_cache.rs,
 │   │  harness_errors.rs, harness_events.rs, hooks.rs, loop_detect.rs,
 │   │  mcp.rs, mcp_server.rs, permissions.rs, policy.rs, progress.rs,
-│   │  prompt_guard.rs, prompt_layer.rs, provider_tools.rs, sanitize.rs,
+│   │  prompt_guard.rs, sanitize.rs,
 │   │  session.rs, skills.rs, steering.rs, subagent_output.rs,
 │   │  subagent_summary.rs, subprocess_env.rs, summarizer.rs,
 │   │  task_supervisor.rs, turn.rs, validators.rs,
@@ -1547,10 +1478,9 @@ crates/
 ├── octos-bus/src/
 │   ├── lib.rs, bus.rs, channel.rs, session.rs, coalesce.rs, media.rs
 │   ├── api_channel.rs, cli_channel.rs, telegram_channel.rs,
-│   │  discord_channel.rs, slack_channel.rs, whatsapp_channel.rs,
-│   │  matrix_channel.rs, feishu_channel.rs, email_channel.rs,
-│   │  wechat_channel.rs, wecom_channel.rs, wecom_bot_channel.rs,
-│   │  qq_bot_channel.rs, twilio_channel.rs, markdown_html.rs
+│   │  discord_channel.rs, matrix_channel.rs, feishu_channel.rs,
+│   │  email_channel.rs, wecom_channel.rs, wecom_bot_channel.rs,
+│   │  markdown_html.rs
 │   └── cron_service.rs, cron_types.rs, heartbeat.rs, resume_policy.rs
 ├── octos-cli/src/
 │   ├── main.rs, config.rs, config_watcher.rs, cron_tool.rs, compaction.rs
@@ -1565,17 +1495,10 @@ crates/
 │   │  protocol_v2.rs, types.rs
 ├── octos-sandbox/src/
 │   └── main.rs    (Windows AppContainer helper binary)
-├── octos-swarm/src/
-│   └── lib.rs, dispatcher.rs, ledger.rs, topology.rs,
-│       persistence.rs, result.rs
-├── app-skills/    (14 workspace crates; only 9 are auto-bootstrapped via
-│                    BUNDLED_APP_SKILLS:
-│                      news, deep-search, deep-crawl, send-email,
-│                      account-manager, time, weather, smart-home,
-│                      skill-evolve.
-│                    Workspace-only (not bundled):
-│                      harness-starter-{audio, coding, generic, report},
-│                      wechat-bridge)
+├── app-skills/    (BUNDLED_APP_SKILLS auto-bootstraps:
+│                      deep-search, deep-crawl,
+│                      weather, office, smart-home; pptx-runtime is a
+│                      workspace member but not auto-bootstrapped.)
 └── platform-skills/voice/   (batch ASR via ASR_API_URL or OminiX fallback;
                               preset-voice TTS via OminiX. Cloning lives in
                               mofa-fm / fm_tts, not here.)
@@ -1681,15 +1604,15 @@ LLM response: [web_search, read_file, send_email]
                     Next LLM call
 ```
 
-### Sub-Agent Modes (spawn / delegate / swarm)
+### Sub-Agent Modes (spawn / delegate)
 
-| Aspect | Sync `spawn` | Background `spawn` | `delegate` | Swarm dispatch |
-|--------|------|------------|------------|------|
-| Parent blocks? | Yes | No (`tokio::spawn()`) | Yes (one child) | No (fan-out) |
-| Result delivery | Same turn | New inbound message via gateway | Same turn, summarized | `/api/swarm/dispatch` poll |
-| Token accounting | Parent budget | Independent | Parent budget | Per-dispatch ledger |
-| Output handling | Inline | Inline summary + transcript file | M8.7 sub-agent output router | Aggregated artifacts |
-| Use case | Sequential delegation | Fire-and-forget | One scoped child | N parallel sub-agents |
+| Aspect | Sync `spawn` | Background `spawn` | `delegate` |
+|--------|------|------------|------------|
+| Parent blocks? | Yes | No (`tokio::spawn()`) | Yes (one child) |
+| Result delivery | Same turn | New inbound message via gateway | Same turn, summarized |
+| Token accounting | Parent budget | Independent | Parent budget |
+| Output handling | Inline | Inline summary + transcript file | M8.7 sub-agent output router |
+| Use case | Sequential delegation | Fire-and-forget | One scoped child |
 
 `spawn_only` skill tools are intercepted at the execution layer and forced into background mode regardless of caller intent (`agent/execution.rs`). Sub-agents cannot spawn further sub-agents (spawn tool is always denied in sub-agent policy via `group:delegated`).
 
@@ -1736,9 +1659,8 @@ Highlights of the current suite:
 - **M8 runtime invariants**: `e2e/tests/m8-runtime-invariants-live.spec.ts` — worktree-missing resume refusal
 - **Live recovery and deliverables**: `e2e/tests/session-recovery.spec.ts`, `e2e/tests/live-browser.spec.ts`, `e2e/tests/live-slides-site.spec.ts` — reload recovery and user-facing artifacts
 - **Plugin contract**: `crates/octos-plugin/tests/lifecycle_sandbox.rs` — protocol v2 events
-- **Swarm contract**: `crates/octos-swarm/tests/{subtask_contracts,swarm_dispatch}.rs`
 - **Integration**: CLI commands, file tools, cron jobs, session forking, plugin loading
 - **Security**: sandbox path injection, env sanitization, SSRF blocking, symlink rejection (O_NOFOLLOW), private IP detection, dedup overflow, tool argument size limits, session segment rolling and load budget, circuit breaker threshold edge cases, MCP schema validation, prompt-injection corpus (67 cases)
 - **Channel**: allowed_senders, message parsing, dedup logic, email address extraction, Matrix MSC4357 finish_stream
 
-Local CI: `./scripts/ci.sh` (mirrors GitHub Actions + focused subsystem tests). See [TESTING.md](./TESTING.md).
+CI: see [TESTING.md](./TESTING.md).

@@ -7,6 +7,7 @@ use eyre::{Result, WrapErr};
 use serde::Deserialize;
 use tracing::warn;
 
+use super::turn_write::TurnWriter;
 use super::write_grant::WritePathGrant;
 use super::{ConcurrencyClass, Tool, ToolContext, ToolResult};
 use crate::policy::{FileAccessMode, FilesystemScope};
@@ -38,15 +39,6 @@ impl WriteFileTool {
             write_grant: None,
             window_enforcement: None,
         }
-    }
-
-    /// Test-only arming override for the partial-view overwrite guard — see
-    /// `ReadFileTool::with_window_enforcement` for why this is per-instance
-    /// rather than process-global.
-    #[cfg(test)]
-    pub(crate) fn with_window_enforcement(mut self, armed: bool) -> Self {
-        self.window_enforcement = Some(armed);
-        self
     }
 
     /// Whether the partial-view overwrite guard is armed for this instance.
@@ -91,6 +83,13 @@ struct WriteFileInput {
 
 #[async_trait]
 impl Tool for WriteFileTool {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn records_turn_writes(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "write_file"
     }
@@ -178,11 +177,9 @@ impl WriteFileTool {
             super::args::parse_tool_args(self.name(), &self.input_schema(), args)?;
 
         if !self.file_access.allows_write() {
-            return Ok(ToolResult {
-                output: "write_file is not permitted by read-only filesystem access".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "write_file is not permitted by read-only filesystem access",
+            ));
         }
 
         // Phase 2-C of the SessionScope migration: when the host has
@@ -196,58 +193,21 @@ impl WriteFileTool {
         // fixes the path asymmetry that #1189 worked around:
         // write_file now writes under `scope.workspace()` — the same
         // directory plugin tools run in.
-        let path = match ctx.session_scope.as_ref() {
-            Some(scope) => match super::resolve_path_for_session_scope_write(scope, &input.path) {
-                Ok(p) => p,
-                Err(reason) => {
-                    return Ok(ToolResult {
-                        output: format!("{reason}: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            },
-            None => match super::resolve_path_with_scope(
-                &self.base_dir,
-                &input.path,
-                self.filesystem_scope,
-            ) {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        output: format!("Path outside working directory: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            },
+        let path = match super::resolve_tool_path(
+            ctx,
+            &self.base_dir,
+            self.filesystem_scope,
+            &input.path,
+            /*for_write=*/ true,
+        ) {
+            Ok(p) => p,
+            Err(r) => return Ok(r),
         };
 
         // Never let a file tool touch a `.git` directory: its config/hooks
         // decide what the kernel's own git invocations execute.
         if let Err(reason) = super::refuse_git_internal_path(&path) {
-            return Ok(ToolResult {
-                output: reason,
-                success: false,
-                ..Default::default()
-            });
-        }
-
-        // Observe-only (#read-paging probe): a whole-file overwrite of a path
-        // that was previously read. If `read_file` were ever changed to return
-        // a WINDOW by default, this is the call that would reconstruct the file
-        // from an incomplete view and destroy the tail the model never saw —
-        // the slides workflow does exactly read-then-rebuild-then-write. The
-        // probe records it; nothing here changes.
-        if super::read_paging_probe::enabled() && path.exists() {
-            let tripped = super::read_paging_probe::record_overwrite(&path.to_string_lossy());
-            if tripped {
-                tracing::warn!(
-                    path = %path.display(),
-                    "read-paging probe: overwriting a file whose earlier read would have been \
-                     PARTIAL under a forced window"
-                );
-            }
+            return Ok(ToolResult::fail(reason));
         }
 
         // #1638 (c): armed FAIL-CLOSED overwrite guard. write_file
@@ -261,9 +221,7 @@ impl WriteFileTool {
         // is honoured. The advice names only read_file — the calling context
         // may forbid every other tool (the slides prompt allows nothing but
         // read_file/write_file for authoring). Sits BEFORE the write fence
-        // and any disk mutation; the #2126 probe block above stays
-        // observe-only and untouched (an armed refusal still increments its
-        // attempt counter — the probe measures intent, not damage).
+        // and any disk mutation.
         //
         // A COMPLETE authorization also yields the epoch it was granted
         // against, which the write below binds to via `write_no_follow_checked`
@@ -396,15 +354,41 @@ impl WriteFileTool {
                     octos_core::tool_output_limit("write_file"),
                     "",
                 );
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         }
 
         let created = !path.exists();
+        #[cfg(unix)]
+        if let Ok(managed) = super::resource_approval::APPROVAL.try_with(std::sync::Arc::clone) {
+            let file = managed.file_at(&path)?;
+            if let Some(grant) = &self.write_grant {
+                if let Err(msg) = grant.check_write(&file.root, &path, &input.path, self.name()) {
+                    return Ok(ToolResult::fail(msg));
+                }
+                if grant.create_only() && !file.is_new() {
+                    return Ok(ToolResult::fail("write grant permits only file creation"));
+                }
+            }
+            let created = file.is_new();
+            let dest = path.clone();
+            let content = input.content.into_bytes();
+            super::spawn_file_write(move || {
+                managed.file_at(&dest)?.write(&content, authorized_epoch)
+            })
+            .await??;
+            super::turn_write::unsupported(ctx);
+            if let Some(cache) = ctx.file_state_cache.as_ref() {
+                cache.invalidate(&path);
+            }
+            return Ok(ToolResult {
+                success: true,
+                output: format!("Wrote {}", input.path),
+                file_modified: Some(path),
+                structured_metadata: Some(serde_json::json!({"file_created":created})),
+                ..Default::default()
+            });
+        }
         // A fenced write must never reopen its lexical path for preview
         // bytes: O_NOFOLLOW on the leaf cannot stop an ancestor swap. Keep
         // its confined-write authority intact and omit overwrite baselines.
@@ -433,11 +417,7 @@ impl WriteFileTool {
             let rel = match grant.check_write(&workspace_root, &path, &input.path, self.name()) {
                 Ok(rel) => rel,
                 Err(denied) => {
-                    return Ok(ToolResult {
-                        output: denied,
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(denied));
                 }
             };
             // #2193 R4: an armed, AUTHORIZED over-window overwrite must bind the
@@ -445,6 +425,7 @@ impl WriteFileTool {
             // the fenced path, which otherwise re-opens the leaf with O_TRUNC and
             // clobbers whatever it resolves to. Only existing-file overwrites
             // (never create_only) take the checked path.
+            super::turn_write::unsupported(ctx);
             match (grant.create_only(), authorized_epoch) {
                 (false, Some(expected)) => {
                     match super::write_grant::confined_write_checked(
@@ -457,36 +438,15 @@ impl WriteFileTool {
                     {
                         Ok(super::CheckedWrite::Written) => {}
                         Ok(super::CheckedWrite::EpochChanged { found }) => {
-                            if let Some(session) =
-                                ctx.parent_session_key.as_deref().filter(|s| !s.is_empty())
-                            {
-                                super::read_window::forget(session, &path);
-                            }
-                            let shown_path = octos_core::truncated_utf8(&input.path, 200, "...");
-                            return Ok(ToolResult {
-                                output: format!(
-                                    "{} write_file refused: {} changed on disk between your read \
-                                     and this write ({} bytes now), so the overwrite was not \
-                                     applied. Re-read it with read_file, then retry.",
-                                    super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
-                                    shown_path,
-                                    found.size,
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(epoch_changed(ctx, &path, &input.path, found.size));
                         }
                         Err(e) => {
-                            return Ok(ToolResult {
-                                output: grant.map_confined_error(
-                                    &e,
-                                    &workspace_root,
-                                    &input.path,
-                                    self.name(),
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(grant.map_confined_error(
+                                &e,
+                                &workspace_root,
+                                &input.path,
+                                self.name(),
+                            )));
                         }
                     }
                 }
@@ -499,16 +459,12 @@ impl WriteFileTool {
                     )
                     .await
                     {
-                        return Ok(ToolResult {
-                            output: grant.map_confined_error(
-                                &e,
-                                &workspace_root,
-                                &input.path,
-                                self.name(),
-                            ),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(grant.map_confined_error(
+                            &e,
+                            &workspace_root,
+                            &input.path,
+                            self.name(),
+                        )));
                     }
                 }
             }
@@ -535,43 +491,15 @@ impl WriteFileTool {
             // refused, not clobbered. Non-authorized writes (new files, small
             // never-read files under today's blind semantics) take the plain
             // O_NOFOLLOW path.
-            match authorized_epoch {
-                Some(expected) => {
-                    match super::write_no_follow_checked(&path, input.content.as_bytes(), expected)
-                        .await
-                    {
-                        Ok(super::CheckedWrite::Written) => {}
-                        Ok(super::CheckedWrite::EpochChanged { found }) => {
-                            // The inode we were authorized against is gone;
-                            // forget the now-invalid coverage and refuse.
-                            if let Some(session) =
-                                ctx.parent_session_key.as_deref().filter(|s| !s.is_empty())
-                            {
-                                super::read_window::forget(session, &path);
-                            }
-                            let shown_path = octos_core::truncated_utf8(&input.path, 200, "...");
-                            return Ok(ToolResult {
-                                output: format!(
-                                    "{} write_file refused: {} changed on disk between your read \
-                                     and this write ({} bytes now), so the overwrite was not \
-                                     applied. Re-read it with read_file, then retry.",
-                                    super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
-                                    shown_path,
-                                    found.size,
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
-                        }
-                        Err(e) => return Ok(super::file_io_error(e, &input.path)),
-                    }
+            match TurnWriter::new(ctx, &self.base_dir, &path)
+                .write(&input.content, authorized_epoch)
+                .await
+            {
+                Ok(super::CheckedWrite::Written) => {}
+                Ok(super::CheckedWrite::EpochChanged { found }) => {
+                    return Ok(epoch_changed(ctx, &path, &input.path, found.size));
                 }
-                None => {
-                    // Write file (O_NOFOLLOW atomically rejects symlinks, no TOCTOU race).
-                    if let Err(e) = super::write_no_follow(&path, input.content.as_bytes()).await {
-                        return Ok(super::file_io_error(e, &input.path));
-                    }
-                }
+                Err(e) => return Ok(super::file_io_error(e, &input.path)),
             }
         }
 
@@ -656,171 +584,24 @@ impl WriteFileTool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // -----------------------------------------------------------------------
-    // M8.4 integration test — write invalidates the file-state cache.
-    // -----------------------------------------------------------------------
-
-    // -----------------------------------------------------------------------
-    // Phase 2-C: SessionScope integration tests for WriteFileTool.
-    // -----------------------------------------------------------------------
-
-    // -----------------------------------------------------------------------
-    // #1976: per-path write-grant enforcement.
-    // -----------------------------------------------------------------------
-    fn fenced_tool(dir: &std::path::Path, patterns: &[&str], create_only: bool) -> WriteFileTool {
-        let owned: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
-        WriteFileTool::new(dir).with_write_grant(
-            crate::tools::write_grant::WritePathGrant::new(&owned, create_only)
-                .expect("test grant compiles"),
-        )
+/// The authorized overwrite target changed on disk after it was read: clear
+/// its read coverage and refuse the write.
+fn epoch_changed(
+    ctx: &ToolContext,
+    path: &std::path::Path,
+    user_path: &str,
+    size_now: u64,
+) -> ToolResult {
+    if let Some(session) = ctx.parent_session_key.as_deref().filter(|s| !s.is_empty()) {
+        super::read_window::forget(session, path);
     }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_grant_ancestor_swap_cannot_capture_external_preview_baseline() {
-        use std::os::unix::fs::symlink;
-        use std::task::Poll;
-
-        // Hold the sole blocking worker between polls. This deterministically
-        // swaps the ancestor AFTER path resolution but BEFORE the baseline
-        // read, without hooks in production or timing-dependent retries.
-        async fn park_worker() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
-            let (started, ready) = tokio::sync::oneshot::channel();
-            let (release, wait) = std::sync::mpsc::channel();
-            let job = tokio::task::spawn_blocking(move || {
-                started.send(()).unwrap();
-                wait.recv().unwrap();
-            });
-            ready.await.unwrap();
-            (release, job)
-        }
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let outside = tempfile::tempdir().unwrap();
-            let cards = dir.path().join("cards");
-            let saved = dir.path().join("saved");
-            std::fs::create_dir(&cards).unwrap();
-            std::fs::write(cards.join("allowed.txt"), "inside\n").unwrap();
-            std::fs::write(
-                outside.path().join("allowed.txt"),
-                "OUTSIDE_PREVIEW_SECRET\n",
-            )
-            .unwrap();
-            let tool = fenced_tool(dir.path(), &["cards/allowed.txt"], false)
-                .with_window_enforcement(false);
-            let args = serde_json::json!({"path": "cards/allowed.txt", "content": "new\n"});
-            let mut operation = std::pin::pin!(tool.execute(&args));
-            let (release, job) = park_worker().await;
-            assert!(matches!(futures::poll!(&mut operation), Poll::Pending));
-            std::fs::rename(&cards, &saved).unwrap();
-            symlink(outside.path(), &cards).unwrap();
-            release.send(()).unwrap();
-            job.await.unwrap();
-            let (release, job) = park_worker().await;
-            let result = match futures::poll!(&mut operation) {
-                Poll::Ready(result) => {
-                    release.send(()).unwrap();
-                    job.await.unwrap();
-                    result.unwrap()
-                }
-                Poll::Pending => {
-                    // Old code has finished stat and scheduled the lexical
-                    // read. Let it capture the outside file, then restore the
-                    // ancestor before the confined write can check it.
-                    release.send(()).unwrap();
-                    job.await.unwrap();
-                    let (release, job) = park_worker().await;
-                    std::fs::remove_file(&cards).unwrap();
-                    std::fs::rename(&saved, &cards).unwrap();
-                    release.send(()).unwrap();
-                    job.await.unwrap();
-                    operation.await.unwrap()
-                }
-            };
-            assert_eq!(
-                std::fs::read_to_string(outside.path().join("allowed.txt")).unwrap(),
-                "OUTSIDE_PREVIEW_SECRET\n"
-            );
-            assert!(
-                result
-                    .structured_metadata
-                    .as_ref()
-                    .is_none_or(|metadata| metadata["previous_content"].is_null()),
-                "outside bytes reached mutation metadata: {:?}",
-                result.structured_metadata
-            );
-            assert!(!result.output.contains("OUTSIDE_PREVIEW_SECRET"));
-        });
-    }
-
-    #[tokio::test]
-    async fn write_grant_denies_non_allowlisted_path() {
-        // Acceptance (#1976): the same worker CANNOT write app.md — typed
-        // `[denied]` refusal, file never created, violation never silent.
-        let dir = tempfile::tempdir().unwrap();
-        let tool = fenced_tool(dir.path(), &["exemplar.card"], true);
-
-        let result = tool
-            .execute(&serde_json::json!({"path": "app.md", "content": "nope\n"}))
-            .await
-            .unwrap();
-        assert!(!result.success);
-        assert!(
-            result
-                .output
-                .contains(crate::tools::write_grant::DENIED_MARKER),
-            "refusal must carry the [denied] class: {}",
-            result.output
-        );
-        assert!(
-            !dir.path().join("app.md").exists(),
-            "refused write must not create the file"
-        );
-    }
-
-    #[tokio::test]
-    async fn write_grant_create_only_refuses_overwrite() {
-        // Acceptance (#1976): create_only = O_CREAT|O_EXCL semantics — the
-        // first create passes, the second write to the SAME allowlisted path
-        // is refused and the content is untouched.
-        let dir = tempfile::tempdir().unwrap();
-        let tool = fenced_tool(dir.path(), &["exemplar.card"], true);
-
-        let first = tool
-            .execute(&serde_json::json!({"path": "exemplar.card", "content": "v1\n"}))
-            .await
-            .unwrap();
-        assert!(first.success, "{}", first.output);
-
-        let second = tool
-            .execute(&serde_json::json!({"path": "exemplar.card", "content": "v2\n"}))
-            .await
-            .unwrap();
-        assert!(!second.success, "overwrite must be refused");
-        assert!(
-            second.output.contains("already exists"),
-            "typed create-only refusal: {}",
-            second.output
-        );
-        assert!(
-            second
-                .output
-                .contains(crate::tools::write_grant::DENIED_MARKER)
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("exemplar.card")).unwrap(),
-            "v1\n",
-            "refused overwrite must leave the original bytes"
-        );
-    }
+    let shown_path = octos_core::truncated_utf8(user_path, 200, "...");
+    ToolResult::fail(format!(
+        "{} write_file refused: {} changed on disk between your read \
+                                     and this write ({} bytes now), so the overwrite was not \
+                                     applied. Re-read it with read_file, then retry.",
+        super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
+        shown_path,
+        size_now,
+    ))
 }

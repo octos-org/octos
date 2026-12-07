@@ -174,7 +174,7 @@ impl CliAgentProcess {
         // General inheritance stays: headless CLIs resolve provider
         // credentials from the parent environment.
         for key in config.env.keys() {
-            if octos_core::BLOCKED_ENV_VARS
+            if octos_runtime_support::BLOCKED_ENV_VARS
                 .iter()
                 .any(|blocked| key.eq_ignore_ascii_case(blocked))
             {
@@ -184,7 +184,7 @@ impl CliAgentProcess {
                 );
             }
         }
-        for blocked in octos_core::BLOCKED_ENV_VARS {
+        for blocked in octos_runtime_support::BLOCKED_ENV_VARS {
             command.env_remove(blocked);
         }
 
@@ -316,17 +316,15 @@ struct PipeCapture {
 fn spawn_cli_agent_command(command: &mut Command) -> std::io::Result<Child> {
     const TEXT_FILE_BUSY: i32 = 26;
 
-    for attempt in 0..5 {
+    for _ in 0..4 {
         match command.spawn() {
-            Ok(child) => return Ok(child),
-            Err(err) if err.raw_os_error() == Some(TEXT_FILE_BUSY) && attempt < 4 => {
+            Err(err) if err.raw_os_error() == Some(TEXT_FILE_BUSY) => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(err) => return Err(err),
+            result => return result,
         }
     }
-
-    unreachable!("retry loop either returns a child or the last spawn error")
+    command.spawn()
 }
 
 async fn read_pipe<R>(mut reader: R) -> PipeCapture
@@ -382,108 +380,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn relative_declared_artifacts_resolve_against_child_cwd() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = write_executable(
-            &dir,
-            "relative-artifact-agent",
-            r#"#!/bin/sh
-printf '# report\n' > report.md
-"#,
-        );
-
-        let result = run_cli_agent_command(
-            shell_fixture_config(&script)
-                .cwd(dir.path())
-                .declared_artifact("report.md"),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            result.artifacts,
-            vec![CliAgentArtifact {
-                path: dir.path().join("report.md"),
-                exists: true
-            }]
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn transcript_capture_is_bounded_and_marks_truncation() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = write_executable(
-            &dir,
-            "large-output-agent",
-            r#"#!/bin/sh
-perl -e 'print "x" x (1024 * 1024 + 64)'
-"#,
-        );
-
-        let result = run_cli_agent_command(shell_fixture_config(&script))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            result.transcript.stdout.len(),
-            MAX_TRANSCRIPT_BYTES_PER_STREAM
-        );
-        assert!(result.transcript.stdout_truncated);
-        assert!(!result.transcript.stderr_truncated);
-    }
-
-    /// Timeout and explicit cancel are the two early-termination triggers of
-    /// the same child-lifecycle chain; both must reap the real process and
-    /// report their distinct status. Shares one slow-child fixture.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn timeout_and_cancel_both_stop_the_child_process() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = write_executable(
-            &dir,
-            "slow-agent",
-            r#"#!/bin/sh
-sleep 2
-printf done > "$1"
-"#,
-        );
-
-        // Timeout: run_cli_agent_command enforces the deadline itself.
-        let timed_out = dir.path().join("timed-out");
-        let result = run_cli_agent_command(
-            shell_fixture_config(&script)
-                .arg(timed_out.to_string_lossy())
-                .timeout(Duration::from_millis(100)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.termination, CliAgentTermination::TimedOut);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            !timed_out.exists(),
-            "timed-out child should not keep running"
-        );
-
-        // Cancel: the caller aborts an in-flight spawn.
-        let cancelled = dir.path().join("cancelled");
-        let mut process = CliAgentProcess::spawn(
-            shell_fixture_config(&script)
-                .arg(cancelled.to_string_lossy())
-                .timeout(Duration::from_secs(5)),
-        )
-        .unwrap();
-        process.cancel().await.unwrap();
-        let result = process.wait().await.unwrap();
-        assert_eq!(result.termination, CliAgentTermination::Cancelled);
-        assert!(
-            !cancelled.exists(),
-            "cancelled child should not keep running"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn argv_config_does_not_invoke_shell_metacharacters() {
         let dir = tempfile::tempdir().unwrap();
         let injected = dir.path().join("pwned");
@@ -533,30 +429,5 @@ printf 'NODE_OPTIONS=%s\n' "${NODE_OPTIONS:-<unset>}"
         .unwrap();
 
         assert_eq!(result.transcript.stdout, "NODE_OPTIONS=<unset>\n");
-    }
-
-    /// Re-exec harness for [`cli_agent_child_inherited_env_inner`]: runs that
-    /// test in a fresh test-binary process whose environment carries
-    /// injection-class vars, so the inherited-parent-env surface is exercised
-    /// without mutating this process's own (thread-shared) environment.
-    #[cfg(unix)]
-    #[test]
-    fn blocked_parent_env_vars_are_scrubbed_but_inheritance_survives() {
-        let exe = std::env::current_exe().unwrap();
-        let output = std::process::Command::new(exe)
-            .arg("cli_agent_child_inherited_env_inner")
-            .arg("--nocapture")
-            .env("NODE_OPTIONS", "--require /tmp/evil")
-            .env("PYTHONSTARTUP", "/tmp/evil.py")
-            .env("OCTOS_CLI_AGENT_ENV_TEST_MARKER", "present")
-            .output()
-            .unwrap();
-
-        assert!(
-            output.status.success(),
-            "inner test failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use octos_llm::EmbeddingProvider;
-use octos_memory::{MemoryStore, RecallStore, RecordKind, SearchFilter};
+use octos_memory::{MemoryStore, RecallStore};
 use serde::Deserialize;
 
 use super::{Tool, ToolResult};
@@ -44,31 +44,9 @@ impl RecallMemoryTool {
         let Some(recall) = &self.recall else {
             return Vec::new();
         };
-        let vector = match &self.embedder {
-            Some(e) => e
-                .embed(&[query])
-                .await
-                .ok()
-                .and_then(|mut v| (!v.is_empty()).then(|| v.swap_remove(0))),
-            None => None,
-        };
-        let recall = recall.clone();
-        let q = query.to_string();
-        let hits = tokio::task::spawn_blocking(move || {
-            recall.search(
-                &q,
-                vector.as_deref(),
-                &SearchFilter {
-                    kinds: vec![RecordKind::Knowledge],
-                    limit,
-                    ..Default::default()
-                },
-            )
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+        let hits =
+            crate::memory_index::search_knowledge(recall, self.embedder.as_deref(), query, limit)
+                .await;
         hits.into_iter()
             .filter_map(|h| {
                 h.id.strip_prefix("bank:")
@@ -224,19 +202,15 @@ impl Tool for RecallMemoryTool {
                 let Some((best, _)) = matches.first().cloned() else {
                     let entities = self.store.list_entities().await.unwrap_or_default();
                     let available: Vec<_> = entities.iter().map(|(n, _)| n.as_str()).collect();
-                    return Ok(ToolResult {
-                        output: format!(
-                            "No memory-bank page matches \"{}\". Available: {}",
-                            q.trim(),
-                            if available.is_empty() {
-                                "(none)".to_string()
-                            } else {
-                                available.join(", ")
-                            }
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "No memory-bank page matches \"{}\". Available: {}",
+                        q.trim(),
+                        if available.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            available.join(", ")
+                        }
+                    )));
                 };
                 if let Some(content) = self.store.read_entity(&best).await? {
                     let mut output = format!("# {best}\n{content}");
@@ -251,20 +225,14 @@ impl Tool for RecallMemoryTool {
                         );
                         output.push('_');
                     }
-                    return Ok(ToolResult {
-                        output,
-                        success: true,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::ok(output));
                 }
                 best
             }
             _ => {
-                return Ok(ToolResult {
-                    output: "recall_memory needs `name` (or \"MEMORY\") or `query`.".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "recall_memory needs `name` (or \"MEMORY\") or `query`.",
+                ));
             }
         };
 
@@ -298,37 +266,25 @@ impl Tool for RecallMemoryTool {
             } else {
                 render_registry_page(&full, input.page.unwrap_or(0))
             };
-            return Ok(ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(output));
         }
 
         let slug = to_slug(&name);
 
         match self.store.read_entity(&slug).await? {
-            Some(content) => Ok(ToolResult {
-                output: content,
-                success: true,
-                ..Default::default()
-            }),
+            Some(content) => Ok(ToolResult::ok(content)),
             None => {
                 let entities = self.store.list_entities().await.unwrap_or_default();
                 let available: Vec<_> = entities.iter().map(|(n, _)| n.as_str()).collect();
-                Ok(ToolResult {
-                    output: format!(
-                        "Entity '{}' not found. Available: {}",
-                        slug,
-                        if available.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            available.join(", ")
-                        }
-                    ),
-                    success: false,
-                    ..Default::default()
-                })
+                Ok(ToolResult::fail(format!(
+                    "Entity '{}' not found. Available: {}",
+                    slug,
+                    if available.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        available.join(", ")
+                    }
+                )))
             }
         }
     }

@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::{AdminApiContext, Tool, ToolResult};
 
-pub struct PlatformSkillsTool {
+pub(crate) struct PlatformSkillsTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -95,16 +95,12 @@ impl Tool for PlatformSkillsTool {
 
         match input.action.as_str() {
             "status" => match self.ctx.get("/api/admin/platform-skills").await {
-                Ok(resp) => Ok(ToolResult {
-                    output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                    success: true,
-                    ..Default::default()
-                }),
-                Err(e) => Ok(ToolResult {
-                    output: format!("Failed to get platform skills status: {e}"),
-                    success: false,
-                    ..Default::default()
-                }),
+                Ok(resp) => Ok(ToolResult::ok(
+                    serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                )),
+                Err(e) => Ok(ToolResult::fail(format!(
+                    "Failed to get platform skills status: {e}"
+                ))),
             },
             "health" => {
                 let name = input
@@ -113,16 +109,10 @@ impl Tool for PlatformSkillsTool {
                     .ok_or_else(|| eyre::eyre!("'name' is required for health"))?;
                 let path = format!("/api/admin/platform-skills/{name}/health");
                 match self.ctx.get(&path).await {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Health check failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Health check failed: {e}"))),
                 }
             }
             "start" | "stop" | "restart" => {
@@ -133,33 +123,22 @@ impl Tool for PlatformSkillsTool {
                             .get("message")
                             .and_then(|v| v.as_str())
                             .unwrap_or("Done");
-                        Ok(ToolResult {
-                            output: msg.to_string(),
-                            success: true,
-                            ..Default::default()
-                        })
+                        Ok(ToolResult::ok(msg.to_string()))
                     }
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Failed to {} ominix-api: {e}", input.action),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Err(e) => Ok(ToolResult::fail(format!(
+                        "Failed to {} ominix-api: {e}",
+                        input.action
+                    ))),
                 }
             }
             "logs" => {
                 let lines = input.lines.unwrap_or(50).min(200);
                 let path = format!("/api/admin/platform-skills/ominix-api/logs?lines={lines}");
                 match self.ctx.get(&path).await {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Failed to get logs: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Failed to get logs: {e}"))),
                 }
             }
             "install" => {
@@ -169,16 +148,10 @@ impl Tool for PlatformSkillsTool {
                     .ok_or_else(|| eyre::eyre!("'name' is required for install"))?;
                 let path = format!("/api/admin/platform-skills/{name}/install");
                 match self.ctx.post(&path, None).await {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Install failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Install failed: {e}"))),
                 }
             }
             "remove" => {
@@ -188,16 +161,10 @@ impl Tool for PlatformSkillsTool {
                     .ok_or_else(|| eyre::eyre!("'name' is required for remove"))?;
                 let path = format!("/api/admin/platform-skills/{name}");
                 match self.ctx.delete(&path).await {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Remove failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Remove failed: {e}"))),
                 }
             }
             "models" => {
@@ -206,16 +173,12 @@ impl Tool for PlatformSkillsTool {
                     .get("/api/admin/platform-skills/ominix-api/models")
                     .await
                 {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Failed to get model catalog: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!(
+                        "Failed to get model catalog: {e}"
+                    ))),
                 }
             }
             "download_model" => {
@@ -232,16 +195,10 @@ impl Tool for PlatformSkillsTool {
                     )
                     .await
                 {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Download failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Download failed: {e}"))),
                 }
             }
             "remove_model" => {
@@ -258,16 +215,10 @@ impl Tool for PlatformSkillsTool {
                     )
                     .await
                 {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Remove model failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Remove model failed: {e}"))),
                 }
             }
             "available_models" => {
@@ -276,16 +227,12 @@ impl Tool for PlatformSkillsTool {
                     .get("/api/admin/platform-skills/ominix-api/models/available")
                     .await
                 {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Failed to get available models: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!(
+                        "Failed to get available models: {e}"
+                    ))),
                 }
             }
             "enable_model" => {
@@ -305,16 +252,10 @@ impl Tool for PlatformSkillsTool {
                     )
                     .await
                 {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Enable model failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Enable model failed: {e}"))),
                 }
             }
             "disable_model" => {
@@ -331,25 +272,15 @@ impl Tool for PlatformSkillsTool {
                     )
                     .await
                 {
-                    Ok(resp) => Ok(ToolResult {
-                        output: serde_json::to_string_pretty(&resp).unwrap_or_default(),
-                        success: true,
-                        ..Default::default()
-                    }),
-                    Err(e) => Ok(ToolResult {
-                        output: format!("Disable model failed: {e}"),
-                        success: false,
-                        ..Default::default()
-                    }),
+                    Ok(resp) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                    )),
+                    Err(e) => Ok(ToolResult::fail(format!("Disable model failed: {e}"))),
                 }
             }
-            other => Ok(ToolResult {
-                output: format!(
-                    "Unknown action: {other}. Use: status, health, start, stop, restart, logs, models, available_models, enable_model, disable_model, download_model, remove_model, install, remove."
-                ),
-                success: false,
-                ..Default::default()
-            }),
+            other => Ok(ToolResult::fail(format!(
+                "Unknown action: {other}. Use: status, health, start, stop, restart, logs, models, available_models, enable_model, disable_model, download_model, remove_model, install, remove."
+            ))),
         }
     }
 }

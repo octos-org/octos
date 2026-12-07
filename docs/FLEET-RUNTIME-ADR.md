@@ -1,7 +1,18 @@
 # ADR — Fleet runtime: one kernel, two worker-kinds, three topologies
 
-Status: Proposed
+Status: Proposed (final Accepted/Superseded pending owner decision)
 Date: 2026-07-27
+
+> **Current facts (2026-12, verified against `origin/main`)** — the ADR
+> text below names three would-be orchestration stacks. As of today:
+> `octos-swarm` is retired (#3738) and `octos-pipeline` no longer exists in
+> the workspace; `crates/octos-fleet` and `crates/octos-fleet-worker` are
+> **wired into a live path** via
+> `crates/octos-server/src/autonomy/agent_orchestrator/fleet_bridge.rs`
+> (task-worker instantiation with sandbox/agent factories). The
+> "one kernel, two worker-kinds" decision is recorded here pending the
+> owner's final Accepted/Superseded call; this note only corrects facts,
+> it does not ratify the ADR.
 Author: ymote
 Related: `docs/FLEET-KERNEL-FOUNDATION-SPEC.md` (the grounded design this decision drives); `peer_respond` (#1843), awaiting-input wake (#1844); supersedes the informal "peers-as-substrate" sketch.
 
@@ -59,8 +70,8 @@ Grounded in the code on `origin/main`. The kernel is **already ~80% shared**; th
 | **Worker model** | stateless external one-shot (`claude -p`/MCP, `external_unmanaged`) | stateless in-process one-shot (`Agent.run_task`) | **durable, interactive** session — parks mid-turn | **fault line** |
 | **Human-in-the-loop** | none in-band | defined but **dormant/unwired** (`ir.rs:94`) | **first-class** park + scheduler wake | **fault line** |
 | **Durable ledger** | `DispatchRecord` (redb): per-child status, attempts, idempotency fingerprint, resumable | `Checkpoint` (JSON): per-node outcome + resume | blackboard + `SupervisorStore` | **converges** (same idea ×3) |
-| **Budget** | reserve/commit on shared `CostAccountant` | reserve/commit on the **same** `CostAccountant` | per-goal token budget | **converges** (USD already shared) |
-| **Gate + validators** | shared `DispatchPolicy` + M4.3 validators | (shares `CostAccountant`) | — | **converges** (already literally shared) |
+| **Budget** | former shared reserve/commit implementation (retired by #3844) | same former implementation | per-goal token budget | **no current shared implementation** |
+| **Gate + validators** | shared `DispatchPolicy` + M4.3 validators | — | — | **converges** (validator design) |
 | **Status / retry** | 3-state + retry rounds | 4-state + per-node retries | running/done/closed/awaiting_input | **converges** |
 | **Decomposition** | static batch | mostly static DAG (one bounded fan-out) | **dynamic** spawn/close mid-flight | differs |
 
@@ -112,8 +123,8 @@ scheduler.
   ledger — the "goal drifts" fix, made structural.
 - Goal **doesn't wait on the swarm/pipeline convergence.** Goal drives the
   kernel's creation; swarm and pipeline adopt it afterward.
-- swarm + pipeline **converge cheaply** — they already share budget, gate, and
-  validators; only the ledger needs lifting.
+- swarm + pipeline **converge cheaply** — at the time of the original review they
+  already shared budget, gate, and validators; only the ledger needed lifting.
 
 **Costs & risks**
 

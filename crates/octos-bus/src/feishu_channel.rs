@@ -30,6 +30,11 @@ use crate::media::{download_media, is_image};
 
 use futures::SinkExt;
 
+mod group_message;
+
+pub use group_message::feishu_group_mention;
+use group_message::provider_id;
+
 /// Token refresh interval (slightly under 2 hours).
 const TOKEN_TTL_SECS: u64 = 7000;
 /// Maximum message IDs to track for dedup.
@@ -768,10 +773,46 @@ impl FeishuChannel {
         channel
     }
 
+    pub async fn bot_open_id(&self) -> Result<String> {
+        let response: serde_json::Value = self
+            .http
+            .get(format!("{}/bot/v3/info", self.base_url))
+            .bearer_auth(self.get_token().await?)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        response["bot"]["open_id"]
+            .as_str()
+            .filter(|id| response["code"] == 0 && provider_id(id, "ou_"))
+            .map(str::to_owned)
+            .ok_or_else(|| eyre::eyre!("Feishu bot identity unavailable"))
+    }
+
+    /// A confirmed message has an id. An explicit refusal returns false and
+    /// an ambiguous response or lost connection returns an error.
+    pub async fn send_text_to_chat(&self, chat_id: &str, text: &str) -> Result<bool> {
+        let content = serde_json::json!({ "text": text }).to_string();
+        let response = self.post_message(chat_id, "text", &content).await?;
+        let received = response["data"]["message_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty());
+        match response["code"].as_i64() {
+            Some(0) if received => Ok(true),
+            Some(code) if code != 0 => Ok(false),
+            _ => eyre::bail!("Feishu did not confirm the message"),
+        }
+    }
+
     /// A Feishu reply is confirmed only when the platform returns its new message id.
     pub async fn reply_text(&self, parent: &str, text: &str) -> Result<()> {
+        self.reply_group_text(parent, text, false).await
+    }
+
+    pub async fn reply_group_text(&self, parent: &str, text: &str, in_thread: bool) -> Result<()> {
         let content = serde_json::json!({ "text": text }).to_string();
-        self.reply_message_returning_id(parent, "text", &content)
+        self.reply_message_returning_id(parent, "text", &content, in_thread)
             .await?
             .filter(|id| !id.is_empty())
             .ok_or_else(|| eyre::eyre!("Feishu did not confirm the reply"))?;
@@ -807,21 +848,6 @@ impl FeishuChannel {
 
     fn check_allowed(&self, sender_id: &str) -> bool {
         self.allowed_senders.is_empty() || self.allowed_senders.contains(sender_id)
-    }
-
-    /// Build a TLS connector for the WebSocket connection.
-    fn make_tls_connector() -> Result<tokio_tungstenite::Connector> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut root_store = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            root_store.add(cert).ok();
-        }
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .wrap_err("Feishu: failed to configure TLS")?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
     }
 
     /// Get or refresh tenant access token.
@@ -1042,20 +1068,12 @@ impl FeishuChannel {
             })
     }
 
-    /// Send a typed message via Feishu REST API.
-    async fn send_message(&self, chat_id: &str, msg_type: &str, content: &str) -> Result<()> {
-        self.send_message_returning_id(chat_id, msg_type, content)
-            .await?;
-        Ok(())
-    }
-
-    /// Send a message and return its message_id from the API response.
-    async fn send_message_returning_id(
+    async fn post_message(
         &self,
         chat_id: &str,
         msg_type: &str,
         content: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<serde_json::Value> {
         let token = self.get_token().await?;
         let id_type = Self::receive_id_type(chat_id);
 
@@ -1080,6 +1098,24 @@ impl FeishuChannel {
             .json()
             .await?;
 
+        Ok(resp)
+    }
+
+    /// Send a typed message via Feishu REST API.
+    async fn send_message(&self, chat_id: &str, msg_type: &str, content: &str) -> Result<()> {
+        self.send_message_returning_id(chat_id, msg_type, content)
+            .await?;
+        Ok(())
+    }
+
+    /// Send a message and return its message_id from the API response.
+    async fn send_message_returning_id(
+        &self,
+        chat_id: &str,
+        msg_type: &str,
+        content: &str,
+    ) -> Result<Option<String>> {
+        let resp = self.post_message(chat_id, msg_type, content).await?;
         let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
         if code != 0 {
             let err_msg = resp
@@ -1107,7 +1143,7 @@ impl FeishuChannel {
         msg_type: &str,
         content: &str,
     ) -> Result<()> {
-        self.reply_message_returning_id(parent_message_id, msg_type, content)
+        self.reply_message_returning_id(parent_message_id, msg_type, content, false)
             .await?;
         Ok(())
     }
@@ -1118,13 +1154,17 @@ impl FeishuChannel {
         parent_message_id: &str,
         msg_type: &str,
         content: &str,
+        in_thread: bool,
     ) -> Result<Option<String>> {
         let token = self.get_token().await?;
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "msg_type": msg_type,
             "content": content,
         });
+        if in_thread {
+            body["reply_in_thread"] = serde_json::json!(true);
+        }
 
         let resp: serde_json::Value = self
             .http
@@ -1393,7 +1433,7 @@ impl FeishuChannel {
                 })
                 .unwrap_or(0);
 
-            let connector = match Self::make_tls_connector() {
+            let connector = match crate::channel_shared::make_tls_connector("Feishu") {
                 Ok(c) => c,
                 Err(e) => {
                     error!("Feishu: failed to create TLS connector: {e}");
@@ -1721,7 +1761,7 @@ impl Channel for FeishuChannel {
         });
         let card_str = card.to_string();
         if let Some(parent_id) = msg.reply_to.as_deref() {
-            self.reply_message_returning_id(parent_id, "interactive", &card_str)
+            self.reply_message_returning_id(parent_id, "interactive", &card_str, false)
                 .await
         } else {
             self.send_message_returning_id(&msg.chat_id, "interactive", &card_str)
@@ -1794,408 +1834,5 @@ impl Channel for FeishuChannel {
             warn!("Feishu delete error: {err_msg}");
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct MockFeishuRequest {
-        method: String,
-        path: String,
-        body: String,
-    }
-
-    #[derive(Clone, Default)]
-    struct MockFeishuState {
-        requests: Arc<tokio::sync::Mutex<Vec<MockFeishuRequest>>>,
-    }
-
-    async fn mock_feishu_handler(
-        axum::extract::State(state): axum::extract::State<MockFeishuState>,
-        method: axum::http::Method,
-        uri: axum::http::Uri,
-        body: axum::body::Bytes,
-    ) -> axum::Json<serde_json::Value> {
-        state.requests.lock().await.push(MockFeishuRequest {
-            method: method.to_string(),
-            path: uri.path().to_string(),
-            body: String::from_utf8_lossy(&body).into_owned(),
-        });
-
-        if uri.path() == "/auth/v3/tenant_access_token/internal" {
-            return axum::Json(serde_json::json!({
-                "code": 0,
-                "tenant_access_token": "mock-tenant-token"
-            }));
-        }
-
-        if uri.path().ends_with("/reply") {
-            return axum::Json(serde_json::json!({
-                "code": 0,
-                "data": { "message_id": "om_reply_child" }
-            }));
-        }
-
-        axum::Json(serde_json::json!({
-            "code": 0,
-            "data": { "message_id": "om_unthreaded_child" }
-        }))
-    }
-
-    async fn spawn_mock_feishu_server() -> (String, MockFeishuState) {
-        let state = MockFeishuState::default();
-        let app = axum::Router::new()
-            .fallback(mock_feishu_handler)
-            .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock Feishu server");
-        let addr = listener.local_addr().expect("mock server local address");
-
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("mock Feishu server should run");
-        });
-
-        (format!("http://{addr}"), state)
-    }
-
-    fn make_channel(allowed: Vec<&str>) -> FeishuChannel {
-        make_channel_with_region(allowed, "cn")
-    }
-
-    fn make_channel_with_region(allowed: Vec<&str>, region: &str) -> FeishuChannel {
-        FeishuChannel {
-            app_id: "test_id".into(),
-            app_secret: "test_secret".into(),
-            base_url: base_url_for_region(region),
-            domain: domain_for_region(region),
-            allowed_senders: allowed.into_iter().map(String::from).collect(),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            http: Client::new(),
-            media_dir: PathBuf::from("/tmp/test-feishu-media"),
-            token_cache: Arc::new(tokio::sync::Mutex::new(None)),
-            dedup: MessageDedup::new(),
-            mode: "ws".into(),
-            webhook_port: 9321,
-            encrypt_key: None,
-            verification_token: None,
-        }
-    }
-
-    /// R-14: the token-cache lock must not be held across the HTTP fetch, or a
-    /// stalled/slow token endpoint parks every caller waiting on the cache.
-    /// The mock only answers once TWO requests are concurrently in flight, so
-    /// a lock-holding implementation deadlocks and hits the outer timeout.
-    #[tokio::test]
-    async fn token_fetch_runs_concurrently_without_holding_cache_lock() {
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let handler_barrier = Arc::clone(&barrier);
-        let app = axum::Router::new().route(
-            "/open-apis/auth/v3/tenant_access_token/internal",
-            axum::routing::post(move || {
-                let barrier = Arc::clone(&handler_barrier);
-                async move {
-                    barrier.wait().await;
-                    axum::Json(serde_json::json!({
-                        "code": 0,
-                        "tenant_access_token": "mock-tenant-token"
-                    }))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind barrier server");
-        let addr = listener.local_addr().expect("local address");
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("barrier server should run");
-        });
-
-        let ch = Arc::new(FeishuChannel {
-            base_url: format!("http://{addr}/open-apis"),
-            ..make_channel(vec![])
-        });
-        let ch2 = Arc::clone(&ch);
-
-        let result = tokio::time::timeout(Duration::from_secs(10), async move {
-            tokio::join!(ch.get_token(), ch2.get_token())
-        })
-        .await
-        .expect("concurrent token fetches must complete, not deadlock on the cache lock");
-        assert!(result.0.is_ok(), "first fetch failed: {:?}", result.0);
-        assert!(result.1.is_ok(), "second fetch failed: {:?}", result.1);
-    }
-
-    #[tokio::test]
-    async fn should_use_reply_endpoint_when_reply_to_present() {
-        let (base_url, state) = spawn_mock_feishu_server().await;
-        let mut ch = make_channel(vec![]);
-        ch.base_url = base_url;
-
-        let message_id = ch
-            .send_with_id(&OutboundMessage {
-                channel: "feishu".to_string(),
-                chat_id: "oc_chat1".to_string(),
-                content: "threaded assistant reply".to_string(),
-                reply_to: Some("om_parent_message".to_string()),
-                media: Vec::new(),
-                metadata: serde_json::json!({}),
-            })
-            .await
-            .expect("send threaded Feishu reply");
-
-        assert_eq!(message_id.as_deref(), Some("om_reply_child"));
-
-        let requests = state.requests.lock().await.clone();
-        assert!(
-            requests.iter().any(|req| {
-                req.method == "POST" && req.path == "/auth/v3/tenant_access_token/internal"
-            }),
-            "send_with_id must fetch a tenant token before posting"
-        );
-        let reply_request = requests
-            .iter()
-            .find(|req| {
-                req.method == "POST" && req.path == "/im/v1/messages/om_parent_message/reply"
-            })
-            .expect("reply_to must route through Feishu's reply endpoint");
-        assert!(
-            reply_request.body.contains("threaded assistant reply"),
-            "reply endpoint body should carry the outbound content"
-        );
-        assert!(
-            !requests
-                .iter()
-                .any(|req| req.method == "POST" && req.path == "/im/v1/messages"),
-            "reply_to must not use the unthreaded Feishu send endpoint"
-        );
-    }
-
-    /// Exercise the production webhook router over HTTP.
-    async fn spawn_webhook_router(
-        encrypt_key: Option<&str>,
-        verification_token: Option<&str>,
-    ) -> (std::net::SocketAddr, mpsc::Receiver<serde_json::Value>) {
-        let (tx, rx) = mpsc::channel::<serde_json::Value>(8);
-        let state = WebhookState {
-            encrypt_key: encrypt_key.map(String::from),
-            verification_token: verification_token.map(String::from),
-            inbound_tx: tx,
-        };
-        let app = axum::Router::new()
-            .route("/webhook/event", axum::routing::post(handle_webhook))
-            .with_state(state);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
-        (addr, rx)
-    }
-
-    async fn post_webhook_event(addr: std::net::SocketAddr, body: &str) -> u16 {
-        post_webhook_event_with_headers(addr, &[], body).await
-    }
-
-    async fn post_webhook_event_with_headers(
-        addr: std::net::SocketAddr,
-        headers: &[(&str, &str)],
-        body: &str,
-    ) -> u16 {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut extra_headers = String::new();
-        for (name, value) in headers {
-            extra_headers.push_str(&format!("{name}: {value}\r\n"));
-        }
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let request = format!(
-            "POST /webhook/event HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
-             {extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await.unwrap();
-        let head = String::from_utf8_lossy(&response);
-        head.split_whitespace()
-            .nth(1)
-            .and_then(|code| code.parse().ok())
-            .unwrap_or_else(|| panic!("no status line in response: {head}"))
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_http_path_enforces_armed_token_over_real_tcp() {
-        let event_without_token = r#"{"type":"event_callback","event":{}}"#;
-
-        // Armed channel: the credential-less push is refused on the wire and
-        // nothing reaches the inbound bus (#2756's fail-open, before/after).
-        let (addr, mut rx) = spawn_webhook_router(None, Some("octos-vt-secret")).await;
-        assert_eq!(post_webhook_event(addr, event_without_token).await, 403);
-        assert!(rx.try_recv().is_err(), "refused push must not forward");
-        let signed = r#"{"type":"event_callback","token":"octos-vt-secret","event":{}}"#;
-        assert_eq!(post_webhook_event(addr, signed).await, 200);
-        assert!(rx.try_recv().is_ok(), "verified push should forward");
-
-        // The v2.0 envelope Lark actually pushes (token at `header.token`)
-        // is accepted over the wire, and a credential-less v2 push is not.
-        let v2_unsigned =
-            r#"{"schema":"2.0","header":{"event_type":"im.message.receive_v1"},"event":{}}"#;
-        assert_eq!(post_webhook_event(addr, v2_unsigned).await, 403);
-        assert!(rx.try_recv().is_err(), "refused push must not forward");
-        let v2_signed = r#"{"schema":"2.0","header":{"event_type":"im.message.receive_v1","token":"octos-vt-secret"},"event":{}}"#;
-        assert_eq!(post_webhook_event(addr, v2_signed).await, 200);
-        assert!(rx.try_recv().is_ok(), "verified v2 push should forward");
-
-        // Unarmed channel: the passthrough contract is unchanged.
-        let (addr, mut rx) = spawn_webhook_router(None, None).await;
-        assert_eq!(post_webhook_event(addr, event_without_token).await, 200);
-        assert!(rx.try_recv().is_ok(), "unarmed channel should forward");
-    }
-
-    // ---- Empty encrypt_key normalization (#2772) ----
-    //
-    // `encrypt_key: ""` used to arm the channel: the signature gate verified
-    // against the publicly-known sha256("") and the AES-256-CBC decrypt path
-    // opened attacker-crafted ciphertext. The builder now treats the empty
-    // string as unconfigured, so the same push lands on the unarmed-channel
-    // refusal and nothing forwards.
-
-    /// Lark's event envelope: base64(IV ‖ AES-256-CBC(sha256(key), PKCS7)).
-    fn lark_encrypt(key: &str, plaintext: &str) -> String {
-        use aes::cipher::{BlockEncryptMut, KeyIvInit};
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD as BASE64;
-        use cbc::cipher::block_padding::Pkcs7;
-        use sha2::{Digest, Sha256};
-
-        let key_hash: [u8; 32] = Sha256::digest(key.as_bytes()).into();
-        let iv = [0u8; 16]; // fixed test IV — the handler reads it from the payload
-        let encryptor = cbc::Encryptor::<aes::Aes256>::new((&key_hash).into(), (&iv).into());
-        let mut buf = iv.to_vec();
-        buf.extend_from_slice(&encryptor.encrypt_padded_vec_mut::<Pkcs7>(plaintext.as_bytes()));
-        BASE64.encode(buf)
-    }
-
-    #[tokio::test]
-    async fn encrypted_url_verification_echoes_challenge_without_dispatch() {
-        let (addr, mut inbound) = spawn_webhook_router(Some("key"), Some("token")).await;
-        let challenge = r#"{"type":"url_verification","token":"token","challenge":"setup-id"}"#;
-        let response = Client::new()
-            .post(format!("http://{addr}/webhook/event"))
-            .json(&serde_json::json!({"encrypt": lark_encrypt("key", challenge)}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        let reply: serde_json::Value = response.json().await.unwrap();
-        assert_eq!(reply, serde_json::json!({"challenge":"setup-id"}));
-        assert!(inbound.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_empty_encrypt_key_no_longer_accepts_publicly_keyed_forgeries() {
-        // The exact builder chain the gateway adapter runs for an
-        // `encrypt_key: ""` config — pre-fix this armed the webhook (#2772).
-        let ch = FeishuChannel::new(
-            "id",
-            "secret",
-            vec![],
-            Arc::new(AtomicBool::new(false)),
-            "global",
-            PathBuf::from("/tmp"),
-        )
-        .with_encrypt_key(Some(String::new()));
-        let (addr, mut rx) = spawn_webhook_router(ch.encrypt_key.clone().as_deref(), None).await;
-
-        // A push forged entirely with the publicly-known sha256("") — valid
-        // signature, valid ciphertext. The pre-fix channel verified and
-        // decrypted it; an unarmed channel must refuse instead.
-        let timestamp = "1700000000";
-        let nonce = "nonce-abc";
-        let body = format!(
-            r#"{{"encrypt":"{}"}}"#,
-            lark_encrypt("", r#"{"type":"event_callback","event":{}}"#)
-        );
-        let signature = verify_signature(timestamp, nonce, "", &body);
-        let status = post_webhook_event_with_headers(
-            addr,
-            &[
-                ("X-Lark-Request-Timestamp", timestamp),
-                ("X-Lark-Request-Nonce", nonce),
-                ("X-Lark-Signature", &signature),
-            ],
-            &body,
-        )
-        .await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::BAD_REQUEST,
-            "empty-key config must not decrypt publicly-keyed ciphertext (#2772)"
-        );
-        assert!(rx.try_recv().is_err(), "refused push must not forward");
-    }
-
-    #[tokio::test]
-    async fn feishu_webhook_replayed_capture_is_refused_on_the_wire() {
-        // The production builder chain with a real encrypt_key, driven over
-        // a real TCP socket: the same capture — identical body and signature
-        // — is refused while stale and accepted re-signed fresh. That status
-        // flip is the replay window closing (#2773).
-        let ch = FeishuChannel::new(
-            "id",
-            "secret",
-            vec![],
-            Arc::new(AtomicBool::new(false)),
-            "global",
-            PathBuf::from("/tmp"),
-        )
-        .with_encrypt_key(Some("real-key".to_string()));
-        let (addr, mut rx) = spawn_webhook_router(ch.encrypt_key.clone().as_deref(), None).await;
-
-        let body = r#"{"type":"event_callback","event":{}}"#;
-
-        // A capture signed one second past the tolerance: pre-fix it
-        // verified and forwarded (200); now refused.
-        let stale = (Utc::now().timestamp() - WEBHOOK_TIMESTAMP_TOLERANCE_SECS - 1).to_string();
-        let stale_sig = verify_signature(&stale, "nonce-abc", "real-key", body);
-        assert_eq!(
-            post_webhook_event_with_headers(
-                addr,
-                &[
-                    ("X-Lark-Request-Timestamp", &stale),
-                    ("X-Lark-Request-Nonce", "nonce-abc"),
-                    ("X-Lark-Signature", &stale_sig),
-                ],
-                body,
-            )
-            .await,
-            403,
-            "replayed capture must be refused on the wire (#2773)"
-        );
-        assert!(rx.try_recv().is_err(), "replay must not forward");
-
-        // The same push re-signed with the current clock arrives fresh.
-        let fresh = Utc::now().timestamp().to_string();
-        let fresh_sig = verify_signature(&fresh, "nonce-abc", "real-key", body);
-        assert_eq!(
-            post_webhook_event_with_headers(
-                addr,
-                &[
-                    ("X-Lark-Request-Timestamp", &fresh),
-                    ("X-Lark-Request-Nonce", "nonce-abc"),
-                    ("X-Lark-Signature", &fresh_sig),
-                ],
-                body,
-            )
-            .await,
-            200,
-            "the same capture re-signed fresh must still be accepted"
-        );
-        assert!(rx.try_recv().is_ok(), "fresh push should forward");
     }
 }

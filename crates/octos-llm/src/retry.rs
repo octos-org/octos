@@ -1,6 +1,7 @@
 //! Retry wrapper for LLM providers with exponential backoff.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -279,16 +280,47 @@ impl RetryProvider {
     }
 
     fn calculate_delay(&self, attempt: u32) -> Duration {
-        let delay = self.config.initial_delay.as_secs_f64()
+        let base_secs = self.config.initial_delay.as_secs_f64()
             * self.config.backoff_multiplier.powi(attempt as i32);
-        let delay = Duration::from_secs_f64(delay);
+        let jittered_secs = base_secs * Self::jitter_factor(attempt);
+        let delay = Duration::try_from_secs_f64(jittered_secs).unwrap_or(self.config.max_delay);
         std::cmp::min(delay, self.config.max_delay)
     }
 
+    /// Bounded multiplicative jitter in `[0.75, 1.0)` to prevent synchronized
+    /// retry storms while never exceeding `max_delay`.
+    fn jitter_factor(attempt: u32) -> f64 {
+        static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let step = JITTER_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        let mut x = step ^ nanos ^ ((attempt as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        let unit = ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        0.75 + 0.25 * unit
+    }
+
     /// Extract a longer delay for rate-limit (429 TPM) errors.
-    /// OpenAI errors include "Please try again in 29.159s" — parse that.
-    /// Falls back to 30s if unparseable. Always clamped to `max_delay`.
+    /// Prefers structured `LlmErrorKind::RateLimited { retry_after_secs }`,
+    /// then falls back to OpenAI's "Please try again in 29.159s" hint, then 30s.
+    /// Always clamped to `max_delay`.
     fn rate_limit_delay(&self, error: &eyre::Report) -> Option<Duration> {
+        for cause in error.chain() {
+            if let Some(llm) = cause.downcast_ref::<LlmError>() {
+                if let LlmErrorKind::RateLimited {
+                    retry_after_secs: Some(secs),
+                } = llm.kind
+                {
+                    return Some(Duration::from_secs(secs).min(self.config.max_delay));
+                }
+            }
+        }
         let msg = error.to_string();
         // Only apply to rate-limit / TPM errors
         let msg_lower = msg.to_lowercase();
@@ -338,6 +370,63 @@ impl RetryProvider {
         // Fallback: wait 30s for TPM to reset (still clamped to max_delay).
         Some(Duration::from_secs(30).min(self.config.max_delay))
     }
+    /// Shared retry driver for the unary and streaming entry points.
+    ///
+    /// Both callers run the identical control flow — attempt, fail-fast
+    /// gate, exhausted marker, retryable classification, delay selection,
+    /// backoff log fields, sleep, and `finish_attempt` — and differ only in
+    /// the invoked future and the log wording (`success_what` /
+    /// `retryable_what`). The `loop` always returns: a successful attempt
+    /// returns `Ok`, and the final or non-retryable failure returns `Err`
+    /// via `finish_attempt`, so there is no fall-through tail (this
+    /// replaces the old per-entry `for` loops plus their structurally
+    /// unreachable `bail!` fallback).
+    async fn retry_call<T, F, Fut>(
+        &self,
+        success_what: &'static str,
+        retryable_what: &'static str,
+        mut call: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mut attempt = 0;
+        loop {
+            match call().await {
+                Ok(ok) => {
+                    if attempt > 0 {
+                        debug!(attempt, "{success_what} succeeded after retry");
+                    }
+                    return Ok(ok);
+                }
+                Err(e) => {
+                    let fail_fast =
+                        crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
+                    if !fail_fast
+                        && !LlmError::rate_limit_retries_exhausted(&e)
+                        && attempt < self.config.max_retries
+                        && Self::is_retryable_error(&e)
+                    {
+                        let delay = self
+                            .rate_limit_delay(&e)
+                            .unwrap_or_else(|| self.calculate_delay(attempt));
+                        warn!(
+                            attempt = attempt + 1,
+                            max_retries = self.config.max_retries,
+                            delay_secs = delay.as_secs_f64(),
+                            error = %e,
+                            "retryable {retryable_what}error, backing off"
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                    } else {
+                        return Err(self.finish_attempt(e, attempt));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -348,43 +437,8 @@ impl LlmProvider for RetryProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        for attempt in 0..=self.config.max_retries {
-            match self.inner.chat(messages, tools, config).await {
-                Ok(response) => {
-                    if attempt > 0 {
-                        debug!(attempt, "request succeeded after retry");
-                    }
-                    return Ok(response);
-                }
-                Err(e) => {
-                    let fail_fast =
-                        crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-                    if !fail_fast
-                        && !LlmError::rate_limit_retries_exhausted(&e)
-                        && attempt < self.config.max_retries
-                        && Self::is_retryable_error(&e)
-                    {
-                        let delay = self
-                            .rate_limit_delay(&e)
-                            .unwrap_or_else(|| self.calculate_delay(attempt));
-                        warn!(
-                            attempt = attempt + 1,
-                            max_retries = self.config.max_retries,
-                            delay_secs = delay.as_secs_f64(),
-                            error = %e,
-                            "retryable error, backing off"
-                        );
-                        tokio::time::sleep(delay).await;
-                    } else {
-                        return Err(self.finish_attempt(e, attempt));
-                    }
-                }
-            }
-        }
-
-        // Structurally unreachable: every iteration returns Ok or the final
-        // attempt returns Err directly. Kept as a defensive fallback.
-        eyre::bail!("retry loop exited unexpectedly")
+        self.retry_call("request", "", || self.inner.chat(messages, tools, config))
+            .await
     }
 
     async fn chat_stream(
@@ -393,42 +447,10 @@ impl LlmProvider for RetryProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
-        for attempt in 0..=self.config.max_retries {
-            match self.inner.chat_stream(messages, tools, config).await {
-                Ok(stream) => {
-                    if attempt > 0 {
-                        debug!(attempt, "stream request succeeded after retry");
-                    }
-                    return Ok(stream);
-                }
-                Err(e) => {
-                    let fail_fast =
-                        crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-                    if !fail_fast
-                        && !LlmError::rate_limit_retries_exhausted(&e)
-                        && attempt < self.config.max_retries
-                        && Self::is_retryable_error(&e)
-                    {
-                        let delay = self
-                            .rate_limit_delay(&e)
-                            .unwrap_or_else(|| self.calculate_delay(attempt));
-                        warn!(
-                            attempt = attempt + 1,
-                            max_retries = self.config.max_retries,
-                            delay_secs = delay.as_secs_f64(),
-                            error = %e,
-                            "retryable stream error, backing off"
-                        );
-                        tokio::time::sleep(delay).await;
-                    } else {
-                        return Err(self.finish_attempt(e, attempt));
-                    }
-                }
-            }
-        }
-
-        // Structurally unreachable: see chat() above.
-        eyre::bail!("retry loop exited unexpectedly")
+        self.retry_call("stream request", "stream ", || {
+            self.inner.chat_stream(messages, tools, config)
+        })
+        .await
     }
 
     // #2135 review P1: without these delegations the trait defaults re-read
@@ -447,6 +469,10 @@ impl LlmProvider for RetryProvider {
         // #2143 part 3: delegate so a concrete provider's request-size override
         // survives this wrapper (mirrors context_window delegation).
         self.inner.estimate_request_tokens(messages, tools)
+    }
+
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.inner.probed_model_limits()
     }
 
     fn max_output_tokens(&self) -> u32 {

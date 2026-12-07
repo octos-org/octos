@@ -294,7 +294,7 @@
       "cost_in": 0.14,
       "cost_out": 0.28,
       "context_window": 1048576,
-      "max_output": 384000,
+      "max_output": 393216,
       "endpoints": [
         {
           "id": "deepseek",
@@ -319,7 +319,7 @@
       "cost_in": 0.14,
       "cost_out": 0.38,
       "context_window": 1048576,
-      "max_output": 384000,
+      "max_output": 393216,
       "endpoints": [
         {
           "id": "deepseek",
@@ -627,6 +627,66 @@
       "max_output": 131072
     },
     {
+      "provider": "minimax/MiniMax-M4",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "strong",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.8,
+      "cost_out": 3.1,
+      "context_window": 1000000,
+      "max_output": 131072
+    },
+    {
+      "provider": "minimax-coding/MiniMax-M3.1-Flash-Preview",
+      "type": "strong",
+      "default": true,
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.0,
+      "cost_out": 0.0,
+      "context_window": 1000000,
+      "max_output": 131072,
+      "endpoints": [
+        {
+          "id": "minimax-coding",
+          "label": "MiniMax M Plan (Coding Plan)",
+          "base_url": "https://api.minimax.io/v1",
+          "api_key_env": "MINIMAX_CODING_API_KEY"
+        }
+      ]
+    },
+    {
+      "provider": "minimax-coding/MiniMax-M4",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "strong",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.0,
+      "cost_out": 0.0,
+      "context_window": 1000000,
+      "max_output": 131072,
+      "endpoints": [
+        {
+          "id": "minimax-coding",
+          "label": "MiniMax M Plan (Coding Plan)",
+          "base_url": "https://api.minimax.io/v1",
+          "api_key_env": "MINIMAX_CODING_API_KEY"
+        }
+      ]
+    },
+    {
       "provider": "minimax-cn/MiniMax-M3",
       "type": "strong",
       "default": true,
@@ -637,6 +697,29 @@
       "ds_output": 0,
       "cost_in": 0.3,
       "cost_out": 1.2,
+      "context_window": 1000000,
+      "max_output": 131072,
+      "endpoints": [
+        {
+          "id": "minimax-cn",
+          "label": "MiniMax China (Token Plan)",
+          "base_url": "https://api.minimaxi.com/v1",
+          "api_key_env": "MINIMAX_CN_API_KEY"
+        }
+      ]
+    },
+    {
+      "provider": "minimax-cn/MiniMax-M4",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "strong",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.8,
+      "cost_out": 3.1,
       "context_window": 1000000,
       "max_output": 131072,
       "endpoints": [
@@ -699,6 +782,21 @@
       "ds_output": 0,
       "cost_in": 3.0,
       "cost_out": 15.0,
+      "context_window": 1048576,
+      "max_output": 131072
+    },
+    {
+      "provider": "moonshot/kimi-k3.1-pro",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "strong",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 2.0,
+      "cost_out": 10.0,
       "context_window": 1048576,
       "max_output": 131072
     },
@@ -1215,7 +1313,7 @@
       "cost_in": 0.14,
       "cost_out": 0.28,
       "context_window": 1048576,
-      "max_output": 384000
+      "max_output": 393216
     },
     {
       "provider": "openrouter/deepseek/deepseek-v4-pro",
@@ -1230,7 +1328,7 @@
       "cost_in": 0.28,
       "cost_out": 0.42,
       "context_window": 1048576,
-      "max_output": 384000
+      "max_output": 393216
     },
     {
       "provider": "openrouter/deepseek/deepseek-v4.1-flash",
@@ -1409,6 +1507,21 @@
       "max_output": 131072
     },
     {
+      "provider": "openrouter/minimax/minimax-m4",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "strong",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.8,
+      "cost_out": 3.1,
+      "context_window": 1000000,
+      "max_output": 524288
+    },
+    {
       "provider": "openrouter/mistralai/codestral-2508",
       "supports_vision": false,
       "supports_tools": true,
@@ -1467,6 +1580,21 @@
       "cost_out": 2.2,
       "context_window": 262144,
       "max_output": 98304
+    },
+    {
+      "provider": "openrouter/moonshotai/kimi-k3.1-pro",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "strong",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 0.253,
+      "cost_out": 8.8,
+      "context_window": 1048576,
+      "max_output": 943718
     },
     {
       "provider": "openrouter/openai/gpt-4.1",
@@ -1735,6 +1863,21 @@
       "cost_out": 4.0,
       "context_window": 262144,
       "max_output": 32768
+    },
+    {
+      "provider": "orcarouter/kimi/kimi-k3.1-pro",
+      "supports_vision": true,
+      "supports_tools": true,
+      "type": "strong",
+      "stability": 1.0,
+      "tool_avg_ms": 0,
+      "p95_ms": 0,
+      "score": 0.0,
+      "ds_output": 0,
+      "cost_in": 2.0,
+      "cost_out": 10.0,
+      "context_window": 1048576,
+      "max_output": 943718
     },
     {
       "provider": "r9s/claude-haiku-4-5",

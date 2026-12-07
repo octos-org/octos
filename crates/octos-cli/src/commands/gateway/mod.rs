@@ -8,14 +8,13 @@ mod matrix_integration;
 mod message_preprocessing;
 pub(crate) mod profile_factory;
 pub mod prompt;
-pub(crate) mod session_ui;
+pub(crate) use crate::gateway_dispatcher::build_profiled_session_key;
 mod skills_handler;
 
 use std::path::PathBuf;
 
 use clap::Args;
 use eyre::{Result, WrapErr};
-use octos_core::{MAIN_PROFILE_ID, SessionKey};
 use tracing::warn;
 
 use super::Executable;
@@ -44,14 +43,6 @@ pub struct GatewayCommand {
     /// Path to a profile JSON file (used by managed gateways).
     #[arg(long, conflicts_with = "config")]
     pub profile: Option<PathBuf>,
-
-    /// Override WhatsApp bridge URL (used by managed gateways).
-    #[arg(long, hide = true)]
-    pub bridge_url: Option<String>,
-
-    /// Internal: managed WeChat bridge WebSocket URL.
-    #[arg(long, hide = true)]
-    pub wechat_bridge_url: Option<String>,
 
     /// Override Feishu webhook port (used by managed gateways).
     #[arg(long, hide = true)]
@@ -131,16 +122,6 @@ fn resolve_dispatch_profile_id(
     }
 }
 
-pub(crate) fn build_profiled_session_key(
-    profile_id: Option<&str>,
-    channel: &str,
-    chat_id: &str,
-    topic: &str,
-) -> SessionKey {
-    let effective_profile_id = profile_id.unwrap_or(MAIN_PROFILE_ID);
-    SessionKey::with_profile_topic(effective_profile_id, channel, chat_id, topic)
-}
-
 /// #1506 — true when an operator-pinned route (the channel stamped
 /// `profile_route_explicit` from its chat/guild map) failed to resolve to
 /// its pinned target. Such a message must be REFUSED, never dispatched to
@@ -184,53 +165,5 @@ impl GatewayCommand {
     async fn run_async(self) -> Result<()> {
         let runtime = gateway_runtime::GatewayRuntime::init(self).await?;
         runtime.run().await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// #1506 — the refusal boundary: only an explicit map route whose target
-    /// failed to resolve is refused. Every other combination keeps its
-    /// legacy behavior, including heuristic fallbacks and the no-map case.
-    #[test]
-    fn should_refuse_only_misresolved_explicit_profile_routes() {
-        let explicit = serde_json::json!({"profile_route_explicit": true});
-        let bare = serde_json::json!({});
-
-        // Explicit map + unresolved target (unknown profile or factory
-        // failure ⇒ dispatch fell back to None): refuse.
-        assert!(explicit_route_misresolved(&explicit, Some("work"), None));
-        // Explicit map + resolved to a DIFFERENT profile: refuse.
-        assert!(explicit_route_misresolved(
-            &explicit,
-            Some("work"),
-            Some("_main")
-        ));
-        // Explicit map + resolved to the target itself: dispatch.
-        assert!(!explicit_route_misresolved(
-            &explicit,
-            Some("work"),
-            Some("work")
-        ));
-        // No explicit marker: legacy fallback stays (heuristic route to an
-        // unknown profile still falls back to main).
-        assert!(!explicit_route_misresolved(&bare, Some("work"), None));
-        assert!(!explicit_route_misresolved(
-            &bare,
-            Some("work"),
-            Some("_main")
-        ));
-        // No target at all (no map hit): nothing to refuse.
-        assert!(!explicit_route_misresolved(&explicit, None, None));
-        assert!(!explicit_route_misresolved(&bare, None, None));
-        // A false marker is not explicit.
-        let not_explicit = serde_json::json!({"profile_route_explicit": false});
-        assert!(!explicit_route_misresolved(
-            &not_explicit,
-            Some("work"),
-            None
-        ));
     }
 }

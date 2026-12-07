@@ -4,8 +4,7 @@ Status: proposed for protocol review
 
 ## Decision
 
-Let a profile owner cap model spend across a UTC day, within each session, and
-for an individual scheduled job. Core checks the next potentially billable
+Let a profile owner cap model spend across a UTC day, over the lifetime of each session, or both. Core checks the next potentially billable
 request before sending it. When the remaining budget cannot cover it, Core
 pauses the turn and asks the owner to authorize the cost of continuing. This
 works with the browser closed, including for IM messages and scheduled turns.
@@ -14,7 +13,7 @@ works with the browser closed, including for IM messages and scheduled turns.
 
 | Current path | What it establishes |
 | --- | --- |
-| [Profile configuration](../crates/octos-cli/src/profiles.rs) and [CostBudgetPolicy](../crates/octos-agent/src/cost_ledger.rs) | Profile `cost_budget` inherits defaults and describes per-dispatch, per-contract and global swarm ceilings. The optional accountant used by [spawn](../crates/octos-agent/src/tools/spawn.rs) and [swarm dispatch](../crates/octos-swarm/src/dispatcher.rs) writes attribution to redb. Its reservations live in process memory, and a historical read error can be treated as zero. Keep these existing limits independent and enforce both where they apply. |
+| [Profile configuration](../crates/octos-server/src/profiles.rs) and [CostBudgetPolicy](../crates/octos-agent/src/cost_ledger.rs) | Profile `cost_budget` inherits defaults and describes per-dispatch, per-contract and global swarm ceilings. The policy is a pure in-memory projection against caller-supplied historical totals and contains no reservation or attribution storage. Keep these configured ceilings independent from provider spend limits and enforce both where they apply. |
 | [PersistentUsageLedger](../crates/octos-store/src/usage_ledger.rs), [OUP](../crates/octos-cli/src/api/ui_protocol_transport.rs) and [gateway SessionActor](../crates/octos-cli/src/session_actor.rs) | Completed-run usage has profile, session, run, UTC timestamp, tokens and optional USD. Analytics distinguish unavailable prices. A run can contain several attempts. A completed-run row is too late to authorize any of them. |
 | [Provider calls](../crates/octos-llm/src/provider.rs), [retries](../crates/octos-llm/src/retry.rs) and [failover](../crates/octos-llm/src/failover.rs) | Both streaming and non-streaming calls can incur charges. One logical call can reach several physical sends or different models. The enforcing boundary must see the selected route and the final billable request. |
 | [Cron delivery](../crates/octos-cli/src/runtime/profile.rs) and [occurrence semantics](OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_059_SERVE_CRON_DELIVERY.md) | Serve passes the originating profile, session, job ID and scheduled time to the continuation queue. That durable identity can survive retries and a one-shot job's deletion. Carry it through provider admission on both serve and gateway. |
@@ -31,17 +30,15 @@ can confirm a saved policy, a hold, or the outcome of a spend decision.
 - A profile target sets two independently nullable ceilings. `daily_microusd`
   covers every session of that profile. `per_session_microusd` applies
   separately to the lifetime of each canonical session in that profile.
-  A job target sets `job_microusd` for the lifetime of one server-issued job
-  ID across occurrences. Renaming a job preserves its balance. One attempt
-  debits every applicable axis once. Job and session totals overlap daily
-  totals and must never be added together to measure profile spend.
+  An unattended, scheduled or IM-originated turn consumes the same two budgets.
+  The daily and session totals overlap.
 - All amounts are integer millionths of USD, from zero through the JSON
   safe-integer maximum. Zero permits only provably free calls without a grant.
   Null disables that axis. Resolve the authenticated profile and job or
   session ownership on the server. Only the owner or an authorized administrator
   may change limits or authorize additional spend. Ordinary session ingress,
   agents and jobs cannot grant themselves that authority.
-- Get takes a target of `{"kind":"profile"}` or `{"kind":"job","job_id":"j1"}`.
+- Get takes a target of `{"kind":"profile"}`.
   An authorized profile read may include a `session_ref` to request that
   session's balance. Set replaces all limits of its target and requires the
   revision from get. Reject omitted fields, stale revisions and invalid values
@@ -60,8 +57,7 @@ A profile update after reading revision 7 and the resulting server receipt follo
 {"target":{"kind":"profile"},"revision":8,"limits":{"daily_microusd":5000000,"per_session_microusd":1000000},"accounting_started_at":"2026-12-01T08:00:00Z","balances":{"daily":{"utc_date":"2026-12-01","charged_microusd":400000,"reserved_microusd":60000}}}
 ```
 
-A session read adds a `session` balance. A job read returns a `job` balance.
-Both use the same charged and reserved fields. An affected balance also carries
+A session read adds a `session` balance using the same charged and reserved fields. An affected balance also carries
 `cost_unknown: true` while unbounded spend prevents admission. Before first
 activation the start time is null and there are no enforcement balances.
 
@@ -75,15 +71,25 @@ activation the start time is null and there are no enforcement balances.
    stay paused while a relevant limit is active. This contract covers model
    calls attributable to the turn. Independently billed external services
    such as a user's purchases through a tool are outside its scope.
-2. Before each physical send, compute a conservative upper bound at the
-   selected provider's applicable rates, rounding charges up to microdollars.
-   Include the complete input, maximum billed output, cache premiums and any
-   other billable components. Enforce the output bound on that request. A
-   heuristic token count, missing tariff or missing output bound cannot prove
-   affordability. With an active cap, pause an unpriceable request and expose
-   the missing bound. It can proceed after a bounded route or tariff becomes
-   available and admission succeeds. With every applicable cap unset, unknown
-   pricing retains the existing execution and unknown-cost reporting behavior.
+2. The deployment sets the accounting tariff. Configure both USD rates per
+   million tokens for the exact wire model under profile `config.spend_limits`:
+
+   ```json
+   {"daily_microusd":5000000,"per_session_microusd":1000000,"model_pricing":{"k3":{"input_per_million":1.25,"output_per_million":2.5}}}
+   ```
+
+   Before sending, reserve the local input-token allowance times the input
+   price plus the request's maximum output tokens times the output price.
+   For text requests the conservative local allowance counts a token for each
+   serialized UTF-8 byte, including message framing and tool definitions.
+   Use the model's configured output maximum when the request omits one.
+   Round the combined amount up to the next microdollar.
+   On final usage, multiply reported prompt and completion tokens by the same
+   two rates. Release the excess reservation or charge the difference.
+   The approval shows a ceiling at deployment prices. The provider's invoice
+   may differ. With an active cap, an absent input or output price prevents
+   dispatch and directs the administrator to configure the model. With both
+   caps unset, models can run without configured prices.
 3. In one durable transaction across applicable axes, admit only if
    `charged + reserved + requested <= limit` on each active axis, or consume
    an applicable one-attempt grant as described below. Commit the reservation
@@ -91,7 +97,7 @@ activation the start time is null and there are no enforcement balances.
    the same balances. An unavailable ledger under an active cap pauses dispatch.
    The UTC day is the date of reservation on the server clock. A send crossing
    midnight settles to its original day. The next attempt uses the new day.
-   Session and job balances continue. Tightening limits respects existing holds
+   Session balances continue. Tightening limits respects existing holds
    and applies to subsequent admissions.
 4. Key each attempt by durable server identity. On settlement, replace its
    hold once with actual priced usage and release the remainder. An unsent
@@ -145,13 +151,17 @@ and a durable store. Observe provider sends as well as client receipts.
   exactly the remaining 60 after resuming the pending attempt. Repeat across
   foreground and IM entry points.
 - Carry a pre-midnight hold across restart and settle it after midnight.
-  Verify a fresh daily balance and unchanged lifetime session/job balances.
-  Run two jobs targeting one session and repeat one occurrence. Check separate
-  job totals, shared profile spend and a single decision per paused attempt.
+  Verify a fresh daily balance and unchanged lifetime session balances.
 - Reach a limit with the owner offline. Reconnect and recover the same
   approval. Exercise denial, one bounded approval, a duplicate response, a
   changed route, an interrupted stream and a retry. Reconcile held funds and
   count physical sends through restart.
+- Configure different input and output prices and check the final charge against
+  reported usage for the actual request. A missing price prevents dispatch.
+- Deny a pending attempt and count zero sends, including automatic compaction
+  and retries on its behalf. A separately initiated continuation needs fresh
+  admission for every physical send. Neither a denial nor a consumed grant
+  can authorize a later retry, fallback or compaction request.
 - With no cap, existing known- and unknown-price turns still execute. With a
   cap, unknown prices and ledger failures produce zero sends. Exercise a
   stale policy update, unauthorized spend consent and a client on an older

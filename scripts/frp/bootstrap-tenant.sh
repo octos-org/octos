@@ -159,18 +159,18 @@ else
 fi
 
 # ── Step 2: Build octos binaries ──────────────────────────────────────
-BINARIES=(octos news_fetch deep-search deep_crawl send_email account_manager clock weather)
+BINARIES=(octos deep-search deep_crawl weather)
 
 if [ "$SKIP_BUILD" = false ]; then
     echo ""
     echo "==> Step 2: Building octos (release, all features)..."
     (cd "$REPO_ROOT" && cargo build --release -p octos-cli \
-        --features "api,telegram,whatsapp,feishu,twilio,wecom,audio_mp3" 2>&1 | tail -3)
+        --features "api,telegram,feishu,wecom,audio_mp3" 2>&1 | tail -3)
 
     # Also build app-skills
     (cd "$REPO_ROOT" && cargo build --release \
-        -p news -p deep-search -p deep-crawl -p send-email -p account-manager \
-        -p clock -p weather 2>&1 | tail -3)
+        -p deep-search -p deep-crawl \
+        -p weather 2>&1 | tail -3)
     echo "    Build complete"
 else
     echo ""

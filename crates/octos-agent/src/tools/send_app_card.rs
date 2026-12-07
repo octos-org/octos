@@ -274,35 +274,23 @@ impl Tool for SendAppCardTool {
         });
 
         if channel.is_empty() || chat_id.is_empty() {
-            return Ok(ToolResult {
-                output: "Error: No target channel/chat specified.".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("Error: No target channel/chat specified."));
         }
 
         if input.body.trim().is_empty() {
-            return Ok(ToolResult {
-                output: "Error: body fallback text must not be empty.".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Error: body fallback text must not be empty.",
+            ));
         }
 
         if input.r#type.trim().is_empty() {
-            return Ok(ToolResult {
-                output: "Error: app type must not be empty.".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("Error: app type must not be empty."));
         }
 
         if !input.initial_state.is_object() {
-            return Ok(ToolResult {
-                output: "Error: initial_state must be a JSON object.".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Error: initial_state must be a JSON object.",
+            ));
         }
 
         let scope = input
@@ -316,21 +304,14 @@ impl Tool for SendAppCardTool {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if input.r#type == MISSION_ROOM_TYPE && (scope != Some("room") || app_id.is_none()) {
-            return Ok(ToolResult {
-                output: "Error: mission_room app cards require scope='room' and a stable app_id."
-                    .into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Error: mission_room app cards require scope='room' and a stable app_id.",
+            ));
         }
         if let Some(actions) = &input.actions
             && !actions.is_array()
         {
-            return Ok(ToolResult {
-                output: "Error: actions must be a JSON array.".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("Error: actions must be a JSON array."));
         }
 
         // Build the metadata payload. The matrix channel extracts the
@@ -369,10 +350,6 @@ impl Tool for SendAppCardTool {
             .await
             .map_err(|e| eyre::eyre!("failed to send app card message: {e}"))?;
 
-        Ok(ToolResult {
-            output: String::new(),
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(String::new()))
     }
 }

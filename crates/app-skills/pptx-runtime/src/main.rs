@@ -27,10 +27,7 @@ fn run() -> i32 {
         let root = std::env::var_os("OCTOS_SESSION_WORKSPACE")
             .map(std::path::PathBuf::from)
             .unwrap_or(std::env::current_dir()?);
-        let mut ctx = octos_pptx::Context::new(&root)?;
-        ctx.continuation_owner = std::env::var("OCTOS_CONTINUATION_OWNER")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let ctx = octos_pptx::Context::new(&root)?;
         if args.first().is_some_and(|s| s == "mcp") {
             let roots = deckcraft_engine::file_access::AutomationRoots::new(
                 std::slice::from_ref(&ctx.root),
@@ -52,7 +49,7 @@ fn run() -> i32 {
         } else {
             serde_json::from_str(&input)?
         };
-        ctx.execute(request)
+        ctx.execute_top_level(request)
     })();
     let (code, value) = match result {
         Ok(value) if value["mcp_closed"] == true => return 0,

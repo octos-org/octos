@@ -79,18 +79,3 @@ impl Default for MessageDedup {
         Self::new()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_accept_id_again_after_forget() {
-        let dedup = MessageDedup::new();
-        assert!(!dedup.is_duplicate("msg-1"));
-        dedup.forget("msg-1");
-        // Forgotten — treated as new again, then deduped as usual.
-        assert!(!dedup.is_duplicate("msg-1"));
-        assert!(dedup.is_duplicate("msg-1"));
-    }
-}

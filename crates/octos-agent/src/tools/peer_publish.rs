@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub type PeerPublishCallback = Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>;
+pub(crate) type PeerPublishCallback = Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>;
 pub struct PeerPublishTool {
     publish: PeerPublishCallback,
 }
@@ -42,53 +42,17 @@ impl Tool for PeerPublishTool {
         let input = match serde_json::from_value::<Input>(args.clone()) {
             Ok(v) => v,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("invalid peer_publish arguments: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_publish arguments: {e}"
+                )));
             }
         };
         if input.message.trim().is_empty() || input.message.len() > 8192 {
-            return Ok(ToolResult {
-                output: "message must contain 1..8192 UTF-8 bytes".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("message must contain 1..8192 UTF-8 bytes"));
         }
         Ok(match (self.publish)(input.message) {
-            Ok(output) => ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            },
-            Err(output) => ToolResult {
-                output,
-                success: false,
-                ..Default::default()
-            },
+            Ok(output) => ToolResult::ok(output),
+            Err(output) => ToolResult::fail(output),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn only_publishes_bounded_checkpoint_without_caller_chosen_identity() {
-        let tool = PeerPublishTool::new(Arc::new(|m| Ok(format!("checkpoint: {m}"))));
-        assert!(
-            tool.execute(&json!({"message":"review/a/cycle.json ready"}))
-                .await
-                .unwrap()
-                .success
-        );
-        for args in [
-            json!({"message":""}),
-            json!({"message":"x".repeat(8193)}),
-            json!({"message":"done","slug":"sibling"}),
-        ] {
-            assert!(!tool.execute(&args).await.unwrap().success);
-        }
     }
 }

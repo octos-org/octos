@@ -86,20 +86,6 @@ pub fn serve_command(port: u16, data_dir: &Path) -> Command {
     cmd
 }
 
-/// Wait for a port to accept TCP connections.
-pub fn wait_for_port(port: u16, timeout: Duration) -> bool {
-    let start = std::time::Instant::now();
-    loop {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return true;
-        }
-        if start.elapsed() > timeout {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 /// Find a free port by binding to port 0.
 pub fn find_free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")

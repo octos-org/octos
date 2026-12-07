@@ -19,14 +19,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::adaptive::ModelType;
-
 /// Abstract routing tier used by the content classifier.
 ///
 /// `Cheap` maps to the fast/cheap lane; `Strong` maps to the large model
-/// lane. Keeping this a dedicated enum (rather than reusing [`ModelType`])
-/// preserves the classifier's public vocabulary even if the underlying
-/// router changes its capability labels.
+/// lane. Keeping this a dedicated enum (rather than reusing
+/// [`ModelType`](crate::adaptive::ModelType)) preserves the classifier's public
+/// vocabulary even if the underlying router changes its capability labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelTier {
@@ -40,14 +38,6 @@ impl ModelTier {
         match self {
             ModelTier::Cheap => "cheap",
             ModelTier::Strong => "strong",
-        }
-    }
-
-    /// Map the tier to the adaptive router's [`ModelType`] capability label.
-    pub fn to_model_type(self) -> ModelType {
-        match self {
-            ModelTier::Cheap => ModelType::Fast,
-            ModelTier::Strong => ModelType::Strong,
         }
     }
 }
@@ -114,18 +104,6 @@ pub struct ClassificationDecision {
     pub reasons: Vec<String>,
     /// Length of the classified input in chars.
     pub input_chars: usize,
-}
-
-impl ClassificationDecision {
-    /// Build the stable `routing.decision` harness event payload.
-    pub fn harness_event_payload(&self) -> HarnessRoutingDecisionPayload {
-        HarnessRoutingDecisionPayload {
-            kind: "routing.decision",
-            tier: self.tier.as_str(),
-            reasons: self.reasons.clone(),
-            input_chars: self.input_chars,
-        }
-    }
 }
 
 /// Stable serialization shape for the harness `routing.decision` event.

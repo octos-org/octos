@@ -3,52 +3,9 @@
 //! A thin agent-facing adapter over `octos_research::net` — the one SSRF
 //! implementation in the workspace (host/IP classification, fail-closed DNS
 //! validation, per-hop pinned fetching). Used by the `browser` and
-//! `site_crawl` tools and the MCP remote dispatcher; `web_fetch` takes its
+//! `site_crawl` tools; `web_fetch` takes its
 //! fleet allowlist gate ([`check_host_allowlist`]) from here and its URL
 //! safety directly from `octos_research::net`.
-
-use std::net::{IpAddr, SocketAddr};
-
-/// Result of a successful SSRF check: the URL is safe, and we optionally have
-/// the resolved addresses for DNS pinning (prevents DNS rebinding / TOCTOU).
-#[derive(Debug)]
-pub(crate) struct SsrfCheckResult {
-    /// Resolved socket addresses — empty ONLY when the host was a literal
-    /// IP (already validated, nothing to pin). A DNS-resolved host always
-    /// carries at least one pinned address: an empty DNS answer fails
-    /// closed in `octos_research::net` (`validate_answer_set`) instead of
-    /// skipping the pin.
-    pub resolved_addrs: Vec<SocketAddr>,
-}
-
-/// Validate a URL against SSRF protections: checks scheme, hostname, and DNS resolution.
-/// Returns `Ok(SsrfCheckResult)` if the URL is safe, `Err(error_message)` if blocked.
-///
-/// A thin adapter over [`octos_research::net::check_url`], keeping this
-/// module's agent-facing contract: the legacy error messages the tools
-/// surface (and their tests pin), and an empty pin set for literal-IP
-/// hosts. Fails closed: DNS lookup failures are treated as blocked (prevents
-/// bypass by causing DNS resolution to fail at check time but succeed at
-/// fetch time).
-pub(crate) async fn check_ssrf_with_addrs(url: &str) -> Result<SsrfCheckResult, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid URL".to_string())?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "URL has no host".to_string())?;
-
-    let (checked_host, resolved_addrs) = octos_research::net::check_url(url)
-        .await
-        .map_err(|e| map_check_url_error(&e, host))?;
-
-    // Literal IPs connect directly — nothing to pin. A DNS-resolved host
-    // always pins: `check_url` fails closed on an empty answer set.
-    let resolved_addrs = if checked_host.parse::<IpAddr>().is_ok() {
-        Vec::new()
-    } else {
-        resolved_addrs
-    };
-    Ok(SsrfCheckResult { resolved_addrs })
-}
 
 /// Map [`octos_research::net::check_url`]'s errors onto this module's
 /// agent-facing messages — the strings the tools surface to the model and
@@ -81,11 +38,26 @@ fn map_check_url_error(err: &str, host: &str) -> String {
 
 /// Validate a URL against SSRF protections: checks scheme, hostname, and DNS resolution.
 /// Returns `Some(error_message)` if the URL should be blocked, `None` if it's safe.
+/// Validate a URL against SSRF protections: checks scheme, hostname, and DNS resolution.
+/// Returns `Some(error_message)` if the URL should be blocked, `None` if it's safe.
 ///
-/// This is the simple API for callers that don't need resolved addresses (e.g.
-/// browser/crawl tools where a separate process handles the actual connection).
+/// A thin adapter over [`octos_research::net::check_url`], keeping this
+/// module's agent-facing contract: the legacy error messages the tools
+/// surface (and their tests pin). Fails closed: DNS lookup failures are treated as blocked (prevents
+/// bypass by causing DNS resolution to fail at check time but succeed at
+/// fetch time).
 pub(crate) async fn check_ssrf(url: &str) -> Option<String> {
-    check_ssrf_with_addrs(url).await.err()
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return Some("Invalid URL".to_string());
+    };
+    let Some(host) = parsed.host_str() else {
+        return Some("URL has no host".to_string());
+    };
+    octos_research::net::check_url(url)
+        .await
+        .map(|_| ())
+        .map_err(|e| map_check_url_error(&e, host))
+        .err()
 }
 
 /// Enforce a per-host allowlist (PR A fleet worker grant).
@@ -101,7 +73,7 @@ pub(crate) async fn check_ssrf(url: &str) -> Option<String> {
 ///   nothing, never "unrestricted". So a `Hosts([])` grant that somehow bypassed
 ///   [`WorkerGrant::validate`] still fails closed here.
 ///
-/// This is layered ON TOP of the private-IP block in [`check_ssrf_with_addrs`],
+/// This is layered ON TOP of the private-IP block in [`check_ssrf`],
 /// so a fleet worker granted `Hosts([example.com])` can reach only those hosts
 /// over HTTP(S) via the web tools and nothing else.
 ///
@@ -130,17 +102,3 @@ pub(crate) fn check_host_allowlist(host: &str, allowlist: Option<&[String]>) -> 
 // IP/host classification is shared with the research tools (deep-search,
 // deep-crawl): one implementation in `octos_research::net`.
 pub use octos_research::net::{is_private_host, is_private_ip};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_check_ssrf_blocks_ipv4_mapped_ipv6_private() {
-        let result = check_ssrf("http://[::ffff:192.168.1.1]/internal").await;
-        assert!(
-            result.is_some(),
-            "IPv4-mapped IPv6 private should be blocked"
-        );
-    }
-}

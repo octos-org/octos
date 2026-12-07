@@ -21,7 +21,7 @@ Connect your LLM API keys and messaging channels. Octos handles conversation rou
 - **Multi-LLM pipelines** — DOT graph workflows. Per-node model selection. Dynamic parallel fan-out
 - **Adaptive routing** — 3-layer failover with Hedge racing, Lane scoring, and circuit breakers
 - **Fixed tool interface** — four common tools plus discovery/run gateways; optional schemas arrive in conversation results under the host’s tool policy
-- **14 channels** — Telegram, Discord, Slack, WhatsApp, Feishu, Email, WeCom, WeChat, Matrix, QQ Bot, Twilio, API, CLI
+- **9 channels** — Telegram, Discord, Feishu, Email, WeCom, WeCom Bot, Matrix, API, CLI
 - **3-layer memory** — Long-term (entity bank), episodic (task outcomes in redb), session (JSONL + LLM compaction)
 - **5 queue modes** — Followup, Collect, Steer, Interrupt, Speculative — per-session agent concurrency control
 - **Native office suite** — PPTX/DOCX/XLSX via pure Rust (zip + quick-xml)

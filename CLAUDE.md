@@ -1,5 +1,14 @@
 # CLAUDE.md
 
+## Hard rules (Yao, 12-01)
+
+- No Gate/Guard/Latch/Receipt/Evidence/Manifest/Contract/Proof/Attestation/Ledger wrappers around internal modules. Bad: `ReplyGate::check(&reply)?`. Call the function.
+- No sha256/fingerprint/checksum/digest over internal state to detect drift or reconcile with yourself. Only auth, cryptography and external protocols hash.
+- No fallback chains, repeated validation or self-proving logs for imagined failures. Trust the types; return a `Result` on error. Bad: validate, re-validate, log "validated", fall back.
+- No new `scripts/` check scripts or process documents.
+- No smoke tests: no fake-model or scripted smoke flows, no new smoke/smoketest files, scripts or CI jobs. Verify with a real model in real use.
+- No padding the slimming numbers by deleting comments or doc comments, or squeezing code onto one line. Such PRs are closed.
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Build & Test Commands
@@ -13,10 +22,9 @@ cargo clippy --workspace         # Lint
 cargo fmt --all                  # Format
 cargo fmt --all -- --check       # Check formatting
 cargo install --path crates/octos-cli \
-    --features "api,telegram,discord,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3"
+    --features "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3"
                                           # Install CLI locally with the
-                                          # canonical feature default
-                                          # (matches scripts/milestone-ci.sh).
+                                          # canonical feature default.
                                           # Default features include
                                           # `embed-llama` (the bundled
                                           # llama.cpp embedder): building
@@ -34,7 +42,7 @@ cargo install --path crates/octos-cli \
 
 ## Architecture
 
-octos is a Rust-native, API-first Agentic OS — multi-tenant AI agent platform. 8-crate workspace + bundled skills, layered:
+octos is a Rust-native, API-first Agentic OS — multi-tenant AI agent platform. Cargo workspace (the `members` list in Cargo.toml is the source of truth) + bundled skills, layered:
 
 ```
 octos-cli  (CLI: clap commands, config loading, config watcher)
@@ -47,10 +55,10 @@ octos-memory   octos-llm  (hybrid search + memory store | LLM providers)
 ```
 
 Alongside octos-agent:
-- **octos-bus**: Message bus, 14 channels (Telegram/Discord/Slack/WhatsApp/Email/WeChat/...), sessions, coalescing, cron, heartbeat
+- **octos-bus**: Message bus, channels (Telegram/Discord/Feishu/Email/WeCom/Matrix/...), sessions, coalescing, cron, heartbeat
 - **octos-plugin**: Plugin SDK — manifest parsing, discovery, gating (binary/env/OS checks)
 
-Bundled skills in `crates/app-skills/` (weather, time, news, deep-search, etc.) and `crates/platform-skills/` (voice).
+Bundled skills in `crates/app-skills/` (weather, deep-search, etc.) and `crates/platform-skills/` (voice).
 
 Commands: chat, init, status, gateway, serve, clean, completions, cron, channels, auth (login/logout/status), skills (list/install/remove).
 

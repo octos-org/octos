@@ -132,24 +132,16 @@ impl Tool for MemorySearchTool {
             serde_json::from_value(args.clone()).wrap_err("invalid memory_search input")?;
         let query = input.query.trim().to_string();
         if query.is_empty() {
-            return Ok(ToolResult {
-                output: "memory_search needs a non-empty query.".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("memory_search needs a non-empty query."));
         }
         let mut kinds = Vec::new();
         for k in &input.kinds {
             match RecordKind::parse(k) {
                 Some(kind) => kinds.push(kind),
                 None => {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "Unknown kind {k:?}; expected episode, document or knowledge."
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "Unknown kind {k:?}; expected episode, document or knowledge."
+                    )));
                 }
             }
         }
@@ -195,10 +187,6 @@ impl Tool for MemorySearchTool {
                 .await
                 .wrap_err("memory_search task failed")??;
         let sources = self.recall.sources();
-        Ok(ToolResult {
-            output: render_hits(&query, &hits, &sources),
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(render_hits(&query, &hits, &sources)))
     }
 }

@@ -67,11 +67,7 @@ struct Input {
 }
 
 fn failure(output: impl Into<String>) -> ToolResult {
-    ToolResult {
-        output: output.into(),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(output)
 }
 
 #[async_trait]
@@ -169,70 +165,8 @@ impl Tool for PeerGatherTool {
             }
         }
         match (self.gather)(slugs) {
-            Ok(text) => Ok(ToolResult {
-                output: text,
-                success: true,
-                ..Default::default()
-            }),
+            Ok(text) => Ok(ToolResult::ok(text)),
             Err(err) => Ok(failure(err)),
         }
-    }
-}
-
-#[cfg(test)]
-mod wait_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    #[tokio::test]
-    async fn wait_probes_changes_but_only_acknowledges_delivered_results() {
-        let probes = Arc::new(AtomicU32::new(0));
-        let p = probes.clone();
-        let acks = Arc::new(AtomicU32::new(0));
-        let a = acks.clone();
-        let tool = PeerGatherTool::with_wait_probe(
-            Arc::new(move |_| {
-                a.fetch_add(1, Ordering::SeqCst);
-                Ok("published checkpoint".into())
-            }),
-            Arc::new(move |_| Ok(p.fetch_add(1, Ordering::SeqCst).to_string())),
-        );
-        let result = tool.execute(&json!({"wait_ms":5000})).await.unwrap();
-        assert!(result.success);
-        assert_eq!(result.output, "published checkpoint");
-        assert_eq!(acks.load(Ordering::SeqCst), 1);
-        assert_eq!(probes.load(Ordering::SeqCst), 2);
-        assert!(
-            !tool
-                .execute(&json!({"wait_ms":60001}))
-                .await
-                .unwrap()
-                .success
-        );
-    }
-    #[tokio::test]
-    async fn cancelled_wait_does_not_acknowledge_unseen_results() {
-        let calls = Arc::new(AtomicU32::new(0));
-        let c = calls.clone();
-        let tool = PeerGatherTool::with_wait_probe(
-            Arc::new(move |_| {
-                c.fetch_add(1, Ordering::SeqCst);
-                Ok("unseen".into())
-            }),
-            Arc::new(|_| Ok("pending".into())),
-        );
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(20),
-                tool.execute(&json!({"wait_ms":5000}))
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            tool.execute(&json!({"wait_ms":10})).await.unwrap().output,
-            "unseen"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

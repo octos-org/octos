@@ -16,7 +16,7 @@ use crate::provider::LlmProvider;
 /// The canonical `model_catalog.json`, compiled in — the same SSOT the CLI
 /// serves for onboarding. It is the single place a model NAME is written down;
 /// no provider module hardcodes one.
-const CANONICAL_MODEL_CATALOG: &str = include_str!(concat!(
+pub(crate) const CANONICAL_MODEL_CATALOG: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../model_catalog.json"
 ));
@@ -61,7 +61,7 @@ fn family_defaults() -> &'static HashMap<String, String> {
 /// The catalog-declared default model for a provider family, if it has one.
 ///
 /// `None` means the family requires an explicit model.
-pub fn catalog_default_model(family: &str) -> Option<&'static str> {
+pub(crate) fn catalog_default_model(family: &str) -> Option<&'static str> {
     family_defaults().get(family).map(String::as_str)
 }
 
@@ -75,9 +75,11 @@ mod groq;
 mod local;
 mod minimax;
 mod minimax_cn;
+mod minimax_coding;
 mod moonshot;
 mod moonshot_coding;
 mod nvidia;
+mod oasp;
 mod ollama;
 mod openai;
 mod openrouter;
@@ -210,6 +212,7 @@ static ALL: &[ProviderEntry] = &[
     // Region-variant families FIRST so an explicit `minimax-cn` resolves to
     // the China endpoint before the base family's name/aliases.
     minimax_cn::ENTRY,
+    minimax_coding::ENTRY,
     minimax::ENTRY,
     zai_coding::ENTRY,
     zhipu::ENTRY,
@@ -217,6 +220,7 @@ static ALL: &[ProviderEntry] = &[
     nvidia::ENTRY,
     ollama::ENTRY,
     vllm::ENTRY,
+    oasp::ENTRY,
     local::ENTRY,
 ];
 

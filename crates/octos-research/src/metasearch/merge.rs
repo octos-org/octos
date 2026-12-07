@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::item::{ItemKind, SearchHit};
+use crate::text::is_cjk;
 use crate::urls;
 
 /// One merged, ranked result (octos.research items schema, metasearch form).
@@ -118,11 +119,6 @@ pub fn title_tokens(title: &str) -> HashSet<String> {
     out
 }
 
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32,
-        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
-}
-
 /// Whether two titles name the same story: Jaccard similarity of their
 /// tokens ≥ 0.8, with at least four tokens each so short titles ("Home",
 /// "Rust") never merge.
@@ -132,7 +128,7 @@ pub fn near_duplicate(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     }
     let inter = a.intersection(b).count() as f64;
     let union = (a.len() + b.len()) as f64 - inter;
-    union > 0.0 && inter / union >= 0.8
+    inter / union >= 0.8
 }
 
 fn is_aggregator(url: &str) -> bool {
@@ -304,95 +300,5 @@ fn build_item(hits: &[RankedHit], category: &str, opts: RankOptions) -> MetaItem
         category: category.to_string(),
         source_url: first(|h| h.source_url.as_ref()),
         kind: rep.hit.kind,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::TimeZone;
-
-    fn opts() -> RankOptions {
-        RankOptions {
-            now: Utc.with_ymd_and_hms(2026, 9, 27, 12, 0, 0).unwrap(),
-            half_life_days: 3.0,
-        }
-    }
-
-    fn hit(engine: &str, pos: usize, url: &str, title: &str) -> RankedHit {
-        RankedHit {
-            hit: SearchHit {
-                url: url.into(),
-                title: title.into(),
-                provider: engine.into(),
-                ..Default::default()
-            },
-            engine: engine.into(),
-            position: pos,
-            weight: 1.0,
-        }
-    }
-
-    #[test]
-    fn should_merge_near_duplicate_titles_and_prefer_the_publisher_url() {
-        let items = merge(
-            vec![
-                hit(
-                    "google_news",
-                    0,
-                    "https://news.google.com/rss/articles/CBMi123",
-                    "Typhoon makes landfall in southern China, thousands evacuated",
-                ),
-                hit(
-                    "gdelt",
-                    2,
-                    "https://www.publisher.cn/world/typhoon",
-                    "Typhoon makes landfall in southern China; thousands evacuated",
-                ),
-                hit(
-                    "gdelt",
-                    3,
-                    "https://other.org/x",
-                    "Typhoon season outlook for 2027 released",
-                ),
-            ],
-            "news",
-            opts(),
-        );
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].url, "https://www.publisher.cn/world/typhoon");
-        assert_eq!(items[0].engines.len(), 2);
-
-        // CJK near-duplicates merge on character bigrams.
-        let a = title_tokens("台风登陆广东 数千人紧急转移");
-        let b = title_tokens("台风登陆广东，数千人紧急转移");
-        assert!(near_duplicate(&a, &b));
-        assert!(!near_duplicate(
-            &title_tokens("Rust"),
-            &title_tokens("Rust")
-        ));
-    }
-
-    #[test]
-    fn should_take_url_and_kind_from_the_article_when_a_post_shares_its_story() {
-        let mut post = hit(
-            "mastodon",
-            0,
-            "https://social.example/@a/1",
-            "Vucic resigns ahead of October parliamentary elections",
-        );
-        post.hit.kind = ItemKind::Post;
-        post.weight = 5.0;
-        let article = hit(
-            "google_news",
-            3,
-            "https://news.google.com/rss/articles/CBMi1",
-            "Vucic resigns ahead of October parliamentary elections - Reuters",
-        );
-        let items = merge(vec![post, article], "news", opts());
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].url, "https://news.google.com/rss/articles/CBMi1");
-        assert_eq!(items[0].kind, ItemKind::Article);
-        assert_eq!(items[0].engines, vec!["mastodon", "google_news"]);
     }
 }

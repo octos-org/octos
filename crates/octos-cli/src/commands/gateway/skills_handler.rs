@@ -26,26 +26,21 @@ pub async fn handle_skills_command(
                 "No skills installed.\nInstall with: /skills install <user/repo | git-url | local-path>".to_string()
             }
             Ok(entries) => {
-                let mut lines = vec![format!("{} skill(s) installed:", entries.len())];
+                use std::fmt::Write as _;
+                let mut out = format!("{} skill(s) installed:", entries.len());
                 for e in &entries {
-                    let ver = e
-                        .version
-                        .as_deref()
-                        .map(|v| format!(" v{v}"))
-                        .unwrap_or_default();
-                    let src = e
-                        .source_repo
-                        .as_deref()
-                        .map(|s| format!(" (from {s})"))
-                        .unwrap_or_default();
-                    let tools = if e.tool_count > 0 {
-                        format!(" [{} tool(s)]", e.tool_count)
-                    } else {
-                        String::new()
-                    };
-                    lines.push(format!("  {}{}{}{}", e.name, ver, tools, src));
+                    let _ = write!(out, "\n  {}", e.name);
+                    if let Some(ver) = e.version.as_deref() {
+                        let _ = write!(out, " v{ver}");
+                    }
+                    if e.tool_count > 0 {
+                        let _ = write!(out, " [{} tool(s)]", e.tool_count);
+                    }
+                    if let Some(src) = e.source_repo.as_deref() {
+                        let _ = write!(out, " (from {src})");
+                    }
                 }
-                lines.join("\n")
+                out
             }
             Err(e) => format!("Error: {e}"),
         },

@@ -10,15 +10,16 @@ Protocol: `octos-ui/v1alpha1`
 This inventory reconciles the shipped AppUI/UI Protocol wire surface with the
 spec and UPCR documents. The authoritative source remains code:
 
-- commands: `crates/octos-core/src/ui_protocol.rs::UI_PROTOCOL_COMMAND_METHODS`,
+- commands: `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_COMMAND_METHODS`,
   `UI_PROTOCOL_FIRST_SERVER_METHODS`, plus
-  `crates/octos-cli/src/api/ui_protocol_transport.rs::APPUI_EXTRA_METHODS`
+  `crates/octos-server/src/api/oup/constants.rs::APPUI_EXTRA_METHODS`
 - notifications:
-  `crates/octos-core/src/ui_protocol.rs::UI_PROTOCOL_NOTIFICATION_METHODS`
-- executable route fixture:
-  `e2e/fixtures/appui-conformance/m18-route-inventory.json`
-- parity runner:
-  `e2e/scripts/m18-appui-transport-parity-soak.mjs`
+  `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_NOTIFICATION_METHODS`
+- executable route enforcement: the dispatcher's supported-methods table in
+  `crates/octos-server/src/api/ui_protocol_transport.rs`
+- historical (deleted by #3514, no longer executable): the Core-side
+  `e2e/` conformance fixture and parity runner; fixture replay lives on the
+  octoscode-web side (T-0929 decision)
 
 ## Commands
 
@@ -47,6 +48,10 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/messages_page` | shipped REST-to-WS method |
 | `session/status.get` | shipped REST-to-WS method |
 | `session/files.list` | shipped REST-to-WS method |
+| `session/delivered_text/open` | negotiated local AppUI extension to read an editable original, UPCR-2026-R36BA863C |
+| `session/delivered_text/save` | negotiated local AppUI extension to commit one versioned user edit, UPCR-2026-R36BA863C |
+| `session/turn_commit/prepare` | Review complete writer-proven mutations in a Code turn, UPCR-2026-RF89F478A |
+| `session/turn_commit/apply` | Publish the confirmed local Git commit or replay its receipt, UPCR-2026-RF89F478A |
 | `session/files/read` | capability-gated read-only session workspace file chunks, UPCR-2026-057 |
 | `session/execution_environment/read` | capability-gated read-only actual backend/image/tool probe, UPCR-2026-067 |
 | `session/tasks.list` | shipped REST-to-WS method |
@@ -54,7 +59,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/title.set` | shipped REST-to-WS method |
 | `session/delete` | shipped REST-to-WS method |
 | `session/status/read` | shipped AppUI extra, UPCR-2026-017; authenticated existing-session scope UPCR-2026-RC81B9296; durable recovery/fail-closed storage UPCR-2026-R2E4C10A7; host-external advertisement filter UPCR-2026-R63A91C4E |
-| `session/hydrate` | shipped, UPCR-2026-009; bounded message bodies and optional `message_cursor` reads, UPCR-2026-R69DCBC9B |
+| `session/hydrate` | shipped, UPCR-2026-009; bounded message bodies and optional `message_cursor` reads, UPCR-2026-R69DCBC9B; explicit full-history export selection UPCR-2026-R2B71E5ED |
 | `thread/graph/get` | shipped, UPCR-2026-010 |
 | `turn/state/get` | shipped, UPCR-2026-011; `running` field UPCR-2026-031 |
 | `turn/start` | shipped base method; optional `origin` on a host-owned app peer's session or sharing request context (UPCR-2026-034, shared peer conversation; parallel person context) |
@@ -118,7 +123,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `mcp/oauth/cancel` | idempotent OAuth flow cancellation, gate `mcp.oauth.v1`, UPCR-2026-062 |
 | `mcp/oauth/revoke` | profile-scoped token deletion and reconnect, gate `mcp.oauth.v1`, UPCR-2026-062 |
 | `tool/status/list` | shipped AppUI extra, UPCR-2026-017 / UPCR-2026-020 |
-| `profile/skills/list` | shipped AppUI extra when profile store is configured |
+| `profile/skills/list` | shipped AppUI extra when profile store is configured; optional package-local `skills[].description` (UPCR-2026-R54FDFF12) |
 | `profile/skills/registry/search` | shipped AppUI extra when profile store is configured; result adds `server_platform` (Core host platform, UPCR-2026-R79767D0C) |
 | `profile/skills/install` | shipped AppUI extra when profile store is configured |
 | `profile/skills/install_reviewed` | shipped AppUI extra when profile store is configured, gate `profile.skills.reviewed_install.v1`, UPCR-2026-R48CB467B |
@@ -135,7 +140,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/btw` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `user_question/respond` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `session/rollback` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
-| `session/append_message` | shipped, UPCR-2026-042 — record-only history write (no turn, no model call) |
+| `session/append_message` | shipped, UPCR-2026-042 — record-only history write (no turn, no model call); optional `session_ref` binding selection and connection-scoped resolution UPCR-2026-060 |
 | `session/fork` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `monitor/create` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `monitor/list` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
@@ -157,6 +162,13 @@ spec and UPCR documents. The authoritative source remains code:
 | `memory/delete` | synchronous entry delete with id-bound-forget scrub semantics, preconditioned on `version`, UPCR-2026-RD1002E7E |
 | `cron/create` | capability-gated create with server id and exact session/profile origin, UPCR-2026-058 |
 | `cron/delete` | idempotent delete with profile authorization, UPCR-2026-058 |
+| `notification/get` | authenticated interactive read of an owned subscription, eligible private destinations and delivery receipts |
+| `notification/set` | authenticated revision-checked set or revoke for a canonical session or cron job |
+| `im/group_binding/list` | authenticated owner read of one workspace's paginated group bindings and destinations |
+| `im/group_binding/pair` | create a proof challenge for a verified private destination |
+| `im/group_binding/set` | activate a verified pairing or replace a roster at the expected collection revision |
+| `im/group_binding/revoke` | revoke one binding at the expected collection revision |
+| `notification/resolve` | authenticated, read-only resolution of a notification event with ownership and expiry checks |
 | `cron/list` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `cron/toggle` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `launch/resolve` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
@@ -251,9 +263,10 @@ form an additional live stream. See the [spec §14](OCTOS_UI_PROTOCOL_V1_SPEC_20
 | `peer/staged` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `peer/closed` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `background/activity` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
+| `peer/team/message_received` | durable record of a delivered workspace peer message; gated by `peer.team_message_record.v1` (UPCR-2026-RF506E103) |
 
 > **Audit note (2026-08-21):** commands were backfilled from the code constants of
-> truth (`UI_PROTOCOL_COMMAND_METHODS` in `crates/octos-core/src/ui_protocol.rs` plus
+> truth (`UI_PROTOCOL_COMMAND_METHODS` in `crates/octos-ui-protocol/src/ui_protocol.rs` plus
 > `APPUI_EXTRA_METHODS`). Notifications above are now the full
 > `UI_PROTOCOL_NOTIFICATION_METHODS` list. `message/persisted` (UPCR-2026-012) was
 > **retired**: the ledger explicitly skips it (`ui_protocol_ledger.rs:1001`) and tests
@@ -286,8 +299,19 @@ form an additional live stream. See the [spec §14](OCTOS_UI_PROTOCOL_V1_SPEC_20
 snapshot. This raw AppUI extension is handled before the typed notification
 codec by compatible clients and is not part of `UI_PROTOCOL_NOTIFICATION_METHODS`.
 See the workspace-team contract in the OUP specification and
-`crates/octos-cli/src/api/ui_protocol_workspace_team.rs`.
+`crates/octos-server/src/api/ui_protocol_workspace_team.rs`.
 
 The seven `memory/*` methods also accept optional `session_id`, gated by
 `memory.session_scope.v1` (UPCR-2026-068). Omission keeps auth-profile routing;
 explicit scope uses the authorized session binding.
+
+
+### Durable background runs
+
+| Method | Capability | Transport |
+| --- | --- | --- |
+| `task/run/list` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
+| `task/run/read` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
+| `task/run/resume` | `task.background_runs.v1` and `workspace.session_refs.v1` | Authenticated WebSocket |
+
+See [UPCR-2026-R94F8B0DC](../docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R94F8B0DC_DURABLE_BACKGROUND_RUNS.md) for revisions, replay, and retained deliveries.

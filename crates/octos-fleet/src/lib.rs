@@ -9,9 +9,11 @@
 //! This crate is deliberately **self-contained**: its only dependencies
 //! are `redb`, `serde`/`serde_json`, `tokio`, `uuid`, `eyre`, and
 //! `octos-core` (for [`octos_core::SessionKey`]). It has **zero** LLM /
-//! `octos-agent` dependency and is **not** wired into any live path —
-//! the closed task-worker, the outbox consumer, and the keeper land in
-//! later PRs. Everything here is unit-testable against a tempdir redb.
+//! `octos-agent` dependency. It **is** wired into a live path:
+//! `octos-server`'s agent orchestrator instantiates the task-worker via
+//! `crates/octos-server/src/autonomy/agent_orchestrator/fleet_bridge.rs`
+//! with sandbox and agent factories. Everything here remains
+//! unit-testable against a tempdir redb.
 //!
 //! ## The ergonomic layer ([`Fleet`])
 //!
@@ -41,28 +43,23 @@
 
 #![deny(unsafe_code)]
 
-mod digest;
 mod fleet;
 mod grant;
 mod records;
 mod sqlite_ledger;
 mod store;
 
-pub use digest::{Digest, DigestFinding, DigestOptions, digest};
-pub use fleet::{Fleet, FleetSummary, FleetView, PlanEdit, PlanGraphError, TaskSpec, TaskView};
-pub use grant::{
-    BASE_TOOLS, FsGrant, GRANTABLE_TOOLS, GrantError, NetworkGrant, WEB_TOOLS, WorkerGrant,
-};
+pub use fleet::{Fleet, FleetSummary, FleetView, PlanEdit, TaskSpec, TaskView};
+pub use grant::{BASE_TOOLS, FsGrant, GrantError, NetworkGrant, WorkerGrant};
 pub use records::{
     AcceptanceCriterion, AcceptanceVerdict, Attempt, AttemptStatus, ChildResultSnapshot,
-    ChildStatus, DecisionEntry, DecisionKind, DurablePlan, EscalationRequest, EvidenceRef,
-    FailingTest, FleetBudget, FleetChildRecord, FleetEventKind, FleetRecord, FleetStatus, Lease,
-    OutboxEvent, PlanTask, SCHEMA_VERSION, VerificationPhase, VerificationRecord,
-    VerificationRequest, VerificationResult, Verifier, WorkerKind, WorktreeBindRequest,
-    WorktreeBinding,
+    ChildStatus, DurablePlan, EscalationRequest, EvidenceRef, FailingTest, FleetBudget,
+    FleetChildRecord, FleetEventKind, FleetRecord, FleetStatus, Lease, OutboxEvent, PlanTask,
+    SCHEMA_VERSION, VerificationPhase, VerificationRecord, VerificationRequest, VerificationResult,
+    Verifier, WorktreeBindRequest, WorktreeBinding,
 };
 pub use sqlite_ledger::{
-    Decision, Escalation, Finding, Goal, GoalLedger, Task, TaskSettleAuthority, digest_from_ledger,
+    Decision, Escalation, Finding, Goal, GoalLedger, Task, TaskSettleAuthority,
 };
 pub use store::{
     AckOutcome, BeginVerification, BindWorktreeOutcome, CompleteOutcome, DenyEscalationOutcome,

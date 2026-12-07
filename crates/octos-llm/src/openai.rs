@@ -1,5 +1,10 @@
 //! OpenAI (GPT) provider implementation.
 
+mod billing;
+pub use billing::{OpenAiBilling, has_turn_billing, with_turn_billing};
+pub(crate) use billing::{billing_origin, without_turn_billing};
+
+use crate::discovery::{DiscoveryProtocol, ModelOutputDiscovery, OutputProbe};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use futures::StreamExt;
@@ -12,9 +17,7 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::vision;
 
-use crate::cache_manifest::{
-    PromptCacheInputManifest, prompt_cache_features_enabled, without_cache_markers,
-};
+use crate::cache_manifest::prompt_cache_features_enabled;
 use crate::config::ChatConfig;
 use crate::provider::{LlmProvider, endpoint_label_from_base_url};
 use crate::sse::SseEvent;
@@ -95,8 +98,10 @@ impl ModelHints {
 
         let is_o_series = m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4");
 
-        let uses_completion_tokens =
-            is_o_series || m.starts_with("gpt-5") || m.starts_with("gpt-4.1");
+        let uses_completion_tokens = is_o_series
+            || m.starts_with("gpt-5")
+            || m.starts_with("gpt-6")
+            || m.starts_with("gpt-4.1");
 
         // kimi-k3 pins its sampling params server-side (temperature=1.0,
         // top_p=0.95, …) and rejects overrides, so never send temperature. The
@@ -106,8 +111,10 @@ impl ModelHints {
         // "invalid temperature: only 1 is allowed for this model".
         let fixed_temperature = is_o_series
             || m.starts_with("gpt-5")
+            || m.starts_with("gpt-6")
             || m.contains("kimi-k2")
             || m.contains("kimi-k3")
+            || m.contains("minimax-m4")
             || m == "k3"
             // Kimi Code context-window variants (`k3-256k`) share the
             // temperature restriction; dash-prefix only, so an unrelated
@@ -168,6 +175,10 @@ impl ModelHints {
             // already pin temperature above; they must get the graded style
             // too or `/thinking` is a no-op.)
             ReasoningStyle::EffortLowHighMax
+        } else if m.contains("minimax-m4") {
+            // MiniMax-M4 has always-on adaptive reasoning (low|medium|high|xhigh|max,
+            // default max) and rejects reasoning_effort:"none" with HTTP 400.
+            ReasoningStyle::EffortAlwaysOn
         } else if m.contains("glm-4.5")
             || m.contains("glm-4.6")
             || m.contains("glm-5")
@@ -183,7 +194,11 @@ impl ModelHints {
             // `build_anthropic_thinking`; this arm only governs a GLM added
             // through an OpenAI-compatible endpoint.
             ReasoningStyle::ThinkingToggle
-        } else if m.starts_with("grok-4") || is_o_series || m.starts_with("gpt-5") {
+        } else if m.starts_with("grok-4")
+            || is_o_series
+            || m.starts_with("gpt-5")
+            || m.starts_with("gpt-6")
+        {
             ReasoningStyle::Effort
         } else {
             ReasoningStyle::None
@@ -214,7 +229,7 @@ pub enum ReasoningStyle {
     #[default]
     None,
     /// Top-level `reasoning_effort: "low"|"medium"|"high"` — OpenAI chat-completions
-    /// reasoning models (o-series / gpt-5) and xAI Grok.
+    /// reasoning models (o-series / gpt-5 / gpt-6) and xAI Grok.
     Effort,
     /// `reasoning_effort` plus `thinking: {"type": "enabled"}` — DeepSeek V4.
     EffortAndThinkingToggle,
@@ -229,6 +244,10 @@ pub enum ReasoningStyle {
     /// `"max"` (NOT clamped to "high" like the Effort style). No effort configured
     /// ⇒ nothing emitted (K3 still thinks — its server-side `max` default).
     EffortLowHighMax,
+    /// Top-level `reasoning_effort: "low"|"medium"|"high"|"max"` where reasoning
+    /// is always on and `"none"` is rejected — MiniMax M4. `Disabled` omits the
+    /// field rather than sending `"none"`.
+    EffortAlwaysOn,
     /// Binary `thinking: {"type": "enabled"}` toggle with NO `reasoning_effort` —
     /// GLM-4.5+/5.x (Zhipu / Z.ai), which control thinking via enable/disable and
     /// do not accept graded effort. Any configured effort level ENABLES thinking;
@@ -263,7 +282,9 @@ fn tool_call_arguments_to_wire(arguments: &serde_json::Value) -> String {
 }
 
 /// OpenAI GPT provider.
+#[derive(Clone)]
 pub struct OpenAIProvider {
+    output_probe: OutputProbe,
     client: Client,
     /// Separate client for streaming requests, built without a total request
     /// timeout so a healthy long generation is never cut off mid-stream. See
@@ -305,6 +326,7 @@ impl OpenAIProvider {
         let model = model.into();
         let hints = ModelHints::detect(&model);
         Self {
+            output_probe: Default::default(),
             client: crate::provider::build_http_client(
                 crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
                 crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
@@ -331,6 +353,7 @@ impl OpenAIProvider {
 
     /// Set a custom base URL (for Azure, local proxies, etc.).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.output_probe = Default::default();
         let url = base_url.into();
         let official = is_official_openai_base_url(&url);
         // Affinity is official-endpoint-only by default; an explicit builder
@@ -430,8 +453,12 @@ impl OpenAIProvider {
     /// POST a non-streaming chat request. Factored so the graceful
     /// image-modality fallback can re-send a rebuilt (text-only) request
     /// without duplicating the wire setup.
-    async fn post_chat(&self, request: &OpenAIRequest<'_>) -> Result<reqwest::Response> {
-        self.client
+    async fn post_chat(
+        &self,
+        request: &OpenAIRequest<'_>,
+    ) -> Result<(reqwest::Response, Option<billing::Attempt>)> {
+        let builder = self
+            .client
             .post(format!("{}/chat/completions", self.base_url))
             .header(
                 "Authorization",
@@ -441,23 +468,16 @@ impl OpenAIProvider {
             .timeout(std::time::Duration::from_secs(
                 crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
             ))
-            .json(request)
-            .send()
-            .await
-            .inspect_err(|error| crate::provider::log_android_transport_failure(error, false))
-            .wrap_err_with(|| {
-                crate::provider::transport_error_message(
-                    false,
-                    &self.provider_label,
-                    &self.model,
-                    crate::provider::ApiStyle::OpenAiChatCompletions,
-                )
-            })
+            .json(request);
+        self.send_chat(builder, false).await
     }
 
     /// POST a streaming chat request (adds `stream` + `stream_options`).
     /// Factored for the same image-modality fallback as [`Self::post_chat`].
-    async fn post_chat_stream(&self, request: &OpenAIRequest<'_>) -> Result<reqwest::Response> {
+    async fn post_chat_stream(
+        &self,
+        request: &OpenAIRequest<'_>,
+    ) -> Result<(reqwest::Response, Option<billing::Attempt>)> {
         let mut body = serde_json::to_value(request).wrap_err_with(|| {
             self.operational_message(crate::provider::OperationalStage::SerializeRequest)
         })?;
@@ -474,25 +494,16 @@ impl OpenAIProvider {
         // Stream client: no total timeout, so a long healthy generation is not
         // cut off. Stalls are bounded by the client's per-read timeout and the
         // agent's stream-timeout guards (see build_streaming_http_client).
-        self.stream_client
+        let builder = self
+            .stream_client
             .post(format!("{}/chat/completions", self.base_url))
             .header(
                 "Authorization",
                 format!("Bearer {}", self.api_key.expose_secret()),
             )
             .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .inspect_err(|error| crate::provider::log_android_transport_failure(error, true))
-            .wrap_err_with(|| {
-                crate::provider::transport_error_message(
-                    true,
-                    &self.provider_label,
-                    &self.model,
-                    crate::provider::ApiStyle::OpenAiChatCompletions,
-                )
-            })
+            .json(&body);
+        self.send_chat(builder, true).await
     }
 
     /// Lane-attributed wording for operational failures (see
@@ -520,13 +531,14 @@ impl OpenAIProvider {
         config: &'a ChatConfig,
         force_text_only: bool,
     ) -> OpenAIRequest<'a> {
-        self.build_request_stripping(messages, tools, config, force_text_only, false)
+        self.build_request_stripping(messages, tools, config, force_text_only, false, false)
     }
 
     /// `build_request` with the retry legs spelled out: `force_text_only`
     /// strips images (and video), `force_no_video` strips only the video
     /// parts — the leg for an endpoint that takes images but answered a
-    /// `video_url` part with a refusal.
+    /// `video_url` part with a refusal — and `force_current_images_only`
+    /// omits older retained tool images while keeping the current batch.
     fn build_request_stripping<'a>(
         &'a self,
         messages: &'a [Message],
@@ -534,12 +546,15 @@ impl OpenAIProvider {
         config: &'a ChatConfig,
         force_text_only: bool,
         force_no_video: bool,
+        force_current_images_only: bool,
     ) -> OpenAIRequest<'a> {
         // Effective content hints: honour the configured `lacks_vision` /
-        // `lacks_video`, and additionally strip on the retry legs.
+        // `lacks_video` / `retain_tool_images`, and additionally strip on retry legs.
         let mut content_hints = self.hints.clone();
         content_hints.lacks_vision = content_hints.lacks_vision || force_text_only;
         content_hints.lacks_video = content_hints.lacks_video || force_text_only || force_no_video;
+        content_hints.retain_tool_images =
+            content_hints.retain_tool_images && !force_current_images_only;
         // #2480: re-run the tool's symlink-ancestor walk at request build for
         // media paths inside the validated workspace.
         let scope_root = config.media_scope_root.as_deref();
@@ -764,11 +779,13 @@ impl OpenAIProvider {
                             ReasoningStyle::ThinkingToggle
                             | ReasoningStyle::EffortAndThinkingToggle,
                         ) => (None, Some(disabled())),
-                        // Kimi K3 has no documented off value. Omitting the
-                        // control preserves the provider default.
+                        // Kimi K3 and MiniMax M4 have no off value (reject `"none"`).
+                        // Omitting the control preserves the provider default.
                         (
                             RE::Disabled,
-                            ReasoningStyle::EffortLowHighMax | ReasoningStyle::EffortMaxOnly,
+                            ReasoningStyle::EffortLowHighMax
+                            | ReasoningStyle::EffortAlwaysOn
+                            | ReasoningStyle::EffortMaxOnly,
                         ) => (None, None),
                         // Standard and generic OpenAI-compatible endpoints use
                         // reasoning_effort:"none" to disable reasoning.
@@ -784,6 +801,17 @@ impl OpenAIProvider {
                                 RE::Disabled => unreachable!(),
                                 RE::Low => "low",
                                 RE::Medium | RE::High => "high",
+                                RE::Max => "max",
+                            };
+                            (Some(e), None)
+                        }
+                        // MiniMax M4: low|medium|high|max (thinking always on).
+                        (_, ReasoningStyle::EffortAlwaysOn) => {
+                            let e = match effort {
+                                RE::Disabled => unreachable!(),
+                                RE::Low => "low",
+                                RE::Medium => "medium",
+                                RE::High => "high",
                                 RE::Max => "max",
                             };
                             (Some(e), None)
@@ -818,16 +846,28 @@ impl OpenAIProvider {
                 _ => (None, None),
             };
 
+        let output = self
+            .request_output_tokens(config, messages, tools)
+            .or_else(|| {
+                billing::has_turn_billing().then(|| crate::context::max_output_tokens(&self.model))
+            });
+        tracing::debug!(
+            target: "octos.llm.output",
+            model = %self.model,
+            provider = %self.provider_label,
+            max_output_tokens = ?output,
+            "building chat completion request"
+        );
         OpenAIRequest {
             model: &self.model,
             messages: openai_messages,
             max_tokens: if self.hints.uses_completion_tokens {
                 None
             } else {
-                config.max_tokens
+                output
             },
             max_completion_tokens: if self.hints.uses_completion_tokens {
-                config.max_tokens.or(Some(4096))
+                output
             } else {
                 None
             },
@@ -867,60 +907,6 @@ impl OpenAIProvider {
             tool_choice: config.tool_choice.openai_chat_wire(!tools.is_empty()),
         }
     }
-
-    fn prompt_cache_input_manifest(
-        &self,
-        request: &OpenAIRequest<'_>,
-        config: &ChatConfig,
-    ) -> PromptCacheInputManifest {
-        let normalized = without_cache_markers(
-            serde_json::to_value(request).unwrap_or_else(|_| serde_json::json!({})),
-        );
-        let mut stable = Vec::new();
-        let mut conversation = Vec::new();
-        if let Some(messages) = normalized
-            .get("messages")
-            .and_then(|value| value.as_array())
-        {
-            for (index, message) in messages.iter().enumerate() {
-                let role = message
-                    .get("role")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("unknown");
-                let segment = (format!("message:{index}:{role}"), message.clone());
-                if role == "system" || role == "developer" {
-                    stable.push(segment);
-                } else {
-                    conversation.push(segment);
-                }
-            }
-        }
-        if let Some(tools) = normalized.get("tools").and_then(|value| value.as_array()) {
-            stable.extend(
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(index, tool)| (format!("tool:{index}"), tool.clone())),
-            );
-        }
-        let metadata = self.provider_metadata();
-        PromptCacheInputManifest::from_normalized_segments(
-            metadata.provider,
-            metadata.model,
-            config
-                .prompt_cache_context
-                .as_ref()
-                .map(|context| context.epoch_id.as_str()),
-            stable,
-            conversation,
-        )
-    }
-
-    fn trace_prompt_cache_input(&self, request: &OpenAIRequest<'_>, config: &ChatConfig) {
-        if tracing::enabled!(target: "octos.prompt_cache", tracing::Level::TRACE) {
-            self.prompt_cache_input_manifest(request, config).trace();
-        }
-    }
 }
 
 /// Request keys octos sets via dedicated `OpenAIRequest` fields; if an operator
@@ -942,6 +928,60 @@ const RESERVED_SAMPLING_KEYS: &[&str] = &[
     "tool_choice",
 ];
 
+impl ModelOutputDiscovery for OpenAIProvider {
+    fn output_endpoint(&self) -> Option<(&OutputProbe, DiscoveryProtocol, &str, &str)> {
+        Some((
+            &self.output_probe,
+            DiscoveryProtocol::OpenAICompatible,
+            &self.base_url,
+            self.api_key.expose_secret(),
+        ))
+    }
+}
+
+/// Some compatible endpoints return their exact tokenizer counts on an oversized
+/// request. Keep the prompt and attachments byte-identical for the single retry.
+fn fit_rejected_output(request: &mut OpenAIRequest<'_>, body: &str) -> bool {
+    fn remaining(body: &str, sent_output: u32) -> Option<u32> {
+        let error: serde_json::Value = serde_json::from_str(body).ok()?;
+        let message = error["error"]["message"].as_str()?;
+        let (_, counts) = message.split_once("maximum context length is ")?;
+        let (window, counts) = counts.split_once(" tokens. However, you requested ")?;
+        let (total, counts) = counts.split_once(" tokens (")?;
+        let (input, counts) = counts.split_once(" in the messages, ")?;
+        let (output, _) = counts.split_once(" in the completion)")?;
+        let (window, total, input, output): (u32, u32, u32, u32) = (
+            window.parse().ok()?,
+            total.parse().ok()?,
+            input.parse().ok()?,
+            output.parse().ok()?,
+        );
+        let available = window.checked_sub(input)?;
+        (output == sent_output
+            && input.checked_add(output)? == total
+            && available > 0
+            && available < sent_output)
+            .then_some(available)
+    }
+    let Some(output) = request
+        .max_tokens
+        .as_mut()
+        .or(request.max_completion_tokens.as_mut())
+    else {
+        return false;
+    };
+    let Some(available) = remaining(body, *output) else {
+        return false;
+    };
+    tracing::info!(
+        requested = *output,
+        available,
+        "retrying with output space measured by the endpoint"
+    );
+    *output = available;
+    true
+}
+
 #[async_trait]
 impl LlmProvider for OpenAIProvider {
     async fn chat(
@@ -950,9 +990,9 @@ impl LlmProvider for OpenAIProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        let request = self.build_request(messages, tools, config, false);
-        self.trace_prompt_cache_input(&request, config);
-        let mut response = self.post_chat(&request).await?;
+        let config = &self.output_config(config, messages, tools).await;
+        let mut request = self.build_request(messages, tools, config, false);
+        let (mut response, mut attempt) = self.post_chat(&request).await?;
 
         // Graceful image-modality fallback: a vision-capable model behind a
         // proxy that rejects `image_url` parts (or a genuinely text-only
@@ -964,12 +1004,35 @@ impl LlmProvider for OpenAIProvider {
         // `video_url` (DeepSeek answers 422 naming the part) gets the request
         // again with the video parts replaced by a note, so the turn proceeds
         // and the model is told what it did not get to see.
+        if response.status().as_u16() == 413
+            && !self.hints.lacks_vision
+            && self.hints.retain_tool_images
+            && crate::current_llm_call_policy() != crate::LlmCallPolicy::FailFast
+            && crate::tool_media::has_retained_historical_images(messages)
+        {
+            tracing::warn!(
+                provider = %self.provider_label,
+                model = %self.model,
+                "endpoint rejected request payload size (413); retrying with current-batch images only"
+            );
+            let retry = self.build_request_stripping(messages, tools, config, false, false, true);
+            (response, attempt) = self.post_chat(&retry).await?;
+        }
+
         let status = response.status().as_u16();
-        if (status == 400 || status == 422) && request_has_user_media(messages, &self.hints) {
+        if (status == 400 || status == 422)
+            && (request
+                .max_tokens
+                .or(request.max_completion_tokens)
+                .is_some()
+                || request_has_user_media(messages, &self.hints))
+        {
             let body = response.text().await.unwrap_or_default();
             let fail_fast = crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
             let keeps_images = must_keep_its_images(messages, &self.hints, &body);
-            let retry = if !fail_fast
+            let retry = if !fail_fast && fit_rejected_output(&mut request, &body) {
+                Some(request)
+            } else if !fail_fast
                 && request_has_user_videos(messages, &self.hints)
                 && is_video_modality_error(&body)
             {
@@ -979,7 +1042,7 @@ impl LlmProvider for OpenAIProvider {
                     status,
                     "endpoint rejected video content; retrying without video"
                 );
-                Some(self.build_request_stripping(messages, tools, config, false, true))
+                Some(self.build_request_stripping(messages, tools, config, false, true, false))
             } else if !fail_fast
                 && !keeps_images
                 && request_has_user_images(messages, &self.hints)
@@ -997,8 +1060,7 @@ impl LlmProvider for OpenAIProvider {
             };
             match retry {
                 Some(retry) => {
-                    self.trace_prompt_cache_input(&retry, config);
-                    response = self.post_chat(&retry).await?;
+                    (response, attempt) = self.post_chat(&retry).await?;
                 }
                 None => {
                     let body = unretried_body(keeps_images, &body);
@@ -1015,6 +1077,7 @@ impl LlmProvider for OpenAIProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let body = response.text().await.unwrap_or_default();
             // Route through LlmError so the loop-boundary classifier
             // (`HarnessError::classify_report`) can downcast and pick the
@@ -1035,13 +1098,12 @@ impl LlmProvider for OpenAIProvider {
                 &body,
                 format!("{}/{}", self.provider_label, self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::OpenAiChatCompletions)
             .into());
         }
 
-        let api_response: OpenAIResponse = response.json().await.wrap_err_with(|| {
-            self.operational_message(crate::provider::OperationalStage::ParseResponse)
-        })?;
+        let api_response = self.decode_chat_response(response, attempt).await?;
 
         let choice = api_response.choices.into_iter().next().ok_or_else(|| {
             eyre::Report::msg(
@@ -1161,18 +1223,41 @@ impl LlmProvider for OpenAIProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
-        let request = self.build_request(messages, tools, config, false);
-        self.trace_prompt_cache_input(&request, config);
-        let mut response = self.post_chat_stream(&request).await?;
+        let config = &self.output_config(config, messages, tools).await;
+        let mut request = self.build_request(messages, tools, config, false);
+        let (mut response, mut attempt) = self.post_chat_stream(&request).await?;
 
         // Graceful image-modality fallback (see `chat()`): retry once
         // text-only if the endpoint rejected the image content parts.
+        if response.status().as_u16() == 413
+            && !self.hints.lacks_vision
+            && self.hints.retain_tool_images
+            && crate::current_llm_call_policy() != crate::LlmCallPolicy::FailFast
+            && crate::tool_media::has_retained_historical_images(messages)
+        {
+            tracing::warn!(
+                provider = %self.provider_label,
+                model = %self.model,
+                "endpoint rejected request payload size (413); retrying with current-batch images only (stream)"
+            );
+            let retry = self.build_request_stripping(messages, tools, config, false, false, true);
+            (response, attempt) = self.post_chat_stream(&retry).await?;
+        }
+
         let status = response.status().as_u16();
-        if (status == 400 || status == 422) && request_has_user_media(messages, &self.hints) {
+        if (status == 400 || status == 422)
+            && (request
+                .max_tokens
+                .or(request.max_completion_tokens)
+                .is_some()
+                || request_has_user_media(messages, &self.hints))
+        {
             let text = response.text().await.unwrap_or_default();
             let fail_fast = crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
             let keeps_images = must_keep_its_images(messages, &self.hints, &text);
-            let retry = if !fail_fast
+            let retry = if !fail_fast && fit_rejected_output(&mut request, &text) {
+                Some(request)
+            } else if !fail_fast
                 && request_has_user_videos(messages, &self.hints)
                 && is_video_modality_error(&text)
             {
@@ -1182,7 +1267,7 @@ impl LlmProvider for OpenAIProvider {
                     status,
                     "endpoint rejected video content; retrying without video (stream)"
                 );
-                Some(self.build_request_stripping(messages, tools, config, false, true))
+                Some(self.build_request_stripping(messages, tools, config, false, true, false))
             } else if !fail_fast
                 && !keeps_images
                 && request_has_user_images(messages, &self.hints)
@@ -1199,12 +1284,11 @@ impl LlmProvider for OpenAIProvider {
                 None
             };
             if let Some(retry) = retry {
-                self.trace_prompt_cache_input(&retry, config);
-                response = self.post_chat_stream(&retry).await?;
+                (response, attempt) = self.post_chat_stream(&retry).await?;
             } else {
                 let body = unretried_body(keeps_images, &text);
                 return Err(crate::error::LlmError::from_status_with_label(
-                    400,
+                    status,
                     &body,
                     format!("{}/{}", self.provider_label, self.model),
                 )
@@ -1215,6 +1299,7 @@ impl LlmProvider for OpenAIProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let text = response.text().await.unwrap_or_default();
             let body = crate::provider::truncate_error_body(&text);
             // Codex round-2 MINOR: see chat() — thread provider_label so
@@ -1224,15 +1309,27 @@ impl LlmProvider for OpenAIProvider {
                 &body,
                 format!("{}/{}", self.provider_label, self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::OpenAiChatCompletions)
             .into());
         }
 
         let sse_stream = crate::sse::parse_sse_response(response);
+        if let Some(attempt) = attempt {
+            return Ok(attempt.stream(sse_stream));
+        }
         let event_stream =
             sse_stream.flat_map(|event| futures::stream::iter(parse_openai_sse_events(&event)));
 
         Ok(Box::pin(event_stream))
+    }
+
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.output_probe.cached()
+    }
+
+    async fn ensure_ready(&self) {
+        self.probe_output_limits_once().await;
     }
 
     fn accepts_image_input(&self) -> bool {
@@ -1451,7 +1548,7 @@ fn unretried_body(keeps_images: bool, body: &str) -> String {
 }
 
 /// Leads the error of a request refused for an image its task requires.
-pub const REQUIRED_IMAGE_REFUSED: &str = "required image not delivered: the endpoint refuses \
+pub(crate) const REQUIRED_IMAGE_REFUSED: &str = "required image not delivered: the endpoint refuses \
     image input, and the request was not sent again without it.";
 
 /// Whether the request carries at least one user-uploaded image we would have
@@ -1776,6 +1873,13 @@ struct PromptTokensDetails {
 // --- Streaming SSE helpers (shared with OpenRouter) ---
 
 pub(crate) fn parse_openai_sse_events(event: &SseEvent) -> Vec<StreamEvent> {
+    parse_openai_sse_with_usage(event, None)
+}
+
+fn parse_openai_sse_with_usage(
+    event: &SseEvent,
+    final_usage: Option<(&mut Option<serde_json::Value>, bool)>,
+) -> Vec<StreamEvent> {
     if event.data == "[DONE]" {
         return vec![];
     }
@@ -1794,7 +1898,7 @@ pub(crate) fn parse_openai_sse_events(event: &SseEvent) -> Vec<StreamEvent> {
         return vec![StreamEvent::Error(msg)];
     }
 
-    let data: serde_json::Value = match serde_json::from_str(&event.data) {
+    let mut data: serde_json::Value = match serde_json::from_str(&event.data) {
         Ok(v) => v,
         Err(e) => {
             return vec![StreamEvent::Error(format!(
@@ -1880,6 +1984,18 @@ pub(crate) fn parse_openai_sse_events(event: &SseEvent) -> Vec<StreamEvent> {
             cache_write_tokens: cache_write,
             ..Default::default()
         }));
+    }
+
+    if let Some((slot, finished)) = final_usage
+        && data["usage"].is_object()
+        && data["choices"].as_array().is_some_and(|choices| {
+            (finished && choices.is_empty())
+                || choices
+                    .iter()
+                    .any(|choice| choice["finish_reason"].is_string())
+        })
+    {
+        *slot = Some(data["usage"].take());
     }
 
     events

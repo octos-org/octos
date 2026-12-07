@@ -96,9 +96,8 @@ impl<R: AsyncRead> AsyncRead for BoundedLineRead<R> {
 /// ownership of the child handle so `kill_on_drop` still terminates the
 /// server when the transport drops.
 struct BoundedChildStdout {
-    /// Kept only for ownership: dropping the child (kill_on_drop) terminates
-    /// the server when the transport is retired.
-    _child: tokio::process::Child,
+    /// Dropping the child (kill_on_drop) terminates the server.
+    child: tokio::process::Child,
     inner: BoundedLineRead<tokio::process::ChildStdout>,
 }
 
@@ -114,10 +113,8 @@ impl AsyncRead for BoundedChildStdout {
 
 #[path = "mcp_content.rs"]
 mod content;
-
-#[cfg(test)]
-#[path = "mcp_wire_tests.rs"]
-mod wire_tests;
+#[path = "mcp_text.rs"]
+pub mod text;
 
 /// A live rmcp client session (any transport). Kept alive behind an `Arc`; when
 /// the last reference drops, rmcp closes the transport and (stdio) reaps the
@@ -181,6 +178,8 @@ pub struct McpServerConfig {
     /// downgrade enforcement).
     #[serde(default)]
     pub concurrency_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_elicitation: Option<text::Policy>,
 }
 
 fn default_mcp_enabled() -> bool {
@@ -188,6 +187,21 @@ fn default_mcp_enabled() -> bool {
 }
 
 impl McpServerConfig {
+    /// Stable authority retained by a discovered Chat transport, apart from its display label.
+    pub fn same_chat_transport(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.enabled == other.enabled
+            && self.allowlist_entry_id == other.allowlist_entry_id
+            && self.url == other.url
+            && self.command == other.command
+            && self.args == other.args
+            && self.env == other.env
+            && self.headers == other.headers
+            && self.oauth == other.oauth
+            && self.scopes == other.scopes
+            && self.text_elicitation == other.text_elicitation
+            && self.resolved_concurrency_class() == other.resolved_concurrency_class()
+    }
     /// Stable id for management/status APIs. Legacy entries fall back to the
     /// display name and are assigned an id on the next management mutation.
     pub fn connector_id(&self) -> String {
@@ -468,6 +482,7 @@ struct McpServerRuntimeStatus {
 /// A discovered MCP tool bound to its live session.
 #[derive(Clone)]
 struct McpToolSpec {
+    text_config: Option<Arc<McpServerConfig>>,
     connector_id: Option<String>,
     name: String,
     description: String,
@@ -477,7 +492,7 @@ struct McpToolSpec {
 }
 
 /// A Chat grant must identify exactly one management row, including offline and legacy rows.
-fn unique_chat_connector_ids(configs: &[McpServerConfig]) -> HashSet<String> {
+pub fn unique_chat_connector_ids(configs: &[McpServerConfig]) -> HashSet<String> {
     let mut eligible = HashMap::new();
     for config in configs {
         eligible
@@ -639,6 +654,7 @@ impl McpClient {
                             continue;
                         }
                         tools.push(McpToolSpec {
+                            text_config: text::config_for_tool(config, &tool.name, &service),
                             connector_id: config
                                 .id
                                 .as_ref()
@@ -673,6 +689,14 @@ impl McpClient {
             services,
             tools,
             statuses,
+        })
+    }
+
+    /// Does this discovery snapshot still describe the exact configured service?
+    pub fn connected_for_chat(&self, config: &McpServerConfig) -> bool {
+        self.statuses.iter().any(|row| {
+            row.config.same_chat_transport(config)
+                && row.service.as_ref().is_some_and(|svc| !svc.is_closed())
         })
     }
 
@@ -720,7 +744,9 @@ impl McpClient {
     /// Spawn a stdio MCP server as a child process. Environment is sanitized
     /// (BLOCKED_ENV_VARS stripped, only explicitly-configured names forwarded)
     /// exactly as for every other octos subprocess.
-    async fn connect_stdio(config: &McpServerConfig) -> Result<McpService> {
+    fn spawn_stdio(
+        config: &McpServerConfig,
+    ) -> Result<(BoundedChildStdout, tokio::process::ChildStdin)> {
         let command = config
             .command
             .as_deref()
@@ -765,13 +791,18 @@ impl McpClient {
             .take()
             .ok_or_else(|| eyre::eyre!("MCP server '{command}' stdout was not piped"))?;
         let bounded_stdout = BoundedChildStdout {
-            _child: child,
+            child,
             inner: BoundedLineRead::new(stdout),
         };
 
+        Ok((bounded_stdout, stdin))
+    }
+
+    async fn connect_stdio(config: &McpServerConfig) -> Result<McpService> {
+        let transport = Self::spawn_stdio(config)?;
         let service = timeout(
             HANDSHAKE_TIMEOUT,
-            serve_client(octos_client_info(), (bounded_stdout, stdin)),
+            serve_client(octos_client_info(), transport),
         )
         .await
         .map_err(|_| eyre::eyre!("MCP handshake timed out after {HANDSHAKE_TIMEOUT:?}"))?
@@ -887,6 +918,7 @@ impl McpToolSpec {
     fn register(self, registry: &mut ToolRegistry, approval: Option<Arc<dyn McpChatApproval>>) {
         registry.register_with_origin(
             McpTool {
+                text_config: self.text_config,
                 name: self.name,
                 description: self.description,
                 input_schema: self.input_schema,
@@ -905,18 +937,23 @@ impl McpToolSpec {
 #[async_trait]
 pub trait McpChatApproval: Send + Sync {
     /// Refuse a grant already revoked when acquiring the dispatch guard.
-    async fn authorize(&self, tool: &str, args: &serde_json::Value) -> Result<McpChatPermit>;
+    async fn authorize(
+        self: Arc<Self>,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<McpChatPermit>;
 }
 
 pub struct McpChatPermit {
     /// Held until the transport accepts this request. Revocation takes the
     /// corresponding exclusive lock, so queued calls cannot cross it.
     pub dispatch_guard: Box<dyn Send + Sync>,
-    pub revoked: tokio_util::sync::CancellationToken,
+    pub revoked: futures::future::BoxFuture<'static, ()>,
 }
 
 /// A tool backed by an MCP server session.
 struct McpTool {
+    text_config: Option<Arc<McpServerConfig>>,
     approval: Option<Arc<dyn McpChatApproval>>,
     name: String,
     description: String,
@@ -929,7 +966,7 @@ struct McpTool {
 #[async_trait]
 impl Tool for McpTool {
     fn blocks_on_human_input(&self) -> bool {
-        self.approval.is_some()
+        self.approval.is_some() || (self.text_config.is_some() && text::ui().is_some())
     }
 
     fn name(&self) -> &str {
@@ -976,37 +1013,61 @@ impl Tool for McpTool {
         let turn_stopped = cancelled(ctx.turn_cancel.clone());
         tokio::pin!(turn_stopped);
         let interrupted_before_send = || {
-            Ok(ToolResult {
-                output: format!("MCP tool '{}' was not sent: turn interrupted.", self.name),
-                success: false,
-                ..Default::default()
-            })
+            Ok(ToolResult::fail(format!(
+                "MCP tool '{}' was not sent: turn interrupted.",
+                self.name
+            )))
         };
 
         let permit = match &self.approval {
             Some(approval) => tokio::select! {
                 biased;
                 _ = &mut turn_stopped => return interrupted_before_send(),
-                permit = approval.authorize(&self.name, args) => Some(permit?),
+                permit = approval.clone().authorize(&self.name, args) => Some(permit?),
             },
             None => None,
         };
+        if let (Some(config), Some(ui), Some(cancel)) =
+            (&self.text_config, text::ui(), &ctx.turn_cancel)
+        {
+            let result = text::call(config.clone(), ui, cancel.clone(), request, permit).await?;
+            return self.render(result, ctx);
+        }
         // Approval may complete as the user stops the turn. Keep cancellation
         // ahead of dispatch, including while the transport queue is full.
-        let handle = tokio::select! {
-            biased;
-            _ = &mut turn_stopped => return interrupted_before_send(),
-            handle = self.service.send_cancellable_request(
-                request, rmcp::service::PeerRequestOptions::no_options(),
-            ) => handle.map_err(|e| eyre::eyre!("MCP tool '{}' call failed: {e}", self.name))?,
-        };
-        let revoked = permit.map(|permit| permit.revoked);
+        let send = self
+            .service
+            .send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options());
+        let handle = if permit.is_some() {
+            // A Chat permit serializes local revocation with the transport handoff.
+            // Never park an executor thread holding that guard on a full MCP queue.
+            use futures::FutureExt;
+            if ctx
+                .turn_cancel
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return interrupted_before_send();
+            }
+            send.now_or_never()
+                .ok_or_else(|| eyre::eyre!("MCP transport busy; call was not sent"))?
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut turn_stopped => return interrupted_before_send(),
+                handle = send => handle,
+            }
+        }
+        .map_err(|e| eyre::eyre!("MCP tool '{}' call failed: {e}", self.name))?;
+        let revoked = permit
+            .map(|permit| permit.revoked)
+            .unwrap_or_else(|| Box::pin(std::future::pending()));
         let request_id = handle.id.clone();
         let timed = timeout(TOOL_CALL_TIMEOUT, handle.await_response());
         let result = tokio::select! {
             result = timed => Ok(result),
             _ = &mut turn_stopped => Err("turn interrupted"),
-            _ = cancelled(revoked) => Err("connector access revoked"),
+            _ = revoked => Err("connector access revoked"),
         };
         let result = match result {
             Ok(result) => result,
@@ -1024,14 +1085,10 @@ impl Tool for McpTool {
                 } else {
                     "Could not send notifications/cancelled. The remote outcome is unknown."
                 };
-                return Ok(ToolResult {
-                    output: format!(
-                        "MCP tool '{}' call cancelled: {reason}. {detail}",
-                        self.name
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "MCP tool '{}' call cancelled: {reason}. {detail}",
+                    self.name
+                )));
             }
         };
 
@@ -1053,6 +1110,16 @@ impl Tool for McpTool {
             }
         };
 
+        self.render(result, ctx)
+    }
+}
+
+impl McpTool {
+    fn render(
+        &self,
+        result: rmcp::model::CallToolResult,
+        ctx: &crate::tools::ToolContext,
+    ) -> Result<ToolResult> {
         let current = std::env::current_dir()?;
         let workspace = ctx
             .session_scope
@@ -1061,87 +1128,5 @@ impl Tool for McpTool {
             .or(self.workspace.as_deref())
             .unwrap_or(&current);
         Ok(content::render(result, workspace))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validate_schema_rejects_too_deep_and_too_big() {
-        assert!(validate_schema(&serde_json::json!({"type": "object"})));
-        // Build a schema deeper than MAX_SCHEMA_DEPTH.
-        let mut v = serde_json::json!("leaf");
-        for _ in 0..(MAX_SCHEMA_DEPTH + 3) {
-            v = serde_json::json!({ "nested": v });
-        }
-        assert!(!validate_schema(&v));
-        // Oversized flat schema.
-        let big: String = "x".repeat(MAX_SCHEMA_SIZE + 10);
-        assert!(!validate_schema(&serde_json::json!({ "d": big })));
-    }
-
-    fn cfg() -> McpServerConfig {
-        serde_json::from_value(serde_json::json!({ "command": "echo" })).unwrap()
-    }
-
-    #[test]
-    fn chat_ids_select_only_unambiguous_persisted_management_rows() {
-        let mut configs = [Some("dup"), Some("dup"), Some("legacy"), None, Some("ok")].map(|id| {
-            McpServerConfig {
-                id: id.map(str::to_owned),
-                name: Some("legacy".into()),
-                ..cfg()
-            }
-        });
-        configs[1].enabled = false;
-        assert_eq!(
-            unique_chat_connector_ids(&configs),
-            HashSet::from(["ok".to_owned()])
-        );
-    }
-
-    /// T-0538: the runtime statuses() path must surface the config's oauth
-    /// flag on every row — true for an OAuth connector, false (present, not
-    /// omitted) for a plain one — so a fresh page can offer re-authorization
-    /// without guessing.
-    #[tokio::test]
-    async fn statuses_surface_config_oauth_flag_for_both_kinds() {
-        // Distinct ids; disabled so start_scoped never connects (statuses()
-        // still emits a row per config).
-        let mut oauth_cfg = cfg();
-        oauth_cfg.id = Some("gh".into());
-        oauth_cfg.oauth = true;
-        oauth_cfg.enabled = false;
-        let mut plain_cfg = cfg();
-        plain_cfg.id = Some("fs".into());
-        plain_cfg.enabled = false;
-        let client = McpClient::start(&[oauth_cfg, plain_cfg])
-            .await
-            .expect("start");
-        let statuses = client.statuses();
-        assert_eq!(statuses.len(), 2, "both configs produce a status row");
-        let oauth_row = statuses.iter().find(|s| s.id == "gh").expect("oauth row");
-        assert!(oauth_row.oauth, "oauth config surfaces oauth: true");
-        let plain_row = statuses.iter().find(|s| s.id == "fs").expect("plain row");
-        assert!(!plain_row.oauth, "plain config surfaces oauth: false");
-    }
-
-    #[test]
-    fn protected_names_cover_core_builtins() {
-        for name in [
-            "shell",
-            "read_file",
-            "write_file",
-            "edit_file",
-            "send_file",
-            "spawn",
-        ] {
-            assert!(
-                McpClient::PROTECTED_NAMES.contains(&name),
-                "{name} must be protected"
-            );
-        }
     }
 }

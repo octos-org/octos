@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
-use globset::{GlobBuilder, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
-use octos_core::{PathClassification, SessionScope};
+use octos_runtime_support::{PathClassification, SessionScope};
 use serde::Deserialize;
 
 use super::{Tool, ToolContext, ToolResult};
@@ -163,18 +163,14 @@ impl Tool for GlobTool {
         // gives the LLM a clear error message rather than silently
         // returning zero matches.
         if !filesystem_scope.is_host() && pattern.contains("..") {
-            return Ok(ToolResult {
-                output: "Absolute paths and '..' are not allowed in glob patterns".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Absolute paths and '..' are not allowed in glob patterns",
+            ));
         }
         if ctx.session_scope.is_none() && !filesystem_scope.is_host() && pattern.starts_with('/') {
-            return Ok(ToolResult {
-                output: "Absolute paths and '..' are not allowed in glob patterns".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Absolute paths and '..' are not allowed in glob patterns",
+            ));
         }
 
         // Interim mitigation (#1378, superseded by #1377): redirect upload-handle
@@ -190,11 +186,7 @@ impl Tool for GlobTool {
             .map(|s| s.workspace().to_path_buf())
             .unwrap_or_else(|| self.base_dir.clone());
         if let Some(guidance) = super::upload_namespace_redirect(&pattern, &ws_root) {
-            return Ok(ToolResult {
-                output: guidance.to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(guidance.to_string()));
         }
 
         let scope = ctx.session_scope.clone();
@@ -210,21 +202,39 @@ impl Tool for GlobTool {
         .await??;
 
         if result.is_empty() {
-            Ok(ToolResult {
-                output: format!("No files found matching pattern: {}", input.pattern),
-                success: true,
-                ..Default::default()
-            })
+            Ok(ToolResult::ok(format!(
+                "No files found matching pattern: {}",
+                input.pattern
+            )))
         } else {
             let count = result.len();
             let output = format!("Found {} file(s):\n{}", count, result.join("\n"));
-            Ok(ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            })
+            Ok(ToolResult::ok(output))
         }
     }
+}
+
+/// Compile one glob (`*` does not cross `/`) into a matcher set.
+fn build_glob_set(glob_pattern: &str) -> Result<GlobSet> {
+    let glob = GlobBuilder::new(glob_pattern)
+        .literal_separator(true)
+        .build()
+        .wrap_err_with(|| format!("invalid glob pattern: {glob_pattern}"))?;
+    let mut builder = GlobSetBuilder::new();
+    builder.add(glob);
+    builder.build().wrap_err("globset build failed")
+}
+
+/// Walk `root` without following symlinks, pruning noisy/system trees during
+/// descent (FIX 2); the root itself is never pruned.
+fn pruned_walker(root: &std::path::Path) -> ignore::Walk {
+    let walk_root = root.to_path_buf();
+    WalkBuilder::new(root)
+        .follow_links(false)
+        .hidden(false)
+        .git_ignore(false)
+        .filter_entry(move |e| should_descend(e, &walk_root))
+        .build()
 }
 
 /// Split a glob pattern into the longest non-glob prefix and the
@@ -330,13 +340,7 @@ fn run_glob_scoped(scope: &SessionScope, pattern: String, limit: usize) -> Resul
     let glob_set = if glob_pattern.is_empty() {
         None
     } else {
-        let glob = GlobBuilder::new(&glob_pattern)
-            .literal_separator(true)
-            .build()
-            .wrap_err_with(|| format!("invalid glob pattern: {glob_pattern}"))?;
-        let mut builder = GlobSetBuilder::new();
-        builder.add(glob);
-        Some(builder.build().wrap_err("globset build failed")?)
+        Some(build_glob_set(&glob_pattern)?)
     };
 
     let mut files: Vec<String> = Vec::new();
@@ -364,13 +368,7 @@ fn run_glob_scoped(scope: &SessionScope, pattern: String, limit: usize) -> Resul
     // `node_modules`, `target`) during DESCENT via `filter_entry` so a broad
     // glob stays fast. The walker root is never pruned (anchoring AT such a
     // dir still enumerates it).
-    let walk_root = root.clone();
-    let walker = WalkBuilder::new(&root)
-        .follow_links(false)
-        .hidden(false)
-        .git_ignore(false)
-        .filter_entry(move |e| should_descend(e, &walk_root))
-        .build();
+    let walker = pruned_walker(&root);
 
     for entry in walker {
         if files.len() >= limit {
@@ -499,21 +497,9 @@ fn run_glob_legacy(
         return Ok(files);
     }
 
-    let glob = GlobBuilder::new(&glob_pattern)
-        .literal_separator(true)
-        .build()
-        .wrap_err_with(|| format!("invalid glob pattern: {glob_pattern}"))?;
-    let mut builder = GlobSetBuilder::new();
-    builder.add(glob);
-    let glob_set = builder.build().wrap_err("globset build failed")?;
+    let glob_set = build_glob_set(&glob_pattern)?;
 
-    let walk_root = root.clone();
-    let walker = WalkBuilder::new(&root)
-        .follow_links(false)
-        .hidden(false)
-        .git_ignore(false)
-        .filter_entry(move |e| should_descend(e, &walk_root))
-        .build();
+    let walker = pruned_walker(&root);
 
     for entry in walker {
         if files.len() >= limit {

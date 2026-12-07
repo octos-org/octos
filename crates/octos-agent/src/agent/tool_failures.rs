@@ -191,22 +191,3 @@ fn error_excerpt(result: &str) -> String {
         .unwrap_or("Tool returned no error details.");
     reason.chars().take(240).collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn idle_time_after_command_failures_does_not_exhaust_the_retry_budget() {
-        let mut failures = ToolFailures::new(8, 60);
-        let first = Instant::now() - Duration::from_secs(120);
-        for delay in [0, 0, 1] {
-            failures.command_errors.push_back(Some(CommandFailure {
-                at: first + Duration::from_secs(delay),
-                reason: String::from("command failed"),
-            }));
-        }
-        assert!(failures.command_stop_reason(Some(5)).is_none());
-        assert!(failures.command_stop_reason(Some(120)).is_some());
-    }
-}

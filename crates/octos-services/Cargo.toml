@@ -8,20 +8,30 @@ description = "Self-contained support services extracted from octos-cli (persona
 
 [dependencies]
 octos-core = { workspace = true }
+octos-runtime-support = { workspace = true }
 octos-agent = { workspace = true }
+octos-plugin = { workspace = true }
 octos-memory = { workspace = true }
+octos-store = { workspace = true }
 octos-llm = { workspace = true }
 octos-bus = { workspace = true }
+cap-primitives = "4.0.3"
 chrono = { workspace = true }
+colored = { workspace = true }
 eyre = { workspace = true }
+fs2 = { workspace = true }
+regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_norway = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 # `updater` self-update: download + extract release archives.
 reqwest = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
+zip = { workspace = true }
 sha2 = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }
@@ -38,7 +48,7 @@ api = []
 test-util = []
 
 [dev-dependencies]
-octos-core = { workspace = true, features = ["test-tracing"] }
+octos-core = { workspace = true }
 async-trait = { workspace = true }
 tempfile = { workspace = true }
 wiremock = { workspace = true }

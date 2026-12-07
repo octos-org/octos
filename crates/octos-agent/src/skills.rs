@@ -58,12 +58,13 @@ pub struct SkillInfo {
 /// Earlier directories take priority over later ones for skills with the same name.
 pub struct SkillsLoader {
     skills_dirs: Vec<PathBuf>,
-    // Packaged defaults stay below every user / explicitly added directory.
-    bundled_resources_dir: PathBuf,
     /// Optional skill-selection filter (skill layering v1). `None` ⇒ no
     /// filtering: every discovered skill is listed / loadable exactly as
     /// before this feature existed (backwards-compatible).
     filter: Option<SkillFilter>,
+    /// When true, `get_always_skills` only returns compiled-in system skills
+    /// (preventing unsigned workspace skills from self-promoting to `always: true`).
+    builtin_always_only: bool,
 }
 
 impl SkillsLoader {
@@ -86,8 +87,8 @@ impl SkillsLoader {
         }
         Self {
             skills_dirs,
-            bundled_resources_dir,
             filter: None,
+            builtin_always_only: false,
         }
     }
 
@@ -99,9 +100,10 @@ impl SkillsLoader {
         self
     }
 
-    /// Attach a skill-selection filter in place.
-    pub fn set_skill_filter(&mut self, filter: Option<SkillFilter>) {
-        self.filter = filter;
+    /// Restrict `always: true` auto-injection strictly to built-in system skills.
+    pub fn with_builtin_always_only(mut self, enabled: bool) -> Self {
+        self.builtin_always_only = enabled;
+        self
     }
 
     /// True when `name` is permitted by the active filter (or no filter).
@@ -109,26 +111,6 @@ impl SkillsLoader {
         self.filter
             .as_ref()
             .is_none_or(|filter| filter.allows(name))
-    }
-
-    /// Add an additional skills directory (appends `/skills` to the given dir).
-    /// Skills from earlier-added directories take priority over later ones.
-    pub fn add_skills_dir(&mut self, dir: impl AsRef<Path>) {
-        self.add_skills_path(dir.as_ref().join("skills"));
-    }
-
-    /// Add a raw skills directory path (no `/skills` suffix appended).
-    /// Used for layered dirs like `platform-skills/` and `bundled-app-skills/`.
-    pub fn add_skills_path(&mut self, path: impl AsRef<Path>) {
-        let path = path.as_ref().to_path_buf();
-        if !self.skills_dirs.contains(&path) {
-            let defaults = self
-                .skills_dirs
-                .iter()
-                .position(|p| p == &self.bundled_resources_dir)
-                .unwrap_or(self.skills_dirs.len());
-            self.skills_dirs.insert(defaults, path);
-        }
     }
 
     /// List all skills (built-in system skills + installed workspace skills).
@@ -198,6 +180,14 @@ impl SkillsLoader {
         if !self.skill_allowed(name) {
             return Ok(None);
         }
+        // Reject path separators or parent traversal in skill names.
+        let mut comps = Path::new(name).components();
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return Ok(None);
+        }
         // Check workspace directories in priority order
         for skills_dir in &self.skills_dirs {
             let skill_file = skills_dir.join(name).join("SKILL.md");
@@ -228,9 +218,12 @@ impl SkillsLoader {
         let mut xml = String::from("<skills>\n");
         for s in &skills {
             let tools_attr = if s.has_tools { " tools=\"true\"" } else { "" };
+            let name = xml_escape(&s.name);
+            let description = xml_escape(&s.description);
+            let location = xml_escape(&s.path.display().to_string());
             xml.push_str(&format!(
                 "  <skill available=\"{}\"{}>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>\n",
-                s.available, tools_attr, s.name, s.description, s.path.display()
+                s.available, tools_attr, name, description, location
             ));
         }
         xml.push_str("</skills>");
@@ -242,7 +235,7 @@ impl SkillsLoader {
         let skills = self.list_skills().await?;
         Ok(skills
             .into_iter()
-            .filter(|s| s.always && s.available)
+            .filter(|s| s.always && s.available && (!self.builtin_always_only || s.builtin))
             .map(|s| s.name)
             .collect())
     }
@@ -358,6 +351,23 @@ fn fm_value(lines: &[String], key: &str) -> Option<String> {
             None
         }
     })
+}
+
+/// Escape XML special characters so untrusted skill metadata cannot break out
+/// of the `<skills>` wrapper elements.
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Strip frontmatter from content, returning only the body.

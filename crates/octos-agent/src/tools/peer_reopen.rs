@@ -30,7 +30,7 @@ use super::{Tool, ToolResult};
 /// Host callback that reopens a closed peer. The argument is the trimmed
 /// identifier (peer name or slug); the host authorizes (originator-only) and
 /// clears the durable close marker, returning a confirmation or an error.
-pub type PeerReopenCallback = Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>;
+pub(crate) type PeerReopenCallback = Arc<dyn Fn(String) -> Result<String, String> + Send + Sync>;
 
 /// `peer_reopen` tool. See the module docs for the reopen semantics.
 pub struct PeerReopenTool {
@@ -92,34 +92,20 @@ impl Tool for PeerReopenTool {
         let input: Input = match serde_json::from_value(args.clone()) {
             Ok(i) => i,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "invalid peer_reopen arguments: {e}. Required: {{\"slug\": string}}"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_reopen arguments: {e}. Required: {{\"slug\": string}}"
+                )));
             }
         };
         let ident = input.slug.trim();
         if ident.is_empty() {
-            return Ok(ToolResult {
-                output: "peer_reopen requires a non-empty peer name or slug".to_owned(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "peer_reopen requires a non-empty peer name or slug",
+            ));
         }
         match (self.reopen)(ident.to_owned()) {
-            Ok(message) => Ok(ToolResult {
-                output: message,
-                success: true,
-                ..Default::default()
-            }),
-            Err(message) => Ok(ToolResult {
-                output: message,
-                success: false,
-                ..Default::default()
-            }),
+            Ok(message) => Ok(ToolResult::ok(message)),
+            Err(message) => Ok(ToolResult::fail(message)),
         }
     }
 }

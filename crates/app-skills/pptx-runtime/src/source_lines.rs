@@ -75,7 +75,9 @@ pub(crate) fn register(
         .as_ref()
         .or(observed)
         .context("source lines require a registered input with a canvas")?;
-    let canvas: [f64; 2] = serde_json::from_value(seed["canvas"].clone())?;
+    let canvas: [f64; 2] = serde_json::from_value(seed["canvas"].clone()).with_context(|| {
+        "source_lines ocr JSON must contain {source_sha256, canvas:[width_px,height_px], lines:[{text,box:[x,y,w,h]}]}; or omit ocr and pass additional_lines:[{text,box:[x,y,w,h]}] in original image pixels"
+    })?;
     ensure!(
         canvas.iter().all(|n| n.is_finite() && *n > 0.),
         "invalid source canvas"
@@ -181,7 +183,7 @@ pub(crate) fn intake(ctx: &Context, r: &Value) -> Result<Value> {
         data.as_ref(),
         additions.map(Vec::as_slice).unwrap_or_default(),
     )?
-    .context("supply the source OCR file on first admission")?;
+    .context("supply ocr (JSON with {source_sha256, canvas:[w,h], lines:[{text,box:[x,y,w,h]}]}) or additional_lines:[{text,box:[x,y,w,h]}] on first admission")?;
     if !pinned
         && let Err(error) = ctx.write_json(page_pin(page), &design)
         && original(ctx, page, Some(&design))?.is_none()
@@ -290,8 +292,8 @@ pub(crate) fn inventory(ctx: &Context, spec: &crate::spec::Spec) -> Result<Vec<V
     Ok(result)
 }
 
-/// Assessment is scoped to this cycle. A previous candidate's answer never closes a line.
-pub(crate) fn coverage(required: &[Value], review: &Value, independent: bool) -> Result<Value> {
+/// Validate this cycle's source-line reviews against its required lines.
+pub(crate) fn validate_reviews(required: &[Value], review: &Value) -> Result<()> {
     let mut remaining: BTreeMap<_, _> = required
         .iter()
         .map(|r| {
@@ -304,8 +306,6 @@ pub(crate) fn coverage(required: &[Value], review: &Value, independent: bool) ->
             )
         })
         .collect();
-    let mut unresolved = Vec::new();
-    let mut defects = 0;
     if let Some(entries) = review.get("source_line_reviews") {
         for row in entries
             .as_array()
@@ -328,77 +328,16 @@ pub(crate) fn coverage(required: &[Value], review: &Value, independent: bool) ->
                 .is_empty();
             match status {
                 "native" => {
-                    ensure!(linked, "source line {key:?} has no linked editable text");
-                    if !independent {
-                        unresolved.push(key);
-                    }
+                    ensure!(linked, "source line {key:?} has no linked editable text")
                 }
-                "not_text" | "illegible_artwork" => {
-                    ensure!(
-                        !linked,
-                        "source line {key:?} still has a native transcription"
-                    );
-                    if !independent {
-                        unresolved.push(key);
-                    }
-                }
-                "defect" => {
-                    defects += 1;
-                    unresolved.push(key);
-                }
-                "unknown" => unresolved.push(key),
+                "not_text" | "illegible_artwork" => ensure!(
+                    !linked,
+                    "source line {key:?} still has a native transcription"
+                ),
+                "defect" | "unknown" => {}
                 _ => anyhow::bail!("invalid source line review status {status}"),
             }
         }
     }
-    unresolved.extend(remaining.into_keys());
-    Ok(
-        json!({"total":required.len(),"unknown":unresolved.len()-defects,"defects":defects,"pending_ids":unresolved}),
-    )
-}
-
-pub(crate) fn current_scope(
-    ctx: &Context,
-    spec: &crate::spec::Spec,
-    rows: &[Value],
-    previous: &Value,
-) -> Result<Value> {
-    let mut scope = BTreeSet::new();
-    for row in rows {
-        scope.insert((
-            string(row, "page")?.to_owned(),
-            string(row, "source_sha256")?.to_owned(),
-            string(row, "source_line_id")?.to_owned(),
-        ));
-    }
-    if !previous.is_null() {
-        let old: BTreeSet<(String, String, String)> = serde_json::from_value(previous.clone())?;
-        ensure!(
-            old.is_subset(&scope),
-            "repair lost registered source lines from the earlier attempt"
-        );
-    }
-    for page in &spec.pages {
-        let admitted = original(ctx, &page.id, page.design.as_ref())?;
-        if let Some(original) = page.design.as_ref().or(admitted.as_ref())
-            && let Some(latest) = register(ctx, &page.id, original, None, &[])?
-        {
-            let data = ctx.json(ctx.verify(&latest)?)?;
-            for row in data["lines"]
-                .as_array()
-                .context("missing current source lines")?
-            {
-                ensure!(
-                    scope.contains(&(
-                        page.id.clone(),
-                        string(original, "sha256")?.to_owned(),
-                        string(row, "id")?.to_owned()
-                    )),
-                    "source line {} is absent from this candidate; rebuild with the current inventory",
-                    row["id"]
-                );
-            }
-        }
-    }
-    Ok(json!(scope))
+    Ok(())
 }

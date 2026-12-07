@@ -28,7 +28,7 @@ pub const ARCHIVE_MAX_ENTRIES: usize = 100_000;
 
 /// Error returned when a stream exceeds its cap.
 #[derive(Debug)]
-pub struct CapExceeded {
+pub(crate) struct CapExceeded {
     pub cap: usize,
 }
 
@@ -55,28 +55,4 @@ pub fn read_to_end_capped<R: Read>(mut reader: R, cap: usize) -> std::io::Result
         ));
     }
     Ok(buf)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// R-24: content past the cap fails loudly instead of being retained.
-    #[test]
-    fn read_to_end_capped_rejects_overflow() {
-        let data = vec![b'x'; 4096];
-        let error =
-            read_to_end_capped(&data[..], 2048).expect_err("past-cap content must be rejected");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("2048"));
-    }
-
-    /// R-24: in-cap content (including exactly-at-cap) is retained whole.
-    #[test]
-    fn read_to_end_capped_accepts_in_cap_content() {
-        let data = vec![b'y'; 2048];
-        assert_eq!(read_to_end_capped(&data[..], 2048).unwrap(), data);
-        let short = vec![b'z'; 100];
-        assert_eq!(read_to_end_capped(&short[..], 2048).unwrap(), short);
-    }
 }

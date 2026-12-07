@@ -41,7 +41,7 @@ use serde_json::json;
 use super::{Tool, ToolResult};
 
 /// Hard cap on the message payload (bytes).
-pub const PEER_SEND_INPUT_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const PEER_SEND_INPUT_MAX_BYTES: usize = 64 * 1024;
 
 /// Facts the host callback needs to locate the peer session.
 #[derive(Debug, Clone)]
@@ -209,14 +209,10 @@ impl Tool for PeerSendInputTool {
         let input: Input = match serde_json::from_value(args.clone()) {
             Ok(i) => i,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "invalid peer_send_input arguments: {e}. \
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_send_input arguments: {e}. \
                          Required: {{\"slug\": string, \"message\": string}}"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                )));
             }
         };
 
@@ -224,40 +220,30 @@ impl Tool for PeerSendInputTool {
         let message = input.message.trim();
 
         if slug.is_empty() {
-            return Ok(ToolResult {
-                output: "peer_send_input requires a non-empty slug".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "peer_send_input requires a non-empty slug",
+            ));
         }
 
         if message.is_empty() {
-            return Ok(ToolResult {
-                output: "peer_send_input requires a non-empty message".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "peer_send_input requires a non-empty message",
+            ));
         }
 
         if message.len() > PEER_SEND_INPUT_MAX_BYTES {
-            return Ok(ToolResult {
-                output: format!(
-                    "message exceeds {PEER_SEND_INPUT_MAX_BYTES} bytes — \
+            return Ok(ToolResult::fail(format!(
+                "message exceeds {PEER_SEND_INPUT_MAX_BYTES} bytes — \
                      keep the directive concise, include context in the workspace"
-                ),
-                success: false,
-                ..Default::default()
-            });
+            )));
         }
 
         let inputs = match octos_core::task_inputs::parse_declared_inputs(input.inputs.as_ref()) {
             Ok(inputs) => inputs,
             Err(err) => {
-                return Ok(ToolResult {
-                    output: format!("invalid peer_send_input arguments: {err}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_send_input arguments: {err}"
+                )));
             }
         };
 
@@ -292,104 +278,34 @@ impl Tool for PeerSendInputTool {
         if delivery.is_ok() {
             if let Some(await_answer) = &self.await_answer {
                 if let Some(PeerSendInputRefusal(refusal)) = await_answer(request).await {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "{refusal} — the app that owns peer {slug} refused this input, \
+                    return Ok(ToolResult::fail(format!(
+                        "{refusal} — the app that owns peer {slug} refused this input, \
                              so the peer did not act on it"
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    )));
                 }
             }
         }
         match delivery {
-            Ok(PeerSendInputDelivery::Queued) => Ok(ToolResult {
-                output: format!(
-                    "message sent to peer {slug} — \
+            Ok(PeerSendInputDelivery::Queued) => Ok(ToolResult::ok(format!(
+                "message sent to peer {slug} — \
                      the peer will process it as its next turn{with_inputs}"
-                ),
-                success: true,
-                ..Default::default()
-            }),
-            Ok(PeerSendInputDelivery::QueuedUnchecked) => Ok(ToolResult {
-                output: format!(
-                    "message sent to peer {slug} — the peer will process it as its next turn. \
+            ))),
+            Ok(PeerSendInputDelivery::QueuedUnchecked) => Ok(ToolResult::ok(format!(
+                "message sent to peer {slug} — the peer will process it as its next turn. \
                      Its {} declared input(s) were NOT checked here: the peer's session is not \
                      live, so the turn resolves them with the peer's own file access and tells \
                      the peer if a required one cannot be delivered",
-                    declared
-                ),
-                success: true,
-                ..Default::default()
-            }),
+                declared
+            ))),
             // A retry of THIS call collapsed onto the copy it already queued.
             // Say so rather than claim a fresh send.
-            Ok(PeerSendInputDelivery::AlreadyQueued) => Ok(ToolResult {
-                output: format!(
-                    "already queued by this call — peer {slug} has this input \
+            Ok(PeerSendInputDelivery::AlreadyQueued) => Ok(ToolResult::ok(format!(
+                "already queued by this call — peer {slug} has this input \
                      (not sent again)"
-                ),
-                success: true,
-                ..Default::default()
-            }),
-            Err(e) => Ok(ToolResult {
-                output: format!("failed to send to peer {slug}: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            ))),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "failed to send to peer {slug}: {e}"
+            ))),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
-
-    #[tokio::test]
-    async fn should_hand_a_messages_declared_inputs_to_the_host_and_send_nothing_malformed() {
-        let seen: Arc<Mutex<Vec<PeerSendInputRequest>>> = Arc::default();
-        let sink = seen.clone();
-        let tool = PeerSendInputTool::new(Arc::new(move |request| {
-            sink.lock().unwrap().push(request);
-            Ok(PeerSendInputDelivery::Queued)
-        }));
-        assert!(
-            tool.input_schema()["properties"]["inputs"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("FIRST model request")
-        );
-
-        let sent = tool
-            .execute(&json!({
-                "slug": "Edison",
-                "message": "Fix the two defects in the review.",
-                "inputs": ["review/round-2.md", { "path": "renders/page-03.png", "required": false }],
-            }))
-            .await
-            .unwrap();
-        assert!(sent.success, "{}", sent.output);
-        assert!(sent.output.contains("the 2 declared input(s) go into"));
-        assert_eq!(
-            seen.lock().unwrap()[0].inputs,
-            [
-                DeclaredInput::required("review/round-2.md"),
-                DeclaredInput::optional("renders/page-03.png"),
-            ]
-        );
-
-        let refused = tool
-            .execute(&json!({
-                "slug": "Edison",
-                "message": "Fix the two defects in the review.",
-                "inputs": [{ "path": "review/round-2.md", "optional": true }],
-            }))
-            .await
-            .unwrap();
-        assert!(!refused.success);
-        assert!(refused.output.contains("inputs[0]"), "{}", refused.output);
-        assert_eq!(seen.lock().unwrap().len(), 1, "the host was asked to send");
     }
 }

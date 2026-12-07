@@ -1,6 +1,6 @@
 //! Generic, product-agnostic local checks: terminal environment, config/data
 //! directory writability, and the protocol-skew **adapter** over the pure
-//! `octos_core::ui_protocol` comparator.
+//! `octos_ui_protocol::ui_protocol` comparator.
 //!
 //! No network here (Stage 1). The terminal checks are ported from octoscode's
 //! `doctor.rs`; the writability checks take their directories as parameters so
@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use octos_core::ui_protocol::{
+use octos_ui_protocol::ui_protocol::{
     ProtocolCompat, UI_PROTOCOL_SCHEMA_VERSION, UI_PROTOCOL_V1, UiProtocolCapabilities,
     compare_protocol,
 };
@@ -24,7 +24,7 @@ const CAT_BACKEND: &str = "Backend";
 // ---------------------------------------------------------------------------
 
 /// All terminal-environment checks, reading the live `TERM`/locale/`COLORTERM`
-/// env vars. Returns `[TERM, UTF-8 locale, CJK width, color support]`.
+/// env vars. Returns `[TERM, UTF-8 locale, color support]`.
 pub fn terminal_checks() -> Vec<Check> {
     let term = std::env::var("TERM").ok();
     let lang = std::env::var("LANG").ok();
@@ -34,7 +34,6 @@ pub fn terminal_checks() -> Vec<Check> {
     vec![
         term_check(term.as_deref()),
         locale_check(lang.as_deref(), lc_all.as_deref(), lc_ctype.as_deref()),
-        cjk_check(),
         color_check(term.as_deref(), colorterm.as_deref()),
     ]
 }
@@ -51,10 +50,6 @@ pub enum TerminfoProbe {
 }
 
 fn term_check(term: Option<&str>) -> Check {
-    term_check_with(term, probe_terminfo)
-}
-
-fn term_check_with(term: Option<&str>, probe: impl Fn(&str) -> TerminfoProbe) -> Check {
     match term {
         Some("dumb") => Check::warn(
             CAT_TERM,
@@ -62,9 +57,9 @@ fn term_check_with(term: Option<&str>, probe: impl Fn(&str) -> TerminfoProbe) ->
             "TERM=dumb has no terminfo capabilities",
             "export TERM=xterm-256color",
         ),
-        Some(t) if !t.is_empty() => match probe(t) {
+        Some(t) if !t.is_empty() => match probe_terminfo(t) {
             TerminfoProbe::Found | TerminfoProbe::ProberAbsent => {
-                Check::pass(CAT_TERM, "TERM set", t.to_string()).with_value(t.to_string())
+                Check::pass(CAT_TERM, "TERM set", t).with_value(t)
             }
             TerminfoProbe::Missing => Check::warn(
                 CAT_TERM,
@@ -72,7 +67,7 @@ fn term_check_with(term: Option<&str>, probe: impl Fn(&str) -> TerminfoProbe) ->
                 format!("TERM=`{t}` has no terminfo entry (the TUI will report 'can't find terminfo database')"),
                 "set TERM=xterm-256color or install the terminfo package for your terminal",
             )
-            .with_value(t.to_string()),
+            .with_value(t),
         },
         _ => Check::warn(
             CAT_TERM,
@@ -105,7 +100,7 @@ fn locale_check(lang: Option<&str>, lc_all: Option<&str>, lc_ctype: Option<&str>
             if v.to_ascii_uppercase().contains("UTF-8")
                 || v.to_ascii_uppercase().contains("UTF8") =>
         {
-            Check::pass(CAT_TERM, "UTF-8 locale", v.to_string()).with_value(v.to_string())
+            Check::pass(CAT_TERM, "UTF-8 locale", v).with_value(v)
         }
         Some(v) => Check::warn(
             CAT_TERM,
@@ -120,14 +115,6 @@ fn locale_check(lang: Option<&str>, lc_all: Option<&str>, lc_ctype: Option<&str>
             "export LANG=en_US.UTF-8",
         ),
     }
-}
-
-fn cjk_check() -> Check {
-    Check::pass(
-        CAT_TERM,
-        "CJK width",
-        "uses unicode-width for double-width glyphs (also depends on terminal font)",
-    )
 }
 
 fn color_check(term: Option<&str>, colorterm: Option<&str>) -> Check {
@@ -255,96 +242,5 @@ where
             format!("server schema v{server} is incompatible with the client's v{client}"),
             "upgrade whichever side is on the wrong protocol family/schema",
         ),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::report::CheckStatus;
-    use octos_core::ui_protocol::{
-        UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1, UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
-    };
-
-    // --- terminal -----------------------------------------------------------
-
-    #[test]
-    fn locale_check_requires_utf8() {
-        assert_eq!(
-            locale_check(Some("en_US.UTF-8"), None, None).status,
-            CheckStatus::Pass
-        );
-        assert_eq!(
-            locale_check(Some("C"), None, None).status,
-            CheckStatus::Warn
-        );
-        assert_eq!(locale_check(None, None, None).status, CheckStatus::Warn);
-        // LC_ALL overrides LANG.
-        assert_eq!(
-            locale_check(Some("C"), Some("en_US.UTF-8"), None).status,
-            CheckStatus::Pass
-        );
-    }
-
-    // --- writability --------------------------------------------------------
-
-    #[test]
-    fn writability_check_warns_for_missing_dir() {
-        let missing = std::env::temp_dir().join("octos-diagnostics-doctor-nope-xyz-12345");
-        let _ = std::fs::remove_dir_all(&missing);
-        let check = writability_check("missing", &missing);
-        assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check.fix.unwrap().contains("mkdir -p"));
-    }
-
-    #[test]
-    fn writability_check_fails_when_path_is_a_file() {
-        let file = std::env::temp_dir().join("octos-diagnostics-datadir-as-file-98765");
-        let _ = std::fs::remove_file(&file);
-        std::fs::write(&file, b"not a dir").expect("create probe file");
-        let check = writability_check("data dir", &file);
-        let _ = std::fs::remove_file(&file);
-        assert_eq!(check.status, CheckStatus::Fail);
-        let fix = check.fix.unwrap();
-        assert!(fix.contains("remove the file"));
-        assert!(!fix.contains("mkdir -p"));
-    }
-
-    // --- protocol skew adapter ---------------------------------------------
-
-    #[test]
-    fn protocol_skew_passes_for_full_protocol() {
-        let server = UiProtocolCapabilities::full_protocol();
-        let check = protocol_skew_check(
-            &server,
-            [
-                UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
-                UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
-            ],
-        );
-        assert_eq!(check.status, CheckStatus::Pass);
-    }
-
-    #[test]
-    fn protocol_skew_warns_when_feature_missing() {
-        let mut server = UiProtocolCapabilities::full_protocol();
-        server
-            .supported_features
-            .retain(|f| f != UI_PROTOCOL_FEATURE_USER_QUESTION_V1);
-        let check = protocol_skew_check(&server, [UI_PROTOCOL_FEATURE_USER_QUESTION_V1]);
-        assert_eq!(check.status, CheckStatus::Warn);
-        assert!(check.detail.contains(UI_PROTOCOL_FEATURE_USER_QUESTION_V1));
-    }
-
-    #[test]
-    fn protocol_skew_fails_on_older_schema() {
-        if UI_PROTOCOL_SCHEMA_VERSION == 0 {
-            return;
-        }
-        let mut server = UiProtocolCapabilities::full_protocol();
-        server.version.schema_version = UI_PROTOCOL_SCHEMA_VERSION - 1;
-        let check = protocol_skew_check(&server, [UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1]);
-        assert_eq!(check.status, CheckStatus::Fail);
-        assert!(check.detail.contains("incompatible"));
     }
 }

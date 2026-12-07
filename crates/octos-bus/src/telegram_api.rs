@@ -100,6 +100,32 @@ pub struct Message {
     pub text: Option<String>,
     #[serde(default)]
     pub caption: Option<String>,
+    #[serde(default)]
+    entities: Vec<MessageEntity>,
+    #[serde(default)]
+    message_thread_id: Option<i64>,
+    #[serde(default)]
+    edit_date: Option<i64>,
+    #[serde(default)]
+    forward_origin: Option<Value>,
+    #[serde(default)]
+    forward_date: Option<i64>,
+    #[serde(default)]
+    is_automatic_forward: bool,
+    #[serde(default)]
+    quote: Option<Value>,
+    #[serde(default)]
+    external_reply: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MessageEntity {
+    #[serde(rename = "type")]
+    kind: String,
+    offset: usize,
+    length: usize,
+    #[serde(default)]
+    user: Option<User>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -108,12 +134,98 @@ pub struct Chat {
     /// `private`, `group`, `supergroup` or `channel`.
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(default)]
+    title: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct User {
     pub id: i64,
     pub is_bot: bool,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+impl Message {
+    /// Inspect only entities attached to this message. Offsets are UTF-16
+    /// code units, including when a surrogate pair precedes the mention.
+    /// The receiving identity comes from the bot's own getMe response.
+    pub fn group_mention(&self, bot: &User) -> Option<crate::im_group_message::GroupMessage> {
+        if !bot.is_bot
+            || !matches!(self.chat.kind.as_str(), "group" | "supergroup")
+            || self.sender_chat.is_some()
+            || self.edit_date.is_some()
+            || self.forward_origin.is_some()
+            || self.forward_date.is_some()
+            || self.is_automatic_forward
+            || self.quote.is_some()
+            || self.external_reply.is_some()
+        {
+            return None;
+        }
+        let sender = self.from.as_ref().filter(|user| {
+            !user.is_bot && user.id > 0 && ![777_000, 1_087_968_824, 136_817_688].contains(&user.id)
+        })?;
+        let text = self.text.as_deref()?;
+        let username = bot.username.as_ref().map(|s| format!("@{s}"));
+        let mention = self.entities.iter().find_map(|entity| {
+            let end = entity.offset.checked_add(entity.length)?;
+            let range = utf16_range(text, entity.offset, end)?;
+            let matches = match entity.kind.as_str() {
+                "mention" => username
+                    .as_ref()
+                    .is_some_and(|name| text[range.clone()].eq_ignore_ascii_case(name)),
+                "text_mention" => entity
+                    .user
+                    .as_ref()
+                    .is_some_and(|id| id.id == bot.id && id.is_bot),
+                _ => false,
+            };
+            let quoted = self.entities.iter().any(|outer| {
+                matches!(outer.kind.as_str(), "blockquote" | "expandable_blockquote")
+                    && entity.offset < outer.offset.saturating_add(outer.length)
+                    && end > outer.offset
+            });
+            (matches && !quoted).then_some(range)
+        })?;
+        let mut prompt = text.to_owned();
+        prompt.replace_range(mention, "");
+        let prompt = prompt.trim();
+        if prompt.is_empty()
+            || self.message_id <= 0
+            || self.chat.id >= 0
+            || self.message_thread_id.is_some_and(|id| id <= 0)
+        {
+            return None;
+        }
+        Some(crate::im_group_message::GroupMessage {
+            group_id: self.chat.id.to_string(),
+            group_label: self.chat.title.clone(),
+            sender_id: sender.id.to_string(),
+            message_id: self.message_id.to_string(),
+            topic_id: self.message_thread_id.map(|id| id.to_string()),
+            sent_at: chrono::DateTime::from_timestamp(self.date, 0)?,
+            text: prompt.to_owned(),
+        })
+    }
+}
+
+fn utf16_range(text: &str, start: usize, end: usize) -> Option<std::ops::Range<usize>> {
+    if start >= end {
+        return None;
+    }
+    let mut units = 0;
+    let mut from = None;
+    for (index, ch) in text.char_indices().chain([(text.len(), '\0')]) {
+        if units == start {
+            from = Some(index);
+        }
+        if units == end {
+            return Some(from?..index);
+        }
+        units += ch.len_utf16();
+    }
+    None
 }
 
 impl TelegramBotApi {
@@ -124,6 +236,14 @@ impl TelegramBotApi {
             base: format!("{}/bot{token}", api.trim_end_matches('/')),
             token: token.to_owned(),
         }
+    }
+
+    pub async fn get_me(&self) -> Result<User, ApiError> {
+        let account = self.call("getMe", json!({})).await?;
+        serde_json::from_value::<User>(account)
+            .ok()
+            .filter(|user| user.is_bot && user.id > 0)
+            .ok_or_else(|| ApiError::Unanswered("invalid Telegram bot identity".into()))
     }
 
     /// The messages not confirmed yet, from `offset` on, waiting up to
@@ -151,6 +271,24 @@ impl TelegramBotApi {
         self.send_message_keyboard(chat, text, html, reply_to, &[])
             .await
             .map(drop)
+    }
+
+    pub async fn reply_to_group(
+        &self,
+        chat: i64,
+        message: i64,
+        topic: Option<i64>,
+        text: &str,
+    ) -> Result<(), ApiError> {
+        let mut body = json!({
+            "chat_id": chat,
+            "text": text,
+            "reply_parameters": {"message_id": message},
+        });
+        if let Some(topic) = topic {
+            body["message_thread_id"] = json!(topic);
+        }
+        self.call("sendMessage", body).await.map(drop)
     }
 
     /// [`Self::send_message`] with an inline keyboard (one `(label, callback
