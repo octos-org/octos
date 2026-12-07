@@ -1,14 +1,22 @@
-//! Connection-owned, read-only watches (UPCR-2026-R7BCE8E32).
+//! Connection-owned watches and human handoff (`UPCR-2026-R7BCE8E32`, `UPCR-2026-R4F92D6A1`).
 use super::*;
 use octos_agent::tools::browser::{
+    handoff::ControlMode,
     managed::{BrowserBinding, BrowserUpdate, SessionBrowser},
-    view::BrowserViewLimits,
+    view::{BrowserViewConfig, BrowserViewLimits},
 };
 use octos_ui_protocol::ui_protocol::rpc_error_codes;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+#[path = "ui_protocol_browser_handoff.rs"]
+pub(super) mod handoff;
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(super) const FEATURE: &str = "session.browser_view.v1";
+pub(super) const HANDOFF_FEATURE: &str = handoff::FEATURE;
 pub(super) const METHODS: &[&str] = &[
     "session/browser/read",
     "session/browser/watch",
@@ -20,6 +28,10 @@ const EVENTS: &[&str] = &[
     "session/browser/watch_ended",
 ];
 
+pub(super) fn is_method(method: &str) -> bool {
+    METHODS.contains(&method) || handoff::METHODS.contains(&method)
+}
+
 pub(super) fn advertise(caps: &mut UiProtocolCapabilities) {
     caps.supported_features.push(FEATURE.into());
     caps.supported_methods
@@ -28,13 +40,24 @@ pub(super) fn advertise(caps: &mut UiProtocolCapabilities) {
         .extend(EVENTS.iter().map(|s| s.to_string()));
 }
 
+pub(super) fn advertise_handoff(caps: &mut UiProtocolCapabilities) {
+    handoff::advertise(caps);
+}
+
 #[derive(Clone)]
 pub(super) struct PendingFrame {
     valid: CancellationToken,
     deadline: std::time::Instant,
     browser: std::sync::Weak<SessionBrowser>,
+    conn_id: u64,
     generation: (Option<u64>, Option<u64>),
     body: WsMessage,
+}
+
+fn frames_hidden_for(update: &BrowserUpdate, conn_id: u64) -> bool {
+    (update.control.private && update.control.controller_conn != Some(conn_id))
+        || (update.control.mode == ControlMode::Paused
+            && update.control.resume_requires_origin_confirm)
 }
 
 impl PendingFrame {
@@ -42,6 +65,7 @@ impl PendingFrame {
         let current = self.browser.upgrade()?.state();
         (!self.valid.is_cancelled()
             && self.deadline > std::time::Instant::now()
+            && !frames_hidden_for(&current, self.conn_id)
             && self.generation == (current.browser_generation, current.page_generation)
             && current.frame.is_some())
         .then_some(self.body)
@@ -64,19 +88,37 @@ impl Drop for Watch {
 }
 
 pub(super) struct BrowserConnection {
+    conn_id: u64,
     credential: Option<super::super::router::BrowserCredential>,
     profile: Option<String>,
     frames: watch::Sender<Option<PendingFrame>>,
     active: Option<Watch>,
+    held_leases: Vec<std::sync::Weak<SessionBrowser>>,
 }
 
-struct Target {
+impl Drop for BrowserConnection {
+    fn drop(&mut self) {
+        let conn_id = self.conn_id;
+        let held = std::mem::take(&mut self.held_leases);
+        for weak in held {
+            if let Some(browser) = weak.upgrade() {
+                tokio::spawn(async move {
+                    browser.release_connection(conn_id).await;
+                });
+            }
+        }
+    }
+}
+
+pub(super) struct Target {
     binding: BrowserBinding,
-    browser: Result<Arc<SessionBrowser>, &'static str>,
-    limits: BrowserViewLimits,
+    pub(super) identity: AuthIdentity,
+    pub(super) browser: Result<Arc<SessionBrowser>, &'static str>,
+    pub(super) config: Option<BrowserViewConfig>,
+    pub(super) limits: BrowserViewLimits,
 }
 
-fn denied() -> RpcError {
+pub(super) fn denied() -> RpcError {
     RpcError::permission_denied("Live browser access denied")
         .with_data(json!({"kind": "browser_view_denied"}))
 }
@@ -95,10 +137,12 @@ impl BrowserConnection {
         frames: watch::Sender<Option<PendingFrame>>,
     ) -> Self {
         Self {
+            conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
             credential,
             profile,
             frames,
             active: None,
+            held_leases: Vec::new(),
         }
     }
 
@@ -122,8 +166,11 @@ impl BrowserConnection {
         state: &Arc<AppState>,
         request: &RpcRequest<Value>,
         enabled: bool,
+        handoff_enabled: bool,
     ) {
-        let result = self.handle(ws, state, request, enabled).await;
+        let result = self
+            .handle(ws, state, request, enabled, handoff_enabled)
+            .await;
         match result {
             Ok(result) => {
                 if send_rpc_result(ws, request.id.clone(), result).is_ok() {
@@ -146,11 +193,18 @@ impl BrowserConnection {
         state: &Arc<AppState>,
         request: &RpcRequest<Value>,
         enabled: bool,
+        handoff_enabled: bool,
     ) -> Result<Value, RpcError> {
+        let is_handoff_rpc = handoff::METHODS.contains(&request.method.as_str());
+        let allowed = if is_handoff_rpc {
+            enabled && handoff_enabled
+        } else {
+            enabled
+        };
         let credential = self
             .credential
             .as_ref()
-            .filter(|_| enabled)
+            .filter(|_| allowed)
             .ok_or_else(|| RpcError::method_not_supported(&request.method))?
             .clone();
         let string = |key: &str| {
@@ -175,7 +229,19 @@ impl BrowserConnection {
         }
         let reference = string("session_ref")?;
         let target = resolve(state, &credential, self.profile.as_deref(), reference).await?;
-        let status = target.status(reference);
+        if is_handoff_rpc {
+            return handoff::dispatch(
+                request.method.as_str(),
+                &request.params,
+                reference,
+                target,
+                self.conn_id,
+                &mut self.held_leases,
+            )
+            .await;
+        }
+        let conn_id = self.conn_id;
+        let status = target.status(reference, handoff_enabled, conn_id);
         if request.method == "session/browser/read" {
             return Ok(status);
         }
@@ -211,6 +277,7 @@ impl BrowserConnection {
         // The result must be queued before the first notification.
         let result = json!({"watch_id":id, "state":status});
         let binding = target.binding;
+        let forget_epoch = browser.forgotten_epoch();
         let mut sent = {
             let current = updates.borrow_and_update();
             current
@@ -233,28 +300,48 @@ impl BrowserConnection {
                     _ = retry.tick() => {},
                     changed = updates.changed() => if changed.is_err() { break "session_deleted" },
                 }
+                if browser.forgotten_epoch() != forget_epoch {
+                    break "forgotten";
+                }
                 if updates.borrow().reason == Some("session_deleted") {
                     break "session_deleted";
                 }
                 let authorized =
                     match resolve(&state, &credential, profile.as_deref(), &stream_ref).await {
                         Ok(target) if target.binding == binding => target,
-                        Ok(_) => break "access_revoked",
+                        Ok(_) => {
+                            browser.release_connection(conn_id).await;
+                            break "access_revoked";
+                        }
                         Err(err) if err.code == rpc_error_codes::UNKNOWN_SESSION => {
                             break "session_deleted";
                         }
-                        Err(_) => break "access_revoked",
+                        Err(_) => {
+                            browser.release_connection(conn_id).await;
+                            break "access_revoked";
+                        }
                     };
                 if lifetime.is_cancelled() {
                     return;
                 }
-                match authorized.browser {
-                    Ok(current) if Arc::ptr_eq(&current, &browser) => {}
+                match &authorized.browser {
+                    Ok(current) if Arc::ptr_eq(current, &browser) => {}
                     Err("disabled") => break "disabled",
-                    _ => break "access_revoked",
+                    _ => {
+                        browser.release_connection(conn_id).await;
+                        break "access_revoked";
+                    }
                 }
                 let update = updates.borrow_and_update().clone();
-                let status = wire_state(&stream_ref, &update, &authorized.limits);
+                let status = wire_state(
+                    &stream_ref,
+                    &update,
+                    &authorized.limits,
+                    Some(&browser),
+                    authorized.config.as_ref(),
+                    handoff_enabled,
+                    conn_id,
+                );
                 if status != last_status {
                     frames.send_replace(None);
                     notify(
@@ -263,6 +350,10 @@ impl BrowserConnection {
                         json!({"watch_id":stream_id,"state":status}),
                     );
                     last_status = status;
+                }
+                if frames_hidden_for(&update, conn_id) {
+                    frames.send_replace(None);
+                    continue;
                 }
                 if let Some(frame) = update.frame
                     && sent != Some((update.browser_generation, frame.sequence))
@@ -279,6 +370,7 @@ impl BrowserConnection {
                     frames.send_replace(Some(PendingFrame {
                         valid: lifetime.clone(),
                         browser: Arc::downgrade(&browser),
+                        conn_id,
                         generation: (update.browser_generation, update.page_generation),
                         deadline: std::time::Instant::now() + std::time::Duration::from_secs(2),
                         body,
@@ -316,7 +408,15 @@ fn notify(ws: &WsConnection, method: &str, params: Value) {
     let _ = ws.send_lifecycle(notification(method, params));
 }
 
-fn wire_state(reference: &str, update: &BrowserUpdate, limits: &BrowserViewLimits) -> Value {
+pub(super) fn wire_state(
+    reference: &str,
+    update: &BrowserUpdate,
+    limits: &BrowserViewLimits,
+    browser: Option<&SessionBrowser>,
+    cfg: Option<&BrowserViewConfig>,
+    handoff_enabled: bool,
+    conn_id: u64,
+) -> Value {
     let state = if update.reason.is_some() {
         "unavailable"
     } else if update.browser_generation.is_some() {
@@ -324,12 +424,19 @@ fn wire_state(reference: &str, update: &BrowserUpdate, limits: &BrowserViewLimit
     } else {
         "idle"
     };
-    json!({"session_ref":reference,"state":state,"reason":update.reason,"browser_generation":update.browser_generation,
-        "page_generation":update.page_generation,"origin":update.origin,"viewport":update.viewport,"updated_at":update.updated_at,"limits":limits})
+    let mut obj = json!({"session_ref":reference,"state":state,"reason":update.reason,"browser_generation":update.browser_generation,
+        "page_generation":update.page_generation,"origin":update.origin,"viewport":update.viewport,"updated_at":update.updated_at,"limits":limits});
+    if handoff_enabled && let Some(map) = obj.as_object_mut() {
+        map.insert(
+            "control".into(),
+            handoff::wire_control(browser, update, cfg, conn_id),
+        );
+    }
+    obj
 }
 
 impl Target {
-    fn status(&self, reference: &str) -> Value {
+    fn status(&self, reference: &str, handoff_enabled: bool, conn_id: u64) -> Value {
         let update = self
             .browser
             .as_ref()
@@ -339,7 +446,15 @@ impl Target {
                 updated_at: chrono::Utc::now(),
                 ..Default::default()
             });
-        wire_state(reference, &update, &self.limits)
+        wire_state(
+            reference,
+            &update,
+            &self.limits,
+            self.browser.as_ref().ok().map(Arc::as_ref),
+            self.config.as_ref(),
+            handoff_enabled,
+            conn_id,
+        )
     }
 }
 
@@ -434,6 +549,7 @@ async fn resolve(
         return Err(unknown());
     }
     let pool = state.session_cache.browser_views.as_ref();
+    let config = pool.map(|p| p.config().clone());
     let limits = pool.map(|p| p.config().limits.clone()).unwrap_or_default();
     let browser = if let Some(pool) = pool {
         let runtime = state
@@ -453,14 +569,18 @@ async fn resolve(
         } else if !SessionBrowser::executable_available() {
             Err("executable_missing")
         } else {
-            Ok(pool.for_store(binding.clone()))
+            let b = pool.for_store(binding.clone());
+            b.sync_remember_status(&handoff::owner_subject(&identity));
+            Ok(b)
         }
     } else {
         Err("disabled")
     };
     Ok(Target {
         binding,
+        identity,
         browser,
+        config,
         limits,
     })
 }
