@@ -853,27 +853,25 @@ fn list_work_secrets(
     let grants = select_work_secret_grants(recorded, &filter, now);
     if json {
         let payload = build_work_secret_list_json(store.path(), &grants, now);
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        let rendered = escape_json_terminal_controls(&serde_json::to_string_pretty(&payload)?);
+        println!("{rendered}");
         return Ok(());
     }
+    let store_path_display = display_id(&store.path().display().to_string());
     if grants.is_empty() {
         let has_filters =
             status != WorkSecretStatusFilter::All || profile.is_some() || session.is_some();
         if has_filters {
-            println!(
-                "No matching work secret grants in {}.",
-                store.path().display()
-            );
+            println!("No matching work secret grants in {store_path_display}.");
         } else {
-            println!("No work secret grants in {}.", store.path().display());
+            println!("No work secret grants in {store_path_display}.");
         }
         return Ok(());
     }
     println!(
         "{}",
         format!(
-            "Work secret grants in {} (re-issuing for a session replaces its earlier grant; revoked grants stay listed unless filtered with --status active):",
-            store.path().display()
+            "Work secret grants in {store_path_display} (re-issuing for a session replaces its earlier grant; revoked grants stay listed unless filtered with --status active):",
         )
         .bold()
     );
@@ -969,6 +967,24 @@ fn build_work_secret_list_json(
     }
 }
 
+/// Escape DEL (`U+007F`) and C1 control characters (`U+0080..=U+009F`,
+/// including 8-bit CSI `U+009B` and NEL `U+0085`) in serialized JSON text so
+/// terminal stdout never emits raw control bytes while JSON parsers decode the
+/// exact original strings. `serde_json` already escapes C0 controls inside JSON
+/// string literals.
+fn escape_json_terminal_controls(serialized: &str) -> String {
+    let mut out = String::with_capacity(serialized.len());
+    for ch in serialized.chars() {
+        if matches!(ch, '\u{007F}'..='\u{009F}') {
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\u{:04x}", ch as u32);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Session and profile ids are user-controlled (they end up in the grant
 /// file), so control characters are rendered inert before they reach terminal
 /// or log output — one grant line must not be able to forge another.
@@ -992,7 +1008,7 @@ fn format_work_secret_grant(
         None if !grant.active(now) => "expired".yellow().to_string(),
         None => "active".green().to_string(),
     };
-    let hash_prefix = token_hash_prefix(&grant.token_hash);
+    let hash_prefix = display_id(token_hash_prefix(&grant.token_hash));
     format!(
         "  {}: {} [profile {}] hash {}… created {} expires {} ttl {}",
         display_id(&grant.session_id).cyan(),
