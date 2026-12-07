@@ -139,6 +139,7 @@ pub(super) async fn dispatch(
     reference: &str,
     target: Target,
     conn_id: u64,
+    effects_enabled: bool,
     held: &mut Vec<std::sync::Weak<SessionBrowser>>,
 ) -> Result<Value, RpcError> {
     let browser = target.browser.map_err(|reason| {
@@ -158,6 +159,7 @@ pub(super) async fn dispatch(
             Some(&browser),
             cfg,
             true,
+            effects_enabled,
             conn_id,
         )
     };

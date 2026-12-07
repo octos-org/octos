@@ -954,6 +954,7 @@ pub(super) async fn run_standalone_turn(
     // A background commit carries task context through the task-local observer
     // override, which emits exactly one `background_child_completed` payload
     // after the canonical session write succeeds.
+    let mut browser_effect_bridge: Option<Arc<dyn octos_agent::BrowserEffectBridge>> = None;
     {
         let bg_data_dir = sessions.lock().await.data_dir().to_path_buf();
         let bg_sessions = sessions.clone();
@@ -2339,6 +2340,22 @@ pub(super) async fn run_standalone_turn(
         // bindings were created above (before SpawnTool construction)
         // so the SAME deps are used by both the parent tool and the
         // child factory wired into `spawn_tool`.
+        if let Some(root) = workspace_root.as_ref() {
+            browser_effect_bridge = Some(Arc::new(
+                browser_view::effects::TurnBrowserEffectBridge::new(
+                    root.clone(),
+                    session_runtime.permissions.file_access.allows_write(),
+                    turn_send_file_tool(
+                        out_tx.clone(),
+                        &send_file_base,
+                        &send_file_extras,
+                        send_file_chat.clone(),
+                        &session_runtime.chat_records_dir,
+                        &send_file_context_session,
+                    ),
+                ),
+            ));
+        }
         tool_registry.register(turn_send_file_tool(
             out_tx,
             &send_file_base,
@@ -3671,6 +3688,17 @@ pub(super) async fn run_standalone_turn(
                 Box::pin(octos_agent::tools::USER_QUESTION_CTX.scope(requester, message_future))
             }
             None => Box::pin(message_future),
+        };
+        let scoped_message_future: std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = eyre::Result<octos_agent::ConversationResponse>>
+                    + Send,
+            >,
+        > = match browser_effect_bridge {
+            Some(bridge) => {
+                Box::pin(octos_agent::tools::BROWSER_EFFECT_CTX.scope(bridge, scoped_message_future))
+            }
+            None => scoped_message_future,
         };
         // Voice fail-fast: wrap the whole provider stack outermost so every
         // wrapper + the leaf provider short-circuit retry/failover/hedge no

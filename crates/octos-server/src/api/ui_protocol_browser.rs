@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+#[path = "ui_protocol_browser_effects.rs"]
+pub(crate) mod effects;
 #[path = "ui_protocol_browser_handoff.rs"]
 pub(super) mod handoff;
 
@@ -17,6 +19,7 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) const FEATURE: &str = "session.browser_view.v1";
 pub(super) const HANDOFF_FEATURE: &str = handoff::FEATURE;
+pub(super) const EFFECTS_FEATURE: &str = effects::FEATURE;
 pub(super) const METHODS: &[&str] = &[
     "session/browser/read",
     "session/browser/watch",
@@ -29,7 +32,9 @@ const EVENTS: &[&str] = &[
 ];
 
 pub(super) fn is_method(method: &str) -> bool {
-    METHODS.contains(&method) || handoff::METHODS.contains(&method)
+    METHODS.contains(&method)
+        || handoff::METHODS.contains(&method)
+        || effects::METHODS.contains(&method)
 }
 
 pub(super) fn advertise(caps: &mut UiProtocolCapabilities) {
@@ -42,6 +47,10 @@ pub(super) fn advertise(caps: &mut UiProtocolCapabilities) {
 
 pub(super) fn advertise_handoff(caps: &mut UiProtocolCapabilities) {
     handoff::advertise(caps);
+}
+
+pub(super) fn advertise_effects(caps: &mut UiProtocolCapabilities) {
+    effects::advertise(caps);
 }
 
 #[derive(Clone)]
@@ -171,9 +180,17 @@ impl BrowserConnection {
         request: &RpcRequest<Value>,
         enabled: bool,
         handoff_enabled: bool,
+        effects_enabled: bool,
     ) {
         let result = self
-            .handle(ws, state, request, enabled, handoff_enabled)
+            .handle(
+                ws,
+                state,
+                request,
+                enabled,
+                handoff_enabled,
+                effects_enabled,
+            )
             .await;
         match result {
             Ok(result) => {
@@ -198,9 +215,13 @@ impl BrowserConnection {
         request: &RpcRequest<Value>,
         enabled: bool,
         handoff_enabled: bool,
+        effects_enabled: bool,
     ) -> Result<Value, RpcError> {
         let is_handoff_rpc = handoff::METHODS.contains(&request.method.as_str());
-        let allowed = if is_handoff_rpc {
+        let is_effects_rpc = effects::METHODS.contains(&request.method.as_str());
+        let allowed = if is_effects_rpc {
+            enabled && handoff_enabled && effects_enabled
+        } else if is_handoff_rpc {
             enabled && handoff_enabled
         } else {
             enabled
@@ -233,6 +254,9 @@ impl BrowserConnection {
         }
         let reference = string("session_ref")?;
         let target = resolve(state, &credential, self.profile.as_deref(), reference).await?;
+        if is_effects_rpc {
+            return effects::dispatch_check(reference, target, self.conn_id).await;
+        }
         if is_handoff_rpc {
             return handoff::dispatch(
                 request.method.as_str(),
@@ -240,12 +264,13 @@ impl BrowserConnection {
                 reference,
                 target,
                 self.conn_id,
+                effects_enabled,
                 &mut self.held_leases,
             )
             .await;
         }
         let conn_id = self.conn_id;
-        let status = target.status(reference, handoff_enabled, conn_id);
+        let status = target.status(reference, handoff_enabled, effects_enabled, conn_id);
         if request.method == "session/browser/read" {
             return Ok(status);
         }
@@ -344,6 +369,7 @@ impl BrowserConnection {
                     Some(&browser),
                     authorized.config.as_ref(),
                     handoff_enabled,
+                    effects_enabled,
                     conn_id,
                 );
                 if status != last_status {
@@ -419,6 +445,7 @@ pub(super) fn wire_state(
     browser: Option<&SessionBrowser>,
     cfg: Option<&BrowserViewConfig>,
     handoff_enabled: bool,
+    effects_enabled: bool,
     conn_id: u64,
 ) -> Value {
     let state = if update.reason.is_some() {
@@ -430,17 +457,28 @@ pub(super) fn wire_state(
     };
     let mut obj = json!({"session_ref":reference,"state":state,"reason":update.reason,"browser_generation":update.browser_generation,
         "page_generation":update.page_generation,"origin":update.origin,"viewport":update.viewport,"updated_at":update.updated_at,"limits":limits});
-    if handoff_enabled && let Some(map) = obj.as_object_mut() {
-        map.insert(
-            "control".into(),
-            handoff::wire_control(browser, update, cfg, conn_id),
-        );
+    if let Some(map) = obj.as_object_mut() {
+        if handoff_enabled {
+            map.insert(
+                "control".into(),
+                handoff::wire_control(browser, update, cfg, conn_id),
+            );
+        }
+        if effects_enabled {
+            map.insert("effect".into(), effects::wire_effect(browser, update, cfg));
+        }
     }
     obj
 }
 
 impl Target {
-    fn status(&self, reference: &str, handoff_enabled: bool, conn_id: u64) -> Value {
+    fn status(
+        &self,
+        reference: &str,
+        handoff_enabled: bool,
+        effects_enabled: bool,
+        conn_id: u64,
+    ) -> Value {
         let update = self
             .browser
             .as_ref()
@@ -457,6 +495,7 @@ impl Target {
             self.browser.as_ref().ok().map(Arc::as_ref),
             self.config.as_ref(),
             handoff_enabled,
+            effects_enabled,
             conn_id,
         )
     }
