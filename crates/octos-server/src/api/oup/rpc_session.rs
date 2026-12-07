@@ -1976,6 +1976,7 @@ pub(super) async fn open_session_result_with_mode(
             reasoning_effort,
             accepted_client_commands,
             work_mode: None,
+            seat: None,
         }),
         connection_id,
     ) {

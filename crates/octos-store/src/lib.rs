@@ -20,5 +20,6 @@ pub mod resource_rules;
 pub mod setup_state_store;
 pub mod smtp_secret_store;
 pub mod snapshot_share_auth;
+pub mod team_auth;
 pub mod usage_ledger;
 pub mod user_store;

@@ -5883,6 +5883,10 @@ pub struct SessionOpened {
     /// connection's reply carries it; the ledger record does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_mode: Option<WorkMode>,
+    /// N175: effective team workspace seat ("owner" | "editor" | "reviewer") for the
+    /// opening connection when attached to a team workspace; omitted on personal sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
