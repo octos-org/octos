@@ -27,7 +27,11 @@ fn run() -> i32 {
         let root = std::env::var_os("OCTOS_SESSION_WORKSPACE")
             .map(std::path::PathBuf::from)
             .unwrap_or(std::env::current_dir()?);
-        let ctx = octos_pptx::Context::new(&root)?;
+        let mut ctx = octos_pptx::Context::new(&root)?;
+        ctx.workflow_receipts_dir = std::env::var_os("OCTOS_WORKFLOW_RECEIPTS_DIR").map(Into::into);
+        ctx.continuation_owner = std::env::var("OCTOS_CONTINUATION_OWNER")
+            .ok()
+            .filter(|s| !s.is_empty());
         if args.first().is_some_and(|s| s == "mcp") {
             let roots = deckcraft_engine::file_access::AutomationRoots::new(
                 std::slice::from_ref(&ctx.root),

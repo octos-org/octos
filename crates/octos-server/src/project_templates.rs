@@ -35,14 +35,7 @@ const SESSION_PROMPTS_DIR: &str = "session_prompts";
 ///   assets/        — images, logos, branding
 ///   memory.md      — project-level memory
 ///   changelog.md   — edit history
-///   script.js      — slide generation script template
 /// ```
-///
-/// `output/` is NOT scaffolded — generated decks land under
-/// `<workspace>/skill-output/slides/<slug>/output/` via the host's
-/// plugin work-dir rebind (the canonical Octos plugin output path).
-/// The previous empty `<project>/output/` was a ghost folder the
-/// project-scope validator never found anything in.
 pub fn scaffold_slides_project(data_dir: &Path, project_name: &str) -> Result<PathBuf, String> {
     let slug = slugify(project_name);
     let project_dir = data_dir.join("slides").join(&slug);
@@ -68,35 +61,9 @@ pub fn scaffold_slides_project(data_dir: &Path, project_name: &str) -> Result<Pa
             .map_err(|e| format!("write slides changelog.md failed: {e}"))?;
     }
 
-    // Empty script.js — LLM MUST write real content before mofa_slides can run.
-    let script_path = project_dir.join("script.js");
-    if !script_path.exists() {
-        let template = format!(
-            r#"// {} -- Slides Generation Script
-// version: v001_initial
-// updated_at: {}
-// change_summary: Initial scaffold created by /new slides
-// EMPTY: The agent must write slide content here before generating.
-// Use mofa_make with content_type "slides" and args.input pointing here after writing content.
-//
-// Example format:
-// module.exports = [
-//   {{ prompt: "Cover slide description", style: "cover" }},
-//   {{ prompt: "Content slide description", style: "normal" }},
-// ];
-
-module.exports = [];
-"#,
-            project_name,
-            chrono::Utc::now().format("%Y-%m-%d")
-        );
-        std::fs::write(&script_path, &template)
-            .map_err(|e| format!("write slides script.js failed: {e}"))?;
-    }
-
-    write_workspace_policy(
+    octos_agent::workspace_policy::write_workspace_policy_if_absent(
         &project_dir,
-        &slides_delivery::workspace_policy_for_slug(Some(&slug)),
+        &slides_delivery::workspace_policy(),
     )
     .map_err(|e| format!("write slides workspace policy failed: {e}"))?;
 
@@ -117,47 +84,23 @@ pub fn slides_creation_reply(project_name: &str) -> String {
     format!(
         "Slides project \"{project_name}\" created!\n\n\
          Project directory: slides/{slug}/\n\
-         Script: slides/{slug}/script.js\n\
+         Final deck: slides/{slug}/output/deck.pptx\n\
          Memory: slides/{slug}/memory.md\n\n\
          Workspace policy: slides/{slug}/.octos-workspace.toml\n\
          Local git history is enabled in slides/{slug}/.\n\n\
-         Let me help you design your slides. I'll check available style templates first,\n\
-         then we'll design the content together."
+         Tell me what you would like in the presentation."
     )
 }
 
-/// Embedded slides system prompt. Compiled into the binary at build time --
-/// there is intentionally no runtime override path. The slides workflow is
-/// opinionated (mofa_slides + script.js + style toml convention) and should
-/// not drift per deployment; updates ship via the normal Rust build path so
-/// every host runs an identical contract.
-///
-/// Placeholders substituted at render time:
-///   - `{project_name}` -- the topic name from `/new slides <name>`
-///   - `{slug}` -- the slugified form used as the workspace dir name
-///   - `{delete_cached_png_instruction}` -- platform-specific shell snippet
-///     for clearing cached slide PNGs (cmd.exe on Windows, sh on Unix)
+/// Project routing. The installed PPTX skill provides the production instructions.
 const SLIDES_PROMPT_TEMPLATE: &str = include_str!("prompts/slides_default.txt");
 
 /// Generate the slides-specific system prompt for a session.
 fn slides_system_prompt(project_name: &str) -> String {
     let slug = slugify(project_name);
-    let delete_cached_png_instruction = if cfg!(windows) {
-        format!(
-            "  shell(\"if exist slides/{slug}/output/imgs/slide-NN.png del /q slides\\\\{slug}\\\\output\\\\imgs\\\\slide-NN.png\") for each changed slide N"
-        )
-    } else {
-        format!(
-            "  shell(\"rm -f slides/{slug}/output/imgs/slide-NN.png\") for each changed slide N"
-        )
-    };
     SLIDES_PROMPT_TEMPLATE
         .replace("{project_name}", project_name)
         .replace("{slug}", &slug)
-        .replace(
-            "{delete_cached_png_instruction}",
-            &delete_cached_png_instruction,
-        )
 }
 
 /// Write a session-specific system prompt override file.
@@ -180,7 +123,32 @@ pub fn read_session_prompt(data_dir: &Path, topic: &str) -> Option<String> {
         .join(SESSION_PROMPTS_DIR)
         .join(format!("{filename}.md"));
     match std::fs::read_to_string(&path) {
-        Ok(content) if !content.trim().is_empty() => Some(content),
+        Ok(content) if !content.trim().is_empty() => {
+            if let Some(name) = topic
+                .strip_prefix("slides ")
+                .or_else(|| (topic == "slides").then_some("untitled"))
+            {
+                // Match the stock Unix/Windows prompts exactly so customized prompts survive.
+                let slug = slugify(name);
+                let header = format!(
+                    "You are a slides designer for the \"{name}\" project.\nProject dir: slides/{slug}/\n"
+                );
+                if let Some(body) = content.strip_prefix(&header) {
+                    use sha2::{Digest, Sha256};
+                    let body = body
+                        .replace(&format!("slides/{slug}"), "slides/__project__")
+                        .replace(&format!(r"slides\\{slug}\\"), r"slides\\__project__\\");
+                    if matches!(
+                        format!("{:x}", Sha256::digest(body.as_bytes())).as_str(),
+                        "04a5b2748f41643291af0385aba4c155ab91b016b1c1d6e4f733bdd5f7cfd1da"
+                            | "56b3f6759490484739ce278edcc170f7f1c96bc82ad745e9f0de87bb209e9ca3"
+                    ) {
+                        return Some(slides_system_prompt(name));
+                    }
+                }
+            }
+            Some(content)
+        }
         _ => None,
     }
 }

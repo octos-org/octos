@@ -59,3 +59,8 @@ pub use protocol_v2::{
     parse_event_line,
 };
 pub use types::{DiscoveredPlugin, PluginOrigin, PluginStatus};
+
+/// Legacy presentation skill replaced by the installable PPTX runtime.
+pub fn is_retired_slides_skill(id: &str) -> bool {
+    matches!(id, "mofa-slides" | "mofa_slides")
+}

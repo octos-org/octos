@@ -756,6 +756,22 @@ pub trait Tool: Send + Sync {
         Ok(())
     }
 
+    /// Compact production entry for the direct surface. Discovery still
+    /// returns the full tool schema, including inspection and worker actions.
+    fn workflow_start_spec(&self) -> Option<octos_llm::ToolSpec> {
+        None
+    }
+
+    /// A host-bound entry may acknowledge accepted background work immediately.
+    /// Only called for a single successful tool invocation with its own metadata.
+    fn workflow_acknowledgement(
+        &self,
+        _args: &serde_json::Value,
+        _metadata: &serde_json::Value,
+    ) -> Option<String> {
+        None
+    }
+
     /// Downcast support for concrete tool access (e.g. mofa-make dispatcher wiring).
     fn as_any(&self) -> &dyn std::any::Any {
         // Default: no downcasting. Override in tools that need it.
@@ -971,7 +987,9 @@ pub use message::MessageTool;
 pub use peer_close::{PeerCloseCallback, PeerCloseTool};
 pub use peer_fork::PeerForkTool;
 pub use peer_gather::{PeerGatherCallback, PeerGatherTool};
+mod peer_checkpoint_inbox;
 mod peer_publish;
+pub use peer_checkpoint_inbox::PeerCheckpointInboxTool;
 pub use peer_handoff::{
     PeerHandoffCallback, PeerHandoffRequest, PeerHandoffStaged, PeerHandoffTool,
 };

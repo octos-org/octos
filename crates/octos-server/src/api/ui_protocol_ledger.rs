@@ -268,13 +268,13 @@ pub(crate) struct LedgeredUiProtocolEvent {
 // ---------- On-disk record ----------
 
 #[derive(Debug, Serialize, Deserialize)]
-struct LedgerDiskRecord {
+struct LedgerDiskRecord<E = UiProtocolLedgerEvent> {
     /// Schema version for the on-disk format. Bump when the record shape
     /// changes incompatibly. Recovery skips records with unknown versions
     /// and logs a warning.
     v: u32,
     seq: u64,
-    event: UiProtocolLedgerEvent,
+    event: E,
     /// Durable append time used by terminal projections. Additive and absent
     /// on old records, so disk/snapshot format versions stay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -458,6 +458,38 @@ fn parse_ledger_disk_record(line: &str) -> Result<ParsedLedgerDiskRecord, serde_
     match serde_json::from_str::<LedgerDiskRecord>(line) {
         Ok(record) => Ok(ParsedLedgerDiskRecord::Record(record)),
         Err(canonical_err) => {
+            // A tagged Serde enum buffers its payload. With serde_json's
+            // arbitrary_precision feature this can turn a real JSON decimal
+            // (e.g. token cost) into a map before an f64 field is visited.
+            // Decode the same typed progress event directly from the raw bytes.
+            // Both the discriminator and payload still reject duplicate fields.
+            #[derive(Deserialize)]
+            #[serde(rename_all = "snake_case")]
+            enum ProgressKind {
+                Progress,
+            }
+            #[derive(Deserialize)]
+            struct ProgressTag {
+                #[serde(rename = "record_kind")]
+                _kind: ProgressKind,
+            }
+            if canonical_err.is_data()
+                && canonical_err
+                    .to_string()
+                    .starts_with("invalid type: map, expected f")
+                && let Ok(raw) =
+                    serde_json::from_str::<LedgerDiskRecord<&serde_json::value::RawValue>>(line)
+                && serde_json::from_str::<ProgressTag>(raw.event.get()).is_ok()
+                && let Ok(progress) = serde_json::from_str::<UiProgressEvent>(raw.event.get())
+            {
+                return Ok(ParsedLedgerDiskRecord::Record(LedgerDiskRecord {
+                    v: raw.v,
+                    seq: raw.seq,
+                    event: UiProtocolLedgerEvent::Progress(progress),
+                    recorded_at: raw.recorded_at,
+                    external_prompt: raw.external_prompt,
+                }));
+            }
             if let Ok(legacy) = serde_json::from_str::<LegacyMessagePersistedDiskRecord>(line) {
                 return Ok(ParsedLedgerDiskRecord::LegacyMessagePersisted {
                     v: legacy.v,
