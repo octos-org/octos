@@ -36,6 +36,33 @@ pub(super) fn host_peer_error(kind: &str, message: String) -> RpcError {
     RpcError::invalid_params(message).with_data(json!({ "kind": kind }))
 }
 
+/// The scoped profile id and its `peers/` root for a host call made on
+/// behalf of `session_id`.
+fn session_peers_root(
+    state: &Arc<AppState>,
+    profile_id: Option<String>,
+    session_id: &SessionKey,
+    connection_profile_id: Option<&str>,
+) -> Result<(String, PathBuf), RpcError> {
+    let profile_id =
+        raw_scoped_llm_profile_id(profile_id, Some(session_id), connection_profile_id)?;
+    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
+    Ok((profile_id, data_dir.join("peers")))
+}
+
+/// The host binding of a host-owned app peer; refuses any other peer.
+fn require_host_binding(
+    peers_root: &Path,
+    slug: &str,
+) -> Result<crate::peers::app_binding::PeerHostBinding, RpcError> {
+    crate::peers::app_binding::read_peer_host_binding(peers_root, slug).ok_or_else(|| {
+        host_peer_error(
+            "peer_not_host_bound",
+            format!("peer '{slug}' is not a host-owned app peer"),
+        )
+    })
+}
+
 /// UPCR-2026-034 — authorize a host call against a peer: the caller must be
 /// the peer's recorded originator. Resolves a name or slug.
 pub(super) fn authorize_host_peer_call(
@@ -1068,13 +1095,12 @@ pub(super) fn raw_peer_model_set(
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let params: RawPeerModelSetParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = session_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let slug = authorize_host_peer_call(
         &peers_root,
         &params.peer,
@@ -1171,13 +1197,12 @@ pub(super) fn host_peer_context_prelude(
     ),
     RpcError,
 > {
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = session_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let context_id = crate::peers::app_binding::validate_context_id(&params.context_id)
         .map_err(RpcError::invalid_params)?;
     let slug = authorize_host_peer_call(
@@ -1186,13 +1211,7 @@ pub(super) fn host_peer_context_prelude(
         &params.session_id,
         params.host_token.as_deref(),
     )?;
-    let Some(binding) = crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug)
-    else {
-        return Err(host_peer_error(
-            "peer_not_host_bound",
-            format!("peer '{slug}' is not a host-owned app peer"),
-        ));
-    };
+    let binding = require_host_binding(&peers_root, &slug)?;
     Ok((profile_id, peers_root, slug, context_id, binding))
 }
 
@@ -1754,25 +1773,19 @@ pub(super) fn raw_peer_input_reject(
 ) -> Result<Value, RpcError> {
     use crate::peers::host_tools::{PeerInputRejection, reject_peer_input};
     let params: RawPeerInputRejectParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (_, peers_root) = session_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let slug = authorize_host_peer_call(
         &peers_root,
         &params.peer,
         &params.session_id,
         params.host_token.as_deref(),
     )?;
-    if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-        return Err(host_peer_error(
-            "peer_not_host_bound",
-            format!("peer '{slug}' is not a host-owned app peer"),
-        ));
-    }
+    require_host_binding(&peers_root, &slug)?;
     let rejection = PeerInputRejection::parse(&params.reason, params.message)
         .map_err(|message| host_peer_error("peer_input_reject_invalid", message))?;
     let delivery = reject_peer_input(&peers_root, &slug, &params.input_id, connection, rejection)
@@ -1812,25 +1825,19 @@ pub(super) fn raw_peer_tools_unregister(
         return Err(external_host_tools_denied(&request.method));
     }
     let params: RawPeerToolsUnregisterParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = session_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let slug = authorize_host_peer_call(
         &peers_root,
         &params.peer,
         &params.session_id,
         params.host_token.as_deref(),
     )?;
-    if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-        return Err(host_peer_error(
-            "peer_not_host_bound",
-            format!("peer '{slug}' is not a host-owned app peer"),
-        ));
-    }
+    require_host_binding(&peers_root, &slug)?;
     // Route-ownership gate (#2660): only the owning connection may release
     // the route — a shared host token cannot unregister another
     // connection's route out from under it.
@@ -2245,13 +2252,12 @@ pub(super) fn raw_peer_tools_register(
         return Err(external_host_tools_denied(&request.method));
     }
     let params: RawPeerToolsRegisterParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (profile_id, peers_root) = session_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let Some(peer) = params.peer.clone() else {
         // The host's own connection: the private `serve --stdio` pipe, or a
         // host-token connection of `serve --host-managed` (an external one
@@ -2279,12 +2285,7 @@ pub(super) fn raw_peer_tools_register(
             ));
         }
     }
-    if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-        return Err(host_peer_error(
-            "peer_not_host_bound",
-            format!("peer '{slug}' is not a host-owned app peer"),
-        ));
-    }
+    require_host_binding(&peers_root, &slug)?;
     if peer_is_closed(&peers_root, &slug) {
         return Err(host_peer_error(
             "peer_closed",
@@ -2372,13 +2373,12 @@ pub(super) fn raw_peer_tool_result(
 ) -> Result<Value, RpcError> {
     use crate::peers::host_tools::{CompleteCall, HostReply, complete_host_call};
     let params: RawPeerToolResultParams = parse_raw_params(request)?;
-    let profile_id = raw_scoped_llm_profile_id(
+    let (_, peers_root) = session_peers_root(
+        state,
         params.profile_id.clone(),
-        Some(&params.session_id),
+        &params.session_id,
         connection_profile_id,
     )?;
-    let (_, data_dir) = resolve_profile_data_dir(state, Some(&profile_id))?;
-    let peers_root = data_dir.join("peers");
     let host = match params.peer.as_deref() {
         Some(peer) => {
             let slug = authorize_host_peer_call(
@@ -2387,12 +2387,7 @@ pub(super) fn raw_peer_tool_result(
                 &params.session_id,
                 params.host_token.as_deref(),
             )?;
-            if crate::peers::app_binding::read_peer_host_binding(&peers_root, &slug).is_none() {
-                return Err(host_peer_error(
-                    "peer_not_host_bound",
-                    format!("peer '{slug}' is not a host-owned app peer"),
-                ));
-            }
+            require_host_binding(&peers_root, &slug)?;
             crate::peers::host_tools::ToolHost::Peer(slug)
         }
         None => {
