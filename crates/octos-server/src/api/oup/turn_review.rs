@@ -264,27 +264,18 @@ pub(super) async fn run_native_code_review_turn(
             return;
         }};
     }
-    let started = UiNotification::TurnStarted(octos_ui_protocol::ui_protocol::TurnStartedEvent {
-        session_id: session_id.clone(),
-        turn_id: turn_id.clone(),
-        timestamp: Utc::now(),
-        topic: None,
-        im_sender: None,
-    });
-    if send_notification_lifecycle(&ws, &ledger, started).is_err() && !ws.server_owns_turns() {
-        let _ = transition_to_terminal_settling_steers(
-            &turn_state,
-            TerminalReason::Errored,
-            None,
-            SteerReturnSink::Live {
-                ws: &ws,
-                ledger: &ledger,
-            },
-            &session_id,
-            &turn_id,
-        )
-        .await;
-        contracts.scopes.evict_turn(&session_id, &turn_id);
+    if !announce_turn_started(
+        &ws,
+        &ledger,
+        &contracts,
+        &turn_state,
+        &session_id,
+        &turn_id,
+        None,
+        None,
+    )
+    .await
+    {
         return;
     }
 
@@ -312,31 +303,18 @@ pub(super) async fn run_native_code_review_turn(
         .server_runtime()
         .session_workspaces
         .runtime_hint(&workspace_profile_id, &session_id);
-    let permissions_epoch = state.session_cache.session_generation(&session_id);
-    let permissions =
-        match effective_permissions_for_session(&state, &session_id, active_profile_id.as_deref())
-            .await
-        {
-            Ok(permissions) => permissions,
-            Err(error) => {
-                let message = error.message.clone();
-                fail_turn!("permission_denied", message.as_str(), None, None);
-            }
-        };
-    let session_runtime = match state
-        .session_cache
-        .get_or_init_with_permissions(
-            &profile_runtime,
-            session_id.clone(),
-            hint,
-            permissions,
-            permissions_epoch,
-        )
-        .await
+    let session_runtime = match turn_session_runtime(
+        &state,
+        &profile_runtime,
+        &session_id,
+        active_profile_id.as_deref(),
+        hint,
+    )
+    .await
     {
         Ok(runtime) => runtime,
-        Err(error) => {
-            fail_turn!("runtime_unavailable", &error.to_string(), None, None);
+        Err((code, message)) => {
+            fail_turn!(code, message.as_str(), None, None);
         }
     };
     // Per-project ledger isolation (#1666): the review turn appends durable
@@ -357,6 +335,34 @@ pub(super) async fn run_native_code_review_turn(
     let review_runtime_policy_stamp =
         octos_agent::RoleTemplate::for_name(octos_agent::ROLE_REVIEWER)
             .map(|template| template.runtime_policy_stamp("supervisor", "native_review", None));
+    macro_rules! review_task_update {
+        ($state:expr, $detail:expr, $summary:expr) => {
+            let _ = send_notification_durable(
+                &ws,
+                &ledger,
+                UiNotification::TaskUpdated(TaskUpdatedEvent {
+                    session_id: session_id.clone(),
+                    topic: None,
+                    task_id: task_id.clone(),
+                    title: "Native code review specialist swarm".to_owned(),
+                    state: $state,
+                    tool_call_id: None,
+                    runtime_detail: $detail,
+                    source: Some("supervisor".to_owned()),
+                    role: Some(octos_agent::ROLE_REVIEWER.to_owned()),
+                    summary: $summary,
+                    artifact_count: Some(0),
+                    runtime_policy_stamp: review_runtime_policy_stamp.clone(),
+                    // Not BackgroundTask-backed: no server start clock or
+                    // relaunch lineage to mirror onto the wire.
+                    started_at: None,
+                    relaunched_from: None,
+                    // C1 step 4: stamp the originating turn.
+                    turn_id: Some(turn_id.clone()),
+                }),
+            );
+        };
+    }
     let workspace_root = session_runtime.workspace_root.clone();
     let llm_provider = session_runtime.profile.llm.clone();
     let memory_store = session_runtime.memory.episodes.clone();
@@ -390,29 +396,10 @@ pub(super) async fn run_native_code_review_turn(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let _ = send_notification_durable(
-        &ws,
-        &ledger,
-        UiNotification::TaskUpdated(TaskUpdatedEvent {
-            session_id: session_id.clone(),
-            topic: None,
-            task_id: task_id.clone(),
-            title: "Native code review specialist swarm".to_owned(),
-            state: UiTaskRuntimeState::Running,
-            tool_call_id: None,
-            runtime_detail: Some("launching model-backed native specialists".to_owned()),
-            source: Some("supervisor".to_owned()),
-            role: Some(octos_agent::ROLE_REVIEWER.to_owned()),
-            summary: Some("Launching native code review specialists".to_owned()),
-            artifact_count: Some(0),
-            runtime_policy_stamp: review_runtime_policy_stamp.clone(),
-            // Not BackgroundTask-backed: no server start clock or
-            // relaunch lineage to mirror onto the wire.
-            started_at: None,
-            relaunched_from: None,
-            // C1 step 4: stamp the originating turn.
-            turn_id: Some(turn_id.clone()),
-        }),
+    review_task_update!(
+        UiTaskRuntimeState::Running,
+        Some("launching model-backed native specialists".to_owned()),
+        Some("Launching native code review specialists".to_owned())
     );
     let _ = send_notification_durable(
         &ws,
@@ -540,27 +527,10 @@ pub(super) async fn run_native_code_review_turn(
                         );
                     }
                 }
-                let _ = send_notification_durable(
-                    &ws,
-                    &ledger,
-                    UiNotification::TaskUpdated(TaskUpdatedEvent {
-                        session_id: session_id.clone(),
-                        topic: None,
-                        task_id: task_id.clone(),
-                        title: "Native code review specialist swarm".to_owned(),
-                        state: UiTaskRuntimeState::Cancelled,
-                        tool_call_id: None,
-                        runtime_detail: Some("interrupted by client".to_owned()),
-                        source: Some("supervisor".to_owned()),
-                        role: Some(octos_agent::ROLE_REVIEWER.to_owned()),
-                        summary: Some("Code review interrupted".to_owned()),
-                        artifact_count: Some(0),
-                        runtime_policy_stamp: review_runtime_policy_stamp.clone(),
-                        started_at: None,
-                        relaunched_from: None,
-                        // C1 step 4: stamp the originating turn.
-                        turn_id: Some(turn_id.clone()),
-                    }),
+                review_task_update!(
+                    UiTaskRuntimeState::Cancelled,
+                    Some("interrupted by client".to_owned()),
+                    Some("Code review interrupted".to_owned())
                 );
                 try_emit_terminal(
                     &turn_state,
@@ -668,39 +638,22 @@ pub(super) async fn run_native_code_review_turn(
         .iter()
         .filter(|result| result.status == "completed")
         .count();
-    let _ = send_notification_durable(
-        &ws,
-        &ledger,
-        UiNotification::TaskUpdated(TaskUpdatedEvent {
-            session_id: session_id.clone(),
-            topic: None,
-            task_id,
-            title: "Native code review specialist swarm".to_owned(),
-            state: if persistence_error.is_some() {
+    review_task_update!(
+        if persistence_error.is_some() {
                 UiTaskRuntimeState::Failed
             } else {
                 UiTaskRuntimeState::Completed
             },
-            tool_call_id: None,
-            runtime_detail: Some(persistence_error.clone().unwrap_or_else(|| {
+        Some(persistence_error.clone().unwrap_or_else(|| {
                 format!("{completed}/{expected_results} specialists completed")
             })),
-            source: Some("supervisor".to_owned()),
-            role: Some(octos_agent::ROLE_REVIEWER.to_owned()),
-            summary: Some(if persistence_error.is_some() {
+        Some(if persistence_error.is_some() {
                 "Review output is partial/degraded; its final summary was not persisted".to_owned()
             } else {
                 format!(
                     "Scatter-join complete: {completed}/{expected_results} specialists completed"
                 )
-            }),
-            artifact_count: Some(0),
-            runtime_policy_stamp: review_runtime_policy_stamp,
-            started_at: None,
-            relaunched_from: None,
-            // C1 step 4: stamp the originating turn.
-            turn_id: Some(turn_id.clone()),
-        }),
+            })
     );
     let terminal_reason = if persistence_error.is_some() {
         TerminalReason::Errored

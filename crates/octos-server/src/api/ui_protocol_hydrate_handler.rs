@@ -116,13 +116,7 @@ async fn handle_session_hydrate(
             .snapshot_for_store_async(storage_key.clone(), params.after.clone())
             .await
     };
-    let (mut replayed, head_cursor) = match snapshot {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let (mut replayed, head_cursor) = or_reply!(ws, id, snapshot);
     replayed.retain(|event| {
         replayed_event_visible_to_connection(event, ws.connection_id, approvals, questions)
     });
