@@ -10,11 +10,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Longest title kept, in bytes (UTF-8 boundary respected).
-pub const MAX_TITLE_BYTES: usize = 120;
+const MAX_TITLE_BYTES: usize = 120;
 /// Longest abstract kept, in bytes.
-pub const MAX_ABSTRACT_BYTES: usize = 300;
+const MAX_ABSTRACT_BYTES: usize = 300;
 /// Longest optional body kept (opt-in; apps normally send none).
-pub const MAX_BODY_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024;
 
 const CURRENT_SCHEMA_VERSION: u32 = 1;
 
@@ -92,7 +92,7 @@ pub struct Record {
     pub title: String,
     #[serde(rename = "abstract")]
     pub abstract_: String,
-    /// Optional body, opt-in; the index keeps at most [`MAX_BODY_BYTES`].
+    /// Optional body, opt-in; the index keeps at most `MAX_BODY_BYTES`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     #[serde(default)]

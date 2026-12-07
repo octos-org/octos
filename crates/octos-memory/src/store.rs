@@ -1,7 +1,6 @@
 //! Episode store: persistent storage for episodes using SQLite WAL (with
 //! automatic one-shot migration from legacy `episodes.redb`).
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
@@ -17,8 +16,6 @@ use crate::recall::{RecallStore, record_from_episode};
 
 /// Table for episodes: key = episode_id, value = JSON
 const EPISODES_TABLE: TableDefinition<&str, &str> = TableDefinition::new("episodes");
-/// Index table for episodes by working directory: key = cwd, value = list of episode IDs (JSON)
-const CWD_INDEX_TABLE: TableDefinition<&str, &str> = TableDefinition::new("cwd_index");
 /// Table for episode embeddings: key = episode_id, value = bincode-serialized Vec<f32>
 const EMBEDDINGS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("embeddings");
 /// Table for store-level metadata (embedding provenance, etc.): key = meta key, value = JSON
@@ -29,32 +26,24 @@ const SQLITE_DB_FILENAME: &str = "episodes.db";
 const LEGACY_REDB_FILENAME: &str = "episodes.redb";
 const LEGACY_REDB_BAK_FILENAME: &str = "episodes.redb.bak";
 
-/// Thread-safe handle to the SQLite WAL episode store (`episodes.db`) or an
-/// isolated in-memory SQLite database (`EpisodeStore::in_memory`).
+/// Thread-safe handle to the SQLite WAL episode store (`episodes.db`).
 struct EpisodeSqliteDb {
     conn: StdMutex<Connection>,
 }
 
 impl EpisodeSqliteDb {
-    fn open(path: Option<&Path>) -> Result<Self> {
-        let conn = match path {
-            Some(p) => Connection::open(p).wrap_err_with(|| {
-                format!("failed to open SQLite episode store at {}", p.display())
-            })?,
-            None => Connection::open_in_memory()
-                .wrap_err("failed to open in-memory SQLite episode store")?,
-        };
+    fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).wrap_err_with(|| {
+            format!("failed to open SQLite episode store at {}", path.display())
+        })?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .wrap_err("failed to configure SQLite busy_timeout")?;
-        if path.is_some() {
-            conn.pragma_update(None, "journal_mode", "WAL")
-                .wrap_err("failed to enable SQLite WAL mode")?;
-            conn.pragma_update(None, "synchronous", "NORMAL")
-                .wrap_err("failed to set SQLite synchronous=NORMAL")?;
-        }
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .wrap_err("failed to enable SQLite WAL mode")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .wrap_err("failed to set SQLite synchronous=NORMAL")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS episodes (id TEXT PRIMARY KEY, json TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS cwd_index (cwd TEXT PRIMARY KEY, ids_json TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS embeddings (id TEXT PRIMARY KEY, data BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )
@@ -122,10 +111,9 @@ fn migrate_legacy_redb_if_needed(db: &EpisodeSqliteDb, data_dir: &Path) -> Resul
         }
     };
 
-    let (episodes, cwd_rows, embeddings, metadata_rows) = {
+    let (episodes, embeddings, metadata_rows) = {
         let read_txn = legacy_db.begin_read()?;
         let episodes = read_redb_str_table(&read_txn, EPISODES_TABLE)?;
-        let cwd_rows = read_redb_str_table(&read_txn, CWD_INDEX_TABLE)?;
         let metadata_rows = read_redb_str_table(&read_txn, METADATA_TABLE)?;
         let mut embeddings = Vec::new();
         if let Ok(table) = read_txn.open_table(EMBEDDINGS_TABLE) {
@@ -134,7 +122,7 @@ fn migrate_legacy_redb_if_needed(db: &EpisodeSqliteDb, data_dir: &Path) -> Resul
                 embeddings.push((k.value().to_string(), v.value().to_vec()));
             }
         }
-        (episodes, cwd_rows, embeddings, metadata_rows)
+        (episodes, embeddings, metadata_rows)
     };
     drop(legacy_db);
 
@@ -145,10 +133,6 @@ fn migrate_legacy_redb_if_needed(db: &EpisodeSqliteDb, data_dir: &Path) -> Resul
             (
                 "INSERT OR IGNORE INTO episodes (id, json) VALUES (?1, ?2)",
                 &episodes,
-            ),
-            (
-                "INSERT OR IGNORE INTO cwd_index (cwd, ids_json) VALUES (?1, ?2)",
-                &cwd_rows,
             ),
             (
                 "INSERT OR IGNORE INTO metadata (key, value) VALUES (?1, ?2)",
@@ -242,9 +226,9 @@ pub const DEFAULT_DIMENSION: usize = 1536;
 /// same way the API layer already downcasts to [`std::io::Error`] for
 /// permission-denied workspaces.
 #[derive(Debug, Clone)]
-pub struct EpisodeStoreLocked {
+struct EpisodeStoreLocked {
     /// The `episodes.redb` path whose lock is held elsewhere.
-    pub path: PathBuf,
+    path: PathBuf,
 }
 
 impl std::fmt::Display for EpisodeStoreLocked {
@@ -265,7 +249,7 @@ impl std::fmt::Display for EpisodeStoreLocked {
 
 impl std::error::Error for EpisodeStoreLocked {}
 
-/// True when `error` carries an [`EpisodeStoreLocked`] anywhere in its eyre
+/// True when `error` carries an `EpisodeStoreLocked` anywhere in its eyre
 /// chain — i.e. the failure is redb lock contention rather than corruption,
 /// I/O, or a permission problem.
 ///
@@ -275,36 +259,6 @@ pub fn is_episode_store_locked(error: &eyre::Report) -> bool {
     error
         .chain()
         .any(|cause| cause.downcast_ref::<EpisodeStoreLocked>().is_some())
-}
-
-/// Parse a cwd-index JSON array of episode IDs. On corrupt JSON, salvage any
-/// quoted strings that look like episode IDs instead of silently replacing
-/// the list with an empty one (which would orphan every other episode
-/// indexed under that cwd). Shared by the store, scan, and delete paths so
-/// corruption handling stays consistent.
-fn parse_episode_ids_with_salvage(raw: &str) -> Vec<String> {
-    match serde_json::from_str(raw) {
-        Ok(ids) => ids,
-        Err(e) => {
-            warn!(
-                "failed to parse cwd index JSON ({} bytes): {e}; attempting salvage",
-                raw.len()
-            );
-            let salvaged: Vec<String> = raw
-                .split('"')
-                .enumerate()
-                .filter_map(|(i, s)| {
-                    (i % 2 == 1 && !s.is_empty() && !s.contains(['[', ']', ',']))
-                        .then(|| s.to_string())
-                })
-                .collect();
-            warn!(
-                "salvaged {} episode IDs from corrupted index",
-                salvaged.len()
-            );
-            salvaged
-        }
-    }
 }
 
 /// O(1) zero-allocation length check for bincode 1.x `Vec<f32>` blobs
@@ -317,86 +271,7 @@ fn bincode_vec_f32_len(bytes: &[u8]) -> Option<usize> {
         .then_some(len)
 }
 
-fn read_cwd_ids(conn: &Connection, cwd: &str) -> Result<Option<Vec<String>>> {
-    Ok(conn
-        .query_row(
-            "SELECT ids_json FROM cwd_index WHERE cwd = ?1",
-            params![cwd],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .as_deref()
-        .map(parse_episode_ids_with_salvage))
-}
-
-fn upsert_cwd_ids(tx: &Transaction<'_>, cwd: &str, ids: &[String]) -> Result<()> {
-    if ids.is_empty() {
-        tx.execute("DELETE FROM cwd_index WHERE cwd = ?1", params![cwd])?;
-    } else {
-        let ids_json = serde_json::to_string(ids)?;
-        tx.execute(
-            "INSERT INTO cwd_index (cwd, ids_json) VALUES (?1, ?2)
-             ON CONFLICT(cwd) DO UPDATE SET ids_json = excluded.ids_json",
-            params![cwd, ids_json.as_str()],
-        )?;
-    }
-    Ok(())
-}
-
-fn add_to_cwd_index(tx: &Transaction<'_>, cwd: &str, episode_id: &str) -> Result<()> {
-    let mut ids = read_cwd_ids(tx, cwd)?.unwrap_or_default();
-    if !ids.iter().any(|id| id == episode_id) {
-        ids.push(episode_id.to_owned());
-        upsert_cwd_ids(tx, cwd, &ids)?;
-    }
-    Ok(())
-}
-
-/// Store for episodes using redb (pure Rust embedded database).
-///
-/// # Degraded mode
-///
-/// `redb` is a single-writer-single-process embedded database — only
-/// one process at a time may hold the OS file lock on
-/// `episodes.redb`. In the production fleet `octos serve` and
-/// `octos gateway` run as separate processes that bootstrap
-/// `ProfileRuntime` independently per profile, and both call
-/// `EpisodeStore::open` against the same path. The first opener (the
-/// long-lived `octos serve` daemon) wins; the second opener (`octos
-/// gateway` subprocesses) previously crashed with
-/// `redb::DatabaseError::DatabaseAlreadyOpen` ("Database already
-/// open. Cannot acquire lock."), launchd restarted it, and the cycle
-/// repeated every ~2 seconds.
-///
-/// To prevent that crashloop without sacrificing serve-mode
-/// persistence, [`EpisodeStore::open_or_degraded`] falls back to a
-/// **degraded** in-memory store when the redb file is already locked:
-/// `db` is `None`, all mutating operations silently no-op, and all
-/// public read operations return empty. Callers that need to observe
-/// the degradation (logging, metrics) can read [`Self::is_degraded`].
-///
-/// Two opener entry points formalize the role split:
-/// - [`Self::open`] (strict) — fails when the lock is already held.
-///   The right choice for the process that *must* own the canonical
-///   store (`octos serve`, `octos chat`, the test suite). Surfaces
-///   deployment misconfigurations as errors instead of silently
-///   degrading the canonical writer.
-/// - [`Self::open_or_degraded`] — falls back to the degraded handle
-///   on lock contention. The right choice for `octos gateway`
-///   subprocesses (and other companion processes) that should keep
-///   going when the canonical store is owned elsewhere.
-///
-/// This split prevents the gateway-starts-first dev workflow from
-/// flipping canonical ownership to gateway and degrading serve.
-///
-/// Episode reads on the gateway path are best-effort already
-/// (memory-bank recall happens through the in-process `MemoryStore`,
-/// not `EpisodeStore`), and episode writes from a sub-agent are
-/// completion-summary persistence that serve will redo on
-/// `/api/chat` if it cares. The fleet still benefits from gateway
-/// channel polling staying alive.
 fn insert_episode_if_absent(db: &EpisodeSqliteDb, episode: &Episode) -> Result<bool> {
-    let cwd = episode.working_dir.to_string_lossy();
     let episode_json = serde_json::to_string(episode).wrap_err("failed to serialize episode")?;
     let mut conn = db.lock();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -414,7 +289,6 @@ fn insert_episode_if_absent(db: &EpisodeSqliteDb, episode: &Episode) -> Result<b
         "INSERT INTO episodes (id, json) VALUES (?1, ?2)",
         params![episode.id.as_str(), episode_json.as_str()],
     )?;
-    add_to_cwd_index(&tx, &cwd, &episode.id)?;
     tx.commit()?;
     Ok(true)
 }
@@ -513,8 +387,8 @@ fn read_completion(done: &Path) -> Result<Completion> {
 pub struct EpisodeHandoffPermit {
     episode: Episode,
     completed: Option<CompletionRecord>,
-    marker_root: Option<PathBuf>,
-    _lock_file: Option<std::fs::File>,
+    marker_root: PathBuf,
+    _lock_file: std::fs::File,
 }
 
 impl EpisodeHandoffPermit {
@@ -545,10 +419,7 @@ impl EpisodeHandoffPermit {
     /// process either sees the old incomplete state or the completed marker,
     /// never a partial one.
     pub fn complete(self, vector: &[f32], embedder: &str) -> Result<()> {
-        let Some(root) = self.marker_root.as_ref() else {
-            return Ok(());
-        };
-        let done = root.join(format!("{}.done", self.episode.id));
+        let done = self.marker_root.join(format!("{}.done", self.episode.id));
         let record = CompletionRecord {
             summary: self.episode.summary.clone(),
             vector: vector.to_vec(),
@@ -561,17 +432,18 @@ impl EpisodeHandoffPermit {
 #[derive(Default)]
 struct ProvenanceState {
     active: Option<EmbeddingSpace>,
-    stored: Option<EmbeddingSpace>,
     mismatch: Option<EmbeddingSpaceMismatch>,
 }
 
+/// Persistent store for episodes backed by SQLite WAL (with one-shot migration
+/// from legacy `episodes.redb`) and an in-memory hybrid BM25 + HNSW index.
 pub struct EpisodeStore {
     db: Arc<EpisodeSqliteDb>,
     index: RwLock<HybridIndex>,
     index_write_gate: Arc<tokio::sync::Mutex<()>>,
     dimension: AtomicUsize,
     provenance: RwLock<ProvenanceState>,
-    handoff_marker_root: Option<PathBuf>,
+    handoff_marker_root: PathBuf,
     last_data_version: AtomicI64,
 }
 
@@ -616,7 +488,6 @@ fn compute_provenance_mismatch(
 
 struct HybridIndexSnapshot {
     index: HybridIndex,
-    stored_provenance: Option<EmbeddingSpace>,
     provenance_mismatch: Option<EmbeddingSpaceMismatch>,
     data_version: i64,
 }
@@ -662,32 +533,12 @@ fn rebuild_hybrid_index_snapshot(
     tx.commit()?;
     Ok(HybridIndexSnapshot {
         index,
-        stored_provenance,
         provenance_mismatch,
         data_version,
     })
 }
 
 impl EpisodeStore {
-    /// Create an isolated store whose database never touches the filesystem.
-    ///
-    /// Hosts use this when all persistent state belongs to their own broker.
-    /// Unlike degraded mode, this is a functional database with normal reads
-    /// and writes, discarded when the last handle is dropped.
-    pub fn in_memory() -> Result<Self> {
-        let db = EpisodeSqliteDb::open(None)?;
-        let data_version = sqlite_data_version(&db).unwrap_or(0);
-        Ok(Self {
-            db: Arc::new(db),
-            index: RwLock::new(HybridIndex::new(DEFAULT_DIMENSION)),
-            index_write_gate: Arc::new(tokio::sync::Mutex::new(())),
-            dimension: AtomicUsize::new(DEFAULT_DIMENSION),
-            provenance: RwLock::new(ProvenanceState::default()),
-            handoff_marker_root: None,
-            last_data_version: AtomicI64::new(data_version),
-        })
-    }
-
     /// Open or create an episode store at the given path.
     ///
     /// **Strict mode** — fails if the redb file lock is already held
@@ -709,7 +560,7 @@ impl EpisodeStore {
     /// [`DEFAULT_DIMENSION`].
     ///
     /// The HNSW index is built at ONE fixed width and
-    /// [`HybridIndex::insert`] drops any vector that does not match it,
+    /// `HybridIndex::insert` drops any vector that does not match it,
     /// degrading that episode to BM25-only. So the index must be sized from the
     /// embedding provider actually in use — 1536 for `text-embedding-3-small`,
     /// but 768 for in-process EmbeddingGemma, which can never reach 1536
@@ -785,7 +636,7 @@ impl EpisodeStore {
         let active_for_open = active_provenance.clone();
 
         let (db, snapshot) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let db = EpisodeSqliteDb::open(Some(&db_path))?;
+            let db = EpisodeSqliteDb::open(&db_path)?;
             migrate_legacy_redb_if_needed(&db, &data_dir)?;
             if let Some(active) = active_for_open.as_ref() {
                 let mut conn = db.lock();
@@ -840,10 +691,9 @@ impl EpisodeStore {
             dimension: AtomicUsize::new(dimension),
             provenance: RwLock::new(ProvenanceState {
                 active: active_provenance,
-                stored: snapshot.stored_provenance,
                 mismatch: snapshot.provenance_mismatch,
             }),
-            handoff_marker_root: Some(handoff_marker_root),
+            handoff_marker_root,
             last_data_version: AtomicI64::new(snapshot.data_version),
         })
     }
@@ -851,7 +701,6 @@ impl EpisodeStore {
     fn apply_index_snapshot(&self, snapshot: HybridIndexSnapshot) {
         *self.index.write().unwrap_or_else(|e| e.into_inner()) = snapshot.index;
         let mut prov = self.provenance.write().unwrap_or_else(|e| e.into_inner());
-        prov.stored = snapshot.stored_provenance;
         prov.mismatch = snapshot.provenance_mismatch;
         self.last_data_version
             .store(snapshot.data_version, Ordering::Release);
@@ -882,15 +731,6 @@ impl EpisodeStore {
     /// persistence-dependent codepaths.
     pub fn is_degraded(&self) -> bool {
         false
-    }
-
-    /// Persisted embedding provenance stored in `episodes.redb`, if recorded.
-    pub fn stored_embedding_provenance(&self) -> Option<EmbeddingSpace> {
-        self.provenance
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .stored
-            .clone()
     }
 
     /// Present when the active embedding model/provider disagreed with the
@@ -937,42 +777,12 @@ impl EpisodeStore {
         Ok(())
     }
 
-    /// Rebuild the in-memory hybrid index from `episodes.redb` to reclaim
-    /// accumulated tombstones from deletions. Returns `true` if compacted.
-    pub async fn compact_index(&self) -> Result<bool> {
-        let _gate = self.index_write_gate.lock().await;
-        self.compact_index_locked().await
-    }
-
-    async fn compact_index_locked(&self) -> Result<bool> {
-        let db = Arc::clone(&self.db);
-        let dim = self.dimension.load(Ordering::Acquire);
-        let active_provenance = self.active_provenance();
-        let snapshot = tokio::task::spawn_blocking(move || {
-            rebuild_hybrid_index_snapshot(&db, dim, active_provenance.as_ref())
-        })
-        .await??;
-        self.apply_index_snapshot(snapshot);
-        Ok(true)
-    }
-
     /// Store an episode.
-    ///
-    /// In degraded mode ([`Self::is_degraded`]) the disk write is
-    /// skipped and the call returns `Ok(())`. The in-memory hybrid
-    /// index is updated with the summary so [`Self::find_relevant_hybrid`]
-    /// (which is index-only when populated) can match it for ranking,
-    /// but full episode bodies come from disk — so the public read
-    /// methods ([`Self::find_relevant`], [`Self::find_relevant_hybrid`])
-    /// still return empty on a degraded handle because there is no
-    /// DB to fetch bodies from. The intent is "writes accepted, reads
-    /// empty," not in-memory persistence.
     pub async fn store(&self, episode: Episode) -> Result<()> {
         let _gate = self.index_write_gate.lock().await;
         let episode_id = episode.id.clone();
         let summary = episode.summary.clone();
         let db = Arc::clone(&self.db);
-        let cwd = episode.working_dir.to_string_lossy().into_owned();
         let episode_json =
             serde_json::to_string(&episode).wrap_err("failed to serialize episode")?;
         let ep_id_db = episode_id.clone();
@@ -985,7 +795,6 @@ impl EpisodeStore {
                  ON CONFLICT(id) DO UPDATE SET json = excluded.json",
                 params![ep_id_db.as_str(), episode_json.as_str()],
             )?;
-            add_to_cwd_index(&tx, &cwd, &ep_id_db)?;
             tx.commit()?;
             Ok(())
         })
@@ -998,7 +807,7 @@ impl EpisodeStore {
     /// Insert an episode and return a permit only when this caller must run
     /// recall/embedding work. Canonical and degraded handles serialize on a
     /// per-episode OS lock; the durable done marker is written by
-    /// [`EpisodeHandoffPermit::complete`] only after all downstream work has
+    /// `EpisodeHandoffPermit::complete` only after all downstream work has
     /// succeeded. A crash before completion releases the lock and leaves the
     /// next handle free to retry (#1620).
     ///
@@ -1027,54 +836,40 @@ impl EpisodeStore {
             .unwrap_or(DEFAULT_DIMENSION);
         let (permit, indexed) = tokio::task::spawn_blocking(
             move || -> Result<(Option<EpisodeHandoffPermit>, Option<Episode>)> {
-                if let Some(root) = marker_root {
-                    std::fs::create_dir_all(&root)
-                        .wrap_err("failed to create conversation handoff marker directory")?;
-                    let episode_id = episode.id.clone();
-                    let lock_file = lock_handoff(&root.join(format!("{episode_id}.lock")))?;
-                    let claim = root.join(format!("{episode_id}.claim.json"));
-                    let claimed = read_handoff_file(&claim)?
-                        .and_then(|raw| serde_json::from_slice::<Episode>(&raw).ok());
-                    let claimed_summary = claimed.as_ref().map(|c| c.summary.clone());
-                    let stored = read_episode(&db, &episode_id)?;
-                    let winner = stored.or(claimed).unwrap_or(episode);
-                    if claimed_summary.as_deref() != Some(winner.summary.as_str()) {
-                        publish(&claim, &serde_json::to_vec(&winner)?)?;
-                    }
-                    let inserted = insert_episode_if_absent(&db, &winner)?;
-                    let indexed = inserted.then(|| winner.clone());
-                    let store_pending = embedding_width(&db, &episode_id)? != Some(expected_width);
-                    let recall_pending = match recall.as_ref().filter(|r| !r.is_degraded()) {
-                        Some(recall) => recall.needs_vectors(&[record_from_episode(&winner)])?[0],
-                        None => false,
-                    };
-                    let completed = match read_completion(&root.join(format!("{episode_id}.done")))?
-                    {
+                std::fs::create_dir_all(&marker_root)
+                    .wrap_err("failed to create conversation handoff marker directory")?;
+                let episode_id = episode.id.clone();
+                let lock_file = lock_handoff(&marker_root.join(format!("{episode_id}.lock")))?;
+                let claim = marker_root.join(format!("{episode_id}.claim.json"));
+                let claimed = read_handoff_file(&claim)?
+                    .and_then(|raw| serde_json::from_slice::<Episode>(&raw).ok());
+                let claimed_summary = claimed.as_ref().map(|c| c.summary.clone());
+                let stored = read_episode(&db, &episode_id)?;
+                let winner = stored.or(claimed).unwrap_or(episode);
+                if claimed_summary.as_deref() != Some(winner.summary.as_str()) {
+                    publish(&claim, &serde_json::to_vec(&winner)?)?;
+                }
+                let inserted = insert_episode_if_absent(&db, &winner)?;
+                let indexed = inserted.then(|| winner.clone());
+                let store_pending = embedding_width(&db, &episode_id)? != Some(expected_width);
+                let recall_pending = match recall.as_ref().filter(|r| !r.is_degraded()) {
+                    Some(recall) => recall.needs_vectors(&[record_from_episode(&winner)])?[0],
+                    None => false,
+                };
+                let completed =
+                    match read_completion(&marker_root.join(format!("{episode_id}.done")))? {
                         Completion::Incomplete => None,
                         _ if !store_pending && !recall_pending => return Ok((None, indexed)),
                         Completion::Embedded(rec) if rec.summary == winner.summary => Some(rec),
                         Completion::Embedded(_) | Completion::Unrecorded => None,
                     };
-                    let permit = EpisodeHandoffPermit {
-                        episode: winner.clone(),
-                        completed,
-                        marker_root: Some(root),
-                        _lock_file: Some(lock_file),
-                    };
-                    return Ok((Some(permit), Some(winner)));
-                }
-
-                if insert_episode_if_absent(&db, &episode)? {
-                    let permit = EpisodeHandoffPermit {
-                        episode: episode.clone(),
-                        completed: None,
-                        marker_root: None,
-                        _lock_file: None,
-                    };
-                    Ok((Some(permit), Some(episode)))
-                } else {
-                    Ok((None, None))
-                }
+                let permit = EpisodeHandoffPermit {
+                    episode: winner.clone(),
+                    completed,
+                    marker_root,
+                    _lock_file: lock_file,
+                };
+                Ok((Some(permit), Some(winner)))
             },
         )
         .await??;
@@ -1085,147 +880,6 @@ impl EpisodeStore {
         Ok(permit)
     }
 
-    /// Look up one episode by its durable id. The Conversation handoff uses
-    /// this for restart/idempotency assertions; degraded handles return
-    /// `Ok(None)` because they have no readable database.
-    pub async fn get_by_id(&self, episode_id: &str) -> Result<Option<Episode>> {
-        let db = Arc::clone(&self.db);
-        let ep_id = episode_id.to_string();
-        tokio::task::spawn_blocking(move || read_episode(&db, &ep_id)).await?
-    }
-
-    /// Find episodes relevant to a query in the given directory.
-    ///
-    /// Delegates to `find_relevant_hybrid` (BM25-only, no embedding) and
-    /// post-filters by CWD. Falls back to a direct DB scan if the hybrid
-    /// index is empty.
-    pub async fn find_relevant(
-        &self,
-        cwd: &Path,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<Episode>> {
-        self.find_relevant_filtered(cwd, query, limit, None).await
-    }
-
-    /// NEW-06 defense-in-depth: CWD-scoped relevance search with an
-    /// optional `min_best_modality` floor applied to the BM25 score
-    /// (the only modality available on the no-embedder fallback path).
-    ///
-    /// The agent loop calls this when no embedder is configured so
-    /// pipeline workers spawned without the parent embedder still
-    /// drop sub-threshold matches BEFORE injection — even though the
-    /// `find_relevant_hybrid` path inside this fallback only has BM25
-    /// scores. A score of `1.0` on BM25 still passes; loose
-    /// cross-domain "shared token" matches (the NEW-06 contamination
-    /// pattern) do not.
-    ///
-    /// `min_best_modality == None` matches [`Self::find_relevant`]
-    /// semantics exactly.
-    pub(crate) async fn find_relevant_filtered(
-        &self,
-        cwd: &Path,
-        query: &str,
-        limit: usize,
-        min_best_modality: Option<f32>,
-    ) -> Result<Vec<Episode>> {
-        let (populated, corpus_size) = self
-            .index
-            .read()
-            .map(|idx| (!idx.is_empty(), idx.len()))
-            .unwrap_or((false, crate::hybrid_search::FLOOR_PREFILTER_POOL));
-
-        if populated {
-            let inner_limit = if min_best_modality.is_some() {
-                corpus_size
-            } else {
-                limit * 4
-            };
-            let candidates = self
-                .find_relevant_hybrid_scored_filtered(
-                    query,
-                    None,
-                    inner_limit,
-                    min_best_modality,
-                    false,
-                )
-                .await?;
-            let filtered: Vec<Episode> = candidates
-                .into_iter()
-                .filter(|(ep, _)| ep.working_dir == cwd)
-                .map(|(ep, _)| ep)
-                .take(limit)
-                .collect();
-            if !filtered.is_empty() || min_best_modality.is_some() {
-                return Ok(filtered);
-            }
-        }
-        self.find_relevant_db_scan(cwd, query, limit).await
-    }
-
-    /// Direct DB scan fallback for CWD-scoped relevance search.
-    async fn find_relevant_db_scan(
-        &self,
-        cwd: &Path,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<Episode>> {
-        let db = Arc::clone(&self.db);
-        let cwd_str = cwd.to_string_lossy().into_owned();
-        let query = query.to_lowercase();
-
-        tokio::task::spawn_blocking(move || {
-            let conn = db.lock();
-            let episode_ids = read_cwd_ids(&conn, &cwd_str)?.unwrap_or_default();
-            let terms: Vec<&str> = query
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| w.len() >= 2)
-                .collect();
-            let term_set: HashSet<&str> = terms.iter().copied().collect();
-            let mut stmt = conn.prepare("SELECT json FROM episodes WHERE id = ?1")?;
-            let mut results: Vec<(Episode, usize)> = Vec::new();
-            let mut lower = String::new();
-            let mut matched = HashSet::new();
-
-            for id in episode_ids {
-                if let Some(json) = stmt
-                    .query_row(params![id.as_str()], |row| row.get::<_, String>(0))
-                    .optional()?
-                    && let Ok(episode) = serde_json::from_str::<Episode>(&json)
-                {
-                    crate::hybrid_search::lowercase_into(&episode.summary, &mut lower);
-                    matched.clear();
-                    for tok in lower
-                        .split(|c: char| !c.is_alphanumeric())
-                        .filter(|w| w.len() >= 2)
-                    {
-                        if let Some(&t) = term_set.get(tok) {
-                            matched.insert(t);
-                        }
-                    }
-                    let relevance = terms.iter().filter(|t| matched.contains(*t)).count();
-                    if relevance > 0 {
-                        results.push((episode, relevance));
-                    }
-                }
-            }
-            results.sort_by(|a, b| {
-                b.1.cmp(&a.1)
-                    .then_with(|| b.0.created_at.cmp(&a.0.created_at))
-            });
-            Ok(results.into_iter().take(limit).map(|(e, _)| e).collect())
-        })
-        .await?
-    }
-
-    /// Store an embedding for an episode.
-    ///
-    /// In degraded mode the disk write is skipped and the call
-    /// returns `Ok(())`. The in-memory hybrid index is updated with
-    /// the embedding, but the public read methods still return
-    /// empty for the same reason as [`Self::store`] — they need
-    /// disk-backed bodies. Follows the same "writes accepted, reads
-    /// empty" contract.
     /// How much of the episodic index is reachable by vector search.
     ///
     /// Surfaces the one failure mode that is invisible at query time: when the
@@ -1400,145 +1054,6 @@ impl EpisodeStore {
         }
     }
 
-    /// Delete an episode by its ID. Removes from all DB tables and the in-memory index.
-    ///
-    /// Returns `true` if the episode existed and was deleted.
-    ///
-    /// In degraded mode the disk delete is skipped; this attempts to
-    /// remove the entry from the in-memory index only and returns
-    /// `false` (there is nothing the degraded handle can authoritatively
-    /// claim was persisted).
-    pub async fn delete_by_id(&self, episode_id: &str) -> Result<bool> {
-        let _gate = self.index_write_gate.lock().await;
-        let db = Arc::clone(&self.db);
-        let ep_id = episode_id.to_string();
-        let marker_root = self.handoff_marker_root.clone();
-
-        let found = tokio::task::spawn_blocking(move || -> Result<bool> {
-            let marker = |root: &Path, ext: &str| root.join(format!("{ep_id}.{ext}"));
-            let _held = match marker_root.filter(|root| marker(root, "lock").exists()) {
-                Some(root) => {
-                    let held = lock_handoff(&marker(&root, "lock"))?;
-                    for ext in ["claim.json", "done"] {
-                        match std::fs::remove_file(marker(&root, ext)) {
-                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                                return Err(eyre::Report::new(e)
-                                    .wrap_err("failed to remove conversation handoff marker"));
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(held)
-                }
-                None => None,
-            };
-            let mut conn = db.lock();
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let old_json: Option<String> = tx
-                .query_row(
-                    "SELECT json FROM episodes WHERE id = ?1",
-                    params![ep_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let existed = if let Some(old_json) = old_json {
-                tx.execute(
-                    "DELETE FROM episodes WHERE id = ?1",
-                    params![ep_id.as_str()],
-                )?;
-                if let Ok(episode) = serde_json::from_str::<Episode>(&old_json) {
-                    let cwd = episode.working_dir.to_string_lossy();
-                    if let Some(mut ids) = read_cwd_ids(&tx, &cwd)? {
-                        ids.retain(|id| id != &ep_id);
-                        upsert_cwd_ids(&tx, &cwd, &ids)?;
-                    }
-                }
-                true
-            } else {
-                false
-            };
-            tx.execute(
-                "DELETE FROM embeddings WHERE id = ?1",
-                params![ep_id.as_str()],
-            )?;
-            tx.commit()?;
-            Ok(existed)
-        })
-        .await??;
-
-        if found {
-            let needs_compaction = self
-                .with_index_write("removal", |idx| {
-                    idx.remove(episode_id);
-                    idx.needs_compaction()
-                })
-                .unwrap_or(false);
-            if needs_compaction && let Err(e) = self.compact_index_locked().await {
-                warn!("failed to compact hybrid index after deletes: {e}");
-            }
-        }
-        Ok(found)
-    }
-
-    /// Hybrid search across all episodes (not cwd-scoped).
-    ///
-    /// Backward-compatible wrapper around [`Self::find_relevant_hybrid_scored`]
-    /// that drops the similarity score. Callers that need to gate episode
-    /// injection on a minimum similarity (e.g. the agent loop's "Relevant
-    /// Past Experiences" system message) should call the `_scored` variant
-    /// directly so cross-session contamination is filtered out (NEW-06).
-    pub async fn find_relevant_hybrid(
-        &self,
-        query: &str,
-        query_embedding: Option<Vec<f32>>,
-        limit: usize,
-    ) -> Result<Vec<Episode>> {
-        let scored = self
-            .find_relevant_hybrid_scored(query, query_embedding, limit)
-            .await?;
-        Ok(scored.into_iter().map(|(ep, _)| ep).collect())
-    }
-
-    /// Hybrid search across all episodes (not cwd-scoped), returning each
-    /// episode alongside a per-modality [`HybridScore`] breakdown.
-    ///
-    /// Results are sorted by descending `HybridScore::combined` (the
-    /// same weighted-sum ranking as
-    /// [`Self::find_relevant_hybrid`]). The breakdown lets callers
-    /// apply a modality-aware minimum-similarity gate so a strong
-    /// single-modality match (e.g. a keyword-perfect older episode
-    /// without a stored embedding) isn't dropped just because the
-    /// configured `bm25_weight` / `vector_weight` would down-weight the
-    /// combined score below the gate. Without this, the agent loop's
-    /// "Relevant Past Experiences" gate (NEW-06 fix) would strand
-    /// legitimately relevant keyword-only matches.
-    pub(crate) async fn find_relevant_hybrid_scored(
-        &self,
-        query: &str,
-        query_embedding: Option<Vec<f32>>,
-        limit: usize,
-    ) -> Result<Vec<(Episode, HybridScore)>> {
-        self.find_relevant_hybrid_scored_filtered(query, query_embedding, limit, None, false)
-            .await
-    }
-
-    /// Like [`Self::find_relevant_hybrid_scored`] but applies an
-    /// optional `min_best_modality` floor on
-    /// [`HybridScore::best_modality`] BEFORE the in-index
-    /// combined-rank truncation to `limit`.
-    ///
-    /// This is the contamination-safe entry point for callers (such as
-    /// the agent loop's "Relevant Past Experiences" injection) that
-    /// would otherwise face the dead band where `limit` or more
-    /// sub-threshold vector-only candidates crowd out a high-
-    /// `best_modality` low-`combined` candidate (codex P2 round 2 on
-    /// PR #1195). Pushing the floor down into the index ensures the
-    /// guarantee holds regardless of memory-store size: if ANY
-    /// candidate clears the floor, it reaches the returned set
-    /// (subject to `limit`).
-    ///
-    /// `min_best_modality == None` matches
-    /// [`Self::find_relevant_hybrid_scored`] semantics exactly.
     /// Refresh the in-memory `HybridIndex` when another SQLite WAL connection
     /// (e.g. a sibling `octos gateway` or `octos serve` process) has committed
     /// changes to `episodes.db` since this handle last built or synced its
@@ -1582,6 +1097,9 @@ impl EpisodeStore {
         Ok(())
     }
 
+    /// Hybrid search across all episodes returning `(Episode, HybridScore)`
+    /// pairs, applying an optional `min_best_modality` floor before truncation
+    /// and optionally excluding `EpisodeSource::Conversation` entries.
     pub async fn find_relevant_hybrid_scored_filtered(
         &self,
         query: &str,
