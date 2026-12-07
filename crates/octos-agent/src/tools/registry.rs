@@ -1458,52 +1458,13 @@ impl ToolRegistry {
         self.refresh_live_catalog();
     }
 
-    /// Execute a tool by name.
-    ///
-    /// Respects provider policy: tools hidden from `specs()` are also blocked
-    /// from execution. This prevents an LLM from calling tools it shouldn't
-    /// have access to.
-    ///
-    /// Delegates to [`ToolRegistry::execute_with_context`] with the zero-value
-    /// [`ToolContext`] so legacy callers continue to work unchanged.
-    pub async fn execute(&self, name: &str, args: &serde_json::Value) -> Result<ToolResult> {
-        let ctx = super::ToolContext::zero();
-        self.execute_with_context(&ctx, name, args).await
-    }
-
-    /// Execute a tool by name with a typed [`ToolContext`].
-    ///
-    /// Migrated tools override [`super::Tool::execute_with_context`] and will
-    /// see the caller's context; unmigrated tools fall back to the default
-    /// trait impl which delegates to [`super::Tool::execute`].
-    pub async fn execute_with_context(
+    /// Check a concrete tool call before it is queued. Execution checks again.
+    pub fn validate_direct_call(
         &self,
         ctx: &super::ToolContext,
         name: &str,
         args: &serde_json::Value,
-    ) -> Result<ToolResult> {
-        let resolved;
-        let (name, args) = if name == "run_tool" && self.is_dispatch_gateway(name) {
-            resolved = self.resolve_dispatch_call(
-                &octos_core::ToolCall {
-                    id: ctx.tool_id.clone(),
-                    name: name.to_string(),
-                    arguments: args.clone(),
-                    metadata: None,
-                },
-                &ctx.permissions,
-            )?;
-            (resolved.name.as_str(), &resolved.arguments)
-        } else {
-            (name, args)
-        };
-        if name == "discover_tools" && self.is_dispatch_gateway(name) {
-            eyre::ensure!(
-                !self.managed_workspace(),
-                "managed tools are listed directly"
-            );
-            return self.discover_tools(args, &ctx.permissions);
-        }
+    ) -> Result<&Arc<dyn Tool>> {
         if !self.host_tool_allowlist_permits(name) {
             eyre::bail!("tool '{}' is not in this session's tool list", name);
         }
@@ -1560,6 +1521,57 @@ impl ToolRegistry {
         if !self.active_context_allows(tool.as_ref()) {
             eyre::bail!("tool '{}' is not available in the active context", name);
         }
+
+        Ok(tool)
+    }
+
+    /// Execute a tool by name.
+    ///
+    /// Respects provider policy: tools hidden from `specs()` are also blocked
+    /// from execution. This prevents an LLM from calling tools it shouldn't
+    /// have access to.
+    ///
+    /// Delegates to [`ToolRegistry::execute_with_context`] with the zero-value
+    /// [`ToolContext`] so legacy callers continue to work unchanged.
+    pub async fn execute(&self, name: &str, args: &serde_json::Value) -> Result<ToolResult> {
+        let ctx = super::ToolContext::zero();
+        self.execute_with_context(&ctx, name, args).await
+    }
+
+    /// Execute a tool by name with a typed [`ToolContext`].
+    ///
+    /// Migrated tools override [`super::Tool::execute_with_context`] and will
+    /// see the caller's context; unmigrated tools fall back to the default
+    /// trait impl which delegates to [`super::Tool::execute`].
+    pub async fn execute_with_context(
+        &self,
+        ctx: &super::ToolContext,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Result<ToolResult> {
+        let resolved;
+        let (name, args) = if name == "run_tool" && self.is_dispatch_gateway(name) {
+            resolved = self.resolve_dispatch_call(
+                &octos_core::ToolCall {
+                    id: ctx.tool_id.clone(),
+                    name: name.to_string(),
+                    arguments: args.clone(),
+                    metadata: None,
+                },
+                &ctx.permissions,
+            )?;
+            (resolved.name.as_str(), &resolved.arguments)
+        } else {
+            (name, args)
+        };
+        if name == "discover_tools" && self.is_dispatch_gateway(name) {
+            eyre::ensure!(
+                !self.managed_workspace(),
+                "managed tools are listed directly"
+            );
+            return self.discover_tools(args, &ctx.permissions);
+        }
+        let tool = self.validate_direct_call(ctx, name, args)?;
 
         // Layer 2 (mini5 soak): isolate a tool panic at this single dispatch
         // boundary. A panic inside a tool used to unwind through the session

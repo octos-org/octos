@@ -1142,7 +1142,7 @@ pub(crate) struct ActiveTurn {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ConnectionUiFeatures {
     pub(super) notification_access: bool,
-    pub(super) job_dismiss_access: bool,
+    pub(super) job_control_access: bool,
     pub(super) spend_access: bool,
     pub(super) snapshot_sharing: bool,
     pub(super) team_workspaces: bool,
@@ -1490,7 +1490,7 @@ impl ConnectionUiFeatures {
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
             ),
             notification_access: false,
-            job_dismiss_access: false,
+            job_control_access: false,
             spend_access: false,
             snapshot_sharing: false,
             team_workspaces: false,
@@ -1566,7 +1566,7 @@ impl ConnectionUiFeatures {
             mcp_connector_manage_v1: true,
             mcp_oauth_v1: true,
             notification_access: false,
-            job_dismiss_access: false,
+            job_control_access: false,
             spend_access: false,
             snapshot_sharing: false,
             team_workspaces: false,
@@ -1662,7 +1662,7 @@ impl ConnectionUiFeatures {
             ),
             mcp_oauth_v1: has(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
             notification_access: false,
-            job_dismiss_access: false,
+            job_control_access: false,
             spend_access: false,
             snapshot_sharing: false,
             team_workspaces: false,
@@ -2325,6 +2325,7 @@ pub(super) fn is_profile_skill_appui_method(method: &str) -> bool {
             | APPUI_METHOD_SKILL_ACTION_JOB_LIST
             | APPUI_METHOD_SKILL_ACTION_JOB_READ
             | APPUI_METHOD_SKILL_ACTION_JOB_DISMISS
+            | APPUI_METHOD_SKILL_ACTION_JOB_RETRY
     )
 }
 
@@ -2336,8 +2337,8 @@ pub(super) fn skill_action_method_available(
         APPUI_METHOD_SKILL_ACTION_LIST | APPUI_METHOD_SKILL_ACTION_INVOKE => {
             Some(features.skill_actions_available())
         }
-        APPUI_METHOD_SKILL_ACTION_JOB_DISMISS => {
-            Some(features.job_dismiss_access && features.skill_action_jobs_available())
+        APPUI_METHOD_SKILL_ACTION_JOB_DISMISS | APPUI_METHOD_SKILL_ACTION_JOB_RETRY => {
+            Some(features.job_control_access && features.skill_action_jobs_available())
         }
         APPUI_METHOD_SKILL_ACTION_JOB_LIST | APPUI_METHOD_SKILL_ACTION_JOB_READ => {
             Some(features.skill_action_jobs_available())

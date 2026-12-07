@@ -368,6 +368,7 @@ pub(super) const APPUI_METHOD_PROFILE_SKILLS_REMOVE: &str = "profile/skills/remo
 pub(super) const APPUI_METHOD_SKILL_ACTION_LIST: &str = "skill/action/list";
 pub(super) const APPUI_METHOD_SKILL_ACTION_INVOKE: &str = "skill/action/invoke";
 pub(super) const APPUI_METHOD_SKILL_ACTION_JOB_LIST: &str = "skill/action/job/list";
+pub(super) const APPUI_METHOD_SKILL_ACTION_JOB_RETRY: &str = "skill/action/job/retry";
 pub(super) const APPUI_METHOD_SKILL_ACTION_JOB_DISMISS: &str = "skill/action/job/dismiss";
 pub(super) const APPUI_METHOD_SKILL_ACTION_JOB_READ: &str = "skill/action/job/read";
 /// #1057: M22 TUI Solo Onboarding backend support contract.
@@ -534,6 +535,7 @@ pub(super) const APPUI_EXTRA_METHODS: &[&str] = &[
     APPUI_METHOD_SKILL_ACTION_JOB_LIST,
     APPUI_METHOD_SKILL_ACTION_JOB_READ,
     APPUI_METHOD_SKILL_ACTION_JOB_DISMISS,
+    APPUI_METHOD_SKILL_ACTION_JOB_RETRY,
     APPUI_METHOD_ONBOARDING_WORKSPACE_PROBE,
     crate::api::local_model_inventory::METHOD,
     APPUI_METHOD_ONBOARDING_WORKSPACE_LIST,
@@ -546,6 +548,7 @@ pub(super) const APPUI_EXTRA_METHODS: &[&str] = &[
 ];
 pub(super) const APPUI_STDIO_AUTH_BOUND_UNAVAILABLE_METHODS: &[&str] = &[
     APPUI_METHOD_SKILL_ACTION_JOB_DISMISS,
+    APPUI_METHOD_SKILL_ACTION_JOB_RETRY,
     APPUI_METHOD_AUTH_ME,
     APPUI_METHOD_AUTH_LOGOUT,
     octos_ui_protocol::ui_protocol::methods::CONTENT_LIST,

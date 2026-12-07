@@ -71,6 +71,8 @@ pub(crate) struct RawSkillActionInvokeParams {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RawSkillActionJobListParams {
     #[serde(default)]
+    pub(crate) include_history: bool,
+    #[serde(default)]
     pub(crate) profile_id: Option<String>,
     #[serde(default)]
     pub(crate) session_id: Option<SessionKey>,

@@ -984,7 +984,7 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   branch following on update)
 - `skill/action/list`, `skill/action/invoke` (gate `skill.actions.v1`,
   accepted `UPCR-2026-044`; manifest-declared skill actions only)
-- `skill/action/job/list`, `skill/action/job/read`, `skill/action/job/dismiss` (gate
+- `skill/action/job/list`, `skill/action/job/read`, `skill/action/job/dismiss`, `skill/action/job/retry` (gate
   `skill.action_jobs.v1`, accepted `UPCR-2026-045`; persisted background skill
   action jobs only)
 - `mcp/status/list`, `tool/status/list` (accepted `UPCR-2026-017`)
@@ -2405,9 +2405,9 @@ Clients must use that method list to enable or disable slash commands.
 `skill/action/job/list`:
 
 - requires `session_id`; accepts optional `profile_id`, `batch_id`, and
-  `action_id`
+  `action_id` and `include_history`
 - returns `{ profile_id, session_id, count, jobs }`
-- each job is the latest persisted snapshot for that `job_id`; dismissed jobs are excluded before applying the history limit and optional filters
+- each job is the latest persisted snapshot for that `job_id`; by default, dismissed jobs and predecessors with a linked successor are excluded before applying the history limit and optional filters
 - job status is one of `queued`, `running`, `succeeded`, `failed`,
   `cancelled`, or `abandoned`
 - queued/running jobs from a previous server process are surfaced as
@@ -2429,6 +2429,10 @@ Clients must use that method list to enable or disable slash commands.
 - records the first dismissal in the existing task ledger and emits one job update; repeat requests return the same timestamp, including after reconnect or server restart
 - only completed, failed and cancelled supervisor tasks qualify; a parked task projected as `abandoned` can still resume and is rejected with `skill_action_job_not_terminal`
 - a job outside the selected profile/session is not found; dismissing a job never runs its action or changes its outcome
+
+`skill/action/job/retry` takes an authenticated WebSocket request with `session_id`, `job_id` and optional `profile_id`. Discover it through `supported_methods`. Only a failed legacy background job can be retried. Core checks the installed action, the declaring plugin and the session's current tool permissions, then uses the stored tool input. Each predecessor has one successor. Repeated requests return that successor in `{job}`, after reconnecting and reopening the same session workspace, including after a server restart. A failed successor may itself be retried.
+
+The predecessor update carries `superseded_by` before the successor update with `retry_of` and an incremented `attempt` (the original is attempt 1). The default list hides completed links. Use `include_history: true` on list to include superseded and dismissed jobs within the retained listing, or read an individual job by ID.
 
 `skill/action/job/updated`:
 

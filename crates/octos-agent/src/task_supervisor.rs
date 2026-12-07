@@ -2223,6 +2223,7 @@ impl TaskSupervisor {
             None,
             workspace_scope,
             true,
+            None,
         )
     }
 
@@ -2391,6 +2392,7 @@ impl TaskSupervisor {
             None,
             workspace_scope,
             true,
+            None,
         )
     }
 
@@ -2415,6 +2417,7 @@ impl TaskSupervisor {
             parent_terminal_check_tool_call_id,
             None,
             false,
+            None,
         )
     }
 
@@ -2430,6 +2433,7 @@ impl TaskSupervisor {
         parent_terminal_check_tool_call_id: Option<&str>,
         workspace_scope: Option<&str>,
         require_persistence: bool,
+        successor: Option<projection::ProjectedSuccessor<'_>>,
     ) -> Result<String, RegisterTaskError> {
         // Codex P2 follow-up: early terminal-parent check, BEFORE the
         // fan-out cap path. The cap path has side effects (poisoning
@@ -2624,9 +2628,11 @@ impl TaskSupervisor {
             }
         }
 
-        let id = TaskId::new().to_string();
+        let id = successor
+            .as_ref()
+            .map_or_else(|| TaskId::new().to_string(), |s| s.id.to_owned());
         let derived_child_session_key = session_key.map(|parent| format!("{parent}#child-{id}"));
-        let task = BackgroundTask {
+        let mut task = BackgroundTask {
             id: id.clone(),
             tool_name: tool_name.to_string(),
             tool_call_id: tool_call_id.to_string(),
@@ -2683,6 +2689,16 @@ impl TaskSupervisor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let projected = successor.is_some();
+        if let Some(successor) = successor {
+            task.projection_metadata = Some(successor.metadata);
+            (successor.persist)(&task).map_err(|error| {
+                RegisterTaskError::WorkspacePersistFailed {
+                    tool_call_id: tool_call_id.to_owned(),
+                    source: error.to_string(),
+                }
+            })?;
+        }
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         // Codex P2 atomicity: when this is a child-task registration
         // that requested the parent-terminal guard, recheck parent
@@ -2730,7 +2746,7 @@ impl TaskSupervisor {
         tasks.insert(id.clone(), task);
         drop(tasks);
         self.heartbeat(&id);
-        if !require_persistence {
+        if !require_persistence && !projected {
             self.persist_snapshot_by_id(&id);
         }
         record_child_session_lifecycle(
@@ -2745,6 +2761,9 @@ impl TaskSupervisor {
         // funnels through: fire the registration observer AFTER the insert
         // and snapshot persist, with no locks held (see `notify_register`).
         self.notify_register(&id);
+        if projected && let Some(task) = self.get_task(&id) {
+            self.notify_change(&task);
+        }
         Ok(id)
     }
 

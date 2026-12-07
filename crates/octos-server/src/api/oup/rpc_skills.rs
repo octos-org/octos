@@ -144,43 +144,17 @@ pub(super) async fn raw_skill_action_invoke(
             APPUI_METHOD_SKILL_ACTION_INVOKE,
         ));
     }
-    let session_scope = session_runtime
-        .agent
-        .session_scope()
-        .filter(|scope| scope.workspace() == session_runtime.workspace_root.as_path())
-        .cloned();
-    if session_runtime.agent.session_scope().is_some() && session_scope.is_none() {
-        warn!(
-            session = %params.session_id,
-            workspace = %session_runtime.workspace_root.display(),
-            "skill action skipped a mismatched SessionScope"
-        );
-    }
     if record.action.checkpoint_version.is_some() {
         return background_run_rpc::invoke(state, &session_runtime, record, params.arguments).await;
     }
-    let approval_requester = ui_context.map(|ui_context| {
-        Arc::new(UiProtocolApprovalRequester {
-            ws: Arc::new(ui_context.ws),
-            ledger: Arc::clone(ledger),
-            contracts: ui_context.contracts,
-            state: Arc::clone(state),
-            // #1842(b) — the peers root of the RESOLVED runtime profile.
-            peers_root: session_runtime.profile.data_dir.join("peers"),
-            session_id: params.session_id.clone(),
-            turn_id: TurnId::new(),
-            features: ui_context.features,
-            mcp_text: None,
-        }) as Arc<dyn octos_agent::ToolApprovalRequester>
-    });
-    let execution_context = SkillActionExecutionContext {
-        tool_context: octos_agent::tools::ToolContext {
-            tool_id: record.action.id.clone(),
-            session_scope,
-            ..octos_agent::tools::ToolContext::zero()
-        },
-        approval_requester,
-    };
+    let execution_context = skill_execution_context(
+        state,
+        ledger,
+        &session_runtime,
+        &params.session_id,
+        &record.action.id,
+        ui_context,
+    );
     match record.action.execution {
         octos_agent::plugins::SkillActionExecution::Sync => {
             invoke_skill_action_tool_binding(
@@ -196,45 +170,7 @@ pub(super) async fn raw_skill_action_invoke(
         octos_agent::plugins::SkillActionExecution::Background => {
             let batch_permit = reserve_skill_action_batch(state.server_runtime())?;
             let profile_id = session_runtime.profile.profile_id.clone();
-            let supervisor = session_runtime.tools.supervisor();
-            // #2055 review round 2 (hole d) — background skill actions
-            // register on THIS cached supervisor, not the per-turn snapshot
-            // the turn path wires, so give it the goal-task-row observer
-            // pair here (resolve-at-callback; idempotent re-install).
-            wire_goal_task_row_observers_for_cached_supervisor(
-                &supervisor,
-                &params.session_id,
-                &profile_id,
-                &session_runtime.profile.data_dir,
-            );
-            install_skill_action_job_projection_listener(
-                &supervisor,
-                &profile_id,
-                &params.session_id,
-                ledger,
-            );
-            enable_peer_task_persistence(
-                &supervisor,
-                ui_protocol_task_output::task_state_path(
-                    &session_runtime.sessions_root,
-                    &params.session_id,
-                ),
-                &session_runtime.profile.data_dir.join("peers"),
-                &profile_id,
-                &params.session_id.0,
-            )
-            .map_err(|error| {
-                RpcError::internal_error(format!(
-                    "failed to enable skill action task persistence: {error}"
-                ))
-            })?;
-            if let Some(store) = state.task_query_store.as_ref() {
-                store.register(
-                    &params.session_id,
-                    &supervisor,
-                    &session_runtime.sessions_root,
-                );
-            }
+            skill_job_supervisor(state, ledger, &session_runtime, &params.session_id)?;
             let (response, queued_jobs) = enqueue_background_skill_action_jobs(
                 &record.action,
                 &record.skill_id,
@@ -262,6 +198,87 @@ pub(super) async fn raw_skill_action_invoke(
             Ok(response)
         }
     }
+}
+
+fn skill_execution_context(
+    state: &Arc<AppState>,
+    ledger: &Arc<UiProtocolLedger>,
+    session_runtime: &crate::runtime::SessionRuntime,
+    session_id: &SessionKey,
+    action_id: &str,
+    ui_context: Option<SkillActionInvokeUiContext>,
+) -> SkillActionExecutionContext {
+    let session_scope = session_runtime
+        .agent
+        .session_scope()
+        .filter(|scope| scope.workspace() == session_runtime.workspace_root.as_path())
+        .cloned();
+    if session_runtime.agent.session_scope().is_some() && session_scope.is_none() {
+        warn!(
+            session = %session_id,
+            workspace = %session_runtime.workspace_root.display(),
+            "skill action skipped a mismatched SessionScope"
+        );
+    }
+    let approval_requester = ui_context.map(|ui_context| {
+        Arc::new(UiProtocolApprovalRequester {
+            ws: Arc::new(ui_context.ws),
+            ledger: Arc::clone(ledger),
+            contracts: ui_context.contracts,
+            state: Arc::clone(state),
+            // #1842(b) — the peers root of the RESOLVED runtime profile.
+            peers_root: session_runtime.profile.data_dir.join("peers"),
+            session_id: session_id.clone(),
+            turn_id: TurnId::new(),
+            features: ui_context.features,
+            mcp_text: None,
+        }) as Arc<dyn octos_agent::ToolApprovalRequester>
+    });
+    SkillActionExecutionContext {
+        tool_context: octos_agent::tools::ToolContext {
+            tool_id: action_id.to_owned(),
+            session_scope,
+            ..octos_agent::tools::ToolContext::zero()
+        },
+        approval_requester,
+    }
+}
+
+fn skill_job_supervisor(
+    state: &AppState,
+    ledger: &Arc<UiProtocolLedger>,
+    session_runtime: &crate::runtime::SessionRuntime,
+    session_id: &SessionKey,
+) -> Result<Arc<octos_agent::TaskSupervisor>, RpcError> {
+    let profile_id = &session_runtime.profile.profile_id;
+    let supervisor = session_runtime.tools.supervisor();
+    // #2055 review round 2 (hole d) — background skill actions
+    // register on THIS cached supervisor, not the per-turn snapshot
+    // the turn path wires, so give it the goal-task-row observer
+    // pair here (resolve-at-callback; idempotent re-install).
+    wire_goal_task_row_observers_for_cached_supervisor(
+        &supervisor,
+        session_id,
+        profile_id,
+        &session_runtime.profile.data_dir,
+    );
+    install_skill_action_job_projection_listener(&supervisor, profile_id, session_id, ledger);
+    enable_peer_task_persistence(
+        &supervisor,
+        ui_protocol_task_output::task_state_path(&session_runtime.sessions_root, session_id),
+        &session_runtime.profile.data_dir.join("peers"),
+        profile_id,
+        &session_id.0,
+    )
+    .map_err(|error| {
+        RpcError::internal_error(format!(
+            "failed to enable skill action task persistence: {error}"
+        ))
+    })?;
+    if let Some(store) = state.task_query_store.as_ref() {
+        store.register(session_id, &supervisor, &session_runtime.sessions_root);
+    }
+    Ok(supervisor)
 }
 
 pub(super) fn skill_action_job_record_to_value(
@@ -332,38 +349,7 @@ pub(super) async fn load_skill_action_job_view(
     match session_runtime_with_effective_permissions(state, session_id, active_profile_id).await {
         Ok(runtime) => {
             let profile_id = runtime.profile.profile_id.clone();
-            let supervisor = runtime.tools.supervisor();
-            // #2056 round 2 (H2a) — wire the goal-task-row pair BEFORE this
-            // path's `enable_persistence`. This request can be the FIRST thing
-            // to touch the cached session supervisor after boot; a later
-            // wiring re-enables the same ledger path and returns at
-            // `enable_persistence`'s idempotence guard, so the restore would
-            // otherwise be observed by nobody. (`set_on_restore` also delivers
-            // an already-missed restore, which covers any future site that
-            // enables first — this keeps the observers present from the very
-            // first touch so registrations in between are recorded too.)
-            wire_goal_task_row_observers_for_cached_supervisor(
-                &supervisor,
-                session_id,
-                &profile_id,
-                &runtime.profile.data_dir,
-            );
-            install_skill_action_job_projection_listener(
-                &supervisor,
-                &profile_id,
-                session_id,
-                ledger,
-            );
-            enable_peer_task_persistence(
-                &supervisor,
-                ui_protocol_task_output::task_state_path(&runtime.sessions_root, session_id),
-                &runtime.profile.data_dir.join("peers"),
-                &profile_id,
-                &session_id.0,
-            )
-            .map_err(|error| {
-                RpcError::internal_error(format!("failed to restore skill action tasks: {error}"))
-            })?;
+            let supervisor = skill_job_supervisor(state, ledger, &runtime, session_id)?;
             let tasks = supervisor.task_status_snapshot().map_err(|error| {
                 RpcError::internal_error(format!("failed to read skill action tasks: {error}"))
             })?;
@@ -417,7 +403,7 @@ pub(super) async fn raw_skill_action_job_list(
     let (profile_id, jobs) =
         load_skill_action_job_view(state, ledger, &session_id, active_profile_id.as_deref())
             .await?;
-    let mut jobs = visible_skill_action_jobs(jobs);
+    let mut jobs = visible_skill_action_jobs(jobs, params.include_history);
     if let Some(batch_id) = params
         .batch_id
         .as_deref()
@@ -534,6 +520,262 @@ pub(super) async fn raw_skill_action_job_dismiss(
             )),
         })?;
     Ok(json!({ "job": skill_action_job_record_to_value(job)? }))
+}
+
+fn retry_input(
+    task: &octos_agent::BackgroundTask,
+    meta: &SkillActionProjectionMetadata,
+    action: &octos_agent::plugins::SkillActionDef,
+    workspace: &Path,
+) -> Result<Value, RpcError> {
+    use octos_agent::plugins::{SkillActionFileMaterialization as Mode, SkillActionInputMode};
+    use octos_bus::file_handle::{
+        ToolPathScope, resolve_tool_path, resolve_upload_reference, upload_owned_by_tenant,
+    };
+
+    let mismatch =
+        || RpcError::invalid_request("stored job input no longer matches the action binding");
+    let input = task
+        .tool_input
+        .as_ref()
+        .filter(|v| v.is_object())
+        .ok_or_else(mismatch)?;
+    match (
+        action.binding.input_mode(),
+        &meta.input_path,
+        &meta.materialized_path,
+    ) {
+        (SkillActionInputMode::Single, None, None) => {
+            validate_action_arguments(&action.input_schema, input)?
+        }
+        (SkillActionInputMode::FileEach, Some(raw), Some(path)) => {
+            let field = action.binding.file_argument().unwrap_or("path");
+            let mut arguments = input.as_object().ok_or_else(mismatch)?.clone();
+            if arguments.remove(field).as_ref().and_then(Value::as_str) != Some(path.as_str())
+                || arguments.contains_key("paths")
+            {
+                return Err(mismatch());
+            }
+            arguments.insert("paths".into(), json!([raw]));
+            validate_action_arguments(&action.input_schema, &Value::Object(arguments))?;
+            // Recheck the stored destination in today's workspace/tenant. Do not
+            // rematerialize an upload or substitute its original name for tool_input.
+            match action.binding.file_materialization() {
+                Mode::Raw if raw != path => return Err(mismatch()),
+                Mode::Raw => {}
+                Mode::TurnMedia if let Some(upload) = resolve_upload_reference(path) => {
+                    if !upload_owned_by_tenant(&upload, Some(&meta.profile_id)) {
+                        return Err(mismatch());
+                    }
+                }
+                Mode::TurnMedia if raw == path => {}
+                Mode::TurnMedia | Mode::WorkspaceRelative => {
+                    let resolved =
+                        resolve_tool_path(workspace, None, path).map_err(|_| mismatch())?;
+                    let root = workspace.canonicalize().map_err(|_| mismatch())?;
+                    let file = resolved.absolute.canonicalize().map_err(|_| mismatch())?;
+                    if resolved.scope != ToolPathScope::Workspace
+                        || !file.starts_with(root)
+                        || !file.is_file()
+                    {
+                        return Err(mismatch());
+                    }
+                }
+            }
+        }
+        _ => return Err(mismatch()),
+    }
+    Ok(input.clone())
+}
+
+pub(super) async fn raw_skill_action_job_retry(
+    state: &Arc<AppState>,
+    ledger: &Arc<UiProtocolLedger>,
+    request: &RpcRequest<Value>,
+    connection_profile_id: Option<&str>,
+    ui: SkillActionInvokeUiContext,
+) -> Result<Value, RpcError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Params {
+        session_id: SessionKey,
+        job_id: String,
+        profile_id: Option<String>,
+    }
+    let params: Params = parse_raw_params(request)?;
+    let session = &params.session_id;
+    let profile = validate_session_scope(
+        state.server_runtime(),
+        session,
+        params.profile_id.as_deref(),
+        connection_profile_id,
+    )?;
+    let profile_name = profile.as_deref().unwrap_or(MAIN_PROFILE_ID);
+    // Serialize competing retries with skill install/removal until a worker owns
+    // the committed successor. All awaits precede registration and dispatch.
+    let _mutation = state.profile_skill_mutation_locks.lock(profile_name).await;
+    let permissions = state.session_cache.watch_session_generation(session);
+    let runtime =
+        session_runtime_with_effective_permissions(state, session, profile.as_deref()).await?;
+    let profile_name = runtime.profile.profile_id.as_str();
+    let path = ui_protocol_task_output::task_state_path(&runtime.sessions_root, session);
+    let supervisor = runtime.tools.supervisor();
+    let read = |id: &str| {
+        supervisor
+            .update_persisted_projection(&path, id, |_| Ok::<_, std::io::Error>(None))
+            .map_err(|e| RpcError::internal_error(format!("failed to read skill action task: {e}")))
+    };
+    let scoped = |task: &octos_agent::BackgroundTask| {
+        SkillActionProjectionMetadata::from_task(task).filter(|m| {
+            m.profile_id == profile_name
+                && &m.session_id == session
+                && task.session_key.as_deref() == Some(&session.0)
+        })
+    };
+    let parent = read(&params.job_id)?.ok_or_else(|| skill_action_job_missing(&params.job_id))?;
+    let mut meta = scoped(&parent).ok_or_else(|| skill_action_job_missing(&params.job_id))?;
+    if !matches!(
+        project_skill_action_job(&parent).map(|j| j.status),
+        Some(crate::api::skill_action_jobs::SkillActionJobStatus::Failed)
+    ) {
+        return Err(RpcError::invalid_request(
+            "only failed skill action jobs can be retried",
+        ));
+    }
+    let records =
+        trusted_skill_action_records(&runtime.profile.skill_actions, &runtime.tools, None, &[]);
+    let record = records
+        .iter()
+        .find(|r| r.skill_id == meta.skill_id && r.action.id == meta.action_id)
+        .filter(|r| {
+            r.action.execution == octos_agent::plugins::SkillActionExecution::Background
+                && r.action.checkpoint_version.is_none()
+                && r.action.binding.tool_name() == Some(parent.tool_name.as_str())
+                && skill_action_record_is_trusted(r, &runtime.tools)
+        })
+        .ok_or_else(|| {
+            RpcError::permission_denied("original skill action or tool binding is unavailable")
+        })?;
+    let mut context =
+        skill_execution_context(state, ledger, &runtime, session, &meta.action_id, Some(ui));
+    if !runtime.permissions.file_access.allows_write() {
+        return Err(RpcError::permission_denied(
+            "Background execution is unavailable in this session",
+        ));
+    }
+    if runtime
+        .profile
+        .tool_policy
+        .as_ref()
+        .is_some_and(|p| !p.is_allowed(&parent.tool_name))
+    {
+        return Err(RpcError::permission_denied(
+            "tool is denied by the current profile",
+        ));
+    }
+    if let Some(profile) = runtime.agent.profile() {
+        context.tool_context.permissions =
+            octos_agent::tools::ToolPermissions::from_profile(&profile);
+    }
+    if runtime.agent.session_scope().is_some() && context.tool_context.session_scope.is_none() {
+        return Err(RpcError::permission_denied(
+            "job is outside the current workspace",
+        ));
+    }
+    let args = retry_input(&parent, &meta, &record.action, &runtime.workspace_root)?;
+    let tool = runtime
+        .tools
+        .validate_direct_call(&context.tool_context, &parent.tool_name, &args)
+        .map_err(|e| RpcError::permission_denied(e.to_string()))?;
+    if !tool.is_available()
+        || tool
+            .as_any()
+            .downcast_ref::<octos_agent::plugins::PluginTool>()
+            .is_none_or(|p| p.approval_denied())
+    {
+        return Err(RpcError::permission_denied(
+            "tool is unavailable under current permissions",
+        ));
+    }
+    validate_action_arguments(&tool.input_schema(), &args)?;
+    if permissions.has_changed().unwrap_or(true) {
+        return Err(RpcError::permission_denied("session permissions changed"));
+    }
+    let attempt = meta
+        .attempt
+        .checked_add(1)
+        .ok_or_else(|| RpcError::invalid_request("job attempt exhausted"))?;
+    let supervisor = skill_job_supervisor(state, ledger, &runtime, session)?;
+    if let Some(id) = &meta.superseded_by
+        && let Some(child) = read(id)?
+    {
+        let linked = scoped(&child).filter(|m| {
+            m.retry_of.as_deref() == Some(&parent.id)
+                && m.attempt == attempt
+                && m.skill_id == meta.skill_id
+                && m.action_id == meta.action_id
+        });
+        if linked.is_none() {
+            return Err(RpcError::invalid_request(
+                "inconsistent skill action successor",
+            ));
+        }
+        return Ok(json!({"job": project_skill_action_job(&child)}));
+    }
+    let permit = reserve_skill_action_batch(state.server_runtime())?;
+    let id = meta
+        .superseded_by
+        .take()
+        .unwrap_or_else(|| TaskId::new().to_string());
+    meta.retry_of = Some(parent.id.clone());
+    meta.attempt = attempt;
+    meta.result = None;
+    meta.dismissed_at = None;
+    supervisor
+        .register_projected_successor(&path, &parent, &id, meta.into_value(), |latest| {
+            let old = scoped(latest).ok_or_else(|| std::io::Error::other("job scope changed"))?;
+            if latest.status != parent.status
+                || latest.tool_input != parent.tool_input
+                || latest.tool_name != parent.tool_name
+                || old.skill_id != record.skill_id
+                || old.action_id != record.action.id
+                || old.superseded_by.as_ref().is_some_and(|other| other != &id)
+                || permissions.has_changed().unwrap_or(true)
+            {
+                return Err(std::io::Error::other("job binding or permissions changed"));
+            }
+            let mut value = latest
+                .projection_metadata
+                .clone()
+                .ok_or_else(|| std::io::Error::other("missing job metadata"))?;
+            value["superseded_by"] = json!(id);
+            Ok(value)
+        })
+        .map_err(|e| {
+            RpcError::internal_error(format!("could not register skill action retry: {e}"))
+        })?;
+    let job = supervisor
+        .get_task(&id)
+        .and_then(|task| project_skill_action_job(&task))
+        .ok_or_else(|| skill_action_job_missing(&id))?;
+    let class = runtime.tools.concurrency_class(&parent.tool_name);
+    let queued = QueuedSkillActionJob {
+        tool: parent.tool_name,
+        args,
+        workspace_root: runtime.workspace_root.clone(),
+        execution_context: context,
+        _terminal_guard: octos_agent::TaskTerminalGuard::new(supervisor, id.clone()),
+        task_id: id,
+    };
+    tokio::spawn(run_background_skill_action_batch(
+        state.server_runtime().clone(),
+        runtime.tools.clone(),
+        vec![queued],
+        permissions,
+        class,
+        permit,
+    ));
+    Ok(json!({"job": job}))
 }
 
 pub(super) async fn raw_profile_skills_registry_search(
