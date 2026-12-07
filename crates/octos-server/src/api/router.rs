@@ -24,10 +24,10 @@ use super::host_managed;
 use super::metrics;
 use super::pairing;
 use super::private_asr;
+use super::public_pages;
 use super::purge;
 use super::session_ingress;
 use super::solo_auth;
-use super::static_files;
 use super::ui_protocol_transport;
 use super::usage;
 use super::user_admin;
@@ -893,7 +893,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let internal_routes =
         Router::new().route("/api/internal/frps-auth", post(frps_plugin::frps_auth));
 
-    // Unauthenticated routes (static files + auth endpoints + webhook proxy + internal)
+    // Unauthenticated routes (landing and admin pages, auth, webhooks, internal).
     //
     // Issue #994 (P0 sev2 cross-tenant data read): `/api/preview/...`
     // used to live here. It now sits on the authenticated `chat_api`
@@ -929,6 +929,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(session_ingress::ws_handler),
         )
         .merge(webhook_routes)
+        .merge(public_pages::routes())
         .merge(version_routes)
         .merge(pairing_routes)
         .merge(internal_routes);
@@ -942,7 +943,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // any handler / auth middleware runs.
     public
         .merge(protected)
-        .fallback(static_files::static_handler)
+        .fallback(public_pages::not_found)
         .layer(middleware::from_fn(strip_untrusted_profile_id_middleware))
         .layer(TraceLayer::new_for_http().make_span_with(make_http_trace_span))
         .layer(cors)

@@ -2,17 +2,24 @@
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::State;
-use axum::http::{Method, StatusCode, Uri, header};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 
 use super::AppState;
 
-pub async fn static_handler(
-    State(state): State<Arc<AppState>>,
-    method: Method,
-    uri: Uri,
-) -> Response {
+pub(super) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/", get(entry_page))
+        .route("/landing.html", get(entry_page))
+        .route("/admin", get(entry_page))
+        .route("/admin/", get(entry_page))
+        .route("/admin/{*bookmark}", get(entry_page))
+}
+
+pub(super) async fn not_found(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if matches!(path.split('/').next(), Some("api" | "webhook" | "internal")) {
         return (
@@ -21,14 +28,11 @@ pub async fn static_handler(
         )
             .into_response();
     }
+    StatusCode::NOT_FOUND.into_response()
+}
 
-    if method != Method::GET && method != Method::HEAD {
-        return (
-            StatusCode::METHOD_NOT_ALLOWED,
-            [(header::ALLOW, "GET, HEAD")],
-        )
-            .into_response();
-    }
+async fn entry_page(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
     if path == "landing.html"
         || (path.is_empty()
             && matches!(state.deployment_mode, crate::config::DeploymentMode::Cloud))

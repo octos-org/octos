@@ -1485,7 +1485,7 @@ crates/
 ├── octos-cli/src/
 │   ├── main.rs, config.rs, config_watcher.rs, cron_tool.rs, compaction.rs
 │   ├── auth/      (mod, store, oauth, token)
-│   ├── api/       (mod, router, handlers, sse, metrics, static_files,
+│   ├── api/       (mod, router, handlers, sse, metrics, public_pages,
 │   │               admin_setup [first-run wizard])
 │   └── commands/  (mod, chat, init, status, gateway, clean,
 │                    completions, cron, channels, auth, skills, docs,
