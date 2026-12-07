@@ -3,6 +3,7 @@
 //! Launches headless Chrome on first use via `chromiumoxide::Browser`.
 //! Feature-gated behind `browser`.
 
+pub mod downloads;
 pub mod effects;
 pub mod handoff;
 pub mod managed;
@@ -130,6 +131,8 @@ impl BrowserSession {
             .new_page("about:blank")
             .await
             .map_err(|e| eyre::eyre!("failed to create page: {e}"))?;
+
+        let _ = downloads::set_download_behavior_deny(&browser).await;
 
         Ok(Self {
             browser,
@@ -364,7 +367,11 @@ impl Tool for BrowserTool {
                     "Only http:// and https:// URLs are allowed, got {scheme}://"
                 )));
             }
-            if let Some(msg) = check_ssrf(url).await {
+            let skip_ssrf = self
+                .managed
+                .as_ref()
+                .is_some_and(|b| b.config.allows_explicit_loopback(url));
+            if !skip_ssrf && let Some(msg) = check_ssrf(url).await {
                 return Ok(ToolResult::fail(msg));
             }
             // KNOWN RESIDUAL (tracked separately): this validates only the
