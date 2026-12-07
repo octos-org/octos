@@ -265,11 +265,62 @@ mod serve_host_managed {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (model_port, seen) = runtime.block_on(mock_model());
         write_mock_profile(dir.path(), model_port);
-        let mut child = command(dir.path()).spawn().unwrap();
+        let home = dir.path().join("fake-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut cmd = command(dir.path());
+        cmd.env("HOME", &home);
+        let mut child = cmd.spawn().unwrap();
         send_tokens(&mut child, EXTERNAL);
         let port = announced_port(&mut child);
         let external = runtime.block_on(tools_for_a_turn(port, EXTERNAL, &seen));
         let host = runtime.block_on(tools_for_a_turn(port, HOST, &seen));
+        // #3494 revert-red: drive the real `profile/sub_providers/upsert`
+        // through an injected save failure — old profile and old keychain
+        // secret must survive (fail closed). Profile `main` holds the lane
+        // (`_main` fails the upsert's id validation).
+        std::fs::write(
+            dir.path().join("profiles/main.json"),
+            serde_json::json!({"id":"main","name":"main","enabled":true,"config":{},
+                "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"})
+            .to_string(),
+        )
+        .unwrap();
+        let mut req = format!("ws://127.0.0.1:{port}/api/ui-protocol/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {HOST}").parse().unwrap());
+        let mut socket = runtime
+            .block_on(tokio_tungstenite::connect_async(req))
+            .unwrap()
+            .0;
+        let upsert = |key: &str| {
+            json!({"profile_id": "main", "api_key": key,
+                "sub_provider": {"key": "lane-a", "provider": "openai", "api_key_env": "PROVIDER_KEY"}})
+        };
+        let first = runtime.block_on(rpc(
+            &mut socket,
+            "u1",
+            "profile/sub_providers/upsert",
+            upsert("sk-old"),
+        ));
+        assert!(first.get("error").is_none(), "{first}");
+        let profile_file = dir.path().join("profiles/main.json");
+        std::fs::remove_file(&profile_file).unwrap();
+        std::fs::create_dir(&profile_file).unwrap();
+        let second = runtime.block_on(rpc(
+            &mut socket,
+            "u2",
+            "profile/sub_providers/upsert",
+            upsert("sk-new"),
+        ));
+        assert!(second.get("error").is_some(), "{second}");
+        assert!(!profile_file.is_file(), "old profile must be untouched");
+        let secret_file = home.join(".octos/secrets/PROVIDER_KEY::main");
+        assert_eq!(
+            std::fs::read_to_string(secret_file).ok().as_deref(),
+            Some("sk-old")
+        );
         stop_child(&mut child);
         // Exactly the allowlist the server offers (those it has registered),
         // nothing else: no shell, spawn, peer_*, send_file, task, MCP or
