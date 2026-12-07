@@ -46,6 +46,7 @@ pub mod snapshot_sharing;
 pub(crate) mod solo_auth;
 pub mod static_files;
 pub mod storage_accounting;
+pub mod team_auth;
 mod ui_protocol_alpha2_bridge;
 mod ui_protocol_alpha9_bridge;
 pub(crate) mod workspace_protocol;
@@ -416,6 +417,8 @@ pub struct AppState {
     /// configs never set) is the primary defence; the handlers additionally
     /// reject any request carrying proxy-forwarding headers.
     pub solo_login_enabled: bool,
+    /// Opt-in deployment team workspace runtime (`OCTOS_TEAM_WORKSPACES=1`, disabled in solo mode).
+    pub team_workspaces: Option<Arc<team_auth::TeamRuntime>>,
     /// `octos serve --host-managed`: the embedding host's two credentials,
     /// the loopback `Host` allowlist and the host-enabled pairing code. `None`
     /// on every other server. See [`host_managed`].
@@ -627,6 +630,7 @@ impl AppState {
             admin_web_origin: None,
             pairing: None,
             solo_login_enabled: false,
+            team_workspaces: None,
             host_managed: None,
             serve_shutdown: None,
             dangerous_default_permissions: false,

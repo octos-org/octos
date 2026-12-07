@@ -1144,6 +1144,7 @@ pub(crate) struct ConnectionUiFeatures {
     pub(super) notification_access: bool,
     pub(super) spend_access: bool,
     pub(super) snapshot_sharing: bool,
+    pub(super) team_workspaces: bool,
     pub(super) background_runs: bool,
     pub(super) typed_approvals: bool,
     pub(super) pane_snapshots: bool,
@@ -1490,6 +1491,7 @@ impl ConnectionUiFeatures {
             notification_access: false,
             spend_access: false,
             snapshot_sharing: false,
+            team_workspaces: false,
             background_runs: has_ui_feature(headers, query, background_run_rpc::FEATURE),
             header_present: has_any_ui_feature_token(headers, query),
             stdio_transport: false,
@@ -1564,6 +1566,7 @@ impl ConnectionUiFeatures {
             notification_access: false,
             spend_access: false,
             snapshot_sharing: false,
+            team_workspaces: false,
             background_runs: false,
             header_present: true,
             stdio_transport: true,
@@ -1658,6 +1661,7 @@ impl ConnectionUiFeatures {
             notification_access: false,
             spend_access: false,
             snapshot_sharing: false,
+            team_workspaces: false,
             background_runs: !stdio_transport && has(background_run_rpc::FEATURE),
             header_present: true,
             stdio_transport,
@@ -1975,6 +1979,9 @@ impl ConnectionUiFeatures {
         }
         if self.snapshot_sharing {
             crate::api::snapshot_sharing::advertise(&mut capabilities);
+        }
+        if self.team_workspaces {
+            crate::api::team_auth::advertise(&mut capabilities);
         }
         if self.notification_access {
             let methods = &mut capabilities.supported_methods;

@@ -622,6 +622,15 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         method if crate::api::snapshot_sharing::METHODS.contains(&method) => {
             crate::api::snapshot_sharing::rpc(state, ws.snapshot_owner.as_deref(), request).await
         }
+        method if crate::api::team_auth::is_method(method) => {
+            crate::api::team_auth::rpc(
+                state,
+                features.team_workspaces,
+                connection_identity.or(ws.notification_identity.as_ref()),
+                request,
+            )
+            .await
+        }
         method if approval_rules::is_method(method) => {
             approval_rules::dispatch(ws, state, connection_profile_id, request).await
         }
@@ -1398,6 +1407,13 @@ pub(super) fn handle_client_hello_rpc(
     features.notification_access = ws.notification_identity.is_some();
     features.spend_access = spend_rpc::settings_owner(ws, state, connection_headers, None).is_ok();
     features.snapshot_sharing = ws.snapshot_owner.is_some();
+    features.team_workspaces = crate::api::team_auth::available(
+        state,
+        ws.notification_identity.is_some(),
+        ws.is_external(),
+        ws.session_ingress,
+        features.stdio_transport,
+    );
     features.browser_view &= ws.browser_authenticated;
     features.browser_handoff &= ws.browser_authenticated && features.browser_view;
     ws.update_live_features(*features);
@@ -1622,6 +1638,7 @@ pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> b
         )
         || notification_rpc::METHODS.contains(&method)
         || crate::api::snapshot_sharing::METHODS.contains(&method)
+        || crate::api::team_auth::is_method(method)
         || octos_ui_protocol::im_group_bindings::METHODS.contains(&method)
         || background_run_rpc::METHODS.contains(&method)
         || (cfg!(unix) && UNIX_WS_METHODS.contains(&method))
