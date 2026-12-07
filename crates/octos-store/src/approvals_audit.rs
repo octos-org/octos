@@ -15,9 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
-use octos_ui_protocol::ui_protocol::ApprovalDecidedEvent;
+use octos_ui_protocol::ui_protocol::{ApprovalDecidedEvent, ApprovalDecision};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 /// Default rotation threshold: 10 MiB.
 pub(crate) const DEFAULT_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
@@ -71,23 +70,25 @@ impl Default for ApprovalsAuditConfig {
 impl ApprovalsAuditConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if let Ok(v) = std::env::var(ENV_ENABLED) {
-            cfg.enabled = parse_bool(&v).unwrap_or(cfg.enabled);
+        if let Ok(v) = std::env::var(ENV_ENABLED)
+            && let Some(parsed) = parse_bool(&v)
+        {
+            cfg.enabled = parsed;
         }
-        if let Ok(v) = std::env::var(ENV_DIR) {
-            if !v.is_empty() {
-                cfg.directory = Some(PathBuf::from(v));
-            }
+        if let Ok(v) = std::env::var(ENV_DIR)
+            && !v.is_empty()
+        {
+            cfg.directory = Some(PathBuf::from(v));
         }
-        if let Ok(v) = std::env::var(ENV_ROTATE_BYTES) {
-            if let Ok(parsed) = v.parse::<u64>() {
-                cfg.rotate_bytes = parsed;
-            }
+        if let Ok(v) = std::env::var(ENV_ROTATE_BYTES)
+            && let Ok(parsed) = v.parse::<u64>()
+        {
+            cfg.rotate_bytes = parsed;
         }
-        if let Ok(v) = std::env::var(ENV_RETENTION_DAYS) {
-            if let Ok(parsed) = v.parse::<i64>() {
-                cfg.retention_days = parsed;
-            }
+        if let Ok(v) = std::env::var(ENV_RETENTION_DAYS)
+            && let Ok(parsed) = v.parse::<i64>()
+        {
+            cfg.retention_days = parsed;
         }
         cfg
     }
@@ -223,15 +224,15 @@ impl ApprovalsAuditLog {
         let retention_ms = self.config.retention_days.saturating_mul(86_400_000);
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(suffix) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|stem| stem.strip_prefix("approvals-"))
+            else {
                 continue;
             };
-            if !stem.starts_with("approvals-") {
-                continue;
-            }
-            let suffix = &stem["approvals-".len()..];
-            let epoch_part: String = suffix.chars().take_while(|c| c.is_ascii_digit()).collect();
-            let Ok(epoch_ms) = epoch_part.parse::<i64>() else {
+            let digits = suffix.bytes().take_while(u8::is_ascii_digit).count();
+            let Ok(epoch_ms) = suffix[..digits].parse::<i64>() else {
                 continue;
             };
             if now_ms.saturating_sub(epoch_ms) > retention_ms {
@@ -249,28 +250,44 @@ fn serialize_record(
 ) -> std::io::Result<Vec<u8>> {
     // Note: this intentionally does not include any payload-shaped fields
     // (command body, diff text). Only identifiers + decision metadata.
-    let value = json!({
-        "schema_version": AUDIT_RECORD_SCHEMA_VERSION,
-        "session_id": event.session_id,
-        "approval_id": event.approval_id.0.to_string(),
-        "turn_id": event.turn_id.0.to_string(),
-        "tool_name": tool_name,
-        "decision": event.decision,
-        "scope": event.scope,
-        "decided_at": event.decided_at,
-        "decided_by": event.decided_by,
-        "auto_resolved": event.auto_resolved,
-        "policy_id": event.policy_id,
-        "client_note": event.client_note,
-    });
-    let mut line = serde_json::to_string(&value).map_err(|err| {
+    #[derive(Serialize)]
+    struct AuditRecord<'a> {
+        approval_id: &'a uuid::Uuid,
+        auto_resolved: bool,
+        client_note: Option<&'a str>,
+        decided_at: &'a DateTime<Utc>,
+        decided_by: &'a str,
+        decision: &'a ApprovalDecision,
+        policy_id: Option<&'a str>,
+        schema_version: u32,
+        scope: Option<&'a str>,
+        session_id: &'a octos_core::SessionKey,
+        tool_name: Option<&'a str>,
+        turn_id: &'a uuid::Uuid,
+    }
+    let record = AuditRecord {
+        approval_id: &event.approval_id.0,
+        auto_resolved: event.auto_resolved,
+        client_note: event.client_note.as_deref(),
+        decided_at: &event.decided_at,
+        decided_by: &event.decided_by,
+        decision: &event.decision,
+        policy_id: event.policy_id.as_deref(),
+        schema_version: AUDIT_RECORD_SCHEMA_VERSION,
+        scope: event.scope.as_deref(),
+        session_id: &event.session_id,
+        tool_name,
+        turn_id: &event.turn_id.0,
+    };
+    let mut buf = Vec::with_capacity(256);
+    serde_json::to_writer(&mut buf, &record).map_err(|err| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("serialize audit record: {err}"),
         )
     })?;
-    line.push('\n');
-    Ok(line.into_bytes())
+    buf.push(b'\n');
+    Ok(buf)
 }
 
 /// Read back the JSONL audit lines a test wrote. Available to this crate's own

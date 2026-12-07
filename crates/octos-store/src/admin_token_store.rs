@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::SystemTime;
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use eyre::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
@@ -24,21 +25,17 @@ pub struct AdminTokenRecord {
 
 impl AdminTokenRecord {
     pub fn from_plaintext(token: &str) -> Self {
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         let mut salt_bytes = [0u8; 16];
         getrandom::getrandom(&mut salt_bytes).expect("getrandom failed");
-        let salt = URL_SAFE_NO_PAD.encode(salt_bytes);
-        let hash = hash_with_salt(&salt_bytes, token);
         Self {
-            salt,
-            hash,
+            salt: URL_SAFE_NO_PAD.encode(salt_bytes),
+            hash: hash_with_salt(&salt_bytes, token),
             created_at: Utc::now(),
             created_by: "bootstrap-rotation".into(),
         }
     }
 
     pub fn verify(&self, token: &str) -> bool {
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         let Ok(salt_bytes) = URL_SAFE_NO_PAD.decode(&self.salt) else {
             return false;
         };
@@ -48,7 +45,6 @@ impl AdminTokenRecord {
 }
 
 fn hash_with_salt(salt: &[u8], token: &str) -> String {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let mut hasher = Sha256::new();
     hasher.update(salt);
     hasher.update(token.as_bytes());
@@ -87,6 +83,15 @@ impl AdminTokenStore {
         Some((meta.len(), meta.modified().ok()))
     }
 
+    fn set_cache(
+        &self,
+        stamp: Option<(u64, Option<SystemTime>)>,
+        record: Option<AdminTokenRecord>,
+    ) {
+        *self.cache.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(CachedAdminToken { stamp, record });
+    }
+
     pub fn load(&self) -> Result<Option<AdminTokenRecord>> {
         let stamp = self.current_file_stamp();
         if let Some(cached) = self
@@ -101,16 +106,9 @@ impl AdminTokenStore {
         let record = if stamp.is_none() {
             None
         } else {
-            let body = std::fs::read_to_string(&self.path)
-                .wrap_err_with(|| format!("failed to read {}", self.path.display()))?;
-            let record = serde_json::from_str(&body)
-                .wrap_err_with(|| format!("failed to parse {}", self.path.display()))?;
-            Some(record)
+            crate::private_file::read_json_optional(&self.path)?
         };
-        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedAdminToken {
-            stamp,
-            record: record.clone(),
-        });
+        self.set_cache(stamp, record.clone());
         Ok(record)
     }
 
@@ -118,27 +116,14 @@ impl AdminTokenStore {
         let body = serde_json::to_string_pretty(record)?;
         crate::private_file::write_private_atomic(&self.path, body.as_bytes())
             .wrap_err_with(|| format!("failed to write {}", self.path.display()))?;
-        let stamp = self.current_file_stamp();
-        *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedAdminToken {
-            stamp,
-            record: Some(record.clone()),
-        });
+        self.set_cache(self.current_file_stamp(), Some(record.clone()));
         Ok(())
     }
 
     pub fn clear(&self) -> Result<()> {
-        let res = match std::fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).wrap_err_with(|| format!("failed to delete {}", self.path.display())),
-        };
-        if res.is_ok() {
-            *self.cache.write().unwrap_or_else(|e| e.into_inner()) = Some(CachedAdminToken {
-                stamp: None,
-                record: None,
-            });
-        }
-        res
+        crate::private_file::remove_if_exists(&self.path)?;
+        self.set_cache(None, None);
+        Ok(())
     }
 }
 
