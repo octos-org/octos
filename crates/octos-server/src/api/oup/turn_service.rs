@@ -10,6 +10,68 @@ pub(super) const WITHHELD_APP_CONTEXT_PROMPT: &str = "You are an assistant. This
     to an app, and this connection is not the app's host, so no app context, memory or \
     tools are available here.";
 
+/// Send `turn/started`. A connection-bound transport that cannot deliver it
+/// settles the turn as errored; `false` tells the caller to evict the turn's
+/// scope and stop. An accepted WebSocket turn keeps running even if this delivery
+/// races a disconnect: the ledger already contains `turn/started`.
+pub(super) async fn announce_turn_started(
+    ws: &dyn TurnConnection,
+    ledger: &UiProtocolLedger,
+    turn_state: &TokioMutex<TurnState>,
+    session_id: &SessionKey,
+    turn_id: &TurnId,
+    steer_buffer: Option<&octos_agent::SharedSteerBuffer>,
+    im_sender: Option<octos_ui_protocol::ui_protocol::ImGroupSender>,
+) -> bool {
+    let started = UiNotification::TurnStarted(octos_ui_protocol::ui_protocol::TurnStartedEvent {
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        timestamp: Utc::now(),
+        topic: None,
+        im_sender,
+    });
+    if send_notification_lifecycle(ws, ledger, started).is_ok() || ws.server_owns_turns() {
+        return true;
+    }
+    let _ = transition_to_terminal_settling_steers(
+        turn_state,
+        TerminalReason::Errored,
+        steer_buffer,
+        SteerReturnSink::Live { ws, ledger },
+        session_id,
+        turn_id,
+    )
+    .await;
+    false
+}
+
+/// Resolve a turn's effective permissions (epoch sampled first) and its cached
+/// session runtime. `Err((code, message))` is the errored terminal the caller
+/// emits.
+pub(super) async fn turn_session_runtime(
+    state: &Arc<AppState>,
+    profile_runtime: &Arc<crate::runtime::ProfileRuntime>,
+    session_id: &SessionKey,
+    active_profile_id: Option<&str>,
+    hint: Option<PathBuf>,
+) -> Result<Arc<crate::runtime::SessionRuntime>, (&'static str, String)> {
+    let permissions_epoch = state.session_cache.session_generation(session_id);
+    let permissions = effective_permissions_for_session(state, session_id, active_profile_id)
+        .await
+        .map_err(|error| ("permission_denied", error.message))?;
+    state
+        .session_cache
+        .get_or_init_with_permissions(
+            profile_runtime,
+            session_id.clone(),
+            hint,
+            permissions,
+            permissions_epoch,
+        )
+        .await
+        .map_err(|error| ("runtime_unavailable", error.to_string()))
+}
+
 /// Push a `session/goal/updated` JSON payload to `ws` (ephemeral, owning
 /// connection only); a payload that does not parse is logged with `what`.
 fn send_goal_updated_event(
