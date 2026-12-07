@@ -35,7 +35,7 @@ vs `octos-bundle-*`).
 
 **Share in `octos-diagnostics`:**
 - `CheckStatus` / `Check` / `Report` — counts, exit-code policy, `--json`, text render.
-- `InstallMethod` + pure `classify_path` + live `detect(&ProductSpec)`; PATH/shadow
+- `InstallMethod` + live `detect(&ProductSpec)`; PATH/shadow
   detection; package-manager upgrade advice (incl. the #189 npm-shim handling).
 - Semver parse/compare + `update --check` decision types + **`UpdatePlan`**
   (up-to-date | update-available | defer-to-pkg-mgr | self-update-allowed).
