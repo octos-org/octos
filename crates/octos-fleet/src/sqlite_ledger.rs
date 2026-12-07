@@ -12,21 +12,6 @@ use std::sync::{Arc, Mutex};
 
 pub struct GoalLedger {
     conn: Arc<Mutex<Connection>>,
-    /// #2085 — latched POSITIVE result of [`Self::goals_has_time_column`]
-    /// for this connection, so `get_goal` stops paying a
-    /// `pragma_table_info` round trip before every point lookup once the
-    /// column has been observed. The capability is MONOTONE per connection:
-    /// `ALTER TABLE … ADD COLUMN` is the only schema transition and nothing
-    /// ever drops the column, so a committed "yes" can never become "no" in
-    /// a later snapshot. A NEGATIVE result is deliberately never latched —
-    /// an unmigrated file can migrate mid-connection through a writer's
-    /// in-transaction [`Self::ensure_goals_time_column`], and a reader that
-    /// latched "no" would synthesize `time_used_seconds: 0` forever.
-    goals_time_column_seen: std::sync::atomic::AtomicBool,
-    /// #2085 — number of `pragma_table_info` probes `get_goal` actually
-    /// executed. Lets tests pin "the probe is skipped once latched"
-    /// structurally instead of by timing.
-    goals_time_probe_count: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,27 +235,7 @@ impl GoalLedger {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            // #2055 review round 4 — the `authority` schema migration runs
-            // HERE, inside the attempt (never in the common `open`, which
-            // executes on tokio workers): this profile is only ever called
-            // from blocking contexts, and a migration transaction that loses
-            // a lock race is retried exactly like a contended open.
-            // #2068 — `goals.time_used_seconds` migrates under the same rule
-            // and in the same place. The two are INDEPENDENT transactions on
-            // purpose: each is idempotent and schema-inspected, so a failure
-            // of one leaves the other's committed result perfectly valid and
-            // the next attempt simply skips it through its fast path.
-            let attempt_result = Self::open_inner(path, Some(std::time::Duration::from_secs(1)))
-                .and_then(|ledger| {
-                    {
-                        let mut conn = ledger.conn.lock().unwrap();
-                        Self::migrate_tasks_authority_column(&mut conn)?;
-                        Self::migrate_goals_time_column(&mut conn)?;
-                        Self::migrate_reconcile_candidate_index(&conn)?;
-                    }
-                    Ok(ledger)
-                });
-            match attempt_result {
+            match Self::open_inner(path, Some(std::time::Duration::from_secs(1))) {
                 Ok(ledger) => return Ok(ledger),
                 Err(err) if error_is_lock_contention(&err) && attempt + 1 < ATTEMPTS => {
                     last_err = Some(err);
@@ -302,8 +267,6 @@ impl GoalLedger {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            goals_time_column_seen: std::sync::atomic::AtomicBool::new(false),
-            goals_time_probe_count: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -407,6 +370,8 @@ impl GoalLedger {
             );
 
             CREATE INDEX IF NOT EXISTS idx_tasks_goal ON tasks(goal_id, status);
+            CREATE INDEX IF NOT EXISTS idx_tasks_open_to_correction
+                ON tasks(goal_id, authority, created_at_ms, task_id);
             CREATE INDEX IF NOT EXISTS idx_findings_goal ON findings(goal_id, created_at_ms);
             CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at_ms);
             CREATE INDEX IF NOT EXISTS idx_escalations_status ON escalations(status, created_at_ms);
@@ -425,238 +390,13 @@ impl GoalLedger {
             );
             ",
         )?;
-        // #2055 review round 4: NO column migration here. `create_tables`
-        // runs inside the COMMON `open`, which executes on tokio workers
-        // (`goal_get` and every inline reader), and migration DDL is exactly
-        // the synchronous work this PR keeps off the executor. The
-        // `authority` migration lives in [`Self::open_with_busy_retry`],
-        // which is only ever called from blocking contexts — and every code
-        // path that references the column opens through it. Plain-`open`
-        // readers reference only pre-migration columns by name.
-        //
-        // #2068 — `goals.time_used_seconds` has NO migration here either.
-        // Its EAGER migration also lives in `open_with_busy_retry`; but
-        // unlike `tasks.authority`, the goals writers are NOT confinable to
-        // that profile (the clear stamp, the post-clear settle and the
-        // sentinel-completion sync all open plainly), and on those TERMINAL
-        // paths a fallback that merely avoids erroring would lose the value
-        // forever. So each WRITER additionally calls
-        // `ensure_goals_time_column` inside the write transaction it already
-        // holds — see that function for why the DDL is safe there and why
-        // the reader (`get_goal`) is deliberately excluded.
-        Ok(())
-    }
-
-    /// #2091 — install the restore candidate index only AFTER the authority
-    /// column migration. Keeping this out of the common schema batch is
-    /// load-bearing for pre-#2055 files: their `tasks` table has no authority
-    /// column yet, and every reader of that column already uses the blocking
-    /// retry profile. SQLite narrows to `(goal_id, authority < 1)` candidates;
-    /// the range still requires a candidate-only ORDER BY sort.
-    fn migrate_reconcile_candidate_index(conn: &Connection) -> Result<()> {
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_tasks_open_to_correction
-             ON tasks(goal_id, authority, created_at_ms, task_id);",
-        )?;
-        Ok(())
-    }
-
-    /// Whether the `tasks` table currently carries `column` — schema
-    /// inspection via `pragma_table_info`, which never references the column
-    /// itself and returns an empty set for a missing table, so it is safe on
-    /// every schema generation.
-    fn tasks_has_column(conn: &Connection, column: &str) -> Result<bool> {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = ?1",
-            params![column],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
-    }
-
-    /// #2068 — whether the `goals` table carries the wall-clock column yet.
-    /// Same schema-inspection contract as [`Self::tasks_has_column`]: it
-    /// never references the column itself, so it is safe on every schema
-    /// generation, and it answers `false` (rather than erroring) on a table
-    /// that does not exist at all.
-    ///
-    /// Every goals statement that names `time_used_seconds` is gated on this,
-    /// because a pre-#2068 ledger file stays UNMIGRATED under the plain
-    /// [`Self::open`] profile by design — see [`Self::create_tables`].
-    fn goals_has_time_column(conn: &Connection) -> Result<bool> {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('goals') WHERE name = 'time_used_seconds'",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
-    }
-
-    /// #2055 review round 5 — bring an existing `tasks` table onto the
-    /// `authority` schema, ATOMICALLY. All steps run inside ONE
-    /// `BEGIN IMMEDIATE` transaction and are decided by SCHEMA INSPECTION
-    /// (`pragma_table_info`), never by error-message substrings:
-    ///
-    /// - the previous statement-by-statement shape could commit the
-    ///   ALTER-ADD and then fail before the backfill; every later opener
-    ///   then saw the column present, skipped the backfill forever, and
-    ///   legacy terminal rows sat at authority `-1` (correctable).
-    /// - the `"no such column"` substring also matched REAL failures (a
-    ///   dependent index on the dropped column reports
-    ///   `error in index … no such column`), silently eating them.
-    ///
-    /// Steps, inside the transaction: (1) when `authority` is absent, add
-    /// it (default `-1`, identical to the `CREATE TABLE` shape) and stamp
-    /// every pre-existing terminal row FINAL (`authority = 2`) — a legacy
-    /// `failed` row must NOT become correctable, and the backfill can never
-    /// touch rows the current code writes because it runs only in the same
-    /// transaction as the column creation; (2) when the short-lived round-3
-    /// `correctable` column is present, drop it. Any statement failure
-    /// rolls the WHOLE migration back (the `Transaction` drop path), so no
-    /// partial schema state can persist; any error propagates to the caller
-    /// (`open_with_busy_retry`'s attempt loop, which retries the
-    /// lock-contention class and surfaces the rest).
-    ///
-    /// The pre-transaction fast path skips the write lock entirely on a
-    /// fully-migrated database; the checks are REPEATED inside the
-    /// transaction because two blocking-context openers can race the fast
-    /// path, and only the in-transaction view is serialized.
-    fn migrate_tasks_authority_column(conn: &mut Connection) -> Result<()> {
-        if Self::tasks_has_column(conn, "authority")?
-            && !Self::tasks_has_column(conn, "correctable")?
-        {
-            return Ok(());
-        }
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !Self::tasks_has_column(&tx, "authority")? {
-            tx.execute(
-                "ALTER TABLE tasks ADD COLUMN authority INTEGER NOT NULL DEFAULT -1",
-                [],
-            )?;
-            tx.execute(
-                "UPDATE tasks SET authority = 2 WHERE status IN ('complete', 'failed')",
-                [],
-            )?;
-        }
-        if Self::tasks_has_column(&tx, "correctable")? {
-            tx.execute("ALTER TABLE tasks DROP COLUMN correctable", [])?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// #2068 — bring an existing `goals` table onto the `time_used_seconds`
-    /// schema, using the SAME transactional, schema-inspected shape as
-    /// [`Self::migrate_tasks_authority_column`] (#2059):
-    ///
-    /// - the step is decided by `pragma_table_info`, never by matching an
-    ///   error-message substring — `"duplicate column name"` matching would
-    ///   also swallow REAL failures;
-    /// - the ALTER runs inside one `BEGIN IMMEDIATE` transaction, so a
-    ///   failure rolls back to the pre-migration shape and the next opener
-    ///   re-runs it rather than seeing a half-migrated schema forever;
-    /// - the pre-transaction fast path skips the write lock entirely on an
-    ///   already-migrated database, and the check is REPEATED inside the
-    ///   transaction because two blocking-context openers can race the fast
-    ///   path and only the in-transaction view is serialized.
-    ///
-    /// NO backfill, unlike the `authority` migration: a legacy row's
-    /// wall-clock spend was never recorded anywhere in the ledger, so there
-    /// is nothing to derive it from and the column default (`0`) is the only
-    /// honest value. The counter is monotonic and MAX-merged by its writers,
-    /// so a legacy row simply resumes accruing from zero — it never
-    /// contradicts a later, larger figure.
-    ///
-    /// Called ONLY from [`Self::open_with_busy_retry`] — the same
-    /// blocking-contexts-only rule #2055/#2059 established: `goal_get` and
-    /// every inline reader open through the plain [`Self::open`] on tokio
-    /// worker threads, and migration DDL takes a write lock that must never
-    /// run there.
-    fn migrate_goals_time_column(conn: &mut Connection) -> Result<()> {
-        if Self::goals_has_time_column(conn)? {
-            return Ok(());
-        }
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::ensure_goals_time_column(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// #2068 round 2 (codex H6) — the LAZY half of the same migration: bring
-    /// the column into existence from inside a write transaction the CALLER
-    /// already holds. Every goals writer calls this before its statement, so
-    /// no write can land on an unmigrated table and silently drop the
-    /// dimension.
-    ///
-    /// ## Why the eager migration alone was not enough
-    ///
-    /// It runs only in [`Self::open_with_busy_retry`], and the TERMINAL
-    /// writes do not open that way: the clear stamp
-    /// (`stamp_goal_cleared_blocking`), the post-clear settle
-    /// (`offload_cleared_goal_settle`) and the sentinel-completion transition
-    /// all use the plain [`Self::open`]. `create_tables` is
-    /// `CREATE TABLE IF NOT EXISTS`, so a pre-#2068 file is left completely
-    /// untouched by them. A legacy-shape fallback keeps those writes from
-    /// erroring — but on a terminal path "did not error" and "recorded the
-    /// value" are different outcomes: clearing replaces the supervisor record
-    /// with a zero-time tombstone, the goal is terminal, and nothing ever
-    /// re-syncs it. The seconds are gone permanently, and a later migration
-    /// only adds the column's default zero. Every deployment that predates
-    /// this change would have had a `time_used_seconds` column that stayed 0
-    /// forever.
-    ///
-    /// ## Why running this DDL here is safe
-    ///
-    /// #2055/#2059 established that migration DDL must stay off tokio worker
-    /// threads. The invariant that rule protects is that a READER never has
-    /// to take a write lock — `goal_get` and every inline consult open
-    /// plainly on an executor worker, and #2059's authority migration is a
-    /// `BEGIN IMMEDIATE` transaction plus a table-wide backfill `UPDATE`,
-    /// which is why it runs ONLY under [`Self::open_with_busy_retry`] and
-    /// never under the plain `open` a reader uses. (An earlier revision of
-    /// this comment said that migration had been added *to* the reader path;
-    /// it never was.) [`Self::get_goal`] runs no DDL here either — it takes
-    /// only a DEFERRED read transaction, for snapshot consistency rather than
-    /// for writing.
-    ///
-    /// For a WRITER the calculus is different in kind, not degree. It is
-    /// already inside `BEGIN IMMEDIATE`, so it already holds the RESERVED
-    /// lock and already paid the wait to get it — this adds no lock
-    /// acquisition. `ALTER TABLE … ADD COLUMN` is O(1) in SQLite (it rewrites
-    /// the schema row and treats the value as absent-defaulted in existing
-    /// rows; it does not rewrite the table), and there is NO backfill, so the
-    /// marginal work is one small schema write, once per file, gated by the
-    /// inspection below.
-    ///
-    /// The alternative considered and rejected: move the clear stamp and the
-    /// sentinel transition onto the blocking pool so they could use
-    /// [`Self::open_with_busy_retry`]. Both run synchronously inside
-    /// `handle_raw_appui_rpc` / the session actor, so that is a threading and
-    /// ordering change (the clear RPC would return before its durable row was
-    /// stamped) — strictly larger and riskier than one O(1) DDL statement
-    /// inside a write transaction those paths already take.
-    fn ensure_goals_time_column(tx: &rusqlite::Transaction) -> Result<()> {
-        if Self::goals_has_time_column(tx)? {
-            return Ok(());
-        }
-        tx.execute(
-            "ALTER TABLE goals ADD COLUMN time_used_seconds INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
         Ok(())
     }
 
     /// #2068 — the `INSERT INTO goals … VALUES …` head shared by
-    /// [`Self::create_goal`], [`Self::upsert_goal`] and
+    /// [`Self::upsert_goal_counter_base`], [`Self::charge_goal_counters`], and
     /// [`Self::create_goal_if_absent`]: identical column list, identical
     /// #2063 activation guard, `time_used_seconds` bound as `?10`.
-    ///
-    /// Round 2 (codex H6): there is no longer a legacy variant of this
-    /// statement. Every caller runs [`Self::ensure_goals_time_column`] inside
-    /// its write transaction first, so the column is guaranteed to exist by
-    /// the time this executes — a writer that merely avoids ERRORING on a
-    /// pre-#2068 file while silently dropping the value is the failure mode,
-    /// not the fix.
     const GOALS_INSERT_HEAD: &'static str =
         "INSERT INTO goals (goal_id, objective, status, tokens_used, token_budget, \
          continuations_used, revision, created_at_ms, updated_at_ms, time_used_seconds)
@@ -691,7 +431,7 @@ impl GoalLedger {
     /// can be in flight together. With base `B`, stored value `L`, and delta
     /// `D`, snapshot and charge then commute by arithmetic:
     /// `charge(snapshot(L)) = MAX(L, B) + D = snapshot(charge(L))`.
-    fn upsert_goal_counter_base_in_tx(tx: &rusqlite::Transaction<'_>, goal: &Goal) -> Result<bool> {
+    pub fn upsert_goal_counter_base(&self, goal: &Goal) -> Result<bool> {
         const TAIL: &str = "
              ON CONFLICT(goal_id) DO UPDATE SET
                  objective = excluded.objective,
@@ -704,22 +444,12 @@ impl GoalLedger {
              WHERE excluded.updated_at_ms >= goals.updated_at_ms
                AND NOT (goals.status = 'complete' AND excluded.status <> 'complete')
                AND NOT (goals.status = 'cleared' AND excluded.status <> 'cleared')";
-        let admitted = tx.execute(
+        let conn = self.conn.lock().unwrap();
+        let admitted = conn.execute(
             &format!("{}{TAIL}", Self::GOALS_INSERT_HEAD),
             Self::goals_insert_params(goal).as_slice(),
         )?;
         Ok(admitted > 0)
-    }
-
-    /// Public transaction wrapper for counter-base snapshots. See
-    /// [`Self::upsert_goal_counter_base_in_tx`] for the ownership contract.
-    pub fn upsert_goal_counter_base(&self, goal: &Goal) -> Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::ensure_goals_time_column(&tx)?;
-        let admitted = Self::upsert_goal_counter_base_in_tx(&tx, goal)?;
-        tx.commit()?;
-        Ok(admitted)
     }
 
     /// Settle one charge against the same stable counter base used by
@@ -742,7 +472,6 @@ impl GoalLedger {
     ) -> Result<bool> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::ensure_goals_time_column(&tx)?;
         // Metadata updates (including updated_at_ms) belong to the snapshot
         // writer. The charge only seeds a missing row, then leaves every
         // existing non-counter field untouched, even out of order.
@@ -783,14 +512,11 @@ impl GoalLedger {
     /// `Ok(false)` for the preserve-existing no-op.
     pub fn create_goal_if_absent(&self, goal: &Goal) -> Result<bool> {
         const TAIL: &str = "\n             ON CONFLICT(goal_id) DO NOTHING";
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        Self::ensure_goals_time_column(&tx)?;
-        let inserted = tx.execute(
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
             &format!("{}{TAIL}", Self::GOALS_INSERT_HEAD),
             Self::goals_insert_params(goal).as_slice(),
         )?;
-        tx.commit()?;
         Ok(inserted > 0)
     }
 
@@ -860,82 +586,28 @@ impl GoalLedger {
     }
 
     /// Get a goal by ID.
-    ///
-    /// #2068 — the schema probe and the SELECT it chooses run inside ONE
-    /// DEFERRED transaction, so they observe a single database state.
-    ///
-    /// They used to run as two bare statements, on the reasoning that a
-    /// migration committing between them was benign because the legacy shape
-    /// still executes and reports the dimension as `0`, "which is exactly the
-    /// value the freshly-added column holds anyway". That was wrong: the
-    /// `ALTER` and the writer's non-zero row write **commit together** in the
-    /// writer's `BEGIN IMMEDIATE` (see [`Self::ensure_goals_time_column`]), so
-    /// after that commit the column does NOT hold its default. A reader that
-    /// probed before it and selects after would return the writer's fresh
-    /// `status` / `tokens_used` alongside a synthesized `time_used_seconds: 0`
-    /// — a `Goal` that never existed as one database state. Narrow (only on an
-    /// existing ledger's first migration, since `has_time` is true forever
-    /// after) but a torn read all the same.
-    ///
-    /// DEFERRED is what makes this safe to add here. The invariant #2055/#2059
-    /// protect is that a READER never takes a write lock — `goal_get` and every
-    /// inline consult open plainly on a tokio worker. A deferred transaction
-    /// acquires only a shared read lock, and only on first access, so this
-    /// still runs no DDL and takes no write lock. It is rolled back on drop,
-    /// which for a read is a no-op.
-    ///
-    /// #2085 — once one probe has answered "yes", later calls skip the
-    /// `pragma_table_info` round trip via `goals_time_column_seen` (see the
-    /// field doc). That does NOT reopen the torn-read window above: the
-    /// window was probe-says-NO in one state + SELECT in a later state; a
-    /// latched YES means the column existed in a COMMITTED state this
-    /// connection already observed, and column existence is monotone, so it
-    /// exists in this transaction's snapshot too and the SELECT reads the
-    /// real value. While the answer is still "no", the probe continues to
-    /// run — inside the same DEFERRED transaction as the SELECT, exactly as
-    /// before.
     pub fn get_goal(&self, goal_id: &str) -> Result<Option<Goal>> {
-        use std::sync::atomic::Ordering;
         let conn = self.conn.lock().unwrap();
-        let tx = conn.unchecked_transaction()?;
-        let has_time = if self.goals_time_column_seen.load(Ordering::Acquire) {
-            true
-        } else {
-            self.goals_time_probe_count.fetch_add(1, Ordering::Relaxed);
-            let probed = Self::goals_has_time_column(&tx)?;
-            if probed {
-                self.goals_time_column_seen.store(true, Ordering::Release);
-            }
-            probed
-        };
-        let sql = if has_time {
+        let mut stmt = conn.prepare(
             "SELECT goal_id, objective, status, tokens_used, token_budget, continuations_used, \
              revision, created_at_ms, updated_at_ms, time_used_seconds
-             FROM goals WHERE goal_id = ?1"
-        } else {
-            "SELECT goal_id, objective, status, tokens_used, token_budget, continuations_used, \
-             revision, created_at_ms, updated_at_ms
-             FROM goals WHERE goal_id = ?1"
-        };
-        let goal = {
-            let mut stmt = tx.prepare(sql)?;
-            let mut rows = stmt.query_map(params![goal_id], |row| {
-                Ok(Goal {
-                    goal_id: row.get(0)?,
-                    objective: row.get(1)?,
-                    status: row.get(2)?,
-                    tokens_used: row.get(3)?,
-                    token_budget: row.get(4)?,
-                    time_used_seconds: if has_time { row.get(9)? } else { 0 },
-                    continuations_used: row.get(5)?,
-                    revision: row.get(6)?,
-                    created_at_ms: row.get(7)?,
-                    updated_at_ms: row.get(8)?,
-                })
-            })?;
-            rows.next().transpose()?
-        };
-        Ok(goal)
+             FROM goals WHERE goal_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![goal_id], |row| {
+            Ok(Goal {
+                goal_id: row.get(0)?,
+                objective: row.get(1)?,
+                status: row.get(2)?,
+                tokens_used: row.get(3)?,
+                token_budget: row.get(4)?,
+                time_used_seconds: row.get(9)?,
+                continuations_used: row.get(5)?,
+                revision: row.get(6)?,
+                created_at_ms: row.get(7)?,
+                updated_at_ms: row.get(8)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
     }
 
     /// #2055 review round 5 — the authority rank a freshly CREATED row
@@ -973,43 +645,23 @@ impl GoalLedger {
     /// transaction — see [`Self::create_task`] for the TOCTOU this closes
     /// and the serialization argument.
     pub fn create_task_if_absent(&self, task: &Task) -> Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let inserted = if Self::tasks_has_column(&tx, "authority")? {
-            tx.execute(
-                "INSERT INTO tasks (task_id, goal_id, title, detail, status, assigned_peer, created_at_ms, updated_at_ms, authority)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(task_id) DO NOTHING",
-                params![
-                    task.task_id,
-                    task.goal_id,
-                    task.title,
-                    task.detail,
-                    task.status,
-                    task.assigned_peer,
-                    task.created_at_ms,
-                    task.updated_at_ms,
-                    Self::creation_authority_for_status(&task.status),
-                ],
-            )?
-        } else {
-            tx.execute(
-                "INSERT INTO tasks (task_id, goal_id, title, detail, status, assigned_peer, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(task_id) DO NOTHING",
-                params![
-                    task.task_id,
-                    task.goal_id,
-                    task.title,
-                    task.detail,
-                    task.status,
-                    task.assigned_peer,
-                    task.created_at_ms,
-                    task.updated_at_ms,
-                ],
-            )?
-        };
-        tx.commit()?;
+        let conn = self.conn.lock().unwrap();
+        let inserted = conn.execute(
+            "INSERT INTO tasks (task_id, goal_id, title, detail, status, assigned_peer, created_at_ms, updated_at_ms, authority)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(task_id) DO NOTHING",
+            params![
+                task.task_id,
+                task.goal_id,
+                task.title,
+                task.detail,
+                task.status,
+                task.assigned_peer,
+                task.created_at_ms,
+                task.updated_at_ms,
+                Self::creation_authority_for_status(&task.status),
+            ],
+        )?;
         Ok(inserted > 0)
     }
 
@@ -1550,14 +1202,8 @@ impl GoalLedger {
                  continuations_used = MAX(goals.continuations_used, excluded.continuations_used),
                  time_used_seconds = MAX(goals.time_used_seconds, excluded.time_used_seconds),
                  updated_at_ms = MAX(goals.updated_at_ms, excluded.updated_at_ms)";
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // #2068 round 2 (codex H6) — THE terminal write. On a pre-#2068 file
-        // a fallback that dropped the dimension here lost it permanently:
-        // clearing replaces the supervisor record with a zero-time tombstone
-        // and nothing re-syncs a terminal goal.
-        Self::ensure_goals_time_column(&tx)?;
-        tx.execute(
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
             STAMP,
             params![
                 goal.goal_id,
@@ -1571,7 +1217,6 @@ impl GoalLedger {
                 goal.time_used_seconds,
             ],
         )?;
-        tx.commit()?;
         let stored: String = conn.query_row(
             "SELECT status FROM goals WHERE goal_id = ?1",
             params![goal.goal_id],
