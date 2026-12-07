@@ -57,7 +57,6 @@ octos serve（控制面板 + 仪表盘，约 140 个 REST 端点）
        │      每轮发送全部已启用工具；spawn_only 自动转后台
        ├── 沙箱（bwrap / sandbox-exec / Docker / Windows AppContainer）
        ├── Pipeline 引擎（DOT 图，逐节点模型，限流扇出）
-       ├── Swarm 调度器（/api/swarm/dispatch — 扇出到 N 个子 Agent）
        ├── 子 Agent 输出路由器（M8.7 — 摘要 + 持久化全文）
        ├── 任务监督者（限流扇出、孤立任务清理、运行时恢复）
        ├── 会话存储（JSONL，sticky thread_id，committed_seq，三层压缩）
@@ -990,7 +989,6 @@ octos cron enable <job-id> --disable
 | `spawn` (`mode: "sync"`) | 单子 Agent，父级阻塞 | 同轮次内联返回 |
 | `spawn` (`mode: "background"`) | 单子 Agent，父级继续 | 通过 gateway 以新入站消息回送 |
 | `delegate` | 单个限定子 Agent，父级阻塞 | 内联摘要 + 全文落盘（M8.7 子 Agent 输出路由器） |
-| `/api/swarm/dispatch` | N 个并行子 Agent | 聚合产物、校验器审核、单次调度账本 |
 
 ```
 用户：深入研究这个主题，使用子智能体
@@ -1015,8 +1013,6 @@ octos cron enable <job-id> --disable
 ```
 
 **子 Agent 输出路由器（M8.7）**：长子 Agent 文稿由 `AgentSummaryGenerator` 生成精简摘要进入父上下文；完整文稿落盘以便事后查看。即使委派大型研究任务也能保持父上下文紧凑。
-
-**Swarm 调度**：扇出工作请使用 swarm API 而非多次 spawn。单次 swarm 调度将契约扇出到 N 个子 Agent，聚合产物，通过校验器审核，并把成本汇总回父级。状态持久化在 `crates/octos-swarm/src/persistence.rs`，账本在 `crates/octos-swarm/src/ledger.rs`。
 
 **`spawn_only` 技能工具自动转后台**：清单里 `spawn_only: true` 的插件工具会在执行层（`crates/octos-agent/src/agent/execution.rs`）被拦截，无论调用方意图如何都强制后台执行。Agent 立即收到「任务已启动」回执，结果稍后以新入站消息送达。子 Agent 不能再生成更深层子 Agent（`group:delegated` 递归 deny-wins）。
 
@@ -1058,6 +1054,31 @@ octos cron enable <job-id> --disable
 **Fleet 稳定性（#610）**：`spawn`、Pipeline 扇出与 swarm 调度共用全局并发上限，避免单个失控 Agent 耗尽运行资源。归属会话已结束的孤立任务由 `task_supervisor` 清理。
 
 **运行时失败恢复（M8.9）**：`spawn_only` 任务失败时，监督者用结构化恢复负载重新驱动 LLM —— 当前轮次不会被静默丢弃。
+
+### 11.10b 交付文件：Outputs、预览、下载与找回
+
+把文件交回给你的工具（`send_file`、以 `files_to_send` 呈现的后台工具结果）
+产出**交付文件**。服务端为每个交付文件保留一份按 profile 保留限额约束的
+租户副本，客户端的 **Outputs** 区域负责列出并支持预览与下载（具体界面见
+[Octoscode Web](https://github.com/octos-org/octoscode-web) 客户端；本指南只
+描述服务端行为）。
+
+**下载**：`GET /api/files/{filename}`（或查询参数变体）提供文件。交付文件
+按 profile 限定作用域：仅当发起请求的 profile 确实拥有该交付路径时才提供
+——其它 profile 交付的文件绝不提供（`403 access denied`），且没有跨
+profile 回退。普通工作区文件走同样的作用域解析并以 no-follow 语义读取。
+
+**保留与清理**：交付副本按 profile 的**总字节**有上限——默认 50 GiB；
+**条目数默认不设上限**，只有显式配置 `max_entries` 才会封顶（没有 TTL
+或隐式条数限制）。被保留策略清理后，下载端点返回 `410` 并带
+`artifact_cleaned`——副本不可恢复，需从源头重新生成。保留清理只影响交付
+副本，不会动你的原始工作区文件。
+
+**重开/重连后的找回**：交付副本落盘保存，不依赖在线连接。交付事件本身
+（`file/attached`，经 `event.file_attached.v1` 协商）是 durable 的账本
+记录：重连后会随事件补播重放，客户端按既有 manifest 去重，或直接从
+Outputs 重新打开文件。归属仍按 profile 与确切交付路径限定——不存在跨
+profile、跨工作区共享——副本在保留清理前一直可找回。
 
 ---
 

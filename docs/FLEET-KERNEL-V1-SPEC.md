@@ -23,8 +23,7 @@ only genuinely new code is a thin kernel dispatch entry + one keeper tool.
 Buildable from existing in-process primitives with **one new thin piece**:
 
 - **LIFTED verbatim:** the redb store pattern (`octos-swarm/src/persistence.rs`),
-  the `CostAccountant` reserve/commit (`octos-agent/src/cost_ledger.rs`), the
-  `ValidatorRunner` acceptance gate (`octos-agent/src/validators.rs`), the
+  the `ValidatorRunner` acceptance gate (`octos-agent/src/validators.rs`), the
   `GoalContinue` keeper-turn machinery (`spawn_global_master_continuation_drain` →
   `run_standalone_turn`), and the `goal_tool.rs` "stateless tool over the
   `default_agent_orchestrator()` singleton" durable-state hook.
@@ -64,15 +63,12 @@ Tables (all `TableDefinition<&str, &str>`, JSON values):
 | `fleet_children` | `"{fleet_id}\0{child_id}"` | `FleetChildRecord` |
 | `attempts` | `"{child_id}\0{attempt_id}"` | `Attempt` |
 | `plans` | `fleet_id` | `DurablePlan` |
-| `decision_log` | `"{fleet_id}\0{seq:020}"` | `DecisionEntry` (append by seq) |
 | `outbox` | `"{sequence:020}"` | `OutboxEvent` (claim/ack) |
 
 ### One-write-transaction CAS (native, confirmed)
 
 redb 2.x `WriteTransaction::open_table` returns a `Table: ReadableTable`, so
-read-modify-write is one txn — proven in-repo by `PersistentCostLedger::record`
-(`cost_ledger.rs:357-365`, reads the index list then writes the appended list under
-the same `begin_write`). Every state transition is:
+read-modify-write is one txn. Every state transition is:
 
 ```
 let wtx = db.begin_write()?;
@@ -182,7 +178,6 @@ struct PlanTask {                               // the SPEC only — live state 
 struct AcceptanceCriterion { id: String, description: String,
   verifier: Manual | FileExists{path} | CommandExit{cmd, code} | ValidatorRef{id} }  // data + a verifier — "done" is checkable
 struct EvidenceRef { kind, locator: String, sha256: String, captured_at_ms: u64 }
-struct DecisionEntry { seq: u64, at_ms: u64, actor: String, kind, note: String }     // append-only
 ```
 
 Every plan mutation is a write-txn CAS on `revision` (read `revision N` → write
@@ -223,16 +218,15 @@ so N ready tasks run in parallel:
 
 ```
 goal_dispatch(task_id):                                     // SYNCHRONOUS part (fast)
-  1. CAS-launch the child (§3 Launch) in one write-txn → attempt_id   // durable BEFORE work; refuses a double-launch
-  2. CostAccountant::reserve(fleet_id, projected_usd)? → handle       // cost_ledger.rs:687 (admission; soft)
-  3. tokio::spawn(run_attempt(fleet_id, task_id, attempt_id, handle)) // background; parallel across tasks
-  4. return { dispatched: task_id, attempt_id }                       // keeper turn continues / ends
+  1. CAS-launch the child + reserve FleetBudget in one write-txn → attempt_id
+  2. tokio::spawn(run_attempt(fleet_id, task_id, attempt_id)) // background; parallel across tasks
+  3. return { dispatched: task_id, attempt_id }               // keeper turn continues / ends
 
 run_attempt(...):                                           // BACKGROUND task
   a. build a bounded, NON-INTERACTIVE Task from the plan task (brief + acceptance)
   b. Agent::run_task(&task) -> TaskResult                             // loop_runner.rs:2058, in-process one-shot
   c. run acceptance: ValidatorRunner::run_all(...) → required_gate_passed()  // validators.rs:513/267
-  d. CAS-Complete (§3): write result_snapshot + AcceptanceVerdict + tokens; handle.commit(actual)
+  d. CAS-Complete (§3): write result_snapshot + AcceptanceVerdict + tokens; settle reserve→actual
   e. emit FleetEvent::ChildCompleted → enqueue keeper continuation   // the shipped wake path, generalized
 ```
 
@@ -247,23 +241,19 @@ the acceptance verifier is the guard that a partial/duplicated run is not marked
 
 ## 6. Budget (soft in v1, durable in the fleet txn)
 
-v1.1 correction: do **not** split the budget across the fleet store and the
-in-memory `CostAccountant`. **Reserve and settle the fleet budget *inside* the
-same fleet write-transaction as the launch/complete CAS** — `FleetBudget` is the
-single durable representation (pick one unit: a token cap, or USD-with-model-
-pricing). The launch CAS predicate includes `tokens_reserved + tokens_committed +
-projected ≤ token_budget`; on failure the child is **not** left `Launching` (the
-prior draft reserved *after* launch, creating a `Launching` child with no worker —
-fixed; this restores the "no cross-store window" claim). `Complete` settles
-reserve→actual in the same txn.
+v1.1 correction: keep the budget solely in `FleetBudget`. **Reserve and settle
+it inside the same fleet write-transaction as the launch/complete CAS** —
+`FleetBudget` is the single durable representation (pick one unit: a token cap,
+or USD-with-model-pricing). The launch CAS predicate includes `tokens_reserved +
+tokens_committed + projected ≤ token_budget`; on failure the child is **not**
+left `Launching` (the prior draft reserved *after* launch, creating a `Launching`
+child with no worker — fixed; this restores the "no cross-store window" claim).
+`Complete` settles reserve→actual in the same txn.
 
-Treat `CostAccountant` as **attribution/telemetry only** — its reservations are
-in-memory (lost on restart), USD-projected, always-allow without a policy, and
-compare with strict `>` where v1 wants `≥`. The v1 budget is **soft**
-(`FleetBudget.hard=false`): admission control that rejects the *next* dispatch; a
-single `Agent::run_task` can still overshoot its estimate. A **hard** cap needs
-enforceable per-request maxima (provider output limits + a bounded tool-loop) and
-stays a roadmap/open item.
+The v1 budget is **soft** (`FleetBudget.hard=false`): admission control that
+rejects the *next* dispatch; a single `Agent::run_task` can still overshoot its
+estimate. A **hard** cap needs enforceable per-request maxima (provider output
+limits + a bounded tool-loop) and stays a roadmap/open item.
 
 ## 6b. Executor safety, fanout & event routing (v1.1 — the execution layer)
 
@@ -285,8 +275,8 @@ work lives.
   server-side worker pool runs Ready attempts under **per-fleet + global
   concurrency permits** (a semaphore), each with a **fresh owned `Agent` +
   registry** per attempt. Raw unbounded `tokio::spawn` from a tool body has no
-  bound (`CostAccountant` is not a task-count semaphore; the 200-child cap lives
-  only in `TaskSupervisor` registration, which a raw spawn bypasses).
+  bound; the 200-child cap lives only in `TaskSupervisor` registration, which a
+  raw spawn bypasses.
 - **FleetEvent outbox consumer + fleet-aware wake.** The peer wake does **not**
   free-generalize — it rejects ordinary (non-peer) sessions as `NotPeer` (there is
   a test). New required pieces: an **outbox consumer** that reads `OutboxEvent` →

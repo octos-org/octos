@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use eyre::Result;
 use serde::Deserialize;
 
+pub mod cli_ops;
 pub mod docx;
 mod ooxml;
 pub mod pptx;

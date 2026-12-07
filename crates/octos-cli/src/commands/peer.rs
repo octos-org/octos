@@ -13,6 +13,7 @@ use eyre::Result;
 use serde::Serialize;
 
 use super::Executable;
+use crate::peers::PeerListBudget;
 
 #[derive(Debug, Args)]
 pub struct PeerCommand {
@@ -22,7 +23,7 @@ pub struct PeerCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum PeerAction {
-    /// List staged peers with their lifecycle state.
+    /// List staged peers with their lifecycle state and token budget.
     List(PeerListArgs),
 }
 
@@ -68,6 +69,7 @@ pub(crate) struct PeerListRow {
     pub result_versions: u32,
     pub name: Option<String>,
     pub model_lane: Option<String>,
+    token_budget: Option<PeerListBudget>,
     /// Trusted-lifetime identity (anti cross-runtime/same-slug fencing);
     /// null when the projection is untrusted. The `closed` branch runs the
     /// SAME full trust check (not bypassed by the marker): a trusted
@@ -91,17 +93,16 @@ pub(crate) fn list_peers(data_dir: &Path, profile_id: &str) -> Vec<PeerListRow> 
     // Single assembly: the CLI rows are a projection of the shared
     // blackboard read (same source as serve's peer_list/peer_gather), so the
     // three consumers can never drift.
-    let rows =
-        crate::peers::read_peer_blackboard_with_profile(&data_dir.join("peers"), None, profile_id);
     let peers_root = data_dir.join("peers");
+    let rows = crate::peers::read_peer_blackboard_with_profile(&peers_root, None, profile_id);
     let mut rows: Vec<PeerListRow> = rows
         .into_iter()
         .map(|row| {
+            let peer_dir = peers_root.join(&row.slug);
             // RAW numbered-version count (the original `result_versions`
             // contract: count(result-<n>.md) with NO #2024 floor) — kept
             // distinct from `rounds_delivered`, which applies the floor.
-            let result_versions =
-                crate::peers::count_peer_result_versions(&peers_root.join(&row.slug));
+            let result_versions = crate::peers::count_peer_result_versions(&peer_dir);
             // LEGACY status semantics, preserved EXACTLY (outer-loop
             // review): done = a numbered result-<n>.md exists OR the bare
             // result.md exists. The blackboard row's `result` field only
@@ -122,14 +123,15 @@ pub(crate) fn list_peers(data_dir: &Path, profile_id: &str) -> Vec<PeerListRow> 
             // blackboard collapses a missing name onto the slug for
             // ADDRESSING; the CLI contract keeps the distinction.
             let raw_name = crate::peers::peer_io::read_peer_file(
-                &peers_root.join(&row.slug),
+                &peer_dir,
                 "name",
                 crate::peers::peer_io::PEER_FILE_READ_CAP_SMALL,
             )
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty());
             PeerListRow {
-                slug: row.slug.clone(),
+                token_budget: PeerListBudget::read(&peers_root, &row.slug),
+                slug: row.slug,
                 status: status.to_owned(),
                 execution: row.execution_facet.execution.to_owned(),
                 last_outcome: row.execution_facet.last_outcome,
@@ -159,18 +161,21 @@ fn render_table_line(row: &PeerListRow) -> String {
     // "?", a null outcome shows "-" — both asserted by the shared-
     // assembly test via this function.
     let execution = if row.execution == "unknown" {
-        "?".to_owned()
+        "?"
     } else {
-        row.execution.clone()
+        row.execution.as_str()
     };
-    let outcome = row.last_outcome.clone().unwrap_or_else(|| "-".to_owned());
+    let outcome = row.last_outcome.as_deref().unwrap_or("-");
     format!(
-        "{:<24} {:<8} {:<8} {:<12} {:<7} {}",
+        "{:<24} {:<8} {:<8} {:<12} {:<7} {:<20} {}",
         row.slug,
         row.status,
         execution,
         outcome,
         row.rounds_delivered,
+        row.token_budget
+            .as_ref()
+            .map_or_else(|| "-".to_owned(), ToString::to_string),
         row.name.as_deref().unwrap_or("-")
     )
 }
@@ -181,8 +186,8 @@ fn print_table(rows: &[PeerListRow]) {
         return;
     }
     println!(
-        "{:<24} {:<8} {:<8} {:<12} {:<7} NAME",
-        "SLUG", "STATUS", "CURRENT", "OUTCOME", "ROUNDS"
+        "{:<24} {:<8} {:<8} {:<12} {:<7} {:<20} NAME",
+        "SLUG", "STATUS", "CURRENT", "OUTCOME", "ROUNDS", "BUDGET (USED/LIMIT)"
     );
     for row in rows {
         println!("{}", render_table_line(row));
@@ -203,8 +208,10 @@ fn route_peer_list(
         .profile
         .clone()
         .unwrap_or_else(|| super::obs::DEFAULT_PROFILE_ID.to_owned());
-    let data_dir = super::obs::resolve_profile_data_root(state_home, cwd, &profile_id);
-    let data_dir = args.data_dir.clone().unwrap_or(data_dir);
+    let data_dir = args
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| super::obs::resolve_profile_data_root(state_home, cwd, &profile_id));
     (data_dir, profile_id)
 }
 
@@ -222,7 +229,7 @@ impl Executable for PeerCommand {
                 // constant here made --profile a no-op for resolution).
                 let (data_dir, profile_id) = route_peer_list(
                     &args,
-                    &super::resolve_data_dir(None)?,
+                    &crate::config_context::resolve_config_context(None).data_dir,
                     &std::env::current_dir()?,
                 );
                 // 整改要求 2: a missing peers dir is an ERROR with the

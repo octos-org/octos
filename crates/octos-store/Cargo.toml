@@ -8,6 +8,7 @@ description = "Self-contained persistence/state stores for octos (extracted from
 
 [dependencies]
 octos-core = { workspace = true }
+octos-ui-protocol = { workspace = true }
 chrono = { workspace = true }
 eyre = { workspace = true }
 serde = { workspace = true }

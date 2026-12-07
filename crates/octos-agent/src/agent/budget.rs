@@ -217,7 +217,7 @@ impl Agent {
 fn git_in(dir: &std::path::Path, args: &[&str]) -> Option<String> {
     // Kernel-side git in a repo the agent can write: repository-scope hooks,
     // fsmonitor and filter drivers are overridden (see `agent_repo_git`).
-    octos_core::agent_repo_git::agent_repo_git(dir)
+    octos_runtime_support::agent_repo_git::agent_repo_git(dir)
         .args(args)
         .output()
         .ok()

@@ -20,7 +20,7 @@
 
 use async_trait::async_trait;
 use eyre::{Result, eyre};
-use octos_core::ui_protocol::{UserQuestion, UserQuestionOption};
+use octos_ui_protocol::ui_protocol::{UserQuestion, UserQuestionOption};
 use serde_json::{Value, json};
 
 use super::{
@@ -366,18 +366,14 @@ impl Tool for AskUserQuestionTool {
                     ..Default::default()
                 })
             }
-            UserQuestionOutcome::Cancelled => Ok(ToolResult {
-                output: json!({
+            UserQuestionOutcome::Cancelled => Ok(ToolResult::fail(json!({
                     "ok": false,
                     "kind": "user_question_answer",
                     "status": "cancelled",
                     "answers": null,
                     "message": "User question was cancelled before an answer arrived (turn interrupted)."
                 })
-                .to_string(),
-                success: false,
-                ..Default::default()
-            }),
+                .to_string())),
             // A requester was attached but reported it could not surface the
             // question (e.g. wire delivery failed). Degrade like the no-context
             // path so the turn never hard-blocks — and describe the ACTUAL

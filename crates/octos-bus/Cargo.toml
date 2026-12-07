@@ -20,6 +20,8 @@ email = ["async-imap", "tokio-rustls", "rustls", "webpki-roots", "lettre", "mail
 [dependencies]
 dunce = "1"
 octos-core = { workspace = true }
+octos-ui-protocol = { workspace = true }
+octos-runtime-support = { workspace = true }
 tokio = { workspace = true }
 lru = { workspace = true }
 async-trait = { workspace = true }

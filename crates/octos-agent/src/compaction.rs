@@ -29,7 +29,6 @@ use octos_llm::context::{estimate_message_tokens, estimate_tokens};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::harness_events::{HarnessEvent, write_event_to_sink};
 pub use crate::summarizer::Summarizer;
 use crate::summarizer::default_summarizer_for_with_provider;
 pub use crate::workspace_policy::{CompactionPolicy, CompactionSummarizerKind};
@@ -398,9 +397,6 @@ impl PreservedArtifact {
     }
 }
 
-/// Phase name for compaction-phase events (kind=phase).
-pub(crate) const COMPACTION_PHASE: &str = "compaction";
-
 /// The specific stage of the compaction pipeline. Emitted on phase events so
 /// operators can distinguish a preflight pass from a post-LLM compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -665,18 +661,10 @@ impl ToolResultPlaceholder {
 pub struct CompactionRunner {
     policy: CompactionPolicy,
     summarizer: Arc<dyn Summarizer>,
-    event_sink: Option<EventSink>,
-    repo_label: Option<String>,
     artifacts: WorkspaceArtifactsPolicy,
     /// Overrides the preserved_artifacts patterns when the caller wires a
     /// workspace-policy-bound runner via `with_workspace_policy`.
     resolved_preserved: Vec<PreservedArtifact>,
-}
-
-struct EventSink {
-    path: String,
-    session_id: String,
-    task_id: String,
 }
 
 impl std::fmt::Debug for CompactionRunner {
@@ -684,8 +672,6 @@ impl std::fmt::Debug for CompactionRunner {
         f.debug_struct("CompactionRunner")
             .field("policy", &self.policy)
             .field("summarizer", &self.summarizer.kind())
-            .field("has_event_sink", &self.event_sink.is_some())
-            .field("repo_label", &self.repo_label)
             .field("preserved", &self.resolved_preserved)
             .finish()
     }
@@ -693,14 +679,12 @@ impl std::fmt::Debug for CompactionRunner {
 
 impl CompactionRunner {
     /// Build a runner from a typed policy. Defaults the summarizer to the
-    /// extractive fallback and leaves the event sink unset.
+    /// extractive fallback.
     pub fn new(policy: CompactionPolicy) -> Self {
         let summarizer: Arc<dyn Summarizer> = default_summarizer_for(policy.summarizer);
         Self {
             policy,
             summarizer,
-            event_sink: None,
-            repo_label: None,
             artifacts: WorkspaceArtifactsPolicy::default(),
             resolved_preserved: Vec::new(),
         }
@@ -721,27 +705,9 @@ impl CompactionRunner {
         Self {
             policy,
             summarizer,
-            event_sink: None,
-            repo_label: None,
             artifacts: WorkspaceArtifactsPolicy::default(),
             resolved_preserved: Vec::new(),
         }
-    }
-
-    /// Route `octos.harness.event.v1 { kind: phase }` events to `sink_path`
-    /// for the given session/task IDs.
-    pub fn with_event_sink(
-        mut self,
-        sink_path: impl Into<String>,
-        session_id: impl Into<String>,
-        task_id: impl Into<String>,
-    ) -> Self {
-        self.event_sink = Some(EventSink {
-            path: sink_path.into(),
-            session_id: session_id.into(),
-            task_id: task_id.into(),
-        });
-        self
     }
 
     /// Resolve `preserved_artifacts` names against a [`WorkspacePolicy`] so the
@@ -781,15 +747,12 @@ impl CompactionRunner {
         if total > threshold { Some(total) } else { None }
     }
 
-    /// Run a compaction pass in-place.
-    ///
-    /// Emits `octos.harness.event.v1 { kind: phase }` events for `start` and
-    /// `complete` so operators can observe the policy in action. Compaction is
-    /// idempotent: calling it a second time on the already-compacted history
-    /// is a no-op when the conversation already fits under the token budget.
-    pub fn run(&self, messages: &mut Vec<Message>, phase: CompactionPhase) -> CompactionOutcome {
+    /// Run a compaction pass in-place. Compaction is idempotent: calling it a
+    /// second time on the already-compacted history is a no-op when the
+    /// conversation already fits under the token budget. `_phase` is kept for
+    /// callers; the pass itself does not depend on it.
+    pub fn run(&self, messages: &mut Vec<Message>, _phase: CompactionPhase) -> CompactionOutcome {
         let tokens_before: u32 = messages.iter().map(estimate_message_tokens).sum();
-        self.emit_phase_event(phase, "start", tokens_before);
 
         let prune = self.prune_tool_results(messages);
 
@@ -813,7 +776,6 @@ impl CompactionRunner {
         if tokens_after_prune <= budget {
             // Nothing to summarise — only the pruning step ran.
             outcome.tokens_after = tokens_after_prune;
-            self.emit_phase_event(phase, "complete", tokens_after_prune);
             return outcome;
         }
 
@@ -831,14 +793,12 @@ impl CompactionRunner {
             );
             let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
             outcome.tokens_after = tokens_after;
-            self.emit_phase_event(phase, "complete", tokens_after);
             return outcome;
         }
 
         if messages.len() < 2 {
             let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
             outcome.tokens_after = tokens_after;
-            self.emit_phase_event(phase, "complete", tokens_after);
             return outcome;
         }
 
@@ -852,7 +812,6 @@ impl CompactionRunner {
             outcome.messages_dropped = dropped;
             let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
             outcome.tokens_after = tokens_after;
-            self.emit_phase_event(phase, "complete", tokens_after);
             return outcome;
         }
 
@@ -865,7 +824,6 @@ impl CompactionRunner {
             outcome.messages_dropped = dropped;
             let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
             outcome.tokens_after = tokens_after;
-            self.emit_phase_event(phase, "complete", tokens_after);
             return outcome;
         }
 
@@ -874,7 +832,6 @@ impl CompactionRunner {
         if old_messages.is_empty() {
             let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
             outcome.tokens_after = tokens_after;
-            self.emit_phase_event(phase, "complete", tokens_after);
             return outcome;
         }
 
@@ -910,7 +867,6 @@ impl CompactionRunner {
 
         let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
         outcome.tokens_after = tokens_after;
-        self.emit_phase_event(phase, "complete", tokens_after);
         outcome
     }
 
@@ -1067,29 +1023,6 @@ impl CompactionRunner {
 
         Ok(PreservationLedger { preserved, missing })
     }
-
-    fn emit_phase_event(&self, phase: CompactionPhase, stage: &str, tokens: u32) {
-        let Some(sink) = self.event_sink.as_ref() else {
-            return;
-        };
-        let message = format!(
-            "compaction {} ({}; tokens={} summarizer={})",
-            stage,
-            phase.as_str(),
-            tokens,
-            self.summarizer.kind()
-        );
-        let event = HarnessEvent::phase_event(
-            sink.session_id.clone(),
-            sink.task_id.clone(),
-            self.repo_label.clone(),
-            COMPACTION_PHASE.to_string(),
-            Some(message),
-        );
-        if let Err(err) = write_event_to_sink(&sink.path, &event) {
-            warn!(path = %sink.path, error = %err, "compaction: failed to emit phase event");
-        }
-    }
 }
 
 fn default_summarizer_for(kind: CompactionSummarizerKind) -> Arc<dyn Summarizer> {
@@ -1202,9 +1135,9 @@ fn render_plan_checklist(args: &serde_json::Value) -> Option<String> {
         }
         octos_core::truncate_utf8(&mut title, PLAN_TITLE_MAX_BYTES, "…");
         let marker = match item.status {
-            octos_core::ui_protocol::PlanItemStatus::Completed => "[x]",
-            octos_core::ui_protocol::PlanItemStatus::InProgress => "[>]",
-            octos_core::ui_protocol::PlanItemStatus::Pending => "[ ]",
+            octos_ui_protocol::ui_protocol::PlanItemStatus::Completed => "[x]",
+            octos_ui_protocol::ui_protocol::PlanItemStatus::InProgress => "[>]",
+            octos_ui_protocol::ui_protocol::PlanItemStatus::Pending => "[ ]",
         };
         body.push_str("- ");
         body.push_str(marker);

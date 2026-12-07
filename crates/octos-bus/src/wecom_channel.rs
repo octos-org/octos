@@ -86,10 +86,6 @@ impl WeComChannel {
         self
     }
 
-    fn check_allowed(&self, sender_id: &str) -> bool {
-        self.allowed_senders.is_empty() || self.allowed_senders.contains(sender_id)
-    }
-
     /// Get or refresh access token.
     async fn get_token(&self) -> Result<String> {
         let mut cache = self.token_cache.lock().await;
@@ -223,7 +219,7 @@ impl WeComChannel {
             return None;
         }
 
-        if !self.check_allowed(&from_user) {
+        if !self.is_allowed(&from_user) {
             debug!(from_user, "WeCom: sender not allowed");
             return None;
         }
@@ -541,7 +537,7 @@ impl Channel for WeComChannel {
     }
 
     fn is_allowed(&self, sender_id: &str) -> bool {
-        self.check_allowed(sender_id)
+        self.allowed_senders.is_empty() || self.allowed_senders.contains(sender_id)
     }
 
     fn max_message_length(&self) -> usize {

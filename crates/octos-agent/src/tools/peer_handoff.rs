@@ -140,11 +140,7 @@ struct Input {
 }
 
 fn failure(output: impl Into<String>) -> ToolResult {
-    ToolResult {
-        output: output.into(),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(output)
 }
 
 #[async_trait]
@@ -271,7 +267,14 @@ impl Tool for PeerHandoffTool {
             token_budget: input.token_budget,
             inputs,
         };
-        match (self.stage)(request) {
+        let stage = Arc::clone(&self.stage);
+        let staged = match tokio::task::spawn_blocking(move || stage(request)).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                return Ok(failure(format!("peer_handoff staging task failed: {err}")));
+            }
+        };
+        match staged {
             Ok(staged) => {
                 let mut output = format!(
                     "Staged peer '{name}' (slug {slug}, brief at {brief_path}, cwd {cwd}). \
@@ -305,11 +308,7 @@ impl Tool for PeerHandoffTool {
                     );
                     output.push_str(note);
                 }
-                Ok(ToolResult {
-                    output,
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(output))
             }
             Err(err) => Ok(failure(err)),
         }

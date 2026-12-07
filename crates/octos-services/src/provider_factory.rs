@@ -62,6 +62,78 @@ pub fn create_provider_with_api_type(
     Ok(provider)
 }
 
+fn gateway_timeouts(config: &Config) -> (Option<u64>, Option<u64>) {
+    let gw = config.gateway.as_ref();
+    (
+        gw.and_then(|g| g.llm_timeout_secs),
+        gw.and_then(|g| g.llm_connect_timeout_secs),
+    )
+}
+
+fn http_timeout_pair((timeout, connect): (Option<u64>, Option<u64>)) -> Option<(u64, u64)> {
+    timeout.map(|t| {
+        (
+            t,
+            connect.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
+        )
+    })
+}
+
+fn probe_timeout_pair((timeout, connect): (Option<u64>, Option<u64>)) -> Option<(u64, u64)> {
+    match (timeout, connect) {
+        (None, None) => None,
+        (t, c) => Some((
+            t.unwrap_or(octos_llm::DEFAULT_LLM_TIMEOUT_SECS),
+            c.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
+        )),
+    }
+}
+
+fn build_anthropic_provider(
+    key: &str,
+    model: &str,
+    base_url: &str,
+    label: Option<&str>,
+    timeouts: (Option<u64>, Option<u64>),
+) -> Arc<dyn LlmProvider> {
+    let mut provider =
+        octos_llm::anthropic::AnthropicProvider::new(key, model).with_base_url(base_url);
+    if let Some(label) = label {
+        provider = provider.with_provider_label(label);
+    }
+    if let Some((t, c)) = http_timeout_pair(timeouts) {
+        provider = provider.with_http_timeout(t, c);
+    }
+    Arc::new(provider)
+}
+
+fn build_oasp_provider(
+    label: &str,
+    base_url: &str,
+    api_key: Option<String>,
+    model: String,
+    timeouts: (Option<u64>, Option<u64>),
+    probe_timeout: Option<(u64, u64)>,
+) -> Result<Arc<dyn LlmProvider>> {
+    let probe_key = api_key.clone();
+    let mut provider = octos_llm::oasp::OaspProvider::from_url(base_url, api_key, model)?
+        .with_provider_label(label);
+    if let Some(t) = timeouts.0 {
+        provider = provider.with_rpc_timeout(std::time::Duration::from_secs(t));
+    }
+    let http_origin = provider.endpoint().http_origin();
+    let arc: Arc<dyn LlmProvider> = Arc::new(provider);
+    if let Some(origin) = http_origin {
+        return Ok(octos_llm::LocalContextProbe::new(
+            arc,
+            &format!("{origin}/v1"),
+            probe_key,
+            probe_timeout,
+        ));
+    }
+    Ok(arc)
+}
+
 fn build_provider(
     name: &str,
     config: &Config,
@@ -97,11 +169,7 @@ fn build_provider(
     }
 
     // Extract timeout overrides from gateway config (if any).
-    let llm_timeout_secs = config.gateway.as_ref().and_then(|g| g.llm_timeout_secs);
-    let llm_connect_timeout_secs = config
-        .gateway
-        .as_ref()
-        .and_then(|g| g.llm_connect_timeout_secs);
+    let timeouts = gateway_timeouts(config);
 
     // If api_type is "anthropic", bypass registry and use AnthropicProvider directly.
     // This allows any provider to use the Anthropic Messages API protocol.
@@ -122,19 +190,37 @@ fn build_provider(
                 .unwrap_or("https://api.anthropic.com")
                 .into()
         });
-        let mut provider =
-            octos_llm::anthropic::AnthropicProvider::new(&key, &m).with_base_url(&url);
-        if let Some(t) = llm_timeout_secs {
-            let c = llm_connect_timeout_secs.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS);
-            provider = provider.with_http_timeout(t, c);
-        }
-        return Ok(Arc::new(provider));
+        return Ok(build_anthropic_provider(&key, &m, &url, None, timeouts));
     }
 
-    // If api_type is "responses", use OpenAI Responses API directly.
-    // This forces the Responses API even for models not auto-detected.
-    if api_type == Some("responses") {
-        let key = api_key.ok_or_else(|| eyre::eyre!("API key required for responses api_type"))?;
+    // If api_type is "oasp", speak OASP/1.0-draft over WebSocket or UDS.
+    if api_type == Some("oasp") {
+        let m = model
+            .or_else(|| entry.default_model().map(str::to_string))
+            .unwrap_or_else(|| "default".to_string());
+        let url = base_url
+            .or_else(|| entry.default_base_url.map(str::to_string))
+            .unwrap_or_else(|| "http://127.0.0.1:8000/v1".to_string());
+        return build_oasp_provider(
+            entry.name,
+            &url,
+            api_key,
+            m,
+            timeouts,
+            probe_timeout_pair(timeouts),
+        );
+    }
+
+    // If api_type is "responses" or "responses_ws", use OpenAI Responses API directly.
+    // Supports keyless local/on-premise families (e.g., `local`, `vllm`, `ollama`)
+    // as well as official OpenAI and explicit WebSocket endpoints.
+    if matches!(api_type, Some("responses" | "responses_ws")) {
+        let probe_key = api_key.clone();
+        let key = if entry.requires_api_key {
+            api_key.ok_or_else(|| eyre::eyre!("API key required for responses api_type"))?
+        } else {
+            api_key.unwrap_or_else(|| "no-key".into())
+        };
         let m = model
             .or_else(|| entry.default_model().map(str::to_string))
             .ok_or_else(|| {
@@ -143,35 +229,16 @@ fn build_provider(
                     entry.name
                 )
             })?;
-        let mut provider = octos_llm::openai_responses::OpenAIResponsesProvider::new(&key, &m)
-            .with_response_continuation(true);
-        if let Some(url) = base_url.as_ref() {
-            provider = provider.with_base_url(url.as_str());
-        }
-        if let Some(t) = llm_timeout_secs {
-            let c = llm_connect_timeout_secs.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS);
-            provider = provider.with_http_timeout(t, c);
-        }
-        let provider: Arc<dyn LlmProvider> = Arc::new(provider);
-        if let Some(url) = base_url
-            .as_deref()
-            .filter(|url| url.trim_end_matches('/') != "https://api.openai.com/v1")
-        {
-            let timeout = match (llm_timeout_secs, llm_connect_timeout_secs) {
-                (None, None) => None,
-                (t, c) => Some((
-                    t.unwrap_or(octos_llm::DEFAULT_LLM_TIMEOUT_SECS),
-                    c.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
-                )),
-            };
-            return Ok(octos_llm::LocalContextProbe::new(
-                provider,
-                url,
-                Some(key),
-                timeout,
-            ));
-        }
-        return Ok(provider);
+        let effective_url = base_url.or_else(|| entry.default_base_url.map(str::to_string));
+        return Ok(build_responses_provider(
+            entry.name,
+            &key,
+            probe_key,
+            m,
+            effective_url.as_deref(),
+            api_type == Some("responses_ws"),
+            timeouts,
+        ));
     }
 
     let params = octos_llm::registry::CreateParams {
@@ -179,12 +246,11 @@ fn build_provider(
         model,
         base_url,
         model_hints: config.model_hints.clone(),
-        llm_timeout_secs,
-        llm_connect_timeout_secs,
+        llm_timeout_secs: timeouts.0,
+        llm_connect_timeout_secs: timeouts.1,
     };
 
-    let provider = (entry.create)(params)?;
-    Ok(provider)
+    (entry.create)(params)
 }
 
 fn create_custom_provider(
@@ -198,23 +264,14 @@ fn create_custom_provider(
     let base_url = base_url.ok_or_else(|| eyre::eyre!("custom provider requires base_url"))?;
 
     // Extract timeout overrides from gateway config (if any).
-    let llm_timeout_secs = config.gateway.as_ref().and_then(|g| g.llm_timeout_secs);
-    let llm_connect_timeout_secs = config
-        .gateway
-        .as_ref()
-        .and_then(|g| g.llm_connect_timeout_secs);
+    let timeouts = gateway_timeouts(config);
+    let http_timeout = http_timeout_pair(timeouts);
 
     match api_type.unwrap_or("openai") {
         "openai" => {
             let mut provider = octos_llm::openai::OpenAIProvider::new(&key, model)
                 .with_base_url(&base_url)
                 .with_provider_label("custom");
-            let http_timeout = llm_timeout_secs.map(|t| {
-                (
-                    t,
-                    llm_connect_timeout_secs.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS),
-                )
-            });
             if let Some((t, c)) = http_timeout {
                 provider = provider.with_http_timeout(t, c);
             }
@@ -227,21 +284,70 @@ fn create_custom_provider(
                 http_timeout,
             ))
         }
-        "anthropic" => {
-            let mut provider = octos_llm::anthropic::AnthropicProvider::new(key, model)
-                .with_base_url(&base_url)
-                // #2194: label stays "custom" (its logical identity for
-                // adaptive-lane / QoS matching); the Anthropic cache rate is
-                // carried by ProviderMetadata::cache_lane, set from the provider
-                // TYPE in AnthropicProvider::provider_metadata().
-                .with_provider_label("custom");
-            if let Some(t) = llm_timeout_secs {
-                let c =
-                    llm_connect_timeout_secs.unwrap_or(octos_llm::DEFAULT_LLM_CONNECT_TIMEOUT_SECS);
-                provider = provider.with_http_timeout(t, c);
-            }
-            Ok(Arc::new(provider))
-        }
-        other => eyre::bail!("unsupported custom api_type '{other}'; use openai or anthropic"),
+        // #2194: label stays "custom" (its logical identity for
+        // adaptive-lane / QoS matching); the Anthropic cache rate is
+        // carried by ProviderMetadata::cache_lane, set from the provider
+        // TYPE in AnthropicProvider::provider_metadata().
+        "anthropic" => Ok(build_anthropic_provider(
+            &key,
+            &model,
+            &base_url,
+            Some("custom"),
+            timeouts,
+        )),
+        "responses" | "responses_ws" => Ok(build_responses_provider(
+            "custom",
+            &key,
+            Some(key.clone()),
+            model,
+            Some(base_url.as_str()),
+            api_type == Some("responses_ws"),
+            timeouts,
+        )),
+        "oasp" => build_oasp_provider(
+            "custom",
+            &base_url,
+            Some(key),
+            model,
+            timeouts,
+            http_timeout,
+        ),
+        other => Err(eyre::eyre!(
+            "unsupported custom api_type '{other}'; use openai, anthropic, responses, responses_ws, or oasp"
+        )),
     }
+}
+
+fn build_responses_provider(
+    label: &str,
+    key: &str,
+    probe_key: Option<String>,
+    model: String,
+    base_url: Option<&str>,
+    use_ws: bool,
+    timeouts: (Option<u64>, Option<u64>),
+) -> Arc<dyn LlmProvider> {
+    let mut provider = octos_llm::openai_responses::OpenAIResponsesProvider::new(key, model)
+        .with_provider_label(label)
+        .with_response_continuation(true)
+        .with_prompt_cache_affinity(true);
+    if use_ws {
+        provider = provider.with_websocket_transport(true);
+    }
+    if let Some(url) = base_url {
+        provider = provider.with_base_url(url);
+    }
+    if let Some((t, c)) = http_timeout_pair(timeouts) {
+        provider = provider.with_http_timeout(t, c);
+    }
+    let provider: Arc<dyn LlmProvider> = Arc::new(provider);
+    if let Some(probe_url) = base_url.and_then(octos_llm::openai_responses::http_probe_url) {
+        return octos_llm::LocalContextProbe::new(
+            provider,
+            &probe_url,
+            probe_key,
+            probe_timeout_pair(timeouts),
+        );
+    }
+    provider
 }

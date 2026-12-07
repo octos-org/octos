@@ -42,6 +42,7 @@ pub mod middleware;
 
 pub mod anthropic;
 pub mod gemini;
+pub mod oasp;
 pub mod ominix;
 pub mod openai;
 pub mod openai_responses;
@@ -90,6 +91,7 @@ pub use lane::{
 };
 pub use local_context_probe::LocalContextProbe;
 pub use middleware::{LlmMiddleware, MiddlewareStack};
+pub use oasp::OaspProvider;
 pub use ominix::{OminixClient, PlatformModels};
 pub use provider::{
     ApiStyle, DEFAULT_EMBEDDING_CONNECT_TIMEOUT_SECS, DEFAULT_EMBEDDING_TIMEOUT_SECS,

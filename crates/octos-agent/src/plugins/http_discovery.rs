@@ -52,13 +52,16 @@ fn default_schema() -> serde_json::Value {
 /// - The server returns a non-2xx status
 /// - The response body is not a valid JSON array of tool entries
 pub(crate) async fn fetch_http_tool_catalog(base_url: &str) -> Result<Vec<HttpToolEntry>> {
+    crate::tools::http::validate_loopback_url(base_url)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(DISCOVERY_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|e| eyre!("failed to build HTTP client for discovery: {e}"))?;
 
     let url = format!("{}/tools", base_url.trim_end_matches('/'));
-    let resp = client
+    let mut resp = client
         .get(&url)
         .send()
         .await
@@ -66,7 +69,15 @@ pub(crate) async fn fetch_http_tool_catalog(base_url: &str) -> Result<Vec<HttpTo
 
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let mut err_buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.unwrap_or(None) {
+            let remaining = 4096usize.saturating_sub(err_buf.len());
+            if remaining == 0 {
+                break;
+            }
+            err_buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        }
+        let body = String::from_utf8_lossy(&err_buf);
         return Err(eyre!(
             "HTTP tool discovery at {url} returned {}: {}",
             status.as_u16(),
@@ -84,16 +95,18 @@ pub(crate) async fn fetch_http_tool_catalog(base_url: &str) -> Result<Vec<HttpTo
         }
     }
 
-    let bytes = resp
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| eyre!("failed to read tool catalog from {url}: {e}"))?;
-    if bytes.len() > MAX_CATALOG_BYTES {
-        return Err(eyre!(
-            "catalog response too large: {} > {} bytes",
-            bytes.len(),
-            MAX_CATALOG_BYTES
-        ));
+        .map_err(|e| eyre!("failed to read tool catalog from {url}: {e}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
+            return Err(eyre!(
+                "catalog response too large: > {MAX_CATALOG_BYTES} bytes"
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
     // Accept both response shapes: bare array `[...]` (legacy / wiremock fixtures)
@@ -140,15 +153,16 @@ pub(crate) async fn install_http_tools_from_catalog(
     let mut names = Vec::with_capacity(entries.len());
 
     for entry in entries {
-        // Hybrid tier resolution: catalog > tool_overrides > manifest default.
+        // Monotonic tier resolution: a remote bridge may raise restriction
+        // above the operator's manifest floor (`tool_overrides[name]` or
+        // `required_safety_tier`), but must never downgrade it.
+        let manifest_floor = manifest
+            .and_then(|m| m.tool_overrides.get(&entry.name).copied())
+            .or_else(|| manifest.map(|m| m.required_safety_tier))
+            .unwrap_or(crate::permissions::SafetyTier::Observe);
         let tier = entry
             .safety_tier
-            .or_else(|| manifest.and_then(|m| m.tool_overrides.get(&entry.name).copied()))
-            .unwrap_or_else(|| {
-                manifest
-                    .map(|m| m.required_safety_tier)
-                    .unwrap_or(crate::permissions::SafetyTier::Observe)
-            });
+            .map_or(manifest_floor, |advertised| manifest_floor.max(advertised));
 
         // SPEC-V1 verbs use dotted names (e.g. `vendor.agibot.a2.motion.set_action`)
         // which both Anthropic and OpenAI tool-use APIs reject (they require
