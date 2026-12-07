@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use octos_llm::EmbeddingProvider;
-use octos_memory::{MemoryStore, RecallStore, RecordKind, SearchFilter};
+use octos_memory::{MemoryStore, RecallStore};
 use serde::Deserialize;
 
 use super::{Tool, ToolResult};
@@ -44,31 +44,9 @@ impl RecallMemoryTool {
         let Some(recall) = &self.recall else {
             return Vec::new();
         };
-        let vector = match &self.embedder {
-            Some(e) => e
-                .embed(&[query])
-                .await
-                .ok()
-                .and_then(|mut v| (!v.is_empty()).then(|| v.swap_remove(0))),
-            None => None,
-        };
-        let recall = recall.clone();
-        let q = query.to_string();
-        let hits = tokio::task::spawn_blocking(move || {
-            recall.search(
-                &q,
-                vector.as_deref(),
-                &SearchFilter {
-                    kinds: vec![RecordKind::Knowledge],
-                    limit,
-                    ..Default::default()
-                },
-            )
-        })
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+        let hits =
+            crate::memory_index::search_knowledge(recall, self.embedder.as_deref(), query, limit)
+                .await;
         hits.into_iter()
             .filter_map(|h| {
                 h.id.strip_prefix("bank:")
