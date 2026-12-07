@@ -3952,11 +3952,7 @@ async fn serve_file_impl(
 /// (same role, thread_id, content, timestamp) are by construction double
 /// appends — `Message` rows carry no explicit seq field, so tuple identity
 /// within a contiguous run is the durable row identity available here.
-/// Lazily collapse exact double-persisted rows (see the call site for the
-/// NEW-16 contract) without cloning the window: the old `Vec<Message>`
-/// materialization cloned every row (content strings included) on every page
-/// request — 90x slower than iterating refs on a 10k-row window — while the
-/// caller only ever maps one page. Adjacency rule unchanged.
+/// Lazy over refs: only the mapped page rows are cloned downstream.
 fn dedupe_history_rows(history: &[Message]) -> impl Iterator<Item = &Message> + Clone {
     let mut prev: Option<&Message> = None;
     history.iter().filter(move |m| {
@@ -3995,13 +3991,8 @@ async fn read_profile_session_messages(
         if session.get_history(1).is_empty() {
             continue;
         }
-        // Refs #2102: collapse exact double-persisted rows (NEW-16 re-entry
-        // class) before the `MessageInfo` mapping. `Message` rows carry no
-        // explicit seq (seq is append-order derived), so byte-identical
-        // consecutive (role, thread_id, content, timestamp) tuples inside one
-        // history window are by construction double-appends. Adjacency is
-        // required so legitimately repeated user text in different turns is
-        // never collapsed.
+        // Refs #2102: dedupe before the `MessageInfo` mapping (contract on
+        // `dedupe_history_rows`).
         let deduped = dedupe_history_rows(session.get_history(fetch_count));
         let tool_names = tool_names_by_call_id(deduped.clone());
         let messages: Vec<MessageInfo> = deduped
