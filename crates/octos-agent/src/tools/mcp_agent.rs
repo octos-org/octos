@@ -8,7 +8,6 @@ use std::sync::Arc;
 use metrics::counter;
 use serde::{Deserialize, Serialize};
 
-
 /// Outcome label for a dispatch attempt. Stable strings — extending this
 /// requires updating the `octos_sub_agent_dispatch_total` counter
 /// documentation.
