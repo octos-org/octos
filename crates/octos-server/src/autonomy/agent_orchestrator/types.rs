@@ -159,6 +159,47 @@ pub(crate) struct AutonomyGoalRecord {
     pub(crate) wrap_up_generation: u32,
 }
 
+impl AutonomyGoalRecord {
+    /// A goal record with every counter at zero, created and updated at `now`.
+    /// No fleet or controller root until a live goal turn stashes the root and
+    /// the keeper's `goal_plan` decomposes onto a fleet; revision and wrap-up
+    /// generation start at 0 and every user-path mutation bumps `revision`.
+    pub(crate) fn fresh(
+        profile_id: &str,
+        goal_id: String,
+        objective: &str,
+        status: &str,
+        token_budget: u64,
+        now: i64,
+    ) -> Self {
+        Self {
+            profile_id: profile_id.to_owned(),
+            goal_id,
+            objective: objective.to_owned(),
+            status: status.to_owned(),
+            token_budget,
+            tokens_used: 0,
+            time_used_seconds: 0,
+            ledger_additive_tokens: 0,
+            ledger_additive_time_seconds: 0,
+            created_at_ms: now,
+            updated_at_ms: now,
+            continuations_used: 0,
+            last_continued_at_ms: 0,
+            rate_window_start_ms: now,
+            rate_window_count: 0,
+            wrap_up_emitted: false,
+            consecutive_failed_turns: 0,
+            no_progress_turns: 0,
+            fleet_id: None,
+            controller_workspace_root: None,
+            controller_workspace_has_runtime_hint: None,
+            revision: 0,
+            wrap_up_generation: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AutonomyLoopRecord {
     pub(crate) loop_id: String,

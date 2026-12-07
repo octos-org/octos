@@ -450,35 +450,14 @@ impl AgentOrchestrator for InProcessAgentOrchestrator {
             goal.clone()
         } else {
             state.next_goal_seq += 1;
-            let goal = AutonomyGoalRecord {
-                profile_id: request.profile_id.clone(),
-                goal_id: format!("goal_{:02}", state.next_goal_seq),
-                objective: objective.to_owned(),
-                status: requested_status.unwrap_or("active").to_owned(),
-                token_budget: request.token_budget.unwrap_or(GOAL_DEFAULT_TOKEN_BUDGET),
-                tokens_used: 0,
-                time_used_seconds: 0,
-                ledger_additive_tokens: 0,
-                ledger_additive_time_seconds: 0,
-                created_at_ms: now,
-                updated_at_ms: now,
-                continuations_used: 0,
-                last_continued_at_ms: 0,
-                rate_window_start_ms: now,
-                rate_window_count: 0,
-                wrap_up_emitted: false,
-                consecutive_failed_turns: 0,
-                no_progress_turns: 0,
-                // PR 5a — no fleet/root until a live goal turn stashes the root
-                // and the keeper's `goal_plan` decomposes onto a fleet.
-                fleet_id: None,
-                controller_workspace_root: None,
-                controller_workspace_has_runtime_hint: None,
-                // #1935 round 4 — fresh records start at revision 0 / wrap-up
-                // generation 0; every user-path mutation bumps `revision`.
-                revision: 0,
-                wrap_up_generation: 0,
-            };
+            let goal = AutonomyGoalRecord::fresh(
+                &request.profile_id,
+                format!("goal_{:02}", state.next_goal_seq),
+                objective,
+                requested_status.unwrap_or("active"),
+                request.token_budget.unwrap_or(GOAL_DEFAULT_TOKEN_BUDGET),
+                now,
+            );
             state.goals.insert(key.clone(), goal.clone());
             goal
         };

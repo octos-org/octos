@@ -1487,42 +1487,8 @@ impl InProcessAgentOrchestrator {
         let Some(agent) = siblings.first().cloned() else {
             return;
         };
-        let cwd_hash = scatter_scope_hash(agent.workspace_scope.as_ref());
         // #19 (round-4 B1) — cohort-scoped join state.
-        let join_group_key = scatter_cohort_key(group_id.as_str(), cwd_hash);
-        let join_epoch = state
-            .scatter_join_state
-            .get(&join_group_key)
-            .map(|join_state| join_state.join_epoch)
-            .unwrap_or(0);
-        let join_key = format!(
-            "scatter_join/{group}/{session}/{profile}/{cwd_hash}/{epoch}",
-            group = group_id.as_str(),
-            session = agent.session_id.0,
-            profile = agent.profile_id,
-            cwd_hash = cwd_hash,
-            epoch = join_epoch,
-        );
-        let already_joined =
-            state
-                .scatter_join_state
-                .get(&join_group_key)
-                .is_some_and(|join_state| {
-                    join_state.last_joined_key.as_deref() == Some(join_key.as_str())
-                })
-                || state.delivered_scatter_marks.contains_key(&join_key);
-        if already_joined {
-            return;
-        }
-        reconcile_missing_scatter(
-            &mut state,
-            &agent,
-            group_id,
-            join_group_key,
-            join_key,
-            join_epoch,
-            siblings.len(),
-        );
+        join_scatter_cohort(&mut state, &agent, group_id, siblings.len());
     }
 
     /// #1707 round 5 (board item #7, /stop side A) — purge every PENDING
@@ -2791,6 +2757,20 @@ pub(super) fn enqueue_agent_terminal_continuations(
     // Identify a join by its admission epoch. Changes to summary metadata
     // or the reported count must not trigger another delivery.
     let group_id = agent_continuation_group_id(agent);
+    // Live delivery and restore use the same checked write so both
+    // establish the same durable proof.
+    join_scatter_cohort(state, agent, group_id, siblings.len());
+}
+
+/// Join a terminal sibling cohort unless the join for its current admission
+/// epoch was already delivered. The join key is identified by that epoch, so
+/// changes to summary metadata or the reported count never re-deliver.
+pub(super) fn join_scatter_cohort(
+    state: &mut AutonomyRuntimeState,
+    agent: &AutonomyAgentRecord,
+    group_id: String,
+    terminal_children: usize,
+) {
     let cwd_hash = scatter_scope_hash(agent.workspace_scope.as_ref());
     let join_group_key = scatter_cohort_key(group_id.as_str(), cwd_hash);
     let join_epoch = state
@@ -2814,30 +2794,8 @@ pub(super) fn enqueue_agent_terminal_continuations(
     if already_joined {
         return;
     }
-    // Live delivery and restore use the same checked write so both
-    // establish the same durable proof.
-    reconcile_missing_scatter(
-        state,
-        agent,
-        group_id,
-        join_group_key,
-        join_key,
-        join_epoch,
-        siblings.len(),
-    );
-}
-
-/// Publish join marks only after the scatter is durable. A failed write
-/// must remain eligible for retry or restart reconciliation.
-pub(super) fn reconcile_missing_scatter(
-    state: &mut AutonomyRuntimeState,
-    agent: &AutonomyAgentRecord,
-    group_id: String,
-    join_group_key: String,
-    join_key: String,
-    join_epoch: u64,
-    terminal_children: usize,
-) {
+    // Publish join marks only after the scatter is durable. A failed write
+    // must remain eligible for retry or restart reconciliation.
     let scatter = MasterContinuationRequest::new(
         group_id,
         agent.session_id.to_string(),
@@ -2959,42 +2917,8 @@ pub(super) fn reconcile_missing_scatters_on_restore(state: &mut AutonomyRuntimeS
         let Some(agent) = siblings.first().cloned() else {
             continue;
         };
-        let cwd_hash = scatter_scope_hash(agent.workspace_scope.as_ref());
         // Each workspace in a shared group must rebuild with its own epoch.
-        let join_group_key = scatter_cohort_key(group_id.as_str(), cwd_hash);
-        let join_epoch = state
-            .scatter_join_state
-            .get(&join_group_key)
-            .map(|join_state| join_state.join_epoch)
-            .unwrap_or(0);
-        let join_key = format!(
-            "scatter_join/{group}/{session}/{profile}/{cwd_hash}/{epoch}",
-            group = group_id.as_str(),
-            session = agent.session_id.0,
-            profile = agent.profile_id,
-            cwd_hash = cwd_hash,
-            epoch = join_epoch,
-        );
-        let already_joined =
-            state
-                .scatter_join_state
-                .get(&join_group_key)
-                .is_some_and(|join_state| {
-                    join_state.last_joined_key.as_deref() == Some(join_key.as_str())
-                })
-                || state.delivered_scatter_marks.contains_key(&join_key);
-        if already_joined {
-            continue;
-        }
-        reconcile_missing_scatter(
-            state,
-            &agent,
-            group_id,
-            join_group_key,
-            join_key,
-            join_epoch,
-            siblings.len(),
-        );
+        join_scatter_cohort(state, &agent, group_id, siblings.len());
     }
 }
 
