@@ -5,6 +5,8 @@ use super::*;
 pub(super) mod approval_rules;
 #[path = "session_worktree.rs"]
 pub(super) mod session_worktree;
+#[path = "snapshot_toggle.rs"]
+pub(super) mod snapshot_toggle;
 #[path = "workspace_diff.rs"]
 pub(super) mod workspace_diff;
 
@@ -601,6 +603,10 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         .await;
         return true;
     }
+    if snapshot_toggle::is_async_method(request.method.as_str()) {
+        snapshot_toggle::spawn_dispatch(ws, state, connection_profile_id, id, request);
+        return true;
+    }
 
     let result = match request.method.as_str() {
         SAMPLE_PREPARE => {
@@ -624,6 +630,9 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         }
         method if session_worktree::is_method(method) => {
             session_worktree::dispatch(ws, state, connection_profile_id, request).await
+        }
+        method if snapshot_toggle::is_method(method) => {
+            snapshot_toggle::dispatch(ws, state, connection_profile_id, request).await
         }
         method if octos_ui_protocol::im_group_bindings::METHODS.contains(&method) => {
             group_bindings::dispatch(ws, state, ledger, connection_profile_id, request).await
@@ -811,7 +820,7 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         APPUI_METHOD_PROFILE_SUB_PROVIDERS_REMOVE => {
             raw_profile_sub_providers_remove(state, request, connection_profile_id).await
         }
-        APPUI_METHOD_SNAPSHOT_LIST => raw_snapshot_list(state, request, connection_profile_id),
+        APPUI_METHOD_SNAPSHOT_LIST => raw_snapshot_list(ws, state, request, connection_profile_id),
         APPUI_METHOD_STORAGE_USAGE => {
             crate::api::storage_accounting::raw_storage_usage(state, request, connection_profile_id)
         }
@@ -831,7 +840,7 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
             .await
         }
         APPUI_METHOD_SNAPSHOT_RESTORE => {
-            raw_snapshot_restore(state, request, connection_profile_id).await
+            raw_snapshot_restore(ws, state, request, connection_profile_id).await
         }
         APPUI_METHOD_PEER_PREPARE => {
             let result =
@@ -1602,6 +1611,7 @@ pub(super) fn string_session_with_optional_topic(
 pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> bool {
     if approval_rules::is_method(method)
         || session_worktree::is_method(method)
+        || snapshot_toggle::is_method(method)
         || matches!(
             method,
             spend_rpc::GET | spend_rpc::SET | SAMPLE_PREPARE | workspace_diff::METHOD
