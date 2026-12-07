@@ -74,20 +74,12 @@ pub fn check_requirements(reqs: &Requirements, env_vars: &HashMap<String, String
     if !reqs.os.is_empty() {
         let current_os = std::env::consts::OS;
 
-        // Treat "darwin" and "macos" as equivalent to avoid manifest/host mismatch
-        // where docs/examples use "darwin" but Rust uses "macos".
-        let matched = reqs.os.iter().any(|os| {
-            if os == current_os {
-                return true;
-            }
-            // Accept common aliasing between darwin <-> macos
-            if (os == "darwin" && current_os == "macos")
-                || (os == "macos" && current_os == "darwin")
-            {
-                return true;
-            }
-            false
-        });
+        // Treat "darwin" as an alias for macOS since manifests/docs use
+        // "darwin" while Rust's `std::env::consts::OS` reports "macos".
+        let matched = reqs
+            .os
+            .iter()
+            .any(|os| os == current_os || (os == "darwin" && current_os == "macos"));
 
         checks.push(GateCheck {
             gate: format!("os:{}", reqs.os.join(",")),

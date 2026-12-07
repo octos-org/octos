@@ -61,17 +61,12 @@ use crate::manifest::PluginManifest;
 pub enum SchemaKind {
     /// `tool.input_schema`.
     Input,
-    /// `tool.output_schema` (future-proofing — not yet declared on the
-    /// `ToolDefinition` struct but parsed via `serde_json::Value` when
-    /// extra fields are present in the manifest JSON).
-    Output,
 }
 
 impl fmt::Display for SchemaKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SchemaKind::Input => f.write_str("input_schema"),
-            SchemaKind::Output => f.write_str("output_schema"),
         }
     }
 }
@@ -81,7 +76,7 @@ impl fmt::Display for SchemaKind {
 pub struct ManifestSchemaError {
     /// The tool whose schema failed.
     pub tool_name: String,
-    /// Whether the failure was on `input_schema` or `output_schema`.
+    /// Whether the failure was on `input_schema`.
     pub schema_kind: SchemaKind,
     /// JSON-pointer-style path within the schema (e.g.
     /// `/anyOf/0`, `/properties/city`).
@@ -137,15 +132,6 @@ impl ValidationProfile {
             }
         }
     }
-}
-
-/// Validate every tool schema on the manifest using the env-driven
-/// profile. Equivalent to `validate_manifest_schemas_with(manifest,
-/// ValidationProfile::from_env())`.
-pub fn validate_manifest_schemas(
-    manifest: &PluginManifest,
-) -> Result<(), Vec<ManifestSchemaError>> {
-    validate_manifest_schemas_with(manifest, ValidationProfile::from_env())
 }
 
 /// Validate every tool schema with an explicit profile. Tests use this

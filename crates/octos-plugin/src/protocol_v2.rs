@@ -19,17 +19,6 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
-
-/// Recommended progress-stage labels.
-///
-/// Plugins SHOULD use one of these when applicable so the host can render
-/// stable badges. Custom stages (any other lowercase snake_case string) are
-/// allowed and rendered as-is.
-pub mod stage {
-    pub const INIT: &str = "init";
-    pub const COMPLETE: &str = "complete";
-}
 
 /// One event emitted on a plugin's stderr stream.
 ///
@@ -74,7 +63,7 @@ fn deserialize_unit<'de, D: serde::Deserializer<'de>>(_d: D) -> Result<(), D::Er
 /// Progress event payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProgressEvent {
-    /// Stable lowercase snake_case label. See [`stage`] for recommended values.
+    /// Stable lowercase snake_case label (e.g. `"init"`, `"complete"`).
     pub stage: String,
     /// Free-form human-readable description of the current step.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -143,69 +132,6 @@ pub struct LogEvent {
     /// as `"info"` by the host.
     pub level: String,
     pub message: String,
-}
-
-/// Wire shape for the optional `summary` field in the final stdout result.
-///
-/// The host's `SubAgentSummaryGenerator` consumes this to build the typed
-/// summary the parent agent sees, without re-running an LLM. `kind` is the
-/// discriminator; `extra` carries kind-specific fields the host can pass
-/// through verbatim to the UI.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResultSummary {
-    /// Discriminator for the summary variant. Reserved kinds documented in
-    /// `protocol-v2.md`: `deep_research`, `crawl`, `plugin:<name>:<phase>`.
-    pub kind: String,
-    /// One-line headline rendered in the parent's tool-call pill.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub headline: String,
-    /// Optional confidence score in `[0, 1]`. Plugin-specific semantics.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confidence: Option<f64>,
-    /// Sources referenced. For research plugins this is the citation list.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sources: Vec<ResultSource>,
-    /// Free-form additional fields keyed by name. Hosts pass these through
-    /// verbatim. Use for kind-specific extensions without adding new
-    /// top-level fields to [`ResultSummary`].
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-/// A single source/citation entry inside a [`ResultSummary`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResultSource {
-    pub url: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub title: String,
-    /// Whether this source was cited in the synthesized prose. `true` means
-    /// the citation appears in the final report; `false` means the source was
-    /// fetched but not used in the answer.
-    #[serde(default)]
-    pub cited: bool,
-    /// Optional relevance score in `[0, 1]`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub score: Option<f64>,
-}
-
-/// Roll-up cost reported in the final stdout result.
-///
-/// Equivalent to summing all stderr [`CostEvent`]s but supplied as a separate
-/// field so v1 plugins that don't emit per-call events on stderr can still
-/// report their total spend.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct ResultCost {
-    /// Provider lane for the dominant call. If the plugin made calls to
-    /// multiple providers it should aggregate them into separate stderr
-    /// `cost` events instead.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub tokens_in: u32,
-    pub tokens_out: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usd: Option<f64>,
 }
 
 /// Outcome of attempting to parse one stderr line as a v2 event.
@@ -279,46 +205,4 @@ pub fn parse_event_line(line: &str) -> LineParse {
         Ok(event) => LineParse::Event(event),
         Err(_) => LineParse::Legacy(trimmed.to_string()),
     }
-}
-
-/// Emit a v2 event on stderr.
-///
-/// Convenience helper for plugin authors. Serializes to a single line with
-/// a trailing newline. If serialization fails (which would be a bug) the
-/// helper falls back to writing nothing — a missing event is preferable to
-/// a malformed line that confuses the host parser.
-pub fn emit_event(event: &ProtocolV2Event) {
-    if let Ok(json) = serde_json::to_string(event) {
-        eprintln!("{json}");
-    }
-}
-
-/// Convenience helper for `progress` events.
-pub fn emit_progress(stage: &str, message: &str, progress: Option<f64>) {
-    let event = ProtocolV2Event::Progress(ProgressEvent {
-        stage: stage.to_string(),
-        message: message.to_string(),
-        progress,
-        detail: None,
-    });
-    emit_event(&event);
-}
-
-/// Convenience helper for `cost` events.
-pub fn emit_cost(
-    provider: &str,
-    model: Option<&str>,
-    tokens_in: u32,
-    tokens_out: u32,
-    usd: Option<f64>,
-) {
-    let event = ProtocolV2Event::Cost(CostEvent {
-        provider: provider.to_string(),
-        model: model.map(String::from),
-        tokens_in,
-        tokens_out,
-        usd,
-        detail: None,
-    });
-    emit_event(&event);
 }
