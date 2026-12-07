@@ -83,6 +83,14 @@ pub(crate) const PEER_SEND_INPUT_META_OCCURRENCE: &str = "peer_send_input_occurr
 /// JSON declaration of the files the injected task needs (`octos_core::task_inputs`).
 pub(crate) const PEER_SEND_INPUT_META_INPUTS: &str = "peer_send_input_inputs";
 pub(crate) const PEER_SEND_INPUT_GROUP: &str = "peer-send-input";
+/// Durable worker exit recorded for a receipt-bound workflow activity.
+pub(crate) const WORKFLOW_EXIT_META: &str = "workflow_worker_exit_v1";
+/// Contract of a receipt-bound workflow activity carried by a peer injection.
+pub(crate) const WORKFLOW_ACTIVITY_META: &str = "workflow_activity_v1";
+pub(crate) const PPTX_ASSIGNMENT_GROUP: &str = "pptx-page-assignment";
+
+/// A staged peer explicitly published a checkpoint for its supervisor.
+pub(crate) const PEER_CHECKPOINT_HANDOFF_KIND: &str = "peer_checkpoint_handoff";
 
 /// Scheduled serve delivery; occurrence dedupe includes job id + fire time.
 pub(crate) const CRON_FIRE_EXTERNAL_KIND: &str = "cron_fire";
@@ -191,6 +199,16 @@ pub(crate) enum PeerSendInputEnqueueOutcome {
     Duplicate,
     /// Durable write failed and the enqueue was rolled back; caller must error.
     PersistFailed,
+}
+
+/// Identity and instruction admitted together for a native workflow peer.
+pub(crate) struct PeerAssignment<'a> {
+    pub group: &'a str,
+    pub target: &'a SessionKey,
+    pub profile: &'a str,
+    pub slug: &'a str,
+    pub occurrence: &'a str,
+    pub message: &'a str,
 }
 
 impl PeerSendInputEnqueueOutcome {

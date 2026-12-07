@@ -874,52 +874,22 @@ pub(crate) struct SessionQueryService {
     state: Arc<AppState>,
 }
 
+/// A failed session query: the raw status, content type and body of the
+/// gateway response, relayed unchanged to REST and mapped onto RPC errors.
 #[derive(Debug)]
-pub(crate) struct SessionQueryErrorBody {
+pub(crate) struct SessionQueryError {
     status: StatusCode,
     content_type: Option<String>,
     body: Vec<u8>,
 }
 
-#[derive(Debug)]
-pub(crate) enum SessionQueryError {
-    Unauthorized(SessionQueryErrorBody),
-    NotFound(SessionQueryErrorBody),
-    InvalidInput(SessionQueryErrorBody),
-    Conflict(SessionQueryErrorBody),
-    Unavailable(SessionQueryErrorBody),
-    Internal(SessionQueryErrorBody),
-}
-
 impl SessionQueryError {
-    fn body(&self) -> &SessionQueryErrorBody {
-        match self {
-            Self::Unauthorized(body)
-            | Self::NotFound(body)
-            | Self::InvalidInput(body)
-            | Self::Conflict(body)
-            | Self::Unavailable(body)
-            | Self::Internal(body) => body,
-        }
-    }
-
-    fn into_body(self) -> SessionQueryErrorBody {
-        match self {
-            Self::Unauthorized(body)
-            | Self::NotFound(body)
-            | Self::InvalidInput(body)
-            | Self::Conflict(body)
-            | Self::Unavailable(body)
-            | Self::Internal(body) => body,
-        }
-    }
-
     pub(crate) fn status(&self) -> StatusCode {
-        self.body().status
+        self.status
     }
 
     pub(crate) fn detail(&self) -> Option<String> {
-        let detail = String::from_utf8_lossy(&self.body().body).into_owned();
+        let detail = String::from_utf8_lossy(&self.body).into_owned();
         if detail.is_empty() {
             None
         } else {
@@ -928,7 +898,7 @@ impl SessionQueryError {
     }
 
     pub(crate) fn title_detail(&self) -> Option<String> {
-        String::from_utf8(self.body().body.clone()).ok()
+        String::from_utf8(self.body.clone()).ok()
     }
 
     async fn from_response(response: Response) -> Self {
@@ -936,14 +906,14 @@ impl SessionQueryError {
         let bytes = match axum::body::to_bytes(body, usize::MAX).await {
             Ok(bytes) => bytes.to_vec(),
             Err(error) => {
-                return Self::Internal(SessionQueryErrorBody {
+                return Self {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     content_type: Some("text/plain; charset=utf-8".to_owned()),
                     body: format!("session query error response body failed: {error}").into_bytes(),
-                });
+                };
             }
         };
-        let body = SessionQueryErrorBody {
+        Self {
             status: parts.status,
             content_type: parts
                 .headers
@@ -951,29 +921,20 @@ impl SessionQueryError {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
             body: bytes,
-        };
-        match parts.status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Self::Unauthorized(body),
-            StatusCode::NOT_FOUND => Self::NotFound(body),
-            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => Self::InvalidInput(body),
-            StatusCode::CONFLICT => Self::Conflict(body),
-            StatusCode::SERVICE_UNAVAILABLE => Self::Unavailable(body),
-            _ => Self::Internal(body),
         }
     }
 
     fn invalid_json(error: serde_json::Error) -> Self {
-        Self::Internal(SessionQueryErrorBody {
+        Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             content_type: Some("text/plain; charset=utf-8".to_owned()),
             body: format!("invalid session query JSON response: {error}").into_bytes(),
-        })
+        }
     }
 
     fn into_response(self) -> Response {
-        let body = self.into_body();
-        let mut response = (body.status, body.body).into_response();
-        if let Some(content_type) = body.content_type
+        let mut response = (self.status, self.body).into_response();
+        if let Some(content_type) = self.content_type
             && let Ok(value) = axum::http::HeaderValue::from_str(&content_type)
         {
             response
@@ -990,12 +951,10 @@ async fn session_query_json(response: Response) -> Result<Value, SessionQueryErr
     }
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .map_err(|error| {
-            SessionQueryError::Internal(SessionQueryErrorBody {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                content_type: Some("text/plain; charset=utf-8".to_owned()),
-                body: format!("session query response body failed: {error}").into_bytes(),
-            })
+        .map_err(|error| SessionQueryError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            content_type: Some("text/plain; charset=utf-8".to_owned()),
+            body: format!("session query response body failed: {error}").into_bytes(),
         })?;
     serde_json::from_slice(&bytes).map_err(SessionQueryError::invalid_json)
 }

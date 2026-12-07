@@ -2080,6 +2080,16 @@ impl ConnectionUiFeatures {
             &mut capabilities.supported_features,
             APPUI_FEATURE_PERMISSION_PROFILE_V1,
         );
+        if capabilities
+            .supported_methods
+            .iter()
+            .any(|method| method == APPUI_METHOD_PEER_PREPARE)
+        {
+            push_capability_feature(
+                &mut capabilities.supported_features,
+                APPUI_FEATURE_PEER_WORKFLOW_DISPATCH_V1,
+            );
+        }
         if self.voice_asr_admission_v1 {
             push_capability_feature(
                 &mut capabilities.supported_features,

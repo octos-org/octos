@@ -433,18 +433,6 @@ pub struct AdaptiveProviderBundle {
     pub content_classifier: Option<Arc<octos_llm::ContentClassifier>>,
 }
 
-/// Whether [`build_adaptive_provider_chain`] should spawn the periodic
-/// `model_catalog.json` exporter. Production callers want `Spawn`; tests
-/// want `Disabled` to avoid leaking tokio tasks past the test scope.
-///
-/// Typed so production call sites can't accidentally pass `false` — the
-/// 30s exporter is what keeps the persisted catalog in lockstep with
-/// the running router's lane scores.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExporterMode {
-    Spawn,
-}
-
 /// Build the LLM provider chain with full QoS adaptive wiring.
 /// `primary_provider` is the resolved family, not a runtime label such as `moonshot@api`.
 ///
@@ -469,16 +457,15 @@ pub enum ExporterMode {
 ///    `octos_llm::context::seed_from_catalog` +
 ///    `octos_llm::pricing::seed_pricing_catalog`.
 /// 6. Persists `model_catalog.json` next to `data_dir`.
-/// 7. When `exporter == ExporterMode::Spawn` and an `AdaptiveRouter`
-///    exists, spawns a tokio task that re-writes `model_catalog.json`
-///    every 30s from the router's live export.
+/// 7. When an `AdaptiveRouter` exists, spawns a tokio task that
+///    re-writes `model_catalog.json` every 30s from the router's live
+///    export.
 pub fn build_adaptive_provider_chain(
     base_provider: Arc<dyn LlmProvider>,
     primary_provider: &str,
     config: &Config,
     data_dir: &Path,
     no_retry: bool,
-    exporter: ExporterMode,
 ) -> eyre::Result<AdaptiveProviderBundle> {
     let mut adaptive_router_ref: Option<Arc<AdaptiveRouter>> = None;
 
@@ -688,28 +675,26 @@ pub fn build_adaptive_provider_chain(
         persist_qos_catalog(&catalog_path, &to_persist);
     }
 
-    if exporter == ExporterMode::Spawn {
-        if let Some(ref router) = adaptive_router_ref {
-            let metrics_router = router.clone();
-            let exporter_path = catalog_path.clone();
-            // The periodic exporter merges each fresh export onto the same full
-            // base, so the 30s rewrite never shrinks the on-disk catalog.
-            let exporter_base = persist_base.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-                loop {
-                    interval.tick().await;
-                    let export = metrics_router.export_model_catalog();
-                    let to_write = match &exporter_base {
-                        Some(base) => merge_qos_catalog(base, &export),
-                        None => export,
-                    };
-                    if let Ok(json) = serde_json::to_string_pretty(&to_write) {
-                        let _ = tokio::fs::write(&exporter_path, &json).await;
-                    }
+    if let Some(ref router) = adaptive_router_ref {
+        let metrics_router = router.clone();
+        let exporter_path = catalog_path.clone();
+        // The periodic exporter merges each fresh export onto the same full
+        // base, so the 30s rewrite never shrinks the on-disk catalog.
+        let exporter_base = persist_base.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                let export = metrics_router.export_model_catalog();
+                let to_write = match &exporter_base {
+                    Some(base) => merge_qos_catalog(base, &export),
+                    None => export,
+                };
+                if let Ok(json) = serde_json::to_string_pretty(&to_write) {
+                    let _ = tokio::fs::write(&exporter_path, &json).await;
                 }
-            });
-        }
+            }
+        });
     }
 
     Ok(AdaptiveProviderBundle {

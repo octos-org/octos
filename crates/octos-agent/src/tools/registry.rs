@@ -659,7 +659,7 @@ impl ToolRegistry {
     /// Register a tool with an explicit origin. The origin does not touch
     /// [`Self::is_plugin`] (which only [`Self::mark_as_plugin`] sets), and a
     /// name marked as a plugin's stays [`ToolOrigin::Plugin`].
-    pub(crate) fn register_with_origin(&mut self, tool: impl Tool + 'static, origin: ToolOrigin) {
+    pub fn register_with_origin(&mut self, tool: impl Tool + 'static, origin: ToolOrigin) {
         self.register_arc_as(Arc::new(tool), origin);
     }
 
@@ -722,7 +722,7 @@ impl ToolRegistry {
     /// Whether `name` belongs to a compiled-in tool: a reserved built-in name
     /// ([`RESERVED_BUILTIN_TOOL_NAMES`]) or a built-in already registered
     /// here. A plugin must not register such a name.
-    pub(crate) fn is_builtin_name(&self, name: &str) -> bool {
+    pub fn is_builtin_name(&self, name: &str) -> bool {
         RESERVED_BUILTIN_TOOL_NAMES.contains(&name)
             || self.origin(name) == Some(ToolOrigin::Builtin)
     }

@@ -865,6 +865,9 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         APPUI_METHOD_PEER_CONTEXT_CLOSE => {
             raw_peer_context_close(state, request, connection_profile_id).await
         }
+        rpc_peer_auth_rotate::APPUI_METHOD_PEER_HOST_ROTATE => {
+            rpc_peer_auth_rotate::raw_peer_host_rotate(state, request, connection_profile_id).await
+        }
         // Defence in depth behind `external_gate`: an external client of a
         // host-managed server never registers or answers host tools.
         APPUI_METHOD_PEER_TOOLS_REGISTER
@@ -1795,9 +1798,11 @@ pub(super) fn filter_peer_prepare_inputs_capability(capabilities: &mut UiProtoco
         .iter()
         .any(|m| m == APPUI_METHOD_PEER_PREPARE)
     {
-        capabilities
-            .supported_features
-            .retain(|f| f != APPUI_FEATURE_PEER_PREPARE_INPUTS);
+        // Features that qualify `peer/prepare` (declared inputs, workflow
+        // result routing) are advertised only where the connection can call it.
+        capabilities.supported_features.retain(|f| {
+            f != APPUI_FEATURE_PEER_PREPARE_INPUTS && f != APPUI_FEATURE_PEER_WORKFLOW_DISPATCH_V1
+        });
     }
 }
 
