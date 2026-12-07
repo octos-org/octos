@@ -795,42 +795,32 @@ impl ExecCommandTool {
                     Duration::from_secs(seconds),
                     wait_with_capture(child, captured.clone()),
                 );
-                let code = match turn_cancel {
+                // `None` = the turn was interrupted before the command exited.
+                let waited = match turn_cancel {
                     Some(token) => tokio::select! {
-                        res = wait_fut => match res {
-                            Ok(Ok(code)) => code.code().unwrap_or(-1),
-                            Ok(Err(error)) => {
-                                captured.record_error(error);
-                                -1
-                            }
-                            Err(_) => {
-                                captured.record_error(format!(
-                                    "Command timed out after {seconds} seconds; capture interrupted"
-                                ));
-                                kill_timed_out_child(pid).await;
-                                -1
-                            }
-                        },
-                        _ = token.cancelled() => {
-                            captured.record_error("Command cancelled by turn interrupt");
-                            kill_timed_out_child(pid).await;
-                            -1
-                        }
+                        res = wait_fut => Some(res),
+                        _ = token.cancelled() => None,
                     },
-                    None => match wait_fut.await {
-                        Ok(Ok(code)) => code.code().unwrap_or(-1),
-                        Ok(Err(error)) => {
-                            captured.record_error(error);
-                            -1
-                        }
-                        Err(_) => {
-                            captured.record_error(format!(
-                                "Command timed out after {seconds} seconds; capture interrupted"
-                            ));
-                            kill_timed_out_child(pid).await;
-                            -1
-                        }
-                    },
+                    None => Some(wait_fut.await),
+                };
+                let code = match waited {
+                    Some(Ok(Ok(code))) => code.code().unwrap_or(-1),
+                    Some(Ok(Err(error))) => {
+                        captured.record_error(error);
+                        -1
+                    }
+                    Some(Err(_)) => {
+                        captured.record_error(format!(
+                            "Command timed out after {seconds} seconds; capture interrupted"
+                        ));
+                        kill_timed_out_child(pid).await;
+                        -1
+                    }
+                    None => {
+                        captured.record_error("Command cancelled by turn interrupt");
+                        kill_timed_out_child(pid).await;
+                        -1
+                    }
                 };
                 captured.finish();
                 guard.disarm();
