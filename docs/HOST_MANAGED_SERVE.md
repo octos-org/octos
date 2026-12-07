@@ -31,17 +31,24 @@ by itself.
 - Only these two tokens authenticate. There is no solo login (not even with
   `OCTOS_SOLO_LOGIN`), no trusted-proxy `X-Profile-Id`, no hashed admin-token
   store, no `OCTOS_TEST_TOKEN` and no OTP session.
-- The host writes both tokens as the first two lines of the server's stdin,
-  then keeps stdin open (the lifeline, below). Tokens never go in the
-  environment: any process of the same user can read `/proc/<pid>/environ`,
-  and on Android that includes this app's own tools. `OCTOS_AUTH_TOKEN` and
+- The host writes both tokens as the first two newline-terminated lines
+  (`\n` or `\r\n`) of the server's stdin within **60 seconds**, then keeps
+  stdin open (the lifeline, below). If both lines do not finish arriving
+  within 60s, startup fails with a timeout error naming the `60s` budget.
+  Premature EOF before the host token line, before the external token line,
+  or before either line's terminating newline fails startup rather than
+  silently disabling external access. Tokens never go in the environment:
+  any process of the same user can read `/proc/<pid>/environ`, and on Android
+  that includes this app's own tools. `OCTOS_AUTH_TOKEN` and
   `OCTOS_HOST_EXTERNAL_TOKEN` in the environment, `--auth-token` and the
   config file's `auth_token` are all refused. Tokens must be at least 32
   characters of RFC 7230 `tchar`, and the two must differ.
 - Neither token is printed, logged or returned by a route. The only exception
   is a successful pairing claim, which returns the external token (see
   below).
-- With an empty second line external clients are disabled. To revoke or
+- To disable external clients, write an **explicit empty second line** (for
+  example `printf '%s\n\n' "$HOST_TOKEN"`) and keep stdin open; an empty
+  first line or closing stdin after the first line is rejected. To revoke or
   rotate external access, the host restarts the server with a new external
   token; open external connections end with the process.
 

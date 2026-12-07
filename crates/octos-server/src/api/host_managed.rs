@@ -692,39 +692,82 @@ pub(crate) async fn disable_pairing(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Read the two token lines the host writes first on stdin: the host token,
-/// then the external token (an empty line: no external clients). The rest of
-/// stdin is the lifeline ([`spawn_stdin_eof_watcher`]). Fails after
-/// `timeout` or at EOF before the first line.
+/// Startup handshake budget for the host to write the two token lines on stdin.
+pub const STDIN_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Read the two newline-terminated token lines the host writes first on stdin:
+/// the host token, then the external token (an explicit empty second line
+/// disables external clients). The rest of stdin is the lifeline
+/// ([`spawn_stdin_eof_watcher`]). Fails after `timeout`, on an empty host
+/// token line, or on premature EOF before either line ends with `\n`.
 pub fn read_tokens_from_stdin(
     stdin: std::io::Stdin,
+    timeout: std::time::Duration,
+) -> eyre::Result<(Option<String>, Option<String>)> {
+    read_tokens_with_timeout(move || read_token_lines(&mut stdin.lock()), timeout)
+}
+
+/// Generic reader entry point for [`read_tokens_from_stdin`].
+pub fn read_tokens_from_reader<R: std::io::BufRead + Send + 'static>(
+    mut reader: R,
+    timeout: std::time::Duration,
+) -> eyre::Result<(Option<String>, Option<String>)> {
+    read_tokens_with_timeout(move || read_token_lines(&mut reader), timeout)
+}
+
+fn read_tokens_with_timeout(
+    read_lines: impl FnOnce() -> eyre::Result<(Option<String>, Option<String>)> + Send + 'static,
     timeout: std::time::Duration,
 ) -> eyre::Result<(Option<String>, Option<String>)> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("octos-host-tokens".into())
         .spawn(move || {
-            let _ = tx.send(read_token_lines(&mut stdin.lock()));
+            let _ = tx.send(read_lines());
         })?;
-    rx.recv_timeout(timeout)
-        .map_err(|_| eyre::eyre!("--host-managed: the host sent no tokens on stdin"))?
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(eyre::eyre!(
+            "--host-managed: timed out after {timeout:?} waiting for the two token lines on stdin"
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(eyre::eyre!(
+            "--host-managed: stdin token reader stopped before completing"
+        )),
+    }
+}
+
+fn read_token_line(
+    input: &mut impl std::io::BufRead,
+    label: &str,
+    eof_hint: &str,
+) -> eyre::Result<String> {
+    let mut text = String::new();
+    let read = input.read_line(&mut text)?;
+    eyre::ensure!(
+        read > 0,
+        "--host-managed: unexpected EOF on stdin before the {label} line{eof_hint}"
+    );
+    eyre::ensure!(
+        text.ends_with('\n'),
+        "--host-managed: unexpected EOF on stdin before newline terminating the {label} line{eof_hint}"
+    );
+    Ok(text.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 fn read_token_lines(
     input: &mut impl std::io::BufRead,
 ) -> eyre::Result<(Option<String>, Option<String>)> {
-    let mut line = || -> eyre::Result<Option<String>> {
-        let mut text = String::new();
-        let read = input.read_line(&mut text)?;
-        let token = text.trim_end_matches(['\r', '\n']).to_owned();
-        Ok((read > 0 && !token.is_empty()).then_some(token))
-    };
-    let host = line()?;
+    let host = read_token_line(input, "host token", "")?;
     eyre::ensure!(
-        host.is_some(),
-        "--host-managed: the host token line is missing"
+        !host.is_empty(),
+        "--host-managed: the host token line is empty"
     );
-    Ok((host, line()?))
+    let external = read_token_line(
+        input,
+        "external token",
+        " (send an empty second line to disable external access)",
+    )?;
+    Ok((Some(host), (!external.is_empty()).then_some(external)))
 }
 
 /// Stop the server when stdin reaches EOF: the host exited or closed its end.

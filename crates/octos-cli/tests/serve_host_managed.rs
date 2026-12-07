@@ -11,81 +11,131 @@ mod serve_process;
 mod serve_host_managed {
     use super::serve_process::{octos_binary, serial_guard};
     use axum::{Json, extract::State, response::IntoResponse};
+    use futures::{SinkExt, StreamExt};
+    use octos_server::api::host_managed::{STDIN_HANDSHAKE_TIMEOUT, read_tokens_from_reader};
     use serde_json::{Value, json};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Cursor, Read, Write};
     use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
     const HOST: &str = "host-managed-e2e-host-token-0123456789abcdef";
     const EXTERNAL: &str = "host-managed-e2e-external-token-0123456789ab";
+    const DOC_URL: &str = "https://github.com/octos-org/octos/blob/main/docs/HOST_MANAGED_SERVE.md";
+    const ENV_CLEAR: &str = "OCTOS_AUTH_TOKEN OCTOS_HOST_EXTERNAL_TOKEN \
+        OCTOS_INSTANCE_DATA_DIR OCTOS_HOME OCTOS_DATA_DIR OCTOS_SOLO_LOGIN";
 
-    fn command(data_dir: &std::path::Path, extra: &[&str]) -> Command {
+    fn command(data_dir: &std::path::Path) -> Command {
+        let dir = data_dir.to_str().unwrap();
         let mut cmd = Command::new(octos_binary());
-        cmd.args([
-            "serve",
-            "--host-managed",
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "--instance-data-dir",
-            data_dir.to_str().unwrap(),
-        ])
-        .args(extra)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env("NO_COLOR", "1")
-        .env_remove("OCTOS_AUTH_TOKEN")
-        .env_remove("OCTOS_HOST_EXTERNAL_TOKEN")
-        .env_remove("OCTOS_INSTANCE_DATA_DIR")
-        .env_remove("OCTOS_HOME")
-        .env_remove("OCTOS_DATA_DIR")
-        .env_remove("OCTOS_SOLO_LOGIN");
+        cmd.args(["serve", "--host-managed", "--port", "0", "--data-dir", dir])
+            .args(["--instance-data-dir", dir])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env("NO_COLOR", "1");
+        ENV_CLEAR.split_whitespace().for_each(|k| {
+            cmd.env_remove(k);
+        });
         cmd
     }
 
-    /// The host's first two stdin lines: the host token, the external token.
-    fn send_tokens(child: &mut Child) {
+    fn send_tokens(child: &mut Child, external: &str) {
         let stdin = child.stdin.as_mut().unwrap();
-        writeln!(stdin, "{HOST}\n{EXTERNAL}").unwrap();
+        writeln!(stdin, "{HOST}\n{external}").unwrap();
         stdin.flush().unwrap();
     }
 
-    /// Read stdout until the listener announcement; collect every line.
-    fn announced_port(child: &mut Child) -> (u16, std::sync::mpsc::Receiver<String>) {
+    fn announced_port(child: &mut Child) -> u16 {
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
+            let _ = BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .try_for_each(|l| tx.send(l));
         });
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             let line = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("the server did not announce its listener");
+                .expect("no listener");
             assert!(
                 !line.contains("Pairing code") && !line.contains("pair="),
                 "{line}"
             );
             if let Some(origin) = line.strip_prefix("Listening: http://127.0.0.1:") {
-                return (origin.trim().parse().unwrap(), rx);
+                return origin.trim().parse().unwrap();
             }
         }
     }
 
-    fn exits_within(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
-        let deadline = Instant::now() + limit;
-        while Instant::now() < deadline {
-            if let Some(status) = child.try_wait().unwrap() {
-                return Some(status);
-            }
+    fn stop_child(child: &mut Child) {
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && child.try_wait().unwrap().is_none() {
             std::thread::sleep(Duration::from_millis(100));
         }
-        None
+    }
+
+    struct Stalled(std::sync::mpsc::Receiver<()>);
+    impl Read for Stalled {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(0)
+        }
+    }
+
+    fn verify_handshake_and_help(dir: &std::path::Path) {
+        let read =
+            |s: &str| read_tokens_from_reader(Cursor::new(s.to_owned()), STDIN_HANDSHAKE_TIMEOUT);
+        assert_eq!(STDIN_HANDSHAKE_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(format!("{STDIN_HANDSHAKE_TIMEOUT:?}"), "60s");
+        for (input, ext) in [
+            (format!("{HOST}\n{EXTERNAL}\n"), Some(EXTERNAL.into())),
+            (format!("{HOST}\n\n"), None),
+        ] {
+            assert_eq!(read(&input).unwrap(), (Some(HOST.into()), ext));
+        }
+        for (s, want) in [
+            ("", "EOF"),
+            ("\n", "empty"),
+            (&format!("{HOST}\n"), "EOF"),
+            (&format!("{HOST}\n{EXTERNAL}"), "EOF"),
+        ] {
+            let err = read(s).unwrap_err().to_string();
+            assert!(err.contains(want), "input={s:?} err={err}");
+        }
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let reader = BufReader::new(Cursor::new(format!("{HOST}\n")).chain(Stalled(rx)));
+        let err = read_tokens_from_reader(reader, Duration::from_millis(20))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out after 20ms"), "{err}");
+        let mut c = command(dir).stderr(Stdio::piped()).spawn().unwrap();
+        writeln!(c.stdin.take().unwrap(), "{HOST}").unwrap();
+        let out = c.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("EOF") && err.contains("external token"),
+            "{err}"
+        );
+        let mut c = command(dir).spawn().unwrap();
+        send_tokens(&mut c, "");
+        announced_port(&mut c);
+        stop_child(&mut c);
+        let out = Command::new(octos_binary())
+            .args(["serve", "--help"])
+            .output()
+            .unwrap();
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && help.contains(DOC_URL)
+                && !help.contains("`docs/HOST_MANAGED_SERVE.md`"),
+            "{help}"
+        );
     }
 
     type SeenTools = Arc<Mutex<Vec<Vec<String>>>>;
@@ -153,40 +203,21 @@ mod serve_host_managed {
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
 
-    async fn connect(port: u16, token: &str) -> Socket {
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut request = format!("ws://127.0.0.1:{port}/api/ui-protocol/ws")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
-        tokio_tungstenite::connect_async(request).await.unwrap().0
-    }
-
     /// One JSON-RPC call; the response frame (result or error).
-    async fn rpc(
-        socket: &mut Socket,
-        id: &str,
-        method: &str,
-        params: serde_json::Value,
-    ) -> serde_json::Value {
-        use futures::{SinkExt, StreamExt};
-        use tokio_tungstenite::tungstenite::Message;
-        let frame =
-            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    async fn rpc(socket: &mut Socket, id: &str, method: &str, params: Value) -> Value {
+        let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         socket
             .send(Message::Text(frame.to_string().into()))
             .await
             .unwrap();
         loop {
-            let message = tokio::time::timeout(Duration::from_secs(60), socket.next())
+            let msg = tokio::time::timeout(Duration::from_secs(60), socket.next())
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            if let Message::Text(text) = message {
-                let value: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+            if let Message::Text(text) = msg {
+                let value: Value = serde_json::from_str(text.as_str()).unwrap();
                 if value["id"] == id {
                     return value;
                 }
@@ -198,7 +229,12 @@ mod serve_host_managed {
     /// with `token`; return the tool names the model received for it.
     async fn tools_for_a_turn(port: u16, token: &str, seen: &SeenTools) -> Vec<String> {
         let before = seen.lock().unwrap().len();
-        let mut socket = connect(port, token).await;
+        let mut req = format!("ws://127.0.0.1:{port}/api/ui-protocol/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let mut socket = tokio_tungstenite::connect_async(req).await.unwrap().0;
         let hello = rpc(&mut socket, "hello", "client_hello", json!({})).await;
         let methods = hello["result"]["capabilities"]["supported_methods"]
             .as_array()
@@ -206,19 +242,10 @@ mod serve_host_managed {
         for method in ["skill/action/job/dismiss", "skill/action/job/retry"] {
             assert_eq!(methods.contains(&json!(method)), token == HOST);
         }
-        let session = "_main:api:octosense#system";
-        for (id, method, params) in [
-            (
-                "open",
-                "session/open",
-                serde_json::json!({"session_id": session, "profile_id": "_main"}),
-            ),
-            (
-                "turn",
-                "turn/start",
-                serde_json::json!({"session_id": session, "turn_id": uuid::Uuid::now_v7().to_string(), "input": [{"kind": "text", "text": "hello"}]}),
-            ),
-        ] {
+        let s = "_main:api:octosense#system";
+        let open = json!({"session_id": s, "profile_id": "_main"});
+        let turn = json!({"session_id": s, "turn_id": uuid::Uuid::now_v7().to_string(), "input": [{"kind": "text", "text": "hello"}]});
+        for (id, method, params) in [("open", "session/open", open), ("turn", "turn/start", turn)] {
             let response = rpc(&mut socket, id, method, params).await;
             assert!(response.get("error").is_none(), "{method}: {response}");
         }
@@ -234,55 +261,28 @@ mod serve_host_managed {
     fn serve_host_managed_gives_an_external_turn_only_the_allowlisted_tools() {
         let _serial = serial_guard();
         let dir = tempfile::tempdir().unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        verify_handshake_and_help(dir.path());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         let (model_port, seen) = runtime.block_on(mock_model());
         write_mock_profile(dir.path(), model_port);
-        let mut child = command(dir.path(), &["--port", "0"]).spawn().unwrap();
-        send_tokens(&mut child);
-        let (port, _lines) = announced_port(&mut child);
+        let mut child = command(dir.path()).spawn().unwrap();
+        send_tokens(&mut child, EXTERNAL);
+        let port = announced_port(&mut child);
         let external = runtime.block_on(tools_for_a_turn(port, EXTERNAL, &seen));
         let host = runtime.block_on(tools_for_a_turn(port, HOST, &seen));
-        eprintln!(
-            "external turn tools: {external:?}\nhost turn tools: {} tools",
-            host.len()
-        );
-        drop(child.stdin.take());
-        let _ = exits_within(&mut child, Duration::from_secs(30));
+        stop_child(&mut child);
         // Exactly the allowlist the server offers (those it has registered),
         // nothing else: no shell, spawn, peer_*, send_file, task, MCP or
         // plugin tool.
-        let allowlist = [
-            "read_file",
-            "write_file",
-            "edit_file",
-            "diff_edit",
-            "apply_patch",
-            "glob",
-            "grep",
-            "list_dir",
-            "code_structure",
-            "check_workspace_contract",
-            "web_search",
-            "web_fetch",
-            "ask_user_question",
-            "recall",
-            "recall_memory",
-            "memory_search",
-            "memory_load",
-            "view_image",
-            "view_video",
-            "tool_search",
-        ];
+        let allowlist = "read_file write_file edit_file diff_edit apply_patch glob grep list_dir \
+            code_structure check_workspace_contract web_search web_fetch ask_user_question \
+            recall recall_memory memory_search memory_load view_image view_video tool_search";
         assert!(
             !external.is_empty(),
             "the external turn has its read/write tools"
         );
         let mut expected: Vec<&str> = allowlist
-            .into_iter()
+            .split_whitespace()
             .filter(|t| host.iter().any(|h| h == t))
             .collect();
         let mut got: Vec<&str> = external.iter().map(String::as_str).collect();
@@ -295,10 +295,10 @@ mod serve_host_managed {
         // #2862: the host's own turn runs the fixed compact dispatcher
         // surface; assert it keeps the core read/write tools.
         assert!(
-            host.iter().any(|t| t == "read_file")
-                && host.iter().any(|t| t == "write_file")
-                && host.iter().any(|t| t == "edit_file"),
-            "host turn must keep the core read/write surface: {host:?}"
+            ["read_file", "write_file", "edit_file"]
+                .iter()
+                .all(|w| host.iter().any(|h| h == w)),
+            "host: {host:?}"
         );
     }
 }
