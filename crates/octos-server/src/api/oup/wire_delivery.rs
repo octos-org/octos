@@ -486,11 +486,6 @@ pub(super) fn send_ledger_event_durable(
     ledger: &UiProtocolLedger,
     event: UiProtocolLedgerEvent,
 ) -> Result<(), SendError> {
-    let method = ledger_event_method(&event).to_string();
-    let delivery_metric = ui_protocol_delivery_metric(&event);
-    // `event` already carries its cursor (set by the ledger before storage)
-    // — pull a copy out before consuming the event into a frame.
-    let cursor = ledger_event_cursor(&event);
     // Codex #1336 round-2 BLOCKER 1: this helper is called from THREE
     // paths — (a) the live forwarder, which already filters via
     // `live_event_passes_capability_filter(features)` BEFORE invoking;
@@ -505,31 +500,14 @@ pub(super) fn send_ledger_event_durable(
     // second pass would drop events the forwarder approved. The
     // `send_notification_*` family is where γ-cutover direct sends
     // arrive and where the per-connection filter is applied.
-    let frame = match frame_from_ledger(event) {
-        Some(frame) => frame,
-        None => return Err(SendError::BackpressureDrop),
-    };
-    match ws.send_durable(frame, &method) {
-        Ok(()) => {
-            record_ui_protocol_delivery_metric(delivery_metric);
-            if let Some(cursor) = cursor {
-                ws.metrics().record_durable_cursor(&cursor);
-            }
-            Ok(())
-        }
-        Err(SendError::BackpressureDrop) => {
-            if let Some(cursor) = cursor.as_ref() {
-                emit_replay_lossy_opportunistic(ws, ledger, &cursor.stream);
-            }
-            Err(SendError::BackpressureDrop)
-        }
-        Err(other) => Err(other),
-    }
+    let (frame, method, delivery_metric, cursor) = ledger_event_frame(event)?;
+    let sent = ws.send_durable(frame, &method);
+    finish_ledger_event_send(ws, ledger, delivery_metric, cursor, sent)
 }
 
 /// Async twin of [`send_ledger_event_durable`] for the live-forwarder task
-/// (#2065): identical prep, metrics, and
-/// `replay_lossy` semantics — keep the two in lockstep — but the enqueue
+/// (#2065): shares the prep and the metrics / `replay_lossy` accounting
+/// (`ledger_event_frame`, `finish_ledger_event_send`), but the enqueue
 /// goes through [`WsConnection::send_durable_offloaded`], whose stdio lane
 /// parks THIS task cooperatively (non-blocking probe + async sleep) instead
 /// of a blocking `SyncSender::send` — never an executor-worker stall, and
@@ -540,14 +518,43 @@ pub(super) async fn send_ledger_event_durable_offloaded(
     ledger: &UiProtocolLedger,
     event: UiProtocolLedgerEvent,
 ) -> Result<(), SendError> {
+    let (frame, method, delivery_metric, cursor) = ledger_event_frame(event)?;
+    let sent = ws.send_durable_offloaded(frame, &method).await;
+    finish_ledger_event_send(ws, ledger, delivery_metric, cursor, sent)
+}
+
+/// Shared prep for the two ledger senders: the wire frame plus the method,
+/// delivery metric and cursor read before the event is consumed.
+fn ledger_event_frame(
+    event: UiProtocolLedgerEvent,
+) -> Result<
+    (
+        WsMessage,
+        String,
+        Option<UiProtocolDeliveryMetric>,
+        Option<UiCursor>,
+    ),
+    SendError,
+> {
     let method = ledger_event_method(&event).to_string();
     let delivery_metric = ui_protocol_delivery_metric(&event);
+    // `event` already carries its cursor (set by the ledger before storage)
+    // — pull a copy out before consuming the event into a frame.
     let cursor = ledger_event_cursor(&event);
-    let frame = match frame_from_ledger(event) {
-        Some(frame) => frame,
-        None => return Err(SendError::BackpressureDrop),
-    };
-    match ws.send_durable_offloaded(frame, &method).await {
+    let frame = frame_from_ledger(event).ok_or(SendError::BackpressureDrop)?;
+    Ok((frame, method, delivery_metric, cursor))
+}
+
+/// Shared accounting after a ledger send: metric + durable cursor on success,
+/// `replay_lossy` for the cursor's stream on a backpressure drop.
+fn finish_ledger_event_send(
+    ws: &dyn TurnConnection,
+    ledger: &UiProtocolLedger,
+    delivery_metric: Option<UiProtocolDeliveryMetric>,
+    cursor: Option<UiCursor>,
+    sent: Result<(), SendError>,
+) -> Result<(), SendError> {
+    match sent {
         Ok(()) => {
             record_ui_protocol_delivery_metric(delivery_metric);
             if let Some(cursor) = cursor {
