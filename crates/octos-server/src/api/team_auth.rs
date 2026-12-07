@@ -18,6 +18,11 @@ use super::router::AuthIdentity;
 use crate::user_store::{User, UserRole};
 
 pub const TEAM_FEATURE: &str = "team.workspaces.v1";
+/// Conditional management writes: seat/set + member/remove accept the roster
+/// revisions the client read and return `team_revision_conflict` on a race;
+/// roster invitations carry `state` (pending/expired/revoked) and
+/// `team/invitation/resend` re-issues a selected invitation.
+pub const TEAM_CONDITIONAL_WRITES: &str = "team.conditional-writes.v1";
 pub const TEAM_GRANT_REVOKED: &str = "team/grant/revoked";
 pub const TEAM_METHODS: &[&str] = &[
     "team/owner/set",
@@ -27,6 +32,7 @@ pub const TEAM_METHODS: &[&str] = &[
     "team/invitation/preview",
     "team/invitation/accept",
     "team/invitation/revoke",
+    "team/invitation/resend",
     "team/roster/get",
     "team/member/seat/set",
     "team/member/remove",
@@ -136,14 +142,10 @@ pub fn available(
 }
 
 pub fn advertise(capabilities: &mut UiProtocolCapabilities) {
-    if !capabilities
-        .supported_features
-        .iter()
-        .any(|f| f == TEAM_FEATURE)
-    {
-        capabilities
-            .supported_features
-            .push(TEAM_FEATURE.to_owned());
+    for feature in [TEAM_FEATURE, TEAM_CONDITIONAL_WRITES] {
+        if !capabilities.supported_features.iter().any(|f| f == feature) {
+            capabilities.supported_features.push(feature.to_owned());
+        }
     }
     for method in TEAM_METHODS
         .iter()
@@ -344,6 +346,7 @@ pub fn team_err_to_rpc(err: TeamAuthError) -> RpcError {
         TeamAuthError::Expired => Some("team_invitation_expired"),
         TeamAuthError::Revoked => Some("team_invitation_revoked"),
         TeamAuthError::AlreadyAccepted => Some("team_invitation_already_accepted"),
+        TeamAuthError::Conflict(_) => Some("team_revision_conflict"),
         TeamAuthError::NotFound(_) => Some("not_found"),
         _ => None,
     };
@@ -383,6 +386,12 @@ struct TeamRpcParams {
     invitation_id: Option<String>,
     #[serde(default)]
     membership_id: Option<String>,
+    /// Roster revisions the client last read; conditional writes conflict
+    /// (`team_revision_conflict`) when the server state moved on.
+    #[serde(default)]
+    member_revision: Option<i64>,
+    #[serde(default)]
+    grant_revision: Option<i64>,
 }
 
 fn req_field<T>(opt: Option<T>, name: &str) -> Result<T, RpcError> {
@@ -513,6 +522,21 @@ pub async fn rpc(
                 .map_err(team_err_to_rpc)?;
             Ok(json!({ "invitation_id": inv_id, "state": "revoked" }))
         }
+        "team/invitation/resend" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let inv = team
+                .store
+                .resend_invitation(
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &req_field(p.invitation_id, "invitation_id")?,
+                    p.expires_in_secs,
+                )
+                .map_err(team_err_to_rpc)?;
+            to_json(inv)
+        }
         "team/roster/get" => {
             let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
             to_json(
@@ -526,6 +550,15 @@ pub async fn rpc(
         }
         "team/member/seat/set" => {
             let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let expected = match (p.member_revision, p.grant_revision) {
+                (Some(member), Some(grant)) => Some((member, grant)),
+                (None, None) => None,
+                _ => {
+                    return Err(RpcError::invalid_params(
+                        "member_revision and grant_revision must be sent together",
+                    ));
+                }
+            };
             let out = team
                 .store
                 .set_member_seat(
@@ -536,6 +569,7 @@ pub async fn rpc(
                     &req_field(p.membership_id, "membership_id")?,
                     &req_field(p.workspace_id, "workspace_id")?,
                     p.seat,
+                    expected,
                 )
                 .map_err(team_err_to_rpc)?;
             if out.revoked_or_downgraded {
@@ -569,6 +603,7 @@ pub async fn rpc(
                         created_ms: ms,
                     },
                     &req_field(p.membership_id, "membership_id")?,
+                    p.member_revision,
                 )
                 .map_err(team_err_to_rpc)?;
             team.notify_revocation(TeamRevocationEvent {
