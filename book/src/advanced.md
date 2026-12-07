@@ -514,6 +514,10 @@ What this means in practice:
 - **`octos mcp-serve`** wires no goal state at all. Goal tools are not registered and no goal notifications are emitted.
 - The **autonomous continuation loop** — the part that re-fires turns on its own until the goal's policy stops it — is `serve`-only. In the other modes a goal is a durable objective and budget, not a self-driving loop.
 
+#### Operator transitions
+
+`octos goal reopen` (admits `blocked`/`paused`/`budget_limited` → `active`) and `octos goal archive` (any status → `archived`, terminal and irreversible) drive `session/goal/operator_transition` over the local control socket of a running `octos serve`. The CLI's exit code reports the **commit** outcome: a pre-commit refusal (invalid transition, unknown goal) exits non-zero; a committed transition exits zero. After committing, serve reads back the live state, the supervisor store and the goal ledger; when that three-way reconciliation disagrees (for example the ledger file is missing), the command still exits zero and reports the committed status on stdout, plus a `warning: transition committed but three-way reconciliation failed: …` line on stderr — scripts can rely on the exit code for the commit and grep stderr for the degraded state.
+
 ### Loops
 
 A **loop** is a recurring agent run, in one of three modes: **fixed-interval** (fire every N seconds), **self-paced** (the model sets its own next cadence by emitting a `<<loop-next-in: …>>` hint; default 15 minutes when it doesn't), or **maintenance** (runs an upkeep prompt resolved fresh on each fire — a `loop.md` override file if one is found, otherwise a built-in default). A loop keeps firing until paused, deleted, the 10,000-fire cap — **or its 7-day expiry**: every loop is stamped with `expires_at_ms = now + 7 days` and the due-scan skips it once expired, even below the fire cap.
