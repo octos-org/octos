@@ -145,14 +145,8 @@ pub(super) async fn handle_memory_request(
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
-    let note = match validate_request(&params) {
-        Ok(note) => note,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
-    let (_, runtime) = match resolve_memory_profile_runtime(
+    let note = or_reply!(ws, id, validate_request(&params));
+    let (_, runtime) = or_reply!(ws, id, resolve_memory_profile_runtime(
         state,
         headers,
         &identity,
@@ -160,13 +154,7 @@ pub(super) async fn handle_memory_request(
         method,
     )
     .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+   );
     if let Err(error) = admit_request(&runtime.memory_store, &params, &note).await {
         let _ = send_rpc_error(ws, Some(id), error);
         return;
@@ -223,14 +211,8 @@ pub(super) async fn handle_memory_promote(
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
-    let limit = match validate_promotion(&params) {
-        Ok(limit) => limit,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
-    let (_, runtime) = match resolve_memory_profile_runtime(
+    let limit = or_reply!(ws, id, validate_promotion(&params));
+    let (_, runtime) = or_reply!(ws, id, resolve_memory_profile_runtime(
         state,
         headers,
         &identity,
@@ -238,13 +220,7 @@ pub(super) async fn handle_memory_promote(
         method,
     )
     .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+   );
     let promoted = match octos_agent::memory_index::nominate_for_promotion_from_sources(
         &runtime.memory_store,
         &runtime.recall,

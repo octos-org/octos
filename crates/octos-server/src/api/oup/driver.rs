@@ -556,19 +556,13 @@ pub(super) async fn dispatch_ui_command(
     let connection_is_external = ctx.connection_is_external();
     let external_connection_id = ctx.external_connection_id();
 
-    let opened = match ws.store_for_prompt_response(
+    let opened = or_reply!(ws, id, ws.store_for_prompt_response(
         state,
         connection_profile_id,
         ledger,
         contracts,
         &command,
-    ) {
-        Ok(store) => store,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    ));
     let ledger = opened.as_ref().map(|store| &store.ledger).unwrap_or(ledger);
     match command {
         UiCommand::ProfileLocalCreate(params) => {
@@ -1932,13 +1926,7 @@ pub(super) async fn ui_protocol_connection(
         {
             continue;
         }
-        let command = match route_rpc_command(request, features) {
-            Ok(command) => command,
-            Err(error) => {
-                let _ = send_rpc_error(&ws, Some(id), error);
-                continue;
-            }
-        };
+        let command = or_reply!(&ws, id, route_rpc_command(request, features), continue);
         if let Some(scope) = session_ingress_scope.as_ref() {
             if let Err(error) = validate_session_ingress_command_scope(&command, &scope.session_id)
             {
@@ -2297,13 +2285,7 @@ where
                 continue;
             }
 
-            let command = match route_rpc_command(request, features) {
-                Ok(command) => command,
-                Err(error) => {
-                    let _ = send_rpc_error(&ws, Some(id), error);
-                    continue;
-                }
-            };
+            let command = or_reply!(&ws, id, route_rpc_command(request, features), continue);
 
             dispatch_ui_command(
                 &mut OupConnectionDispatchCtx {

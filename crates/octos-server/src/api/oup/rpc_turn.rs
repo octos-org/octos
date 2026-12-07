@@ -24,13 +24,7 @@ pub(super) async fn handle_review_start(
         return;
     }
 
-    let params: RawReviewStartParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let params: RawReviewStartParams = or_reply!(ws, id, parse_raw_params(request));
     // UPCR-2026-031: a client-chosen review turn id is being admitted from
     // here until the registry insert below.
     let _admission = params
@@ -303,13 +297,7 @@ pub(super) async fn handle_voice_admit(
     id: String,
     request: &RpcRequest<Value>,
 ) {
-    let params: RawVoiceAdmitParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let params: RawVoiceAdmitParams = or_reply!(ws, id, parse_raw_params(request));
     if params.request_id.trim().is_empty() {
         let _ = send_rpc_error(
             ws,
@@ -492,13 +480,7 @@ pub(super) async fn handle_voice_commit_admission(
     id: String,
     request: &RpcRequest<Value>,
 ) {
-    let mut params: RawVoiceCommitAdmissionParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let mut params: RawVoiceCommitAdmissionParams = or_reply!(ws, id, parse_raw_params(request));
     let session_id =
         voice_session_with_topic(&params.turn.session_id, params.turn.topic.as_deref());
     if let Err(error) = validate_session_scope(
@@ -813,13 +795,7 @@ pub(super) async fn handle_turn_steer(
     id: String,
     request: &RpcRequest<Value>,
 ) {
-    let params: RawTurnSteerParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let params: RawTurnSteerParams = or_reply!(ws, id, parse_raw_params(request));
     if params.require_active && params.expected_turn_id.is_none() {
         let _ = send_rpc_error(
             ws,
@@ -3002,13 +2978,7 @@ pub(super) async fn handle_user_question_respond(
         return;
     }
 
-    let outcome = match contracts.user_questions.respond_with_context(&params) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let outcome = or_reply!(ws, id, contracts.user_questions.respond_with_context(&params));
 
     let result = match serde_json::to_value(&outcome.result) {
         Ok(value) => value,
@@ -3419,13 +3389,7 @@ pub(super) async fn handle_task_cancel(
         }
     }
 
-    let store = match task_query_store_or_error(state) {
-        Ok(store) => store,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let store = or_reply!(ws, id, task_query_store_or_error(state));
     match ensure_task_in_session(state, session_id, &task_id).and_then(|()| {
         store
             .cancel_task(&task_id.to_string())
@@ -3722,13 +3686,7 @@ pub(super) async fn handle_task_restart_from_node(
         }
     }
 
-    let store = match task_query_store_or_error(state) {
-        Ok(store) => store,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let store = or_reply!(ws, id, task_query_store_or_error(state));
     let opts = octos_agent::RelaunchOpts {
         from_node: from_node.clone(),
     };
