@@ -286,7 +286,6 @@ async fn main() {
                 .clone(),
         );
         let mut config = Config::default();
-        config.enabled.push(case.engine.to_string());
         if case.engine == "brave" {
             config.keys.insert("brave".into(), "fixture-key".into());
         }

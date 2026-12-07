@@ -58,17 +58,17 @@ impl Provider {
         Some(match id.trim().to_ascii_lowercase().as_str() {
             "metasearch" => Provider::Metasearch,
             "gdelt" => Provider::Gdelt,
-            "google_news_rss" | "google_news" | "gnews" => Provider::GoogleNewsRss,
+            "google_news_rss" => Provider::GoogleNewsRss,
             "searxng" => Provider::Searxng,
             "serper" => Provider::Serper,
             "tavily" => Provider::Tavily,
             "exa" => Provider::Exa,
             "perplexity" => Provider::Perplexity,
             "brave" => Provider::Brave,
-            "you" | "you.com" => Provider::You,
+            "you" => Provider::You,
             "keenable" => Provider::Keenable,
-            "duckduckgo" | "ddg" => Provider::DuckDuckGo,
-            "bing_cdp" | "bing" => Provider::BingBrowser,
+            "duckduckgo" => Provider::DuckDuckGo,
+            "bing_cdp" => Provider::BingBrowser,
             _ => return None,
         })
     }
@@ -110,9 +110,9 @@ impl Category {
             None => Ok(Category::Auto),
             Some(s) if s.is_empty() || s == "auto" => Ok(Category::Auto),
             Some(s) if s == "news" => Ok(Category::News),
-            Some(s) if s == "general" || s == "web" => Ok(Category::General),
-            Some(s) if s == "science" || s == "papers" => Ok(Category::Science),
-            Some(s) if s == "it" || s == "code" || s == "tech" => Ok(Category::It),
+            Some(s) if s == "general" => Ok(Category::General),
+            Some(s) if s == "science" => Ok(Category::Science),
+            Some(s) if s == "it" => Ok(Category::It),
             Some(s) if s == "social" => Ok(Category::Social),
             Some(s) => Err(format!(
                 "invalid category {s:?} (use auto, news, general, science, it or social)"

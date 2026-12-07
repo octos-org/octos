@@ -8,7 +8,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use tokio::time::Instant;
 
 /// A request an engine described, after the host validated it.
@@ -83,18 +82,6 @@ pub trait Fetch: Send + Sync {
         let _ = url;
         Box::pin(async { false })
     }
-}
-
-/// Parse `Retry-After`: delta-seconds or an HTTP-date. Capped at one hour.
-pub fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<Duration> {
-    let v = value.trim();
-    let cap = Duration::from_secs(3600);
-    if let Ok(secs) = v.parse::<u64>() {
-        return Some(Duration::from_secs(secs).min(cap));
-    }
-    let when = DateTime::parse_from_rfc2822(v).ok()?.with_timezone(&Utc);
-    let delta = (when - now).to_std().unwrap_or(Duration::ZERO);
-    Some(delta.min(cap))
 }
 
 /// Per-host spacing plus host-wide blocks from `Retry-After` / provider

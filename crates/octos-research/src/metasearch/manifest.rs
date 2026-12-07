@@ -78,9 +78,6 @@ pub struct EngineManifest {
     /// Host-configurable settings passed to the script as `opts.settings`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Setting>,
-    /// Off unless the host enables it.
-    #[serde(default)]
-    pub disabled_by_default: bool,
     /// Reads a search engine's own results page (general web search). Runs
     /// only while results-page search is on (on by default; see
     /// [`crate::SERP_SCRAPE_ENV`]).

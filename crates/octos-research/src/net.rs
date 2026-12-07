@@ -327,8 +327,13 @@ pub async fn safe_get(url: &str, timeout: Duration) -> Result<reqwest::Response,
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// Parse a `Retry-After` value (delta-seconds or HTTP-date) relative to
-/// `now`, capped at [`MAX_RETRY_AFTER`]. `None` if absent/unparseable.
-pub fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+/// `now`, capped at `cap`. `None` if absent/unparseable.
+#[cfg(any(feature = "extract", feature = "metasearch"))]
+pub(crate) fn parse_retry_after(
+    value: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    cap: Duration,
+) -> Option<Duration> {
     let v = value.trim();
     let d = if let Ok(secs) = v.parse::<u64>() {
         Duration::from_secs(secs)
@@ -338,7 +343,7 @@ pub fn parse_retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Opt
             .with_timezone(&chrono::Utc);
         (at - now).to_std().unwrap_or_default()
     };
-    Some(d.min(MAX_RETRY_AFTER))
+    Some(d.min(cap))
 }
 
 /// Read a response body up to `cap` bytes (lossy UTF-8).

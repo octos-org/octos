@@ -504,8 +504,8 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Strip HTML tags and decode the few entities feeds commonly double-escape.
-pub fn strip_tags(html: &str) -> String {
+/// Strip HTML tags and decode character entities.
+fn strip_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
     for ch in html.chars() {
@@ -519,12 +519,7 @@ pub fn strip_tags(html: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
+    decode_entities(&out)
 }
 
 /// Plain text of an HTML fragment: tags removed, named and numeric
