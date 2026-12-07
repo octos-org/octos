@@ -1,3 +1,5 @@
+//! UI Protocol v1 WebSocket transport.
+
 /// `let v = or_reply!(ws, id, result);` unwraps `Ok`, or sends the `Err` as the
 /// RPC error reply for `id` and returns (or runs the given exit, e.g. `continue`).
 macro_rules! or_reply {
@@ -14,8 +16,6 @@ macro_rules! or_reply {
         }
     };
 }
-
-//! UI Protocol v1 WebSocket transport.
 
 use octos_ui_protocol::ui_protocol::user_question_cancelled_reasons;
 
