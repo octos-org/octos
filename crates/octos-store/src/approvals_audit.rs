@@ -252,32 +252,32 @@ fn serialize_record(
     // (command body, diff text). Only identifiers + decision metadata.
     #[derive(Serialize)]
     struct AuditRecord<'a> {
+        schema_version: u32,
+        session_id: &'a octos_core::SessionKey,
         approval_id: &'a uuid::Uuid,
-        auto_resolved: bool,
-        client_note: Option<&'a str>,
+        turn_id: &'a uuid::Uuid,
+        tool_name: Option<&'a str>,
+        decision: &'a ApprovalDecision,
+        scope: Option<&'a str>,
         decided_at: &'a DateTime<Utc>,
         decided_by: &'a str,
-        decision: &'a ApprovalDecision,
+        auto_resolved: bool,
         policy_id: Option<&'a str>,
-        schema_version: u32,
-        scope: Option<&'a str>,
-        session_id: &'a octos_core::SessionKey,
-        tool_name: Option<&'a str>,
-        turn_id: &'a uuid::Uuid,
+        client_note: Option<&'a str>,
     }
     let record = AuditRecord {
+        schema_version: AUDIT_RECORD_SCHEMA_VERSION,
+        session_id: &event.session_id,
         approval_id: &event.approval_id.0,
-        auto_resolved: event.auto_resolved,
-        client_note: event.client_note.as_deref(),
+        turn_id: &event.turn_id.0,
+        tool_name,
+        decision: &event.decision,
+        scope: event.scope.as_deref(),
         decided_at: &event.decided_at,
         decided_by: &event.decided_by,
-        decision: &event.decision,
+        auto_resolved: event.auto_resolved,
         policy_id: event.policy_id.as_deref(),
-        schema_version: AUDIT_RECORD_SCHEMA_VERSION,
-        scope: event.scope.as_deref(),
-        session_id: &event.session_id,
-        tool_name,
-        turn_id: &event.turn_id.0,
+        client_note: event.client_note.as_deref(),
     };
     let mut buf = Vec::with_capacity(256);
     serde_json::to_writer(&mut buf, &record).map_err(|err| {
