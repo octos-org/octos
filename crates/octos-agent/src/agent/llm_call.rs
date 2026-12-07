@@ -8,7 +8,7 @@ use octos_core::TokenUsage;
 use octos_llm::{ChatConfig, ChatResponse, LlmCallPolicy, StopReason, ToolSpec};
 use tracing::{debug, info, warn};
 
-use super::prompt_cache::{build_prompt_cache_context, fingerprint_prompt};
+use super::prompt_cache::build_prompt_cache_context;
 use super::turn_state::{LoopRetryReason, LoopTurnState};
 use super::{Agent, TokenTracker};
 use crate::hooks::{HookEvent, HookPayload, HookResult};
@@ -123,7 +123,6 @@ impl Agent {
             }
         }
 
-        let prompt_fingerprint = fingerprint_prompt(messages, tools_spec);
         let mut provider_config = config.clone();
         let prompt_cache_epoch_id = self
             .prompt_context_manager
@@ -134,8 +133,8 @@ impl Agent {
         // `provider_name()`/`model_id()` re-run selection per call, and cache
         // affinity must not flap with it.
         provider_config.prompt_cache_context = Some(build_prompt_cache_context(
-            &prompt_fingerprint,
             messages,
+            tools_spec,
             self.parent_session_key(),
             prompt_cache_epoch_id.as_deref(),
             self.llm.supports_semantic_checkpoint_hints(),
