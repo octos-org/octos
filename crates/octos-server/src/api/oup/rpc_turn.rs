@@ -1180,15 +1180,13 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
 
     // M15-F5 (#44), Codex P2: a scheduled loop fire (self-paced / fixed /
     // maintenance) or goal continuation reaches the runtime here, NOT through
-    // the manual `loop/fire_now` RPC. Emit the `loop/fired` /
-    // goal-continuation evidence + server→client notification so the soak
-    // verifier sees the scheduled fire on the wire and in the ledger.
-    for notification in scheduled_continuation_notifications(
+    // the manual `loop/fire_now` RPC. Emit the `loop/fired` notification so
+    // the scheduled fire is on the wire and in the ledger.
+    if let Some(notification) = scheduled_loop_fired_notification(
         &session_id,
         &profile_id,
         &continuation.reason,
         continuation.loop_id.as_ref().map(|id| id.as_str()),
-        continuation.goal_id.as_ref().map(|id| id.as_str()),
     ) {
         let _ = send_notification_durable(ws, ledger, notification);
     }
