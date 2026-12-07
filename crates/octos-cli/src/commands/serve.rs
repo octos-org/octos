@@ -341,14 +341,14 @@ pub struct ServeCommand {
 
     /// Run as the loopback server of an embedding host (an app shell), which
     /// owns this process: the host writes the host token and an optional
-    /// external-client token (an allowlist of UI Protocol methods only) as
-    /// the first two lines of stdin, never the environment; requests must
-    /// name the loopback
-    /// listener in `Host`, only configured browser origins are trusted,
-    /// pairing is off until the host enables it, profiles run in this
+    /// external-client token (an explicit empty second line disables external
+    /// access; allowlisted UI Protocol methods only) as the first two lines
+    /// of stdin within 60s, never the environment; requests must name the
+    /// loopback listener in `Host`, only configured browser origins are
+    /// trusted, pairing is off until the host enables it, profiles run in this
     /// process, and the server stops when stdin reaches EOF. Requires
     /// `--host 127.0.0.1` and a Local deployment. See
-    /// `docs/HOST_MANAGED_SERVE.md`.
+    /// https://github.com/octos-org/octos/blob/main/docs/HOST_MANAGED_SERVE.md
     #[arg(long, conflicts_with_all = ["stdio", "solo", "auth_token", "danger_full_access", "web_url"])]
     #[serde(default)]
     pub host_managed: bool,
@@ -1184,7 +1184,7 @@ impl ServeCommand {
             }
             let (host_token, external_token) = crate::api::host_managed::read_tokens_from_stdin(
                 std::io::stdin(),
-                std::time::Duration::from_secs(60),
+                crate::api::host_managed::STDIN_HANDSHAKE_TIMEOUT,
             )?;
             Some(host_managed_preflight(
                 &self.host,
