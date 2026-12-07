@@ -4,8 +4,9 @@
 embedding host, such as an app shell on a phone or desktop. The host starts
 the process, owns its lifecycle, and decides whether an external client (a web
 client or a terminal UI the person runs) may attach to the same agent runtime.
-It is the serve counterpart of [`octos acp --host-managed`](HOST_MANAGED_ACP.md):
-opt-in, fail-closed, and without effect on ordinary `octos serve`.
+It is opt-in, fail-closed, and without effect on ordinary `octos serve`.
+(Its former `octos acp --host-managed` counterpart was removed with the ACP
+agent in #3564.)
 
 The protocol-visible parts are specified in
 [UPCR-2026-036](OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_036_HOST_MANAGED_SERVE.md).
@@ -169,7 +170,11 @@ In order of preference:
    handshake in which the server selects none of the offered protocols.
 3. `?token=<token>`, kept for compatibility. It is never logged (request
    spans record route templates), but URLs can end up in browser history, so
-   prefer 2.
+   prefer 2. A host can disable this compatibility path entirely by starting
+   the serve with `--disable-query-token`: then `token=` and `_token=` URL
+   auth is refused on every route (401) and only `Authorization` and the
+   bearer subprotocol authenticate. Plain `octos serve` and host-managed
+   serves without the flag keep accepting query tokens.
 
 The subprotocol path works on every `octos serve`, not only host-managed.
 

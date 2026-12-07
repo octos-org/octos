@@ -64,21 +64,13 @@ pub fn has_turn_billing() -> bool {
 }
 
 impl OpenAIProvider {
-    /// Make a provider for a single attributed billing scope. Sharing the base provider's
-    /// credentials and configuration does not change accounting for its other callers.
-    pub fn for_billing_scope(&self, accounting: Arc<dyn OpenAiBilling>) -> Self {
-        let mut provider = self.clone();
-        provider.billing = Some(Billing::new(accounting, self.connect_timeout_secs));
-        provider
-    }
-
     pub(super) async fn send_chat(
         &self,
         builder: reqwest::RequestBuilder,
         streaming: bool,
     ) -> Result<(reqwest::Response, Option<Attempt>)> {
         let scoped = has_turn_billing().then(|| TURN_BILLING.with(Clone::clone));
-        if let Some(billing) = scoped.as_ref().or(self.billing.as_ref()) {
+        if let Some(billing) = scoped.as_ref() {
             let (response, attempt) = billing.send(builder).await?;
             return Ok((response, Some(attempt)));
         }
@@ -150,11 +142,6 @@ impl Billing {
             ))
             .build()
             .expect("failed to build model billing HTTP client")
-    }
-
-    pub(super) fn set_connect_timeout(&mut self, seconds: u64) {
-        self.connect_timeout_secs = seconds;
-        self.client = Arc::default();
     }
 
     pub(super) async fn send(&self, builder: RequestBuilder) -> Result<(Response, Attempt)> {

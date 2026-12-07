@@ -62,23 +62,17 @@ impl Tool for ViewLogsTool {
         let resp = match self.ctx.http.get(&url).send().await {
             Ok(r) => r,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("Failed to connect to log stream: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Failed to connect to log stream: {e}"
+                )));
             }
         };
 
         if !resp.status().is_success() {
-            return Ok(ToolResult {
-                output: format!(
-                    "Gateway '{}' is not running or logs unavailable.",
-                    input.profile_id
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Gateway '{}' is not running or logs unavailable.",
+                input.profile_id
+            )));
         }
 
         // Read SSE events for up to 3 seconds
@@ -120,25 +114,17 @@ impl Tool for ViewLogsTool {
         }
 
         if lines_collected.is_empty() {
-            Ok(ToolResult {
-                output: format!(
-                    "No log output from '{}' in the last 3 seconds.",
-                    input.profile_id
-                ),
-                success: true,
-                ..Default::default()
-            })
+            Ok(ToolResult::ok(format!(
+                "No log output from '{}' in the last 3 seconds.",
+                input.profile_id
+            )))
         } else {
-            Ok(ToolResult {
-                output: format!(
-                    "{} log lines from '{}':\n{}",
-                    lines_collected.len(),
-                    input.profile_id,
-                    lines_collected.join("\n")
-                ),
-                success: true,
-                ..Default::default()
-            })
+            Ok(ToolResult::ok(format!(
+                "{} log lines from '{}':\n{}",
+                lines_collected.len(),
+                input.profile_id,
+                lines_collected.join("\n")
+            )))
         }
     }
 }
@@ -210,17 +196,11 @@ impl Tool for SystemHealthTool {
                     }
                 }
 
-                Ok(ToolResult {
-                    output: out,
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(out))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to get system health: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to get system health: {e}"
+            ))),
         }
     }
 }
@@ -274,11 +254,9 @@ impl Tool for ProviderMetricsTool {
                 return Err(eyre::eyre!(detail));
             }
         };
-        Ok(ToolResult {
-            output: serde_json::to_string_pretty(&metrics).unwrap_or_else(|_| "{}".into()),
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(
+            serde_json::to_string_pretty(&metrics).unwrap_or_else(|_| "{}".into()),
+        ))
     }
 }
 
@@ -335,41 +313,25 @@ impl Tool for ManageWatchdogTool {
                             .get("message")
                             .and_then(|v| v.as_str())
                             .unwrap_or("Done");
-                        return Ok(ToolResult {
-                            output: msg.to_string(),
-                            success: true,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::ok(msg.to_string()));
                     }
                     Err(e) => {
-                        return Ok(ToolResult {
-                            output: format!("Failed: {e}"),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(format!("Failed: {e}")));
                     }
                 }
             }
             other => {
-                return Ok(ToolResult {
-                    output: format!("Unknown action '{other}'. Use: status, enable, disable."),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Unknown action '{other}'. Use: status, enable, disable."
+                )));
             }
         };
 
         match self.ctx.get(path).await {
-            Ok(status) => Ok(ToolResult {
-                output: serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".into()),
-                success: true,
-                ..Default::default()
-            }),
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Ok(status) => Ok(ToolResult::ok(
+                serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".into()),
+            )),
+            Err(e) => Ok(ToolResult::fail(format!("Failed: {e}"))),
         }
     }
 }
@@ -493,17 +455,11 @@ impl Tool for SystemMetricsTool {
                     out.push_str(&format!("  Uptime: {}\n", format_duration(uptime)));
                 }
 
-                Ok(ToolResult {
-                    output: out,
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(out))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to get system metrics: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "Failed to get system metrics: {e}"
+            ))),
         }
     }
 }
@@ -610,17 +566,9 @@ impl Tool for ViewSessionsTool {
                         }
                     }
 
-                    Ok(ToolResult {
-                        output: out,
-                        success: true,
-                        ..Default::default()
-                    })
+                    Ok(ToolResult::ok(out))
                 }
-                Err(e) => Ok(ToolResult {
-                    output: format!("Failed to read session: {e}"),
-                    success: false,
-                    ..Default::default()
-                }),
+                Err(e) => Ok(ToolResult::fail(format!("Failed to read session: {e}"))),
             }
         } else {
             // List all sessions
@@ -653,17 +601,9 @@ impl Tool for ViewSessionsTool {
                         }
                     }
 
-                    Ok(ToolResult {
-                        output: out,
-                        success: true,
-                        ..Default::default()
-                    })
+                    Ok(ToolResult::ok(out))
                 }
-                Err(e) => Ok(ToolResult {
-                    output: format!("Failed to list sessions: {e}"),
-                    success: false,
-                    ..Default::default()
-                }),
+                Err(e) => Ok(ToolResult::fail(format!("Failed to list sessions: {e}"))),
             }
         }
     }
@@ -710,11 +650,10 @@ impl Tool for CronStatusTool {
             Ok(data) => {
                 let count = data.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                 if count == 0 {
-                    return Ok(ToolResult {
-                        output: format!("No cron jobs configured for '{}'.", input.profile_id),
-                        success: true,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::ok(format!(
+                        "No cron jobs configured for '{}'.",
+                        input.profile_id
+                    )));
                 }
 
                 let mut out = format!("{} cron jobs for '{}':\n\n", count, input.profile_id);
@@ -742,17 +681,9 @@ impl Tool for CronStatusTool {
                     }
                 }
 
-                Ok(ToolResult {
-                    output: out,
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(out))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to get cron status: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!("Failed to get cron status: {e}"))),
         }
     }
 }
@@ -918,17 +849,9 @@ impl Tool for CheckConfigTool {
                     if has_cron { "yes" } else { "none" }
                 ));
 
-                Ok(ToolResult {
-                    output: out,
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(out))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to check config: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!("Failed to check config: {e}"))),
         }
     }
 }

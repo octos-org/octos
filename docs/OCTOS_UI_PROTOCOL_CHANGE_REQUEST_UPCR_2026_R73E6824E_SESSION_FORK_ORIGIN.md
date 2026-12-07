@@ -1,6 +1,6 @@
 # UPCR-2026-R73E6824E — Expose durable session fork provenance
 
-Status: proposed
+Status: accepted
 
 ## Decision record
 
@@ -30,6 +30,11 @@ Add an optional `fork_origin` object to a row in an authorized, workspace- and p
 Record fork-specific origin atomically with successful child creation and preserve it through later turns, rewind, rename, store migration and restart. The [fork operation](../crates/octos-bus/src/session.rs) copies the last requested messages. For a nonempty partial copy, the ordinal refers to the end of that suffix in the original parent history. For example, copying the last two messages of a six-user-turn parent can yield `copied_messages: 2` and `after_turn: 6`. Do not count just the turns visible in the child. An empty copy alone does not prove an ordinal of zero. A fork can itself be a parent. Never infer or backfill a fork from a generic parent key used for agents, a title, a session ID pattern, matching text, or the current message count. Without fork-specific evidence omit the object. A deleted or inaccessible parent must not be exposed, including when the same textual ID later belongs to another session.
 
 The addition is read-only. Field presence on an attested row is sufficient for discovery. Older clients can ignore the field. An absent field conveys no fork provenance. Existing authorization, opening, copying, rollback and deletion semantics apply.
+
+For backwards compatibility a workspace list that evaluated provenance sets
+`fork_origins_complete: true` on the result. This lets a client distinguish
+the removal of the last visible parent from an older server that cannot report
+origins. An explicit origin on a scoped row is sufficient to consume that row.
 
 ## Verification
 

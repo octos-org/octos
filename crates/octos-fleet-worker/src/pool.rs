@@ -32,7 +32,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use eyre::{Result, eyre};
@@ -104,9 +104,9 @@ pub struct Dispatched {
 }
 
 /// Per-(fleet, task) preflight locks — a task's lock serializes concurrent
-/// dispatches of it. Aliased to keep the pool field under clippy's
-/// `type_complexity` threshold.
-type PreflightLocks = Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>;
+/// dispatches of it. Weak-referenced so completed tasks are pruned instead of
+/// accumulating unboundedly over daemon lifetime.
+type PreflightLocks = Arc<Mutex<HashMap<(String, String), Weak<Mutex<()>>>>>;
 
 /// A bounded pool of closed task-workers over one [`FleetKernelStore`].
 pub struct FleetWorkerPool {
@@ -116,15 +116,14 @@ pub struct FleetWorkerPool {
     global_sem: Arc<Semaphore>,
     /// Per-fleet permit semaphores, shared into each spawned run so the
     /// (awaiting) lookup happens INSIDE the guarded future, not before it
-    /// (P1-4a). `Arc` so the spawned `'static` future can hold it.
-    per_fleet: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    /// (P1-4a). Weak-referenced so completed fleets are reclaimed once their
+    /// last running attempt drops its `OwnedSemaphorePermit`.
+    per_fleet: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
     /// Per-(fleet, task) preflight locks. Held across [live-check → worktree
     /// prep → launch → spawn] so two concurrent dispatches of the SAME Ready
     /// task cannot both pass the non-atomic live check and race on the task's
     /// directories (one sweeping what the other just created); the loser sees
     /// the winner's live attempt and `launch_child` double-launch rejects it.
-    /// Like `per_fleet`,
-    /// entries are never pruned (bounded by the number of distinct tasks).
     preflight_locks: PreflightLocks,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -149,6 +148,20 @@ impl FleetWorkerPool {
         cfg: PoolConfig,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Self {
+        let global_sem = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
+        Self::with_shared_global_semaphore(store, factory, cfg, clock, global_sem)
+    }
+
+    /// Build a pool sharing a host-wide `global_sem` permit pool with sibling
+    /// per-profile pools so multi-profile deployments preserve the single
+    /// host-wide worker concurrency ceiling.
+    pub fn with_shared_global_semaphore(
+        store: Arc<FleetKernelStore>,
+        factory: Arc<AgentFactory>,
+        cfg: PoolConfig,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        global_sem: Arc<Semaphore>,
+    ) -> Self {
         // P2-1: a zero permit would launch the child then wait forever on a
         // permit that never frees. Clamp to ≥1 so the pool always makes
         // progress; a misconfigured `0` self-heals to serial execution.
@@ -159,7 +172,6 @@ impl FleetWorkerPool {
                 "fleet worker pool: zero concurrency clamped to 1 (would otherwise hang)",
             );
         }
-        let global_sem = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
         Self {
             store,
             factory,
@@ -171,14 +183,22 @@ impl FleetWorkerPool {
         }
     }
 
-    /// Get-or-create the per-(fleet, task) preflight lock.
+    /// Expose the underlying host-wide semaphore (e.g. for inspection/tests).
+    pub fn global_semaphore(&self) -> &Arc<Semaphore> {
+        &self.global_sem
+    }
+
+    /// Get-or-create the per-(fleet, task) preflight lock, pruning dead entries.
     async fn preflight_lock(&self, fleet_id: &str, task_id: &str) -> Arc<Mutex<()>> {
-        self.preflight_locks
-            .lock()
-            .await
-            .entry((fleet_id.to_string(), task_id.to_string()))
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        let mut guard = self.preflight_locks.lock().await;
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let key = (fleet_id.to_string(), task_id.to_string());
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        guard.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     /// Roll back a checkout prepared by THIS dispatch when the launch did NOT
@@ -188,7 +208,11 @@ impl FleetWorkerPool {
     async fn rollback_prepared_checkout(cleanup: Option<WorktreeCleanup>) {
         if let Some(wt) = cleanup {
             let _ = tokio::task::spawn_blocking(move || {
-                octos_core::remove_checkout_keep_branch(&wt.repo_root, &wt.work_root, &wt.checkout);
+                octos_runtime_support::remove_checkout_keep_branch(
+                    &wt.repo_root,
+                    &wt.work_root,
+                    &wt.checkout,
+                );
             })
             .await;
         }
@@ -209,19 +233,21 @@ impl FleetWorkerPool {
         self.cfg.projected_tokens
     }
 
-    /// Get-or-create a fleet's permit semaphore in `map` (clamped ≥1, P2-1).
-    /// A free fn over the shared `map` + concurrency so the spawned run can do
-    /// the lookup INSIDE its guarded future (P1-4a) without borrowing `self`.
+    /// Get-or-create a fleet's permit semaphore in `map` (clamped ≥1, P2-1),
+    /// pruning completed fleets whose last active attempt dropped its permit.
     async fn per_fleet_sem(
-        map: &Mutex<HashMap<String, Arc<Semaphore>>>,
+        map: &Mutex<HashMap<String, Weak<Semaphore>>>,
         fleet_id: &str,
         per_fleet_concurrency: usize,
     ) -> Arc<Semaphore> {
-        map.lock()
-            .await
-            .entry(fleet_id.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(per_fleet_concurrency.max(1))))
-            .clone()
+        let mut guard = map.lock().await;
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = guard.get(fleet_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let sem = Arc::new(Semaphore::new(per_fleet_concurrency.max(1)));
+        guard.insert(fleet_id.to_string(), Arc::downgrade(&sem));
+        sem
     }
 
     /// Launch a ready task and, on success, spawn its permit-bounded run.
@@ -308,7 +334,7 @@ impl FleetWorkerPool {
         let is_repo = match &repo_root {
             Some(root) => {
                 let root = root.clone();
-                tokio::task::spawn_blocking(move || octos_core::probe_git_repo(&root))
+                tokio::task::spawn_blocking(move || octos_runtime_support::probe_git_repo(&root))
                     .await
                     .map_err(|e| eyre!("preflight: repo probe join failed: {e}"))?
                     .map_err(|e| {
@@ -381,7 +407,7 @@ impl FleetWorkerPool {
                             && bound.branch == branch
                     })
                     .map(|bound| PathBuf::from(&bound.checkout))
-                    .filter(|dead| octos_core::is_work_checkout(&stem, dead));
+                    .filter(|dead| octos_runtime_support::is_work_checkout(&stem, dead));
                 // The worktree helpers shell out to git several times; run them
                 // on the blocking pool. A git failure returns Err with NO
                 // durable attempt (nothing launched yet).
@@ -392,10 +418,12 @@ impl FleetWorkerPool {
                     // This is decided before anything of the task is removed.
                     let recover_from = match recorded {
                         Some(dead) => {
-                            match octos_core::inspect_recorded_checkout(&root, &work_root, &dead)? {
-                                octos_core::RecordedCheckout::Recoverable => Some(dead),
-                                octos_core::RecordedCheckout::Gone => None,
-                                octos_core::RecordedCheckout::Unrecoverable(why) => {
+                            match octos_runtime_support::inspect_recorded_checkout(
+                                &root, &work_root, &dead,
+                            )? {
+                                octos_runtime_support::RecordedCheckout::Recoverable => Some(dead),
+                                octos_runtime_support::RecordedCheckout::Gone => None,
+                                octos_runtime_support::RecordedCheckout::Unrecoverable(why) => {
                                     return Err(eyre!(
                                         "the directory recorded as holding this task's work, {}, \
                                          cannot be recovered from: {why}. Nothing was removed. \
@@ -414,7 +442,7 @@ impl FleetWorkerPool {
                     // recover: an empty checkout a launch never ran in, a clean
                     // checkout a verification left behind, a retired directory
                     // something kept writing into.
-                    octos_core::sweep_task_checkouts(
+                    octos_runtime_support::sweep_task_checkouts(
                         &root,
                         &work_root,
                         &task_stem,
@@ -422,9 +450,10 @@ impl FleetWorkerPool {
                     );
                     // This attempt's own directory: one no attempt has used, so
                     // nothing an earlier attempt left running can write into it.
-                    let checkout = octos_core::new_work_checkout(&task_stem)?;
-                    let prepared =
-                        octos_core::prepare_fleet_worktree(&root, &work_root, &branch, &checkout)?;
+                    let checkout = octos_runtime_support::new_work_checkout(&task_stem)?;
+                    let prepared = octos_runtime_support::prepare_fleet_worktree(
+                        &root, &work_root, &branch, &checkout,
+                    )?;
                     Ok((prepared, recover_from))
                 })
                 .await
@@ -655,7 +684,7 @@ impl FleetWorkerPool {
                 ) {
                     if let Some(wt) = worktree {
                         let _ = tokio::task::spawn_blocking(move || {
-                            octos_core::sweep_task_checkouts(
+                            octos_runtime_support::sweep_task_checkouts(
                                 &wt.repo_root,
                                 &wt.work_root,
                                 &wt.stem,

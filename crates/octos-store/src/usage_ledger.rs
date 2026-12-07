@@ -11,14 +11,15 @@
 
 pub mod spend;
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use eyre::{Result, WrapErr};
 use redb::{Database, ReadableTable, TableDefinition, TableHandle};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -38,6 +39,29 @@ const QOS_PROFILE_INDEX_TABLE: TableDefinition<'static, &str, &str> =
     TableDefinition::new("qos_profile_index");
 const QOS_SESSION_INDEX_TABLE: TableDefinition<'static, &str, &str> =
     TableDefinition::new("qos_session_index");
+
+type TableDef = TableDefinition<'static, &'static str, &'static str>;
+
+const USAGE_TABLES: (TableDef, TableDef, TableDef, &str) = (
+    USAGE_EVENTS_TABLE,
+    USAGE_PROFILE_INDEX_TABLE,
+    USAGE_SESSION_INDEX_TABLE,
+    "failed to serialize usage event",
+);
+const QOS_TABLES: (TableDef, TableDef, TableDef, &str) = (
+    QOS_EVENTS_TABLE,
+    QOS_PROFILE_INDEX_TABLE,
+    QOS_SESSION_INDEX_TABLE,
+    "failed to serialize QoS event",
+);
+const ALL_TABLES: [TableDef; 6] = [
+    USAGE_EVENTS_TABLE,
+    USAGE_PROFILE_INDEX_TABLE,
+    USAGE_SESSION_INDEX_TABLE,
+    QOS_EVENTS_TABLE,
+    QOS_PROFILE_INDEX_TABLE,
+    QOS_SESSION_INDEX_TABLE,
+];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -234,25 +258,30 @@ pub struct QosTotals {
 }
 
 impl QosTotals {
-    fn from_events(events: &[&QosAttemptEvent]) -> Self {
-        let mut totals = Self {
-            attempts: events.len() as u64,
-            successes: events.iter().filter(|event| event.success).count() as u64,
-            failures: events.iter().filter(|event| !event.success).count() as u64,
-            total_latency_ms: events
-                .iter()
-                .map(|event| event.latency_us as f64 / 1000.0)
-                .sum(),
-            ..Self::default()
-        };
-        if !events.is_empty() {
-            totals.avg_latency_ms = totals.total_latency_ms / totals.attempts as f64;
-            let mut latencies: Vec<u64> = events.iter().map(|event| event.latency_us).collect();
-            latencies.sort_unstable();
-            let index = ((latencies.len() as f64) * 0.95).ceil() as usize;
-            totals.p95_latency_ms = latencies[index.min(latencies.len()) - 1] as f64 / 1000.0;
+    fn from_events<T: Borrow<QosAttemptEvent>>(events: &[T]) -> Self {
+        if events.is_empty() {
+            return Self::default();
         }
-        totals
+        let mut successes = 0u64;
+        let mut total_latency_ms = 0.0f64;
+        let mut latencies = Vec::with_capacity(events.len());
+        for item in events {
+            let event = item.borrow();
+            successes += u64::from(event.success);
+            total_latency_ms += event.latency_us as f64 / 1000.0;
+            latencies.push(event.latency_us);
+        }
+        let attempts = events.len() as u64;
+        let p95_idx = (((latencies.len() as f64) * 0.95).ceil() as usize).min(latencies.len()) - 1;
+        let p95_us = *latencies.select_nth_unstable(p95_idx).1;
+        Self {
+            attempts,
+            successes,
+            failures: attempts - successes,
+            total_latency_ms,
+            avg_latency_ms: total_latency_ms / attempts as f64,
+            p95_latency_ms: p95_us as f64 / 1000.0,
+        }
     }
 }
 
@@ -272,52 +301,54 @@ pub struct QosAnalytics {
     pub by_model: Vec<QosRollup>,
 }
 
+fn format_day_key(date: NaiveDate) -> String {
+    format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day())
+}
+
+fn format_month_key((year, month): (i32, u32)) -> String {
+    format!("{year:04}-{month:02}")
+}
+
 impl QosAnalytics {
     pub fn from_events(events: &[QosAttemptEvent]) -> Self {
-        let refs: Vec<&QosAttemptEvent> = events.iter().collect();
-        let mut analytics = Self {
-            totals: QosTotals::from_events(&refs),
-            ..Self::default()
-        };
-        let mut by_day = BTreeMap::<String, Vec<&QosAttemptEvent>>::new();
-        let mut by_month = BTreeMap::<String, Vec<&QosAttemptEvent>>::new();
-        let mut by_profile = BTreeMap::<String, Vec<&QosAttemptEvent>>::new();
-        let mut by_provider = BTreeMap::<String, Vec<&QosAttemptEvent>>::new();
-        let mut by_model = BTreeMap::<String, Vec<&QosAttemptEvent>>::new();
-        for event in events {
-            by_day
-                .entry(event.timestamp.format("%Y-%m-%d").to_string())
-                .or_default()
-                .push(event);
-            by_month
-                .entry(event.timestamp.format("%Y-%m").to_string())
-                .or_default()
-                .push(event);
-            by_profile
-                .entry(event.profile_id.clone())
-                .or_default()
-                .push(event);
-            by_provider
-                .entry(event.provider.clone())
-                .or_default()
-                .push(event);
-            by_model.entry(event.model.clone()).or_default().push(event);
+        fn push<'a, K: Ord>(
+            map: &mut BTreeMap<K, Vec<&'a QosAttemptEvent>>,
+            key: K,
+            ev: &'a QosAttemptEvent,
+        ) {
+            map.entry(key).or_default().push(ev);
         }
-        fn rollups(groups: BTreeMap<String, Vec<&QosAttemptEvent>>) -> Vec<QosRollup> {
+        let (mut by_day, mut by_month) = (BTreeMap::new(), BTreeMap::new());
+        let (mut by_profile, mut by_provider, mut by_model) =
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        for event in events {
+            let date = event.timestamp.date_naive();
+            push(&mut by_day, date, event);
+            push(&mut by_month, (date.year(), date.month()), event);
+            push(&mut by_profile, event.profile_id.as_str(), event);
+            push(&mut by_provider, event.provider.as_str(), event);
+            push(&mut by_model, event.model.as_str(), event);
+        }
+        fn rollups<K>(
+            groups: BTreeMap<K, Vec<&QosAttemptEvent>>,
+            key_fn: impl Fn(K) -> String,
+        ) -> Vec<QosRollup> {
             groups
                 .into_iter()
-                .map(|(key, events)| QosRollup {
-                    key,
-                    totals: QosTotals::from_events(&events),
+                .map(|(k, evs)| QosRollup {
+                    key: key_fn(k),
+                    totals: QosTotals::from_events(&evs),
                 })
                 .collect()
         }
-        analytics.by_day = rollups(by_day);
-        analytics.by_month = rollups(by_month);
-        analytics.by_profile = rollups(by_profile);
-        analytics.by_provider = rollups(by_provider);
-        analytics.by_model = rollups(by_model);
-        analytics
+        Self {
+            totals: QosTotals::from_events(events),
+            by_day: rollups(by_day, format_day_key),
+            by_month: rollups(by_month, format_month_key),
+            by_profile: rollups(by_profile, str::to_owned),
+            by_provider: rollups(by_provider, str::to_owned),
+            by_model: rollups(by_model, str::to_owned),
+        }
     }
 }
 
@@ -348,18 +379,14 @@ pub struct UsageTotals {
 
 impl UsageTotals {
     pub(crate) fn add_event(&mut self, event: &UsageEvent) {
-        self.run_count = self.run_count.saturating_add(1);
-        self.input_tokens = self.input_tokens.saturating_add(event.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(event.output_tokens);
-        self.cache_read_tokens = self
-            .cache_read_tokens
-            .saturating_add(event.cache_read_tokens);
-        self.cache_write_tokens = self
-            .cache_write_tokens
-            .saturating_add(event.cache_write_tokens);
-        if let Some(cost) = event.estimated_cost_usd {
-            self.estimated_cost_usd += cost;
-        }
+        self.merge(&Self {
+            run_count: 1,
+            input_tokens: event.input_tokens,
+            output_tokens: event.output_tokens,
+            cache_read_tokens: event.cache_read_tokens,
+            cache_write_tokens: event.cache_write_tokens,
+            estimated_cost_usd: event.estimated_cost_usd.unwrap_or(0.0),
+        });
     }
 
     pub fn merge(&mut self, other: &UsageTotals) {
@@ -400,50 +427,42 @@ pub struct UsageAnalytics {
 
 impl UsageAnalytics {
     pub fn from_events(events: &[UsageEvent]) -> Self {
-        let mut analytics = Self::default();
-        let mut by_day = BTreeMap::<String, UsageTotals>::new();
-        let mut by_month = BTreeMap::<String, UsageTotals>::new();
-        let mut by_profile = BTreeMap::<String, UsageTotals>::new();
-        let mut by_provider = BTreeMap::<String, UsageTotals>::new();
-        let mut by_model = BTreeMap::<String, UsageTotals>::new();
-        let mut by_channel = BTreeMap::<String, UsageTotals>::new();
-
+        let mut totals = UsageTotals::default();
+        let (mut by_day, mut by_month) = (BTreeMap::new(), BTreeMap::new());
+        let (mut by_profile, mut by_provider, mut by_model, mut by_channel) = (
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         for event in events {
-            analytics.totals.add_event(event);
-            add_rollup(
-                &mut by_day,
-                event.timestamp.format("%Y-%m-%d").to_string(),
-                event,
-            );
-            add_rollup(
-                &mut by_month,
-                event.timestamp.format("%Y-%m").to_string(),
-                event,
-            );
-            add_rollup(&mut by_profile, event.profile_id.clone(), event);
+            totals.add_event(event);
+            let date = event.timestamp.date_naive();
+            add_rollup(&mut by_day, date, event);
+            add_rollup(&mut by_month, (date.year(), date.month()), event);
+            add_rollup(&mut by_profile, event.profile_id.as_str(), event);
             add_rollup(
                 &mut by_provider,
-                event
-                    .provider
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_string()),
+                event.provider.as_deref().unwrap_or("unknown"),
                 event,
             );
             add_rollup(
                 &mut by_model,
-                event.model.clone().unwrap_or_else(|| "unknown".to_string()),
+                event.model.as_deref().unwrap_or("unknown"),
                 event,
             );
-            add_rollup(&mut by_channel, event.channel.clone(), event);
+            add_rollup(&mut by_channel, event.channel.as_str(), event);
         }
-
-        analytics.by_day = map_rollups(by_day);
-        analytics.by_month = map_rollups(by_month);
-        analytics.by_profile = map_rollups(by_profile);
-        analytics.by_provider = map_rollups(by_provider);
-        analytics.by_model = map_rollups(by_model);
-        analytics.by_channel = map_rollups(by_channel);
-        analytics
+        Self {
+            totals,
+            qos: QosAnalytics::default(),
+            by_day: map_rollups_with(by_day, format_day_key),
+            by_month: map_rollups_with(by_month, format_month_key),
+            by_profile: map_rollups_with(by_profile, str::to_owned),
+            by_provider: map_rollups_with(by_provider, str::to_owned),
+            by_model: map_rollups_with(by_model, str::to_owned),
+            by_channel: map_rollups_with(by_channel, str::to_owned),
+        }
     }
 
     pub fn merge(&mut self, other: UsageAnalytics) {
@@ -459,22 +478,31 @@ impl UsageAnalytics {
     }
 }
 
-fn add_rollup(map: &mut BTreeMap<String, UsageTotals>, key: String, event: &UsageEvent) {
+fn add_rollup<K: Ord>(map: &mut BTreeMap<K, UsageTotals>, key: K, event: &UsageEvent) {
     map.entry(key).or_default().add_event(event);
 }
 
-fn map_rollups(map: BTreeMap<String, UsageTotals>) -> Vec<UsageRollup> {
+fn map_rollups_with<K>(
+    map: BTreeMap<K, UsageTotals>,
+    format_key: impl Fn(K) -> String,
+) -> Vec<UsageRollup> {
     map.into_iter()
-        .map(|(key, totals)| UsageRollup { key, totals })
+        .map(|(key, totals)| UsageRollup {
+            key: format_key(key),
+            totals,
+        })
         .collect()
 }
 
 fn merge_rollups(target: &mut Vec<UsageRollup>, incoming: Vec<UsageRollup>) {
+    if incoming.is_empty() {
+        return;
+    }
     let mut merged = BTreeMap::<String, UsageTotals>::new();
     for rollup in target.drain(..).chain(incoming) {
         merged.entry(rollup.key).or_default().merge(&rollup.totals);
     }
-    *target = map_rollups(merged);
+    *target = map_rollups_with(merged, std::convert::identity);
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -552,129 +580,101 @@ impl PersistentUsageLedger {
         &self.path
     }
 
-    pub async fn record(&self, event: UsageEvent) -> Result<()> {
+    async fn record_event<T: Serialize + Send + 'static>(
+        &self,
+        tables: (TableDef, TableDef, TableDef, &'static str),
+        event_id: String,
+        profile_id: String,
+        session_id: Option<String>,
+        event: T,
+    ) -> Result<()> {
         let db_path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let db = Self::open_database(&db_path)?;
-            let body = serde_json::to_string(&event).wrap_err("failed to serialize usage event")?;
+            let body = serde_json::to_string(&event).wrap_err(tables.3)?;
             let write_txn = db.begin_write()?;
-            {
-                let mut table = write_txn.open_table(USAGE_EVENTS_TABLE)?;
-                table.insert(event.event_id.as_str(), body.as_str())?;
+            write_txn
+                .open_table(tables.0)?
+                .insert(event_id.as_str(), body.as_str())?;
+            Self::append_index(&write_txn, tables.1, &profile_id, &event_id)?;
+            if let Some(session_id) = session_id.as_deref() {
+                Self::append_index(&write_txn, tables.2, session_id, &event_id)?;
             }
-            Self::append_index(
-                &write_txn,
-                USAGE_PROFILE_INDEX_TABLE,
-                &event.profile_id,
-                &event.event_id,
-            )?;
-            Self::append_index(
-                &write_txn,
-                USAGE_SESSION_INDEX_TABLE,
-                &event.session_id,
-                &event.event_id,
-            )?;
             write_txn.commit()?;
             Ok::<_, eyre::Report>(())
         })
         .await??;
         Ok(())
+    }
+
+    pub async fn record(&self, event: UsageEvent) -> Result<()> {
+        let (id, prof, sess) = (
+            event.event_id.clone(),
+            event.profile_id.clone(),
+            Some(event.session_id.clone()),
+        );
+        self.record_event(USAGE_TABLES, id, prof, sess, event).await
     }
 
     pub async fn record_qos_attempt(&self, event: QosAttemptEvent) -> Result<()> {
-        let db_path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            let db = Self::open_database(&db_path)?;
-            let body = serde_json::to_string(&event).wrap_err("failed to serialize QoS event")?;
-            let write_txn = db.begin_write()?;
-            {
-                let mut table = write_txn.open_table(QOS_EVENTS_TABLE)?;
-                table.insert(event.event_id.as_str(), body.as_str())?;
-            }
-            Self::append_index(
-                &write_txn,
-                QOS_PROFILE_INDEX_TABLE,
-                &event.profile_id,
-                &event.event_id,
-            )?;
-            if let Some(session_id) = event.session_id.as_deref() {
-                Self::append_index(
-                    &write_txn,
-                    QOS_SESSION_INDEX_TABLE,
-                    session_id,
-                    &event.event_id,
-                )?;
-            }
-            write_txn.commit()?;
-            Ok::<_, eyre::Report>(())
-        })
-        .await??;
-        Ok(())
+        let (id, prof, sess) = (
+            event.event_id.clone(),
+            event.profile_id.clone(),
+            event.session_id.clone(),
+        );
+        self.record_event(QOS_TABLES, id, prof, sess, event).await
     }
 
-    pub async fn qos_events(&self, query: UsageQuery) -> Result<Vec<QosAttemptEvent>> {
-        let db_path = self.path.clone();
-        let mut events = tokio::task::spawn_blocking(move || {
-            let db = Self::open_database(&db_path)?;
-            let read_txn = db.begin_read()?;
-            Self::load_qos_all(&read_txn)
-        })
-        .await??;
-        events.retain(|event| qos_event_matches_query(event, &query));
-        events.sort_by(|a, b| {
-            a.timestamp
-                .cmp(&b.timestamp)
-                .then_with(|| a.event_id.cmp(&b.event_id))
-        });
-        Ok(events)
-    }
-
-    pub(crate) async fn qos_analytics(&self, query: UsageQuery) -> Result<QosAnalytics> {
-        Ok(QosAnalytics::from_events(&self.qos_events(query).await?))
-    }
-
-    pub(crate) async fn list_all(&self) -> Result<Vec<UsageEvent>> {
+    async fn read_with<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&redb::ReadTransaction) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let db_path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let db = Self::open_database(&db_path)?;
             let read_txn = db.begin_read()?;
-            Self::load_all(&read_txn)
+            f(&read_txn)
         })
         .await?
     }
 
-    pub(crate) async fn list_for_profile(&self, profile_id: &str) -> Result<Vec<UsageEvent>> {
-        self.list_by_index(USAGE_PROFILE_INDEX_TABLE, profile_id)
+    pub async fn qos_events(&self, query: UsageQuery) -> Result<Vec<QosAttemptEvent>> {
+        self.read_with(move |txn| Self::load_qos_filtered(txn, &query))
             .await
     }
 
     pub async fn list_for_session(&self, session_id: &str) -> Result<Vec<UsageEvent>> {
-        self.list_by_index(USAGE_SESSION_INDEX_TABLE, session_id)
-            .await
+        let key = session_id.to_string();
+        self.read_with(move |txn| {
+            Self::load_by_index_txn(txn, USAGE_SESSION_INDEX_TABLE, USAGE_EVENTS_TABLE, &key)
+        })
+        .await
     }
 
     pub async fn analytics(&self, query: UsageQuery) -> Result<UsageAnalytics> {
-        let mut events = if let Some(session_id) = query.session_id.as_deref() {
-            self.list_for_session(session_id).await?
-        } else if let Some(profile_id) = query.profile_id.as_deref() {
-            self.list_for_profile(profile_id).await?
-        } else {
-            self.list_all().await?
-        };
-        events.retain(|event| event_matches_query(event, &query));
-        events.sort_by(|a, b| {
-            a.timestamp
-                .cmp(&b.timestamp)
-                .then_with(|| a.event_id.cmp(&b.event_id))
-        });
-        let mut analytics = UsageAnalytics::from_events(&events);
-        analytics.qos = self.qos_analytics(query).await?;
-        Ok(analytics)
+        self.read_with(move |txn| {
+            let mut events: Vec<UsageEvent> = Self::load_for_query(txn, USAGE_TABLES, &query)?;
+            events.retain(|event| event_matches_query(event, &query));
+            events.sort_by(|a, b| {
+                a.timestamp
+                    .cmp(&b.timestamp)
+                    .then_with(|| a.event_id.cmp(&b.event_id))
+            });
+            let qos_events = Self::load_qos_filtered(txn, &query)?;
+            let mut analytics = UsageAnalytics::from_events(&events);
+            analytics.qos = QosAnalytics::from_events(&qos_events);
+            Ok(analytics)
+        })
+        .await
     }
 
     pub async fn session_totals(&self, session_id: &str) -> Result<UsageTotals> {
         let events = self.list_for_session(session_id).await?;
-        Ok(UsageAnalytics::from_events(&events).totals)
+        let mut totals = UsageTotals::default();
+        for event in &events {
+            totals.add_event(event);
+        }
+        Ok(totals)
     }
 
     /// Opening the ledger takes an exclusive redb file lock, and handles are
@@ -718,22 +718,12 @@ impl PersistentUsageLedger {
         // tables are not there yet.
         let needs_init = {
             let read_txn = db.begin_read()?;
-            read_txn.open_table(USAGE_EVENTS_TABLE).is_err()
-                || read_txn.open_table(USAGE_PROFILE_INDEX_TABLE).is_err()
-                || read_txn.open_table(USAGE_SESSION_INDEX_TABLE).is_err()
-                || read_txn.open_table(QOS_EVENTS_TABLE).is_err()
-                || read_txn.open_table(QOS_PROFILE_INDEX_TABLE).is_err()
-                || read_txn.open_table(QOS_SESSION_INDEX_TABLE).is_err()
+            ALL_TABLES.iter().any(|&t| read_txn.open_table(t).is_err())
         };
         if needs_init {
             let write_txn = db.begin_write()?;
-            {
-                let _ = write_txn.open_table(USAGE_EVENTS_TABLE)?;
-                let _ = write_txn.open_table(USAGE_PROFILE_INDEX_TABLE)?;
-                let _ = write_txn.open_table(USAGE_SESSION_INDEX_TABLE)?;
-                let _ = write_txn.open_table(QOS_EVENTS_TABLE)?;
-                let _ = write_txn.open_table(QOS_PROFILE_INDEX_TABLE)?;
-                let _ = write_txn.open_table(QOS_SESSION_INDEX_TABLE)?;
+            for table in ALL_TABLES {
+                let _ = write_txn.open_table(table)?;
             }
             write_txn.commit()?;
         }
@@ -761,31 +751,34 @@ impl PersistentUsageLedger {
         Ok(())
     }
 
-    fn load_by_ids(txn: &redb::ReadTransaction, ids: &[String]) -> Result<Vec<UsageEvent>> {
-        let table = txn.open_table(USAGE_EVENTS_TABLE)?;
+    fn load_by_index_txn<T: DeserializeOwned>(
+        txn: &redb::ReadTransaction,
+        index_table: TableDefinition<'static, &'static str, &'static str>,
+        events_table: TableDefinition<'static, &'static str, &'static str>,
+        key: &str,
+    ) -> Result<Vec<T>> {
+        let index = txn.open_table(index_table)?;
+        let ids: Vec<String> = index
+            .get(key)?
+            .map(|value| parse_stored_json(index.name(), key, value.value()))
+            .transpose()?
+            .unwrap_or_default();
+        drop(index);
+        let table = txn.open_table(events_table)?;
         let mut events = Vec::with_capacity(ids.len());
-        for id in ids {
+        for id in &ids {
             if let Some(json) = table.get(id.as_str())? {
-                let event = parse_stored_json(table.name(), id.as_str(), json.value())?;
-                events.push(event);
+                events.push(parse_stored_json(table.name(), id.as_str(), json.value())?);
             }
         }
         Ok(events)
     }
 
-    fn load_all(txn: &redb::ReadTransaction) -> Result<Vec<UsageEvent>> {
-        let table = txn.open_table(USAGE_EVENTS_TABLE)?;
-        let mut events = Vec::new();
-        for entry in table.iter()? {
-            let (id, json) = entry?;
-            let event = parse_stored_json(table.name(), id.value(), json.value())?;
-            events.push(event);
-        }
-        Ok(events)
-    }
-
-    fn load_qos_all(txn: &redb::ReadTransaction) -> Result<Vec<QosAttemptEvent>> {
-        let table = txn.open_table(QOS_EVENTS_TABLE)?;
+    fn load_table<T: DeserializeOwned>(
+        txn: &redb::ReadTransaction,
+        table_def: TableDefinition<'static, &'static str, &'static str>,
+    ) -> Result<Vec<T>> {
+        let table = txn.open_table(table_def)?;
         let mut events = Vec::new();
         for entry in table.iter()? {
             let (id, json) = entry?;
@@ -794,83 +787,71 @@ impl PersistentUsageLedger {
         Ok(events)
     }
 
-    async fn list_by_index(
-        &self,
-        table: TableDefinition<'static, &'static str, &'static str>,
-        key: &str,
-    ) -> Result<Vec<UsageEvent>> {
-        let db_path = self.path.clone();
-        let key = key.to_string();
-        tokio::task::spawn_blocking(move || {
-            let db = Self::open_database(&db_path)?;
-            let read_txn = db.begin_read()?;
-            let index = read_txn.open_table(table)?;
-            let ids: Vec<String> = index
-                .get(key.as_str())?
-                .map(|value| parse_stored_json(index.name(), key.as_str(), value.value()))
-                .transpose()?
-                .unwrap_or_default();
-            drop(index);
-            Self::load_by_ids(&read_txn, &ids)
-        })
-        .await?
+    fn load_for_query<T: DeserializeOwned>(
+        txn: &redb::ReadTransaction,
+        tables: (TableDef, TableDef, TableDef, &'static str),
+        query: &UsageQuery,
+    ) -> Result<Vec<T>> {
+        if let Some(session_id) = query.session_id.as_deref() {
+            Self::load_by_index_txn(txn, tables.2, tables.0, session_id)
+        } else if let Some(profile_id) = query.profile_id.as_deref() {
+            Self::load_by_index_txn(txn, tables.1, tables.0, profile_id)
+        } else {
+            Self::load_table(txn, tables.0)
+        }
     }
+
+    fn load_qos_filtered(
+        txn: &redb::ReadTransaction,
+        query: &UsageQuery,
+    ) -> Result<Vec<QosAttemptEvent>> {
+        let mut events: Vec<QosAttemptEvent> = Self::load_for_query(txn, QOS_TABLES, query)?;
+        events.retain(|event| qos_event_matches_query(event, query));
+        events.sort_by(|a, b| {
+            a.timestamp
+                .cmp(&b.timestamp)
+                .then_with(|| a.event_id.cmp(&b.event_id))
+        });
+        Ok(events)
+    }
+}
+
+fn matches_query(
+    profile_id: &str,
+    session_id: Option<&str>,
+    provider: Option<&str>,
+    timestamp: DateTime<Utc>,
+    query: &UsageQuery,
+) -> bool {
+    query.profile_id.as_deref().is_none_or(|p| profile_id == p)
+        && query
+            .session_id
+            .as_deref()
+            .is_none_or(|s| session_id == Some(s))
+        && query
+            .provider
+            .as_deref()
+            .is_none_or(|p| provider == Some(p))
+        && query.from.is_none_or(|from| timestamp >= from)
+        && query.to.is_none_or(|to| timestamp <= to)
 }
 
 fn qos_event_matches_query(event: &QosAttemptEvent, query: &UsageQuery) -> bool {
-    if let Some(profile_id) = query.profile_id.as_deref()
-        && event.profile_id != profile_id
-    {
-        return false;
-    }
-    if let Some(session_id) = query.session_id.as_deref()
-        && event.session_id.as_deref() != Some(session_id)
-    {
-        return false;
-    }
-    if let Some(provider) = query.provider.as_deref()
-        && event.provider != provider
-    {
-        return false;
-    }
-    if let Some(from) = query.from
-        && event.timestamp < from
-    {
-        return false;
-    }
-    if let Some(to) = query.to
-        && event.timestamp > to
-    {
-        return false;
-    }
-    true
+    matches_query(
+        &event.profile_id,
+        event.session_id.as_deref(),
+        Some(event.provider.as_str()),
+        event.timestamp,
+        query,
+    )
 }
 
 fn event_matches_query(event: &UsageEvent, query: &UsageQuery) -> bool {
-    if let Some(profile_id) = query.profile_id.as_deref()
-        && event.profile_id != profile_id
-    {
-        return false;
-    }
-    if let Some(session_id) = query.session_id.as_deref()
-        && event.session_id != session_id
-    {
-        return false;
-    }
-    if let Some(provider) = query.provider.as_deref()
-        && event.provider.as_deref() != Some(provider)
-    {
-        return false;
-    }
-    if let Some(from) = query.from
-        && event.timestamp < from
-    {
-        return false;
-    }
-    if let Some(to) = query.to
-        && event.timestamp > to
-    {
-        return false;
-    }
-    true
+    matches_query(
+        &event.profile_id,
+        Some(event.session_id.as_str()),
+        event.provider.as_deref(),
+        event.timestamp,
+        query,
+    )
 }

@@ -67,11 +67,10 @@ impl InstallMethod {
                 .as_ref()
                 .map(|f| format!("brew update && brew upgrade {f}"))
                 .or_else(|| Some(self.installer_hint(spec))),
-            InstallMethod::Npm => spec
-                .npm_package
-                .as_ref()
-                .map(|p| format!("npm update -g {p}"))
-                .or_else(|| Some(self.installer_hint(spec))),
+            // Core no longer publishes to npm (#3533): a legacy npm-global
+            // install must move to the installer rather than run an update
+            // command that targets the frozen package.
+            InstallMethod::Npm => Some(self.installer_hint(spec)),
             InstallMethod::CargoRegistry => spec
                 .cargo_install
                 .as_ref()

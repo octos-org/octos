@@ -9,6 +9,15 @@ an image generator or another task scheduler. Use the existing image-generation 
 and peer sessions selected for the task. Read the returned PNG files with the host's
 image-capable `read_file` tool; paths alone are not visual review.
 
+**Enforced low-turn workflow & schema rules (reconstruction, review & repair):**
+1. **Check capabilities & schemas first:** Call `doctor` once (`ocr.available == false` on Linux → never call `action: "ocr"`; use supplied OCR JSON files instead). Use `{"action":"help","topic":"<action>"}` for exact schemas (`review_sheet`, `source_lines`, `operations`, `cycle`, `patch`, `raster_overlap`, `fit`, `layout_region`).
+2. **One-shot spec build + auto-preview `cycle`:** Compute coordinates up front (programmatically with `jq`/TSV or a single `write_file`), author the complete page spec in one pass, and run ONE `cycle` (`width: 1376` is fast and crisp). `cycle` automatically writes and attaches compact `review-overview.jpg` (`[design | render]` side-by-side JPEG, ~150–300 KB) directly in `model_media` — do NOT separately `read_file` 3–4 MB full-res PNGs when `review-overview.jpg` already shows the slide. Hand off early via `peer_publish` without self-tweaking loops.
+3. **Batch visual review with `review_sheet` (standalone `crop` is blocked):** Top-level `action: "crop"` is rejected. Use `action: "review_sheet"` with `.jpg` output to inspect:
+   - **Multi-slide overview in 1 call:** `{"action":"review_sheet","output":"work/overview.jpg","columns":2,"items":["delivery/P01-preview.png",...]}`
+   - **Multi-region detail zoom in 1 call:** `{"action":"review_sheet","output":"work/p17-zoom.jpg","items":[{"label":"phone","left":"input/p17/original.png","right":"delivery/P17-preview.png","box":[0.05,0.22,0.48,0.65]}, ...]}` — normalized `0..1` `[x,y,w,h]` boxes auto-align mismatched resolutions (`2752x1536` vs `1600x900`) and return ONE compact JPEG directly in `model_media`. Cap review at **1–2 `review_sheet` calls per slide**.
+4. **Batch repairs & tight QA budget:** Apply all fixes for a slide in ONE `patch` + `cycle` (bundled via `action: "operations"`). For multi-slide independent QA audits, start with ONE 4-slide `review_sheet` + `inspect` across all decks, then build at most ONE zoomed `review_sheet` per slide with actual visual suspects (target ≤ 20 turns total; never create dozens of individual crop PNGs).
+5. **Key coordinate & file rules:** `box` is ALWAYS `[x, y, width, height]` (NOT `[x1, y1, x2, y2]`); `patch` and `cycle` require a **fresh** `output` path; `canvas.width_px / height_px` must match physical `width_in / height_in`. For `source_lines`, `ocr` requires `{source_sha256, canvas:[w,h], lines:[{text,box:[x,y,w,h]}]}` (or omit `ocr` and pass `additional_lines`).
+
 Choose local text targets and same-role sizes from the artwork before fitting.
 `patch` merges partial `set.format` values by default and reports effective
 before/after formatting; use explicit `format_mode:"replace"` to reset overrides.

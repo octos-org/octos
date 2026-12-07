@@ -51,15 +51,17 @@ impl LoginAllowlistStore {
     }
 
     pub fn list(&self) -> Result<Vec<AllowedLogin>> {
-        self.read_all()
+        let mut items = self.read_raw()?;
+        items.sort_by(|a, b| a.email.cmp(&b.email));
+        Ok(items)
     }
 
     pub fn get(&self, email: &str) -> Result<Option<AllowedLogin>> {
         let normalized = normalize_email(email);
         Ok(self
-            .read_all()?
+            .read_raw()?
             .into_iter()
-            .find(|entry| normalize_email(&entry.email) == normalized))
+            .find(|entry| email_matches(&entry.email, &normalized)))
     }
 
     pub fn contains(&self, email: &str) -> Result<bool> {
@@ -71,7 +73,7 @@ impl LoginAllowlistStore {
         let mut next = entry.clone();
         next.email = normalized.clone();
         self.update_entries(|entries| {
-            entries.retain(|current| normalize_email(&current.email) != normalized);
+            entries.retain(|current| !email_matches(&current.email, &normalized));
             entries.push(next);
             Ok(((), true))
         })
@@ -81,7 +83,7 @@ impl LoginAllowlistStore {
         let normalized = normalize_email(email);
         self.update_entries(|entries| {
             let before = entries.len();
-            entries.retain(|entry| normalize_email(&entry.email) != normalized);
+            entries.retain(|entry| !email_matches(&entry.email, &normalized));
             let changed = entries.len() != before;
             Ok((changed, changed))
         })
@@ -92,7 +94,7 @@ impl LoginAllowlistStore {
         self.update_entries(|entries| {
             let mut changed = false;
             for entry in entries.iter_mut() {
-                if normalize_email(&entry.email) == normalized {
+                if email_matches(&entry.email, &normalized) {
                     entry.claimed_user_id = Some(user_id.to_string());
                     entry.claimed_at = Some(Utc::now());
                     changed = true;
@@ -102,13 +104,10 @@ impl LoginAllowlistStore {
         })
     }
 
-    fn read_all(&self) -> Result<Vec<AllowedLogin>> {
+    fn read_raw(&self) -> Result<Vec<AllowedLogin>> {
         let content = std::fs::read_to_string(&self.path)
             .wrap_err_with(|| format!("failed to read allowlist store: {}", self.path.display()))?;
-        let mut items: Vec<AllowedLogin> =
-            serde_json::from_str(&content).wrap_err("failed to parse allowlist store")?;
-        items.sort_by(|a, b| a.email.cmp(&b.email));
-        Ok(items)
+        serde_json::from_str(&content).wrap_err("failed to parse allowlist store")
     }
 
     fn update_entries<T>(
@@ -116,10 +115,10 @@ impl LoginAllowlistStore {
         mutate: impl FnOnce(&mut Vec<AllowedLogin>) -> Result<(T, bool)>,
     ) -> Result<T> {
         let _lock = self.acquire_write_lock()?;
-        let mut entries = self.read_all()?;
+        let mut entries = self.read_raw()?;
         let (result, changed) = mutate(&mut entries)?;
         if changed {
-            self.write_all(&entries)?;
+            self.write_all(entries)?;
         }
         Ok(result)
     }
@@ -133,21 +132,17 @@ impl LoginAllowlistStore {
                 .open(&lock_path)
             {
                 Ok(mut file) => {
-                    writeln!(file, "pid={}", std::process::id()).ok();
-                    writeln!(file, "created_at={}", Utc::now().to_rfc3339()).ok();
+                    let _ = writeln!(file, "pid={}", std::process::id());
+                    let _ = writeln!(file, "created_at={}", Utc::now().to_rfc3339());
                     return Ok(AllowlistWriteLock { path: lock_path });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     if self.clear_stale_lock(&lock_path)? {
                         continue;
                     }
-                    if attempt + 1 == ALLOWLIST_LOCK_MAX_ATTEMPTS {
-                        bail!(
-                            "timed out waiting for allowlist write lock: {}",
-                            lock_path.display()
-                        );
+                    if attempt + 1 < ALLOWLIST_LOCK_MAX_ATTEMPTS {
+                        sleep(ALLOWLIST_LOCK_RETRY_DELAY);
                     }
-                    sleep(ALLOWLIST_LOCK_RETRY_DELAY);
                 }
                 Err(error) => {
                     return Err(error).wrap_err_with(|| {
@@ -156,7 +151,6 @@ impl LoginAllowlistStore {
                 }
             }
         }
-
         bail!(
             "timed out waiting for allowlist write lock: {}",
             lock_path.display()
@@ -174,12 +168,10 @@ impl LoginAllowlistStore {
             }
         };
 
-        let modified = match metadata.modified() {
-            Ok(modified) => modified,
-            Err(_) => return Ok(false),
+        let Ok(modified) = metadata.modified() else {
+            return Ok(false);
         };
-        let age = modified.elapsed().unwrap_or_default();
-        if age <= ALLOWLIST_LOCK_STALE_AFTER {
+        if modified.elapsed().unwrap_or_default() <= ALLOWLIST_LOCK_STALE_AFTER {
             return Ok(false);
         }
 
@@ -199,24 +191,24 @@ impl LoginAllowlistStore {
         self.path.with_extension("json.lock")
     }
 
-    fn write_all(&self, entries: &[AllowedLogin]) -> Result<()> {
+    fn write_all(&self, entries: Vec<AllowedLogin>) -> Result<()> {
         let mut unique = BTreeMap::new();
         for entry in entries {
-            unique.insert(normalize_email(&entry.email), entry.clone());
+            unique.insert(normalize_email(&entry.email), entry);
         }
         let sorted: Vec<AllowedLogin> = unique.into_values().collect();
         let content = serde_json::to_string_pretty(&sorted)
             .wrap_err("failed to serialize allowlist store")?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, content)
-            .wrap_err_with(|| format!("failed to write allowlist temp file: {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.path).wrap_err_with(|| {
-            format!(
-                "failed to move allowlist temp file into place: {}",
-                self.path.display()
-            )
-        })?;
-        Ok(())
+        crate::private_file::write_private_atomic(&self.path, content.as_bytes())
+            .wrap_err_with(|| format!("failed to write allowlist store: {}", self.path.display()))
+    }
+}
+
+fn email_matches(stored: &str, normalized: &str) -> bool {
+    if stored.is_ascii() {
+        stored.trim().eq_ignore_ascii_case(normalized)
+    } else {
+        normalize_email(stored) == normalized
     }
 }
 

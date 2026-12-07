@@ -53,16 +53,11 @@ impl Executable for CleanCommand {
             for entry in std::fs::read_dir(&data_dir)? {
                 let entry = entry?;
                 let path = entry.path();
-
-                if path.is_file() {
-                    let ext = path.extension().map(|e| e.to_string_lossy().to_string());
-                    // Remove .redb database files
-                    if ext.as_deref() == Some("redb") {
-                        if let Ok(meta) = entry.metadata() {
-                            total_size += meta.len();
-                        }
-                        paths_to_remove.push(path);
+                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("redb") {
+                    if let Ok(meta) = entry.metadata() {
+                        total_size += meta.len();
                     }
+                    paths_to_remove.push(path);
                 }
             }
         }

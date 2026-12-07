@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use ignore::WalkBuilder;
-use octos_core::{PathClassification, SessionScope};
+use octos_runtime_support::{PathClassification, SessionScope};
 use regex::RegexBuilder;
 use serde::Deserialize;
 
@@ -209,11 +209,9 @@ impl Tool for GrepTool {
         // Reject file_pattern with absolute paths or traversal.
         if let Some(ref fp) = input.file_pattern {
             if fp.starts_with('/') || fp.contains("..") {
-                return Ok(ToolResult {
-                    output: "Absolute paths and '..' are not allowed in file patterns".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "Absolute paths and '..' are not allowed in file patterns",
+                ));
             }
         }
 
@@ -230,11 +228,7 @@ impl Tool for GrepTool {
                 Some(p) => match super::resolve_path_for_session_scope_read(scope, p) {
                     Ok(root) => root,
                     Err(reason) => {
-                        return Ok(ToolResult {
-                            output: format!("{reason}: {p}"),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(format!("{reason}: {p}")));
                     }
                 },
                 None => scope.workspace().to_path_buf(),
@@ -247,11 +241,9 @@ impl Tool for GrepTool {
                     match super::resolve_path_with_scope(&self.base_dir, p, self.filesystem_scope) {
                         Ok(root) => root,
                         Err(_) => {
-                            return Ok(ToolResult {
-                                output: format!("Path outside working directory: {p}"),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(format!(
+                                "Path outside working directory: {p}"
+                            )));
                         }
                     }
                 }
@@ -283,11 +275,10 @@ impl Tool for GrepTool {
         let (matches, count) = result;
 
         if matches.is_empty() {
-            Ok(ToolResult {
-                output: format!("No matches found for pattern: {}", input.pattern),
-                success: true,
-                ..Default::default()
-            })
+            Ok(ToolResult::ok(format!(
+                "No matches found for pattern: {}",
+                input.pattern
+            )))
         } else {
             let truncated = if count >= limit {
                 format!(" (limited to {limit})")
@@ -300,11 +291,7 @@ impl Tool for GrepTool {
                 truncated,
                 matches.join("\n")
             );
-            Ok(ToolResult {
-                output,
-                success: true,
-                ..Default::default()
-            })
+            Ok(ToolResult::ok(output))
         }
     }
 }
@@ -320,7 +307,7 @@ fn run_grep(
 ) -> Result<(Vec<String>, usize)> {
     // Canonical form of the resolved search root. Used by the per-entry scope
     // guard to exempt the legitimately-rooted upload file (see below).
-    let canonical_search_root = octos_core::canonicalize_lossy(&search_root);
+    let canonical_search_root = octos_runtime_support::canonicalize_lossy(&search_root);
     // The exemption is for a search root that is itself outside the scope
     // (the resolved upload file). A search root inside the scope never
     // exempts an out-of-scope entry below it: a request context searching
@@ -412,7 +399,8 @@ fn run_grep(
                 scope.classify_canonical_path(path),
                 PathClassification::OutOfScope
             ) && !(search_root_out_of_scope
-                && octos_core::canonicalize_lossy(path).starts_with(&canonical_search_root))
+                && octos_runtime_support::canonicalize_lossy(path)
+                    .starts_with(&canonical_search_root))
             {
                 continue;
             }

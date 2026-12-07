@@ -1,5 +1,6 @@
 //! Anthropic (Claude) provider implementation.
 
+use crate::discovery::{DiscoveryProtocol, ModelOutputDiscovery, OutputProbe};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use futures::StreamExt;
@@ -27,6 +28,7 @@ pub struct AnthropicProvider {
     /// timeout so a healthy long generation is never cut off mid-stream. See
     /// [`crate::provider::build_streaming_http_client`].
     stream_client: Client,
+    output_probe: OutputProbe,
     api_key: SecretString,
     model: String,
     base_url: String,
@@ -78,6 +80,7 @@ impl AnthropicProvider {
             stream_client: crate::provider::build_streaming_http_client(
                 crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
             ),
+            output_probe: Default::default(),
             api_key: SecretString::from(api_key.into()),
             model: model.into(),
             base_url: OFFICIAL_ANTHROPIC_BASE_URL.to_string(),
@@ -96,6 +99,7 @@ impl AnthropicProvider {
 
     /// Set a custom base URL (for compatible endpoints).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.output_probe = Default::default();
         self.base_url = base_url.into();
         if self.prompt_caching_override.is_none() {
             self.prompt_caching = prompt_caching_default_for_base_url(&self.base_url);
@@ -152,14 +156,32 @@ impl AnthropicProvider {
         )
     }
 
+    // Messages requires max_tokens. For an unlisted model, obtain the
+    // serving endpoint's advertised maximum once, including concurrent calls.
+    async fn output_budget(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        config: &ChatConfig,
+    ) -> u32 {
+        let config = self.output_config(config, messages, tools).await;
+        self.request_output_tokens(&config, messages, tools)
+            .unwrap_or_else(|| {
+                tracing::debug!(
+                    "Messages endpoint has no advertised output limit; using 4096 tokens"
+                );
+                4096
+            })
+    }
+
     /// Build the shared request struct used by both chat() and chat_stream().
     fn build_request<'a>(
         &'a self,
         messages: &'a [Message],
         tools: &'a [ToolSpec],
         config: &'a ChatConfig,
+        max_tokens: u32,
     ) -> AnthropicRequest<'a> {
-        let max_tokens = config.max_tokens.unwrap_or(4096);
         // Provider default AND the request did not opt out: a one-shot call
         // (`ChatConfig.cache_retention: None`) pays the 1.25x cache-write
         // premium on a prefix it never sends again, so it gets the exact
@@ -384,6 +406,17 @@ fn model_accepts_sampling(model: &str) -> bool {
     leaf.trim().to_ascii_lowercase().starts_with("glm-")
 }
 
+impl ModelOutputDiscovery for AnthropicProvider {
+    fn output_endpoint(&self) -> Option<(&OutputProbe, DiscoveryProtocol, &str, &str)> {
+        Some((
+            &self.output_probe,
+            DiscoveryProtocol::AnthropicMessages,
+            &self.base_url,
+            self.api_key.expose_secret(),
+        ))
+    }
+}
+
 #[async_trait]
 impl LlmProvider for AnthropicProvider {
     async fn chat(
@@ -392,7 +425,8 @@ impl LlmProvider for AnthropicProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        let request = self.build_request(messages, tools, config);
+        let max_tokens = self.output_budget(messages, tools, config).await;
+        let request = self.build_request(messages, tools, config, max_tokens);
 
         let response = self
             .client
@@ -417,6 +451,7 @@ impl LlmProvider for AnthropicProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let body = response.text().await.unwrap_or_default();
             let body = crate::provider::truncate_error_body(&body);
             return Err(crate::error::LlmError::from_status_with_label(
@@ -424,6 +459,7 @@ impl LlmProvider for AnthropicProvider {
                 &body,
                 format!("{}/{}", self.provider_label, self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::AnthropicMessages)
             .into());
         }
@@ -441,7 +477,8 @@ impl LlmProvider for AnthropicProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
-        let request = self.build_request(messages, tools, config);
+        let max_tokens = self.output_budget(messages, tools, config).await;
+        let request = self.build_request(messages, tools, config, max_tokens);
 
         let mut body = serde_json::to_value(&request).wrap_err_with(|| {
             self.operational_message(crate::provider::OperationalStage::SerializeRequest)
@@ -477,6 +514,7 @@ impl LlmProvider for AnthropicProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let text = response.text().await.unwrap_or_default();
             let body = crate::provider::truncate_error_body(&text);
             return Err(crate::error::LlmError::from_status_with_label(
@@ -484,6 +522,7 @@ impl LlmProvider for AnthropicProvider {
                 &body,
                 format!("{}/{}", self.provider_label, self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::AnthropicMessages)
             .into());
         }
@@ -517,6 +556,14 @@ impl LlmProvider for AnthropicProvider {
         const REQUEST_ENVELOPE_OVERHEAD: u32 = 24;
         base.saturating_add(per_message_framing)
             .saturating_add(REQUEST_ENVELOPE_OVERHEAD)
+    }
+
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.output_probe.cached()
+    }
+
+    async fn ensure_ready(&self) {
+        self.probe_output_limits_once().await;
     }
 
     fn model_id(&self) -> &str {
@@ -659,6 +706,9 @@ fn model_uses_adaptive_thinking(model: &str) -> bool {
         .unwrap_or(model)
         .trim()
         .to_ascii_lowercase();
+    if leaf.starts_with("minimax-m4") {
+        return true;
+    }
     let Some(rest) = leaf.strip_prefix("claude-") else {
         return false;
     };

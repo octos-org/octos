@@ -50,7 +50,8 @@ to route a review or repair to the same peer. Peers do not have master-only
 `peer_gather(wait_ms:60000)` waits for a blackboard change or timeout, and is
 cancellable. Timeout is not completion; compare task/turn and artifact versions.
 Only the final returned result is marked consumed, not intermediate polling.
-Publication alone does not wake an idle peer; keep the persistent supervisor
-host alive. Do not resend the same assignment while its peer is still working.
+Publication alone does not start a new peer turn — dispatch follow-up work via
+`peer_send_input` (which wakes an idle peer into its next turn). Do not resend
+the same assignment while its peer is still working.
 
 For reconstructions with a registered source line inventory, the review draft includes `source_line_reviews` for the current candidate, including lines with no native object. Use the original region indicated by `source.box` or `source.polygon`, its coordinate canvas, the current render and the linked text. Submit each observed `page`, `source_line_id`, `status` and a specific `observation`. Use `native` for verified editable text, `defect` for a visible discrepancy, `unknown` for unresolved evidence, `not_text` for a detected non-text mark, and `illegible_artwork` for an unreadable marking visibly preserved as artwork. If review discovers a new line, register it and review a new cycle containing it.

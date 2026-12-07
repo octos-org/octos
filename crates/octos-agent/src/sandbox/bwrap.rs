@@ -35,7 +35,7 @@ pub struct BwrapSandbox {
     /// UPCR-2026-034 `read_parent` (see `SandboxConfig::read_only_view`).
     pub(crate) read_only_view: Option<Box<super::SandboxReadOnlyView>>,
     /// UPCR-2026-R1EFC56A3 (see `SandboxConfig::hidden_folders`).
-    pub(crate) hidden_folders: Option<octos_core::HiddenFolders>,
+    pub(crate) hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// How the sandbox hides `hidden`: each existing folder inside a `bound`
@@ -46,7 +46,7 @@ pub struct BwrapSandbox {
 /// mount point cannot be renamed or removed, so the shell cannot move a
 /// hidden folder out from under the next command's mounts.
 fn hidden_mounts(
-    hidden: &octos_core::HiddenFolders,
+    hidden: &octos_runtime_support::HiddenFolders,
     cwd: &Path,
     view_root: Option<&Path>,
     cwd_writable: bool,
@@ -61,47 +61,9 @@ fn hidden_mounts(
         .chain(view_root.map(Path::to_path_buf))
         .collect();
     for registered in hidden.folders() {
-        let folder = match std::fs::canonicalize(&registered) {
-            Ok(folder) => {
-                hidden
-                    .resolve_existing_folder(&registered, &folder)
-                    .map_err(|reason| {
-                        std::io::Error::other(format!(
-                            "hidden folder {} failed ownership validation: {reason}",
-                            registered.display()
-                        ))
-                    })?;
-                folder
-            }
-            Err(error) => match hidden.resolve_missing_folder(&registered, &command_roots) {
-                Ok(true) => {
-                    let folder = std::fs::canonicalize(&registered).map_err(|error| {
-                        std::io::Error::new(
-                            error.kind(),
-                            format!(
-                                "hidden folder {} was restored but still cannot resolve: {error}",
-                                registered.display()
-                            ),
-                        )
-                    })?;
-                    hidden
-                        .resolve_existing_folder(&registered, &folder)
-                        .map_err(|reason| {
-                            std::io::Error::other(format!(
-                                "hidden folder {} failed ownership validation after restore: {reason}",
-                                registered.display()
-                            ))
-                        })?;
-                    folder
-                }
-                Ok(false) => continue,
-                Err(reason) => {
-                    return Err(std::io::Error::other(format!(
-                        "cannot resolve hidden folder {}: {error}; {reason}",
-                        registered.display()
-                    )));
-                }
-            },
+        let Some(folder) = super::resolve_hidden_folder(hidden, &registered, &command_roots)?
+        else {
+            continue;
         };
         for (path, real) in &bound {
             if let Ok(below) = folder.strip_prefix(real) {
@@ -269,6 +231,9 @@ impl Sandbox for BwrapSandbox {
         }
 
         cmd.arg("--unshare-pid");
+        cmd.arg("--unshare-ipc");
+        cmd.arg("--unshare-uts");
+        cmd.arg("--new-session");
         cmd.arg("--die-with-parent");
         cmd.arg("--chdir").arg(&*cwd_str);
         cmd.arg("--").arg("sh").arg("-c").arg(shell_command);

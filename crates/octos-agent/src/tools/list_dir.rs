@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use eyre::Result;
-use octos_core::PathClassification;
+use octos_runtime_support::PathClassification;
 use serde::Deserialize;
 
 use super::{Tool, ToolContext, ToolResult};
@@ -101,11 +101,7 @@ impl Tool for ListDirTool {
             .unwrap_or_else(|| self.base_dir.clone());
         let up_guidance = super::upload_namespace_redirect(&input.path, &ws_root);
         let fail = |orig: String| -> ToolResult {
-            ToolResult {
-                output: up_guidance.map(str::to_string).unwrap_or(orig),
-                success: false,
-                ..Default::default()
-            }
+            ToolResult::fail(up_guidance.map(str::to_string).unwrap_or(orig))
         };
 
         // PR-B: when the host has threaded a `SessionScope` through
@@ -116,31 +112,15 @@ impl Tool for ListDirTool {
         // path for backward compatibility with `octos chat`.
         // Resolver errors are returned VERBATIM (no upload guidance) so policy
         // violations are reported as such.
-        let target = match ctx.session_scope.as_ref() {
-            Some(scope) => match super::resolve_path_for_session_scope_read(scope, &input.path) {
-                Ok(p) => p,
-                Err(reason) => {
-                    return Ok(ToolResult {
-                        output: format!("{reason}: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            },
-            None => match super::resolve_path_with_scope(
-                &self.base_dir,
-                &input.path,
-                self.filesystem_scope,
-            ) {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        output: format!("Path outside working directory: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            },
+        let target = match super::resolve_tool_path(
+            ctx,
+            &self.base_dir,
+            self.filesystem_scope,
+            &input.path,
+            /*for_write=*/ false,
+        ) {
+            Ok(p) => p,
+            Err(r) => return Ok(r),
         };
 
         if let Some(r) = super::reject_symlink(&target).await {
@@ -158,11 +138,7 @@ impl Tool for ListDirTool {
         let mut entries = match tokio::fs::read_dir(&target).await {
             Ok(entries) => entries,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!("Error: {e}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!("Error: {e}")));
             }
         };
 
@@ -199,11 +175,10 @@ impl Tool for ListDirTool {
         files.sort();
 
         if dirs.is_empty() && files.is_empty() {
-            return Ok(ToolResult {
-                output: format!("Directory {} is empty.", input.path),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(format!(
+                "Directory {} is empty.",
+                input.path
+            )));
         }
 
         let mut out = String::new();
@@ -214,15 +189,11 @@ impl Tool for ListDirTool {
             out.push_str(&format!("[file] {f}\n"));
         }
 
-        Ok(ToolResult {
-            output: format!(
-                "{} entries in {}:\n{}",
-                dirs.len() + files.len(),
-                input.path,
-                out.trim_end()
-            ),
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(format!(
+            "{} entries in {}:\n{}",
+            dirs.len() + files.len(),
+            input.path,
+            out.trim_end()
+        )))
     }
 }

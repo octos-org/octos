@@ -40,7 +40,6 @@ const SCRATCH_ROOTS: &[&str] = &["/tmp", "/var/tmp"];
 /// is needed, given the (canonicalized) workspace `cwd` and whether the cwd is
 /// writable.
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct WriteGrantPlan {
     /// System paths (subset of `SYSTEM_WRITE_PATHS`) to grant write access to.
     /// A path that CONTAINS a read-only cwd is excluded so it cannot re-permit
@@ -99,35 +98,16 @@ fn canonicalize_for_overlap(path: &Path) -> PathBuf {
 /// always kept. When `cwd_write` is true, behaviour is unchanged: all system
 /// write paths are granted and no scratch dir is needed.
 ///
-/// This is a thin wrapper over [`plan_system_write_paths_with`] using real
-/// filesystem canonicalization for the overlap decision.
-#[cfg(target_os = "linux")]
-fn plan_system_write_paths(cwd: &Path, cwd_write: bool) -> WriteGrantPlan {
-    plan_system_write_paths_with(cwd, cwd_write, canonicalize_for_overlap)
-}
-
-/// Core of the write-grant planner with an INJECTED canonicalizer so the
-/// symlink-overlap logic is unit-testable without real symlinks.
-///
-/// Both sides of every containment check are placed in the SAME canonical space
-/// (codex P1, round 5): `cwd` (already canonicalized by the caller) is
-/// canonicalized again (idempotent) and every DIRECTORY system-write root is
-/// canonicalized via `canonicalize` before the overlap test. A root whose
-/// CANONICAL form contains cwd is dropped — even if its literal form does not
-/// (the `/var/tmp` → `/tmp` symlink case). This is fail-closed: if
-/// `canonicalize` cannot prove a root is outside cwd, the root is dropped. The
-/// surviving directory roots and the scratch dir are returned in their LITERAL
-/// form (Landlock resolves symlinks itself, so the literal grant covers the
-/// same real tree; keeping literals preserves stable, readable rules).
+/// Both sides of every containment check are placed in the same canonical
+/// space. A directory root whose canonical form contains cwd is dropped, even
+/// if its literal form does not (e.g. `/var/tmp` → `/tmp`). The surviving
+/// directory roots and scratch dir are returned in their literal form:
+/// Landlock resolves symlinks when it opens those paths.
 ///
 /// `/dev/null` is a file whose literal form can never contain a directory cwd,
 /// so it is always kept via a literal check and never canonicalized.
 #[cfg(target_os = "linux")]
-fn plan_system_write_paths_with(
-    cwd: &Path,
-    cwd_write: bool,
-    canonicalize: impl Fn(&Path) -> PathBuf,
-) -> WriteGrantPlan {
+fn plan_system_write_paths(cwd: &Path, cwd_write: bool) -> WriteGrantPlan {
     if cwd_write {
         return WriteGrantPlan {
             system_write_paths: SYSTEM_WRITE_PATHS.iter().map(PathBuf::from).collect(),
@@ -135,11 +115,8 @@ fn plan_system_write_paths_with(
         };
     }
 
-    // Put cwd in canonical space too, so both sides of every check match. The
-    // caller passes an already-canonicalized cwd, so this is normally a no-op,
-    // but re-canonicalizing keeps the comparison self-consistent when a test (or
-    // future caller) hands in a non-canonical cwd.
-    let cwd_canon = canonicalize(cwd);
+    // Compare cwd, system write roots and scratch candidates in canonical space.
+    let cwd_canon = canonicalize_for_overlap(cwd);
 
     let mut dropped_any = false;
     let mut system_write_paths = Vec::new();
@@ -155,7 +132,7 @@ fn plan_system_write_paths_with(
         // Directory root: decide overlap in CANONICAL space so a symlinked root
         // (e.g. /var/tmp -> /tmp) that resolves over cwd is dropped even though
         // its literal form does not contain cwd (codex P1, round 5).
-        let path_canon = canonicalize(path);
+        let path_canon = canonicalize_for_overlap(path);
         if path_contains(&path_canon, &cwd_canon) {
             dropped_any = true;
         } else {
@@ -183,7 +160,7 @@ fn plan_system_write_paths_with(
             //     (codex round-6 P1).
             // `path_contains(dir, sub)` is `sub.starts_with(dir)`.
             .find(|candidate| {
-                let cand = canonicalize(candidate);
+                let cand = canonicalize_for_overlap(candidate);
                 !path_contains(&cwd_canon, &cand) && !path_contains(&cand, &cwd_canon)
             })
     } else {
@@ -259,53 +236,28 @@ struct Args {
 fn main() -> ExitCode {
     let args = Args::parse();
 
-    #[cfg(windows)]
-    {
-        match run_sandboxed(&args) {
-            Ok(code) => ExitCode::from(code),
-            Err(e) => {
-                eprintln!("octos-sandbox error: {e}");
-                ExitCode::from(1)
-            }
-        }
-    }
-
     #[cfg(target_os = "linux")]
-    {
-        if args.probe_linux {
-            return match probe_linux() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("octos-sandbox probe error: {e}");
-                    ExitCode::from(1)
-                }
-            };
-        }
-
-        match run_linux_sandboxed(&args) {
-            Ok(code) => ExitCode::from(code),
+    if args.probe_linux {
+        return match probe_linux() {
+            Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("octos-sandbox error: {e}");
+                eprintln!("octos-sandbox probe error: {e}");
                 ExitCode::from(1)
             }
-        }
+        };
     }
 
-    #[cfg(all(not(windows), not(target_os = "linux")))]
-    {
-        // Non-Windows: passthrough — just exec the command directly
-        match run_passthrough(&args) {
-            Ok(code) => ExitCode::from(code),
-            Err(e) => {
-                eprintln!("octos-sandbox error: {e}");
-                ExitCode::from(1)
-            }
+    match run_command(&args) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("octos-sandbox error: {e}");
+            ExitCode::from(1)
         }
     }
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
-fn run_passthrough(args: &Args) -> eyre::Result<u8> {
+fn run_command(args: &Args) -> eyre::Result<u8> {
     use std::process::Command;
 
     let (prog, cmd_args) = args
@@ -338,7 +290,7 @@ fn probe_linux() -> eyre::Result<()> {
 /// actually granted. Setting the temp env vars only when `scratch` is `Some`
 /// leaves the normal writable-workspace path (no scratch) completely undisturbed.
 ///
-/// Extracted from `run_linux_sandboxed` so the env plumbing is unit-testable
+/// Extracted from `run_command` so the env plumbing is unit-testable
 /// without reaching the terminal `exec()`.
 #[cfg(target_os = "linux")]
 fn prepare_linux_command(
@@ -364,7 +316,7 @@ fn prepare_linux_command(
 }
 
 #[cfg(target_os = "linux")]
-fn run_linux_sandboxed(args: &Args) -> eyre::Result<u8> {
+fn run_command(args: &Args) -> eyre::Result<u8> {
     use eyre::WrapErr;
     use std::os::unix::process::CommandExt;
 
@@ -398,8 +350,8 @@ fn apply_linux_landlock(
 ) -> eyre::Result<Option<PathBuf>> {
     use eyre::{WrapErr, bail};
     use landlock::{
-        ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
-        make_bitflags, path_beneath_rules,
+        ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr,
+        RulesetStatus, make_bitflags, path_beneath_rules,
     };
 
     const SYSTEM_READ_PATHS: &[&str] = &[
@@ -423,7 +375,7 @@ fn apply_linux_landlock(
         "/lib64",
     ];
 
-    let abi = ABI::V1;
+    let abi = ABI::V5;
     let read_access = make_bitflags!(AccessFs::{ReadFile | ReadDir});
     let exec_access = read_access | AccessFs::Execute;
     let write_access = read_access | AccessFs::from_write(abi);
@@ -466,6 +418,7 @@ fn apply_linux_landlock(
     };
 
     let mut created = Ruleset::default()
+        .set_compatibility(CompatLevel::BestEffort)
         .handle_access(AccessFs::from_all(abi))?
         .create()?
         .add_rules(path_beneath_rules(SYSTEM_READ_PATHS, read_access))?
@@ -485,19 +438,26 @@ fn apply_linux_landlock(
     }
 
     let status = created.restrict_self()?;
-    if status.ruleset != RulesetStatus::FullyEnforced {
-        bail!(
-            "Landlock ruleset was not fully enforced: {:?}",
-            status.ruleset
-        );
+    if status.ruleset == RulesetStatus::NotEnforced {
+        bail!("Landlock ruleset was not enforced: {:?}", status.ruleset);
     }
 
     Ok(scratch_created)
 }
 
 #[cfg(target_os = "linux")]
-fn apply_linux_seccomp(allow_network: bool) -> eyre::Result<()> {
-    use eyre::WrapErr;
+fn disallowed_socket_families() -> [i32; 5] {
+    [
+        libc::AF_INET,
+        libc::AF_INET6,
+        libc::AF_UNIX,
+        libc::AF_PACKET,
+        libc::AF_VSOCK,
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_seccomp_filter(allow_network: bool) -> eyre::Result<seccompiler::BpfProgram> {
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
         SeccompRule,
@@ -511,21 +471,16 @@ fn apply_linux_seccomp(allow_network: bool) -> eyre::Result<()> {
         .collect();
 
     if !allow_network {
-        let internet_socket_rules = vec![
-            SeccompRule::new(vec![SeccompCondition::new(
+        let mut socket_rules = Vec::new();
+        for family in disallowed_socket_families() {
+            socket_rules.push(SeccompRule::new(vec![SeccompCondition::new(
                 0,
                 SeccompCmpArgLen::Dword,
                 SeccompCmpOp::Eq,
-                libc::AF_INET as u64,
-            )?])?,
-            SeccompRule::new(vec![SeccompCondition::new(
-                0,
-                SeccompCmpArgLen::Dword,
-                SeccompCmpOp::Eq,
-                libc::AF_INET6 as u64,
-            )?])?,
-        ];
-        rules.insert(libc::SYS_socket, internet_socket_rules);
+                family as u64,
+            )?])?);
+        }
+        rules.insert(libc::SYS_socket, socket_rules);
     }
 
     let filter: BpfProgram = SeccompFilter::new(
@@ -535,7 +490,14 @@ fn apply_linux_seccomp(allow_network: bool) -> eyre::Result<()> {
         std::env::consts::ARCH.try_into()?,
     )?
     .try_into()?;
+    Ok(filter)
+}
 
+#[cfg(target_os = "linux")]
+fn apply_linux_seccomp(allow_network: bool) -> eyre::Result<()> {
+    use eyre::WrapErr;
+
+    let filter = build_linux_seccomp_filter(allow_network)?;
     seccompiler::apply_filter(&filter).wrap_err("seccomp filter installation failed")?;
     Ok(())
 }
@@ -546,16 +508,55 @@ fn blocked_syscalls() -> Vec<i64> {
         libc::SYS_bpf,
         libc::SYS_finit_module,
         libc::SYS_init_module,
+        libc::SYS_io_uring_setup,
         libc::SYS_kexec_load,
+        libc::SYS_keyctl,
         libc::SYS_mount,
         libc::SYS_open_by_handle_at,
         libc::SYS_perf_event_open,
         libc::SYS_pivot_root,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
         libc::SYS_ptrace,
         libc::SYS_reboot,
         libc::SYS_umount2,
+        libc::SYS_unshare,
         libc::SYS_userfaultfd,
     ]
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod t13_linux_sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn t13_blocked_syscalls_include_io_uring_vm_unshare_keyctl() {
+        let blocked = blocked_syscalls();
+        for sc in [
+            libc::SYS_io_uring_setup,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_unshare,
+            libc::SYS_keyctl,
+        ] {
+            assert!(
+                blocked.contains(&sc),
+                "blocked_syscalls missing hardened syscall {sc}"
+            );
+        }
+        let families = disallowed_socket_families();
+        for fam in [
+            libc::AF_INET,
+            libc::AF_INET6,
+            libc::AF_UNIX,
+            libc::AF_PACKET,
+            libc::AF_VSOCK,
+        ] {
+            assert!(families.contains(&fam));
+        }
+        let filter = build_linux_seccomp_filter(false).expect("seccomp BPF must compile");
+        assert!(!filter.is_empty());
+    }
 }
 
 /// Minimal `LocalFree` binding. Mirrors `rappct`'s own private binding
@@ -725,7 +726,7 @@ fn set_package_dir_readonly(dir: &std::path::Path, sid_sddl: &str) -> eyre::Resu
 }
 
 #[cfg(windows)]
-fn run_sandboxed(args: &Args) -> eyre::Result<u8> {
+fn run_command(args: &Args) -> eyre::Result<u8> {
     use eyre::WrapErr;
     use rappct::acl::{self, AccessMask, ResourcePath};
     use rappct::launch::{JobLimits, LaunchOptions, StdioConfig, launch_in_container_with_io};

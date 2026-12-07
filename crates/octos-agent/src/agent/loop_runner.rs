@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use std::{collections::HashMap, collections::HashSet, collections::VecDeque};
+use std::{collections::HashMap, collections::HashSet};
 
 use eyre::Result;
 use octos_core::{Message, MessageRole, Task, TaskResult, TokenUsage};
@@ -27,8 +27,14 @@ use crate::hooks::{HookEvent, HookPayload, HookResult};
 use crate::loop_detect::LoopDetector;
 use crate::progress::ProgressEvent;
 use crate::prompt_context::PromptContextPhase;
-use crate::session::SessionLimits;
 use crate::tools::{TURN_ATTACHMENT_CTX, TurnAttachmentContext};
+
+pub type InlineToolApproval = Arc<
+    dyn Fn(crate::approval::PendingApprovalDraft) -> futures::future::BoxFuture<'static, bool>
+        + Send
+        + Sync,
+>;
+tokio::task_local! { static INLINE_TOOL_APPROVAL: Option<InlineToolApproval>; }
 
 const MAX_PARALLEL_TOOL_CALLS_PER_BATCH: usize = 8;
 /// #27d (R4) — per-TURN budget for feeding a malformed-tool-call diagnostic
@@ -101,6 +107,36 @@ impl TurnOutputLog {
         self.messages.push(message);
     }
 
+    /// The turn's `ConversationResponse` with its transcript, usage and
+    /// spend so far. Callers override the provider-derived fields
+    /// (reasoning, provider metadata, spawn-only synthesis, pending
+    /// approval) with struct-update syntax where they apply.
+    fn response(
+        &self,
+        turn: &LoopTurnState,
+        content: String,
+        files_modified: Vec<std::path::PathBuf>,
+        files_to_send: Vec<std::path::PathBuf>,
+        streamed: bool,
+        tool_results: &[(String, serde_json::Value)],
+    ) -> ConversationResponse {
+        ConversationResponse {
+            content,
+            reasoning_content: None,
+            provider_metadata: None,
+            token_usage: turn.total_usage().clone(),
+            estimated_spend_usd: turn.priced_spend(),
+            files_modified,
+            files_to_send,
+            streamed,
+            messages: self.messages.clone(),
+            assistant_segments: self.provenance.clone(),
+            tool_results: tool_results.to_vec(),
+            synthesized_from_spawn_only: false,
+            pending_approval: None,
+        }
+    }
+
     fn extend(&mut self, messages: impl IntoIterator<Item = Message>) {
         for message in messages {
             self.push(message);
@@ -114,21 +150,7 @@ fn attach_conversation_progress(
     log: &TurnOutputLog,
 ) -> eyre::Report {
     let message = error.to_string();
-    let partial = ConversationResponse {
-        content: String::new(),
-        reasoning_content: None,
-        provider_metadata: None,
-        token_usage: turn.total_usage().clone(),
-        estimated_spend_usd: turn.priced_spend(),
-        files_modified: Vec::new(),
-        files_to_send: Vec::new(),
-        streamed: false,
-        messages: log.messages.clone(),
-        assistant_segments: log.provenance.clone(),
-        tool_results: Vec::new(),
-        synthesized_from_spawn_only: false,
-        pending_approval: None,
-    };
+    let partial = log.response(turn, String::new(), Vec::new(), Vec::new(), false, &[]);
     attach_partial_usage(error, turn.total_usage().clone())
         .wrap_err(super::FailedConversationProgress { partial, message })
 }
@@ -271,53 +293,6 @@ fn split_tool_calls(
     tool_calls.chunks(batch_size).collect()
 }
 
-/// M8.5 tier 1 safety helper: collect the set of `tool_call_id`s that are
-/// currently in an unresolved state (i.e. an assistant tool call whose
-/// matching [`MessageRole::Tool`] reply has not landed yet). Those IDs are
-/// passed to the tier-1 prune pass as "protected" so we never drop a tool
-/// result that a pending retry/contract-gate handler still needs.
-///
-/// Works purely off the message list so it also covers contract-gated
-/// artifacts that are referenced by message indices — content-clearing
-/// preserves indices, but full pruning would not, so the prune pass
-/// explicitly skips these.
-fn collect_protected_tool_call_ids(messages: &[Message]) -> Vec<String> {
-    let mut requested: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for msg in messages {
-        match msg.role {
-            MessageRole::Assistant => {
-                if let Some(ref calls) = msg.tool_calls {
-                    for call in calls {
-                        requested.insert(call.id.clone());
-                    }
-                }
-            }
-            MessageRole::Tool => {
-                if let Some(ref id) = msg.tool_call_id {
-                    answered.insert(id.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-    requested.difference(&answered).cloned().collect()
-}
-
-/// M8.5 tier 2 helper: returns a `ChatConfig` with the agent's tier-2
-/// `context_management` payload attached when the active provider is
-/// Anthropic-flavoured.  Returns a clone with the field left as-is in every
-/// other case so non-Anthropic providers never see the Anthropic-only
-/// header.
-fn with_tier2_context_management(config: &ChatConfig, agent: &Agent) -> ChatConfig {
-    let Some(payload) = agent.build_tier2_context_management() else {
-        return config.clone();
-    };
-    let mut out = config.clone();
-    out.context_management = Some(payload);
-    out
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShellRetryRecoveryKind {
     DiffLikeSuccess,
@@ -431,6 +406,13 @@ impl Drop for PersistentRetryStateGuard {
 }
 
 impl Agent {
+    pub async fn with_inline_tool_approval<T>(
+        approve: Option<InlineToolApproval>,
+        future: impl Future<Output = T>,
+    ) -> T {
+        INLINE_TOOL_APPROVAL.scope(approve, future).await
+    }
+
     /// Classify a raw error escaping the agent loop into a `HarnessError`,
     /// increment the `octos_loop_error_total{variant, recovery}` counter, and
     /// emit a structured error event via the local harness event sink (if
@@ -771,76 +753,6 @@ impl Agent {
         }
     }
 
-    pub(super) fn enforce_session_limits_on_tool_calls(
-        &self,
-        response: &ChatResponse,
-    ) -> (ChatResponse, Vec<Message>) {
-        let Some(limits) = self.session_limits.as_ref() else {
-            return (response.clone(), Vec::new());
-        };
-        if response.tool_calls.is_empty() {
-            return (response.clone(), Vec::new());
-        }
-
-        let mut usage = self.session_usage.lock().unwrap_or_else(|e| e.into_inner());
-        let round_allowed = limits
-            .max_tool_rounds
-            .is_none_or(|max_rounds| usage.tool_rounds < max_rounds);
-
-        let mut allowed_calls = Vec::new();
-        let mut blocked_messages = Vec::new();
-        let mut recorded_round = false;
-
-        for tool_call in &response.tool_calls {
-            if !round_allowed {
-                blocked_messages.push(session_limit_message(
-                    tool_call,
-                    format!(
-                        "[SESSION LIMIT] Tool '{}' exceeded the workflow tool-round budget. Do not retry this tool in this run.",
-                        tool_call.name
-                    ),
-                ));
-                continue;
-            }
-
-            let effective = self.effective_tool_call(tool_call);
-            let limiting_name = if !check_per_tool_limit(&usage, &tool_call.name, limits) {
-                &tool_call.name
-            } else {
-                &effective.name
-            };
-            let call_allowed = check_per_tool_limit(&usage, limiting_name, limits);
-            if call_allowed {
-                if !recorded_round {
-                    usage.record_tool_round();
-                    recorded_round = true;
-                }
-                usage.record_tool_call(&tool_call.name);
-                if effective.name != tool_call.name {
-                    usage.record_tool_call(&effective.name);
-                }
-                allowed_calls.push(tool_call.clone());
-            } else {
-                let max_calls = limits
-                    .per_tool_limits
-                    .get(limiting_name)
-                    .copied()
-                    .unwrap_or_default();
-                blocked_messages.push(session_limit_message(
-                    tool_call,
-                    format!(
-                        "[SESSION LIMIT] Tool '{}' exceeded its workflow limit (max {}). Do not retry this tool in this run.",
-                        limiting_name, max_calls
-                    ),
-                ));
-            }
-        }
-
-        let mut limited = response.clone();
-        limited.tool_calls = allowed_calls;
-        (limited, blocked_messages)
-    }
-
     /// Build a `ChatConfig` with optional `chat_max_tokens` / `chat_temperature`
     /// overrides from `AgentConfig`. Delegates to [`build_chat_config`].
     fn chat_config(&self) -> ChatConfig {
@@ -1049,19 +961,7 @@ impl Agent {
                 // execution.rs so conversation + task loops compose the same
                 // prompt. This is where realtime sensor summary gets appended
                 // once per turn (bounded by `sensor_budget_tokens`).
-                let mut messages = vec![Message {
-                    role: MessageRole::System,
-                    content: super::execution::compose_system_prompt(self),
-                    media: vec![],
-                    tool_calls: None,
-                    tool_call_id: None,
-                    reasoning_content: None,
-                    client_message_id: None,
-                    thread_id: None,
-                    timestamp: chrono::Utc::now(),
-                    source: None,
-                    participant: None,
-                }];
+                let mut messages = vec![Message::system(super::execution::compose_system_prompt(self))];
 
                 // #1587: session-start conversational episodic recall.
                 // Recall on an EMPTY-history turn — normally the first turn
@@ -1263,21 +1163,14 @@ impl Agent {
                             // user's message (turn_output_log) and surface the
                             // deny reason as the assistant content. The LLM is
                             // never called.
-                            return Ok(ConversationResponse {
-                                content: message,
-                                reasoning_content: None,
-                                provider_metadata: None,
-                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
+                            return Ok(turn_output_log.response(
+                                &turn,
+                                message,
                                 files_modified,
                                 files_to_send,
-                                streamed: false,
-                                assistant_segments: turn_output_log.provenance.clone(),
-                                messages: turn_output_log.messages.clone(),
-                                tool_results: tool_structured_metadata.clone(),
-                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
-                            });
+                                false,
+                                &tool_structured_metadata,
+                            ));
                         }
                         HookResult::Context(contexts) => {
                             // Inject each hook's stdout as a per-turn System
@@ -1294,21 +1187,9 @@ impl Agent {
                                 }
                                 messages.insert(
                                     1,
-                                    Message {
-                                        role: MessageRole::System,
-                                        content: format!(
+                                    Message::system(format!(
                                             "[UserPromptSubmit hook context]\n{trimmed}"
-                                        ),
-                                        media: vec![],
-                                        tool_calls: None,
-                                        tool_call_id: None,
-                                        reasoning_content: None,
-                                        client_message_id: None,
-                                        thread_id: None,
-                                        timestamp: chrono::Utc::now(),
-                                        source: None,
-                                        participant: None,
-                                    },
+                                        )),
                                 );
                             }
                         }
@@ -1351,21 +1232,14 @@ impl Agent {
                         let notice = "Turn stopped by user: in-flight tool calls were cancelled (subprocesses terminated).";
                         messages.push(Message::assistant(notice));
                         turn_output_log.push(Message::assistant(notice));
-                        return Ok(ConversationResponse {
-                            content: notice.to_owned(),
-                            reasoning_content: None,
-                            provider_metadata: None,
-                            token_usage: turn.total_usage().clone(),
-                            estimated_spend_usd: turn.priced_spend(),
+                        return Ok(turn_output_log.response(
+                            &turn,
+                            notice.to_owned(),
                             files_modified,
                             files_to_send,
-                            streamed: false,
-                            assistant_segments: turn_output_log.provenance.clone(),
-                            messages: turn_output_log.messages.clone(),
-                            tool_results: tool_structured_metadata.clone(),
-                            synthesized_from_spawn_only: false,
-                            pending_approval: None,
-                        });
+                            false,
+                            &tool_structured_metadata,
+                        ));
                     }
                     // Reflections stay at their original chronological position.
                     // Re-appending an old checkpoint as the newest row makes
@@ -1389,21 +1263,14 @@ impl Agent {
                         ) {
                             turn.record_budget_stop(&stop);
                             // Skip system prompt + history; return only new messages
-                            return Ok(ConversationResponse {
-                                content: stop.message(),
-                                reasoning_content: None,
-                                provider_metadata: None,
-                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
+                            return Ok(turn_output_log.response(
+                                &turn,
+                                stop.message(),
                                 files_modified,
                                 files_to_send,
-                                streamed: false,
-                                assistant_segments: turn_output_log.provenance.clone(),
-                                messages: turn_output_log.messages.clone(),
-                                tool_results: tool_structured_metadata.clone(),
-                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
-                            });
+                                false,
+                                &tool_structured_metadata,
+                            ));
                         }
                         // #1691: grace was granted (we did not return) — this is
                         // the FINAL iteration. Tell the model to deliver now
@@ -1452,15 +1319,6 @@ impl Agent {
                         )));
                         budget_reminder_sent = true;
                     }
-                    // Realtime heartbeat: beat first, then abort the iteration
-                    // with a typed error if the controller reports stalled.
-                    // A None controller / disabled config is a no-op so the
-                    // 830+ existing tests see identical behavior.
-                    // #1969: a heartbeat interrupt/stall is an error EXIT too —
-                    // carry the turn's accumulated usage out with it.
-                    if let Err(e) = self.beat_heartbeat(iteration) {
-                        return Err(attach_conversation_progress(e, &turn, &turn_output_log));
-                    }
                     self.reporter()
                         .report(ProgressEvent::Thinking { iteration });
 
@@ -1488,12 +1346,6 @@ impl Agent {
                             self.save_conversation_episode(summary).await;
                         }
                     }
-                    // Harness M8.5 tier 1: cheap in-place stale/oversized
-                    // tool-result pruning. Runs every iteration (including
-                    // the first so large bootstrap payloads shrink before
-                    // tier 3 considers whether to summarise).
-                    let protected_ids = collect_protected_tool_call_ids(&messages);
-                    self.run_tier1_compaction(&mut messages, &protected_ids, tier1_pass(iteration));
                     // #2135 review P1: a provider that learns its true
                     // context window asynchronously (the local probe) must
                     // resolve BEFORE the trim below reads context_window() —
@@ -1547,13 +1399,7 @@ impl Agent {
                         reflecting: false,
                     });
 
-                    // M8.5 tier 2: optionally decorate the outgoing ChatConfig
-                    // with the Anthropic `context_management` payload so the
-                    // server can clear old tool uses on its side. Non-Anthropic
-                    // providers ignore `context_management` via
-                    // `skip_serializing_if`. Built BEFORE the checkpoint so the
-                    // reflection request derives from the exact action config.
-                    let call_config = with_tier2_context_management(&config, self);
+                    let call_config = config.clone();
 
                     // A convergence threshold is a soft checkpoint, never a
                     // terminal budget. Run one private, tools-disabled LLM
@@ -1605,13 +1451,14 @@ impl Agent {
                             );
                         }
                         match self
-                            .call_llm_with_hooks_silent(
+                            .call_llm_with_hooks(
                                 &checkpoint_messages,
                                 &tools_spec,
                                 &checkpoint_config,
                                 iteration,
                                 &total_usage,
                                 &mut turn,
+                                /*emit_progress=*/ false,
                                 tracker,
                             )
                             .await
@@ -1702,6 +1549,7 @@ impl Agent {
                             iteration,
                             &total_usage,
                             &mut turn,
+                            /*emit_progress=*/ true,
                             tracker,
                         )
                         .await
@@ -1738,6 +1586,7 @@ impl Agent {
                                     iteration,
                                     &total_usage,
                                     &mut turn,
+                                    /*emit_progress=*/ true,
                                     tracker,
                                 )
                                 .await
@@ -1962,21 +1811,16 @@ impl Agent {
                             }
                             self.emit_cost_update(&turn, &response, attributed_cost);
                             return Ok(ConversationResponse {
-                                content,
                                 reasoning_content: response.reasoning_content.clone(),
-                                provider_metadata: Some(
-                                    self.llm.provider_metadata_for_index(response.provider_index),
-                                ),
-                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                files_modified,
-                                files_to_send,
-                                streamed,
-                                assistant_segments: turn_output_log.provenance.clone(),
-                                messages: turn_output_log.messages,
-                                tool_results: tool_structured_metadata.clone(),
-                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
+                                provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
+                                ..turn_output_log.response(
+                                    &turn,
+                                    content,
+                                    files_modified,
+                                    files_to_send,
+                                    streamed,
+                                    &tool_structured_metadata,
+                                )
                             });
                         }
                         StopReason::ToolUse => {
@@ -2002,21 +1846,14 @@ impl Agent {
                                         tool = %tc.name,
                                         "terminal tool retried in the same turn; stopping before execution"
                                     );
-                                    return Ok(ConversationResponse {
-                                        content: terminal_tool_retry_message(&tc.name),
-                                        reasoning_content: None,
-                                        provider_metadata: None,
-                                        token_usage: turn.total_usage().clone(),
-                                        estimated_spend_usd: turn.priced_spend(),
+                                    return Ok(turn_output_log.response(
+                                        &turn,
+                                        terminal_tool_retry_message(&tc.name),
                                         files_modified,
                                         files_to_send,
                                         streamed,
-                                        assistant_segments: turn_output_log.provenance.clone(),
-                                        messages: turn_output_log.messages.clone(),
-                                        tool_results: tool_structured_metadata.clone(),
-                                        synthesized_from_spawn_only: false,
-                                        pending_approval: None,
-                                    });
+                                        &tool_structured_metadata,
+                                    ));
                                 }
                                 // Identical calls can observe changing external
                                 // state. Inline mode checks the actual results
@@ -2136,21 +1973,14 @@ impl Agent {
                                             "shell spiral terminal: returning recovered content as final assistant reply"
                                         );
                                         self.emit_cost_update(&turn, &response, attributed_cost);
-                                        return Ok(ConversationResponse {
-                                            content: terminal_content,
-                                            reasoning_content: None,
-                                            provider_metadata: None,
-                                            token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
+                                        return Ok(turn_output_log.response(
+                                            &turn,
+                                            terminal_content,
                                             files_modified,
                                             files_to_send,
                                             streamed,
-                                            assistant_segments: turn_output_log.provenance.clone(),
-                                            messages: turn_output_log.messages.clone(),
-                                            tool_results: tool_structured_metadata.clone(),
-                                            synthesized_from_spawn_only: false,
-                                pending_approval: None,
-                                        });
+                                            &tool_structured_metadata,
+                                        ));
                                     }
                                     self.emit_cost_update(&turn, &response, attributed_cost);
                                     // #1765 v1 escalation: the doom guard
@@ -2168,23 +1998,14 @@ impl Agent {
                                             streak,
                                             "doom loop detected — aborting turn before the next LLM call (#1765)"
                                         );
-                                        return Ok(ConversationResponse {
-                                            content: doom_loop_terminal_message(
-                                                &tc.name, streak,
-                                            ),
-                                            reasoning_content: None,
-                                            provider_metadata: None,
-                                            token_usage: turn.total_usage().clone(),
-                                            estimated_spend_usd: turn.priced_spend(),
+                                        return Ok(turn_output_log.response(
+                                            &turn,
+                                            doom_loop_terminal_message(&tc.name, streak),
                                             files_modified,
                                             files_to_send,
                                             streamed,
-                                            assistant_segments: turn_output_log.provenance.clone(),
-                                            messages: turn_output_log.messages.clone(),
-                                            tool_results: tool_structured_metadata.clone(),
-                                            synthesized_from_spawn_only: false,
-                                            pending_approval: None,
-                                        });
+                                            &tool_structured_metadata,
+                                        ));
                                     }
                                     let Some(warning) = cycle_warning else {
                                         // Unreachable: doom returned above and
@@ -2239,21 +2060,14 @@ impl Agent {
                                             warn!(
                                                 "loop detected AGAIN after warning was already injected — terminating turn"
                                             );
-                                            return Ok(ConversationResponse {
-                                                content: loop_detected_terminal_message(),
-                                                reasoning_content: None,
-                                                provider_metadata: None,
-                                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
+                                            return Ok(turn_output_log.response(
+                                                &turn,
+                                                loop_detected_terminal_message(),
                                                 files_modified,
                                                 files_to_send,
                                                 streamed,
-                                                assistant_segments: turn_output_log.provenance.clone(),
-                                                messages: turn_output_log.messages.clone(),
-                                                tool_results: tool_structured_metadata.clone(),
-                                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
-                                            });
+                                                &tool_structured_metadata,
+                                            ));
                                         }
                                     }
                                 }
@@ -2355,23 +2169,16 @@ impl Agent {
                             if let Some(draft) = iter_pending_approval {
                                 self.emit_cost_update(&turn, &sanitized_response, attributed_cost);
                                 return Ok(ConversationResponse {
-                                    content: String::new(),
-                                    reasoning_content: None,
-                                    provider_metadata: Some(
-                                        self.llm.provider_metadata_for_index(
-                                            sanitized_response.provider_index,
-                                        ),
-                                    ),
-                                    token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                    files_modified,
-                                    files_to_send,
-                                    streamed,
-                                    assistant_segments: turn_output_log.provenance.clone(),
-                                    messages: turn_output_log.messages.clone(),
-                                    tool_results: tool_structured_metadata.clone(),
-                                    synthesized_from_spawn_only: false,
+                                    provider_metadata: Some(self.llm.provider_metadata_for_index(sanitized_response.provider_index)),
                                     pending_approval: Some(draft),
+                                    ..turn_output_log.response(
+                                        &turn,
+                                        String::new(),
+                                        files_modified,
+                                        files_to_send,
+                                        streamed,
+                                        &tool_structured_metadata,
+                                    )
                                 });
                             }
 
@@ -2463,23 +2270,15 @@ impl Agent {
                                 );
                                 self.emit_cost_update(&turn, &response, attributed_cost);
                                 return Ok(ConversationResponse {
-                                    content: terminal_content,
-                                    reasoning_content: None,
-                                    provider_metadata: Some(
-                                        self.llm.provider_metadata_for_index(
-                                            response.provider_index,
-                                        ),
-                                    ),
-                                    token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                    files_modified,
-                                    files_to_send,
-                                    streamed,
-                                    assistant_segments: turn_output_log.provenance.clone(),
-                                    messages: turn_output_log.messages.clone(),
-                                    tool_results: tool_structured_metadata.clone(),
-                                    synthesized_from_spawn_only: false,
-                                pending_approval: None,
+                                    provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
+                                    ..turn_output_log.response(
+                                        &turn,
+                                        terminal_content,
+                                        files_modified,
+                                        files_to_send,
+                                        streamed,
+                                        &tool_structured_metadata,
+                                    )
                                 });
                             }
 
@@ -2641,19 +2440,7 @@ impl Agent {
                                         )
                                     };
                                     return Ok(ConversationResponse {
-                                        content,
-                                        reasoning_content: None,
-                                        provider_metadata: Some(
-                                            self.llm.provider_metadata_for_index(response.provider_index),
-                                        ),
-                                        token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                        files_modified,
-                                        files_to_send,
-                                        streamed,
-                                        assistant_segments: turn_output_log.provenance.clone(),
-                                        messages: turn_output_log.messages.clone(),
-                                        tool_results: tool_structured_metadata.clone(),
+                                        provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
                                         // dspfac "two bubbles per turn" fix: this
                                         // branch synthesises `content` as the
                                         // "Background work started for `<tool>`..."
@@ -2663,7 +2450,14 @@ impl Agent {
                                         // background result later emits its
                                         // canonical v2 child envelope.
                                         synthesized_from_spawn_only: true,
-                                pending_approval: None,
+                                        ..turn_output_log.response(
+                                            &turn,
+                                            content,
+                                            files_modified,
+                                            files_to_send,
+                                            streamed,
+                                            &tool_structured_metadata,
+                                        )
                                     });
                                 }
                             }
@@ -2709,21 +2503,16 @@ impl Agent {
                             };
                             // Preserve partial output while retaining the provider truncation status.
                             let partial = ConversationResponse {
-                                content,
                                 reasoning_content: response.reasoning_content.clone(),
-                                provider_metadata: Some(
-                                    self.llm.provider_metadata_for_index(response.provider_index),
-                                ),
-                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                files_modified,
-                                files_to_send,
-                                streamed,
-                                assistant_segments: turn_output_log.provenance.clone(),
-                                messages: turn_output_log.messages,
-                                tool_results: tool_structured_metadata.clone(),
-                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
+                                provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
+                                ..turn_output_log.response(
+                                    &turn,
+                                    content,
+                                    files_modified,
+                                    files_to_send,
+                                    streamed,
+                                    &tool_structured_metadata,
+                                )
                             };
                             return Err(attach_partial_usage(
                                 super::IncompleteResponseError { partial }.into(),
@@ -2736,25 +2525,19 @@ impl Agent {
                             self.emit_cost_update(&turn, &response, attributed_cost);
                             warn!("content filtered by provider safety/moderation after retries");
                             return Ok(ConversationResponse {
-                                content: response.content.unwrap_or_else(|| {
-                                    "[Content was blocked by the model's safety filter. \
-                                     Please rephrase your request.]"
-                                        .to_string()
-                                }),
-                                reasoning_content: None,
-                                provider_metadata: Some(
-                                    self.llm.provider_metadata_for_index(response.provider_index),
-                                ),
-                                token_usage: turn.total_usage().clone(),
-                                estimated_spend_usd: turn.priced_spend(),
-                                files_modified,
-                                files_to_send,
-                                streamed,
-                                assistant_segments: turn_output_log.provenance.clone(),
-                                messages: turn_output_log.messages.clone(),
-                                tool_results: tool_structured_metadata.clone(),
-                                synthesized_from_spawn_only: false,
-                                pending_approval: None,
+                                provider_metadata: Some(self.llm.provider_metadata_for_index(response.provider_index)),
+                                ..turn_output_log.response(
+                                    &turn,
+                                    response.content.unwrap_or_else(|| {
+                                        "[Content was blocked by the model's safety filter. \
+                                         Please rephrase your request.]"
+                                            .to_string()
+                                    }),
+                                    files_modified,
+                                    files_to_send,
+                                    streamed,
+                                    &tool_structured_metadata,
+                                )
                             });
                         }
                     }
@@ -2900,12 +2683,6 @@ impl Agent {
 
                 let iteration = turn.advance_iteration();
                 let iter_start = Instant::now();
-                // Realtime heartbeat beat + stall check (no-op when realtime
-                // is disabled or unattached).
-                // #1969: carry accumulated usage out on an interrupt/stall exit.
-                if let Err(e) = self.beat_heartbeat(iteration) {
-                    return Err(attach_partial_usage(e, turn.total_usage().clone()));
-                }
                 self.reporter()
                     .report(ProgressEvent::Thinking { iteration });
 
@@ -2927,10 +2704,6 @@ impl Agent {
                         self.save_conversation_episode(summary).await;
                     }
                 }
-                // M8.5 tier 1: also runs in task mode so background workers
-                // benefit from the same cheap shrinkage before their LLM call.
-                let protected_ids = collect_protected_tool_call_ids(&messages);
-                self.run_tier1_compaction(&mut messages, &protected_ids, tier1_pass(iteration));
                 // #2135 re-review P1: task mode (delegated workers, MCP task
                 // runs) sizes its prompt here too — resolve a lazily-probed
                 // window before the trim reads context_window().
@@ -2955,8 +2728,7 @@ impl Agent {
                 );
                 let total_usage = turn.total_usage().clone();
 
-                // M8.5 tier 2: decorate the config with the Anthropic header.
-                let call_config = with_tier2_context_management(&config, self);
+                let call_config = config.clone();
                 let (mut response, _streamed, attributed_cost) = match self
                     .call_llm_with_hooks(
                         &messages,
@@ -2965,6 +2737,7 @@ impl Agent {
                         iteration,
                         &total_usage,
                         &mut turn,
+                        /*emit_progress=*/ true,
                         tracker,
                     )
                     .await
@@ -3518,7 +3291,7 @@ impl Agent {
         // executed non-matching peers): not executing anything around a
         // gated call is simpler and strictly safer.
         if let Some(rules) = self.config.human_approval_rules.as_ref() {
-            let matched = response.tool_calls.iter().find_map(|tc| {
+            let mut candidates = response.tool_calls.iter().filter_map(|tc| {
                 self.tools.get(&tc.name)?;
                 let outer = wire_response
                     .tool_calls
@@ -3536,6 +3309,22 @@ impl Agent {
                 rule.tools = vec![tc.name.clone()];
                 Some((tc.name.clone(), tc.id.clone(), tc.arguments.clone(), rule))
             });
+            let mut matched = candidates.next();
+            if let Ok(Some(approve)) = INLINE_TOOL_APPROVAL.try_with(Clone::clone) {
+                while let Some((name, id, args, rule)) = matched.as_mut() {
+                    let draft = crate::approval::HumanApprovalRules::new(vec![rule.clone()])
+                        .draft_for_tool_call(name, id, args.clone(), chrono::Utc::now());
+                    let approved = match draft {
+                        Ok(Some(draft)) => approve(draft).await,
+                        _ => false,
+                    };
+                    if !approved {
+                        rule.action = crate::approval::ApprovalRuleAction::Deny;
+                        break;
+                    }
+                    matched = candidates.next();
+                }
+            }
             if let Some((matched_name, matched_id, matched_args, rule)) = matched {
                 let matched_action = rule.action;
                 let rules = crate::approval::HumanApprovalRules::new(vec![rule]);
@@ -3646,9 +3435,7 @@ impl Agent {
             }
         }
 
-        let (limited_response, blocked_messages) =
-            self.enforce_session_limits_on_tool_calls(&wire_response);
-        let limited_response = self.effective_tool_response(&limited_response);
+        let limited_response = self.effective_tool_response(&wire_response);
         let collect_mutations =
             turn.mutation_progress_enabled() && mutation_response_eligible(&limited_response);
         let tool_batches = split_tool_calls(
@@ -3741,12 +3528,7 @@ impl Agent {
             sink.extend(tool_success);
         }
 
-        let mut merged = merge_tool_messages_in_order(
-            &response,
-            &limited_response,
-            tool_messages,
-            blocked_messages,
-        );
+        let mut merged = tool_messages;
 
         // Record executed `(tool_name, args, text result)` tuples. Repeated
         // one- to three-step patterns append a soft hint to the real result.
@@ -4014,71 +3796,6 @@ fn is_productive_tool_message(content: &str) -> bool {
     // messages like "File too large..." or "Symlinks are not allowed" fall
     // under this bound so they never inflate the productive counter.
     trimmed.len() >= 128 && !trimmed.to_ascii_lowercase().contains("failed to")
-}
-
-fn check_per_tool_limit(
-    usage: &crate::session::SessionUsage,
-    tool_name: &str,
-    limits: &SessionLimits,
-) -> bool {
-    limits
-        .per_tool_limits
-        .get(tool_name)
-        .is_none_or(|max_calls| usage.tool_calls.get(tool_name).copied().unwrap_or(0) < *max_calls)
-}
-
-fn session_limit_message(tool_call: &octos_core::ToolCall, content: String) -> Message {
-    Message {
-        role: MessageRole::Tool,
-        content,
-        media: vec![],
-        tool_calls: None,
-        tool_call_id: Some(tool_call.id.clone()),
-        reasoning_content: None,
-        client_message_id: None,
-        thread_id: None,
-        timestamp: chrono::Utc::now(),
-        source: None,
-        participant: None,
-    }
-}
-
-fn merge_tool_messages_in_order(
-    original_response: &ChatResponse,
-    limited_response: &ChatResponse,
-    executed_messages: Vec<Message>,
-    blocked_messages: Vec<Message>,
-) -> Vec<Message> {
-    if blocked_messages.is_empty() {
-        return executed_messages;
-    }
-
-    let mut executed_by_id: VecDeque<Message> = executed_messages.into();
-    let blocked_by_id: HashMap<String, Message> = blocked_messages
-        .into_iter()
-        .filter_map(|message| message.tool_call_id.clone().map(|id| (id, message)))
-        .collect();
-
-    let allowed_ids: std::collections::HashSet<&str> = limited_response
-        .tool_calls
-        .iter()
-        .map(|tool_call| tool_call.id.as_str())
-        .collect();
-
-    let mut ordered = Vec::new();
-    for tool_call in &original_response.tool_calls {
-        if !allowed_ids.contains(tool_call.id.as_str()) {
-            if let Some(message) = blocked_by_id.get(&tool_call.id) {
-                ordered.push(message.clone());
-            }
-            continue;
-        }
-        if let Some(message) = executed_by_id.pop_front() {
-            ordered.push(message);
-        }
-    }
-    ordered.extend(executed_by_id);
-    ordered
 }
 
 fn recover_shell_retry(
@@ -4449,19 +4166,7 @@ fn inject_loop_detected_synthetic_results_with_log(
 
     for (idx, tc) in sanitized_response.tool_calls.iter().enumerate() {
         let body = if idx == 0 { &primary_body } else { stub_body };
-        let tool_msg = Message {
-            role: MessageRole::Tool,
-            content: body.to_string(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tc.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        };
+        let tool_msg = super::tool_message(tc.id.clone(), body.to_string());
         messages.push(tool_msg.clone());
         rows_for_log.push(tool_msg);
     }
@@ -4514,18 +4219,6 @@ fn is_useful_shell_output(content: &str) -> bool {
         && !trimmed.is_empty()
         && trimmed != "Exit code: 0"
         && !trimmed.starts_with("(no output)")
-}
-
-/// Tier-1 pass for this iteration (spec kv-cache-friendly-compaction): the
-/// turn's first call may rewrite deep history (stale pruning); later
-/// iterations only clear oversized results near the prefix tail, keeping the
-/// provider prefix cache (KV) valid across the turn's iterations.
-fn tier1_pass(iteration: u32) -> crate::compaction_tiered::Tier1Pass {
-    if iteration == 1 {
-        crate::compaction_tiered::Tier1Pass::Full
-    } else {
-        crate::compaction_tiered::Tier1Pass::OversizedOnly
-    }
 }
 
 fn is_successful_shell_output(content: &str) -> bool {

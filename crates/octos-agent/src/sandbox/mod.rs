@@ -27,10 +27,10 @@ use tokio::process::Command;
 /// Environment variables blocked inside sandboxes (code injection vectors).
 ///
 /// Shared between sandbox backends and MCP server spawning. The canonical list
-/// lives in [`octos_core::env_hygiene`] (the bottom crate) so octos-core's own
+/// lives in [`octos_runtime_support::env_hygiene`] (the bottom crate) so octos-core's own
 /// controller-side git ops sanitize against the SAME set; re-exported here so
 /// every existing `octos_agent::sandbox::BLOCKED_ENV_VARS` reference is unchanged.
-pub use octos_core::env_hygiene::BLOCKED_ENV_VARS;
+pub use octos_runtime_support::env_hygiene::BLOCKED_ENV_VARS;
 
 /// Sandbox configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -221,7 +221,7 @@ pub struct SandboxConfig {
     /// - No sandbox grants every path for the command's whole run: every
     ///   command refuses while any folder is hidden, empty or not.
     #[serde(skip)]
-    pub hidden_folders: Option<octos_core::HiddenFolders>,
+    pub hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// See [`SandboxConfig::read_only_view`]. `root` and `excluded` are
@@ -1299,7 +1299,7 @@ pub fn create_sandbox(config: &SandboxConfig) -> Box<dyn Sandbox> {
 /// backend runs it.
 struct HiddenFolderGuard {
     inner: Box<dyn Sandbox>,
-    hidden: octos_core::HiddenFolders,
+    hidden: octos_runtime_support::HiddenFolders,
     read_allow_paths: Vec<String>,
 }
 
@@ -1332,37 +1332,10 @@ impl HiddenFolderGuard {
         let hidden = self.hidden.folders();
         let mut resolved = Vec::with_capacity(hidden.len());
         for registered in hidden {
-            match std::fs::canonicalize(&registered) {
-                Ok(folder) => {
-                    if self
-                        .hidden
-                        .resolve_existing_folder(&registered, &folder)
-                        .is_err()
-                    {
-                        return Some(HiddenConflict::Unaccountable);
-                    }
-                    resolved.push(folder);
-                }
-                Err(_) => match self
-                    .hidden
-                    .resolve_missing_folder(&registered, &command_roots)
-                {
-                    Ok(true) => match std::fs::canonicalize(&registered) {
-                        Ok(folder) => {
-                            if self
-                                .hidden
-                                .resolve_existing_folder(&registered, &folder)
-                                .is_err()
-                            {
-                                return Some(HiddenConflict::Unaccountable);
-                            }
-                            resolved.push(folder);
-                        }
-                        Err(_) => return Some(HiddenConflict::Unaccountable),
-                    },
-                    Ok(false) => {}
-                    Err(_) => return Some(HiddenConflict::Unaccountable),
-                },
+            match resolve_hidden_folder(&self.hidden, &registered, &command_roots) {
+                Ok(Some(folder)) => resolved.push(folder),
+                Ok(None) => {}
+                Err(_) => return Some(HiddenConflict::Unaccountable),
             }
         }
         resolved.iter().find_map(|folder| {
@@ -1690,6 +1663,54 @@ fn which_exists(bin: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Resolve a registered hidden folder to its real path, validating that the
+/// caller owns it. A missing folder is accounted for against `command_roots`:
+/// `Ok(None)` when it does not apply to this command, restored-and-revalidated
+/// otherwise. Any folder that fails validation or cannot be accounted for is
+/// an error, so every backend fails closed instead of running the command.
+pub(crate) fn resolve_hidden_folder(
+    hidden: &octos_runtime_support::HiddenFolders,
+    registered: &Path,
+    command_roots: &[PathBuf],
+) -> std::io::Result<Option<PathBuf>> {
+    let ownership = |folder: &Path, after: &str| {
+        hidden
+            .resolve_existing_folder(registered, folder)
+            .map_err(|reason| {
+                std::io::Error::other(format!(
+                    "hidden folder {} failed ownership validation{after}: {reason}",
+                    registered.display()
+                ))
+            })
+    };
+    match std::fs::canonicalize(registered) {
+        Ok(folder) => {
+            ownership(&folder, "")?;
+            Ok(Some(folder))
+        }
+        Err(error) => match hidden.resolve_missing_folder(registered, command_roots) {
+            Ok(true) => {
+                let folder = std::fs::canonicalize(registered).map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "hidden folder {} was restored but still cannot resolve: {error}",
+                            registered.display()
+                        ),
+                    )
+                })?;
+                ownership(&folder, " after restore")?;
+                Ok(Some(folder))
+            }
+            Ok(false) => Ok(None),
+            Err(reason) => Err(std::io::Error::other(format!(
+                "cannot resolve hidden folder {}: {error}; {reason}",
+                registered.display()
+            ))),
+        },
+    }
 }
 
 #[cfg(test)]

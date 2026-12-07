@@ -82,12 +82,11 @@ impl UserStore {
     /// Get a single user by ID.
     pub fn get(&self, id: &str) -> Result<Option<User>> {
         validate_user_id(id)?;
-        let path = self.user_path(id);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let content = std::fs::read_to_string(&path)
-            .wrap_err_with(|| format!("failed to read user: {id}"))?;
+        let content = match std::fs::read_to_string(self.user_path(id)) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).wrap_err_with(|| format!("failed to read user: {id}")),
+        };
         let user = serde_json::from_str(&content)
             .wrap_err_with(|| format!("failed to parse user: {id}"))?;
         Ok(Some(user))
@@ -95,8 +94,13 @@ impl UserStore {
 
     /// Find a user by email address.
     pub fn get_by_email(&self, email: &str) -> Result<Option<User>> {
-        let email_lower = email.to_lowercase();
         let users = self.list()?;
+        if email.is_ascii() {
+            return Ok(users
+                .into_iter()
+                .find(|u| u.email.eq_ignore_ascii_case(email)));
+        }
+        let email_lower = email.to_lowercase();
         Ok(users
             .into_iter()
             .find(|u| u.email.to_lowercase() == email_lower))
@@ -105,31 +109,10 @@ impl UserStore {
     /// Save a user (create or update).
     pub fn save(&self, user: &User) -> Result<()> {
         validate_user_id(&user.id)?;
-
         let path = self.user_path(&user.id);
         let content = serde_json::to_string_pretty(user).wrap_err("failed to serialize user")?;
-
-        // Atomic write: write to temp file then rename
-        let tmp_path = path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, &content)
-            .wrap_err_with(|| format!("failed to write user: {}", tmp_path.display()))?;
-        std::fs::rename(&tmp_path, &path)
-            .wrap_err_with(|| format!("failed to rename user file: {}", path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            if let Err(e) = std::fs::set_permissions(&path, perms) {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "failed to set restrictive permissions on user file"
-                );
-            }
-        }
-
-        Ok(())
+        crate::private_file::write_private_atomic(&path, content.as_bytes())
+            .wrap_err_with(|| format!("failed to write user: {}", path.display()))
     }
 
     /// Delete a user by ID. The id is tombstoned: self-registration must
@@ -142,22 +125,23 @@ impl UserStore {
         // survives a failed tombstone, and a retry after an interrupted
         // delete (record gone, marker missing) repairs the marker.
         self.tombstone(id)?;
-        let path = self.user_path(id);
-        if !path.exists() {
-            return Ok(false);
+        match std::fs::remove_file(self.user_path(id)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).wrap_err_with(|| format!("failed to delete user: {id}")),
         }
-        std::fs::remove_file(&path).wrap_err_with(|| format!("failed to delete user: {id}"))?;
-        Ok(true)
     }
 
     /// Record `id` as deleted. Idempotent; the marker is a small JSON file
     /// under `.deleted/` (skipped by `list`, which only reads `*.json`).
     pub fn tombstone(&self, id: &str) -> Result<()> {
         validate_user_id(id)?;
-        let dir = self.users_dir.join(".deleted");
-        std::fs::create_dir_all(&dir).wrap_err("failed to create tombstone dir")?;
+        let path = self.tombstone_path(id);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).wrap_err("failed to create tombstone dir")?;
+        }
         std::fs::write(
-            dir.join(format!("{id}.json")),
+            path,
             format!("{{\"deleted_at\":\"{}\"}}", Utc::now().to_rfc3339()),
         )
         .wrap_err_with(|| format!("failed to tombstone user: {id}"))
@@ -166,16 +150,15 @@ impl UserStore {
     /// Whether `id` was deleted before (tombstoned). Registration treats a
     /// tombstoned id as taken, advancing to the suffix candidates.
     pub fn is_tombstoned(&self, id: &str) -> bool {
-        validate_user_id(id).is_ok()
-            && self
-                .users_dir
-                .join(".deleted")
-                .join(format!("{id}.json"))
-                .exists()
+        validate_user_id(id).is_ok() && self.tombstone_path(id).exists()
     }
 
     fn user_path(&self, id: &str) -> PathBuf {
         self.users_dir.join(format!("{id}.json"))
+    }
+
+    fn tombstone_path(&self, id: &str) -> PathBuf {
+        self.users_dir.join(".deleted").join(format!("{id}.json"))
     }
 }
 
@@ -184,42 +167,30 @@ impl UserStore {
 /// If only numeric or too short, uses the full local part with domain.
 pub fn email_to_user_id(email: &str) -> String {
     let local = email.split('@').next().unwrap_or(email);
-    let slug: String = local
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
+    let mut result = String::with_capacity(local.len().min(63));
+    let mut pending_hyphen = false;
+    for c in local.chars() {
+        if c.is_ascii_alphanumeric() {
+            if pending_hyphen && !result.is_empty() {
+                if result.len() >= 63 {
+                    break;
+                }
+                result.push('-');
             }
-        })
-        .collect();
-    // Trim leading/trailing hyphens, collapse consecutive hyphens
-    let slug = slug.trim_matches('-').to_string();
-    let mut result = String::new();
-    let mut last_was_hyphen = false;
-    for c in slug.chars() {
-        if c == '-' {
-            if !last_was_hyphen {
-                result.push(c);
-                last_was_hyphen = true;
+            if result.len() >= 63 {
+                break;
             }
+            result.push(c.to_ascii_lowercase());
+            pending_hyphen = false;
         } else {
-            result.push(c);
-            last_was_hyphen = false;
+            pending_hyphen = true;
         }
     }
-    // Truncate to 63 chars to stay within slug limits
-    let mut result: String = result.chars().take(63).collect();
-    // Trim any trailing hyphen produced by truncation
     while result.ends_with('-') {
         result.pop();
     }
     let id = if result.is_empty() {
         "user".into()
-    } else if !result.starts_with(|c: char| c.is_ascii_alphanumeric()) {
-        // Ensure the slug starts with an alphanumeric character
-        format!("u{result}")
     } else {
         result
     };

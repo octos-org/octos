@@ -64,7 +64,7 @@ pub(crate) const SUB_AGENT_DISPATCH_SCHEMA_VERSION: u32 = 1;
 /// [`HarnessEventPayload::SwarmDispatch`](crate::harness_events::HarnessEventPayload::SwarmDispatch)
 /// event and its nested
 /// [`HarnessSwarmDispatchEvent`](crate::harness_events::HarnessSwarmDispatchEvent)
-/// payload emitted when the `octos-swarm` primitive fans out a batch of
+/// payload emitted when a swarm dispatcher (formerly `octos-swarm`) fans out a batch of
 /// contracts to sub-agents. Callers MUST validate the version on
 /// deserialization via [`check_supported`] before using any v1-specific
 /// fields.

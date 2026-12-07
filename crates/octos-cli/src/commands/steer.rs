@@ -79,34 +79,29 @@ pub(crate) fn session_has_persistent_state(
     // Per-user layout: <root>/users/<base>/sessions/<topic>.jsonl AND the
     // observed real layout <root>/sessions/<base>/sessions/<topic>.jsonl
     // (project store nests per-user under sessions/).
-    let per_user_a = sessions_root
-        .join("users")
-        .join(&encoded_base)
-        .join("sessions")
-        .join(format!("{encoded_topic}.jsonl"));
-    if per_user_a.exists() {
-        return true;
-    }
-    let per_user_b = sessions_root
-        .join("sessions")
-        .join(&encoded_base)
-        .join("sessions")
-        .join(format!("{encoded_topic}.jsonl"));
-    if per_user_b.exists() {
+    let topic_file = format!("{encoded_topic}.jsonl");
+    if ["users", "sessions"].iter().any(|bucket| {
+        sessions_root
+            .join(bucket)
+            .join(&encoded_base)
+            .join("sessions")
+            .join(&topic_file)
+            .exists()
+    }) {
         return true;
     }
     // Fallback: inbox state (goal/monitor notes for this session).
     let safe_session = crate::autonomy::hash_session_for_inbox(session_id);
-    let inbox = instance_data_dir.join("inbox");
-    if let Ok(entries) = std::fs::read_dir(&inbox) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(&safe_session) {
-                return true;
-            }
-        }
-    }
-    false
+    std::fs::read_dir(instance_data_dir.join("inbox"))
+        .ok()
+        .is_some_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&safe_session)
+            })
+        })
 }
 
 /// Append one steer line (flock+append, monitor-notes idiom). Returns

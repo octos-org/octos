@@ -445,15 +445,11 @@ mod test_store {
     pub(super) fn root() -> Option<PathBuf> {
         ROOT.with(|slot| slot.borrow().clone())
     }
-    pub struct RootGuard {
-        previous: Option<PathBuf>,
-        _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
-    }
 
-    impl Drop for RootGuard {
-        fn drop(&mut self) {
-            ROOT.with(|slot| *slot.borrow_mut() = self.previous.take());
-        }
+    /// Redirect the thread-local credential store root for tests. `None`
+    /// restores the default backend.
+    pub fn override_root(root: Option<PathBuf>) {
+        ROOT.with(|slot| *slot.borrow_mut() = root);
     }
 
     #[cfg(unix)]
@@ -531,15 +527,7 @@ fn macos_unlock(password: &str) -> Result<()> {
 #[cfg(target_os = "macos")]
 fn macos_set_secret(name: &str, secret: &str) -> Result<()> {
     // Delete all existing entries for this name
-    loop {
-        let out = std::process::Command::new("security")
-            .args(["delete-generic-password", "-s", SERVICE, "-a", name])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => continue,
-            _ => break,
-        }
-    }
+    let _ = macos_delete_secret(name);
 
     // Add new entry
     let out = std::process::Command::new("security")
@@ -745,3 +733,6 @@ pub fn resolve_env_vars(env_vars: &HashMap<String, String>) -> HashMap<String, S
     }
     resolved
 }
+
+#[cfg(any(test, feature = "test-util"))]
+pub use test_store::override_root as test_override_secrets_root;

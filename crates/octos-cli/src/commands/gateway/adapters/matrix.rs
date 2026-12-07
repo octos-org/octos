@@ -20,12 +20,13 @@ pub fn register(
     // no virtual-user/bot management in this mode.
     if matrix_is_user_mode(entry) {
         let settings = MatrixUserChannelSettings::from_entry(entry)?;
-        let _ =
-            register_matrix_user_channel(channel_mgr, &settings, shutdown, data_dir, channel_index);
+        channel_mgr.register(settings.build_channel(shutdown.clone(), data_dir, channel_index));
         return Ok(());
     }
 
     let settings = MatrixChannelSettings::from_entry(entry)?;
-    let _ = register_matrix_channel(channel_mgr, matrix_channel, &settings, shutdown, data_dir);
+    let channel =
+        matrix_channel.get_or_insert_with(|| settings.build_channel(shutdown.clone(), data_dir));
+    channel_mgr.register(channel.clone());
     Ok(())
 }

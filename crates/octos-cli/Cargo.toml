@@ -19,6 +19,8 @@ office = { path = "../app-skills/office" }
 # `embed-llama` is enabled.
 octos-embed-llama = { workspace = true, optional = true }
 octos-core = { workspace = true }
+octos-ui-protocol = { workspace = true }
+octos-runtime-support = { workspace = true }
 # `github` feature on for Stage 2: enables the shared GitHub Releases client so
 # `octos update --check` + `octos doctor`'s Network category can reach the public
 # Releases API. Self-update mutation stays on the existing `updater.rs` (Stage 3).
@@ -30,6 +32,7 @@ octos-bus = { workspace = true }
 octos-workflows = { workspace = true }
 octos-store = { workspace = true }
 octos-services = { workspace = true }
+octos-server = { workspace = true }
 rmcp = { version = "2.1", default-features = false, features = ["client", "auth", "transport-streamable-http-client-reqwest"] }
 oauth2 = "5"
 # RFC-2 (issue #1291): `octos skills install` runs the manifest schema
@@ -53,6 +56,7 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value", "preserve_order"] }
 colored = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { workspace = true }
 iana-time-zone = { workspace = true }
 tokio = { workspace = true }
 eyre = { workspace = true }
@@ -65,6 +69,9 @@ rustyline = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
 sha2 = { workspace = true }
+hmac = "0.12"
+async-imap = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 semver = { workspace = true }
 fs2 = { workspace = true }
 cap-primitives = "4.0.3"
@@ -157,37 +164,37 @@ default = ["api", "embed-llama", "impersonate"]
 # needs cmake). A choice of this binary, not a default of octos-agent: a
 # `--no-default-features` build (the Android kernel) cross-compiles no
 # BoringSSL and simply leaves those engines out.
-impersonate = ["octos-agent/impersonate"]
+impersonate = ["octos-agent/impersonate", "octos-server/impersonate"]
 # In-process llama.cpp GGUF embedding provider. Wires
 # `embedding.provider = "llamacpp"` in create_embedder. Cross-platform — no
 # target gate — and defaults to the CPU backend; add an accelerator explicitly.
-embed-llama = ["dep:octos-embed-llama", "octos-embed-llama/embed-llama"]
-embed-llama-metal = ["embed-llama", "octos-embed-llama/metal"]
-embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda"]
+embed-llama = ["dep:octos-embed-llama", "octos-embed-llama/embed-llama", "octos-server/embed-llama"]
+embed-llama-metal = ["embed-llama", "octos-embed-llama/metal", "octos-server/embed-llama-metal"]
+embed-llama-cuda = ["embed-llama", "octos-embed-llama/cuda", "octos-server/embed-llama-cuda"]
 # `matrix` is pulled in unconditionally: the `/api/my/profile/matrix/*`
 # handlers and the admin dashboard's Matrix invite UI reference matrix-only
 # types (e.g. `octos_bus::MatrixInviteStore`), so the API cannot compile
 # without it.
-api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:hyper-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "octos-bus/api", "octos-bus/feishu", "octos-bus/wecom-bot", "octos-services/api", "matrix"]
+api = ["dep:axum", "dep:tower-http", "dep:tokio-util", "dep:hyper-util", "dep:futures", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:metrics-exporter-prometheus", "dep:lettre", "dep:rand", "dep:sysinfo", "dep:subtle", "dep:async-imap", "dep:tokio-rustls", "octos-bus/api", "octos-bus/feishu", "octos-bus/wecom-bot", "octos-services/api", "octos-server/api", "matrix"]
 # Deterministic AppUI protocol fixtures and evidence capture for explicit test
 # lanes only. Normal production binaries never enable this feature.
-transport-test-fixtures = ["api"]
-admin-bot = ["dep:futures", "api"]
-telegram = ["octos-bus/telegram"]
-discord = ["octos-bus/discord"]
-email = ["octos-bus/email"]
-feishu = ["octos-bus/feishu"]
-wecom = ["octos-bus/wecom"]
-matrix = ["octos-bus/matrix"]
-wecom-bot = ["octos-bus/wecom-bot"]
-git = ["octos-agent/git"]
-ast = ["octos-agent/ast"]
+transport-test-fixtures = ["api", "octos-server/transport-test-fixtures"]
+admin-bot = ["dep:futures", "api", "octos-server/admin-bot"]
+telegram = ["octos-bus/telegram", "octos-server/telegram"]
+discord = ["octos-bus/discord", "octos-server/discord"]
+email = ["octos-bus/email", "octos-server/email"]
+feishu = ["octos-bus/feishu", "octos-server/feishu"]
+wecom = ["octos-bus/wecom", "octos-server/wecom"]
+matrix = ["octos-bus/matrix", "octos-server/matrix"]
+wecom-bot = ["octos-bus/wecom-bot", "octos-server/wecom-bot"]
+git = ["octos-agent/git", "octos-server/git"]
+ast = ["octos-agent/ast", "octos-server/ast"]
 # Mp3 decode for the AudioNonSilent workspace-contract validator (.mp3 files).
 # Without it, validators on .mp3 artifacts return "feature not enabled" — see
 # `crates/octos-agent/src/validators.rs`. Fleet builds that ship the podcast
 # / fm_tts skills should enable this so the contract layer accepts the mp3
 # outputs they produce.
-audio_mp3 = ["octos-agent/audio_mp3"]
+audio_mp3 = ["octos-agent/audio_mp3", "octos-server/audio_mp3"]
 
 [lints]
 workspace = true
@@ -202,4 +209,5 @@ axum = { workspace = true }
 # don't see it; only `cargo test -p octos-cli`.
 octos-store = { workspace = true, features = ["test-util"] }
 octos-services = { workspace = true, features = ["test-util"] }
+octos-server = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true

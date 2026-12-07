@@ -27,3 +27,6 @@ octos-research = { path = "../../octos-research", features = ["http", "browser",
 
 [package.metadata.release]
 release = false
+
+[lints]
+workspace = true
