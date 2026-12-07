@@ -1,5 +1,22 @@
 //! UI Protocol v1 WebSocket transport.
 
+/// `let v = or_reply!(ws, id, result);` unwraps `Ok`, or sends the `Err` as the
+/// RPC error reply for `id` and returns (or runs the given exit, e.g. `continue`).
+macro_rules! or_reply {
+    ($ws:expr, $id:expr, $result:expr) => {
+        or_reply!($ws, $id, $result, return)
+    };
+    ($ws:expr, $id:expr, $result:expr, $exit:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = send_rpc_error($ws, Some($id), error);
+                $exit
+            }
+        }
+    };
+}
+
 use octos_ui_protocol::ui_protocol::user_question_cancelled_reasons;
 
 #[path = "oup/server_runtime.rs"]
@@ -36,7 +53,7 @@ mod memory_entries;
 mod memory_profile;
 #[path = "ui_protocol_memory_records.rs"]
 mod memory_records;
-use memory_profile::{resolve_memory_profile_id, resolve_memory_profile_runtime};
+use memory_profile::{auth_or_error, resolve_memory_profile_id, resolve_memory_profile_runtime};
 #[path = "ui_protocol_background_runs.rs"]
 pub(super) mod background_run_rpc;
 #[path = "ui_protocol_browser.rs"]
