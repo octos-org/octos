@@ -101,7 +101,7 @@ impl ResumePolicy {
     /// `retry_state` pins in-flight tool_call_ids so we don't drop a call
     /// the harness is about to replay. `workspace_root` when provided is
     /// stat'd and mtime-bumped — a missing path short-circuits to
-    /// [`SanitizeError::WorktreeMissing`] after the transcript has been
+    /// [`SanitizeError`] after the transcript has been
     /// sanitized (the report is still populated so callers can log it).
     pub fn sanitize(
         messages: Vec<Message>,
@@ -159,7 +159,7 @@ impl ResumePolicy {
                 WorktreeStatus::Present => {}
                 WorktreeStatus::Missing => {
                     report.worktree_missing = true;
-                    return Err(SanitizeError::WorktreeMissing {
+                    return Err(SanitizeError {
                         path: root.to_path_buf(),
                         report,
                     });

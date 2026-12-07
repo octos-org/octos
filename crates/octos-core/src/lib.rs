@@ -1,18 +1,16 @@
 //! Core types, task model, and protocols for octos.
 //!
 //! This crate defines the foundational types used across all octos crates:
-//! - Task model (Task, TaskStatus, TaskKind)
+//! - Task model (Task, TaskKind)
 //! - Agent roles and identifiers
-//! - Message protocol between agents
 //! - Context and result types
 
-pub mod abort;
+mod abort;
 pub mod bounded_read;
 pub mod gateway;
 pub mod media;
-mod message;
 pub mod resource_rules;
-pub mod resume;
+mod resume;
 pub mod secret_redaction;
 pub mod spend;
 mod task;
@@ -22,22 +20,19 @@ mod utils;
 
 pub use abort::{abort_response, is_abort_trigger};
 pub use gateway::{InboundMessage, METADATA_SENDER_USER_ID, MessageOrigin, OutboundMessage};
-pub use message::AgentMessage;
 pub use resume::{ReplacementStateRef, SanitizeError, SanitizeOutcome, SessionSanitizeReport};
 pub use task::{
     DecisionRecord, FileRecord, SESSION_SUMMARY_SCHEMA_VERSION, STALE_DECISION_PREFIX,
     SessionSummary, TASK_RESULT_SCHEMA_VERSION, Task, TaskContext, TaskKind, TaskResult,
-    TaskStatus, TokenUsage, UnsupportedSessionSummaryVersion,
+    TokenUsage, UnsupportedSessionSummaryVersion,
 };
 pub use types::{
-    AgentId, ClientMessageId, EpisodeRef, IdentityError, IdentityKind, MAIN_PROFILE_ID,
-    MESSAGE_PARTICIPANT_MAX_BYTES, Message, MessageRole, SessionKey, TaskId, ThreadId, ToolCall,
-    TurnId, is_reserved_channel_name,
+    AgentId, ClientMessageId, MAIN_PROFILE_ID, MESSAGE_PARTICIPANT_MAX_BYTES, Message, MessageRole,
+    SessionKey, TaskId, ThreadId, ToolCall, TurnId, is_reserved_channel_name,
 };
 pub use utils::{
-    SAFE_FILENAME_MAX_BYTES, TruncatedBy, TruncationReport, constant_time_eq, safe_filename,
-    tool_output_limit, truncate_head_tail, truncate_head_tail_report, truncate_utf8,
-    truncated_utf8,
+    TruncationReport, constant_time_eq, safe_filename, tool_output_limit, truncate_head_tail,
+    truncate_head_tail_report, truncate_utf8, truncated_utf8,
 };
 
 #[cfg(test)]

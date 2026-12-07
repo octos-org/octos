@@ -277,10 +277,7 @@ impl Agent {
 
         // Query episodic memory for relevant past experiences
         let query = match &task.kind {
-            octos_core::TaskKind::Plan { goal } => goal.clone(),
             octos_core::TaskKind::Code { instruction, .. } => instruction.clone(),
-            octos_core::TaskKind::Review { .. } => "code review".to_string(),
-            octos_core::TaskKind::Test { command } => command.clone(),
             octos_core::TaskKind::Custom { name, .. } => name.clone(),
         };
 
@@ -297,7 +294,6 @@ impl Agent {
 
         // Add the task as user message
         let task_content = match &task.kind {
-            octos_core::TaskKind::Plan { goal } => format!("Plan how to accomplish: {goal}"),
             octos_core::TaskKind::Code { instruction, files } => {
                 let files_str = files
                     .iter()
@@ -306,8 +302,6 @@ impl Agent {
                     .join(", ");
                 format!("Code task: {instruction}\nFiles in scope: {files_str}")
             }
-            octos_core::TaskKind::Review { diff } => format!("Review this diff:\n{diff}"),
-            octos_core::TaskKind::Test { command } => format!("Run test: {command}"),
             octos_core::TaskKind::Custom { name, params } => {
                 format!("Custom task '{name}': {params}")
             }

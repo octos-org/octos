@@ -2,80 +2,41 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::types::{AgentId, EpisodeRef, Message, TaskId};
+use crate::types::{Message, TaskId};
 
 /// A task is an atomic unit of work assigned to an agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     /// Unique identifier.
     pub id: TaskId,
-    /// Parent task ID (for subtasks).
-    pub parent_id: Option<TaskId>,
-    /// Current status.
-    pub status: TaskStatus,
     /// What kind of task this is.
     pub kind: TaskKind,
     /// Context passed to the agent.
     pub context: TaskContext,
-    /// Result after completion (if any).
-    pub result: Option<TaskResult>,
-    /// When the task was created.
-    pub created_at: DateTime<Utc>,
-    /// When the task was last updated.
-    pub updated_at: DateTime<Utc>,
 }
 
 impl Task {
     /// Create a new task with the given kind and context.
     pub fn new(kind: TaskKind, context: TaskContext) -> Self {
-        let now = Utc::now();
         Self {
             id: TaskId::new(),
-            parent_id: None,
-            status: TaskStatus::Pending,
             kind,
             context,
-            result: None,
-            created_at: now,
-            updated_at: now,
         }
     }
-}
-
-/// Task execution status.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum TaskStatus {
-    /// Waiting to be assigned.
-    Pending,
-    /// Currently being executed by an agent.
-    InProgress { agent_id: AgentId },
-    /// Blocked waiting for something.
-    Blocked { reason: String },
-    /// Successfully completed.
-    Completed,
-    /// Failed with an error.
-    Failed { error: String },
 }
 
 /// What kind of work the task represents.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TaskKind {
-    /// Plan: decompose a goal into subtasks.
-    Plan { goal: String },
     /// Code: write or modify code.
     Code {
         instruction: String,
         files: Vec<PathBuf>,
     },
-    /// Review: review code changes.
-    Review { diff: String },
-    /// Test: run tests or verification.
-    Test { command: String },
     /// Custom task type.
     Custom {
         name: String,
@@ -88,23 +49,8 @@ pub enum TaskKind {
 pub struct TaskContext {
     /// Working directory for the task.
     pub working_dir: PathBuf,
-    /// Git state (branch, uncommitted changes).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub git_state: Option<GitState>,
     /// Recent conversation turns (working memory).
     pub working_memory: Vec<Message>,
-    /// References to relevant past episodes.
-    pub episodic_refs: Vec<EpisodeRef>,
-    /// Files in scope for this task.
-    pub files_in_scope: Vec<PathBuf>,
-}
-
-/// Git repository state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GitState {
-    pub branch: String,
-    pub has_uncommitted_changes: bool,
-    pub head_commit: Option<String>,
 }
 
 /// Current durable ABI schema version for [`TaskResult`].
@@ -253,20 +199,6 @@ pub struct SessionSummary {
 pub const STALE_DECISION_PREFIX: &str = "[STALE]";
 
 impl SessionSummary {
-    /// Construct an empty summary pinned to the current schema version.
-    pub fn empty(goal: impl Into<String>) -> Self {
-        Self {
-            schema_version: SESSION_SUMMARY_SCHEMA_VERSION,
-            goal: goal.into(),
-            constraints: Vec::new(),
-            progress_done: Vec::new(),
-            progress_in_progress: Vec::new(),
-            decisions: Vec::new(),
-            files: Vec::new(),
-            next_steps: Vec::new(),
-        }
-    }
-
     /// Validate the schema version against the running harness.
     ///
     /// Returns `Ok(())` when the payload is at or below the current

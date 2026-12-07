@@ -31,7 +31,7 @@ use std::borrow::Cow;
 use serde_json::{Map, Value};
 
 /// Replacement inserted in place of every redacted secret.
-pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
+const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
 
 /// Containers nested deeper than this are serialized and treated as opaque
 /// text (redacted by the text rules) instead of being walked recursively.
@@ -188,7 +188,7 @@ pub fn redact_secrets_in_text(text: &str) -> Cow<'_, str> {
 }
 
 /// True when `text` contains anything [`redact_secrets_in_text`] would redact.
-pub(crate) fn contains_secret(text: &str) -> bool {
+fn contains_secret(text: &str) -> bool {
     Scanner::new(text).next_hit(0).is_some()
 }
 

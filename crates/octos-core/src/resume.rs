@@ -77,23 +77,17 @@ pub struct SanitizeOutcome {
     pub content_replacements: Vec<ReplacementStateRef>,
 }
 
-/// Reasons session resume refuses to return a clean outcome.
+/// Error returned when session resume refuses because the configured
+/// `workspace_root` no longer exists on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SanitizeError {
-    /// The configured `workspace_root` no longer exists on disk.
-    WorktreeMissing {
-        path: PathBuf,
-        report: SessionSanitizeReport,
-    },
+pub struct SanitizeError {
+    pub path: PathBuf,
+    pub report: SessionSanitizeReport,
 }
 
 impl std::fmt::Display for SanitizeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::WorktreeMissing { path, .. } => {
-                write!(f, "worktree gone: {}", path.display())
-            }
-        }
+        write!(f, "worktree gone: {}", self.path.display())
     }
 }
 

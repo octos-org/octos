@@ -742,7 +742,6 @@ impl McpSessionDispatch for RealSessionDispatch {
                 TaskContext {
                     working_dir: self.config.cwd.clone(),
                     working_memory: vec![octos_core::Message::user(prompt)],
-                    ..Default::default()
                 },
             )
         };
