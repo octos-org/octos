@@ -7,6 +7,7 @@
 pub mod app_ui;
 pub mod app_ui_codec;
 pub mod autonomy_rpc;
+pub mod browser_action;
 pub mod im_group_bindings;
 pub mod notifications;
 pub mod resource_rules;

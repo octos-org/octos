@@ -565,6 +565,8 @@ pub mod approval_kinds {
     /// sheet from `typed_details.host_tool`.
     pub const HOST_TOOL: &str = "host_tool";
     pub const SPEND: &str = "spend";
+    pub const BROWSER_SUBMIT: &str = "browser_submit";
+    pub const BROWSER_DOWNLOAD: &str = "browser_download";
 }
 
 pub mod approval_scopes {
@@ -6782,6 +6784,8 @@ pub struct ApprovalTypedDetails {
     pub host_tool: Option<ApprovalHostToolDetails>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_tool: Option<ApprovalMcpToolDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_action: Option<crate::browser_action::ApprovalBrowserActionDetails>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6816,6 +6820,17 @@ impl ApprovalTypedDetails {
         Self {
             kind: "mcp_tool".into(),
             mcp_tool: Some(details),
+            ..Self::default()
+        }
+    }
+
+    pub fn browser_action(
+        kind: impl Into<String>,
+        details: crate::browser_action::ApprovalBrowserActionDetails,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            browser_action: Some(details),
             ..Self::default()
         }
     }

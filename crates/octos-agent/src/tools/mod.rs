@@ -493,7 +493,8 @@ pub mod resource_approval;
 mod bridges;
 
 pub use bridges::{
-    TOOL_APPROVAL_CTX, ToolApprovalDecision, ToolApprovalRequest, ToolApprovalRequester,
+    BROWSER_EFFECT_CTX, BrowserDownloadDestination, BrowserEffectBridge, TOOL_APPROVAL_CTX,
+    ToolApprovalDecision, ToolApprovalOutcome, ToolApprovalRequest, ToolApprovalRequester,
     USER_QUESTION_CTX, UserQuestionOutcome, UserQuestionRequest, UserQuestionRequester,
 };
 
