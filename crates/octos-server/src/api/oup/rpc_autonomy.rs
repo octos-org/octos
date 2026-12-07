@@ -1294,7 +1294,7 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
             // reach the client AND get recorded in `appui-transcript.jsonl`.
             // NO-OP in normal production (env-gated evidence write + the
             // notifications are still correct production wire frames).
-            for notification in record_autonomy_rpc_evidence(request.method.as_str(), &result) {
+            for notification in autonomy_rpc_notifications(request.method.as_str(), &result) {
                 let _ = send_notification_durable(ws, ledger, notification);
             }
             let _ = send_rpc_result(ws, id, result);

@@ -3267,8 +3267,8 @@ pub(super) fn forward_task_progress_json_to_channel(
     });
 }
 
-/// #1842(b) — the closed-peer PARK gate: the `(profile, slug)` identity of the
-/// peer whose interactive parks must be refused once it has been closed.
+/// #1842(b) — the closed-peer PARK check: whether this session is a peer whose
+/// interactive parks must be refused because it has been closed.
 ///
 /// Resolution inputs, both deliberate:
 /// - **profile**: `peers_root` is the peers dir of the profile runtime the turn
@@ -3296,41 +3296,16 @@ pub(super) fn forward_task_progress_json_to_channel(
 /// auto-suffixed or rejected), so a restaged peer never inherits a marker and
 /// parks normally again.
 ///
-/// `None` (no gating) only for a session that is not a peer — a non-peer session
-/// must never be gated on peer state.
-pub(super) struct PeerParkGate {
-    pub(super) peers_root: PathBuf,
-    pub(super) slug: String,
-}
-
-impl PeerParkGate {
-    /// Resolve the gate for a park attempt, or `None` when there is nothing to
-    /// gate (not a peer session / unsafe peer topic).
-    pub(super) fn for_session(peers_root: &Path, session_id: &SessionKey) -> Option<Self> {
-        let slug = session_id
-            .topic()
-            .and_then(|topic| topic.strip_prefix("peer-"))?;
-        if slug.is_empty() || !peer_slug_is_safe(slug) {
-            return None;
-        }
-        Some(Self {
-            peers_root: peers_root.to_path_buf(),
-            slug: slug.to_owned(),
+/// A session that is not a peer (or has an unsafe peer topic) is never refused.
+/// Re-reads the durable marker on every call: the post-check leg is only
+/// meaningful because a close that lands after the precheck is observed here.
+pub(super) fn peer_session_is_closed(peers_root: &Path, session_id: &SessionKey) -> bool {
+    session_id
+        .topic()
+        .and_then(|topic| topic.strip_prefix("peer-"))
+        .is_some_and(|slug| {
+            !slug.is_empty() && peer_slug_is_safe(slug) && peer_is_closed(peers_root, slug)
         })
-    }
-
-    /// Re-READ the durable authority. Deliberately not cached: the bracket's
-    /// post-check leg is only meaningful because a close that lands after the
-    /// precheck is observed here.
-    pub(super) fn peer_is_closed(&self) -> bool {
-        peer_is_closed(&self.peers_root, &self.slug)
-    }
-}
-
-/// #1842(b) precheck/post-check predicate. `None` (not a peer session) never
-/// refuses.
-pub(super) fn peer_park_is_refused(gate: Option<&PeerParkGate>) -> bool {
-    gate.is_some_and(PeerParkGate::peer_is_closed)
 }
 
 /// #1842(b) POST-check leg for an APPROVAL park: a close whose marker landed
@@ -3347,13 +3322,13 @@ pub(super) fn peer_park_is_refused(gate: Option<&PeerParkGate>) -> bool {
 /// the registration happened before the marker write and the close's own sweep
 /// observes the entry. Never neither.
 pub(super) fn refuse_registered_approval_park_for_closed_peer(
-    gate: Option<&PeerParkGate>,
+    peers_root: &Path,
     contracts: &UiProtocolContractStores,
     session_id: &SessionKey,
     approval_id: &ApprovalId,
     turn_id: &TurnId,
 ) -> bool {
-    if !peer_park_is_refused(gate) {
+    if !peer_session_is_closed(peers_root, session_id) {
         return false;
     }
     contracts.approvals.cancel_pending_approval(
@@ -3368,13 +3343,13 @@ pub(super) fn refuse_registered_approval_park_for_closed_peer(
 /// #1842(b) POST-check leg for a QUESTION park. Mirrors
 /// [`refuse_registered_approval_park_for_closed_peer`].
 pub(super) fn refuse_registered_question_park_for_closed_peer(
-    gate: Option<&PeerParkGate>,
+    peers_root: &Path,
     contracts: &UiProtocolContractStores,
     ledger: &UiProtocolLedger,
     session_id: &SessionKey,
     question_id: &octos_ui_protocol::ui_protocol::QuestionId,
 ) -> bool {
-    if !peer_park_is_refused(gate) {
+    if !peer_session_is_closed(peers_root, session_id) {
         return false;
     }
     if let Some(event) = cancel_question_notification(
@@ -3403,7 +3378,7 @@ pub(super) struct UiProtocolApprovalRequester {
     /// gate keys off THIS, never off a profile parsed from `session_id` (a raw
     /// client session key carries no profile — exactly how a reverted attempt
     /// stayed bypassable) and never off a `state.profiles` re-lookup (a dynamic
-    /// profile runtime is not in that map). See [`PeerParkGate`].
+    /// profile runtime is not in that map). See [`peer_session_is_closed`].
     pub(super) peers_root: PathBuf,
     pub(super) session_id: SessionKey,
     pub(super) turn_id: TurnId,
@@ -3586,8 +3561,7 @@ impl UiProtocolApprovalRequester {
         // here would be invisible AND unanswerable until the connection tears
         // down. Fail closed with the same verdict the close sweep produces
         // (dropped oneshot → Deny), and register nothing at all.
-        let park_gate = PeerParkGate::for_session(&self.peers_root, &self.session_id);
-        if peer_park_is_refused(park_gate.as_ref()) {
+        if peer_session_is_closed(&self.peers_root, &self.session_id) {
             tracing::debug!(
                 target: "octos::ui_protocol::ws",
                 session = %self.session_id,
@@ -3645,7 +3619,7 @@ impl UiProtocolApprovalRequester {
         // pending sweep. Runs before the wake + the `approval/requested` send,
         // so a refused park leaves nothing on the wire either.
         if refuse_registered_approval_park_for_closed_peer(
-            park_gate.as_ref(),
+            &self.peers_root,
             self.contracts.as_ref(),
             &self.session_id,
             &approval_id,
@@ -4041,8 +4015,7 @@ impl octos_agent::UserQuestionRequester for SessionUserQuestionRequester {
         // #1842(b) PRE-check — a CLOSED peer must never park (see the approval
         // requester for the full rationale). Fail closed exactly as the close
         // sweep does: `Cancelled`, with nothing registered.
-        let park_gate = PeerParkGate::for_session(&self.peers_root, &self.session_id);
-        if peer_park_is_refused(park_gate.as_ref()) {
+        if peer_session_is_closed(&self.peers_root, &self.session_id) {
             tracing::debug!(
                 target: "octos::ui_protocol::ws",
                 session = %self.session_id,
@@ -4086,7 +4059,7 @@ impl octos_agent::UserQuestionRequester for SessionUserQuestionRequester {
         // #1842(b) POST-check — closes the check-then-park window (mirrors the
         // approval requester), before the wake and the wire send.
         if refuse_registered_question_park_for_closed_peer(
-            park_gate.as_ref(),
+            &self.peers_root,
             self.contracts.as_ref(),
             &self.ledger,
             &self.session_id,

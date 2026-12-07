@@ -1929,7 +1929,7 @@ pub(super) fn autonomy_rpc_notifications(method: &str, result: &Value) -> Vec<Ui
         // here: the single `loop/fired` for a manual fire is emitted once at
         // the scheduler drain site, when the continuation actually fires, to
         // avoid double-counting the fire — see
-        // `scheduled_continuation_notifications`.)
+        // `scheduled_loop_fired_notification`.)
         methods::LOOP_CREATE
         | methods::LOOP_PAUSE
         | methods::LOOP_RESUME
@@ -1956,21 +1956,6 @@ pub(super) fn autonomy_rpc_notifications(method: &str, result: &Value) -> Vec<Ui
     notifications
 }
 
-/// Normal production builds keep the genuine wire notifications and compile
-/// no AppUI soak-evidence side effects.
-pub(super) fn record_autonomy_rpc_evidence(method: &str, result: &Value) -> Vec<UiNotification> {
-    autonomy_rpc_notifications(method, result)
-}
-
-/// M15-F5 (#44), Codex P2: emit the server→client `loop/fired` (or
-/// `session/goal/updated`) notification for a SCHEDULED autonomy fire — a
-/// self-paced / fixed-interval / maintenance loop that fires through the
-/// due-loop scheduler, OR a goal continuation. The manual `loop/fire_now` RPC
-/// is handled by `record_autonomy_rpc_evidence`; scheduled fires never pass
-/// through that RPC path, so without this they produced no `loop/fired`
-/// transcript row or loop-ledger entry. Returns the notification(s) to
-/// dispatch and (when an evidence dir is set) appends the matching
-/// loop/goal-ledger line.
 /// #1977 blocker 8 — build the `monitor/fired` notification for a draining
 /// monitor wake continuation (reason `External("monitor_fired")`), reading the
 /// monitor id / name / event count from the continuation metadata the enqueue
@@ -2013,73 +1998,41 @@ pub(super) fn monitor_fired_notification(
     }))
 }
 
-pub(super) fn scheduled_continuation_notifications(
+/// M15-F5 (#44): the server→client `loop/fired` notification for a SCHEDULED
+/// loop fire (self-paced / fixed-interval / maintenance) draining through the
+/// due-loop scheduler. Scheduled fires never pass through the manual
+/// `loop/fire_now` RPC, so without this they produced no `loop/fired` row.
+/// Goal continuations emit nothing here: `session/goal/updated` is sent at
+/// goal-set time.
+pub(super) fn scheduled_loop_fired_notification(
     session_id: &SessionKey,
     profile_id: &str,
     reason: &MasterContinuationReason,
     loop_id: Option<&str>,
-    goal_id: Option<&str>,
-) -> Vec<UiNotification> {
-    let evidence_dir = None::<PathBuf>;
-    scheduled_continuation_to_dir(
-        evidence_dir.as_deref(),
-        session_id,
-        profile_id,
-        reason,
-        loop_id,
-        goal_id,
-    )
-}
-
-/// M15-F5 (#44), Codex P2: directory-parameterised core of
-/// `scheduled_continuation_notifications`. `dir` is `Some` only when an
-/// evidence dir is active (soak); the ledger write is skipped otherwise. Pure
-/// and env-free so it is unit-testable.
-pub(super) fn scheduled_continuation_to_dir(
-    dir: Option<&Path>,
-    session_id: &SessionKey,
-    profile_id: &str,
-    reason: &MasterContinuationReason,
-    loop_id: Option<&str>,
-    goal_id: Option<&str>,
-) -> Vec<UiNotification> {
+) -> Option<UiNotification> {
     use octos_ui_protocol::ui_protocol::{LoopFiredEvent, UiLoopFire};
-    let _ = (dir, goal_id);
-    let mut notifications = Vec::new();
-    match reason {
-        MasterContinuationReason::LoopFire => {
-            let Some(loop_id) = loop_id else {
-                return notifications;
-            };
-            notifications.push(UiNotification::LoopFired(LoopFiredEvent {
-                session_id: session_id.clone(),
-                profile_id: Some(profile_id.to_owned()),
-                loop_id: loop_id.to_owned(),
-                loop_state: None,
-                fire: Some(UiLoopFire {
-                    queued: true,
-                    duplicate: Some(false),
-                    continuation_id: None,
-                    dedupe_key: None,
-                    reason: Some("LoopFire".to_owned()),
-                    priority: None,
-                    message: None,
-                    extra: std::collections::BTreeMap::new(),
-                }),
-                ok: Some(true),
-                status: Some("queued".to_owned()),
-            }));
-        }
-        MasterContinuationReason::GoalContinue => {
-            // The goal record snapshot is not in scope at the scheduler drain
-            // site; the goal-ledger `goal_continuation` row + the existing
-            // `session/goal/updated` emitted at goal-set time already satisfy
-            // the verifier's goal-event requirement, so we do not synthesize a
-            // partial `SessionGoalUpdated` here.
-        }
-        _ => {}
+    if !matches!(reason, MasterContinuationReason::LoopFire) {
+        return None;
     }
-    notifications
+    let loop_id = loop_id?;
+    Some(UiNotification::LoopFired(LoopFiredEvent {
+        session_id: session_id.clone(),
+        profile_id: Some(profile_id.to_owned()),
+        loop_id: loop_id.to_owned(),
+        loop_state: None,
+        fire: Some(UiLoopFire {
+            queued: true,
+            duplicate: Some(false),
+            continuation_id: None,
+            dedupe_key: None,
+            reason: Some("LoopFire".to_owned()),
+            priority: None,
+            message: None,
+            extra: std::collections::BTreeMap::new(),
+        }),
+        ok: Some(true),
+        status: Some("queued".to_owned()),
+    }))
 }
 
 /// CONTRACT: this helper bypasses the typed `UiNotification` ledger
@@ -2088,46 +2041,14 @@ pub(super) fn scheduled_continuation_to_dir(
 /// set (e.g. `agent/updated`, `agent/output_delta`,
 /// `agent/artifact_updated`, and the other `WsSupervisorEventSink`
 /// surfaces).
-///
-/// Codex #1336 round-3 BLOCKER 1 (defense in depth): the helper now
-/// REFUSES to dispatch a `method` that is envelope-superseded under the
-/// M9-γ cutover gate — even on legacy connections — to make the
-/// envelope-only contract enforceable by construction. Future callers
-/// who reach for a legacy `message/delta` / `tool/started` / `…` send
-/// via the raw helper fail closed with a debug log instead of leaking
-/// a frame past `direct_send_passes_capability_filter`. Use
+/// Legacy `message/delta` / `tool/started` / … sends go through
 /// [`send_notification_ephemeral`] (typed `UiNotification`) +
-/// [`emit_envelope_for_legacy_notification`] for those methods.
+/// [`emit_envelope_for_legacy_notification`] instead.
 pub(super) fn send_raw_notification_ephemeral(
     ws: &dyn TurnConnection,
     method: &'static str,
     params: Value,
 ) -> Result<(), SendError> {
-    use octos_ui_protocol::ui_protocol::methods as ui_methods;
-    // Envelope-superseded legacy methods are off-limits to the raw
-    // helper — they MUST flow through the typed `UiNotification` path
-    // so `send_notification_ephemeral` / `send_notification_durable` /
-    // `send_notification_lifecycle` can apply the per-connection
-    // capability filter AND `emit_envelope_for_legacy_notification`
-    // can publish the canonical envelope dual-emit.
-    if matches!(
-        method,
-        ui_methods::MESSAGE_DELTA
-            | ui_methods::MESSAGE_REASONING_DELTA
-            | ui_methods::TOOL_STARTED
-            | ui_methods::TOOL_PROGRESS
-            | ui_methods::TOOL_COMPLETED
-            | ui_methods::FILE_ATTACHED
-            | ui_methods::TURN_COMPLETED
-    ) {
-        tracing::error!(
-            target: "octos::ui_protocol::ws",
-            method = %method,
-            "send_raw_notification_ephemeral refused: envelope-superseded method must use \
-             send_notification_ephemeral + emit_envelope_for_legacy_notification"
-        );
-        return Err(SendError::BackpressureDrop);
-    }
     let notification = octos_ui_protocol::ui_protocol::RpcNotification::new(method, params);
     let frame = frame_for(&notification).ok_or(SendError::BackpressureDrop)?;
     ws.send_ephemeral(frame, method)

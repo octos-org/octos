@@ -3375,7 +3375,7 @@ impl PeerPendingKind {
 /// stale-delete that could hide a still-parked entry, and no marker a peer could
 /// park without: the store entry exists the instant `request_runtime` registers
 /// the oneshot, so a parked peer is visible and answerable for as long as it
-/// remains OPEN. A CLOSED peer never parks at all: `PeerParkGate` (in the
+/// remains OPEN. A CLOSED peer never parks at all: `peer_session_is_closed` (in the
 /// serve/WS tree, `api::ui_protocol`) refuses the registration and the close
 /// aborts the peer's turn (#1842), so this projection can never hide a live
 /// park.
