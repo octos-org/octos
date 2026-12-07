@@ -176,7 +176,7 @@ impl TeamStore {
                 "team database must be a private regular file"
             );
         }
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             &db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
@@ -214,18 +214,30 @@ impl TeamStore {
                  accepted_by_member_id TEXT, accepted_ms INTEGER, revoked_ms INTEGER
              );
              CREATE INDEX IF NOT EXISTS team_inv_open_lookup
-                 ON team_invitations(tenant_id, recipient_email, workspace_id, state);
-             UPDATE team_invitations
-                 SET state = 'revoked', revoked_ms = COALESCE(revoked_ms, created_ms)
-                 WHERE state = 'open' AND rowid NOT IN (
-                     SELECT MAX(rowid) FROM team_invitations
-                     WHERE state = 'open'
-                     GROUP BY tenant_id, recipient_email, workspace_id
-                 );
-             CREATE UNIQUE INDEX IF NOT EXISTS team_inv_one_open_per_recipient_ws
-                 ON team_invitations(tenant_id, recipient_email, workspace_id)
-                 WHERE state = 'open';",
+                 ON team_invitations(tenant_id, recipient_email, workspace_id, state);",
         )?;
+        // Upgrade cleanup: an `open` invitation may remain open only if it is
+        // the latest row (across ALL states: open, accepted, revoked, expired)
+        // for `(tenant_id, recipient_email, workspace_id)`. Revoke any older
+        // superseded `open` rows atomically before enforcing the unique index.
+        let now = now_ms();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE team_invitations
+             SET state = 'revoked', revoked_ms = COALESCE(revoked_ms, ?1)
+             WHERE state = 'open' AND rowid NOT IN (
+                 SELECT MAX(rowid) FROM team_invitations
+                 GROUP BY tenant_id, recipient_email, workspace_id
+             )",
+            params![now],
+        )?;
+        tx.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS team_inv_one_open_per_recipient_ws
+             ON team_invitations(tenant_id, recipient_email, workspace_id)
+             WHERE state = 'open'",
+            [],
+        )?;
+        tx.commit()?;
         let roots_dir = std::fs::canonicalize(&roots_dir).unwrap_or(roots_dir);
         Ok(Self {
             connection: Mutex::new(db),
