@@ -50,7 +50,6 @@ pub mod team_auth;
 pub mod team_revocation;
 pub mod team_scope;
 pub mod team_spend;
-mod ui_protocol_alpha9_bridge;
 mod ui_protocol_progress_mirror;
 pub(crate) mod workspace_protocol;
 pub mod workspace_registry;

@@ -1276,8 +1276,7 @@ pub(super) async fn run_standalone_turn(
                 // that envelope. Empty per-file companions remain durable
                 // but are not visible answer rows. Other channel consumers
                 // retain the producer's separate media fields unchanged.
-                let media =
-                    crate::api::ui_protocol_alpha9_bridge::effective_envelope_media(&payload);
+                let media = crate::api::ui_protocol_ledger::effective_envelope_media(&payload);
                 let kind = payload.kind;
                 let raw_content = payload.content.clone();
                 let task_id = payload.task_id.clone();
@@ -4559,7 +4558,7 @@ pub(super) async fn run_standalone_turn(
                         .file_name()
                         .map(|x| x.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                    crate::api::ui_protocol_alpha9_bridge::emit_files_attached_from_background(
+                    crate::api::ui_protocol_ledger::emit_files_attached_from_background(
                         &w_ledger,
                         &w_session,
                         &w_turn,
@@ -5583,7 +5582,7 @@ pub(super) async fn run_standalone_turn(
             // old in-band-marker scrape). The lifecycle terminates on the typed
             // `visual/succeeded` or `visual/failed` (below) — never on
             // `file/attached`, which is a pure artifact-delivery signal.
-            crate::api::ui_protocol_alpha9_bridge::emit_visual_generating_from_background(
+            crate::api::ui_protocol_ledger::emit_visual_generating_from_background(
                 &ledger,
                 &session_id,
                 &turn_id,
@@ -5724,7 +5723,7 @@ pub(super) async fn run_standalone_turn(
                     _ = r_cancel.cancelled() => {
                         tracing::info!("voice rich: visual dispatch cancelled");
                         r_supervisor.mark_failed(&r_task_id, "cancelled".to_owned());
-                        crate::api::ui_protocol_alpha9_bridge::emit_visual_failed_from_background(
+                        crate::api::ui_protocol_ledger::emit_visual_failed_from_background(
                             &r_ledger,
                             &r_session,
                             &r_turn,
@@ -5742,7 +5741,7 @@ pub(super) async fn run_standalone_turn(
                                 "voice rich: visual dispatch timed out, delivering nothing"
                             );
                             r_supervisor.mark_failed(&r_task_id, reason.clone());
-                            crate::api::ui_protocol_alpha9_bridge::emit_visual_failed_from_background(
+                            crate::api::ui_protocol_ledger::emit_visual_failed_from_background(
                                 &r_ledger,
                                 &r_session,
                                 &r_turn,
@@ -5756,7 +5755,7 @@ pub(super) async fn run_standalone_turn(
                     tracing::warn!("voice rich: produced no artifact to deliver");
                     r_supervisor.mark_failed(&r_task_id, "produced no artifact".to_owned());
                     // Clear the client's "generating" placeholder (#1477).
-                    crate::api::ui_protocol_alpha9_bridge::emit_visual_failed_from_background(
+                    crate::api::ui_protocol_ledger::emit_visual_failed_from_background(
                         &r_ledger,
                         &r_session,
                         &r_turn,
@@ -5772,7 +5771,7 @@ pub(super) async fn run_standalone_turn(
                     // extension — and the lifecycle survives a future
                     // `projection.envelope.v1` cutover that supersedes
                     // `file/attached`.
-                    crate::api::ui_protocol_alpha9_bridge::emit_files_attached_from_background(
+                    crate::api::ui_protocol_ledger::emit_files_attached_from_background(
                         &r_ledger,
                         &r_session,
                         &r_turn,
@@ -5780,7 +5779,7 @@ pub(super) async fn run_standalone_turn(
                         &[],
                         None,
                     );
-                    crate::api::ui_protocol_alpha9_bridge::emit_visual_succeeded_from_background(
+                    crate::api::ui_protocol_ledger::emit_visual_succeeded_from_background(
                         &r_ledger, &r_session, &r_turn, r_kind, &rels,
                     );
                 }
@@ -5833,7 +5832,7 @@ pub(super) async fn run_standalone_turn(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| audio_path.to_string_lossy().into_owned());
-                crate::api::ui_protocol_alpha9_bridge::emit_files_attached_from_background(
+                crate::api::ui_protocol_ledger::emit_files_attached_from_background(
                     &ledger,
                     &session_id,
                     &turn_id,
@@ -5854,7 +5853,7 @@ pub(super) async fn run_standalone_turn(
     // farewell before leaving /voice (the events share the ordered ledger live
     // path). No in-band marker is on the wire.
     if had_audio_input && !interrupt_observed && exit_requested {
-        crate::api::ui_protocol_alpha9_bridge::emit_voice_exit_from_background(
+        crate::api::ui_protocol_ledger::emit_voice_exit_from_background(
             &ledger,
             &session_id,
             &turn_id,

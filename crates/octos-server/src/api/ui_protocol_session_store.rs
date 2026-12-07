@@ -31,9 +31,9 @@ fn register_session_ledger_scope(
     // key when it reaches the session runtime / actor.
     let _ = default_agent_orchestrator().set_goal_scope(&runtime.session_key, scope.clone());
     // Topic-suffixed sessions also emit ledger events under their BASE key:
-    // the alpha-9 file/visual bridges deliberately strip the `#topic` before
+    // the lifecycle emitters deliberately strip the `#topic` before
     // appending so base-bucket subscribers see them (see
-    // `ui_protocol_alpha9_bridge.rs`). Register the base alias with the same
+    // `ui_protocol_ledger.rs`). Register the base alias with the same
     // scope so those appends land in the same per-project dir instead of the
     // unscoped legacy one (codex v2 P2). Same cwd → same scope, so this can
     // never mis-route a different project's base-key session.
