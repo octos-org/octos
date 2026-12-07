@@ -1283,6 +1283,7 @@ pub(crate) struct ConnectionUiFeatures {
     pub(super) workspace_session_refs_v1: bool,
     pub(super) browser_view: bool,
     pub(super) browser_handoff: bool,
+    pub(super) browser_effects: bool,
     /// UPCR-2026-R9631FCFB: bounded authenticated catalog bootstrap.
     pub(super) catalog_bootstrap_v1: bool,
     /// UPCR-2026-062: profile-scoped MCP connector management.
@@ -1468,6 +1469,7 @@ impl ConnectionUiFeatures {
             ),
             browser_view: has_ui_feature(headers, query, browser_view::FEATURE),
             browser_handoff: has_ui_feature(headers, query, browser_view::HANDOFF_FEATURE),
+            browser_effects: has_ui_feature(headers, query, browser_view::EFFECTS_FEATURE),
             workspace_session_refs_v1: has_ui_feature(
                 headers,
                 query,
@@ -1560,6 +1562,7 @@ impl ConnectionUiFeatures {
             // clients without a feature list must keep the legacy listing.
             browser_view: false,
             browser_handoff: false,
+            browser_effects: false,
             workspace_session_refs_v1: false,
             catalog_bootstrap_v1: false,
             chat_connector_consent: false,
@@ -1651,6 +1654,7 @@ impl ConnectionUiFeatures {
             ),
             browser_view: !stdio_transport && has(browser_view::FEATURE),
             browser_handoff: !stdio_transport && has(browser_view::HANDOFF_FEATURE),
+            browser_effects: !stdio_transport && has(browser_view::EFFECTS_FEATURE),
             workspace_session_refs_v1: has(
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             ),
@@ -1924,6 +1928,9 @@ impl ConnectionUiFeatures {
             browser_view::advertise(&mut capabilities);
             if self.browser_handoff {
                 browser_view::advertise_handoff(&mut capabilities);
+                if self.browser_effects {
+                    browser_view::advertise_effects(&mut capabilities);
+                }
             }
         }
         if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {

@@ -1567,6 +1567,7 @@ pub(super) async fn ui_protocol_connection(
         && session_ingress_scope.is_none();
     features.browser_view &= browser_authenticated;
     features.browser_handoff &= browser_authenticated && features.browser_view;
+    features.browser_effects &= browser_authenticated && features.browser_handoff;
     let mut browser_connection = browser_view::BrowserConnection::new(
         browser_credential.filter(|_| browser_authenticated),
         routed_profile_id
@@ -1959,16 +1960,11 @@ pub(super) async fn ui_protocol_connection(
             continue;
         }
         if browser_view::is_method(request.method.as_str()) {
+            let bv = features.browser_view && features.workspace_session_refs_v1;
+            let bh = features.browser_handoff && bv;
+            let be = features.browser_effects && bh;
             browser_connection
-                .request(
-                    &ws,
-                    &state,
-                    &request,
-                    features.browser_view && features.workspace_session_refs_v1,
-                    features.browser_handoff
-                        && features.browser_view
-                        && features.workspace_session_refs_v1,
-                )
+                .request(&ws, &state, &request, bv, bh, be)
                 .await;
             continue;
         }

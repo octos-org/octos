@@ -3433,6 +3433,15 @@ impl octos_agent::ToolApprovalRequester for UiProtocolApprovalRequester {
     ) -> ToolApprovalDecision {
         approval_rules::request_card(self, request, workspace, rule).await
     }
+
+    async fn request_browser_action_approval(
+        &self,
+        request: ToolApprovalRequest,
+        details: octos_ui_protocol::browser_action::ApprovalBrowserActionDetails,
+        cancel_rx: tokio::sync::watch::Receiver<Option<String>>,
+    ) -> octos_agent::ToolApprovalOutcome {
+        browser_view::effects::request_browser_approval(self, request, details, cancel_rx).await
+    }
 }
 
 impl UiProtocolApprovalRequester {
