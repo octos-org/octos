@@ -83,6 +83,59 @@ pub fn check_schedule(
     authorize_session_workspace(state, Some(id), None, sid, TeamAction::Schedule).map(|_| ())
 }
 
+pub async fn check_cron_schedule(
+    state: &Arc<AppState>,
+    identity: &AuthIdentity,
+    headers: &HeaderMap,
+    job_id: Option<&str>,
+    session_id: Option<&SessionKey>,
+) -> Result<(), RpcError> {
+    if let Some(sid) = session_id {
+        check_schedule(state, identity, sid)?;
+    }
+    if let Some(jid) = job_id
+        && let Ok(Some(job_sid)) = super::cron_panel::CronApplicationService::new(state.clone())
+            .resolve_job_session_id(identity, headers, jid, session_id)
+            .await
+    {
+        check_schedule(state, identity, &job_sid)?;
+    }
+    Ok(())
+}
+
+pub fn allow_session_preview(
+    state: &AppState,
+    identity: &AuthIdentity,
+    profile_id: &str,
+    session_id: &str,
+) -> bool {
+    authorize_session_workspace(
+        state,
+        Some(identity),
+        Some(profile_id),
+        &SessionKey(session_id.to_owned()),
+        TeamAction::Preview,
+    )
+    .is_ok()
+}
+
+pub fn is_reserved_team_data_dir(state: &AppState, candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    let Some(base) = data_dir_hint(state) else {
+        return false;
+    };
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    is_team_storage_path(&base, &resolved)
+}
+
 pub fn allow_http_file(
     state: &AppState,
     identity: Option<&AuthIdentity>,
@@ -444,23 +497,24 @@ pub async fn rpc(
             let tmp = canonical_parent.join(format!(".team-tmp-{}", Uuid::new_v4().simple()));
             std::fs::write(&tmp, content.as_bytes())
                 .map_err(|e| RpcError::internal_error(e.to_string()))?;
-            // Commit-time re-check: refuse commit if member was downgraded or removed mid-write.
-            let still_valid = team
-                .store()
-                .check_grant_revision(
-                    TeamActor {
-                        user_id: &user.id,
-                        created_ms,
-                    },
-                    &ws_id,
-                    &grant.membership_id,
-                    grant.member_revision,
-                    grant.grant_revision,
-                    true,
-                )
-                .ok()
-                .flatten()
-                .is_some();
+            // Commit-time re-check: refuse commit if account was deleted or member was downgraded/removed mid-write.
+            let still_valid = TeamRuntime::resolve_named_user(state, identity).is_ok()
+                && team
+                    .store()
+                    .check_grant_revision(
+                        TeamActor {
+                            user_id: &user.id,
+                            created_ms,
+                        },
+                        &ws_id,
+                        &grant.membership_id,
+                        grant.member_revision,
+                        grant.grant_revision,
+                        true,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some();
             if !still_valid {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(
@@ -598,6 +652,18 @@ async fn serve_team_file(state: Arc<AppState>, token: String, attachment: bool) 
     let Ok(rel) = safe_relative_path(&entry.rel_path, false) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !attachment {
+        let mut resp = super::handlers::serve_preview_file(
+            &grant.workspace_root,
+            grant.workspace_root.join(&rel),
+        )
+        .await;
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        return resp;
+    }
     let Ok(bytes) =
         serve_preview_no_follow_blocking(&grant.workspace_root, &grant.workspace_root.join(&rel))
     else {
@@ -607,6 +673,10 @@ async fn serve_team_file(state: Arc<AppState>, token: String, attachment: bool) 
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(guess_content_type(&rel)),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
     );
     resp.headers_mut().insert(
         header::REFERRER_POLICY,
@@ -620,20 +690,18 @@ async fn serve_team_file(state: Arc<AppState>, token: String, attachment: bool) 
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    if attachment {
-        let name: String = rel
-            .file_name()
-            .map(|n| {
-                n.to_string_lossy()
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                    .collect()
-            })
-            .filter(|s: &String| !s.is_empty())
-            .unwrap_or_else(|| "download".into());
-        if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
-            resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
-        }
+    let name: String = rel
+        .file_name()
+        .map(|n| {
+            n.to_string_lossy()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .collect()
+        })
+        .filter(|s: &String| !s.is_empty())
+        .unwrap_or_else(|| "download".into());
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
     }
     resp
 }

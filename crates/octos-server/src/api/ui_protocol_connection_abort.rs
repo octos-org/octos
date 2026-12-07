@@ -51,6 +51,111 @@ async fn finish_revoked_ingress_background_work(
     }
 }
 
+async fn abort_single_turn(
+    session_id: &SessionKey,
+    registered: &ConnectionTurn,
+    active_turns: &SharedActiveTurns,
+    scopes: &ScopePolicy,
+    ledger: &UiProtocolLedger,
+    approvals: &PendingApprovalStore,
+    user_questions: &PendingQuestionStore,
+    origin: InterruptOrigin,
+    code: &'static str,
+    message: &'static str,
+    live_ws: Option<&WsConnection>,
+) {
+    let turn_id = registered.turn_id.clone();
+    let owned = {
+        let active = active_turns.lock().await;
+        // Reused client IDs do not confer ownership of a newer dispatch.
+        if active
+            .get(session_id)
+            .is_some_and(|current| !registered.matches(current))
+        {
+            return;
+        }
+        active.get(session_id).cloned()
+    };
+    let mut aborted_state: Option<Arc<TokioMutex<TurnState>>> = None;
+    let mut aborted_steer: Option<octos_agent::SharedSteerBuffer> = None;
+    if let Some(active) = owned {
+        aborted_state = Some(active.state.clone());
+        aborted_steer = active.steer.clone();
+        let _ = capture_turn_interrupt(active.state.clone(), active.interrupt_tx.clone(), origin)
+            .await;
+        active.turn_cancel.cancel();
+        if let Some(prompt) = active.dispatched_prompt {
+            let _ =
+                tokio::time::timeout(TURN_TOOL_CANCEL_GRACE, prompt.agent_finished.clone()).await;
+            prompt.abort_and_wait(Some(&active.abort)).await;
+            prompt.persist(session_id).await;
+        } else {
+            active.abort.abort();
+        }
+    }
+    release_peer_build_cache_slot(
+        None,
+        session_id,
+        &turn_id,
+        &registered.state,
+        crate::build_cache::pool::SlotOutcome::Cancelled,
+    );
+    if let Some(state) = aborted_state
+        && let Some(transition) = transition_to_terminal_settling_steers(
+            state.as_ref(),
+            TerminalReason::Interrupted,
+            aborted_steer.as_ref(),
+            SteerReturnSink::LedgerOnly { ledger },
+            session_id,
+            &turn_id,
+        )
+        .await
+    {
+        let event = TurnErrorEvent {
+            session_id: session_id.clone(),
+            topic: None,
+            turn_id: turn_id.clone(),
+            code: code.to_owned(),
+            message: message.to_owned(),
+            token_usage: None,
+            partial_result: None,
+        };
+        let notif = UiNotification::TurnError(event.clone());
+        let terminal_append = ledger.try_append_notification(notif.clone());
+        if let Err(error) = &terminal_append {
+            warn_ledger_failure(code, error);
+        }
+        if let Some(ws) = live_ws
+            && let Ok(params) = serde_json::to_value(&event)
+        {
+            let _ = send_raw_notification_ephemeral(ws, notif.method(), params);
+        }
+        if let Some(data_dir) = ledger.config_data_dir() {
+            crate::obs_events::append_obs_event(
+                &data_dir,
+                &crate::obs_events::ObsEvent::new("turn_error", message)
+                    .session(Some(session_id.0.as_str())),
+            );
+        }
+        if terminal_append.is_ok()
+            && let Some(ack) = transition.ack
+        {
+            let _ = ack.send(());
+        }
+    }
+    cancel_connection_turn_prompts(session_id, &turn_id, ledger, approvals, user_questions);
+    let mut active = active_turns.lock().await;
+    if active
+        .get(session_id)
+        .is_some_and(|current| registered.matches(current))
+    {
+        active.remove(session_id);
+        scopes.evict_session(session_id);
+    } else if !active.contains_key(session_id) {
+        scopes.evict_session(session_id);
+    }
+}
+
 async fn abort_connection_turns(
     active_turns: &SharedActiveTurns,
     connection_turns: &SharedConnectionTurns,
@@ -60,136 +165,21 @@ async fn abort_connection_turns(
     user_questions: &PendingQuestionStore,
 ) {
     let turns = std::mem::take(&mut *connection_turns.lock().await);
-    if turns.is_empty() {
-        return;
-    }
-
     for (session_id, registered) in turns {
-        let turn_id = registered.turn_id.clone();
-        let owned = {
-            let active = active_turns.lock().await;
-            // Reused client IDs do not confer ownership of a newer dispatch.
-            if active
-                .get(&session_id)
-                .is_some_and(|current| !registered.matches(current))
-            {
-                continue;
-            }
-            active.get(&session_id).cloned()
-        };
-        let mut aborted_state: Option<Arc<TokioMutex<TurnState>>> = None;
-        let mut aborted_steer: Option<octos_agent::SharedSteerBuffer> = None;
-        if let Some(active) = owned {
-            aborted_state = Some(active.state.clone());
-            aborted_steer = active.steer.clone();
-            // UPCR-2026-R4946304A (T-0241): CLAIM the interrupt BEFORE the
-            // token and grace below. Without this capture, the agent loop's
-            // graceful wind-down (the T-0241 early-return) records
-            // `Terminal(Completed)` DURING the grace and the `Interrupted`
-            // transition at the bottom of this function becomes a no-op —
-            // a revoked/aborted turn read to reconnecting clients as a
-            // normal completion (regressed #2979). The state mutex makes
-            // this single-fire: an already-terminal or already-interrupting
-            // turn just falls through to the same code as before.
-            let _ = capture_turn_interrupt(
-                active.state.clone(),
-                active.interrupt_tx.clone(),
-                InterruptOrigin::ConnectionClosed,
-            )
-            .await;
-            // UPCR-2026-R4946304A (T-0241): fire the turn token FIRST so
-            // in-flight tool workers kill their subprocesses and record
-            // cancelled results — work-secret revocation/expiry reaches
-            // this path via the socket close, so a revoked client's
-            // running shell no longer finishes its writes after the
-            // connection is torn down. Bounded grace before the abort.
-            active.turn_cancel.cancel();
-            if let Some(prompt) = active.dispatched_prompt {
-                let _ = tokio::time::timeout(TURN_TOOL_CANCEL_GRACE, prompt.agent_finished.clone())
-                    .await;
-                prompt.abort_and_wait(Some(&active.abort)).await;
-                prompt.persist(&session_id).await;
-            } else {
-                active.abort.abort();
-            }
-        }
-        release_peer_build_cache_slot(
-            None,
+        abort_single_turn(
             &session_id,
-            &turn_id,
-            &registered.state,
-            crate::build_cache::pool::SlotOutcome::Cancelled,
-        );
-        // #920.1: append a durable terminal so reconnect replay sees the
-        // turn end, using the same single-fire transition as the normal
-        // lifecycle to avoid racing natural completion or interruption.
-        if let Some(state) = aborted_state {
-            // task-return-unconsumed-steer-inputs: same terminal gate as the
-            // live path — state Terminal → `turn/steer_dropped` (ledger-only:
-            // the connection is gone, the reconnecting client replays it) →
-            // terminal. Without this the aborted turn task's safety-net drain
-            // would land AFTER this terminal and a same-process reconnect
-            // would lose the steer.
-            if let Some(transition) = transition_to_terminal_settling_steers(
-                state.as_ref(),
-                TerminalReason::Interrupted,
-                aborted_steer.as_ref(),
-                SteerReturnSink::LedgerOnly { ledger },
-                &session_id,
-                &turn_id,
-            )
-            .await
-            {
-                let terminal_append = ledger.try_append_notification(UiNotification::TurnError(
-                    TurnErrorEvent {
-                        session_id: session_id.clone(),
-                        topic: None,
-                        turn_id: turn_id.clone(),
-                        code: "connection_closed".to_owned(),
-                        message: "Connection-bound turn stopped when its transport closed. Reconnect, review the retained prompt, and resend to start a new turn.".to_owned(),
-                        token_usage: None,
-                        partial_result: None,
-                    },
-                ));
-                if let Err(error) = &terminal_append {
-                    warn_ledger_failure("connection-closed terminal", error);
-                }
-                // OLP L1 (slice 5): turn_error event, best-effort. The
-                // ledger's configured data dir is the same root serve
-                // writes events.jsonl to; None (RAM-only) drops the event.
-                if let Some(data_dir) = ledger.config_data_dir() {
-                    crate::obs_events::append_obs_event(
-                        &data_dir,
-                        &crate::obs_events::ObsEvent::new(
-                            "turn_error",
-                            "connection closed before turn completed",
-                        )
-                        .session(Some(session_id.0.as_str())),
-                    );
-                }
-                if terminal_append.is_ok()
-                    && let Some(ack) = transition.ack
-                {
-                    let _ = ack.send(());
-                }
-            }
-        }
-        cancel_connection_turn_prompts(&session_id, &turn_id, ledger, approvals, user_questions);
-        // FIX-06: connection close is the de-facto "session close" hook in
-        // v1alpha1 — drop every recorded scope for this session so it cannot
-        // outlive the WebSocket. Per M9-FIX-06 § "Out of scope", an explicit
-        // `session/close` wire event would be a cleaner trigger; until then
-        // this best-effort hook is the canonical place.
-        let mut active = active_turns.lock().await;
-        if active
-            .get(&session_id)
-            .is_some_and(|current| registered.matches(current))
-        {
-            active.remove(&session_id);
-            scopes.evict_session(&session_id);
-        } else if !active.contains_key(&session_id) {
-            scopes.evict_session(&session_id);
-        }
+            &registered,
+            active_turns,
+            scopes,
+            ledger,
+            approvals,
+            user_questions,
+            InterruptOrigin::ConnectionClosed,
+            "connection_closed",
+            "Connection-bound turn stopped when its transport closed. Reconnect, review the retained prompt, and resend to start a new turn.",
+            None,
+        )
+        .await;
     }
 }
 
@@ -447,9 +437,15 @@ async fn apply_team_revocation(
     identity: Option<&AuthIdentity>,
     profile_hint: Option<&str>,
     revocation: &crate::api::team_auth::TeamRevocationEvent,
-    live: (&SharedLiveForwarders, &SharedActiveTurns, &SharedConnectionTurns),
+    live: (
+        &SharedLiveForwarders,
+        &SharedActiveTurns,
+        &SharedConnectionTurns,
+        &UiProtocolContractStores,
+        &UiProtocolLedger,
+    ),
 ) {
-    let (live_forwarders, active_turns, connection_turns) = live;
+    let (live_forwarders, active_turns, connection_turns, contracts, ledger) = live;
     if !matches!(identity, Some(AuthIdentity::User { id, .. }) if id == &revocation.user_id) {
         return;
     }
@@ -461,7 +457,15 @@ async fn apply_team_revocation(
     let mut forwarders = live_forwarders.lock().await;
     let drop_keys: Vec<_> = forwarders
         .keys()
-        .filter(|k| crate::api::team_scope::session_matches_revocation(state, identity, profile_hint, k, revocation))
+        .filter(|k| {
+            crate::api::team_scope::session_matches_revocation(
+                state,
+                identity,
+                profile_hint,
+                k,
+                revocation,
+            )
+        })
         .cloned()
         .collect();
     for key in drop_keys {
@@ -470,20 +474,39 @@ async fn apply_team_revocation(
         }
     }
     drop(forwarders);
-    let mut turns = connection_turns.lock().await;
-    let turn_keys: Vec<_> = turns
-        .keys()
-        .filter(|k| crate::api::team_scope::session_matches_revocation(state, identity, profile_hint, k, revocation))
-        .cloned()
-        .collect();
-    for key in turn_keys {
-        if let Some(registered) = turns.remove(&key) {
-            let owned = active_turns.lock().await.get(&key).filter(|a| registered.matches(a)).cloned();
-            if let Some(active) = owned {
-                let _ = capture_turn_interrupt(active.state.clone(), active.interrupt_tx.clone(), InterruptOrigin::IngressRevoked).await;
-                active.turn_cancel.cancel();
-                active.abort.abort();
-            }
-        }
+    let revoked_turns: Vec<_> = {
+        let mut turns = connection_turns.lock().await;
+        let keys: Vec<_> = turns
+            .keys()
+            .filter(|k| {
+                crate::api::team_scope::session_matches_revocation(
+                    state,
+                    identity,
+                    profile_hint,
+                    k,
+                    revocation,
+                )
+            })
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| turns.remove(&k).map(|reg| (k, reg)))
+            .collect()
+    };
+    for (session_id, registered) in revoked_turns {
+        abort_single_turn(
+            &session_id,
+            &registered,
+            active_turns,
+            &contracts.scopes,
+            ledger,
+            &contracts.approvals,
+            &contracts.user_questions,
+            InterruptOrigin::IngressRevoked,
+            "team_access_revoked",
+            "Team workspace grant was revoked or downgraded; running turn cancelled.",
+            Some(ws),
+        )
+        .await;
     }
 }

@@ -170,6 +170,13 @@ impl Store {
             .any(|job| job.id == id && session.is_none_or(|session| &job.session == session))
     }
 
+    pub(super) fn session_id(&self, id: &str) -> Option<SessionKey> {
+        self.jobs
+            .iter()
+            .find(|job| job.id == id)
+            .map(|job| job.session.clone())
+    }
+
     pub(super) fn add(
         &mut self,
         session: SessionKey,

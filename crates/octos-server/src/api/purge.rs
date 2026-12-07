@@ -129,16 +129,28 @@ pub async fn purge_by_profile_id(
         std::iter::once(&profile).chain(subs.iter()),
     );
 
-    // 4. Delete user record (capture email first for the report)
-    if let Some(us) = state.user_store.as_ref() {
-        if let Ok(Some(user)) = us.get(profile_id) {
-            report.user_email = Some(user.email);
+    // 4. Revoke auth sessions + team memberships/invitations and delete user
+    // records for all cascaded sub-accounts and the purged parent profile.
+    if let Some(us) = state.user_store.as_ref()
+        && let Ok(Some(user)) = us.get(profile_id)
+    {
+        report.user_email = Some(user.email);
+    }
+    for sub in &subs {
+        let (_, deleted) = super::team_auth::delete_user_and_revoke(state, &sub.id)
+            .await
+            .map_err(|_| eyre::eyre!("failed to revoke/delete sub-account user {}", sub.id))?;
+        if deleted {
+            report.files_removed.push(format!("users/{}.json", sub.id));
         }
-        if let Ok(true) = us.delete(profile_id) {
-            report
-                .files_removed
-                .push(format!("users/{profile_id}.json"));
-        }
+    }
+    let (_, deleted) = super::team_auth::delete_user_and_revoke(state, profile_id)
+        .await
+        .map_err(|_| eyre::eyre!("failed to revoke/delete user {profile_id}"))?;
+    if deleted {
+        report
+            .files_removed
+            .push(format!("users/{profile_id}.json"));
     }
 
     // 5. Find and delete tenant record (releases SSH port implicitly)

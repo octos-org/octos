@@ -99,6 +99,123 @@ fn main() -> Result<()> {
     args.command.execute()
 }
 
+/// Suppress verbose wire-payload traces from WS/HTTP transport crates (even under
+/// `RUST_LOG=trace` or target-specific overrides) so raw JSON-RPC frames and auth
+/// headers containing single-use invitation or bearer secrets never enter log sinks.
+fn allow_tracing_target(meta: &tracing::Metadata<'_>) -> bool {
+    if *meta.level() <= tracing::Level::INFO {
+        return true;
+    }
+    let target = meta.target();
+    ![
+        "tungstenite",
+        "tokio_tungstenite",
+        "hyper",
+        "hyper_util",
+        "h2",
+    ]
+    .iter()
+    .any(|prefix| target == *prefix || target.starts_with(&format!("{prefix}::")))
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
+}
+
+/// Scrub bearer, invitation, preview, and query-param token values before any log
+/// byte reaches stdout, stderr, or daily rolling `logs/serve.*.log` files.
+fn redact_log_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let lower_bearer = rest
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"bearer "));
+        if lower_bearer {
+            out.push_str(&rest[..7]);
+            i += 7;
+            let start = i;
+            while i < bytes.len() && is_token_byte(bytes[i]) {
+                i += 1;
+            }
+            if i > start {
+                out.push_str("[REDACTED]");
+            }
+            continue;
+        }
+        let mut matched_prefix: Option<&str> = None;
+        for prefix in [
+            "octos.bearer.",
+            "/api/team/preview/",
+            "/api/team/download/",
+            "\"token\":\"",
+            "\"token\": \"",
+            "\\\"token\\\":\\\"",
+            "\\\"token\\\": \\\"",
+            "?token=",
+            "&token=",
+            "?_token=",
+            "&_token=",
+        ] {
+            if rest.starts_with(prefix) {
+                matched_prefix = Some(prefix);
+                break;
+            }
+        }
+        if let Some(prefix) = matched_prefix {
+            out.push_str(prefix);
+            i += prefix.len();
+            let start = i;
+            while i < bytes.len() && is_token_byte(bytes[i]) {
+                i += 1;
+            }
+            if i > start {
+                out.push_str("[REDACTED]");
+            }
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+struct RedactingWriter<W>(W);
+
+impl<W: std::io::Write> std::io::Write for RedactingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let scrubbed = redact_log_secrets(&text);
+        self.0.write_all(scrubbed.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+struct RedactingMakeWriter<M>(M);
+
+impl<'a, M> tracing_subscriber::fmt::MakeWriter<'a> for RedactingMakeWriter<M>
+where
+    M: tracing_subscriber::fmt::MakeWriter<'a>,
+{
+    type Writer = RedactingWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactingWriter(self.0.make_writer())
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        RedactingWriter(self.0.make_writer_for(meta))
+    }
+}
+
 /// Initialize tracing with console output and optional rolling file output.
 ///
 /// When `log_dir` is `Some`, logs are also written to daily-rotated files
@@ -109,13 +226,19 @@ fn init_tracing(
     reserve_stdout: bool,
 ) -> Result<Option<tracing_appender::non_blocking::WorkerGuard>> {
     use std::io::IsTerminal as _;
+    use tracing_subscriber::filter::filter_fn;
     use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriterExt};
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info"))
         // Suppress noisy HTML5 parser warnings ("foster parenting not implemented")
-        .add_directive("html5ever=error".parse().unwrap());
+        .add_directive("html5ever=error".parse().unwrap())
+        .add_directive("tungstenite=warn".parse().unwrap())
+        .add_directive("tokio_tungstenite=warn".parse().unwrap())
+        .add_directive("hyper=warn".parse().unwrap())
+        .add_directive("hyper_util=warn".parse().unwrap())
+        .add_directive("h2=warn".parse().unwrap());
 
     // Check if JSON format is requested via environment
     let json_logs = std::env::var("OCTOS_LOG_JSON").is_ok();
@@ -143,6 +266,7 @@ fn init_tracing(
     } else {
         (BoxMakeWriter::new(std::io::stdout), None)
     };
+    let writer = RedactingMakeWriter(writer);
 
     if json_logs {
         tracing_subscriber::registry()
@@ -152,7 +276,8 @@ fn init_tracing(
                     .with_target(true)
                     .with_span_list(true)
                     .with_current_span(true)
-                    .with_writer(writer),
+                    .with_writer(writer)
+                    .with_filter(filter_fn(allow_tracing_target)),
             )
             .with(filter)
             .init();
@@ -167,7 +292,7 @@ fn init_tracing(
             layer
         };
         tracing_subscriber::registry()
-            .with(layer)
+            .with(layer.with_filter(filter_fn(allow_tracing_target)))
             .with(filter)
             .init();
     }
