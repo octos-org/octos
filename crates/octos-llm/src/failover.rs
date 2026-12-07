@@ -35,6 +35,9 @@ struct ProviderSlot {
 /// Tries providers in order, skipping degraded ones (failure count >= threshold).
 /// On retriable error, moves to the next provider. On success, resets the
 /// provider's failure count.
+/// Number of consecutive failures before a provider is considered degraded.
+const FAILURE_THRESHOLD: u32 = 3;
+
 /// Default per-lane timeout for a single provider attempt (that provider's
 /// internal retries included). A lane that exceeds it is recorded as failed
 /// and the chain fails over to the next lane.
@@ -42,17 +45,9 @@ const DEFAULT_MAX_REQUEST_DURATION: Duration = Duration::from_secs(120);
 
 pub struct ProviderChain {
     slots: Vec<ProviderSlot>,
-    /// Number of consecutive failures before a provider is considered degraded.
-    failure_threshold: u32,
     /// Index of the last provider that returned a successful response.
     /// Used by `report_late_failure` to penalize the correct provider.
     last_success_index: AtomicU32,
-    /// Per-lane wall-clock timeout for a single provider attempt (that
-    /// provider's internal retries included). A lane that hangs past it is
-    /// recorded as failed — so `pick_start` stops re-selecting it — and the
-    /// chain fails over. Total chain time is bounded by
-    /// `slots.len()` x this duration.
-    max_request_duration: Option<Duration>,
 }
 
 impl ProviderChain {
@@ -73,9 +68,7 @@ impl ProviderChain {
             .collect();
         Self {
             slots,
-            failure_threshold: 3,
             last_success_index: AtomicU32::new(0),
-            max_request_duration: Some(DEFAULT_MAX_REQUEST_DURATION),
         }
     }
     /// Find the first non-degraded provider index, or fall back to the one
@@ -83,7 +76,7 @@ impl ProviderChain {
     fn pick_start(&self) -> usize {
         // Prefer first non-degraded
         for (i, slot) in self.slots.iter().enumerate() {
-            if slot.failures.load(Ordering::Relaxed) < self.failure_threshold {
+            if slot.failures.load(Ordering::Relaxed) < FAILURE_THRESHOLD {
                 return i;
             }
         }
@@ -109,7 +102,7 @@ impl ProviderChain {
         }
     }
 
-    /// Await a single lane's request, capped by `max_request_duration`.
+    /// Await a single lane's request, capped by `DEFAULT_MAX_REQUEST_DURATION`.
     ///
     /// A lane that exceeds the cap yields a typed `LlmErrorKind::Timeout`
     /// error attributed to that lane. The caller's `Err` arm then treats it
@@ -117,30 +110,32 @@ impl ProviderChain {
     /// incremented (so `pick_start` stops re-selecting a hung lane) and the
     /// chain fails over to the next lane within the same call.
     async fn with_lane_timeout<T>(
-        &self,
         provider_name: &str,
         fut: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        match self.max_request_duration {
-            Some(dur) => match tokio::time::timeout(dur, fut).await {
-                Ok(result) => result,
-                Err(_) => Err(LlmError::timeout(format!(
-                    "no response after {:.0}s",
-                    dur.as_secs_f64()
-                ))
-                .with_provider(provider_name)
-                .into()),
-            },
-            None => fut.await,
+        match tokio::time::timeout(DEFAULT_MAX_REQUEST_DURATION, fut).await {
+            Ok(result) => result,
+            Err(_) => Err(LlmError::timeout(format!(
+                "no response after {:.0}s",
+                DEFAULT_MAX_REQUEST_DURATION.as_secs_f64()
+            ))
+            .with_provider(provider_name)
+            .into()),
         }
     }
 
-    async fn chat_inner(
+    /// Shared failover driver for unary (`chat`) and streaming (`chat_stream`).
+    async fn run_failover<T, F, Fut>(
         &self,
         messages: &[Message],
         tools: &[ToolSpec],
-        config: &ChatConfig,
-    ) -> Result<ChatResponse> {
+        failover_msg: &'static str,
+        mut call: F,
+    ) -> Result<(usize, T)>
+    where
+        F: FnMut(Arc<dyn LlmProvider>) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
         let start = self.pick_start();
         let mut failures: Vec<LaneFailure> = Vec::new();
         let mut last_error = None;
@@ -150,28 +145,25 @@ impl ProviderChain {
             let slot = &self.slots[idx];
 
             // Skip degraded providers (unless it's our last resort)
-            if offset > 0 && slot.failures.load(Ordering::Relaxed) >= self.failure_threshold {
+            if offset > 0 && slot.failures.load(Ordering::Relaxed) >= FAILURE_THRESHOLD {
                 continue;
             }
 
-            let result = self
-                .with_lane_timeout(slot.provider.provider_name(), async {
-                    // #2135 rounds 7-8: an ALTERNATE lane receives the
-                    // unchanged request — resolve its readiness and skip it
-                    // when the request cannot fit its window. The guard
-                    // runs INSIDE the lane timeout so a slow local
-                    // readiness counts against the SAME deadline as the
-                    // request and cannot delay failover (round-8 P2).
-                    // Ok(None) = unfit skip, distinct from a lane failure.
-                    if offset > 0
-                        && !crate::context::route_fits_request(&slot.provider, messages, tools)
-                            .await
-                    {
-                        return Ok(None);
-                    }
-                    slot.provider.chat(messages, tools, config).await.map(Some)
-                })
-                .await;
+            let result = Self::with_lane_timeout(slot.provider.provider_name(), async {
+                // #2135 rounds 7-8: an ALTERNATE lane receives the unchanged
+                // request — resolve its readiness and skip it when the request
+                // cannot fit its window. The guard runs INSIDE the lane
+                // timeout so a slow local readiness counts against the SAME
+                // deadline as the request and cannot delay failover.
+                // Ok(None) = unfit skip, distinct from a lane failure.
+                if offset > 0
+                    && !crate::context::route_fits_request(&slot.provider, messages, tools).await
+                {
+                    return Ok(None);
+                }
+                call(Arc::clone(&slot.provider)).await.map(Some)
+            })
+            .await;
 
             match result {
                 Ok(None) => {
@@ -182,10 +174,9 @@ impl ProviderChain {
                     );
                     continue;
                 }
-                Ok(Some(mut response)) => {
+                Ok(Some(value)) => {
                     self.record_success(idx);
-                    response.provider_index = Some(self.flat_index(idx, response.provider_index));
-                    return Ok(response);
+                    return Ok((idx, value));
                 }
                 Err(e) => {
                     let retryable = RetryProvider::should_failover(&e);
@@ -198,7 +189,7 @@ impl ProviderChain {
                         warn!(
                             provider = slot.provider.provider_name(),
                             error = %e,
-                            "failing over to next provider"
+                            "{failover_msg}"
                         );
                         last_error = Some(e);
                         continue;
@@ -223,7 +214,7 @@ impl ProviderChain {
     fn record_failure(&self, index: usize) {
         let count = self.slots[index].failures.fetch_add(1, Ordering::Relaxed) + 1;
         let name = self.slots[index].provider.provider_name();
-        if count == self.failure_threshold {
+        if count == FAILURE_THRESHOLD {
             warn!(
                 provider = name,
                 failures = count,
@@ -262,11 +253,16 @@ impl LlmProvider for ProviderChain {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        // The per-lane timeout lives inside `chat_inner` (around each
-        // provider await) so a hung lane is attributed via
-        // `record_failure(idx)` and the chain can still fail over to a
-        // healthy lane within this same call.
-        self.chat_inner(messages, tools, config).await
+        let (idx, mut response) = self
+            .run_failover(
+                messages,
+                tools,
+                "failing over to next provider",
+                |p| async move { p.chat(messages, tools, config).await },
+            )
+            .await?;
+        response.provider_index = Some(self.flat_index(idx, response.provider_index));
+        Ok(response)
     }
 
     async fn chat_stream(
@@ -275,82 +271,15 @@ impl LlmProvider for ProviderChain {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
-        let start = self.pick_start();
-        let mut failures: Vec<LaneFailure> = Vec::new();
-        let mut last_error = None;
-
-        for offset in 0..self.slots.len() {
-            let idx = (start + offset) % self.slots.len();
-            let slot = &self.slots[idx];
-
-            if offset > 0 && slot.failures.load(Ordering::Relaxed) >= self.failure_threshold {
-                continue;
-            }
-
-            // Cap stream *initialization* per lane; consuming the returned
-            // stream is unaffected. A hung init is recorded below and the
-            // chain fails over like any other retriable error. The fit
-            // guard runs INSIDE the cap (#2135 round-8 P2), and Ok(None)
-            // means an unfit skip, distinct from a lane failure.
-            let result = self
-                .with_lane_timeout(slot.provider.provider_name(), async {
-                    if offset > 0
-                        && !crate::context::route_fits_request(&slot.provider, messages, tools)
-                            .await
-                    {
-                        return Ok(None);
-                    }
-                    slot.provider
-                        .chat_stream(messages, tools, config)
-                        .await
-                        .map(Some)
-                })
-                .await;
-
-            match result {
-                Ok(None) => {
-                    tracing::warn!(
-                        provider = slot.provider.provider_name(),
-                        window = slot.provider.context_window(),
-                        "skipping failover lane: request does not fit its context window"
-                    );
-                    continue;
-                }
-                Ok(Some(stream)) => {
-                    self.record_success(idx);
-                    return Ok(self.stream_with_provider_index(idx, stream));
-                }
-                Err(e) => {
-                    let retryable = RetryProvider::should_failover(&e);
-                    self.record_failure(idx);
-                    failures.push(LaneFailure::capture(slot.provider.as_ref(), &e));
-
-                    let fail_fast =
-                        crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-                    if !fail_fast && retryable && offset + 1 < self.slots.len() {
-                        warn!(
-                            provider = slot.provider.provider_name(),
-                            error = %e,
-                            "failing over stream to next provider"
-                        );
-                        last_error = Some(e);
-                        continue;
-                    }
-                    let outcome = if fail_fast {
-                        LANE_FAILED_FAIL_FAST
-                    } else if !retryable {
-                        LANE_FAILED_NOT_FAILOVER_WORTHY
-                    } else {
-                        LANES_EXHAUSTED
-                    };
-                    return Err(attribute_lane_failures(e, outcome, &failures));
-                }
-            }
-        }
-
-        Err(last_error
-            .map(|e| attribute_lane_failures(e, LANES_EXHAUSTED, &failures))
-            .unwrap_or_else(|| eyre::eyre!("all providers exhausted")))
+        let (idx, stream) = self
+            .run_failover(
+                messages,
+                tools,
+                "failing over stream to next provider",
+                |p| async move { p.chat_stream(messages, tools, config).await },
+            )
+            .await?;
+        Ok(self.stream_with_provider_index(idx, stream))
     }
 
     // #2135 round-6 P1: the MINIMUM across every slot — the chain fails
