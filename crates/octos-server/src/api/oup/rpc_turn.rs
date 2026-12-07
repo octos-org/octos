@@ -1096,7 +1096,9 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
     features: ConnectionUiFeatures,
 ) -> bool {
     let mut active = active_turns.lock().await;
-    if turn_commit::publishing(state.server_runtime(), &session_id) {
+    if turn_commit::publishing(state.server_runtime(), &session_id)
+        || session_worktree::blocking_turns(&session_id)
+    {
         return false;
     }
     let occupied = match active.get(&session_id) {
@@ -1732,6 +1734,7 @@ pub(super) enum TurnAdmissionRefusal {
     /// The turn id is live in another session.
     TurnIdInUse,
     PublishingLocalCommit,
+    WorktreeTransitionInProgress,
 }
 
 impl TurnAdmissionRefusal {
@@ -1740,6 +1743,10 @@ impl TurnAdmissionRefusal {
             Self::PublishingLocalCommit => {
                 RpcError::invalid_request("A local commit is being reviewed or published")
                     .with_data(json!({"kind":"turn_commit_in_progress"}))
+            }
+            Self::WorktreeTransitionInProgress => {
+                RpcError::invalid_request("A session worktree handoff or cleanup is in progress")
+                    .with_data(json!({"kind":"worktree_transition_in_progress"}))
             }
             Self::Occupied(running) => turn_in_progress_refusal((!external).then_some(&running)),
             Self::TurnIdInUse => RpcError::invalid_request(
@@ -1764,6 +1771,9 @@ pub(super) async fn turn_admission_refusal(
 ) -> Option<TurnAdmissionRefusal> {
     if turn_commit::publishing(runtime, session_id) {
         return Some(TurnAdmissionRefusal::PublishingLocalCommit);
+    }
+    if session_worktree::blocking_turns(session_id) {
+        return Some(TurnAdmissionRefusal::WorktreeTransitionInProgress);
     }
     if let Some(existing) = active.get(session_id) {
         let existing_state = existing.state.lock().await;
