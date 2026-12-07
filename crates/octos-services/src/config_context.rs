@@ -59,14 +59,7 @@ fn env_nonempty(name: &str) -> Option<String> {
 /// exists on disk. Falls back to the lexical form when canonicalization fails
 /// (e.g. the directory does not exist yet).
 fn normalize_for_compare(path: &Path) -> PathBuf {
-    let expanded = expand_tilde(path);
-    let absolute = if expanded.is_absolute() {
-        expanded
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(&expanded)
-    } else {
-        expanded
-    };
+    let absolute = normalize_for_return(path);
     std::fs::canonicalize(&absolute).unwrap_or(absolute)
 }
 
@@ -279,48 +272,34 @@ fn next_temp_counter() -> u64 {
 fn write_temp(tmp: &Path, bytes: &[u8], mode: Option<u32>) -> bool {
     use std::io::Write as _;
 
+    let mut opts = std::fs::OpenOptions::new();
+    // create_new(true) ⇒ O_CREAT|O_EXCL: fails if `tmp` already exists,
+    // and applies `mode` atomically at creation on Unix (no looser-perm window).
+    opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
+    if let Some(m) = mode {
         use std::os::unix::fs::OpenOptionsExt as _;
-        let mut opts = std::fs::OpenOptions::new();
-        // create_new(true) ⇒ O_CREAT|O_EXCL: fails if `tmp` already exists,
-        // and applies `mode` atomically at creation (no looser-perm window).
-        opts.write(true).create_new(true);
-        if let Some(m) = mode {
-            opts.mode(m);
-        }
-        let Ok(mut f) = opts.open(tmp) else {
-            return false;
-        };
-        if f.write_all(bytes).is_err() {
-            return false;
-        }
-        // Defense in depth: re-assert the mode after creation in case a umask
-        // or platform quirk loosened it. Failure here aborts the copy.
-        if let Some(m) = mode {
-            use std::os::unix::fs::PermissionsExt as _;
-            if std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(m)).is_err() {
-                return false;
-            }
-        }
-        f.sync_all().is_ok()
+        opts.mode(m);
     }
-
     #[cfg(not(unix))]
-    {
-        let _ = mode;
-        let Ok(mut f) = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(tmp)
-        else {
-            return false;
-        };
-        if f.write_all(bytes).is_err() {
+    let _ = mode;
+
+    let Ok(mut f) = opts.open(tmp) else {
+        return false;
+    };
+    if f.write_all(bytes).is_err() {
+        return false;
+    }
+    // Defense in depth: re-assert the mode after creation in case a umask
+    // or platform quirk loosened it. Failure here aborts the copy.
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        if std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(m)).is_err() {
             return false;
         }
-        f.sync_all().is_ok()
     }
+    f.sync_all().is_ok()
 }
 
 /// Run the config + auth migrations for the given context. Idempotent and

@@ -202,7 +202,7 @@ pub fn resolve_model_discovery(
     // rewrite. A family that declares discovery Unsupported (vertex) stays
     // manual-only: no protocol override conjures up a listing endpoint it
     // does not have.
-    if api_type == Some("responses") {
+    if matches!(api_type, Some("responses" | "responses_ws" | "oasp")) {
         return match entry {
             Some(entry) => match entry.model_discovery {
                 unsupported @ ModelDiscovery::Unsupported(_) => unsupported.into(),
@@ -257,6 +257,132 @@ pub(crate) fn models_url(root: &str, protocol: DiscoveryProtocol) -> String {
             format!("{root}/models")
         }
     }
+}
+
+/// Per-serving-endpoint cache of live `(context_window, max_output)` learned
+/// once from the provider's `/models` metadata route.
+#[derive(Clone, Default)]
+pub(crate) struct OutputProbe(std::sync::Arc<tokio::sync::OnceCell<(Option<u32>, Option<u32>)>>);
+
+impl OutputProbe {
+    /// Cached live `(context_window, max_output)` if the one-shot probe has completed.
+    pub(crate) fn cached(&self) -> (Option<u32>, Option<u32>) {
+        self.0.get().copied().unwrap_or((None, None))
+    }
+}
+
+pub(crate) trait ModelOutputDiscovery: crate::LlmProvider {
+    fn output_endpoint(&self) -> Option<(&OutputProbe, DiscoveryProtocol, &str, &str)>;
+
+    /// Probe the serving endpoint's `/models` metadata once and cache the result.
+    /// Live limits take precedence over `model_catalog.json` when the endpoint
+    /// advertises them; endpoints that omit limits (or return 404/error) cache
+    /// `(None, None)` and seamlessly fall back to the static catalog.
+    async fn probe_output_limits_once(&self) {
+        let Some((cache, protocol, root, key)) = self.output_endpoint() else {
+            return;
+        };
+        let _ = cache
+            .0
+            .get_or_init(|| async {
+                // An optional metadata route can be unavailable on an otherwise usable endpoint.
+                probe_output_limits(root, key, protocol, self.model_id())
+                    .await
+                    .unwrap_or((None, None))
+            })
+            .await;
+    }
+
+    async fn output_config<'a>(
+        &self,
+        config: &'a crate::ChatConfig,
+        _messages: &[octos_core::Message],
+        _tools: &[crate::ToolSpec],
+    ) -> std::borrow::Cow<'a, crate::ChatConfig> {
+        if config.max_tokens.is_none() {
+            self.probe_output_limits_once().await;
+        }
+        std::borrow::Cow::Borrowed(config)
+    }
+}
+
+async fn probe_output_limits(
+    root: &str,
+    key: &str,
+    protocol: DiscoveryProtocol,
+    model: &str,
+) -> eyre::Result<(Option<u32>, Option<u32>)> {
+    use std::sync::LazyLock;
+    // Metadata may carry a vendor-specific API-key header. Keep it on this origin.
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("discovery HTTP client")
+    });
+    let mut url = reqwest::Url::parse(&models_url(root, protocol))?;
+    if protocol != DiscoveryProtocol::OpenAICompatible {
+        let segment = if protocol == DiscoveryProtocol::GeminiList {
+            model.strip_prefix("models/").unwrap_or(model)
+        } else {
+            model
+        };
+        url.path_segments_mut()
+            .map_err(|_| eyre::eyre!("invalid model endpoint"))?
+            .push(segment);
+    }
+    let mut request = CLIENT.get(url);
+    if !key.is_empty() && key != "no-key" {
+        request = match protocol {
+            DiscoveryProtocol::OpenAICompatible => request.bearer_auth(key),
+            DiscoveryProtocol::AnthropicMessages => request
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01"),
+            DiscoveryProtocol::GeminiList => request.header("x-goog-api-key", key),
+        };
+    }
+    let response = request.send().await?;
+    if matches!(response.status().as_u16(), 404 | 405 | 501) {
+        return Ok((None, None));
+    }
+    let body: serde_json::Value = response.error_for_status()?.json().await?;
+    let row = if protocol == DiscoveryProtocol::OpenAICompatible {
+        let Some(row) = body["data"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(model)))
+        else {
+            return Ok((None, None));
+        };
+        row
+    } else {
+        &body
+    };
+    let number = |v: &serde_json::Value| {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+    };
+    let output = [
+        "/max_output_tokens",
+        "/max_tokens",
+        "/max_completion_tokens",
+        "/top_provider/max_completion_tokens",
+        "/outputTokenLimit",
+    ]
+    .into_iter()
+    .find_map(|field| row.pointer(field).and_then(number));
+    let window = [
+        "/context_window",
+        "/context_length",
+        "/top_provider/context_length",
+        "/max_input_tokens",
+        "/inputTokenLimit",
+        "/max_model_len",
+    ]
+    .into_iter()
+    .find_map(|field| row.pointer(field).and_then(number));
+    Ok((window, output))
 }
 
 /// Run one discovery attempt against the resolved route.

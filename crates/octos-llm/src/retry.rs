@@ -1,6 +1,7 @@
 //! Retry wrapper for LLM providers with exponential backoff.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -279,16 +280,47 @@ impl RetryProvider {
     }
 
     fn calculate_delay(&self, attempt: u32) -> Duration {
-        let delay = self.config.initial_delay.as_secs_f64()
+        let base_secs = self.config.initial_delay.as_secs_f64()
             * self.config.backoff_multiplier.powi(attempt as i32);
-        let delay = Duration::from_secs_f64(delay);
+        let jittered_secs = base_secs * Self::jitter_factor(attempt);
+        let delay = Duration::try_from_secs_f64(jittered_secs).unwrap_or(self.config.max_delay);
         std::cmp::min(delay, self.config.max_delay)
     }
 
+    /// Bounded multiplicative jitter in `[0.75, 1.0)` to prevent synchronized
+    /// retry storms while never exceeding `max_delay`.
+    fn jitter_factor(attempt: u32) -> f64 {
+        static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let step = JITTER_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        let mut x = step ^ nanos ^ ((attempt as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        let unit = ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        0.75 + 0.25 * unit
+    }
+
     /// Extract a longer delay for rate-limit (429 TPM) errors.
-    /// OpenAI errors include "Please try again in 29.159s" — parse that.
-    /// Falls back to 30s if unparseable. Always clamped to `max_delay`.
+    /// Prefers structured `LlmErrorKind::RateLimited { retry_after_secs }`,
+    /// then falls back to OpenAI's "Please try again in 29.159s" hint, then 30s.
+    /// Always clamped to `max_delay`.
     fn rate_limit_delay(&self, error: &eyre::Report) -> Option<Duration> {
+        for cause in error.chain() {
+            if let Some(llm) = cause.downcast_ref::<LlmError>() {
+                if let LlmErrorKind::RateLimited {
+                    retry_after_secs: Some(secs),
+                } = llm.kind
+                {
+                    return Some(Duration::from_secs(secs).min(self.config.max_delay));
+                }
+            }
+        }
         let msg = error.to_string();
         // Only apply to rate-limit / TPM errors
         let msg_lower = msg.to_lowercase();
@@ -437,6 +469,10 @@ impl LlmProvider for RetryProvider {
         // #2143 part 3: delegate so a concrete provider's request-size override
         // survives this wrapper (mirrors context_window delegation).
         self.inner.estimate_request_tokens(messages, tools)
+    }
+
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.inner.probed_model_limits()
     }
 
     fn max_output_tokens(&self) -> u32 {

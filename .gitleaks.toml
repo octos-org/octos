@@ -1,0 +1,12 @@
+title = "octos gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic fake-secret fixtures inside secret redactor unit tests"
+paths = [
+  "crates/octos-core/src/secret_redaction\\.rs$",
+  "crates/octos-services/src/memory_refresh/redact\\.rs$",
+  "crates/octos-cli/src/memory_refresh/redact\\.rs$",
+]

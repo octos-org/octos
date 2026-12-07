@@ -68,7 +68,13 @@ impl ActivityTrackingReporter {
 
 impl ProgressReporter for ActivityTrackingReporter {
     fn report(&self, event: ProgressEvent) {
-        self.activity.mark_activity();
+        if !matches!(
+            &event,
+            ProgressEvent::StreamChunk { text, .. } | ProgressEvent::ReasoningChunk { text, .. }
+                if text.is_empty()
+        ) {
+            self.activity.mark_activity();
+        }
         self.delegate.report(event);
     }
 

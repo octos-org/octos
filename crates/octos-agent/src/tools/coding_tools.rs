@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -27,7 +26,7 @@ use super::{
     ConcurrencyClass, TOOL_APPROVAL_CTX, TOOL_CTX, Tool, ToolApprovalDecision, ToolApprovalRequest,
     ToolContext, ToolResult,
 };
-use crate::policy::{ApprovalPolicy, CommandPolicy, Decision, FileAccessMode, FilesystemScope};
+use crate::policy::{ApprovalPolicy, CommandPolicy, Decision, FilesystemScope};
 use crate::sandbox::Sandbox;
 use crate::subprocess_env::{EnvAllowlist, sanitize_command_env};
 use crate::task_supervisor::TaskStatus;
@@ -37,6 +36,10 @@ const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_EXEC_YIELD_MS: u64 = 1_000;
 const MAX_CAPTURE_BYTES: usize = 50_000;
+const MAX_EXEC_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+const EXITED_EXEC_SESSION_RETENTION: Duration = Duration::from_secs(60);
+const MAX_EXEC_SESSIONS: usize = 128;
+const MAX_PENDING_STDIN_LINE_BYTES: usize = 8 * 1024;
 
 pub(crate) fn exec_timeout_secs(requested: Option<u64>) -> u64 {
     requested
@@ -44,21 +47,46 @@ pub(crate) fn exec_timeout_secs(requested: Option<u64>) -> u64 {
         .clamp(1, MAX_EXEC_TIMEOUT_SECS)
 }
 
-static EXEC_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
-static EXEC_SESSIONS: std::sync::OnceLock<Arc<Mutex<HashMap<String, ExecSession>>>> =
+static EXEC_SESSIONS: std::sync::OnceLock<Mutex<HashMap<String, ExecSession>>> =
     std::sync::OnceLock::new();
 
-fn exec_sessions() -> Arc<Mutex<HashMap<String, ExecSession>>> {
-    EXEC_SESSIONS
-        .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
-        .clone()
+fn exec_sessions() -> &'static Mutex<HashMap<String, ExecSession>> {
+    EXEC_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExecSessionOwner {
+    tenant_id: Option<String>,
+    scope_root: Option<PathBuf>,
+    session_key: Option<String>,
+}
+
+impl ExecSessionOwner {
+    fn from_context(ctx: &ToolContext) -> Self {
+        Self {
+            tenant_id: ctx
+                .session_scope
+                .as_ref()
+                .and_then(|s| s.tenant_id().map(str::to_owned)),
+            scope_root: ctx.session_scope.as_ref().map(|s| s.root().to_path_buf()),
+            session_key: ctx.parent_session_key.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
 struct ExecSession {
+    owner: ExecSessionOwner,
+    cwd: PathBuf,
+    pid: Option<u32>,
     stdin: Arc<Mutex<Option<SessionInput>>>,
     output: CommandOutput,
     exit_code: Arc<Mutex<Option<i32>>>,
+    exited_at: Arc<Mutex<Option<Instant>>>,
+    exit_notify: Arc<tokio::sync::Notify>,
+    created_at: Instant,
+    expires_at: Instant,
+    pending_stdin_line: Arc<Mutex<String>>,
     sandboxed: bool,
 }
 
@@ -68,10 +96,69 @@ enum SessionInput {
 }
 
 fn next_exec_session_id() -> String {
-    format!(
-        "exec-{}",
-        EXEC_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
-    )
+    format!("exec-{}", uuid::Uuid::new_v4())
+}
+
+async fn prune_exec_sessions_at(now: Instant) {
+    let mut sessions = exec_sessions().lock().await;
+    let mut expired_keys = Vec::new();
+    let mut expired_sessions = Vec::new();
+    for (id, session) in sessions.iter() {
+        let ttl_expired = now >= session.expires_at;
+        let exit_retention_expired = session.exited_at.lock().await.is_some_and(|exited| {
+            now.saturating_duration_since(exited) >= EXITED_EXEC_SESSION_RETENTION
+        });
+        if ttl_expired || exit_retention_expired {
+            expired_keys.push(id.clone());
+        }
+    }
+    for key in expired_keys {
+        if let Some(session) = sessions.remove(&key) {
+            expired_sessions.push(session);
+        }
+    }
+    while sessions.len() >= MAX_EXEC_SESSIONS {
+        let mut oldest_exited: Option<(String, Instant)> = None;
+        let mut oldest_any: Option<(String, Instant)> = None;
+        for (id, session) in sessions.iter() {
+            if session.exit_code.lock().await.is_some()
+                && oldest_exited
+                    .as_ref()
+                    .is_none_or(|(_, t)| session.created_at < *t)
+            {
+                oldest_exited = Some((id.clone(), session.created_at));
+            }
+            if oldest_any
+                .as_ref()
+                .is_none_or(|(_, t)| session.created_at < *t)
+            {
+                oldest_any = Some((id.clone(), session.created_at));
+            }
+        }
+        let Some((evict_key, _)) = oldest_exited.or(oldest_any) else {
+            break;
+        };
+        if let Some(session) = sessions.remove(&evict_key) {
+            expired_sessions.push(session);
+        }
+    }
+    drop(sessions);
+
+    for session in expired_sessions {
+        session.stdin.lock().await.take();
+        if session.exit_code.lock().await.is_none() {
+            kill_timed_out_child(session.pid).await;
+            *session.exit_code.lock().await = Some(-1);
+            *session.exited_at.lock().await = Some(now);
+        }
+    }
+}
+
+fn schedule_exited_session_eviction(session_id: String) {
+    tokio::spawn(async move {
+        tokio::time::sleep(EXITED_EXEC_SESSION_RETENTION).await;
+        exec_sessions().lock().await.remove(&session_id);
+    });
 }
 
 fn truncate_output(mut output: String, max_bytes: usize) -> String {
@@ -361,6 +448,10 @@ impl Tool for ExecCommandTool {
         "exec_command"
     }
 
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn description(&self) -> &str {
         "Run a shell command. Set tty=true for a real terminal, or yield_time_ms for a pipe session; continue with write_stdin. Truncated output includes a full log path."
     }
@@ -389,7 +480,10 @@ impl Tool for ExecCommandTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        self.execute_with_context(&ToolContext::zero(), args).await
+        let ctx = TOOL_CTX
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| ToolContext::zero());
+        self.execute_with_context(&ctx, args).await
     }
 
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
@@ -409,11 +503,7 @@ impl Tool for ExecCommandTool {
         ) {
             Ok(cwd) => cwd,
             Err(output) => {
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         };
         if let Some(result) = request_command_approval(
@@ -430,7 +520,7 @@ impl Tool for ExecCommandTool {
 
         if input.tty.unwrap_or(false) || input.yield_time_ms.is_some() {
             super::turn_write::unsupported(ctx);
-            self.spawn_session(command, cwd, input).await
+            self.spawn_session(ctx, command, cwd, input).await
         } else {
             self.run_to_completion(
                 ctx,
@@ -455,6 +545,12 @@ impl ExecCommandTool {
         timeout_secs: u64,
         output_mode: ForegroundOutput,
     ) -> Result<ToolResult> {
+        #[cfg(unix)]
+        if let Some(result) =
+            super::resource_approval::run_if_managed(ctx, &command, self.name()).await?
+        {
+            return Ok(result);
+        }
         let max_output_tokens = match output_mode {
             ForegroundOutput::Exec { max_output_tokens } => max_output_tokens,
             ForegroundOutput::Bash => None,
@@ -634,6 +730,7 @@ impl ExecCommandTool {
 
     async fn spawn_session(
         &self,
+        ctx: &ToolContext,
         command: String,
         cwd: PathBuf,
         input: ExecCommandInput,
@@ -655,17 +752,41 @@ impl ExecCommandTool {
                 ..Default::default()
             });
         }
+        prune_exec_sessions_at(Instant::now()).await;
+        let session_id = next_exec_session_id();
         let output = CommandOutput::new(&self.base_dir)?;
         let exit_code = Arc::new(Mutex::new(None));
+        let exited_at = Arc::new(Mutex::new(None));
+        let exit_notify = Arc::new(tokio::sync::Notify::new());
+        let stdin_slot: Arc<Mutex<Option<SessionInput>>> = Arc::new(Mutex::new(None));
         let status = exit_code.clone();
+        let exited_at_watch = exited_at.clone();
+        let exit_notify_watch = exit_notify.clone();
+        let stdin_watch = stdin_slot.clone();
+        let evict_id = session_id.clone();
         let seconds = exec_timeout_secs(input.timeout_secs);
+        let turn_cancel = ctx.turn_cancel.clone();
         let mut cmd = self.sandbox.wrap_command(&command, &cwd);
         sanitize_command_env(&mut cmd, &EnvAllowlist::empty());
         let (stdin, pid) = if input.tty.unwrap_or(false) {
             let terminal = super::terminal::launch(&cmd, output.clone(), seconds)?;
             let pid = terminal.pid;
             tokio::spawn(async move {
-                *status.lock().await = Some(terminal.done.await.unwrap_or(-1));
+                let code = match turn_cancel {
+                    Some(token) => tokio::select! {
+                        res = terminal.done => res.unwrap_or(-1),
+                        _ = token.cancelled() => {
+                            kill_timed_out_child(pid).await;
+                            -1
+                        }
+                    },
+                    None => terminal.done.await.unwrap_or(-1),
+                };
+                stdin_watch.lock().await.take();
+                *status.lock().await = Some(code);
+                *exited_at_watch.lock().await = Some(Instant::now());
+                exit_notify_watch.notify_waiters();
+                schedule_exited_session_eviction(evict_id);
             });
             (Some(SessionInput::Terminal(terminal.writer)), pid)
         } else {
@@ -680,55 +801,98 @@ impl ExecCommandTool {
             let captured = output.clone();
             tokio::spawn(async move {
                 let mut guard = ChildGroupGuard::new(pid);
-                let code = match timeout(
+                let wait_fut = timeout(
                     Duration::from_secs(seconds),
                     wait_with_capture(child, captured.clone()),
-                )
-                .await
-                {
-                    Ok(Ok(code)) => code.code().unwrap_or(-1),
-                    Ok(Err(error)) => {
+                );
+                // `None` = the turn was interrupted before the command exited.
+                let waited = match turn_cancel {
+                    Some(token) => tokio::select! {
+                        res = wait_fut => Some(res),
+                        _ = token.cancelled() => None,
+                    },
+                    None => Some(wait_fut.await),
+                };
+                let code = match waited {
+                    Some(Ok(Ok(code))) => code.code().unwrap_or(-1),
+                    Some(Ok(Err(error))) => {
                         captured.record_error(error);
                         -1
                     }
-                    Err(_) => {
+                    Some(Err(_)) => {
                         captured.record_error(format!(
                             "Command timed out after {seconds} seconds; capture interrupted"
                         ));
                         kill_timed_out_child(pid).await;
                         -1
                     }
+                    None => {
+                        captured.record_error("Command cancelled by turn interrupt");
+                        kill_timed_out_child(pid).await;
+                        -1
+                    }
                 };
                 captured.finish();
                 guard.disarm();
+                stdin_watch.lock().await.take();
                 *status.lock().await = Some(code);
+                *exited_at_watch.lock().await = Some(Instant::now());
+                exit_notify_watch.notify_waiters();
+                schedule_exited_session_eviction(evict_id);
             });
             (stdin, pid)
         };
+        *stdin_slot.lock().await = stdin;
         // Cancellation before the first yielded result must not leak the child.
         let mut startup_guard = ChildGroupGuard::new(pid);
-        let session_id = next_exec_session_id();
+        let created_at = Instant::now();
+        let expires_at =
+            created_at + Duration::from_secs(seconds.saturating_add(60)).min(MAX_EXEC_SESSION_TTL);
         let session = ExecSession {
-            stdin: Arc::new(Mutex::new(stdin)),
+            owner: ExecSessionOwner::from_context(ctx),
+            cwd,
+            pid,
+            stdin: stdin_slot,
             output,
             exit_code,
+            exited_at,
+            exit_notify,
+            created_at,
+            expires_at,
+            pending_stdin_line: Arc::new(Mutex::new(String::new())),
             sandboxed: !self.sandbox.is_noop(),
         };
         exec_sessions()
             .lock()
             .await
             .insert(session_id.clone(), session.clone());
-        tokio::time::sleep(Duration::from_millis(
+        wait_for_yield_or_exit(
+            &session,
             input
                 .yield_time_ms
                 .unwrap_or(DEFAULT_EXEC_YIELD_MS)
                 .min(30_000),
-        ))
+        )
         .await;
         let result = exec_session_result(&session_id, &session, input.max_output_tokens).await;
         startup_guard.disarm();
         Ok(result)
     }
+}
+
+/// Wait up to `yield_ms` for output, returning immediately if the child exits
+/// before the yield window elapses so short commands never burn the full sleep.
+async fn wait_for_yield_or_exit(session: &ExecSession, yield_ms: u64) {
+    if yield_ms == 0 {
+        return;
+    }
+    let notified = session.exit_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if session.exit_code.lock().await.is_some() {
+        return;
+    }
+    let _ = timeout(Duration::from_millis(yield_ms), notified).await;
 }
 
 async fn exec_session_result(id: &str, session: &ExecSession, budget: Option<usize>) -> ToolResult {
@@ -768,7 +932,49 @@ struct WriteStdinInput {
     max_output_tokens: Option<usize>,
 }
 
-pub struct WriteStdinTool;
+pub struct WriteStdinTool {
+    policy: Arc<dyn CommandPolicy>,
+    approval_policy: ApprovalPolicy,
+    bash_file_writes: BashFileWrites,
+    interactive_stdin_enabled: bool,
+}
+
+impl Default for WriteStdinTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WriteStdinTool {
+    pub fn new() -> Self {
+        Self {
+            policy: Arc::new(crate::policy::SafePolicy::default()),
+            approval_policy: ApprovalPolicy::Ask,
+            bash_file_writes: BashFileWrites::default(),
+            interactive_stdin_enabled: true,
+        }
+    }
+
+    pub fn with_policy(mut self, policy: Arc<dyn CommandPolicy>) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn with_approval_policy(mut self, approval_policy: ApprovalPolicy) -> Self {
+        self.approval_policy = approval_policy;
+        self
+    }
+
+    pub(crate) fn with_bash_file_writes(mut self, mode: BashFileWrites) -> Self {
+        self.bash_file_writes = mode;
+        self
+    }
+
+    pub fn with_interactive_stdin(mut self, enabled: bool) -> Self {
+        self.interactive_stdin_enabled = enabled;
+        self
+    }
+}
 
 #[async_trait]
 impl Tool for WriteStdinTool {
@@ -782,6 +988,10 @@ impl Tool for WriteStdinTool {
 
     fn tags(&self) -> &[&str] {
         &["runtime", "code"]
+    }
+
+    fn concurrency_class(&self) -> ConcurrencyClass {
+        ConcurrencyClass::Exclusive
     }
 
     fn input_schema(&self) -> Value {
@@ -798,9 +1008,25 @@ impl Tool for WriteStdinTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
+        let ctx = TOOL_CTX
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| ToolContext::zero());
+        self.execute_with_context(&ctx, args).await
+    }
+
+    async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
         let input: WriteStdinInput =
             serde_json::from_value(args.clone()).wrap_err("invalid write_stdin input")?;
-        let Some(session) = exec_sessions().lock().await.get(&input.session_id).cloned() else {
+        let now = Instant::now();
+        prune_exec_sessions_at(now).await;
+        let caller_owner = ExecSessionOwner::from_context(ctx);
+        let Some(session) = exec_sessions()
+            .lock()
+            .await
+            .get(&input.session_id)
+            .filter(|s| s.owner == caller_owner && now < s.expires_at)
+            .cloned()
+        else {
             return Ok(ToolResult {
                 output: format!("unknown exec session: {}", input.session_id),
                 success: false,
@@ -808,37 +1034,97 @@ impl Tool for WriteStdinTool {
             });
         };
         if let Some(chars) = input.chars.as_deref() {
-            let mut stdin = session.stdin.lock().await;
-            match stdin.as_mut() {
-                Some(SessionInput::Pipe(pipe)) => {
-                    pipe.write_all(chars.as_bytes()).await?;
-                    pipe.flush().await?;
-                }
-                Some(SessionInput::Terminal(writer)) => {
-                    let writer = writer.clone();
-                    let bytes = chars.as_bytes().to_vec();
-                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                        use std::io::Write;
-                        let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
-                        writer.write_all(&bytes)?;
-                        writer.flush()
-                    })
-                    .await??;
-                }
-                None => {
+            if !chars.is_empty() {
+                if !self.interactive_stdin_enabled {
                     return Ok(ToolResult {
-                        output: format!("exec session {} has no open stdin", input.session_id),
+                        output: "Interactive write_stdin input is disabled by policy".to_string(),
                         success: false,
                         ..Default::default()
                     });
                 }
+                let combined = {
+                    let pending = session.pending_stdin_line.lock().await;
+                    let mut buf = String::with_capacity(pending.len() + chars.len());
+                    buf.push_str(&pending);
+                    buf.push_str(chars);
+                    buf
+                };
+                for segment in combined.split(['\n', '\r']) {
+                    let trimmed = segment.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if self.bash_file_writes == BashFileWrites::Deny
+                        && !super::shell::command_allows_write_explicitly(trimmed)
+                        && super::shell::command_looks_like_file_write(trimmed)
+                    {
+                        return Ok(ToolResult {
+                            output: "Command refused by tool_policy.bash_file_writes=deny".into(),
+                            success: false,
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(refusal) = request_command_approval(
+                        self.name(),
+                        trimmed,
+                        &session.cwd,
+                        &self.policy,
+                        self.approval_policy,
+                    )
+                    .await
+                    {
+                        return Ok(refusal);
+                    }
+                }
+                let mut stdin = session.stdin.lock().await;
+                match stdin.as_mut() {
+                    Some(SessionInput::Pipe(pipe)) => {
+                        pipe.write_all(chars.as_bytes()).await?;
+                        pipe.flush().await?;
+                    }
+                    Some(SessionInput::Terminal(writer)) => {
+                        let writer = writer.clone();
+                        let bytes = chars.as_bytes().to_vec();
+                        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                            use std::io::Write;
+                            let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                            writer.write_all(&bytes)?;
+                            writer.flush()
+                        })
+                        .await??;
+                    }
+                    None => {
+                        return Ok(ToolResult {
+                            output: format!("exec session {} has no open stdin", input.session_id),
+                            success: false,
+                            ..Default::default()
+                        });
+                    }
+                }
+                let trailing = combined
+                    .rsplit_once(['\n', '\r'])
+                    .map(|(_, tail)| tail)
+                    .unwrap_or(&combined);
+                let mut pending = session.pending_stdin_line.lock().await;
+                pending.clear();
+                if trailing.len() <= MAX_PENDING_STDIN_LINE_BYTES {
+                    pending.push_str(trailing);
+                } else {
+                    let mut start = trailing.len() - MAX_PENDING_STDIN_LINE_BYTES;
+                    while !trailing.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    pending.push_str(&trailing[start..]);
+                }
             }
         }
-        tokio::time::sleep(Duration::from_millis(
-            input.yield_time_ms.unwrap_or(250).min(30_000),
-        ))
-        .await;
-        Ok(exec_session_result(&input.session_id, &session, input.max_output_tokens).await)
+        wait_for_yield_or_exit(&session, input.yield_time_ms.unwrap_or(250).min(30_000)).await;
+        let result =
+            exec_session_result(&input.session_id, &session, input.max_output_tokens).await;
+        if session.exit_code.lock().await.is_some() {
+            exec_sessions().lock().await.remove(&input.session_id);
+        }
+        Ok(result)
     }
 }
 
@@ -885,8 +1171,11 @@ macro_rules! simple_codex_tool {
 /// typed [`UiPlanRecord`]. Accepts item text under `step` / `title` / `content`
 /// and tolerates a few status spellings; assigns a stable 1-based `id` when the
 /// caller doesn't supply one so downstream clients can re-render in place.
-pub(crate) fn normalize_plan(args: &Value, now_ms: i64) -> octos_core::ui_protocol::UiPlanRecord {
-    use octos_core::ui_protocol::{PlanItemStatus, UiPlanItem, UiPlanRecord};
+pub(crate) fn normalize_plan(
+    args: &Value,
+    now_ms: i64,
+) -> octos_ui_protocol::ui_protocol::UiPlanRecord {
+    use octos_ui_protocol::ui_protocol::{PlanItemStatus, UiPlanItem, UiPlanRecord};
     let items = args
         .get("plan")
         .or_else(|| args.get("items"))
@@ -1314,11 +1603,9 @@ async fn spawn_agent_without_delegate(
             ..Default::default()
         });
     }
-    Ok(ToolResult {
-        output: "spawn_agent requires a task supervisor and native spawn delegate".to_string(),
-        success: false,
-        ..Default::default()
-    })
+    Ok(ToolResult::fail(
+        "spawn_agent requires a task supervisor and native spawn delegate",
+    ))
 }
 
 #[async_trait]
@@ -1852,11 +2139,9 @@ async fn wait_agent_body(_: &dyn Tool, args: &Value, ctx: &ToolContext) -> Resul
         });
     }
     let Some(supervisor) = ctx.task_supervisor.as_ref() else {
-        return Ok(ToolResult {
-            output: "wait_agent requires a task supervisor in ToolContext".to_string(),
-            success: false,
-            ..Default::default()
-        });
+        return Ok(ToolResult::fail(
+            "wait_agent requires a task supervisor in ToolContext",
+        ));
     };
     let timeout_ms = input.timeout_ms.unwrap_or(30_000).min(3_600_000);
     let started = Instant::now();
@@ -1889,18 +2174,12 @@ async fn close_agent_body(_: &dyn Tool, args: &Value, ctx: &ToolContext) -> Resu
         .or(input.agent_id)
         .or_else(|| input.targets.into_iter().next());
     let Some(target) = target else {
-        return Ok(ToolResult {
-            output: "close_agent requires agent_id or target".to_string(),
-            success: false,
-            ..Default::default()
-        });
+        return Ok(ToolResult::fail("close_agent requires agent_id or target"));
     };
     let Some(supervisor) = ctx.task_supervisor.as_ref() else {
-        return Ok(ToolResult {
-            output: "close_agent requires a task supervisor in ToolContext".to_string(),
-            success: false,
-            ..Default::default()
-        });
+        return Ok(ToolResult::fail(
+            "close_agent requires a task supervisor in ToolContext",
+        ));
     };
     match crate::native_subagent::close(
         &target,
@@ -1909,18 +2188,12 @@ async fn close_agent_body(_: &dyn Tool, args: &Value, ctx: &ToolContext) -> Resu
     .await
     {
         Ok(true) => {
-            return Ok(ToolResult {
-                output: json!({"agent_id": target, "closed": true}).to_string(),
-                success: true,
-                ..Default::default()
-            });
+            return Ok(ToolResult::ok(
+                json!({"agent_id": target, "closed": true}).to_string(),
+            ));
         }
         Err(error) => {
-            return Ok(ToolResult {
-                output: error,
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(error));
         }
         Ok(false) => {}
     }
@@ -1931,31 +2204,20 @@ async fn close_agent_body(_: &dyn Tool, args: &Value, ctx: &ToolContext) -> Resu
                 TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
             ) =>
         {
-            Ok(ToolResult {
-                output: json!({"agent_id": target, "status": task.status.as_str(), "closed": true})
+            Ok(ToolResult::ok(
+                json!({"agent_id": target, "status": task.status.as_str(), "closed": true})
                     .to_string(),
-                success: true,
-                ..Default::default()
-            })
+            ))
         }
         Some(_) => match supervisor.cancel(&target) {
-            Ok(()) => Ok(ToolResult {
-                output: json!({"agent_id": target, "status": "cancelled", "closed": true})
-                    .to_string(),
-                success: true,
-                ..Default::default()
-            }),
-            Err(error) => Ok(ToolResult {
-                output: format!("failed to close agent {target}: {error}"),
-                success: false,
-                ..Default::default()
-            }),
+            Ok(()) => Ok(ToolResult::ok(
+                json!({"agent_id": target, "status": "cancelled", "closed": true}).to_string(),
+            )),
+            Err(error) => Ok(ToolResult::fail(format!(
+                "failed to close agent {target}: {error}"
+            ))),
         },
-        None => Ok(ToolResult {
-            output: format!("unknown agent: {target}"),
-            success: false,
-            ..Default::default()
-        }),
+        None => Ok(ToolResult::fail(format!("unknown agent: {target}"))),
     }
 }
 
@@ -2006,7 +2268,10 @@ impl Tool for WaitAgentTool {
         }})
     }
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        self.execute_with_context(&ToolContext::zero(), args).await
+        let ctx = TOOL_CTX
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| ToolContext::zero());
+        self.execute_with_context(&ctx, args).await
     }
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
         wait_agent_body(self, args, ctx).await
@@ -2101,18 +2366,17 @@ impl Tool for BashTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        self.execute_with_context(&ToolContext::zero(), args).await
+        let ctx = TOOL_CTX
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| ToolContext::zero());
+        self.execute_with_context(&ctx, args).await
     }
 
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
         let input: BashInput =
             serde_json::from_value(args.clone()).wrap_err("invalid bash tool input")?;
         let Some(command) = input.cmd.or(input.command) else {
-            return Ok(ToolResult {
-                output: "bash requires `cmd`".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail("bash requires `cmd`"));
         };
         let cwd = match resolve_optional_workdir(
             &self.0.base_dir,
@@ -2121,11 +2385,7 @@ impl Tool for BashTool {
         ) {
             Ok(cwd) => cwd,
             Err(output) => {
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         };
 
@@ -2200,8 +2460,8 @@ impl Drop for ChildGroupGuard {
             Err(_) => {
                 #[cfg(unix)]
                 {
-                    signal_process_group(pid, "-9");
-                    signal_process(pid, "-9");
+                    crate::validators::signal_process_group(pid, "-9");
+                    crate::validators::signal_process(pid, "-9");
                 }
                 #[cfg(windows)]
                 {
@@ -2221,122 +2481,9 @@ impl Drop for ChildGroupGuard {
 /// Errors are swallowed because the call is best-effort cleanup —
 /// the timeout result has already been returned to the caller.
 pub(super) async fn kill_timed_out_child(child_pid: Option<u32>) {
-    let Some(pid) = child_pid else {
-        return;
-    };
-    #[cfg(unix)]
-    {
-        let descendants = collect_descendant_pids(pid);
-        signal_process_group(pid, "-15");
-        signal_pids(&descendants, "-15");
-        signal_process(pid, "-15");
-
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let mut remaining = descendants;
-        remaining.extend(collect_descendant_pids(pid));
-        remaining.sort_unstable();
-        remaining.dedup();
-
-        if process_group_exists(pid)
-            || process_exists(pid)
-            || remaining
-                .iter()
-                .any(|descendant| process_exists(*descendant))
-        {
-            signal_process_group(pid, "-9");
-            signal_pids(&remaining, "-9");
-            signal_process(pid, "-9");
-        }
+    if let Some(pid) = child_pid {
+        crate::validators::kill_process_tree(pid, Duration::from_millis(500), true).await;
     }
-    #[cfg(windows)]
-    {
-        use std::process::Command as StdCommand;
-        let _ = StdCommand::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .status();
-    }
-}
-
-#[cfg(unix)]
-fn signal_process_group(pid: u32, signal: &str) -> bool {
-    use std::process::Command as StdCommand;
-
-    let group = format!("-{pid}");
-    StdCommand::new("kill")
-        .args([signal, "--", &group])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(unix)]
-fn signal_process(pid: u32, signal: &str) -> bool {
-    use std::process::Command as StdCommand;
-
-    StdCommand::new("kill")
-        .args([signal, &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(unix)]
-fn signal_pids(pids: &[u32], signal: &str) {
-    for pid in pids {
-        signal_process(*pid, signal);
-    }
-}
-
-#[cfg(unix)]
-fn process_group_exists(pid: u32) -> bool {
-    signal_process_group(pid, "-0")
-}
-
-#[cfg(unix)]
-fn process_exists(pid: u32) -> bool {
-    signal_process(pid, "-0")
-}
-
-#[cfg(unix)]
-fn collect_descendant_pids(root_pid: u32) -> Vec<u32> {
-    use std::process::Command as StdCommand;
-
-    let output = match StdCommand::new("ps").args(["-eo", "pid=,ppid="]).output() {
-        Ok(output) if output.status.success() => output,
-        _ => return Vec::new(),
-    };
-
-    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(pid), Some(ppid)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
-            continue;
-        };
-        children_by_parent.entry(ppid).or_default().push(pid);
-    }
-
-    let mut descendants = Vec::new();
-    let mut seen = HashSet::new();
-    let mut stack = children_by_parent
-        .get(&root_pid)
-        .cloned()
-        .unwrap_or_default();
-    while let Some(pid) = stack.pop() {
-        if !seen.insert(pid) {
-            continue;
-        }
-        descendants.push(pid);
-        if let Some(children) = children_by_parent.get(&pid) {
-            stack.extend(children.iter().copied());
-        }
-    }
-    descendants
 }
 
 #[derive(Debug, Deserialize)]
@@ -2440,7 +2587,10 @@ impl Tool for DelegateAliasTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        self.execute_with_context(&ToolContext::zero(), args).await
+        let ctx = TOOL_CTX
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| ToolContext::zero());
+        self.execute_with_context(&ctx, args).await
     }
 
     async fn execute_with_context(&self, ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
@@ -2717,7 +2867,6 @@ struct ViewImageInput {
 pub struct ViewImageTool {
     base_dir: PathBuf,
     filesystem_scope: FilesystemScope,
-    file_access: FileAccessMode,
 }
 
 impl ViewImageTool {
@@ -2725,7 +2874,6 @@ impl ViewImageTool {
         Self {
             base_dir: base_dir.into(),
             filesystem_scope: FilesystemScope::Workspace,
-            file_access: FileAccessMode::ReadWrite,
         }
     }
 
@@ -2733,11 +2881,30 @@ impl ViewImageTool {
         self.filesystem_scope = filesystem_scope;
         self
     }
+}
 
-    pub fn with_file_access(mut self, file_access: FileAccessMode) -> Self {
-        self.file_access = file_access;
-        self
+/// User-transcript projection for media-view tool outputs. `view_image` /
+/// `view_video` payloads carry model-routing fields (`shown_to_model`,
+/// `not_shown_because`, the model-facing `note`) the model needs but a user
+/// transcript must not duplicate. Identity is the real tool name — an
+/// ordinary tool whose output happens to contain those keys is never
+/// touched. The model-visible history keeps the payload intact; call this
+/// only where a preview/transcript is projected for users, and before any
+/// truncation (a truncated payload no longer parses).
+pub fn strip_model_internal_media_fields(tool_name: &str, content: &str) -> String {
+    if !matches!(tool_name, "view_image" | "view_video") {
+        return content.to_string();
     }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(content) else {
+        return content.to_string();
+    };
+    let Some(object) = value.as_object_mut() else {
+        return content.to_string();
+    };
+    object.remove("shown_to_model");
+    object.remove("not_shown_because");
+    object.remove("note");
+    value.to_string()
 }
 
 /// Detected image format reported back to the model. Recognized purely from
@@ -2800,14 +2967,13 @@ impl Tool for ViewImageTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        self.execute_with_context(&ToolContext::zero(), args).await
+        let ctx = TOOL_CTX
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| ToolContext::zero());
+        self.execute_with_context(&ctx, args).await
     }
 
     async fn execute_with_context(&self, _ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
-        // `view_image` is read-only; both ReadOnly and ReadWrite modes permit
-        // reads. The field is held for symmetry with other file tools and so
-        // a future write-only mode can deny here without an API break.
-        let _ = self.file_access;
         let input: ViewImageInput =
             serde_json::from_value(args.clone()).wrap_err("invalid view_image input")?;
         let Some(path) = input
@@ -3049,7 +3215,10 @@ impl Tool for ViewVideoTool {
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
-        self.execute_with_context(&ToolContext::zero(), args).await
+        let ctx = TOOL_CTX
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| ToolContext::zero());
+        self.execute_with_context(&ctx, args).await
     }
 
     async fn execute_with_context(&self, _ctx: &ToolContext, args: &Value) -> Result<ToolResult> {

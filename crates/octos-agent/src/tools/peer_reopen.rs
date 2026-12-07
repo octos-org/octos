@@ -92,34 +92,20 @@ impl Tool for PeerReopenTool {
         let input: Input = match serde_json::from_value(args.clone()) {
             Ok(i) => i,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "invalid peer_reopen arguments: {e}. Required: {{\"slug\": string}}"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_reopen arguments: {e}. Required: {{\"slug\": string}}"
+                )));
             }
         };
         let ident = input.slug.trim();
         if ident.is_empty() {
-            return Ok(ToolResult {
-                output: "peer_reopen requires a non-empty peer name or slug".to_owned(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "peer_reopen requires a non-empty peer name or slug",
+            ));
         }
         match (self.reopen)(ident.to_owned()) {
-            Ok(message) => Ok(ToolResult {
-                output: message,
-                success: true,
-                ..Default::default()
-            }),
-            Err(message) => Ok(ToolResult {
-                output: message,
-                success: false,
-                ..Default::default()
-            }),
+            Ok(message) => Ok(ToolResult::ok(message)),
+            Err(message) => Ok(ToolResult::fail(message)),
         }
     }
 }

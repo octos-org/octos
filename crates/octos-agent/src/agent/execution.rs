@@ -392,13 +392,6 @@ pub(super) fn compose_system_prompt(agent: &Agent) -> String {
     let mut content = agent.system_prompt_snapshot();
     content.push_str(TOOL_USE_DISCIPLINE);
     content.push_str(super::progress_check::APPROACH);
-    if let Some(summary) = agent.realtime_sensor_summary() {
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push('\n');
-        content.push_str(&summary);
-    }
     content
 }
 
@@ -441,6 +434,35 @@ impl Agent {
             .any(|approver| approver == sender_user_id)
         {
             return Err("approver is not authorized".to_string());
+        }
+
+        // Re-check live human_approval_rules so policy changes (e.g., revoking an
+        // approver or upgrading a tool rule to Deny) take effect immediately.
+        if let Some(ref rules) = self.config.human_approval_rules {
+            if let Some(rule) = rules.matching_rule(&pending.request.tool_name) {
+                match rule.action {
+                    crate::approval::ApprovalRuleAction::Deny => {
+                        return Err(format!(
+                            "tool '{}' is denied by current approval policy",
+                            pending.request.tool_name
+                        ));
+                    }
+                    crate::approval::ApprovalRuleAction::AllowOnce => {
+                        if !rule.authorized_approvers.is_empty()
+                            && !rule
+                                .authorized_approvers
+                                .iter()
+                                .any(|approver| approver == sender_user_id)
+                        {
+                            return Err(
+                                "approver is no longer authorized by current approval policy"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    crate::approval::ApprovalRuleAction::DefaultAllow => {}
+                }
+            }
         }
 
         if let Some(ref hooks) = self.hooks {
@@ -521,7 +543,6 @@ impl Agent {
             subagent_summary_generator: self.subagent_summary_generator.clone(),
             llm_provider: self.llm.clone(),
             task_supervisor: Some(self.tools.supervisor()),
-            cost_accountant: self.cost_accountant.clone(),
             parent_session_key: self.parent_session_key.clone(),
             spawn_depth: self.spawn_depth,
             session_scope: self.session_scope.clone(),
@@ -714,7 +735,6 @@ impl Agent {
         // M8 parity (W1.A4): clone the agent's cost accountant and
         // parent session key so they propagate to every sub-agent built
         // off this turn's TOOL_CTX (pipeline workers, spawn children).
-        let cost_accountant = self.cost_accountant.clone();
         let parent_session_key = self.parent_session_key.clone();
         // Guard C (issue #607): inherit the agent's spawn nesting depth
         // so the foreground and spawn_only `ToolContext` builders below
@@ -818,38 +838,12 @@ impl Agent {
                                 "[HOOK DENIED] Tool '{tc_name}' was blocked: {reason}. Do not retry."
                             )
                         };
-                        // Clear the activity chip: this early-return skips the
-                        // normal completion paths, so emit the matching
-                        // ToolCompleted the ToolStarted (above) requires. Without
-                        // it the TUI shows a phantom "Using <tool>" chip forever.
-                        reporter.report(ProgressEvent::ToolCompleted {
-                            name: tc_name.clone(),
-                            tool_id: tc_id.clone(),
-                            success: false,
-                            output_preview: octos_core::truncated_utf8(&deny_msg, 200, "..."),
-                            duration: tool_start.elapsed(),
-                        });
-                        return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: deny_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                            false, // hook denial is a failure — cascade in serial mode
-                            None,
-                            // hook denial is an intentional stop — cascade to peers
-                            true,
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            deny_msg,
+                            tool_start,
                         );
                     }
                     HookResult::Modified(new_args) => {
@@ -888,38 +882,12 @@ impl Agent {
                         let deny_msg = format!(
                             "[POLICY DENIED] Tool '{tc_name}' is blocked by provider policy ({reason}). Do not retry."
                         );
-                        // Clear the activity chip: this early-return skips the
-                        // normal completion paths, so emit the matching
-                        // ToolCompleted the ToolStarted (above) requires. Without
-                        // it the TUI shows a phantom "Using <tool>" chip forever.
-                        reporter.report(ProgressEvent::ToolCompleted {
-                            name: tc_name.clone(),
-                            tool_id: tc_id.clone(),
-                            success: false,
-                            output_preview: octos_core::truncated_utf8(&deny_msg, 200, "..."),
-                            duration: tool_start.elapsed(),
-                        });
-                        return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: deny_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                            false, // policy denial is a failure — cascade in serial mode
-                            None,
-                            // policy denial is an intentional stop — cascade to peers
-                            true,
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            deny_msg,
+                            tool_start,
                         );
                     }
                 }
@@ -944,40 +912,12 @@ impl Agent {
                             "[VALIDATION FAILED] Tool '{tc_name}' rejected input: {msg}\n\n\
                              Fix the input and retry."
                         );
-                        // Clear the activity chip: this early-return skips the
-                        // normal completion paths, so emit the matching
-                        // ToolCompleted the ToolStarted (above) requires. Without
-                        // it the TUI shows a phantom "Using <tool>" chip forever
-                        // (reproduced live on mini5: a bad run_pipeline name left
-                        // an "Orchestrating… (1 active)" chip stuck 15+ min).
-                        reporter.report(ProgressEvent::ToolCompleted {
-                            name: tc_name.clone(),
-                            tool_id: tc_id.clone(),
-                            success: false,
-                            output_preview: octos_core::truncated_utf8(&err_msg, 200, "..."),
-                            duration: tool_start.elapsed(),
-                        });
-                        return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: err_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                            false,
-                            None,
-                            // pre-execution denial is an intentional stop — cascade
-                            true,
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            err_msg,
+                            tool_start,
                         );
                     }
                 }
@@ -1046,35 +986,7 @@ impl Agent {
                          running tasks to finish (or cancel them) before starting more. \
                          Do not retry immediately."
                     );
-                    reporter.report(ProgressEvent::ToolCompleted {
-                        name: tc_name.clone(),
-                        tool_id: tc_id.clone(),
-                        success: false,
-                        output_preview: octos_core::truncated_utf8(&cap_msg, 200, "..."),
-                        duration: tool_start.elapsed(),
-                    });
-                    return (
-                        Message {
-                            role: MessageRole::Tool,
-                            content: cap_msg,
-                            media: vec![],
-                            tool_calls: None,
-                            tool_call_id: Some(tc_id),
-                            reasoning_content: None,
-                            client_message_id: None,
-                            thread_id: None,
-                            timestamp: chrono::Utc::now(),
-                            source: None,
-                            participant: None,
-                        },
-                        Vec::new(),
-                        Vec::new(),
-                        None,
-                        false,
-                        None,
-                        // fanout-cap denial is an intentional stop — cascade
-                        true,
-                    );
+                    return refused_result(reporter.as_ref(), &tc_name, tc_id, cap_msg, tool_start);
                 }
                 // The worker may start after the foreground turn has already
                 // finished. Invalidate before handing the job to a detached task.
@@ -1112,7 +1024,6 @@ impl Agent {
                 let bg_subagent_output_router = subagent_output_router.clone();
                 let bg_subagent_summary_generator = subagent_summary_generator.clone();
                 let bg_task_supervisor = Some(bg_supervisor.clone());
-                let bg_cost_accountant = cost_accountant.clone();
                 let bg_parent_session_key = parent_session_key.clone();
                 // Guard C (issue #607): clone the agent's spawn nesting
                 // depth into the spawn_only TOOL_CTX builder.
@@ -1183,6 +1094,28 @@ impl Agent {
                             .spawn_watcher(bg_session_id_for_watcher.as_str(), task_id.as_str());
                     }
                     let bg_started_at = std::time::SystemTime::now();
+                    // Every terminal background-result path (C1 step 3) sends a
+                    // notification for this task that differs only in content,
+                    // media, envelope media and terminal status.
+                    let bg_payload =
+                        |content: String,
+                         media: Vec<String>,
+                         envelope_media: Vec<String>,
+                         status: crate::task_supervisor::TaskStatus| {
+                            BackgroundResultPayload {
+                                task_label: bg_name.clone(),
+                                content,
+                                kind: BackgroundResultKind::Notification,
+                                media,
+                                envelope_media,
+                                originating_thread_id: bg_originating_thread_id.clone(),
+                                task_id: Some(task_id.clone()),
+                                originating_client_message_id: bg_originating_client_message_id
+                                    .clone(),
+                                tool_call_id: Some(bg_tc_id.clone()),
+                                terminal_status: Some(status),
+                            }
+                        };
 
                     // Helper to create TOOL_CTX for plugin stderr progress streaming.
                     // Base it on the zero-value context so M8.x placeholder fields
@@ -1210,7 +1143,6 @@ impl Agent {
                         subagent_output_router: bg_subagent_output_router.clone(),
                         subagent_summary_generator: bg_subagent_summary_generator.clone(),
                         task_supervisor: bg_task_supervisor.clone(),
-                        cost_accountant: bg_cost_accountant.clone(),
                         parent_session_key: bg_parent_session_key.clone(),
                         // Guard C (issue #607): inherit the parent
                         // agent's spawn nesting depth so spawn-only
@@ -1494,24 +1426,14 @@ impl Agent {
                                     // being recorded as Failed.
                                     let delivery = if let Some(ref sender) = bg_sender {
                                         Some(
-                                            sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: bubble_content,
-                                                kind: BackgroundResultKind::Notification,
-                                                media: output_files.clone(),
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            sender(bg_payload(
                                                 // C1 step 3: contract-Satisfied success path
                                                 // (mark_completed below).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Completed,
-                                                ),
-                                            })
+                                                bubble_content,
+                                                output_files.clone(),
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Completed,
+                                            ))
                                             .await,
                                         )
                                     } else {
@@ -1563,26 +1485,14 @@ impl Agent {
                                                     )
                                                 {
                                                     let _ =
-                                                        sender(BackgroundResultPayload {
-                                                            task_label: bg_name.clone(),
-                                                            content: produced_msg,
-                                                            kind:
-                                                                BackgroundResultKind::Notification,
-                                                            media: vec![],
-                                                            envelope_media: vec![],
-                                                            originating_thread_id:
-                                                                bg_originating_thread_id.clone(),
-                                                            task_id: Some(task_id.clone()),
-                                                            originating_client_message_id:
-                                                                bg_originating_client_message_id
-                                                                    .clone(),
-                                                            tool_call_id: Some(bg_tc_id.clone()),
+                                                        sender(bg_payload(
                                                             // C1 step 3: produced-files
                                                             // follow-up after mark_completed.
-                                                            terminal_status: Some(
-                                                                crate::task_supervisor::TaskStatus::Completed,
-                                                            ),
-                                                        })
+                                                            produced_msg,
+                                                            vec![],
+                                                            vec![],
+                                                            crate::task_supervisor::TaskStatus::Completed,
+                                                        ))
                                                         .await;
                                                 }
                                             }
@@ -1615,23 +1525,14 @@ impl Agent {
                                                 format!("✗ {bg_name} failed: {error}")
                                             }
                                         };
-                                        let _ = sender(BackgroundResultPayload {
-                                            task_label: bg_name.clone(),
-                                            content,
-                                            kind: BackgroundResultKind::Notification,
-                                            media: vec![],
-                                            envelope_media: vec![],
-                                            originating_thread_id: bg_originating_thread_id.clone(),
-                                            task_id: Some(task_id.clone()),
-                                            originating_client_message_id:
-                                                bg_originating_client_message_id.clone(),
-                                            tool_call_id: Some(bg_tc_id.clone()),
+                                        let _ = sender(bg_payload(
                                             // C1 step 3: contract-rejected failure
                                             // (mark_failed above).
-                                            terminal_status: Some(
-                                                crate::task_supervisor::TaskStatus::Failed,
-                                            ),
-                                        })
+                                            content,
+                                            vec![],
+                                            vec![],
+                                            crate::task_supervisor::TaskStatus::Failed,
+                                        ))
                                         .await;
                                     }
                                 }
@@ -1644,24 +1545,14 @@ impl Agent {
                                         });
                                         bg_supervisor.mark_failed(&task_id, err_msg.clone());
                                         if let Some(ref sender) = bg_sender {
-                                            let _ = sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: format!("✗ {bg_name} failed: {err_msg}"),
-                                                kind: BackgroundResultKind::Notification,
-                                                media: vec![],
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            let _ = sender(bg_payload(
                                                 // C1 step 3: required-but-unconfigured
                                                 // contract failure (mark_failed above).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Failed,
-                                                ),
-                                            })
+                                                format!("✗ {bg_name} failed: {err_msg}"),
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
                                             .await;
                                         }
                                         // M8.7 (item 4): early-return path
@@ -1707,24 +1598,14 @@ impl Agent {
                                             );
                                             bg_supervisor.mark_completed(&task_id, Vec::new());
                                             if let Some(ref sender) = bg_sender {
-                                                let _ = sender(BackgroundResultPayload {
-                                                    task_label: bg_name.clone(),
-                                                    content: r.output.clone(),
-                                                    kind: BackgroundResultKind::Notification,
-                                                    media: vec![],
-                                                    envelope_media: vec![],
-                                                    originating_thread_id: bg_originating_thread_id
-                                                        .clone(),
-                                                    task_id: Some(task_id.clone()),
-                                                    originating_client_message_id:
-                                                        bg_originating_client_message_id.clone(),
-                                                    tool_call_id: Some(bg_tc_id.clone()),
+                                                let _ = sender(bg_payload(
                                                     // C1 step 3: text-only success
                                                     // (mark_completed above).
-                                                    terminal_status: Some(
-                                                        crate::task_supervisor::TaskStatus::Completed,
-                                                    ),
-                                                })
+                                                    r.output.clone(),
+                                                    vec![],
+                                                    vec![],
+                                                    crate::task_supervisor::TaskStatus::Completed,
+                                                ))
                                                 .await;
                                             }
                                             if let Some(ref router) = bg_output_router {
@@ -1746,26 +1627,16 @@ impl Agent {
                                         );
                                         bg_supervisor.mark_failed(&task_id, err_msg);
                                         if let Some(ref sender) = bg_sender {
-                                            let _ = sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: format!(
-                                                    "✗ {bg_name} failed: no output files produced"
-                                                ),
-                                                kind: BackgroundResultKind::Notification,
-                                                media: vec![],
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            let _ = sender(bg_payload(
                                                 // C1 step 3: no-files-no-text failure
                                                 // (mark_failed above).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Failed,
+                                                format!(
+                                                    "✗ {bg_name} failed: no output files produced"
                                                 ),
-                                            })
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
                                             .await;
                                         }
                                         // M8.7 (item 4): early-return path
@@ -1890,24 +1761,14 @@ impl Agent {
                                         );
                                         bg_supervisor.mark_failed(&task_id, err_msg.clone());
                                         if let Some(ref sender) = bg_sender {
-                                            let _ = sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: format!("✗ {bg_name} failed: {err_msg}"),
-                                                kind: BackgroundResultKind::Notification,
-                                                media: vec![],
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            let _ = sender(bg_payload(
                                                 // C1 step 3: file-delivery failure
                                                 // (mark_failed above).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Failed,
-                                                ),
-                                            })
+                                                format!("✗ {bg_name} failed: {err_msg}"),
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
                                             .await;
                                         }
                                     } else {
@@ -1982,24 +1843,14 @@ impl Agent {
                                                 } else {
                                                     r.output.clone()
                                                 };
-                                                let _ = sender(BackgroundResultPayload {
-                                                    task_label: bg_name.clone(),
-                                                    content: bubble_content,
-                                                    kind: BackgroundResultKind::Notification,
-                                                    media: vec![],
-                                                    envelope_media: sent_files.clone(),
-                                                    originating_thread_id: bg_originating_thread_id
-                                                        .clone(),
-                                                    task_id: Some(task_id.clone()),
-                                                    originating_client_message_id:
-                                                        bg_originating_client_message_id.clone(),
-                                                    tool_call_id: Some(bg_tc_id.clone()),
+                                                let _ = sender(bg_payload(
                                                     // C1 step 3: file-delivery success
                                                     // (mark_completed above).
-                                                    terminal_status: Some(
-                                                        crate::task_supervisor::TaskStatus::Completed,
-                                                    ),
-                                                })
+                                                    bubble_content,
+                                                    vec![],
+                                                    sent_files.clone(),
+                                                    crate::task_supervisor::TaskStatus::Completed,
+                                                ))
                                                 .await;
 
                                                 // Issue #896: append an
@@ -2059,26 +1910,14 @@ impl Agent {
                                                             bg_tools.workspace_root(),
                                                         )
                                                     {
-                                                        let _ = sender(BackgroundResultPayload {
-                                                            task_label: bg_name.clone(),
-                                                            content: produced_msg,
-                                                            kind:
-                                                                BackgroundResultKind::Notification,
-                                                            media: vec![],
-                                                            envelope_media: vec![],
-                                                            originating_thread_id:
-                                                                bg_originating_thread_id.clone(),
-                                                            task_id: Some(task_id.clone()),
-                                                            originating_client_message_id:
-                                                                bg_originating_client_message_id
-                                                                    .clone(),
-                                                            tool_call_id: Some(bg_tc_id.clone()),
+                                                        let _ = sender(bg_payload(
                                                             // C1 step 3: produced-files
                                                             // follow-up after mark_completed.
-                                                            terminal_status: Some(
-                                                                crate::task_supervisor::TaskStatus::Completed,
-                                                            ),
-                                                        })
+                                                            produced_msg,
+                                                            vec![],
+                                                            vec![],
+                                                            crate::task_supervisor::TaskStatus::Completed,
+                                                        ))
                                                         .await;
                                                     }
                                                 }
@@ -2097,23 +1936,14 @@ impl Agent {
                             bg_supervisor.mark_failed(&task_id, r.output.clone());
                             // Notify session of failure
                             if let Some(ref sender) = bg_sender {
-                                let _ = sender(BackgroundResultPayload {
-                                    task_label: bg_name.clone(),
-                                    content: format!("✗ {} failed: {}", bg_name, r.output),
-                                    kind: BackgroundResultKind::Notification,
-                                    media: vec![],
-                                    envelope_media: vec![],
-                                    originating_thread_id: bg_originating_thread_id.clone(),
-                                    task_id: Some(task_id.clone()),
-                                    originating_client_message_id: bg_originating_client_message_id
-                                        .clone(),
-                                    tool_call_id: Some(bg_tc_id.clone()),
+                                let _ = sender(bg_payload(
                                     // C1 step 3: tool returned non-success
                                     // (mark_failed above).
-                                    terminal_status: Some(
-                                        crate::task_supervisor::TaskStatus::Failed,
-                                    ),
-                                })
+                                    format!("✗ {} failed: {}", bg_name, r.output),
+                                    vec![],
+                                    vec![],
+                                    crate::task_supervisor::TaskStatus::Failed,
+                                ))
                                 .await;
                             }
                         }
@@ -2125,23 +1955,14 @@ impl Agent {
                             );
                             bg_supervisor.mark_failed(&task_id, e.to_string());
                             if let Some(ref sender) = bg_sender {
-                                let _ = sender(BackgroundResultPayload {
-                                    task_label: bg_name.clone(),
-                                    content: format!("✗ {bg_name} error: {e}"),
-                                    kind: BackgroundResultKind::Notification,
-                                    media: vec![],
-                                    envelope_media: vec![],
-                                    originating_thread_id: bg_originating_thread_id.clone(),
-                                    task_id: Some(task_id.clone()),
-                                    originating_client_message_id: bg_originating_client_message_id
-                                        .clone(),
-                                    tool_call_id: Some(bg_tc_id.clone()),
+                                let _ = sender(bg_payload(
                                     // C1 step 3: tool execution errored
                                     // (mark_failed above).
-                                    terminal_status: Some(
-                                        crate::task_supervisor::TaskStatus::Failed,
-                                    ),
-                                })
+                                    format!("✗ {bg_name} error: {e}"),
+                                    vec![],
+                                    vec![],
+                                    crate::task_supervisor::TaskStatus::Failed,
+                                ))
                                 .await;
                             }
                         }
@@ -2190,19 +2011,7 @@ impl Agent {
                     tools.spawn_only_message(&tc_name)
                 };
                 return (
-                    Message {
-                        role: MessageRole::Tool,
-                        content: handle_payload,
-                        media: vec![],
-                        tool_calls: None,
-                        tool_call_id: Some(tc_id),
-                        reasoning_content: None,
-                        client_message_id: None,
-                        thread_id: None,
-                        timestamp: chrono::Utc::now(),
-                        source: None,
-                        participant: None,
-                    },
+                    super::tool_message(tc_id, handle_payload),
                     Vec::new(),
                     Vec::new(),
                     None,
@@ -2238,7 +2047,6 @@ impl Agent {
                 subagent_output_router: subagent_output_router.clone(),
                 subagent_summary_generator: subagent_summary_generator.clone(),
                 task_supervisor: Some(tools.supervisor()),
-                cost_accountant: cost_accountant.clone(),
                 parent_session_key: parent_session_key.clone(),
                 // Guard C (issue #607): stamp the agent's spawn
                 // nesting depth onto every foreground tool's
@@ -2357,11 +2165,7 @@ impl Agent {
                                 tool_id = %tc_id,
                                 "tool dropped after turn-cancel grace"
                             );
-                            Ok(crate::tools::ToolResult {
-                                output: turn_cancelled_message(&tc_name),
-                                success: false,
-                                ..Default::default()
-                            })
+                            Ok(crate::tools::ToolResult::fail(turn_cancelled_message(&tc_name)))
                         }
                     }
                 }
@@ -2473,8 +2277,17 @@ impl Agent {
                         }
                     }
 
-                    let output_preview =
-                        octos_core::truncated_utf8(&tool_result.output, 200, "...");
+                    // Project the media-view model-routing fields out of the
+                    // USER preview BEFORE the 200-byte truncation — after it
+                    // the payload no longer parses and the fields would leak.
+                    let output_preview = octos_core::truncated_utf8(
+                        &crate::tools::coding_tools::strip_model_internal_media_fields(
+                            &tc_name,
+                            &tool_result.output,
+                        ),
+                        200,
+                        "...",
+                    );
 
                     reporter.report(ProgressEvent::ToolCompleted {
                         name: tc_name.clone(),
@@ -3059,8 +2872,7 @@ impl Agent {
             usage: Default::default(),
             provider_index: None,
         };
-        let (admitted, blocked) = self.enforce_session_limits_on_tool_calls(&request);
-        if let Some(watch) = admitted.tool_calls.first() {
+        if let Some(watch) = request.tool_calls.first() {
             let native = self.effective_tool_call(watch);
             match self
                 .spawn_tool_task(&native, true, false, attachments)
@@ -3081,11 +2893,6 @@ impl Agent {
                     tracing::warn!(%error, "automatic job watcher registration failed");
                     message.content.push_str("\n[Runtime] Automatic job observation could not start. Inspect the existing receipt; do not resubmit the external job.");
                 }
-            }
-        } else {
-            for refusal in blocked {
-                message.content.push('\n');
-                message.content.push_str(&refusal.content);
             }
         }
         self.tools.release_automatic_job(&key);
@@ -3428,31 +3235,45 @@ fn turn_cancelled_message(tool_name: &str) -> String {
     )
 }
 
+/// A failed call's result: the tool message plus no files, usage or metadata.
+/// `cascades` says whether it cancels the remaining peers of a serial batch.
+fn failed_result(tool_call_id: String, message: String, cascades: bool) -> ToolCallResult {
+    (
+        super::tool_message(tool_call_id, message),
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        None,
+        cascades,
+    )
+}
+
+/// Refuse a call before it runs: report the matching `ToolCompleted` (the
+/// early return skips the normal completion path, and without it the UI keeps
+/// a phantom "Using <tool>" chip) and return a cascading failure.
+fn refused_result(
+    reporter: &dyn ProgressReporter,
+    tool_name: &str,
+    tool_call_id: String,
+    message: String,
+    started: Instant,
+) -> ToolCallResult {
+    reporter.report(ProgressEvent::ToolCompleted {
+        name: tool_name.to_string(),
+        tool_id: tool_call_id.clone(),
+        success: false,
+        output_preview: octos_core::truncated_utf8(&message, 200, "..."),
+        duration: started.elapsed(),
+    });
+    failed_result(tool_call_id, message, true)
+}
+
 /// Build a synthetic tool-result message for a tool call that never
 /// started because the turn was already cancelled (T-0241). Same shape as
 /// [`cancelled_result`] so protocol pairing is preserved.
 fn cancelled_result_for(tool_name: &str, tool_id: &str) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: turn_cancelled_message(tool_name),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_id.to_owned()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        false,
-    )
+    failed_result(tool_id.to_owned(), turn_cancelled_message(tool_name), false)
 }
 
 /// Preserve protocol pairing for a call not started because the user steered.
@@ -3469,29 +3290,12 @@ fn steering_deferred_result(tool_call: &octos_core::ToolCall) -> ToolCallResult 
 /// Build a synthetic tool-result message for a peer that was cancelled after
 /// a sibling tool errored in a serial (M8.8) batch.
 fn cancelled_result(tool_call: &octos_core::ToolCall) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: format!(
-                "Tool '{}' cancelled due to earlier sibling error in the same batch. Re-issue this call on the next turn if still needed.",
-                tool_call.name
-            ),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        // a cancelled peer raised no error of its own — do not further cascade
+    failed_result(
+        tool_call.id.clone(),
+        format!(
+            "Tool '{}' cancelled due to earlier sibling error in the same batch. Re-issue this call on the next turn if still needed.",
+            tool_call.name
+        ),
         false,
     )
 }
@@ -3528,55 +3332,21 @@ fn report_timed_out(
 /// work started" bubble without content-prefix matching. The spawned task
 /// itself is NOT aborted — it keeps running detached for cleanup.
 fn timed_out_result(tool_call: &octos_core::ToolCall, elapsed_secs: u64) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: format!(
-                "Tool '{}' timed out after {} seconds",
-                tool_call.name, elapsed_secs
-            ),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        // a timeout cascades to peers the same way a regular error does
+    failed_result(
+        tool_call.id.clone(),
+        format!(
+            "Tool '{}' timed out after {} seconds",
+            tool_call.name, elapsed_secs
+        ),
         true,
     )
 }
 
 /// Build a tool-result message describing a panic inside a spawned tool task.
 fn panic_result(tool_call: &octos_core::ToolCall, reason: &str) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: format!("Tool '{}' panicked: {}", tool_call.name, reason),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        // a panic is an unexpected hard failure — cascade to peers
+    failed_result(
+        tool_call.id.clone(),
+        format!("Tool '{}' panicked: {}", tool_call.name, reason),
         true,
     )
 }

@@ -102,6 +102,11 @@ struct GoalOperatorControlResponse {
     result: Option<serde_json::Value>,
     #[serde(default)]
     error: Option<String>,
+    /// Set when the transition committed but the post-commit three-way
+    /// reconciliation (live/supervisor/ledger) failed. Scripts can rely on
+    /// `ok` for the commit outcome and on this field for the degraded state.
+    #[serde(default)]
+    warning: Option<String>,
 }
 
 const GOAL_OPERATOR_CONTROL_SOCKET: &str = ".octos-goal-control.sock";
@@ -321,6 +326,42 @@ fn fnv1a64(path: &Path) -> u64 {
     hash
 }
 
+/// Shape the operator-control response for a COMMITTED transition: fully
+/// reconciled is a plain success; a three-way read-back disagreement is a
+/// success with a warning (the commit already took effect — failing the CLI
+/// would misreport it).
+#[cfg(all(unix, feature = "api"))]
+fn operator_control_response(
+    result: serde_json::Value,
+    live_status: Option<String>,
+    supervisor_status: Option<String>,
+    ledger_status: Option<String>,
+    target_status: &str,
+) -> GoalOperatorControlResponse {
+    if live_status.as_deref() == Some(target_status)
+        && supervisor_status == live_status
+        && ledger_status == live_status
+    {
+        GoalOperatorControlResponse {
+            ok: true,
+            result: Some(result),
+            error: None,
+            warning: None,
+        }
+    } else {
+        GoalOperatorControlResponse {
+            ok: true,
+            result: Some(result),
+            error: None,
+            warning: Some(format!(
+                "transition committed but three-way reconciliation failed: \
+                 live={live_status:?}, supervisor={supervisor_status:?}, \
+                 ledger={ledger_status:?}"
+            )),
+        }
+    }
+}
+
 #[cfg(all(unix, feature = "api"))]
 pub(crate) fn spawn_goal_operator_control(
     data_dir: &Path,
@@ -423,31 +464,19 @@ async fn serve_goal_operator_connection(
                         .as_deref()
                         .and_then(|dir| load_goal_status(dir, &request.goal_id).ok().flatten())
                         .map(|view| view.status);
-                    if live_status.as_deref() == Some(request.action_target_status())
-                        && supervisor_status == live_status
-                        && ledger_status == live_status
-                    {
-                        GoalOperatorControlResponse {
-                            ok: true,
-                            result: Some(result),
-                            error: None,
-                        }
-                    } else {
-                        GoalOperatorControlResponse {
-                            ok: false,
-                            result: Some(result),
-                            error: Some(format!(
-                                "transition committed but three-way reconciliation failed: \
-                                 live={live_status:?}, supervisor={supervisor_status:?}, \
-                                 ledger={ledger_status:?}"
-                            )),
-                        }
-                    }
+                    operator_control_response(
+                        result,
+                        live_status,
+                        supervisor_status,
+                        ledger_status,
+                        request.action_target_status(),
+                    )
                 }
                 Err(error) => GoalOperatorControlResponse {
                     ok: false,
                     result: None,
                     error: Some(error),
+                    warning: None,
                 },
             }
         }
@@ -455,11 +484,13 @@ async fn serve_goal_operator_connection(
             ok: false,
             result: None,
             error: Some("unsupported local control method".into()),
+            warning: None,
         },
         Err(error) => GoalOperatorControlResponse {
             ok: false,
             result: None,
             error: Some(format!("invalid request: {error}")),
+            warning: None,
         },
     };
     let mut bytes = serde_json::to_vec(&response)?;
@@ -565,7 +596,15 @@ fn online_transition(
         "goal `{goal_id}` on session `{}` transitioned online via live serve -> {status} ({action})",
         located.session_id
     );
-    println!("note: live state, supervisor recovery stream, and goal ledger were updated inline.");
+    match response.warning {
+        // The transition committed; the reconcile read-back disagreed, so
+        // do not claim all three stores moved. The warning is script-visible
+        // on stderr while stdout keeps the committed result.
+        Some(warning) => eprintln!("warning: {warning}"),
+        None => println!(
+            "note: live state, supervisor recovery stream, and goal ledger were updated inline."
+        ),
+    }
     Ok(())
 }
 
@@ -646,14 +685,12 @@ struct GoalStatusError {
 fn latest_goal_ledger_id(dir: &Path) -> Option<String> {
     let mut best: Option<(std::time::SystemTime, String)> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
         let Some(id) = name.strip_suffix(".db") else {
             continue;
         };
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let Ok(mtime) = meta.modified() else {
+        let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
             continue;
         };
         if best.as_ref().is_none_or(|(b, _)| mtime > *b) {
@@ -818,25 +855,19 @@ fn locate_goal(
 }
 
 fn cmd_list(goals_by_id: &std::collections::HashMap<String, SupervisedGroupRecord>) -> Result<()> {
-    let mut rows: Vec<(String, String, String, String)> = goals_by_id
+    let mut rows: Vec<(&str, &str, &str, &str)> = goals_by_id
         .values()
         .filter(|group| metadata_str(group, "autonomy_record_kind") == Some("goal"))
         .map(|group| {
             (
-                metadata_str(group, "goal_id")
-                    .unwrap_or("<none>")
-                    .to_owned(),
-                metadata_str(group, "profile_id")
-                    .unwrap_or("<none>")
-                    .to_owned(),
-                metadata_str(group, "session_id")
-                    .unwrap_or("<none>")
-                    .to_owned(),
-                metadata_str(group, "status").unwrap_or("<none>").to_owned(),
+                metadata_str(group, "goal_id").unwrap_or("<none>"),
+                metadata_str(group, "profile_id").unwrap_or("<none>"),
+                metadata_str(group, "session_id").unwrap_or("<none>"),
+                metadata_str(group, "status").unwrap_or("<none>"),
             )
         })
         .collect();
-    rows.sort();
+    rows.sort_unstable();
     if rows.is_empty() {
         println!("no goal records in the supervisor event stream");
         return Ok(());

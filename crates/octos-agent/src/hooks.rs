@@ -778,11 +778,12 @@ pub struct HookExecutor {
     hooks: Vec<HookConfig>,
     launch_guard: Option<Box<HookLaunchGuard>>,
     /// Precompiled path-filter glob patterns per hook, parallel to `hooks`.
-    /// Each inner Vec is the parsed `glob::Pattern` list for the hook's
-    /// `path_filter` field. Invalid patterns are dropped at construction
-    /// time so the matcher loop stays infallible. Hooks with no
-    /// `path_filter` keep an empty inner Vec.
-    path_filters: Vec<Vec<glob::Pattern>>,
+    /// Each inner Vec is the parsed `globset::GlobMatcher` list for the hook's
+    /// `path_filter` field (supporting `{a,b}` brace alternation as well as
+    /// `**` globs). Invalid patterns are dropped at construction time so the
+    /// matcher loop stays infallible. Hooks with no `path_filter` keep an empty
+    /// inner Vec.
+    path_filters: Vec<Vec<globset::GlobMatcher>>,
     /// Per-session breaker + debounce state, keyed by session scope
     /// (session_id, else workspace cwd, else a shared global bucket). The
     /// executor is `Arc`-shared across sessions, so this interior-mutable map
@@ -956,16 +957,15 @@ impl HookExecutor {
         // Apply the optional enricher before serialization so integrators can
         // attach domain-specific telemetry (force/torque, workspace bounds,
         // e-stop) that the hook script filters on.
-        let payload_owned;
-        let payload_ref: &HookPayload = if let Some(ref enricher) = self.enricher {
-            let mut enriched = payload.clone();
-            enricher.enrich(&event, &mut enriched);
-            if let Some(ref data) = enriched.domain_data {
+        let mut active_payload = payload.clone();
+        if let Some(ref enricher) = self.enricher {
+            enricher.enrich(&event, &mut active_payload);
+            if let Some(ref data) = active_payload.domain_data {
                 // Truncate to MAX_PAYLOAD_FIELD_BYTES. Replace with a
                 // marker object so hook scripts always receive valid JSON.
                 let serialized = serde_json::to_string(data).unwrap_or_default();
                 if serialized.len() > MAX_PAYLOAD_FIELD_BYTES {
-                    enriched.domain_data = Some(serde_json::json!({"truncated": true}));
+                    active_payload.domain_data = Some(serde_json::json!({"truncated": true}));
                 }
                 counter!(
                     "octos_hook_domain_data_enriched_total",
@@ -973,17 +973,14 @@ impl HookExecutor {
                 )
                 .increment(1);
             }
-            payload_owned = enriched;
-            &payload_owned
-        } else {
-            payload
-        };
-        let payload_json = match serde_json::to_string(payload_ref) {
+        }
+        let mut payload_json = match serde_json::to_string(&active_payload) {
             Ok(j) => j,
             Err(e) => return HookResult::Error(format!("failed to serialize payload: {e}")),
         };
 
         let mut last_error = None;
+        let mut modified_payload: Option<serde_json::Value> = None;
         // Additional context emitted by exit-0 `user_prompt_submit` hooks
         // (one entry per hook that printed to stdout). Collected across all
         // matching hooks and returned as `HookResult::Context` at the end so
@@ -1008,7 +1005,7 @@ impl HookExecutor {
         // #2153: breaker + debounce state is scoped to this session key so a
         // flaky hook (or a rapid edit burst) in one session never disables or
         // throttles the hook for another session sharing this Arc executor.
-        let session_key = Self::session_key(payload_ref);
+        let session_key = Self::session_key(&active_payload);
 
         for (i, hook) in self.hooks.iter().enumerate() {
             if hook.event != event {
@@ -1019,7 +1016,7 @@ impl HookExecutor {
             if matches!(event, HookEvent::BeforeToolCall | HookEvent::AfterToolCall)
                 && !hook.tool_filter.is_empty()
             {
-                let tool_name = payload_ref.tool_name.as_deref().unwrap_or("");
+                let tool_name = active_payload.tool_name.as_deref().unwrap_or("");
                 if !hook.tool_filter.iter().any(|f| f == tool_name) {
                     continue;
                 }
@@ -1027,24 +1024,22 @@ impl HookExecutor {
 
             // Apply path_filter for tool events (Audit Gap-1 closure).
             // Globs are matched against the path string from
-            // `arguments.path`. If the hook declares a non-empty
+            // `arguments.path` (and aliases). If the hook declares a non-empty
             // `path_filter` and either (a) the tool's arguments do not
-            // surface a `path` field or (b) no glob matches, skip the
+            // surface a path field or (b) no glob matches, skip the
             // hook. Falling through silently keeps the catch-all
             // (empty path_filter) at today's behaviour.
             if matches!(event, HookEvent::BeforeToolCall | HookEvent::AfterToolCall)
                 && !self.path_filters[i].is_empty()
             {
-                let paths = payload_ref
+                let paths = active_payload
                     .arguments
                     .as_ref()
                     .map(extract_tool_paths)
                     .unwrap_or_default();
-                let matched = paths.iter().any(|path| {
-                    self.path_filters[i]
-                        .iter()
-                        .any(|pat| pat.matches_path(std::path::Path::new(path)))
-                });
+                let matched = paths
+                    .iter()
+                    .any(|path| self.path_filters[i].iter().any(|pat| pat.is_match(path)));
                 if !matched {
                     continue;
                 }
@@ -1099,7 +1094,7 @@ impl HookExecutor {
                 continue;
             }
 
-            let hook_cwd = payload_ref.cwd.as_deref().map(std::path::Path::new);
+            let hook_cwd = active_payload.cwd.as_deref().map(std::path::Path::new);
             // #2129 review round 2, finding 5: a project-scoped checker
             // (declares `requires_bin`: cargo/eslint/ruff) is meaningless
             // without a known workspace root — running it in the daemon's
@@ -1109,7 +1104,7 @@ impl HookExecutor {
                 continue;
             }
             let hook_result = self
-                .execute_hook(hook, &payload_json, hook_cwd, payload)
+                .execute_hook(hook, &payload_json, hook_cwd, &active_payload)
                 .await;
             // #2153: stamp the debounce window at COMPLETION (any outcome) so a
             // subsequent edit within the window is coalesced. After-events only.
@@ -1127,6 +1122,8 @@ impl HookExecutor {
                     }
                 }
                 // Exit 2 on a before-modify event = replacement payload.
+                // Continue executing subsequent hooks against the modified
+                // payload so later security/deny hooks cannot be bypassed.
                 Ok((2, stdout, _stderr))
                     if matches!(
                         event,
@@ -1141,7 +1138,45 @@ impl HookExecutor {
                                 ?event,
                                 "hook modified event payload"
                             );
-                            return HookResult::Modified(modified_args);
+                            if event == HookEvent::BeforeSpawnVerify {
+                                // `BeforeSpawnVerify` hooks replace the top-level
+                                // `output_files` list (either a JSON string array
+                                // or `{"output_files": [...]}`), not `arguments`.
+                                let maybe_files = match &modified_args {
+                                    serde_json::Value::Array(items) => Some(items),
+                                    serde_json::Value::Object(obj) => {
+                                        obj.get("output_files").and_then(|v| v.as_array())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(items) = maybe_files {
+                                    let parsed: Option<Vec<String>> = items
+                                        .iter()
+                                        .map(|v| v.as_str().map(str::to_owned))
+                                        .collect();
+                                    if let Some(files) = parsed {
+                                        active_payload.output_files = files;
+                                    }
+                                }
+                            } else {
+                                let (sanitized_modified, _) = sanitize_payload(
+                                    active_payload.tool_name.as_deref(),
+                                    Some(modified_args.clone()),
+                                    None,
+                                );
+                                active_payload.arguments = sanitized_modified;
+                            }
+                            match serde_json::to_string(&active_payload) {
+                                Ok(updated_json) => {
+                                    payload_json = updated_json;
+                                    modified_payload = Some(modified_args);
+                                }
+                                Err(e) => {
+                                    last_error = Some(format!(
+                                        "failed to serialize modified hook payload: {e}"
+                                    ));
+                                }
+                            }
                         }
                         Err(e) => {
                             warn!(
@@ -1232,6 +1267,8 @@ impl HookExecutor {
             // #2329: no fresh failure this call — the outcome IS the tripped
             // guard. Never silently degrade to Allow on a guard event.
             HookResult::GuardUnavailable(reason)
+        } else if let Some(modified) = modified_payload {
+            HookResult::Modified(modified)
         } else if !injected_contexts.is_empty() {
             HookResult::Context(injected_contexts)
         } else {
@@ -1364,11 +1401,11 @@ impl HookExecutor {
 /// patterns log a warning and are dropped so the matcher stays infallible.
 /// Returns an empty Vec when the input is empty (caller uses Vec::is_empty
 /// as the "no filtering" predicate).
-fn compile_path_filters(command: &[String], patterns: &[String]) -> Vec<glob::Pattern> {
+fn compile_path_filters(command: &[String], patterns: &[String]) -> Vec<globset::GlobMatcher> {
     patterns
         .iter()
-        .filter_map(|p| match glob::Pattern::new(p) {
-            Ok(pat) => Some(pat),
+        .filter_map(|p| match globset::Glob::new(p) {
+            Ok(pat) => Some(pat.compile_matcher()),
             Err(e) => {
                 warn!(
                     hook_command = ?command,
@@ -1382,15 +1419,17 @@ fn compile_path_filters(command: &[String], patterns: &[String]) -> Vec<glob::Pa
         .collect()
 }
 
-/// Extract the `path` argument from a tool's `arguments` JSON object. This
-/// matches the shape used by `edit_file`, `write_file`, and `diff_edit`
-/// (path at `args.path`). For tools that do not surface a path, returns
-/// `None` so the caller can skip the hook.
+/// Extract a file path argument from a tool's `arguments` JSON object.
+/// Matches the same path keys retained by `sanitize_payload`: `path`,
+/// `file_path`, `filePath`, `filename`, and `file`.
 fn extract_tool_path(args: &serde_json::Value) -> Option<String> {
-    args.as_object()
-        .and_then(|obj| obj.get("path"))
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
+    let obj = args.as_object()?;
+    for key in ["path", "file_path", "filePath", "filename", "file"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            return Some(s.to_owned());
+        }
+    }
+    None
 }
 
 fn extract_tool_paths(args: &serde_json::Value) -> Vec<String> {

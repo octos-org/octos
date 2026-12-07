@@ -27,10 +27,10 @@ use tokio::process::Command;
 /// Environment variables blocked inside sandboxes (code injection vectors).
 ///
 /// Shared between sandbox backends and MCP server spawning. The canonical list
-/// lives in [`octos_core::env_hygiene`] (the bottom crate) so octos-core's own
+/// lives in [`octos_runtime_support::env_hygiene`] (the bottom crate) so octos-core's own
 /// controller-side git ops sanitize against the SAME set; re-exported here so
 /// every existing `octos_agent::sandbox::BLOCKED_ENV_VARS` reference is unchanged.
-pub use octos_core::env_hygiene::BLOCKED_ENV_VARS;
+pub use octos_runtime_support::env_hygiene::BLOCKED_ENV_VARS;
 
 /// Sandbox configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -221,7 +221,7 @@ pub struct SandboxConfig {
     /// - No sandbox grants every path for the command's whole run: every
     ///   command refuses while any folder is hidden, empty or not.
     #[serde(skip)]
-    pub hidden_folders: Option<octos_core::HiddenFolders>,
+    pub hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// See [`SandboxConfig::read_only_view`]. `root` and `excluded` are
@@ -1299,7 +1299,7 @@ pub fn create_sandbox(config: &SandboxConfig) -> Box<dyn Sandbox> {
 /// backend runs it.
 struct HiddenFolderGuard {
     inner: Box<dyn Sandbox>,
-    hidden: octos_core::HiddenFolders,
+    hidden: octos_runtime_support::HiddenFolders,
     read_allow_paths: Vec<String>,
 }
 
@@ -1332,37 +1332,10 @@ impl HiddenFolderGuard {
         let hidden = self.hidden.folders();
         let mut resolved = Vec::with_capacity(hidden.len());
         for registered in hidden {
-            match std::fs::canonicalize(&registered) {
-                Ok(folder) => {
-                    if self
-                        .hidden
-                        .resolve_existing_folder(&registered, &folder)
-                        .is_err()
-                    {
-                        return Some(HiddenConflict::Unaccountable);
-                    }
-                    resolved.push(folder);
-                }
-                Err(_) => match self
-                    .hidden
-                    .resolve_missing_folder(&registered, &command_roots)
-                {
-                    Ok(true) => match std::fs::canonicalize(&registered) {
-                        Ok(folder) => {
-                            if self
-                                .hidden
-                                .resolve_existing_folder(&registered, &folder)
-                                .is_err()
-                            {
-                                return Some(HiddenConflict::Unaccountable);
-                            }
-                            resolved.push(folder);
-                        }
-                        Err(_) => return Some(HiddenConflict::Unaccountable),
-                    },
-                    Ok(false) => {}
-                    Err(_) => return Some(HiddenConflict::Unaccountable),
-                },
+            match resolve_hidden_folder(&self.hidden, &registered, &command_roots) {
+                Ok(Some(folder)) => resolved.push(folder),
+                Ok(None) => {}
+                Err(_) => return Some(HiddenConflict::Unaccountable),
             }
         }
         resolved.iter().find_map(|folder| {
@@ -1692,6 +1665,54 @@ fn which_exists(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Resolve a registered hidden folder to its real path, validating that the
+/// caller owns it. A missing folder is accounted for against `command_roots`:
+/// `Ok(None)` when it does not apply to this command, restored-and-revalidated
+/// otherwise. Any folder that fails validation or cannot be accounted for is
+/// an error, so every backend fails closed instead of running the command.
+pub(crate) fn resolve_hidden_folder(
+    hidden: &octos_runtime_support::HiddenFolders,
+    registered: &Path,
+    command_roots: &[PathBuf],
+) -> std::io::Result<Option<PathBuf>> {
+    let ownership = |folder: &Path, after: &str| {
+        hidden
+            .resolve_existing_folder(registered, folder)
+            .map_err(|reason| {
+                std::io::Error::other(format!(
+                    "hidden folder {} failed ownership validation{after}: {reason}",
+                    registered.display()
+                ))
+            })
+    };
+    match std::fs::canonicalize(registered) {
+        Ok(folder) => {
+            ownership(&folder, "")?;
+            Ok(Some(folder))
+        }
+        Err(error) => match hidden.resolve_missing_folder(registered, command_roots) {
+            Ok(true) => {
+                let folder = std::fs::canonicalize(registered).map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "hidden folder {} was restored but still cannot resolve: {error}",
+                            registered.display()
+                        ),
+                    )
+                })?;
+                ownership(&folder, " after restore")?;
+                Ok(Some(folder))
+            }
+            Ok(false) => Ok(None),
+            Err(reason) => Err(std::io::Error::other(format!(
+                "cannot resolve hidden folder {}: {error}; {reason}",
+                registered.display()
+            ))),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(not(windows))]
@@ -1705,32 +1726,28 @@ mod tests {
     fn should_treat_a_stalled_docker_probe_as_unavailable() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let stall = dir.path().join("docker");
-        std::fs::write(&stall, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&stall, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let probe = |body: &str, wait: std::time::Duration| {
+            let docker = dir.path().join("docker");
+            std::fs::write(&docker, body).unwrap();
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+            super::probe_docker_linux_containers(docker.to_str().unwrap(), wait)
+        };
         let started = std::time::Instant::now();
-        assert!(!super::probe_docker_linux_containers(
-            stall.to_str().unwrap(),
+        assert!(!probe(
+            "#!/bin/sh\nsleep 30\n",
             std::time::Duration::from_millis(150)
         ));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "a stalled probe must return promptly"
         );
-
         for (body, expected) in [
             ("#!/bin/sh\necho linux\n", true),
             ("#!/bin/sh\necho windows\n", false),
             ("#!/bin/sh\nexit 1\n", false),
         ] {
-            let docker = dir.path().join("docker");
-            std::fs::write(&docker, body).unwrap();
-            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(
-                super::probe_docker_linux_containers(
-                    docker.to_str().unwrap(),
-                    std::time::Duration::from_secs(5)
-                ),
+                probe(body, std::time::Duration::from_secs(5)),
                 expected,
                 "{body}"
             );
@@ -1755,38 +1772,38 @@ mod tests {
             ..SandboxConfig::default()
         };
 
-        let bwrap = build_backend(SandboxBackendChoice::Bwrap, &config);
-        let args: Vec<String> = bwrap
+        let bwrap_args: Vec<String> = build_backend(SandboxBackendChoice::Bwrap, &config)
             .wrap_command("true", &root)
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         let root_arg = root.to_string_lossy().into_owned();
-        let ro = args
-            .windows(3)
-            .position(|args| args[0] == "--ro-bind" && args[1] == root_arg && args[2] == root_arg)
-            .unwrap();
-        let rw = args
-            .windows(3)
-            .position(|args| args[0] == "--bind" && args[1] == root_arg && args[2] == root_arg)
-            .unwrap();
+        let bind = |flag: &str| {
+            bwrap_args
+                .windows(3)
+                .position(|a| a[0] == flag && a[1] == root_arg && a[2] == root_arg)
+                .unwrap()
+        };
         assert!(
-            ro < rw,
-            "deliverable rw bind must override its ro cwd bind: {args:?}"
+            bind("--ro-bind") < bind("--bind"),
+            "deliverable rw bind must override its ro cwd bind: {bwrap_args:?}"
         );
-        assert!(!args.iter().any(|arg| arg == &sibling.to_string_lossy()));
+        assert!(
+            !bwrap_args
+                .iter()
+                .any(|arg| arg == &sibling.to_string_lossy())
+        );
 
         // Profile construction is cross-platform; only security's macOS lane
         // executes sandbox-exec. No broad write grant may appear for a sibling.
-        let macos = build_backend(SandboxBackendChoice::Macos, &config);
-        let args: Vec<String> = macos
+        let macos_args: Vec<String> = build_backend(SandboxBackendChoice::Macos, &config)
             .wrap_command("true", &root)
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let profile = &args[1];
+        let profile = &macos_args[1];
         let real = std::fs::canonicalize(&root).unwrap();
         let expected = format!("(allow file-write* (subpath \"{}\"))", real.display());
         assert!(profile.contains(&expected), "{profile}");

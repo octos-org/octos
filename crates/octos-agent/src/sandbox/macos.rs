@@ -201,7 +201,7 @@ pub struct MacosSandbox {
     /// UPCR-2026-034 `read_parent` (see `SandboxConfig::read_only_view`).
     pub(crate) read_only_view: Option<Box<super::SandboxReadOnlyView>>,
     /// UPCR-2026-R1EFC56A3 (see `SandboxConfig::hidden_folders`).
-    pub(crate) hidden_folders: Option<octos_core::HiddenFolders>,
+    pub(crate) hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// Whether `path` would break out of an SBPL string literal.
@@ -245,7 +245,7 @@ fn read_only_view_rules(view: &super::SandboxReadOnlyView, real_cwd: &str) -> Op
 /// rules. `None` when a path cannot be written into SBPL safely (the caller
 /// refuses to run).
 fn hidden_folder_rules(
-    hidden: &octos_core::HiddenFolders,
+    hidden: &octos_runtime_support::HiddenFolders,
     real_cwd: &Path,
     read_allow_paths: &[String],
 ) -> Option<String> {
@@ -262,20 +262,9 @@ fn hidden_folder_rules(
         .chain(read_allow_paths.iter().map(std::path::PathBuf::from))
         .collect();
     for registered in hidden.folders() {
-        let real = match std::fs::canonicalize(&registered) {
-            Ok(real) => {
-                hidden.resolve_existing_folder(&registered, &real).ok()?;
-                real
-            }
-            Err(_) => match hidden.resolve_missing_folder(&registered, &command_roots) {
-                Ok(true) => {
-                    let real = std::fs::canonicalize(&registered).ok()?;
-                    hidden.resolve_existing_folder(&registered, &real).ok()?;
-                    real
-                }
-                Ok(false) => continue,
-                Err(_) => return None,
-            },
+        let Some(real) = super::resolve_hidden_folder(hidden, &registered, &command_roots).ok()?
+        else {
+            continue;
         };
         for path in [&registered, &real] {
             deny("file-read* file-write* (subpath", path)?;
@@ -419,9 +408,32 @@ impl Sandbox for MacosSandbox {
             _ => None,
         };
 
-        // Build file-read rules: global if no read_allow_paths, restricted otherwise
+        // Build file-read rules: global if no read_allow_paths, restricted otherwise.
+        // In the legacy global-read profile, keep the `(allow file-read*)` line
+        // and layer explicit last-match-wins denies over sensitive credential
+        // directories under $HOME unless the workspace itself resides there.
         let read_rules = if self.read_allow_paths.is_empty() && !self.strict_read_paths {
-            "(allow file-read*)".to_string()
+            let mut rules = vec!["(allow file-read*)".to_string()];
+            if let Some(home) = dirs::home_dir() {
+                let real_cwd_path = Path::new(&real_cwd);
+                for rel in [".ssh", ".aws", ".octos", ".gnupg", ".kube"] {
+                    let sensitive = home.join(rel);
+                    let raw_str = sensitive.to_string_lossy().to_string();
+                    if !has_sbpl_metachars(&raw_str) && !real_cwd_path.starts_with(&sensitive) {
+                        rules.push(format!("(deny file-read* (subpath \"{raw_str}\"))"));
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(&sensitive) {
+                        let canon_str = canon.to_string_lossy().to_string();
+                        if canon_str != raw_str
+                            && !has_sbpl_metachars(&canon_str)
+                            && !real_cwd_path.starts_with(&canon)
+                        {
+                            rules.push(format!("(deny file-read* (subpath \"{canon_str}\"))"));
+                        }
+                    }
+                }
+            }
+            rules.join("\n")
         } else {
             let mut rules = Vec::new();
             // dyld needs to stat "/" during process startup (macOS Sequoia+).
@@ -703,7 +715,7 @@ impl Sandbox for MacosSandbox {
 (allow mach-lookup)
 (allow mach-register)
 (allow ipc-posix*)
-(allow signal)
+(allow signal (target self))
 (allow file-ioctl)
 {read_rules}
 (allow file-write* (literal "/dev/null"))
@@ -766,28 +778,27 @@ mod tests {
 
     /// T-0698: an explicit operator read list (or the derived system paths
     /// under strict) yields a restricted policy — the profile text has NO
-    /// bare global `(allow file-read*)` line, while the workspace and the
-    /// granted paths are covered. The legacy unconfigured empty list keeps
-    /// the documented global-read default for the raw CLI path.
+    /// bare global `(allow file-read*)` line. The legacy unconfigured empty
+    /// list keeps the documented global-read default for the raw CLI path.
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn should_never_widen_derived_read_grants_to_a_global_read() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path();
         let bare_global = |profile: &str| profile.lines().any(|line| line == "(allow file-read*)");
-
-        let legacy = sbpl_profile(&[], false, cwd);
-        assert!(bare_global(&legacy));
-
-        let strict_empty = sbpl_profile(&[], true, cwd);
-        assert!(!bare_global(&strict_empty));
-
+        for (paths, strict, expect_global) in [
+            (&[][..], false, true), // legacy default keeps the global read
+            (&[][..], true, false), // strict derives system paths instead
+            (&["/usr", "/bin"][..], true, false),
+            (&["/usr"][..], false, false),
+        ] {
+            assert_eq!(
+                bare_global(&sbpl_profile(paths, strict, cwd)),
+                expect_global,
+                "{paths:?} strict={strict}"
+            );
+        }
         let derived = sbpl_profile(&["/usr", "/bin"], true, cwd);
-        assert!(!bare_global(&derived));
-        assert!(derived.contains("(allow file-read* (subpath "));
-        assert!(derived.contains("\"/usr\""));
-
-        let explicit = sbpl_profile(&["/usr"], false, cwd);
-        assert!(!bare_global(&explicit));
+        assert!(derived.contains("(allow file-read* (subpath ") && derived.contains("\"/usr\""));
     }
 }

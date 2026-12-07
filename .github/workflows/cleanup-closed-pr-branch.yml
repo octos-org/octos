@@ -1,0 +1,68 @@
+name: Cleanup closed PR branch
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  cleanup:
+    name: Delete unreferenced same-repository branch
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete branch when no open PR references it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+
+          case "$HEAD_REF" in
+            main|octos-dev)
+              echo "Skipping protected branch: $HEAD_REF"
+              exit 0
+              ;;
+          esac
+
+          encoded_ref=$(jq -rn --arg ref "$HEAD_REF" '$ref | @uri')
+          if ! branch=$(gh api "repos/$GITHUB_REPOSITORY/branches/$encoded_ref" 2>&1); then
+            case "$branch" in
+              *"HTTP 404"*|*"HTTP 422"*)
+                echo "Branch is already absent: $HEAD_REF"
+                exit 0
+                ;;
+            esac
+            printf '%s\n' "$branch" >&2
+            exit 1
+          fi
+
+          if [ "$(jq -r '.protected' <<<"$branch")" = "true" ]; then
+            echo "Skipping protected branch: $HEAD_REF"
+            exit 0
+          fi
+
+          referenced_by=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f per_page=100 \
+            --jq '.[] | select(.base.ref == env.HEAD_REF or .head.ref == env.HEAD_REF) | .number')
+          if [ -n "$referenced_by" ]; then
+            printf 'Skipping branch referenced by open PRs: %s\n' "$referenced_by"
+            exit 0
+          fi
+
+          if ! result=$(gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$encoded_ref" 2>&1); then
+            case "$result" in
+              *"HTTP 404"*|*"HTTP 422"*)
+                echo "Branch was already deleted: $HEAD_REF"
+                exit 0
+                ;;
+            esac
+            printf '%s\n' "$result" >&2
+            exit 1
+          fi
+
+          echo "Deleted branch: $HEAD_REF"

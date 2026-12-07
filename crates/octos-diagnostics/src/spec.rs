@@ -57,8 +57,6 @@ pub struct ProductSpec {
     pub github_token_env: Option<String>,
     /// Homebrew formula (tap-qualified), e.g. `octos-org/octos/octos`.
     pub brew_formula: Option<String>,
-    /// npm package name, e.g. `@octos-org/octos`.
-    pub npm_package: Option<String>,
     /// `cargo install` crate name (registry), e.g. `octos-cli`.
     pub cargo_install: Option<String>,
     /// cargo-dist app name used by the shell/PowerShell installer + receipt.
@@ -84,7 +82,6 @@ impl ProductSpec {
             github_repo: github_repo.into(),
             github_token_env: None,
             brew_formula: None,
-            npm_package: None,
             cargo_install: None,
             cargo_dist_app: None,
             asset_selector: AssetSelector::new(asset_prefix),
@@ -99,11 +96,6 @@ impl ProductSpec {
 
     pub fn with_brew_formula(mut self, formula: impl Into<String>) -> Self {
         self.brew_formula = Some(formula.into());
-        self
-    }
-
-    pub fn with_npm_package(mut self, package: impl Into<String>) -> Self {
-        self.npm_package = Some(package.into());
         self
     }
 

@@ -175,24 +175,28 @@ function Test-Command($cmd) {
 
 # Verify a downloaded bundle against its `.sha256` sidecar — the standard
 # `sha256sum` line that bundle-release.sh publishes next to every asset
-# (#2514). A mismatch aborts the install; a missing or unparseable sidecar
-# (pre-rc.12 releases, air-gapped mirrors, mirrors that answer 200 with an
-# error page) only warns — there is nothing published to verify against.
+# since rc.12 (#2514). A mismatch, a MISSING sidecar, or an unparseable one
+# all abort the install — a release without a sidecar is an anomaly, not
+# something to install unverified (#3495).
 function Test-BundleChecksum([string]$ZipPath, [string]$SidecarPath) {
     $name = Split-Path -Leaf $ZipPath
     if (-not (Test-Path $SidecarPath)) {
-        Warn "no $name.sha256 sidecar found — skipping checksum verification"
-        return
+        Err "no $name.sha256 sidecar found — refusing to install an unverified bundle"
     }
-    # Must parse as a sha256sum line ("<64-hex>  <filename>"). A 0-byte
-    # sidecar yields a null first line — guard that explicitly rather than
-    # relying on how the match operators treat a null LHS.
-    $firstLine = Get-Content $SidecarPath -TotalCount 1
-    if ([string]::IsNullOrEmpty($firstLine) -or $firstLine -notmatch '^[0-9a-fA-F]{64}\s+') {
-        Warn "malformed $name.sha256 sidecar — skipping checksum verification"
-        return
+    # Strict shape: EVERY non-blank line must be a valid sha256sum record
+    # naming THIS asset, and there must be exactly one. Reading only the
+    # first line would let a trailing malformed or extra-asset line through
+    # (#3495); a hash match on a sidecar that carries extra records is a
+    # tamper signal, not a pass.
+    $records = @(Get-Content $SidecarPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $target = @($records | Where-Object {
+        $m = [regex]::Match($_, '^([0-9a-fA-F]{64})\s+(.+)$')
+        $m.Success -and ($m.Groups[2].Value.Trim().TrimStart('*').Trim() -eq $name)
+    })
+    if ($records.Count -ne 1 -or $target.Count -ne 1) {
+        Err "malformed or ambiguous $name.sha256 sidecar — expecting exactly one sha256 record naming $name; refusing to install"
     }
-    $expectedHash = ($firstLine.Trim() -split '\s+')[0]
+    $expectedHash = ($target[0].Trim() -split '\s+')[0]
     # -ne is case-insensitive, so either hash case verifies — same as GNU
     # sha256sum -c and macOS shasum -c (both accept uppercase hex).
     $actualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash

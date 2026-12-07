@@ -6,7 +6,7 @@ octos is a Rust workspace (Edition 2024, rust-version 1.85.0) providing both a c
 
 **Workspace members** (from `Cargo.toml`):
 - **Layered core** (6): `octos-core` (shared types) → `octos-memory` + `octos-llm` → `octos-agent` (agent loop, tools, sandbox, MCP, compaction) → `octos-cli` (commands, config, serve/API), plus `octos-bus` (14 channels, sessions, coalescing, cron) and `octos-diagnostics` (powers `octos doctor`).
-- **Agent-adjacent** (3): `octos-plugin` (plugin/skill SDK), `octos-swarm` (multi-agent contract authoring), `octos-sandbox`.
+- **Agent-adjacent** (2): `octos-plugin` (plugin/skill SDK), `octos-sandbox`.
 - **Bundled skill crates** (5): each app skill under `crates/app-skills/` is its own crate — `deep-search`, `deep-crawl`, `weather`, and `smart-home` — plus `platform-skills/voice` (ASR/TTS).
 
 (The web SPA and terminal client live in the separate `octos-web` and `octoscode` repositories and talk to `octos serve` over the UI Protocol.)
@@ -29,126 +29,11 @@ octos is a Rust workspace (Edition 2024, rust-version 1.85.0) providing both a c
 
 ---
 
-## octos-core — Foundation Types
-
-Shared types with no internal dependencies. Only depends on serde, chrono, uuid, eyre.
-
-`MessageRole` implements `as_str() -> &'static str` and `Display` for consistent string conversion across providers (system/user/assistant/tool).
-
-### Task Model
-
-```rust
-pub struct Task {
-    pub id: TaskId,                   // UUID v7 (temporal ordering)
-    pub parent_id: Option<TaskId>,    // For subtasks
-    pub status: TaskStatus,
-    pub kind: TaskKind,
-    pub context: TaskContext,
-    pub result: Option<TaskResult>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-```
-
-**TaskId**: Newtype over `Uuid`. Generates UUID v7 via `Uuid::now_v7()`. Implements Display, FromStr, Default.
-
-**TaskStatus** (tagged enum, `"state"` discriminant):
-- `Pending` — awaiting assignment
-- `InProgress { agent_id: AgentId }` — executing
-- `Blocked { reason: String }` — waiting for dependency
-- `Completed` — success
-- `Failed { error: String }` — failure with message
-
-**TaskKind** (tagged enum, `"type"` discriminant):
-- `Plan { goal: String }`
-- `Code { instruction: String, files: Vec<PathBuf> }`
-- `Review { diff: String }`
-- `Test { command: String }`
-- `Custom { name: String, params: serde_json::Value }`
-
-**TaskContext**:
-- `working_dir: PathBuf`, `git_state: Option<GitState>`, `working_memory: Vec<Message>`, `episodic_refs: Vec<EpisodeRef>`, `files_in_scope: Vec<PathBuf>`
-
-**TaskResult**:
-- `success: bool`, `output: String`, `files_modified: Vec<PathBuf>`, `subtasks: Vec<TaskId>`, `token_usage: TokenUsage`
-
-**TokenUsage**: `input_tokens: u32`, `output_tokens: u32` (defaults to 0/0)
-
-### Message Types
-
-```rust
-pub struct Message {
-    pub role: MessageRole,           // System | User | Assistant | Tool
-    pub content: String,
-    pub media: Vec<String>,          // File paths (images, audio)
-    pub tool_calls: Option<Vec<ToolCall>>,
-    pub tool_call_id: Option<String>,
-    pub timestamp: DateTime<Utc>,
-}
-
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: serde_json::Value,
-}
-```
-
-### Gateway Protocol
-
-```rust
-pub struct InboundMessage {       // channel → agent
-    pub channel: String,          // "telegram", "cli", "discord", etc.
-    pub sender_id: String,
-    pub chat_id: String,
-    pub content: String,
-    pub timestamp: DateTime<Utc>,
-    pub media: Vec<String>,
-    pub metadata: serde_json::Value,
-}
-
-pub struct OutboundMessage {      // agent → channel
-    pub channel: String,
-    pub chat_id: String,
-    pub content: String,
-    pub reply_to: Option<String>,
-    pub media: Vec<String>,
-    pub metadata: serde_json::Value,
-}
-```
-
-`InboundMessage::session_key()` derives `SessionKey::new(channel, chat_id)` — format `"{channel}:{chat_id}"`.
-
-### Inter-Agent Coordination
-
-```rust
-pub enum AgentMessage {           // tagged: "type", snake_case
-    TaskAssign { task: Box<Task> },
-    TaskUpdate { task_id: TaskId, status: TaskStatus },
-    TaskComplete { task_id: TaskId, result: TaskResult },
-    ContextRequest { task_id: TaskId, query: String },
-    ContextResponse { task_id: TaskId, context: Vec<Message> },
-}
-```
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-core-a}}
 
 This tagged enum is the **sub-agent** coordination channel. **Peers** coordinate differently — through sovereign sessions and a file blackboard rather than in-band messages; see [Sub-Agents & Peers](#sub-agents--peers).
 
-### Error System
-
-```rust
-pub struct Error {
-    pub kind: ErrorKind,
-    pub context: Option<String>,      // Chained context
-    pub suggestion: Option<String>,   // Actionable fix hint
-}
-```
-
-**ErrorKind variants**: TaskNotFound, AgentNotFound, InvalidStateTransition, LlmError, ApiError (status-aware: 401→check key, 429→rate limit), ToolError, ConfigError, ApiKeyNotSet, UnknownProvider, Timeout, ChannelError, SessionError, IoError, SerializationError, Other(eyre::Report).
-
-### Utilities
-
-`truncate_utf8(s: &mut String, max_len: usize, suffix: &str)` — in-place truncation at UTF-8 char boundaries. Appends suffix after truncation. Used across all tool outputs.
-
----
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-core-b}}
 
 ## octos-llm — LLM Provider Abstraction
 
@@ -868,7 +753,7 @@ pub struct PluginToolDef {
 pub struct PluginLoader;  // stateless, all methods are associated functions
 ```
 
-**`load_into(registry, dirs)`**:
+**`load_into_with_options(registry, dirs, extra_env, options)`**:
 1. Scan each directory for subdirectories
 2. For each subdirectory, look for `manifest.json`
 3. Parse manifest, find executable (try directory name first, then `main`)
@@ -941,38 +826,9 @@ pub enum ProgressEvent {
 }
 ```
 
-#### Implementations (3)
+#### Implementations (2)
 
 **SilentReporter** — no-op, used as default when no reporter is configured.
-
-**ConsoleReporter** — CLI output with ANSI colors and streaming support:
-
-```rust
-pub struct ConsoleReporter {
-    use_colors: bool,
-    verbose: bool,
-    stdout: Mutex<BufWriter<Stdout>>,  // buffered for streaming chunks
-}
-```
-
-| Event | Output |
-|---|---|
-| Thinking | `\r⟳ Thinking... (iteration N)` (overwrites line, yellow) |
-| Response | `◆ first 3 lines...` (cyan, clears Thinking line) |
-| ToolStarted | `\r⚙ Running tool_name...` (overwrites line, yellow) |
-| ToolCompleted | `✓ tool_name (duration)` green or `✗ tool_name` red; verbose: 5 lines of output + `...` |
-| FileModified | `📝 Modified: path` (green) |
-| TokenUsage | `Tokens: N in, N out` (verbose only, dim) |
-| TaskCompleted | `✓ Completed N iterations, Xs` or `✗ Failed after N iterations` |
-| TaskInterrupted | `⚠ Interrupted after N iterations.` (yellow) |
-| MaxIterationsReached | `⚠ Reached max iterations limit (N).` (yellow) |
-| TokenBudgetExceeded | `⚠ Token budget exceeded (used, limit).` (yellow) |
-| StreamChunk | Write to buffered stdout; flush only on `\n` (reduces syscalls) |
-| StreamDone | Flush + newline |
-| CostUpdate | `Tokens: N in / N out \| Cost: $X.XXXX` |
-| TaskStarted | `▶ Task: id` (verbose only, dim) |
-
-**Duration formatting**: >1s → `{:.1}s`, ≤1s → `{N}ms`.
 
 **EventBroadcaster** (feature: `api`, `octos-cli/src/api/events.rs:32`) — process-wide broadcaster that converts progress events to JSON and publishes them on a `tokio::sync::broadcast` channel. No SSE wire path remains in the chat transport; the JSON frames feed the harness/admin `/api/events/harness` endpoint, the swarm event publishers, and the UI Protocol v1 WS bridge:
 
@@ -994,21 +850,9 @@ pub struct EventBroadcaster {
 
 Subscribers receive events via `EventBroadcaster::subscribe() -> broadcast::Receiver<String>`. Send errors (no subscribers) are silently ignored.
 
-### Execution Environments (`exec_env.rs`)
-
-`ExecEnvironment` trait with `exec(cmd, args, env)`, `read_file(path)`, `write_file(path, content)`, `file_exists(path)`, `list_dir(path)`. Two implementations: `LocalEnvironment` (tokio::process::Command) and `DockerEnvironment` (docker exec). Environment variables sanitized via shared `BLOCKED_ENV_VARS`. Docker paths validated against injection characters (`\0`, `\n`, `\r`, `:`). Docker env vars forwarded via `--env` flags.
-
-### Provider Toolsets (`provider_tools.rs`)
-
-`ToolAdjustment` (prefer, demote, aliases, extras) per LLM provider. `ProviderToolsets` registry with `with_defaults()` for openai/anthropic/google. Used to optimize tool presentation per provider (e.g., OpenAI prefers shell/read_file, demotes diff_edit).
-
 ### Typed Turns (`turn.rs`)
 
 `Turn` wraps `Message` with `TurnKind` (UserInput, AssistantResponse, ToolResult, SteeringFollowUp, SystemReminder, RetrievedContext) and iteration number. `turns_to_messages()` converts back to `Vec<Message>` for LLM calls. Enables semantic analysis of conversation history.
-
-### Event Bus (`event_bus.rs`)
-
-`EventBus` with typed `EventSubscriber` for pub/sub within the agent. Decouples event producers (tool execution, LLM calls) from consumers (logging, metrics, UI updates).
 
 ### Loop Detection (`loop_detect.rs`)
 
@@ -1020,11 +864,7 @@ Detects repetitive agent behavior (e.g., calling the same tool with same args). 
 
 ### Steering (`steering.rs`)
 
-`SteeringMessage` with `SteeringSender`/`SteeringReceiver` (mpsc channel). Allows external control of agent behavior mid-conversation (e.g., injecting guidance, changing strategy).
-
-### Prompt Layers (`prompt_layer.rs`)
-
-`PromptLayerBuilder` for composing system prompts from multiple sources (base prompt, persona, user context, memory, skills). Layers are concatenated in order with configurable separators.
+`SteerBuffer` (shared as `SharedSteerBuffer`) queues user input that arrives mid-turn; the agent loop drains it FIFO at the top of each iteration and appends the items as plain user messages. Steering is not an interrupt.
 
 ---
 

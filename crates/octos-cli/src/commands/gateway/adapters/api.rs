@@ -4,14 +4,8 @@ use std::sync::atomic::AtomicBool;
 use octos_bus::{ChannelManager, SessionManager};
 use tokio::sync::Mutex;
 
-use super::{TaskCancelCb, TaskRelaunchCb};
+use super::{SessionDeletedCallback, TaskCancelCb, TaskQueryFn, TaskRelaunchCb, settings_u64};
 use crate::config::ChannelEntry;
-
-// Callback aliases mirroring `TaskCancelCb`/`TaskRelaunchCb` in
-// `adapters/mod.rs` — the bare `Arc<dyn Fn …>` types trip
-// `clippy::type_complexity` in the `register` signature.
-type TaskQueryCb = Arc<dyn Fn(&str) -> serde_json::Value + Send + Sync>;
-type SessionDeletedCb = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[allow(clippy::too_many_arguments)]
 pub fn register(
@@ -20,20 +14,15 @@ pub fn register(
     shutdown: &Arc<AtomicBool>,
     session_mgr: &Arc<Mutex<SessionManager>>,
     metrics_handle: Option<metrics_exporter_prometheus::PrometheusHandle>,
-    task_query: Option<TaskQueryCb>,
+    task_query: Option<TaskQueryFn>,
     task_cancel: Option<TaskCancelCb>,
     task_relaunch: Option<TaskRelaunchCb>,
     gateway_profile_id: Option<&str>,
     api_port_override: Option<u16>,
-    on_session_deleted: Option<SessionDeletedCb>,
+    on_session_deleted: Option<SessionDeletedCallback>,
 ) -> eyre::Result<()> {
-    let port: u16 = api_port_override.unwrap_or_else(|| {
-        entry
-            .settings
-            .get("port")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(8091) as u16
-    });
+    let port: u16 =
+        api_port_override.unwrap_or_else(|| settings_u64(&entry.settings, "port", 8091) as u16);
     let auth_token = entry
         .settings
         .get("auth_token")
