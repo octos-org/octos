@@ -324,21 +324,32 @@ jobs:
         with:
           path: artifacts
 
-      - name: Verify attestations for every bundle
+      - name: Verify attestations for every attested subject
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           found=0
-          while IFS= read -r bundle; do
+          while IFS= read -r subject; do
             found=1
-            echo "Verifying provenance for $bundle"
-            gh attestation verify "$bundle" --repo octos-org/octos
-          done < <(find artifacts -name 'octos-bundle-*' ! -name '*.sha256' | sort)
+            echo "Verifying provenance for $subject"
+            gh attestation verify "$subject" --repo octos-org/octos
+          done < <(find artifacts -name 'octos-bundle-*' | sort)
           if [ "$found" -eq 0 ]; then
-            echo "::error::no bundle found to verify"
+            echo "::error::no attested subject found to verify"
             exit 1
           fi
+
+      # Negative path for sidecar tampering: an attested but inconsistent
+      # .sha256 (its digest matches the tampered bytes, so its own attestation
+      # still verifies) must still fail here against the real bundle.
+      - name: Check sidecar checksums match their bundles
+        run: |
+          set -euo pipefail
+          while IFS= read -r sidecar; do
+            echo "Checking $sidecar against its bundle"
+            (cd "$(dirname "$sidecar")" && sha256sum --check "$(basename "$sidecar")")
+          done < <(find artifacts -name 'octos-bundle-*.sha256' | sort)
 
   publish:
     if: ${{ !failure() && !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
