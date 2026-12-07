@@ -10,32 +10,6 @@
 //! never read its *own* `CARGO_PKG_VERSION` to describe the product — that would
 //! report the diagnostics-crate version instead of the binary's.
 
-/// How to build the per-OS release asset name for a product. Stage 1 only needs
-/// the *shape* (Stage 2 will consume it when the GitHub client lands); we model
-/// it as a template prefix joined to the platform triple, e.g.
-/// `octos-bundle-<triple>` or `octoscode-<triple>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AssetSelector {
-    /// Prefix prepended to the target triple (no trailing dash), e.g.
-    /// `octos-bundle` → `octos-bundle-aarch64-apple-darwin`.
-    pub prefix: String,
-}
-
-impl AssetSelector {
-    pub fn new(prefix: impl Into<String>) -> Self {
-        Self {
-            prefix: prefix.into(),
-        }
-    }
-
-    /// Build the asset base name for a target triple, e.g.
-    /// `octos-bundle-aarch64-apple-darwin`. The archive extension is left to the
-    /// caller/Stage 2 (tarball vs zip differs per OS).
-    pub fn asset_name(&self, target_triple: &str) -> String {
-        format!("{}-{}", self.prefix, target_triple)
-    }
-}
-
 /// Product description threaded into every shared diagnostic. Constructed by the
 /// binary (octos-cli / octoscode), never inferred from this crate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +26,8 @@ pub struct ProductSpec {
     pub github_repo: String,
     /// Env var holding an optional GitHub token to dodge the unauthenticated
     /// rate limit, e.g. `OCTOS_GITHUB_TOKEN`. Optional auth — the GitHub client
-    /// (Stage 2, `github` feature) reads it only when this is `Some` and the var
-    /// is set & non-blank; a public repo never requires it.
+    /// (`github` feature) reads it only when this is `Some` and the var is set
+    /// & non-blank; a public repo never requires it.
     pub github_token_env: Option<String>,
     /// Homebrew formula (tap-qualified), e.g. `octos-org/octos/octos`.
     pub brew_formula: Option<String>,
@@ -61,8 +35,6 @@ pub struct ProductSpec {
     pub cargo_install: Option<String>,
     /// cargo-dist app name used by the shell/PowerShell installer + receipt.
     pub cargo_dist_app: Option<String>,
-    /// Per-OS release asset selector.
-    pub asset_selector: AssetSelector,
 }
 
 impl ProductSpec {
@@ -73,7 +45,7 @@ impl ProductSpec {
         package_name: impl Into<String>,
         current_version: impl Into<String>,
         github_repo: impl Into<String>,
-        asset_prefix: impl Into<String>,
+        _asset_prefix: impl Into<String>,
     ) -> Self {
         Self {
             binary_name: binary_name.into(),
@@ -84,7 +56,6 @@ impl ProductSpec {
             brew_formula: None,
             cargo_install: None,
             cargo_dist_app: None,
-            asset_selector: AssetSelector::new(asset_prefix),
         }
     }
 

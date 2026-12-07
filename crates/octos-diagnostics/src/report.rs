@@ -25,7 +25,7 @@ impl CheckStatus {
     }
 
     /// Stable lower-case identifier for `--json` output.
-    pub fn json_str(self) -> &'static str {
+    fn json_str(self) -> &'static str {
         match self {
             CheckStatus::Pass => "pass",
             CheckStatus::Warn => "warn",

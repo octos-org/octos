@@ -1,10 +1,10 @@
 //! `octos-diagnostics` — shared, **product-agnostic** diagnostics + update
-//! *planning* for the octos binaries (`octos doctor`, and later `octos update
+//! *planning* for the octos binaries (`octos doctor`, and `octos update
 //! --check`).
 //!
 //! This crate is the dependency-light seam factored out of octoscode's
 //! `doctor`/`install_method` modules (octoscode#182, ADR
-//! `docs/adr/octos-diagnostics-extraction-scope.md`). Stage 1 ships:
+//! `docs/adr/octos-diagnostics-extraction-scope.md`):
 //!
 //! - the report model ([`CheckStatus`] / [`Check`] / [`Report`]) with the
 //!   `[✓]/[!]/[✗]` glyphs, JSON support-bundle output, and exit-code policy;
@@ -13,20 +13,14 @@
 //!   never read from this crate's `CARGO_PKG_VERSION`;
 //! - [`InstallMethod`] detection ([`detect`]) and PATH/shadow checks ([`locate`],
 //!   [`on_path_check`], [`shadow_check`]) including the #189 npm-shim handling;
-//! - semver parse/compare helpers + a pure [`plan`] producing an [`UpdatePlan`]
-//!   (NO network, NO mutation);
+//! - pure update planning producing an [`UpdatePlan`] (NO mutation);
 //! - generic local checks (terminal, config/data-dir writability) and a
 //!   [`protocol_skew_check`] adapter over `octos_ui_protocol::ui_protocol`'s pure
 //!   comparator.
 //!
-//! Stage 1 deliberately carries **no** network/update deps (no `reqwest`, no
-//! `axoupdater`); the default build (`default = []`) stays dep-light.
-//!
-//! **Stage 2** adds an OPTIONAL `github` feature gating a blocking GitHub
-//! Releases client ([`reachability`], [`latest_release`], [`parse_release`]) and
-//! [`update_check`] — fetch-latest + the pure [`plan`], **planning only, no
-//! mutation**. `reqwest` is pulled in ONLY under `github`; the default build is
-//! unchanged. Self-update (axoupdater) remains Stage 3 and is NOT introduced.
+//! The default build (`default = []`) stays dep-light (no `reqwest`). The
+//! optional `github` feature gates the blocking GitHub Releases client
+//! ([`reachability`] and [`update_check`]).
 
 #![allow(clippy::result_large_err)]
 
@@ -40,16 +34,12 @@ mod spec;
 mod update;
 
 pub use checks::{
-    TerminfoProbe, config_writability_check, data_writability_check, protocol_skew_check,
-    terminal_checks, writability_check,
+    config_writability_check, data_writability_check, protocol_skew_check, terminal_checks,
 };
 #[cfg(feature = "github")]
-pub use github::{
-    Reachability, ReleaseInfo, host_target_triple, latest_release, parse_release, reachability,
-    update_check,
-};
+pub use github::{Reachability, reachability, update_check};
 pub use install_method::{InstallMethod, detect};
 pub use locate::{LocatedBinaries, locate, on_path_check, shadow_check};
 pub use report::{Check, CheckStatus, Report};
-pub use spec::{AssetSelector, ProductSpec};
-pub use update::{SemVer, UpdatePlan, is_newer, parse_version, plan};
+pub use spec::ProductSpec;
+pub use update::UpdatePlan;
