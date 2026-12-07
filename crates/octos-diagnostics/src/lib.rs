@@ -11,9 +11,8 @@
 //! - a [`ProductSpec`] seam so the same logic serves both octoscode and the
 //!   octos server — **the current version is always passed IN** by the caller,
 //!   never read from this crate's `CARGO_PKG_VERSION`;
-//! - [`InstallMethod`] classification ([`classify_path`] pure + [`detect`]
-//!   path/env heuristics), PATH/shadow detection ([`locate`], [`on_path_check`],
-//!   [`shadow_check`]) including the #189 npm-shim handling;
+//! - [`InstallMethod`] detection ([`detect`]) and PATH/shadow checks ([`locate`],
+//!   [`on_path_check`], [`shadow_check`]) including the #189 npm-shim handling;
 //! - semver parse/compare helpers + a pure [`plan`] producing an [`UpdatePlan`]
 //!   (NO network, NO mutation);
 //! - generic local checks (terminal, config/data-dir writability) and a
@@ -49,7 +48,7 @@ pub use github::{
     Reachability, ReleaseInfo, host_target_triple, latest_release, parse_release, reachability,
     update_check,
 };
-pub use install_method::{InstallMethod, PathClassifierInput, classify_path, detect};
+pub use install_method::{InstallMethod, detect};
 pub use locate::{LocatedBinaries, locate, on_path_check, shadow_check};
 pub use report::{Check, CheckStatus, Report};
 pub use spec::{AssetSelector, ProductSpec};
