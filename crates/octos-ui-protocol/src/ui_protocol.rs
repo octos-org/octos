@@ -208,6 +208,11 @@ pub const UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1: &str = "memory.session_sc
 /// Review and publish one completed Code turn as a local Git commit.
 pub const UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1: &str = "session.turn_commit.v1";
 
+/// Always-on secret redaction of UI notifications — live and replay alike
+/// (issue #3494, UPCR-2026-070); a client-visible guarantee, never a switch.
+pub const UI_PROTOCOL_FEATURE_NOTIFICATIONS_SECRET_REDACTION_V1: &str =
+    "notifications.secret_redaction.v1";
+
 /// Feature flag for reading session file contents through `session/files/read`.
 pub const UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1: &str = "session.files.read.v1";
 
@@ -414,6 +419,7 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
     UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
     UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
+    UI_PROTOCOL_FEATURE_NOTIFICATIONS_SECRET_REDACTION_V1,
     UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
     UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
     UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
