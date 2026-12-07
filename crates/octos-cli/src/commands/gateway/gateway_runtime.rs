@@ -466,7 +466,6 @@ impl GatewayRuntime {
                 &effective_profile,
                 &data_dir,
                 Some(&effective_octos_home),
-                crate::runtime::BootstrapRole::Gateway,
                 Some(&config.plugins),
                 config.voice.as_ref(),
                 config.memory.as_ref(),
@@ -560,22 +559,13 @@ impl GatewayRuntime {
                 rt.recall.clone(),
             )
         } else {
-            // Non-profile / CLI-override inline path. This is still
-            // an `octos gateway` host process, so it shares the same
-            // role expectation as the profile-mode branch above: if a
-            // sibling `octos serve` daemon already owns the redb
-            // lock on this `data_dir`, fall back to a degraded store
-            // instead of crashlooping. (Issue #899.)
             eprintln!("[gateway] opening episode store at {}", data_dir.display());
             let memory = Arc::new(
-                EpisodeStore::open_or_degraded(&data_dir)
+                EpisodeStore::open(&data_dir)
                     .await
                     .wrap_err("failed to open episode store")?,
             );
-            eprintln!(
-                "[gateway] episode store opened (degraded={})",
-                memory.is_degraded(),
-            );
+            eprintln!("[gateway] episode store opened");
             eprintln!("[gateway] opening memory store");
             let memory_store = Arc::new(
                 MemoryStore::open(&data_dir)

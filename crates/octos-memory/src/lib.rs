@@ -31,5 +31,5 @@ pub use recall::{
 pub use record::{Record, RecordKind, Trust};
 pub use store::{
     DEFAULT_DIMENSION as EPISODIC_INDEX_DIMENSION, EmbeddingSpace, EmbeddingSpaceMismatch,
-    EpisodeStore, is_episode_store_locked,
+    EpisodeStore,
 };

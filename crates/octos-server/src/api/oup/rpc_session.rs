@@ -3298,7 +3298,6 @@ pub(super) async fn ensure_session_profile_runtime_inner(
         // host_memory, a host opt-out of (default-on) memory refresh would not
         // bind profiles created after startup.
         let mut retired = state.profiles.take_retired(profile_id);
-        let had_retired = retired.is_some();
         // Boxed: the bootstrap future is large, and this function is awaited
         // inside many request futures that run on worker-thread stacks.
         let startup_template = state.profiles.startup_template(profile_id);
@@ -3306,7 +3305,6 @@ pub(super) async fn ensure_session_profile_runtime_inner(
             &profile,
             &profile_data_dir,
             Some(store.octos_home_dir()),
-            crate::runtime::BootstrapRole::Serve,
             startup_template.as_ref().map(|t| &t.plugins),
             startup_template.as_ref().map(|t| &t.voice),
             state.host_memory.as_ref(),
@@ -3320,25 +3318,9 @@ pub(super) async fn ensure_session_profile_runtime_inner(
             }
         }
         let runtime = bootstrap.map_err(|error| {
-            // Lock contention is a config mistake with a concrete fix, so it gets
-            // its own typed kind and a sentence the operator can act on. Anything
-            // else stays `runtime_unavailable` — but formatted with `{error:#}`
-            // so the eyre chain survives to the client. Plain `{error}` prints
-            // only the outermost context, which is how "failed to open episode
-            // store for profile 'x'" used to reach the TUI with its actual cause
-            // (and its remedy) silently dropped.
-            if octos_memory::is_episode_store_locked(&error) && had_retired {
-                // This process still holds the stores through the runtime a
-                // configuration change retired; it frees them when its
-                // in-flight work ends. Not a second octos process.
-                profile_runtime_switching_error(profile_id)
-            } else if octos_memory::is_episode_store_locked(&error) {
-                data_dir_locked_error(profile_id, &error)
-            } else {
-                runtime_unavailable_error(format!(
-                    "failed to bootstrap ProfileRuntime for profile '{profile_id}': {error:#}"
-                ))
-            }
+            runtime_unavailable_error(format!(
+                "failed to bootstrap ProfileRuntime for profile '{profile_id}': {error:#}"
+            ))
         })?;
         if let Some(lifecycle) = runtime.runtime_lifecycle.as_ref() {
             lifecycle.attach_server_runtime(state.server_runtime().clone());

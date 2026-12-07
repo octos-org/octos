@@ -898,42 +898,6 @@ pub(super) fn workspace_not_writable_error(workspace: Option<&str>) -> RpcError 
     }))
 }
 
-/// Clear, actionable RPC error for "another octos process already owns this
-/// profile's data directory" — redb is single-writer-single-process, so a
-/// second `octos serve` against the same data dir can never open the episode
-/// store.
-///
-/// This is a deployment mistake with two concrete fixes, not an internal
-/// fault, so it gets its own `kind` (clients can render a remedy instead of a
-/// stack-shaped string) and the sentence names both ways out. `data.message`
-/// is rendered verbatim by clients, matching [`workspace_not_writable_error`].
-pub(super) fn profile_runtime_switching_error(profile_id: &str) -> RpcError {
-    let sentence = format!(
-        "Profile '{profile_id}' is switching to its updated configuration while earlier \
-         work finishes; retry shortly."
-    );
-    RpcError::internal_error(sentence.clone()).with_data(json!({
-        "kind": "profile_runtime_switching",
-        "profile_id": profile_id,
-        "message": sentence,
-    }))
-}
-
-pub(super) fn data_dir_locked_error(profile_id: &str, error: &eyre::Report) -> RpcError {
-    let sentence = format!(
-        "Can't start a session for profile '{profile_id}' — another octos process already \
-         owns this profile's data directory, and its storage allows only one writer. \
-         Stop the other `octos serve` (if it is supervised, e.g. by launchd, stop the \
-         service rather than the process — it will be restarted otherwise), or give this \
-         instance its own storage with `--instance-data-dir <dir>`. Details: {error:#}"
-    );
-    RpcError::internal_error(sentence.clone()).with_data(json!({
-        "kind": "data_dir_locked",
-        "profile_id": profile_id,
-        "message": sentence,
-    }))
-}
-
 pub(super) fn assistant_message_projection(
     response: &octos_agent::ConversationResponse,
     message_index: usize,
