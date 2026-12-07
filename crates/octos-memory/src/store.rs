@@ -36,19 +36,6 @@ struct EpisodeSqliteDb {
 }
 
 impl EpisodeSqliteDb {
-    /// Open or create an episode store at the given path.
-    ///
-    /// **Strict mode** — fails if the redb file lock is already held
-    /// by another process. This is the right entry point for the
-    /// process that *must* own the canonical store (`octos serve`,
-    /// `octos chat`, the agent test suite). If the lock is held, the
-    /// caller likely has a deployment misconfiguration and should
-    /// surface the error rather than silently degrading.
-    ///
-    /// For the `octos gateway` subprocess (and anywhere else that
-    /// runs alongside an existing serve daemon and should keep going
-    /// when the canonical store is owned elsewhere), use
-    /// [`Self::open_or_degraded`].
     fn open(path: Option<&Path>) -> Result<Self> {
         let conn = match path {
             Some(p) => Connection::open(p).wrap_err_with(|| {
@@ -243,6 +230,8 @@ pub struct EmbeddingSpaceMismatch {
 /// Default embedding dimension (OpenAI text-embedding-3-small).
 pub const DEFAULT_DIMENSION: usize = 1536;
 
+/// Typed cause for "the redb episode store at `path` is already owned by
+/// another process".
 ///
 /// redb is single-writer-single-process, so a second `octos serve` against the
 /// same data dir can never open it. That is a deployment/config mistake with a
@@ -254,11 +243,14 @@ pub const DEFAULT_DIMENSION: usize = 1536;
 /// permission-denied workspaces.
 #[derive(Debug, Clone)]
 pub struct EpisodeStoreLocked {
+    /// The `episodes.redb` path whose lock is held elsewhere.
     pub path: PathBuf,
 }
 
 impl std::fmt::Display for EpisodeStoreLocked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep the redb wording ("Database already open. Cannot acquire
+        // lock.") — operators grep for it and it is what redb itself prints.
         write!(
             f,
             "failed to open redb database at {}: Database already open. \

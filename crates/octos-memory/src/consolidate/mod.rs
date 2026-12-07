@@ -49,7 +49,11 @@ use staging::{NoteFile, NoteKind, NoteOrigin, PendingCandidate, StagingBatch};
 const QUARANTINE_THRESHOLD: u32 = 2;
 /// Failure-count sidecar (not `.md`, so staging scans ignore it).
 const FAILURE_TRACKER_FILE: &str = ".consolidate_failures.json";
-/// Consecutive failed merges before a must-honor ask is parked in `staging/failed/`.
+/// An ask the model must honor (a host note other than a forget, or any
+/// user_request) is never quarantined: after this many consecutive failed
+/// merges it is parked in `staging/failed/` with a reason its requester can
+/// read (#3253). Retrying it forever spent provider tokens on every pass and
+/// told nobody.
 pub const STUCK_ASK_THRESHOLD: u32 = 3;
 /// Where a stuck ask is parked, beside its reason (`<stem>.json`).
 const FAILED_ASKS_DIR: &str = "failed";
@@ -134,7 +138,12 @@ pub struct FailedAsk {
 
 /// A merge that did not happen, and what it is held against.
 enum MergeFailure {
+    /// The model answered, unusably: every staged file of the batch.
     Rejected(String),
+    /// The model call itself failed (#3257 review): only the asks, which back
+    /// off and are parked like any failing ask. The rest of staging is not at
+    /// fault, so an outage never quarantines it; the refresh budget, charged
+    /// for the call, bounds its retries.
     CallFailed(String),
 }
 
@@ -332,6 +341,9 @@ impl<'a> Consolidator<'a> {
         Ok(true)
     }
 
+    /// Staging paths that must NEVER be signalled for quarantine: host notes and
+    /// user_request notes (parsed), plus parse failures whose raw content claims
+    /// either.
     fn protected_paths(&self) -> HashSet<PathBuf> {
         self.batch
             .notes
@@ -356,6 +368,10 @@ impl<'a> Consolidator<'a> {
             .collect()
     }
 
+    /// Rust-only parking of free-text host forget notes (no provider): bind
+    /// candidates, interim-archive sensitive ones, persist the pending note.
+    /// Used by the budget-exhausted path and by merge-FAILURE paths so a
+    /// sensitive ask hides its data even when the merge never succeeds.
     fn park_free_text_forgets(&mut self, sensitive_only: bool, record_parked: bool) -> Result<()> {
         let mut plan = ApplyPlan::default();
         let mut parked_out = Vec::new();
@@ -396,6 +412,11 @@ impl<'a> Consolidator<'a> {
         Ok(())
     }
 
+    /// Rust-side execution of id-bound host forgets on live, unfrozen entries
+    /// (full scrub pipeline, no provider). `sensitive_only` gates the
+    /// sensitive-first isolation pass; the budget-exhausted pass runs it for
+    /// every id-bound host forget. Fully honored notes are consumed; partially
+    /// honored ones survive as the confirmation for their frozen ids.
     fn execute_id_bound_forgets(&mut self, sensitive_only: bool) -> Result<()> {
         let frozen_ids: HashSet<String> = self
             .waiting
@@ -507,6 +528,14 @@ impl<'a> Consolidator<'a> {
         Ok(())
     }
 
+    /// Rust-side confirmation of pending forgets (no provider): an id-bound
+    /// host forget naming a FROZEN id is the user's hash-bound confirmation of
+    /// a parked pending note. Deterministic, so an exhausted merge budget must
+    /// not defer it. Mirrors section 7's semantics: verify EVERY candidate of
+    /// an affected pending note, hard-delete the confirmed ids, restore the
+    /// unconfirmed interim ones byte-identically, delete the pending + confirm
+    /// notes. Any hash mismatch → no destructive action (left for a merged
+    /// run, which also recomputes bindings).
     fn confirm_pending_rust_side(&mut self, sensitive_only: bool) -> Result<()> {
         let mut plan = ApplyPlan::default();
         let mut consumed_confirms = Vec::new();
@@ -626,6 +655,9 @@ impl<'a> Consolidator<'a> {
         Ok(resp.content.unwrap_or_default())
     }
 
+    /// Common tail for every rejected merge: record the failure for quarantine
+    /// tracking, hide sensitive free-text forgets Rust-side, and surface the
+    /// still-waiting pending notes.
     fn finish_failed(
         &mut self,
         failure: MergeFailure,
@@ -637,6 +669,9 @@ impl<'a> Consolidator<'a> {
         };
         self.outcome.errors.push(reason);
         self.outcome.merge_applied = false;
+        // A sensitive ask must hide its data even when the merge failed — park
+        // it now (Rust-only) instead of leaving the candidates live until some
+        // later successful run.
         self.park_free_text_forgets(true, false)?;
         for note in &self.waiting {
             if exclude_waiting_id != Some(note.id.as_str()) {
@@ -678,6 +713,11 @@ pub async fn run_consolidation(
     let memory_dir = params.memory_dir.as_path();
     std::fs::create_dir_all(memory_dir)
         .wrap_err_with(|| format!("failed to create {}", memory_dir.display()))?;
+    // Mutual exclusion with direct `memory/edit` / `memory/delete` RPCs
+    // (UPCR-2026-RD1002E7E): hold the profile's write lock for the WHOLE
+    // run — from the MEMORY.md snapshot below through the final apply — so
+    // a direct mutation can never land between the read and the publish
+    // (which would lose the edit or resurrect a deleted entry).
     let _write_guard = direct::lock_memory_writes(memory_dir).await?;
 
     let mut batch = staging::load_staging(memory_dir)?;

@@ -124,6 +124,7 @@ pub struct ValidationCtx<'a> {
     pub notes: &'a HashMap<String, &'a NoteFile>,
     pub items: &'a HashMap<String, &'a ExtractionItem>,
     pub usage: &'a std::collections::BTreeMap<String, crate::UsageStat>,
+    /// This run performed INIT — only `add` ops are allowed (0-loss).
     pub init_mode: bool,
     pub today: NaiveDate,
     pub unused_days: u32,
@@ -197,6 +198,11 @@ impl<'a> ValidationCtx<'a> {
     /// pending-confirm and carries no authority until the user confirms.
     fn source_qualifies(&self, source: &str) -> bool {
         if let Some(note) = self.notes.get(source) {
+            // Forget notes carry hard-delete-only authority over their
+            // NAMED ids (checked at the hard_delete gate); they must never
+            // qualify as edit authority for update/supersede/archive — a
+            // bad reply could otherwise cite a delete confirmation to
+            // rewrite unrelated entries.
             return note.origin == NoteOrigin::Host && note.kind != NoteKind::Forget;
         }
         self.items.get(source).is_some_and(|item| {
@@ -244,6 +250,11 @@ fn sanitize_text(kind: &str, text: &str) -> Result<String, String> {
     if lines.is_empty() {
         return Err(format!("{kind} text is empty"));
     }
+    // Defense-in-depth for the write-time threat gate (#1585): ingress
+    // scanning covers staged notes and extraction items, but the
+    // consolidation model SYNTHESIZES entry text — a hostile note that
+    // slipped a rephrase past ingress must still not reach MEMORY.md.
+    // Every entry-text path (add/update) funnels through here.
     if let Some(threat) = crate::guard::first_threat(text) {
         return Err(format!(
             "{kind} text rejected by the memory content guard ({threat}); \
@@ -285,6 +296,7 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
     let mut removed_from_memory = 0usize;
 
     for (i, op) in output.ops.iter().enumerate() {
+        // INIT is 0-loss: nothing but adds may touch a restructured file.
         if ctx.init_mode && !matches!(op, Op::Add { .. }) {
             return Err(format!(
                 "ops[{i}]: INIT runs are 0-loss — only 'add' ops are allowed"
@@ -301,6 +313,9 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
         match op {
             Op::Add { text, sources, .. } => {
                 let text = sanitize_text("add", text)?;
+                // A forget note may NEVER feed an add: a bad reply could
+                // otherwise write the very content the user asked to forget
+                // back into MEMORY.md while the request stays pending.
                 for src in sources {
                     if ctx
                         .notes
@@ -384,9 +399,17 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                 if !in_memory && !ctx.interim.contains_key(id) {
                     return Err(format!("ops[{i}]: unknown entry id '{id}'"));
                 }
+                // Interim-archived targets are tracked too: two ops on one
+                // id are a conflict wherever the entry lives.
                 if !targeted.insert(id.as_str()) {
                     return Err(format!("ops[{i}]: duplicate op targeting '{id}'"));
                 }
+                // Machine-enforced hard-delete gate: the authorizing note
+                // must be a HOST-authored forget note in THIS batch whose
+                // content names exactly this entry id. The model's claim is
+                // never sufficient.
+                // NOTE: a valid id-bound hard_delete is exempt from freezing
+                // — it IS the confirmation path for pending candidates.
                 let Some(note) = ctx.notes.get(authorized_by) else {
                     return Err(format!(
                         "ops[{i}]: hard_delete of '{id}' cites unknown authorizing note \
@@ -416,6 +439,8 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
         }
     }
 
+    // Entry-loss guard: ops may not remove >50% of entries unless the file
+    // is tiny (previous count ≤ 6). INIT already enforced 0 removals above.
     let prev = ctx.entries.len();
     if prev > 6 && removed_from_memory * 2 > prev {
         return Err(format!(
@@ -423,6 +448,10 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
         ));
     }
 
+    // Add-back guard: a bad or prompt-injected reply must not survive a
+    // hard delete by copying the deleted entry's text into an add/update/
+    // supersede under a new id. Any folded line of new text matching a
+    // hard-deleted target's folded lines rejects the whole merge.
     let mut deleted_lines: HashSet<String> = HashSet::new();
     for op in &checked {
         if let CheckedOp::HardDelete { id, .. } = op {
@@ -499,6 +528,12 @@ fn validate_consumption(output: &ModelOutput, ctx: &ValidationCtx) -> Result<(),
             }
             continue;
         }
+        // HOST-authored notes are the hard-protected class. A MODEL-captured
+        // user_request (memory_note tool) is durable against quarantine but
+        // must stay consumable: it carries no delete authority, so a
+        // forget-phrased ask could otherwise never be validly consumed and
+        // would spin the fast lane forever. Dropping it requires a reason,
+        // which the outcome surfaces (the host CLI is the delete path).
         if note.origin == NoteOrigin::Host {
             if !consumed.contains(id) {
                 return Err(format!(
@@ -506,6 +541,9 @@ fn validate_consumption(output: &ModelOutput, ctx: &ValidationCtx) -> Result<(),
                      be silently dropped"
                 ));
             }
+            // Consumption must be BACKED by an accepted op: `ops: []` with
+            // the note in consumed_ids would delete the request file while
+            // changing nothing — silently dropping an explicit user ask.
             let applied = output.ops.iter().any(|op| match op {
                 Op::HardDelete {
                     id: target,

@@ -246,7 +246,8 @@ impl RecallStore {
             Err(redb::DatabaseError::DatabaseAlreadyOpen) if allow_degraded => {
                 tracing::warn!(
                     path = %dir.join("recall.redb").display(),
-                    "recall store already held by another process; using an in-memory fallback"
+                    "recall store already held by another process; using an in-memory \
+                     fallback (nothing ingested by this process is persisted)"
                 );
                 let db = Database::builder()
                     .create_with_backend(redb::backends::InMemoryBackend::new())
@@ -405,6 +406,10 @@ impl RecallStore {
 
         let vectors_valid = valid_vec_ids.len() == total_vectors;
         if !vectors_valid {
+            // Stored vectors from another embedder or width are unusable HERE,
+            // but foreign vectors are never deleted by a handle without an
+            // embedder (`octos memory promote`, a keyless CLI) — they are
+            // simply ignored and overwritten by the next embedding.
             tracing::warn!(
                 stored = %stored_embedder,
                 configured = %embedder_cfg,
@@ -412,6 +417,10 @@ impl RecallStore {
                 total = total_vectors,
                 "recall vectors from another embedder/width are ignored until re-embedded (`octos memory reindex`)"
             );
+            // Only a process that will WRITE vectors with a new embedder adopts
+            // the store: it purges the foreign vectors (they are about to be
+            // re-embedded) and records its geometry. A handle without an
+            // embedder leaves both the vectors and the recorded geometry untouched.
             if !embedder_cfg.is_empty() && !self.degraded {
                 let txn = self.db.begin_write()?;
                 {
@@ -471,6 +480,12 @@ impl RecallStore {
                             r.write_index_text(buf);
                         }
                     })?;
+                    // Records written after the dump (same generation ⇒ no
+                    // vectors involved) are indexed BM25-only. The layout set
+                    // is built once: a linear walk per record is
+                    // O(records × layout) — ~1.5×10⁸ comparisons at the
+                    // ADR's 15k × 10k scale — and threatens the <1 s
+                    // cold-start budget (#2390).
                     let mut laid_out = HashSet::with_capacity(m.layout.len());
                     for (id, has_vector) in &m.layout {
                         laid_out.insert(id.as_str());
