@@ -45,7 +45,7 @@ pub mod wecom_channel;
 pub(crate) mod wecom_crypto;
 
 pub use bus::{AgentHandle, BusPublisher, create_bus};
-pub use channel::{Channel, ChannelHealth, ChannelManager};
+pub use channel::{Channel, ChannelManager};
 pub use cli_channel::CliChannel;
 pub use cron_service::{CronDelivery, CronService, write_cron_json_atomic};
 pub use cron_types::{CronJob, CronMode, CronOrigin, CronPayload, CronSchedule, CronStore};

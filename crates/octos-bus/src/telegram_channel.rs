@@ -706,15 +706,4 @@ impl Channel for TelegramChannel {
         }
         Ok(())
     }
-
-    // NOTE: Telegram's send() already converts Markdown → HTML internally,
-    // so format_outbound() is intentionally not overridden here (uses default pass-through).
-    // This avoids double-conversion when the dispatcher calls format_outbound() + send().
-
-    async fn health_check(&self) -> Result<crate::channel::ChannelHealth> {
-        match self.bot.get_me().await {
-            Ok(_) => Ok(crate::channel::ChannelHealth::Healthy),
-            Err(e) => Ok(crate::channel::ChannelHealth::Down(e.to_string())),
-        }
-    }
 }

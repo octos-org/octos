@@ -58,12 +58,7 @@ impl ChatProfileMap {
     /// chat/channel id match wins; otherwise (Discord) the guild map is
     /// consulted. `None` means "no explicit route" — never a default.
     pub fn route(&self, chat_id: &str, guild_id: Option<&str>) -> Option<&str> {
-        if let Some(profile) = self.chat.get(chat_id) {
-            return Some(profile.as_str());
-        }
-        guild_id
-            .and_then(|id| self.guild.get(id))
-            .map(String::as_str)
+        self.route_with_parent(chat_id, None, guild_id)
     }
 
     /// Discord thread-aware resolution: a message inside a thread carries

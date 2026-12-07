@@ -197,15 +197,6 @@ pub trait Channel: Send + Sync {
         self.edit_message(chat_id, message_id, new_content).await
     }
 
-    /// Format outbound text for this channel's platform.
-    ///
-    /// Called by the outbound dispatcher before chunking. Channels that need
-    /// platform-specific formatting (e.g. Markdown → HTML for Telegram) should
-    /// override this. Default: returns content unchanged.
-    fn format_outbound(&self, content: &str) -> String {
-        content.to_string()
-    }
-
     /// Send a raw SSE JSON event to the client (API channel only).
     ///
     /// Used by the stream forwarder to inject discrete progress events
@@ -233,67 +224,6 @@ pub trait Channel: Send + Sync {
     ) -> Result<()> {
         self.send_raw_sse(chat_id, json).await
     }
-
-    /// Add an emoji reaction to a message. Default: no-op.
-    async fn react_to_message(
-        &self,
-        _chat_id: &str,
-        _message_id: &str,
-        _emoji: &str,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    /// Remove an emoji reaction from a message. Default: no-op.
-    async fn remove_reaction(&self, _chat_id: &str, _message_id: &str, _emoji: &str) -> Result<()> {
-        Ok(())
-    }
-
-    /// Send a rich embed message. Default: falls back to plain text.
-    async fn send_embed(
-        &self,
-        chat_id: &str,
-        title: &str,
-        description: &str,
-        fields: &[(String, String, bool)],
-        _color: Option<u32>,
-    ) -> Result<Option<String>> {
-        let mut text = format!("**{title}**\n{description}");
-        for (name, value, _inline) in fields {
-            text.push_str(&format!("\n**{name}:** {value}"));
-        }
-        let msg = OutboundMessage {
-            channel: self.name().to_string(),
-            chat_id: chat_id.to_string(),
-            content: text,
-            reply_to: None,
-            media: vec![],
-            metadata: serde_json::json!({}),
-        };
-        self.send_with_id(&msg).await
-    }
-
-    /// Check channel health. Returns Ok(healthy) or Err with diagnosis.
-    ///
-    /// Used by the admin dashboard to show per-channel status. Default: unknown
-    /// (returns Ok — assumed healthy if no probe implemented).
-    async fn health_check(&self) -> Result<ChannelHealth> {
-        Ok(ChannelHealth::Unknown)
-    }
-}
-
-/// Health status reported by a channel's `health_check()`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "status", content = "detail")]
-pub enum ChannelHealth {
-    /// Channel is connected and operational.
-    Healthy,
-    /// Channel is partially working (e.g. rate-limited).
-    Degraded(String),
-    /// Channel is not reachable.
-    Down(String),
-    /// Channel does not implement health checks.
-    Unknown,
 }
 
 /// Per-message deadline for one outbound `Channel::send`. A channel whose send
@@ -534,11 +464,10 @@ async fn deliver_outbound_to_channel(channel: &dyn Channel, msg: &OutboundMessag
             }
         }
     } else {
-        let formatted = channel.format_outbound(&msg.content);
         let config = ChunkConfig {
             max_chars: channel.max_message_length(),
         };
-        let chunks = split_message(&formatted, &config);
+        let chunks = split_message(&msg.content, &config);
         let total = chunks.len();
         for (i, chunk) in chunks.into_iter().enumerate() {
             let mut chunk_msg = msg.clone();

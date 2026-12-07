@@ -25,7 +25,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tracing::{debug, info, warn};
 
-use crate::channel::{Channel, ChannelHealth};
+use crate::channel::Channel;
 use crate::dedup::MessageDedup;
 use crate::markdown_html::markdown_to_matrix_html;
 
@@ -55,7 +55,6 @@ const CONTENT_ACTION_RESPONSE: &str = "org.octos.action_response";
 const CONTENT_APPROVAL_REQUEST: &str = "org.octos.approval_request";
 const CONTENT_APPROVAL_RESPONSE: &str = "org.octos.approval_response";
 const CONTENT_TARGET_USER_ID: &str = "org.octos.target_user_id";
-const CONTENT_TARGET_USER_ID_LEGACY: &str = "target_user_id";
 /// Marker set by capable clients (Robrix) on messages the user explicitly
 /// addressed to the room rather than to a bot. Such messages go through the
 /// mention gate even when `mention_only` is disabled.
@@ -521,7 +520,6 @@ fn contains_exact_matrix_user_id_mention(text: &str, user_id: &str) -> bool {
 async fn route_by_explicit_target(bot_router: &BotRouter, content: &Value) -> Option<String> {
     let target_user_id = content
         .get(CONTENT_TARGET_USER_ID)
-        .or_else(|| content.get(CONTENT_TARGET_USER_ID_LEGACY))
         .and_then(|v| v.as_str())
         .filter(|value| !value.is_empty())?;
     bot_router.route(target_user_id).await
@@ -2696,22 +2694,6 @@ impl Channel for MatrixChannel {
     async fn stop(&self) -> Result<()> {
         self.shutdown.store(true, Ordering::Release);
         Ok(())
-    }
-
-    async fn health_check(&self) -> Result<ChannelHealth> {
-        let url = self.make_api_url(&format!(
-            "/_matrix/client/v3/account/whoami?user_id={}",
-            percent_encode_path(&self.bot_user_id),
-        ));
-        match self.http.get(&url).bearer_auth(&self.as_token).send().await {
-            Ok(resp) if resp.status().is_success() => Ok(ChannelHealth::Healthy),
-            Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                Ok(ChannelHealth::Down(format!("status={status}: {body}")))
-            }
-            Err(e) => Ok(ChannelHealth::Down(e.to_string())),
-        }
     }
 }
 
