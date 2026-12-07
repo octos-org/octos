@@ -34,6 +34,14 @@ pub enum ToolApprovalDecision {
     Deny,
 }
 
+/// Resolution of a cancellable approval request (UPCR-2026-R9B3E5C12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolApprovalOutcome {
+    Approved,
+    Denied,
+    Cancelled(String),
+}
+
 /// Async approval bridge provided by clients that support interactive approval.
 #[async_trait]
 pub trait ToolApprovalRequester: Send + Sync {
@@ -50,7 +58,42 @@ pub trait ToolApprovalRequester: Send + Sync {
         self.request_approval(request).await
     }
 
+    async fn request_browser_action_approval(
+        &self,
+        request: ToolApprovalRequest,
+        _details: octos_ui_protocol::browser_action::ApprovalBrowserActionDetails,
+        _cancel_rx: tokio::sync::watch::Receiver<Option<String>>,
+    ) -> ToolApprovalOutcome {
+        match self.request_approval(request).await {
+            ToolApprovalDecision::Approve => ToolApprovalOutcome::Approved,
+            ToolApprovalDecision::Deny => ToolApprovalOutcome::Denied,
+        }
+    }
+
     async fn request_approval(&self, request: ToolApprovalRequest) -> ToolApprovalDecision;
+}
+
+/// Authorized destination inside the active turn's workspace for an approved
+/// browser download (UPCR-2026-R9B3E5C12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserDownloadDestination {
+    pub workspace_root: std::path::PathBuf,
+    pub display_dir: String,
+    pub can_write: bool,
+}
+
+/// Per-turn bridge connecting approved session-browser downloads to the
+/// existing workspace write policy and `send_file` artifact delivery channel.
+#[async_trait]
+pub trait BrowserEffectBridge: Send + Sync {
+    fn download_destination(&self) -> Option<BrowserDownloadDestination>;
+    async fn deliver_file(&self, path: &std::path::Path, caption: &str) -> eyre::Result<()>;
+}
+
+tokio::task_local! {
+    /// Optional task-local bridge scoped around a turn for approved browser
+    /// downloads (UPCR-2026-R9B3E5C12).
+    pub static BROWSER_EFFECT_CTX: Arc<dyn BrowserEffectBridge>;
 }
 
 tokio::task_local! {

@@ -14,9 +14,11 @@ use std::path::{Path, PathBuf};
 pub struct BrowserViewConfig {
     pub enabled: bool,
     pub handoff_enabled: bool,
+    pub effects_enabled: bool,
     pub profile_storage_dir: Option<PathBuf>,
     pub control_lease_seconds: u64,
     pub remembered_login_ttl_days: u64,
+    pub effect_approval_timeout_secs: u64,
     pub allowed_origins: Vec<String>,
     #[serde(flatten)]
     pub limits: BrowserViewLimits,
@@ -27,9 +29,11 @@ impl Default for BrowserViewConfig {
         Self {
             enabled: false,
             handoff_enabled: false,
+            effects_enabled: false,
             profile_storage_dir: None,
             control_lease_seconds: 60,
             remembered_login_ttl_days: 7,
+            effect_approval_timeout_secs: 60,
             allowed_origins: Vec::new(),
             limits: BrowserViewLimits::default(),
         }
@@ -49,6 +53,8 @@ pub struct BrowserViewLimits {
     pub max_memory_bytes: u64,
     pub max_profile_bytes: u64,
     pub max_total_profile_bytes: u64,
+    pub max_download_bytes: u64,
+    pub max_concurrent_downloads: usize,
 }
 
 impl Default for BrowserViewLimits {
@@ -64,6 +70,8 @@ impl Default for BrowserViewLimits {
             max_memory_bytes: 768 * 1024 * 1024,
             max_profile_bytes: 256 * 1024 * 1024,
             max_total_profile_bytes: 1024 * 1024 * 1024,
+            max_download_bytes: 25 * 1024 * 1024,
+            max_concurrent_downloads: 1,
         }
     }
 }
@@ -73,6 +81,11 @@ impl BrowserViewConfig {
         if self.handoff_enabled && !self.enabled {
             bail!("browser_view.handoff_enabled requires browser_view.enabled");
         }
+        if self.effects_enabled && !(self.enabled && self.handoff_enabled) {
+            bail!(
+                "browser_view.effects_enabled requires browser_view.enabled and browser_view.handoff_enabled"
+            );
+        }
         if !self.enabled {
             return Ok(());
         }
@@ -81,6 +94,9 @@ impl BrowserViewConfig {
         }
         if self.remembered_login_ttl_days == 0 || self.remembered_login_ttl_days > 7 {
             bail!("browser_view.remembered_login_ttl_days must be between 1 and 7");
+        }
+        if self.effect_approval_timeout_secs == 0 || self.effect_approval_timeout_secs > 300 {
+            bail!("browser_view.effect_approval_timeout_secs must be between 1 and 300");
         }
         if self.allowed_origins.is_empty()
             || self
@@ -117,6 +133,11 @@ impl BrowserViewConfig {
             (
                 limits.max_total_profile_bytes,
                 maxima.max_total_profile_bytes,
+            ),
+            (limits.max_download_bytes, maxima.max_download_bytes),
+            (
+                limits.max_concurrent_downloads as u64,
+                maxima.max_concurrent_downloads as u64,
             ),
         ];
         if pairs
