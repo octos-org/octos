@@ -1170,8 +1170,28 @@ fn trust_proxy_profile_header_enabled() -> bool {
     env_flag_enabled("OCTOS_TRUST_PROXY_PROFILE_HEADER") || !trusted_proxy_cidrs().is_empty()
 }
 
+/// Issue #3494: query-token auth is allowed unless a host-managed serve was
+/// started with `--disable-query-token`. Plain serve and host-managed
+/// serves without the flag keep the compatibility behaviour unchanged.
+fn query_token_allowed(state: &AppState) -> bool {
+    state
+        .host_managed
+        .as_ref()
+        .map_or(true, |hm| !hm.query_token_disabled())
+}
+
 fn extract_token(req: &axum::http::Request<axum::body::Body>) -> String {
-    let query = route_allows_query_token(req.uri().path())
+    extract_token_with_query(req, true)
+}
+
+/// Issue #3494: with `allow_query == false` (host-managed serve started with
+/// `--disable-query-token`) `token=`/`_token=` URL auth is refused on every
+/// route; `Authorization` and the `octos.bearer` subprotocol still extract.
+fn extract_token_with_query(
+    req: &axum::http::Request<axum::body::Body>,
+    allow_query: bool,
+) -> String {
+    let query = (allow_query && route_allows_query_token(req.uri().path()))
         .then(|| req.uri().query())
         .flatten();
     extract_token_parts(req.headers(), query)
@@ -1381,7 +1401,7 @@ async fn user_auth_middleware(
     mut req: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<axum::response::Response, axum::response::Response> {
-    let token = extract_token(&req);
+    let token = extract_token_with_query(&req, query_token_allowed(&state));
     let method = req.method().clone();
     let uri = req.uri().clone();
     let profile_id = req
@@ -1516,7 +1536,7 @@ async fn admin_auth_middleware(
     mut req: axum::http::Request<axum::body::Body>,
     next: Next,
 ) -> Result<axum::response::Response, axum::response::Response> {
-    let token = extract_token(&req);
+    let token = extract_token_with_query(&req, query_token_allowed(&state));
     let method = req.method().clone();
 
     match resolve_identity(&state, &token).await.into_identity() {

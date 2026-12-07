@@ -341,6 +341,15 @@ pub struct ServeCommand {
     #[serde(default)]
     pub listen_fd: Option<i32>,
 
+    /// With `--host-managed`: disable URL-token authentication entirely —
+    /// `token=`/`_token=` query params are rejected on every route, so the
+    /// credential can never ride in a URL (bookmarks, logs, referrers).
+    /// `Authorization` headers and the `octos.bearer` WebSocket subprotocol
+    /// keep working. Defaults OFF for backward compatibility.
+    #[arg(long, requires = "host_managed")]
+    #[serde(default)]
+    pub disable_query_token: bool,
+
     /// Working directory (defaults to current directory).
     #[arg(short, long)]
     pub cwd: Option<PathBuf>,
@@ -518,8 +527,13 @@ fn host_managed_preflight(
         .ok_or_else(|| eyre::eyre!("--host-managed requires {HOST_TOKEN_ENV}"))?;
     let external_token = external_token.filter(|token| !token.is_empty());
     // Same validation HostManaged::new applies, early and without a port.
-    crate::api::host_managed::HostManaged::new(host_token.clone(), external_token.clone(), 1)
-        .wrap_err_with(|| format!("invalid {HOST_TOKEN_ENV} or {EXTERNAL_TOKEN_ENV}"))?;
+    crate::api::host_managed::HostManaged::new(
+        host_token.clone(),
+        external_token.clone(),
+        1,
+        false,
+    )
+    .wrap_err_with(|| format!("invalid {HOST_TOKEN_ENV} or {EXTERNAL_TOKEN_ENV}"))?;
     Ok((host_token, external_token))
 }
 
@@ -1546,6 +1560,7 @@ impl ServeCommand {
                     host_token,
                     external_token,
                     effective_serve_port,
+                    self.disable_query_token,
                 )?))
             }
             None => None,
