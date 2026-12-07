@@ -1057,13 +1057,19 @@ Session (server-pushed open-state echo for reconnect/replay):
 
 Notification redaction (feature `notifications.secret_redaction.v1`, accepted
 `UPCR-2026-070`): the server ALWAYS scrubs known secret shapes (API keys,
-tokens, private-key blocks) from every notification it emits — live frames
-and ledger replay/hydrate alike — replacing them with the redaction marker.
-The behaviour is unconditional: unnegotiated and negotiated clients receive
-identically scrubbed payloads, there is no opt-out, and the transcript never
-carries raw secret material. Clients advertising the feature may rely on it
-(e.g. render notification text directly); clients not advertising it get the
-same scrubbed bytes.
+tokens, private-key blocks) from the secret-bearing FIELDS of every
+notification it emits — live frames and ledger replay/hydrate alike —
+replacing them with the redaction marker. The scrubbed surface today is:
+`tool_started.arguments`, `tool_completed.output_preview`,
+`approval/requested` (title, body and the typed command line + argv),
+`approval/decided` (client note, scope), and the v2 envelope
+`tool_start`/`tool_end` previews. Streaming message text
+(`MessageDelta`) and the remaining notification payloads are NOT scrubbed:
+model output is not a credential carrier the server can police, so a client
+that renders notification text directly must still treat it as
+potentially sensitive. The behaviour is unconditional — unnegotiated and
+negotiated clients receive identically scrubbed payloads and there is no
+opt-out.
 
 - `session/open` (same method name as the §7 command; emitted as
   `UiNotification::SessionOpened` and replayed from the durable ledger)
