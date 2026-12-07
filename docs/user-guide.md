@@ -86,11 +86,11 @@ If you're running behind a reverse proxy (e.g., Caddy or Nginx), configure it to
 
 Deployment behavior depends on `config.mode`:
 
-- `local` — Standalone machine. `/` redirects to `/app/` (the octos-web app); when the web bundle isn't embedded it falls back to `/admin/`.
-- `tenant` — Default end-user machine setup. Direct installs land on `/app/` the same way; managed registration setup can also configure the machine's public tunnel. `/admin/` redirects to web administration.
-- `cloud` — Advanced relay-host setup. `/` serves the landing page, `/app/` serves the octos-web app, and `/admin/` redirects to web administration.
+- `local` — Standalone machine. `/` and `/admin/` open web administration.
+- `tenant` — Default end-user machine setup. `/` and `/admin/` open web administration. Managed registration can also configure the machine's public tunnel.
+- `cloud` — Advanced relay-host setup. `/` serves the landing page and `/admin/` opens web administration.
 
-> **Deprecation (RFC #3262):** the `/app` web client (octos-web) is deprecated and will be removed in a future release — use [octoscode-web](https://github.com/octos-org/octoscode-web) as the web client instead. Until removal, `/app` loads with a visible deprecation banner announcing the replacement.
+Use the [Octoscode Web](https://github.com/octos-org/octoscode-web) address for the web client and conversation bookmarks.
 
 `~/.octos/config.json` is the file that `octos serve` reads at startup. Tenant and local installs create it through the normal installers; host installs can now bootstrap it with `scripts/cloud-host-deploy.sh`, which writes `mode: "cloud"` plus the relay settings used by the landing page and frps plugin.
 

@@ -2270,7 +2270,6 @@ impl ServeCommand {
             .to_string();
 
         tracing::info!(address = %addr, "octos API server starting");
-        tracing::info!(app = %format!("http://{}/app/", addr), "web app available");
         tracing::info!(dashboard = %format!("http://{}/admin/", addr), "admin dashboard available");
         if gateway_auto_start_enabled && enabled_count > 0 {
             tracing::info!(count = enabled_count, "gateway profiles auto-started");
@@ -2279,7 +2278,6 @@ impl ServeCommand {
         use super::serve_console;
         let _ = serve_console::print_stdout(&format!("{}", "octos API server".cyan().bold()));
         let _ = serve_console::print_stdout(&format!("{}: http://{}", "Listening".green(), addr));
-        let _ = serve_console::print_stdout(&format!("{}: http://{}/app/", "App".green(), addr));
         let _ = serve_console::print_stdout(&format!(
             "{}: http://{}/admin/",
             "Admin dashboard".green(),
