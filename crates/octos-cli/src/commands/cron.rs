@@ -176,24 +176,24 @@ fn format_schedule(schedule: &CronSchedule) -> String {
 }
 
 fn format_next_run(ms: Option<i64>) -> String {
-    match ms {
-        Some(ts) => {
-            let dt = DateTime::<Utc>::from_timestamp_millis(ts);
-            dt.map(|d| d.format("%Y-%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "-".into())
-        }
-        None => "-".into(),
-    }
+    ms.and_then(DateTime::<Utc>::from_timestamp_millis)
+        .map_or_else(|| "-".into(), |d| d.format("%Y-%m-%d %H:%M").to_string())
+}
+
+fn missing_job_error(job_id: &str) -> eyre::Report {
+    eyre::eyre!(
+        "No cron job with id '{job_id}'. Run 'octos cron list' for active ids \
+         ('--all' includes disabled ones)."
+    )
 }
 
 fn cmd_list(store_path: &std::path::Path, include_disabled: bool) -> Result<()> {
     let store = load_store(store_path);
-
-    let jobs: Vec<&CronJob> = if include_disabled {
-        store.jobs.iter().collect()
-    } else {
-        store.jobs.iter().filter(|j| j.enabled).collect()
-    };
+    let jobs: Vec<&CronJob> = store
+        .jobs
+        .iter()
+        .filter(|j| include_disabled || j.enabled)
+        .collect();
 
     if jobs.is_empty() {
         println!("No scheduled jobs.");
@@ -325,10 +325,7 @@ fn cmd_remove(store_path: &std::path::Path, job_id: &str) -> Result<()> {
         .collect();
     let index = match matches.as_slice() {
         [(index, _)] => *index,
-        [] => eyre::bail!(
-            "No cron job with id '{job_id}'. Run 'octos cron list' for active ids \
-             ('--all' includes disabled ones)."
-        ),
+        [] => return Err(missing_job_error(job_id)),
         _ => eyre::bail!(
             "ambiguous cron job id '{job_id}': {} stored jobs match; resolve duplicate ids in {} before removing a job (nothing changed)",
             matches.len(),
@@ -367,10 +364,7 @@ fn cmd_enable(store_path: &std::path::Path, job_id: &str, enabled: bool) -> Resu
         );
         Ok(())
     } else {
-        eyre::bail!(
-            "No cron job with id '{job_id}'. Run 'octos cron list' for active ids \
-             ('--all' includes disabled ones)."
-        );
+        Err(missing_job_error(job_id))
     }
 }
 
@@ -380,10 +374,11 @@ fn short_id() -> String {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let end: String = s.chars().take(max.saturating_sub(3)).collect();
-        format!("{end}...")
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some(_) => {
+            let end: String = s.chars().take(max.saturating_sub(3)).collect();
+            format!("{end}...")
+        }
     }
 }

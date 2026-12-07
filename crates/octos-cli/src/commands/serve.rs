@@ -1429,7 +1429,8 @@ impl ServeCommand {
 
         // #1857 PR 5a — build the LIVE fleet worker pool the goal keeper
         // dispatches ready tasks onto, then install it on the orchestrator
-        // singleton (`goal_dispatch` reaches it through `fleet_pool()`). It
+        // singleton (`goal_dispatch` reads the installed fleet pool field
+        // directly). It
         // needs a bootstrapped `ProfileRuntime` (LLM + episodic memory +
         // sandbox), so it is built HERE — after the profile loop — whereas the
         // `reconcile` above ran at store-open time (it needs only store+epoch).

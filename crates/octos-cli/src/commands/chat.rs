@@ -403,6 +403,22 @@ impl CliApprovalRequester {
         self.session_approved
             .load(std::sync::atomic::Ordering::Acquire)
     }
+
+    fn try_auto_approve(&self, request: &ToolApprovalRequest) -> bool {
+        if !self.session_approved() || request.once_only {
+            return false;
+        }
+        eprintln!(
+            "{} {}",
+            "Auto-approved (session scope):".dimmed(),
+            request
+                .command
+                .as_deref()
+                .unwrap_or(&request.title)
+                .dimmed()
+        );
+        true
+    }
 }
 
 #[async_trait::async_trait]
@@ -413,32 +429,14 @@ impl ToolApprovalRequester for CliApprovalRequester {
         // grant stays visible instead of commands silently running. A
         // once-only approval (UPCR-2026-035) is never auto-resolved.
         let once_only = request.once_only;
-        if self.session_approved() && !once_only {
-            eprintln!(
-                "{} {}",
-                "Auto-approved (session scope):".dimmed(),
-                request
-                    .command
-                    .as_deref()
-                    .unwrap_or(&request.title)
-                    .dimmed()
-            );
+        if self.try_auto_approve(&request) {
             return ToolApprovalDecision::Approve;
         }
         let _guard = CHAT_PROMPT_LOCK.lock().await;
         // Re-check after acquiring the lock: a parallel tool batch can queue
         // two prompts; if the first answer was `s`, the second must
         // auto-resolve instead of prompting again.
-        if self.session_approved() && !once_only {
-            eprintln!(
-                "{} {}",
-                "Auto-approved (session scope):".dimmed(),
-                request
-                    .command
-                    .as_deref()
-                    .unwrap_or(&request.title)
-                    .dimmed()
-            );
+        if self.try_auto_approve(&request) {
             return ToolApprovalDecision::Approve;
         }
         let answer = tokio::task::spawn_blocking(move || prompt_for_cli_approval(request))

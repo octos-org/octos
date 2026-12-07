@@ -172,16 +172,14 @@ impl Executable for AccountCommand {
                     gateway,
                 )?;
 
-                // Save env vars
-                if !env_vars.is_empty() {
-                    sub.config.env_vars = env_vars;
+                // Save env vars / enabled state
+                if !env_vars.is_empty() || enable {
+                    if !env_vars.is_empty() {
+                        sub.config.env_vars = env_vars;
+                    }
                     if enable {
                         sub.enabled = true;
                     }
-                    sub.updated_at = chrono::Utc::now();
-                    store.save(&sub)?;
-                } else if enable {
-                    sub.enabled = true;
                     sub.updated_at = chrono::Utc::now();
                     store.save(&sub)?;
                 }
@@ -214,11 +212,9 @@ impl Executable for AccountCommand {
                 let mut changed = Vec::new();
 
                 // Update Telegram channel
+                let name_slug = profile.name.to_uppercase().replace([' ', '-'], "_");
                 if let Some(ref token) = telegram_token {
-                    let env_name = format!(
-                        "TELEGRAM_BOT_TOKEN_{}",
-                        profile.name.to_uppercase().replace([' ', '-'], "_")
-                    );
+                    let env_name = format!("TELEGRAM_BOT_TOKEN_{name_slug}");
                     // Remove existing Telegram channel if any
                     profile
                         .config
@@ -257,14 +253,8 @@ impl Executable for AccountCommand {
                     let app_id = feishu_app_id.unwrap_or_default();
                     let app_secret = feishu_app_secret.unwrap_or_default();
 
-                    let id_env = format!(
-                        "LARK_APP_ID_{}",
-                        profile.name.to_uppercase().replace([' ', '-'], "_")
-                    );
-                    let secret_env = format!(
-                        "LARK_APP_SECRET_{}",
-                        profile.name.to_uppercase().replace([' ', '-'], "_")
-                    );
+                    let id_env = format!("LARK_APP_ID_{name_slug}");
+                    let secret_env = format!("LARK_APP_SECRET_{name_slug}");
 
                     // Remove existing Feishu channel if any
                     profile
@@ -370,43 +360,13 @@ impl Executable for AccountCommand {
                 }
             }
 
-            AccountAction::Start { id } => {
-                let mut profile = load_sub_account(&store, &id, ". Manage it via the dashboard.")?;
-
-                if profile.enabled {
-                    println!("Sub-account '{id}' is already enabled.");
-                    return Ok(());
-                }
-
-                profile.enabled = true;
-                profile.updated_at = chrono::Utc::now();
-                store.save(&profile)?;
-                println!("Enabled sub-account: {id}");
-                println!("Gateway will start within ~5 seconds (if octos serve is running).");
-            }
-
-            AccountAction::Stop { id } => {
-                let mut profile = load_sub_account(&store, &id, ". Manage it via the dashboard.")?;
-
-                if !profile.enabled {
-                    println!("Sub-account '{id}' is already disabled.");
-                    return Ok(());
-                }
-
-                profile.enabled = false;
-                profile.updated_at = chrono::Utc::now();
-                store.save(&profile)?;
-                println!("Disabled sub-account: {id}");
-                println!("Gateway will stop within ~5 seconds (if octos serve is running).");
-            }
-
+            AccountAction::Start { id } => toggle_sub_account(&store, &id, true)?,
+            AccountAction::Stop { id } => toggle_sub_account(&store, &id, false)?,
             AccountAction::Restart { id } => {
                 let mut profile = load_sub_account(&store, &id, ". Manage it via the dashboard.")?;
-
                 if !profile.enabled {
                     bail!("Sub-account '{id}' is disabled. Use `octos account start {id}` first.");
                 }
-
                 // Touch updated_at to trigger the file watcher
                 profile.updated_at = chrono::Utc::now();
                 store.save(&profile)?;
@@ -417,6 +377,25 @@ impl Executable for AccountCommand {
 
         Ok(())
     }
+}
+
+fn toggle_sub_account(store: &ProfileStore, id: &str, enable: bool) -> Result<()> {
+    let mut profile = load_sub_account(store, id, ". Manage it via the dashboard.")?;
+    let (state, verb, action) = if enable {
+        ("enabled", "Enabled", "start")
+    } else {
+        ("disabled", "Disabled", "stop")
+    };
+    if profile.enabled == enable {
+        println!("Sub-account '{id}' is already {state}.");
+        return Ok(());
+    }
+    profile.enabled = enable;
+    profile.updated_at = chrono::Utc::now();
+    store.save(&profile)?;
+    println!("{verb} sub-account: {id}");
+    println!("Gateway will {action} within ~5 seconds (if octos serve is running).");
+    Ok(())
 }
 
 /// Load sub-account `id`; a top-level profile is refused with
@@ -444,7 +423,7 @@ fn delete_sub_account(store: &ProfileStore, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn channel_type(ch: &ChannelCredentials) -> &'static str {
+pub(crate) fn channel_type(ch: &ChannelCredentials) -> &'static str {
     match ch {
         ChannelCredentials::Telegram { .. } => "telegram",
         ChannelCredentials::Discord { .. } => "discord",

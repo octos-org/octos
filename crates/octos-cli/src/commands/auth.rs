@@ -291,21 +291,12 @@ fn profile_references_key(profile: &crate::profiles::UserProfile, name: &str) ->
     if profile.config.env_vars.contains_key(name) {
         return true;
     }
-    let llm = profile.config.llm.as_ref();
-    let primary_route_env = llm
-        .and_then(|l| l.primary.as_ref())
-        .and_then(|sel| sel.route.as_ref())
-        .and_then(|r| r.api_key_env.as_deref());
-    if primary_route_env == Some(name) {
-        return true;
-    }
-    if llm
-        .map(|l| {
-            l.fallbacks
-                .iter()
-                .any(|sel| sel.route.as_ref().and_then(|r| r.api_key_env.as_deref()) == Some(name))
-        })
-        .unwrap_or(false)
+    if let Some(llm) = profile.config.llm.as_ref()
+        && llm
+            .primary
+            .iter()
+            .chain(&llm.fallbacks)
+            .any(|sel| sel.route.as_ref().and_then(|r| r.api_key_env.as_deref()) == Some(name))
     {
         return true;
     }
@@ -731,6 +722,12 @@ fn issue_work_secret(
     Ok(())
 }
 
+fn open_work_secret_store(data_dir: Option<PathBuf>) -> Result<WorkSecretGrantStore> {
+    Ok(WorkSecretGrantStore::new(&super::resolve_data_dir(
+        data_dir,
+    )?))
+}
+
 fn create_work_secret(
     session: &str,
     ttl: &str,
@@ -738,20 +735,18 @@ fn create_work_secret(
     profile: Option<String>,
     data_dir: Option<PathBuf>,
 ) -> Result<(WorkSecret, WorkSecretGrantRecord)> {
-    let data_dir = super::resolve_data_dir(data_dir)?;
+    let store = open_work_secret_store(data_dir)?;
     let ttl = parse_ttl(ttl)?;
     let token = generate_ingress_token()?;
-    let store = WorkSecretGrantStore::new(&data_dir);
     let grant = store.issue(session, &token, api_base_url, ttl, profile)?;
     Ok((WorkSecret::new(api_base_url, token), grant))
 }
 
 fn revoke_work_secret(token_or_secret: &str, data_dir: Option<PathBuf>) -> Result<()> {
-    let data_dir = super::resolve_data_dir(data_dir)?;
+    let store = open_work_secret_store(data_dir)?;
     let token = WorkSecret::decode(token_or_secret)
         .map(|secret| secret.session_ingress_token)
         .unwrap_or_else(|_| token_or_secret.to_string());
-    let store = WorkSecretGrantStore::new(&data_dir);
     if store.revoke_token(&token)? {
         println!("{} Revoked work secret", "OK".green().bold());
     } else {
@@ -761,8 +756,7 @@ fn revoke_work_secret(token_or_secret: &str, data_dir: Option<PathBuf>) -> Resul
 }
 
 fn list_work_secrets(data_dir: Option<PathBuf>) -> Result<()> {
-    let data_dir = super::resolve_data_dir(data_dir)?;
-    let store = WorkSecretGrantStore::new(&data_dir);
+    let store = open_work_secret_store(data_dir)?;
     let grants = store.list()?;
     if grants.is_empty() {
         println!("No work secret grants in {}.", store.path().display());
@@ -824,18 +818,14 @@ fn format_work_secret_grant(
 /// via a hand-edited grant file) render verbatim with an `s` suffix.
 fn format_ttl(ttl: chrono::Duration) -> String {
     let seconds = ttl.num_seconds();
-    if seconds <= 0 {
-        return format!("{seconds}s");
+    if seconds > 0 {
+        for (unit, suffix) in [(86_400, 'd'), (3_600, 'h'), (60, 'm')] {
+            if seconds % unit == 0 {
+                return format!("{}{suffix}", seconds / unit);
+            }
+        }
     }
-    if seconds % 86_400 == 0 {
-        format!("{}d", seconds / 86_400)
-    } else if seconds % 3_600 == 0 {
-        format!("{}h", seconds / 3_600)
-    } else if seconds % 60 == 0 {
-        format!("{}m", seconds / 60)
-    } else {
-        format!("{seconds}s")
-    }
+    format!("{seconds}s")
 }
 
 fn generate_ingress_token() -> Result<String> {

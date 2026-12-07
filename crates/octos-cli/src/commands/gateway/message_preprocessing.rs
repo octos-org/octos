@@ -218,7 +218,10 @@ async fn classify_pdf_text(path: &Path) -> PdfTextStatus {
 }
 
 fn has_meaningful_pdf_text(text: &str) -> bool {
-    text.chars().filter(|ch| ch.is_alphanumeric()).count() >= MIN_MEANINGFUL_PDF_ALNUM_CHARS
+    text.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .nth(MIN_MEANINGFUL_PDF_ALNUM_CHARS - 1)
+        .is_some()
 }
 
 fn has_pdf_magic(path: &Path) -> bool {
@@ -429,24 +432,21 @@ pub fn resolve_reply_target(
     default_cron_chat_id: &str,
 ) -> (String, String) {
     if inbound.channel == "system" {
-        let ch = inbound
-            .metadata
-            .get("deliver_to_channel")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+        let meta_str = |key: &str| {
+            inbound
+                .metadata
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        };
+        let ch = meta_str("deliver_to_channel")
             .unwrap_or(default_cron_channel)
             .to_string();
-        let cid = inbound
-            .metadata
-            .get("deliver_to_chat_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if !default_cron_chat_id.is_empty() {
-                    default_cron_chat_id
-                } else {
-                    &inbound.chat_id
-                }
+        let cid = meta_str("deliver_to_chat_id")
+            .unwrap_or(if default_cron_chat_id.is_empty() {
+                &inbound.chat_id
+            } else {
+                default_cron_chat_id
             })
             .to_string();
         (ch, cid)
