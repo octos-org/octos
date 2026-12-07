@@ -925,6 +925,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handlers::serve_signed_preview),
         )
         .route(
+            "/api/team/preview/{token}",
+            get(super::team_scope::serve_preview),
+        )
+        .route(
+            "/api/team/download/{token}",
+            get(super::team_scope::serve_download),
+        )
+        .route(
             "/v1/session_ingress/ws/{session_id}",
             get(session_ingress::ws_handler),
         )
