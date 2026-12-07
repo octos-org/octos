@@ -320,8 +320,7 @@ pub use rpc_turn::{
 
 pub(crate) use connection::{
     ActiveTurn, ConnectionMetrics, ConnectionUiFeatures, FrameSink, SendError,
-    SessionContextStatusStore, SessionWorkspaceStore,
-    WsConnection,
+    SessionContextStatusStore, SessionWorkspaceStore, WsConnection,
 };
 pub(crate) use constants::{MAX_ACTIVE_SKILL_ACTION_BATCHES, SharedActiveTurns};
 pub(crate) use context_compaction::{
