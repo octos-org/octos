@@ -6,23 +6,6 @@ use color_eyre::eyre::Result;
 #[cfg_attr(not(feature = "api"), allow(unused_imports))]
 use octos_cli::commands::{self, Args, Executable};
 
-/// Interactive = at least one of stdout/stderr is a TTY. When running as a
-/// launchd daemon both are redirected to /dev/null, so this returns false and
-/// log init drops the console layer in favour of the rolling file logger —
-/// giving the service "one primary logging path" instead of duplicated sinks.
-fn is_interactive_terminal() -> bool {
-    use std::io::IsTerminal as _;
-
-    std::io::stdout().is_terminal() || std::io::stderr().is_terminal()
-}
-
-/// Enable the console tracing layer only when the invocation is interactive
-/// (dev/debug) OR when no rolling-file sink is configured (fallback so logs
-/// don't vanish entirely).
-fn should_enable_console_logs(has_rolling_file_logs: bool, interactive: bool) -> bool {
-    !has_rolling_file_logs || interactive
-}
-
 /// Write a panic report to any `io::Write` without panicking on BrokenPipe.
 ///
 /// Extracted as a standalone function so unit tests can inject writers that
@@ -89,9 +72,7 @@ fn main() -> Result<()> {
     let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     // Protected children must enter confinement before config, credentials,
     // tracing workers or a Tokio runtime can acquire ambient authority.
-    if matches!(&args.command, commands::Command::Acp(command) if command.host_managed)
-        || matches!(&args.command, commands::Command::HostPatch(_))
-    {
+    if matches!(&args.command, commands::Command::HostPatch(_)) {
         return args.command.execute();
     }
     octos_cli::config_layer::apply(&mut args, &matches)?;
@@ -138,19 +119,7 @@ fn init_tracing(
 
     // Check if JSON format is requested via environment
     let json_logs = std::env::var("OCTOS_LOG_JSON").is_ok();
-    let has_rolling_file_logs = log_dir.is_some();
-    let console_enabled =
-        should_enable_console_logs(has_rolling_file_logs, is_interactive_terminal());
-
-    // Console layer routing: when the operator has a rolling-file sink AND is
-    // not running interactively (is_terminal() == false), suppress stderr to
-    // avoid the launchd StandardErrorPath double-capturing what the rolling
-    // appender is already persisting. When interactive, keep stderr alive so
-    // `octos chat`/debugging still prints.
-    let enable_console = console_enabled && (log_dir.is_none() || std::io::stderr().is_terminal());
-    let _unused_has_rolling = has_rolling_file_logs; // retained for future use
-
-    if let Some(dir) = log_dir {
+    let (writer, guard) = if let Some(dir) = log_dir {
         // Rolling daily log file, keep last 7 days
         let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
@@ -161,71 +130,46 @@ fn init_tracing(
             .map_err(|e| eyre::eyre!("failed to create log file appender: {e}"))?;
 
         let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-        let writer = if enable_console {
+        // A daemon's stderr can point at the same log. Mirror to stderr only for a terminal.
+        let writer = if std::io::stderr().is_terminal() {
             BoxMakeWriter::new(std::io::stderr.and(non_blocking))
         } else {
             BoxMakeWriter::new(non_blocking)
         };
 
-        if json_logs {
-            tracing_subscriber::registry()
-                .with(
-                    fmt::layer()
-                        .json()
-                        .with_target(true)
-                        .with_span_list(true)
-                        .with_current_span(true)
-                        .with_writer(writer),
-                )
-                .with(filter)
-                .init();
-        } else {
-            tracing_subscriber::registry()
-                .with(
-                    fmt::layer()
-                        .with_ansi(false)
-                        .with_target(false)
-                        .compact()
-                        .with_writer(writer),
-                )
-                .with(filter)
-                .init();
-        }
-
-        Ok(Some(guard))
+        (writer, Some(guard))
+    } else if reserve_stdout {
+        (BoxMakeWriter::new(std::io::stderr), None)
     } else {
-        // `octos acp` reserves stdout for the JSON-RPC protocol → its logs go to
-        // stderr. Every other no-log-dir command keeps the historical stdout.
-        let writer: BoxMakeWriter = if reserve_stdout {
-            BoxMakeWriter::new(std::io::stderr)
-        } else {
-            BoxMakeWriter::new(std::io::stdout)
-        };
-        if json_logs {
-            tracing_subscriber::registry()
-                .with(
-                    fmt::layer()
-                        .json()
-                        .with_target(true)
-                        .with_span_list(true)
-                        .with_current_span(true)
-                        .with_writer(writer),
-                )
-                .with(filter)
-                .init();
-        } else {
-            tracing_subscriber::registry()
-                .with(
-                    fmt::layer()
-                        .with_target(false)
-                        .with_thread_ids(false)
-                        .compact()
-                        .with_writer(writer),
-                )
-                .with(filter)
-                .init();
-        }
+        (BoxMakeWriter::new(std::io::stdout), None)
+    };
 
-        Ok(None)
+    if json_logs {
+        tracing_subscriber::registry()
+            .with(
+                fmt::layer()
+                    .json()
+                    .with_target(true)
+                    .with_span_list(true)
+                    .with_current_span(true)
+                    .with_writer(writer),
+            )
+            .with(filter)
+            .init();
+    } else {
+        let layer = fmt::layer()
+            .with_target(false)
+            .compact()
+            .with_writer(writer);
+        let layer = if guard.is_some() {
+            layer.with_ansi(false)
+        } else {
+            layer
+        };
+        tracing_subscriber::registry()
+            .with(layer)
+            .with(filter)
+            .init();
     }
+    Ok(guard)
 }

@@ -7,48 +7,23 @@
 //! - Context and result types
 
 pub mod abort;
-pub mod agent_repo_git;
-pub mod app_ui;
-pub mod app_ui_codec;
-pub mod autonomy_rpc;
 pub mod bounded_read;
-pub mod env_hygiene;
-mod error;
-pub mod file_handle;
 pub mod gateway;
-pub mod git_worktree;
 pub mod media;
 mod message;
+pub mod resource_rules;
 pub mod resume;
 pub mod secret_redaction;
-pub mod session_scope;
+pub mod spend;
 mod task;
-#[cfg(feature = "test-tracing")]
-pub mod test_tracing;
+pub mod task_inputs;
 mod types;
-pub mod ui_protocol;
 mod utils;
 
 pub use abort::{abort_response, is_abort_trigger};
-pub use env_hygiene::{
-    BLOCKED_ENV_VARS, is_registered_secret_env_name, is_secret_env_name, register_secret_env_names,
-    sanitize_git_command_env, sanitize_git_config_group_env,
-};
-pub use error::{Error, ErrorKind, Result};
 pub use gateway::{InboundMessage, METADATA_SENDER_USER_ID, MessageOrigin, OutboundMessage};
-pub use git_worktree::{
-    PreparedWorktree, branch_advanced_past, clear_worktree_admin_entry, deliverable_commit_command,
-    git_ref_exists, is_git_repo, prepare_fleet_worktree, probe_git_repo,
-    remove_checkout_keep_branch, worktree_populate_command,
-};
 pub use message::AgentMessage;
 pub use resume::{ReplacementStateRef, SanitizeError, SanitizeOutcome, SessionSanitizeReport};
-pub use session_scope::{
-    DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES, HiddenFolders, MULTI_TENANT_USERS_DIR_NAME,
-    MULTI_TENANT_WORKSPACE_DIR_NAME, PathClassification, ReadOnlyView,
-    SESSION_SCOPE_SCHEMA_VERSION, ScopeMode, SessionScope, SessionScopeError, canonical_root_lossy,
-    canonicalize_lossy, canonicalize_skill_read_zones, is_safe_session_id,
-};
 pub use task::{
     DecisionRecord, FileRecord, SESSION_SUMMARY_SCHEMA_VERSION, STALE_DECISION_PREFIX,
     SessionSummary, TASK_RESULT_SCHEMA_VERSION, Task, TaskContext, TaskKind, TaskResult,
@@ -59,9 +34,48 @@ pub use types::{
     MESSAGE_PARTICIPANT_MAX_BYTES, Message, MessageRole, SessionKey, TaskId, ThreadId, ToolCall,
     TurnId, is_reserved_channel_name,
 };
-pub use ui_protocol::{EventEnvelope, TurnContext};
 pub use utils::{
     SAFE_FILENAME_MAX_BYTES, TruncatedBy, TruncationReport, constant_time_eq, safe_filename,
     tool_output_limit, truncate_head_tail, truncate_head_tail_report, truncate_utf8,
     truncated_utf8,
 };
+
+#[cfg(test)]
+mod purity_tests {
+    /// Guardrail (T-16): `octos-core` owns pure data primitives only — zero
+    /// subprocess spawns (`std::process::Command`) and zero filesystem I/O
+    /// calls (`std::fs::*` outside the passive `&std::fs::Metadata` type in
+    /// `gateway.rs` and `#[cfg(test)]` blocks).
+    #[test]
+    fn octos_core_sources_contain_no_os_io_or_process_spawns() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let entries = std::fs::read_dir(&src_dir).expect("read octos-core/src");
+        let mut violations = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path).expect("read source file");
+            // Stop scanning at the inline unit-test section of each file.
+            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+            for (idx, line) in prod.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if trimmed.contains("std::process::Command") {
+                    violations.push(format!("{}:{}: {trimmed}", path.display(), idx + 1));
+                }
+                if trimmed.contains("std::fs::") && !trimmed.contains("std::fs::Metadata") {
+                    violations.push(format!("{}:{}: {trimmed}", path.display(), idx + 1));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "octos-core must not perform OS filesystem or subprocess I/O:\n{}",
+            violations.join("\n")
+        );
+    }
+}

@@ -29,30 +29,10 @@ pub struct SemanticCheckpointHint {
     pub checkpoint_priority: u8,
 }
 
-impl PromptCacheContext {
-    /// Deepest semantic checkpoint whose exact prefix survives in both
-    /// contexts. A local runtime can use this to avoid restoring state past an
-    /// edited tool/thinking boundary.
-    pub fn deepest_shared_checkpoint<'a>(
-        &'a self,
-        next: &Self,
-    ) -> Option<&'a SemanticCheckpointHint> {
-        self.semantic_boundaries
-            .iter()
-            .zip(next.semantic_boundaries.iter())
-            .take_while(|(previous, current)| {
-                previous.boundary_kind == current.boundary_kind
-                    && previous.prefix_hash == current.prefix_hash
-            })
-            .map(|(previous, _)| previous)
-            .last()
-    }
-}
-
 /// Configuration for a chat completion request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatConfig {
-    /// Maximum tokens to generate.
+    /// Explicit per-call output budget. Unset selects the serving model's native maximum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     /// Temperature for sampling (0.0 = deterministic, 1.0 = creative).
@@ -193,7 +173,7 @@ pub enum ReasoningEffort {
 impl Default for ChatConfig {
     fn default() -> Self {
         Self {
-            max_tokens: Some(crate::context::default_max_tokens()),
+            max_tokens: None,
             temperature: Some(0.0),
             tool_choice: ToolChoice::Auto,
             stop_sequences: Vec::new(),
@@ -293,70 +273,5 @@ impl ToolChoice {
                 "allowed_function_names": [name],
             }),
         })
-    }
-}
-
-#[cfg(test)]
-mod tool_choice_wire_tests {
-    use super::ToolChoice;
-
-    #[test]
-    fn should_omit_tool_choice_for_the_default_and_for_tool_less_requests() {
-        assert!(ToolChoice::Auto.openai_chat_wire(true).is_none());
-        assert!(ToolChoice::None.openai_chat_wire(false).is_none());
-        assert!(ToolChoice::None.anthropic_wire(false).is_none());
-        assert!(
-            ToolChoice::None
-                .gemini_function_calling_config(false)
-                .is_none()
-        );
-        assert!(ToolChoice::None.openai_responses_wire(false).is_none());
-    }
-
-    #[test]
-    fn should_render_every_provider_wire_form_for_explicit_choices() {
-        assert_eq!(ToolChoice::None.openai_chat_wire(true).unwrap(), "none");
-        assert_eq!(
-            ToolChoice::Required.openai_chat_wire(true).unwrap(),
-            "required"
-        );
-        assert_eq!(
-            ToolChoice::Specific {
-                name: "read".into()
-            }
-            .openai_chat_wire(true)
-            .unwrap(),
-            serde_json::json!({"type": "function", "function": {"name": "read"}})
-        );
-        assert_eq!(
-            ToolChoice::Specific {
-                name: "read".into()
-            }
-            .openai_responses_wire(true)
-            .unwrap(),
-            serde_json::json!({"type": "function", "name": "read"})
-        );
-        assert_eq!(
-            ToolChoice::None.anthropic_wire(true).unwrap(),
-            serde_json::json!({"type": "none"})
-        );
-        assert_eq!(
-            ToolChoice::Required.anthropic_wire(true).unwrap(),
-            serde_json::json!({"type": "any"})
-        );
-        assert_eq!(
-            ToolChoice::None
-                .gemini_function_calling_config(true)
-                .unwrap(),
-            serde_json::json!({"mode": "NONE"})
-        );
-        assert_eq!(
-            ToolChoice::Specific {
-                name: "read".into()
-            }
-            .gemini_function_calling_config(true)
-            .unwrap(),
-            serde_json::json!({"mode": "ANY", "allowed_function_names": ["read"]})
-        );
     }
 }

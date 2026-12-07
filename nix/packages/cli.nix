@@ -1,7 +1,6 @@
 {
   lib,
   stdenv,
-  callPackage,
   rustPlatform,
   pkg-config,
   openssl,
@@ -12,9 +11,7 @@ let
   inherit (lib)
     cleanSource
     concatStringsSep
-    elem
     lessThan
-    optionalString
     optionals
     sort
     unique
@@ -25,15 +22,11 @@ let
   workspaceToml = builtins.fromTOML (builtins.readFile (src + "/Cargo.toml"));
 
   supportedChannels = [
-    "dingtalk"
     "discord"
     "email"
     "feishu"
-    "slack"
     "telegram"
-    "twilio"
     "wecom"
-    "whatsapp"
   ];
   supportedFeatures = supportedChannels ++ [ "api" ];
 
@@ -41,7 +34,6 @@ let
   cargoFeatures = unique (sort lessThan features);
 
   cargoFeaturesString = concatStringsSep "," cargoFeatures;
-  dashboardPkg = callPackage ./admin-dashboard.nix { };
   rustTarget = stdenv.hostPlatform.rust.rustcTarget;
 in
 
@@ -65,11 +57,6 @@ rustPlatform.buildRustPackage {
     "--features"
     cargoFeaturesString
   ];
-
-  preBuild = optionalString (elem "api" cargoFeatures) ''
-    mkdir -p crates/octos-cli/static/admin
-    cp -r ${dashboardPkg}/admin/* crates/octos-cli/static/admin/
-  '';
 
   installPhase = ''
     runHook preInstall

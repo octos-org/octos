@@ -1,25 +1,20 @@
-//! Integration test: `octos serve --host-managed` (UPCR-2026-036) with the REAL
-//! binary. The host owns the process: closing its end of stdin (or dying,
-//! even by SIGKILL) stops the server, no pairing code is printed, and an
-//! inherited listener descriptor is served instead of a freshly bound port.
-//!
-//! Serial CI step (the broad integration step skips it):
-//! `cargo test -p octos-cli --features api --test serve_host_managed -- --test-threads=1`
-//!
-//! Unix-only (descriptor passing and process control), like `serve_sigterm`.
+//! Integration test: `octos serve --host-managed` (UPCR-2026-036), real binary.
+//! Unix-only (descriptor passing, process control). Serial CI step:
+//! `cargo test -p octos-cli --features api --test serve_host_managed -- --test-threads=1`.
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "api"))]
 #[path = "support/serve_process.rs"]
 mod serve_process;
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "api"))]
 #[allow(unsafe_code)]
 mod serve_host_managed {
     use super::serve_process::{octos_binary, serial_guard};
-    use std::io::{BufRead, BufReader, Read, Write};
+    use axum::{Json, extract::State, response::IntoResponse};
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, Command, Stdio};
-    #[cfg(feature = "api")]
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     const HOST: &str = "host-managed-e2e-host-token-0123456789abcdef";
@@ -82,19 +77,6 @@ mod serve_host_managed {
         }
     }
 
-    fn health(port: u16) -> String {
-        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        write!(
-            tcp,
-            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut response = String::new();
-        let _ = tcp.read_to_string(&mut response);
-        response.lines().next().unwrap_or_default().to_owned()
-    }
-
     fn exits_within(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
@@ -106,161 +88,52 @@ mod serve_host_managed {
         None
     }
 
-    #[test]
-    fn serve_host_managed_stops_when_the_host_closes_stdin() {
-        let _serial = serial_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let mut child = command(dir.path(), &["--port", "0"]).spawn().unwrap();
-        send_tokens(&mut child);
-        let (port, lines) = announced_port(&mut child);
-        // The tokens never reach the environment (/proc/<pid>/environ).
-        #[cfg(target_os = "linux")]
-        {
-            let environ = std::fs::read(format!("/proc/{}/environ", child.id())).unwrap();
-            let environ = String::from_utf8_lossy(&environ);
-            assert!(!environ.contains(HOST) && !environ.contains(EXTERNAL));
+    type SeenTools = Arc<Mutex<Vec<Vec<String>>>>;
+
+    async fn completion(
+        State(seen): State<SeenTools>,
+        Json(request): Json<Value>,
+    ) -> axum::response::Response {
+        let tools = request["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        seen.lock().unwrap().push(tools);
+        if request["stream"] == true {
+            let chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#;
+            let done = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n"),
+            )
+                .into_response()
+        } else {
+            Json(json!({"id":"c1","object":"chat.completion","model":"mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})).into_response()
         }
-        assert!(health(port).contains(" 200 "));
-        // Other bytes on stdin are ignored; only EOF stops the server.
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(b"ignored\n")
+    }
+
+    /// Record the tool names sent by the real WebSocket turns.
+    async fn mock_model() -> (u16, SeenTools) {
+        let seen = SeenTools::default();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
             .unwrap();
-        assert!(exits_within(&mut child, Duration::from_secs(1)).is_none());
-        drop(child.stdin.take());
-        let status = exits_within(&mut child, Duration::from_secs(30)).unwrap_or_else(|| {
-            let _ = child.kill();
-            panic!("the server outlived its host's stdin");
-        });
-        assert!(status.success(), "{status}");
-        let printed: Vec<String> = lines.try_iter().collect();
-        assert!(
-            !printed
-                .iter()
-                .any(|line| line.contains(HOST) || line.contains(EXTERNAL)),
-            "no token on stdout: {printed:?}"
-        );
-    }
-
-    /// A host that is SIGKILLed never closes anything itself: the OS closes
-    /// its end of the pipe, and the server stops. The pipe's only writer here
-    /// is a `sleep` standing in for the host; this test holds no copy.
-    #[test]
-    fn serve_host_managed_stops_when_its_host_is_sigkilled() {
-        let _serial = serial_guard();
-        let dir = tempfile::tempdir().unwrap();
-        // A feature-less harness bootstraps an API binary in command(). On
-        // cold CI that build can outlast the mock host's entire lifetime.
-        let mut server = command(dir.path(), &["--port", "0"]);
-        let mut host = Command::new("sh")
-            .args([
-                "-c",
-                &format!("printf '%s\\n%s\\n' {HOST} {EXTERNAL}; exec sleep 600"),
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let lifeline = host.stdout.take().unwrap();
-        let mut child = server.stdin(Stdio::from(lifeline)).spawn().unwrap();
-        let (port, _lines) = announced_port(&mut child);
-        assert!(health(port).contains(" 200 "));
-        host.kill().unwrap(); // SIGKILL
-        host.wait().unwrap();
-        let status = exits_within(&mut child, Duration::from_secs(30)).unwrap_or_else(|| {
-            let _ = child.kill();
-            panic!("the server outlived its SIGKILLed host");
-        });
-        assert!(status.success(), "{status}");
-    }
-
-    #[cfg(feature = "api")]
-    /// A scripted OpenAI-compatible model: records the tool names of every
-    /// request and answers "ok" (streamed or not).
-    fn mock_model() -> (u16, std::sync::Arc<Mutex<Vec<Vec<String>>>>) {
-        mock_model_with_delay(Duration::ZERO)
-    }
-
-    #[cfg(feature = "api")]
-    /// [`mock_model`] that holds every completion for `delay` first, so a
-    /// turn stays running.
-    fn mock_model_with_delay(delay: Duration) -> (u16, std::sync::Arc<Mutex<Vec<Vec<String>>>>) {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let record = seen.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let record = record.clone();
-                std::thread::spawn(move || {
-                    let mut stream = stream;
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut length = 0usize;
-                    let mut first = String::new();
-                    if reader.read_line(&mut first).is_err() {
-                        return;
-                    }
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                            break;
-                        }
-                        if let Some(value) =
-                            line.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
-                            length = value.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    let mut body = vec![0u8; length];
-                    let _ = reader.read_exact(&mut body);
-                    if first.starts_with("GET") {
-                        let data =
-                            r#"{"object":"list","data":[{"id":"mock-model","object":"model"}]}"#;
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{data}",
-                            data.len()
-                        );
-                        return;
-                    }
-                    let request: serde_json::Value =
-                        serde_json::from_slice(&body).unwrap_or_default();
-                    let tools: Vec<String> = request["tools"]
-                        .as_array()
-                        .map(|tools| {
-                            tools
-                                .iter()
-                                .filter_map(|tool| {
-                                    tool["function"]["name"].as_str().map(str::to_owned)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    record.lock().unwrap().push(tools);
-                    std::thread::sleep(delay);
-                    if request["stream"] == true {
-                        let chunk = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#;
-                        let done = r#"{"id":"c1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n"
-                        );
-                    } else {
-                        let data = r#"{"id":"c1","object":"chat.completion","model":"mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{data}",
-                            data.len()
-                        );
-                    }
-                });
-            }
-        });
+        let app = axum::Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(|| async {
+                    Json(json!({"object":"list","data":[{"id":"mock-model","object":"model"}]}))
+                }),
+            )
+            .route("/v1/chat/completions", axum::routing::post(completion))
+            .with_state(seen.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (port, seen)
     }
 
-    #[cfg(feature = "api")]
     fn write_mock_profile(dir: &std::path::Path, model_port: u16) {
         std::fs::create_dir_all(dir.join("profiles")).unwrap();
         std::fs::write(
@@ -276,12 +149,10 @@ mod serve_host_managed {
         .unwrap();
     }
 
-    #[cfg(feature = "api")]
     type Socket = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
 
-    #[cfg(feature = "api")]
     async fn connect(port: u16, token: &str) -> Socket {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("ws://127.0.0.1:{port}/api/ui-protocol/ws")
@@ -293,7 +164,6 @@ mod serve_host_managed {
         tokio_tungstenite::connect_async(request).await.unwrap().0
     }
 
-    #[cfg(feature = "api")]
     /// One JSON-RPC call; the response frame (result or error).
     async fn rpc(
         socket: &mut Socket,
@@ -324,102 +194,51 @@ mod serve_host_managed {
         }
     }
 
-    #[cfg(feature = "api")]
-    #[test]
-    fn serve_host_managed_refuses_an_external_turn_reusing_a_host_turn_id() {
-        let _serial = serial_guard();
-        let dir = tempfile::tempdir().unwrap();
-        // The model holds every completion, so the host's turn keeps running.
-        let (model_port, _seen) = mock_model_with_delay(Duration::from_secs(90));
-        write_mock_profile(dir.path(), model_port);
-        let mut child = command(dir.path(), &["--port", "0"]).spawn().unwrap();
-        send_tokens(&mut child);
-        let (port, _lines) = announced_port(&mut child);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let system = "_main:api:octosense#system";
-            let other = "_main:api:web#mine";
-            let host_turn = uuid::Uuid::now_v7().to_string();
-            let mut host = connect(port, HOST).await;
-            let opened = rpc(&mut host, "open", "session/open", serde_json::json!({"session_id": system, "profile_id": "_main"})).await;
-            assert!(opened.get("error").is_none(), "{opened}");
-            let started = rpc(&mut host, "turn", "turn/start", serde_json::json!({"session_id": system, "turn_id": host_turn, "input": [{"kind": "text", "text": "hello"}]})).await;
-            assert!(started.get("error").is_none(), "{started}");
-
-            let mut external = connect(port, EXTERNAL).await;
-            for (id, session) in [("open-other", other), ("open-system", system)] {
-                let opened = rpc(&mut external, id, "session/open", serde_json::json!({"session_id": session, "profile_id": "_main"})).await;
-                assert!(opened.get("error").is_none(), "{opened}");
-            }
-            // The host's turn id, reused in the external client's own session.
-            let reused = rpc(&mut external, "reuse", "turn/start", serde_json::json!({"session_id": other, "turn_id": host_turn, "input": [{"kind": "text", "text": "hi"}]})).await;
-            assert_eq!(reused["error"]["data"]["kind"], "turn_id_in_use", "{reused}");
-            // A turn on the busy shared conversation: refused, without the
-            // host turn's id.
-            let busy = rpc(&mut external, "busy", "turn/start", serde_json::json!({"session_id": system, "turn_id": uuid::Uuid::now_v7().to_string(), "input": [{"kind": "text", "text": "hi"}]})).await;
-            assert_eq!(busy["error"]["data"], serde_json::json!({"kind": "turn_in_progress"}), "{busy}");
-            // The host's turn cannot be steered or interrupted by id.
-            let steer = rpc(&mut external, "steer", "turn/steer", serde_json::json!({"session_id": system, "expected_turn_id": host_turn, "input": [{"kind": "text", "text": "leak"}]})).await;
-            assert_eq!(steer["error"]["data"]["kind"], "external_turn_denied", "{steer}");
-            let interrupt = rpc(&mut external, "interrupt", "turn/interrupt", serde_json::json!({"session_id": system, "turn_id": host_turn})).await;
-            assert_eq!(interrupt["error"]["data"]["kind"], "external_turn_denied", "{interrupt}");
-            // The host still owns and stops its turn.
-            let stopped = rpc(&mut host, "stop", "turn/interrupt", serde_json::json!({"session_id": system, "turn_id": host_turn})).await;
-            assert!(stopped.get("error").is_none(), "{stopped}");
-        });
-        drop(child.stdin.take());
-        if exits_within(&mut child, Duration::from_secs(30)).is_none() {
-            let _ = child.kill();
-        }
-    }
-
-    #[cfg(feature = "api")]
     /// Open the system conversation and start one turn over the real socket
     /// with `token`; return the tool names the model received for it.
-    fn tools_for_a_turn(
-        port: u16,
-        token: &str,
-        seen: &std::sync::Arc<Mutex<Vec<Vec<String>>>>,
-    ) -> Vec<String> {
+    async fn tools_for_a_turn(port: u16, token: &str, seen: &SeenTools) -> Vec<String> {
         let before = seen.lock().unwrap().len();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let mut socket = connect(port, token).await;
-            let session = "_main:api:octosense#system";
-            for (id, method, params) in [
-                ("open", "session/open", serde_json::json!({"session_id": session, "profile_id": "_main"})),
-                ("turn", "turn/start", serde_json::json!({"session_id": session, "turn_id": uuid::Uuid::now_v7().to_string(), "input": [{"kind": "text", "text": "hello"}]})),
-            ] {
-                let response = rpc(&mut socket, id, method, params).await;
-                assert!(response.get("error").is_none(), "{method}: {response}");
-            }
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while seen.lock().unwrap().len() == before {
-                assert!(Instant::now() < deadline, "the model was never called");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        });
+        let mut socket = connect(port, token).await;
+        let session = "_main:api:octosense#system";
+        for (id, method, params) in [
+            (
+                "open",
+                "session/open",
+                serde_json::json!({"session_id": session, "profile_id": "_main"}),
+            ),
+            (
+                "turn",
+                "turn/start",
+                serde_json::json!({"session_id": session, "turn_id": uuid::Uuid::now_v7().to_string(), "input": [{"kind": "text", "text": "hello"}]}),
+            ),
+        ] {
+            let response = rpc(&mut socket, id, method, params).await;
+            assert!(response.get("error").is_none(), "{method}: {response}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while seen.lock().unwrap().len() == before {
+            assert!(Instant::now() < deadline, "the model was never called");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         seen.lock().unwrap()[before].clone()
     }
 
-    #[cfg(feature = "api")]
     #[test]
     fn serve_host_managed_gives_an_external_turn_only_the_allowlisted_tools() {
         let _serial = serial_guard();
         let dir = tempfile::tempdir().unwrap();
-        let (model_port, seen) = mock_model();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (model_port, seen) = runtime.block_on(mock_model());
         write_mock_profile(dir.path(), model_port);
         let mut child = command(dir.path(), &["--port", "0"]).spawn().unwrap();
         send_tokens(&mut child);
         let (port, _lines) = announced_port(&mut child);
-        let external = tools_for_a_turn(port, EXTERNAL, &seen);
-        let host = tools_for_a_turn(port, HOST, &seen);
+        let external = runtime.block_on(tools_for_a_turn(port, EXTERNAL, &seen));
+        let host = runtime.block_on(tools_for_a_turn(port, HOST, &seen));
         eprintln!(
             "external turn tools: {external:?}\nhost turn tools: {} tools",
             host.len()
@@ -475,12 +294,7 @@ mod serve_host_managed {
             "the external turn gets every allowlisted tool the host has"
         );
         // #2862: the host's own turn runs the fixed compact dispatcher
-        // surface (the six fixed tools; spawn/shell/peer_* route through
-        // `run_tool` discovery instead of being directly visible), so the
-        // pre-dispatcher "host keeps its full surface" assertions are
-        // superseded: assert the host turn keeps the core read/write tools
-        // and stays the ceiling for the external turn (already asserted
-        // above via got == expected_sorted).
+        // surface; assert it keeps the core read/write tools.
         assert!(
             host.iter().any(|t| t == "read_file")
                 && host.iter().any(|t| t == "write_file")

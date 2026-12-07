@@ -40,10 +40,16 @@ pub trait LlmMiddleware: Send + Sync {
     fn on_error(&self, _error: &eyre::Report) {}
 }
 
+type StartUnmetered = Box<dyn FnOnce() -> Result<std::fs::File> + Send>;
+type SpendPolicy =
+    dyn Fn(Option<(String, String)>, bool) -> Result<Option<StartUnmetered>> + Send + Sync;
+
 /// An LLM provider wrapped with a middleware stack.
 pub struct MiddlewareStack {
     inner: Arc<dyn LlmProvider>,
     layers: Vec<Arc<dyn LlmMiddleware>>,
+    requires_billing: bool,
+    spend_policy: Option<Arc<SpendPolicy>>,
 }
 
 impl MiddlewareStack {
@@ -52,18 +58,59 @@ impl MiddlewareStack {
         Self {
             inner: provider,
             layers: Vec::new(),
+            requires_billing: false,
+            spend_policy: None,
         }
+    }
+
+    /// Require a priced physical send even if another runtime uses this provider.
+    pub fn require_turn_billing(mut self) -> Self {
+        self.requires_billing = true;
+        self
+    }
+
+    pub fn with_profile_billing(
+        mut self,
+        policy: impl Fn(Option<(String, String)>, bool) -> Result<Option<StartUnmetered>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.spend_policy = Some(Arc::new(policy));
+        self
+    }
+
+    async fn check_billing(
+        &self,
+        messages: &[Message],
+        dispatch: bool,
+    ) -> Result<Option<std::fs::File>> {
+        if let Some(policy) = self.spend_policy.clone() {
+            let origin = crate::openai::billing_origin();
+            let text_only = messages.iter().all(|message| message.media.is_empty());
+            if let Some(start) =
+                tokio::task::spawn_blocking(move || policy(origin, text_only)).await??
+            {
+                return dispatch.then(start).transpose();
+            }
+        }
+        if self.requires_billing || self.spend_policy.is_some() {
+            eyre::ensure!(
+                crate::openai::has_turn_billing(),
+                "Spend limit active: this model call has no attributed turn"
+            );
+            eyre::ensure!(
+                self.inner.api_style() == Some(crate::provider::ApiStyle::OpenAiChatCompletions),
+                "Spend limit active: this adapter cannot reserve priced requests; configure an OpenAI-compatible route with input and output prices"
+            );
+        }
+        Ok(None)
     }
 
     /// Add a middleware layer. Layers execute in insertion order.
     pub fn with(mut self, layer: Arc<dyn LlmMiddleware>) -> Self {
         self.layers.push(layer);
         self
-    }
-
-    /// Number of middleware layers.
-    pub fn layer_count(&self) -> usize {
-        self.layers.len()
     }
 }
 
@@ -75,15 +122,23 @@ impl LlmProvider for MiddlewareStack {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        // Run before hooks — any can short-circuit
-        for layer in &self.layers {
-            if let Some(cached) = layer.before(messages, tools, config).await? {
-                return Ok(cached);
+        if !self.layers.is_empty() {
+            self.check_billing(messages, false).await?;
+            for layer in &self.layers {
+                if let Some(cached) = layer.before(messages, tools, config).await? {
+                    return Ok(cached);
+                }
             }
         }
 
-        // Call the actual provider
-        let result = self.inner.chat(messages, tools, config).await;
+        let unmetered = self.check_billing(messages, true).await?;
+        let call = self.inner.chat(messages, tools, config);
+        let result = if unmetered.is_some() {
+            crate::openai::without_turn_billing(call).await
+        } else {
+            call.await
+        };
+        drop(unmetered);
 
         match result {
             Ok(response) => {
@@ -109,6 +164,7 @@ impl LlmProvider for MiddlewareStack {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
+        let unmetered = self.check_billing(messages, true).await?;
         if !self.layers.is_empty() {
             tracing::debug!(
                 layer_count = self.layers.len(),
@@ -116,7 +172,35 @@ impl LlmProvider for MiddlewareStack {
                 self.layers.len()
             );
         }
-        self.inner.chat_stream(messages, tools, config).await
+        let call = self.inner.chat_stream(messages, tools, config);
+        if let Some(activity) = unmetered {
+            let stream = crate::openai::without_turn_billing(call).await?;
+            use futures::StreamExt;
+            return Ok(Box::pin(futures::stream::unfold(
+                (stream, activity),
+                |(mut stream, activity)| async move {
+                    let event = stream.next().await?;
+                    Some((event, (stream, activity)))
+                },
+            )));
+        }
+        call.await
+    }
+
+    async fn ensure_ready(&self) {
+        self.inner.ensure_ready().await
+    }
+
+    fn max_output_tokens(&self) -> u32 {
+        self.inner.max_output_tokens()
+    }
+
+    fn estimate_request_tokens(&self, messages: &[Message], tools: &[ToolSpec]) -> u32 {
+        self.inner.estimate_request_tokens(messages, tools)
+    }
+
+    fn accepts_image_input(&self) -> bool {
+        self.inner.accepts_image_input()
     }
 
     fn model_id(&self) -> &str {
@@ -218,11 +302,6 @@ impl CostTracker {
 
     pub fn total_output_tokens(&self) -> u64 {
         self.total_output.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    pub fn request_count(&self) -> u64 {
-        self.request_count
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

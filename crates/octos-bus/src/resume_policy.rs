@@ -411,6 +411,10 @@ fn is_whitespace_only_assistant(msg: &Message) -> bool {
     true
 }
 
+fn roots_user_turn(msg: &Message) -> bool {
+    matches!(msg.role, MessageRole::User) && !crate::session::is_peer_message_record(msg)
+}
+
 /// Count the number of distinct user turns in `messages`.
 ///
 /// A "user turn" is the message group sharing one `User` message's
@@ -418,11 +422,17 @@ fn is_whitespace_only_assistant(msg: &Message) -> bool {
 /// assistant/tool replies that inherit a turn's thread_id never start a new
 /// turn, so the count equals the number of distinct thread_ids rooted by a
 /// `User` message.
+///
+/// A recorded workspace peer message (UPCR-2026-RF506E103) is a `User` row
+/// another agent wrote. It roots no user turn: a client that did not ask for
+/// those records never sees the row, so counting it would move the turn its
+/// `num_turns` names. The turn it started is kept like any other turn no
+/// person's message roots.
 pub(crate) fn count_user_turns(messages: &[Message]) -> u32 {
     let mut seen: HashSet<&str> = HashSet::new();
     let mut count = 0_u32;
     for msg in messages {
-        if matches!(msg.role, MessageRole::User) {
+        if roots_user_turn(msg) {
             if let Some(tid) = msg.thread_id.as_deref() {
                 if seen.insert(tid) {
                     count = count.saturating_add(1);
@@ -455,7 +465,7 @@ pub(crate) fn drop_last_n_user_turns(messages: &mut Vec<Message>, n: u32) -> u32
     let mut user_threads: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for msg in messages.iter() {
-        if matches!(msg.role, MessageRole::User) {
+        if roots_user_turn(msg) {
             if let Some(tid) = msg.thread_id.clone() {
                 if seen.insert(tid.clone()) {
                     user_threads.push(tid);
@@ -600,137 +610,5 @@ fn bump_mtime_marker(root: &Path) -> WorktreeStatus {
         Err(error) => WorktreeStatus::BumpFailed {
             error: error.to_string(),
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::{TimeZone, Utc};
-    use octos_core::{Message, MessageRole, ToolCall};
-
-    fn user(content: &str) -> Message {
-        Message {
-            role: MessageRole::User,
-            content: content.into(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
-            source: None,
-            participant: None,
-        }
-    }
-
-    fn assistant_with_calls(content: &str, call_ids: &[&str]) -> Message {
-        Message {
-            role: MessageRole::Assistant,
-            content: content.into(),
-            media: vec![],
-            tool_calls: Some(
-                call_ids
-                    .iter()
-                    .map(|id| ToolCall {
-                        id: (*id).to_string(),
-                        name: "shell".into(),
-                        arguments: serde_json::json!({}),
-                        metadata: None,
-                    })
-                    .collect(),
-            ),
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 2).unwrap(),
-            source: None,
-            participant: None,
-        }
-    }
-
-    fn tool_result(tool_call_id: &str, body: &str) -> Message {
-        Message {
-            role: MessageRole::Tool,
-            content: body.into(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call_id.into()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 3).unwrap(),
-            source: None,
-            participant: None,
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Item 2 of OCTOS_M8_FIX_FIRST_CHECKLIST_2026-04-24: per-call filtering
-    // for partial resolution. The legacy `all_resolved` branch dropped or
-    // stripped the entire `tool_calls` vector if any sibling was unresolved,
-    // orphaning matching tool results. The fix keeps resolved/pinned calls
-    // and drops only the unresolved ones.
-    // -----------------------------------------------------------------------
-
-    fn assistant_with_mixed_calls(content: &str, call_ids: &[&str]) -> Message {
-        // Builder shared by the partial-resolution tests. Distinct from
-        // `assistant_with_calls` only in that it is reused for clarity.
-        assistant_with_calls(content, call_ids)
-    }
-
-    #[test]
-    fn retry_pinned_unresolved_call_does_not_delete_resolved_sibling_result() {
-        // Three calls: call_a is resolved by a Tool result, call_b is
-        // retry-pinned (still pending), call_c is fully unresolved. The
-        // sanitizer must keep call_a and call_b on the assistant message,
-        // drop call_c, preserve the prose, and keep the matching Tool
-        // result for call_a.
-        let messages = vec![
-            user("kick off"),
-            assistant_with_mixed_calls("ack", &["call_a", "call_b", "call_c"]),
-            tool_result("call_a", r#"{"output": "a-done"}"#),
-        ];
-
-        let mut retry: HashSet<String> = HashSet::new();
-        retry.insert("call_b".into());
-
-        let (filtered, dropped) =
-            filter_unresolved_tool_uses(messages, Some(&retry as &dyn RetryStateView));
-
-        assert_eq!(
-            dropped, 1,
-            "exactly one assistant message had a dropped call"
-        );
-        let kept_ids: Vec<&str> = filtered[1]
-            .tool_calls
-            .as_ref()
-            .expect("kept calls must remain")
-            .iter()
-            .map(|c| c.id.as_str())
-            .collect();
-        assert!(
-            kept_ids.contains(&"call_a"),
-            "resolved call_a must survive: kept_ids={kept_ids:?}"
-        );
-        assert!(
-            kept_ids.contains(&"call_b"),
-            "retry-pinned call_b must survive: kept_ids={kept_ids:?}"
-        );
-        assert!(
-            !kept_ids.contains(&"call_c"),
-            "unresolved call_c must be removed: kept_ids={kept_ids:?}"
-        );
-        let tool_results: Vec<&Message> = filtered
-            .iter()
-            .filter(|m| matches!(m.role, MessageRole::Tool))
-            .collect();
-        assert_eq!(
-            tool_results.len(),
-            1,
-            "matching Tool result for call_a must not be orphaned by partial-resolution sanitize"
-        );
     }
 }

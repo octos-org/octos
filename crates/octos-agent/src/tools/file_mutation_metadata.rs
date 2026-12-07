@@ -2,11 +2,11 @@
 
 use std::path::Path;
 
-const FILE_MUTATION_PREVIEW_MAX_BYTES: usize = 256 * 1024;
+pub(super) const FILE_MUTATION_PREVIEW_MAX_BYTES: usize = 256 * 1024;
 
 /// Keep only bounded UTF-8 text for a non-git preview. Binary and oversized
 /// files deliberately omit the previous-content side-channel.
-pub fn file_mutation_previous_text(content: String) -> Option<String> {
+pub(crate) fn file_mutation_previous_text(content: String) -> Option<String> {
     (content.len() <= FILE_MUTATION_PREVIEW_MAX_BYTES
         && !content.contains('\0')
         && !content.starts_with("%PDF-"))
@@ -18,7 +18,7 @@ pub fn file_mutation_previous_text(content: String) -> Option<String> {
 /// This optional preview must not prevent an otherwise authorized mutation:
 /// unreadable/non-text/oversized inputs omit the baseline, hence the diff.
 /// Fenced writers must use their confined handle or skip this lexical read.
-pub async fn read_file_mutation_previous_text(path: &Path) -> Option<String> {
+pub(crate) async fn read_file_mutation_previous_text(path: &Path) -> Option<String> {
     let read_path = path.to_owned();
     let result = tokio::task::spawn_blocking(move || -> std::io::Result<Option<String>> {
         use std::io::Read;

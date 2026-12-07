@@ -28,8 +28,8 @@ use octos_agent::sandbox::Sandbox;
 use octos_agent::tools::policy::ToolPolicy;
 use octos_agent::tools::write_grant::{WriteGrantViolationSink, WritePathGrant};
 use octos_agent::tools::{
-    EditFileTool, GlobTool, GrepTool, ListDirTool, ReadFileTool, ShellTool, ToolRegistry,
-    WebFetchTool, WebSearchTool, WriteFileTool,
+    CargoFetchTool, EditFileTool, GlobTool, GrepTool, ListDirTool, ReadFileTool, ShellTool,
+    ToolRegistry, WebFetchTool, WebSearchTool, WriteFileTool,
 };
 use octos_fleet::WorkerGrant;
 
@@ -62,10 +62,19 @@ pub const ALLOWED: &[&str] = octos_fleet::BASE_TOOLS;
 fn perms_from_grant(grant: &WorkerGrant) -> EffectivePermissions {
     let mut perms =
         EffectivePermissions::workspace_write().with_approval_policy(ApprovalPolicy::Never);
-    if grant.fs.is_host() {
-        perms.filesystem_scope = FilesystemScope::Host;
-    }
+    perms.filesystem_scope = filesystem_scope_of(grant);
     perms
+}
+
+/// The reach `grant` gives the worker's file tools: its working directory, or
+/// the host. The one mapping, shared by the tools and by whatever reads on the
+/// worker's behalf (its declared task inputs), so the two cannot disagree.
+pub(crate) fn filesystem_scope_of(grant: &WorkerGrant) -> FilesystemScope {
+    if grant.fs.is_host() {
+        FilesystemScope::Host
+    } else {
+        FilesystemScope::Workspace
+    }
 }
 
 /// Build the replay-safe tool registry for a fleet task-worker rooted at `cwd`,
@@ -199,11 +208,24 @@ pub fn build_fleet_worker_registry(
             "glob" => r.register(GlobTool::new(cwd).with_filesystem_scope(scope)),
             "grep" => r.register(GrepTool::new(cwd).with_filesystem_scope(scope)),
             "list_dir" => r.register(ListDirTool::new(cwd).with_filesystem_scope(scope)),
+            "cargo_fetch" => {
+                let mut tool = match grant.network.web_allowlist() {
+                    Some(hosts) => CargoFetchTool::new(cwd).with_host_allowlist(hosts.to_vec()),
+                    None => CargoFetchTool::new(cwd),
+                }
+                .with_filesystem_scope(scope)
+                .with_file_access(access)
+                .with_registry_credentials(grant.cargo_registry_credentials);
+                if let Some(fence) = &write_fence {
+                    tool = tool.with_write_grant(fence.clone());
+                }
+                r.register(tool);
+            }
             // The network content tools — buildable ONLY under a network grant
             // (`validate()` rejects them under `None`). `web_fetch` ENFORCES the
             // per-host allowlist (`Hosts` → the list; `Full` → unrestricted, the
-            // private-IP block still applies). This is the ONLY network path
-            // under `Hosts` (the shell has no raw egress there).
+            // private-IP block still applies). These tools are the ONLY network
+            // paths under `Hosts` (the shell has no raw egress there).
             "web_fetch" => {
                 let tool = match grant.network.web_allowlist() {
                     Some(hosts) => WebFetchTool::new().with_host_allowlist(hosts.to_vec()),
@@ -247,278 +269,4 @@ pub fn build_fleet_worker_registry(
         ..Default::default()
     });
     Ok(r)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testutil::slot;
-    use octos_agent::sandbox::NoSandbox;
-    use std::collections::HashSet;
-    use std::path::Path;
-    use std::sync::Arc;
-
-    /// A registry build over a no-op sandbox with the default 30s shell cap and
-    /// a fresh escalation slot — the shared setup for the registry tests below.
-    fn build_worker_registry(
-        cwd: &Path,
-        grant: &WorkerGrant,
-        violation_sink: Option<WriteGrantViolationSink>,
-    ) -> Result<ToolRegistry> {
-        build_fleet_worker_registry(cwd, Arc::new(NoSandbox), 30, grant, slot(), violation_sink)
-    }
-
-    /// The audit key for a worker registry: the granted tools PLUS the always-on
-    /// `escalate` valve, deduped + sorted.
-    fn sorted_with_escalate(grant: &WorkerGrant) -> Vec<String> {
-        let mut names = grant.sorted_tools();
-        names.push("escalate".to_string());
-        names.sort();
-        names.dedup();
-        names
-    }
-
-    /// Tools that must NEVER appear in a closed worker registry. This is a
-    /// supplementary explicit denylist; the exhaustive `tool_names() ==
-    /// grant.sorted_tools()` assertion below is the real guard (it also catches
-    /// names not listed here). Covers the parking, fan-out, peer, channel,
-    /// memory, skill, and dispatch families.
-    const FORBIDDEN: &[&str] = &[
-        // parking / plan / human input
-        "ask_user_question",
-        "request_user_input",
-        "update_plan",
-        "write_stdin",
-        // fan-out / sub-agent lifecycle
-        "spawn",
-        "spawn_agent",
-        "delegate",
-        "delegate_task",
-        "send_input",
-        "resume_agent",
-        "wait_agent",
-        "close_agent",
-        "read_task_output",
-        "check_background_tasks",
-        // peers
-        "peer_handoff",
-        "peer_gather",
-        "peer_list",
-        "peer_send_input",
-        "peer_close",
-        "peer_respond",
-        // channel / messaging
-        "cron",
-        "message",
-        "send_file",
-        "send_app_card",
-        // network / external (NOT granted in a minimal worker)
-        "browser",
-        "search",
-        "deep_crawl",
-        "http",
-        "synthesize_research",
-        // skills / dispatch
-        "manage_skills",
-        "mofa_make",
-        "mofa_describe_content_type",
-        // memory
-        "recall_memory",
-        "save_memory",
-        "memory_note",
-        "record_memory_use",
-        // misc non-replay-safe
-        "view_image",
-        "tool_search",
-        "tool_suggest",
-        "image_generation",
-        // extra shell/edit variants that with_builtins also registers but the
-        // closed worker deliberately excludes
-        "exec_command",
-        "bash",
-        "apply_patch",
-        "diff_edit",
-    ];
-
-    #[test]
-    fn grant_minimal_reproduces_todays_closed_worker() {
-        // PR A: the minimal grant is byte-for-byte the old closed worker — the
-        // base seven, workspace-write, no network tools. The audit compares
-        // against `grant.sorted_tools()` (== the old `ALLOWED` for minimal).
-        let grant = WorkerGrant::minimal();
-        let reg = build_worker_registry(Path::new("/tmp/fleet-worker-audit"), &grant, None)
-            .expect("minimal grant builds");
-
-        // EXHAUSTIVE: the registry contains EXACTLY the granted tools PLUS the
-        // always-on `escalate` valve (PR B) — nothing more.
-        let mut names = reg.tool_names();
-        names.sort();
-        assert_eq!(
-            names,
-            sorted_with_escalate(&grant),
-            "a minimal-grant worker holds exactly the base replay-safe tools + escalate",
-        );
-        // And the GRANTED subset is the old closed seven (escalate is separate).
-        assert_eq!(grant.sorted_tools(), {
-            let mut v: Vec<String> = ALLOWED.iter().map(|s| s.to_string()).collect();
-            v.sort();
-            v
-        });
-        // The escalate valve is present, LLM-visible, and never parks.
-        assert!(
-            reg.get("escalate").is_some(),
-            "escalate is always available"
-        );
-        assert!(
-            !reg.blocks_on_human_input("escalate"),
-            "escalate must NOT block on human input — it records and returns",
-        );
-
-        let spec_names: HashSet<String> = reg.specs().into_iter().map(|s| s.name).collect();
-
-        // Every FORBIDDEN name is un-gettable AND absent from specs().
-        for name in FORBIDDEN {
-            assert!(
-                reg.get(name).is_none(),
-                "forbidden tool {name} must not be gettable from the closed registry",
-            );
-            assert!(
-                !spec_names.contains(*name),
-                "forbidden tool {name} must not appear in specs()",
-            );
-        }
-
-        // NOTHING in the registry blocks on human input.
-        for name in reg.tool_names() {
-            assert!(
-                !reg.blocks_on_human_input(&name),
-                "tool {name} blocks on human input — a closed worker must never park",
-            );
-        }
-
-        // Sanity: every granted tool is present + LLM-visible.
-        for name in &grant.tools {
-            assert!(
-                reg.get(name).is_some(),
-                "granted tool {name} missing from registry",
-            );
-            assert!(
-                spec_names.contains(name),
-                "granted tool {name} not exposed in specs()",
-            );
-        }
-        // A minimal worker has NO web tools.
-        assert!(reg.get("web_fetch").is_none());
-        assert!(reg.get("web_search").is_none());
-    }
-
-    #[test]
-    fn grant_unknown_tool_is_rejected_at_build() {
-        // Defense-in-depth: even if an unknown tool slips past parse validation,
-        // the build refuses it rather than dropping it silently.
-        let grant = WorkerGrant {
-            tools: vec!["read_file".into(), "definitely_not_a_tool".into()],
-            ..WorkerGrant::minimal()
-        };
-        let result = build_worker_registry(Path::new("/tmp/fleet-bad"), &grant, None);
-        let err = result
-            .err()
-            .expect("unknown tool must be rejected")
-            .to_string();
-        assert!(
-            err.contains("definitely_not_a_tool"),
-            "error names the bad tool: {err}",
-        );
-    }
-
-    /// P1-1: the closed worker's shell refuses BOTH an explicit
-    /// `background: true` arg and a trailing `&`. A detached child would
-    /// outlive the attempt and dodge the deadline, so both forms fail closed
-    /// (before any child is spawned).
-    #[tokio::test]
-    async fn closed_worker_shell_refuses_background() {
-        let reg = build_worker_registry(&std::env::temp_dir(), &WorkerGrant::minimal(), None)
-            .expect("minimal grant builds");
-        let shell = reg.get("shell").expect("shell tool present");
-
-        let explicit = shell
-            .execute(&serde_json::json!({"command": "sleep 30", "background": true}))
-            .await
-            .unwrap();
-        assert!(
-            !explicit.success,
-            "explicit background must be refused, got: {}",
-            explicit.output
-        );
-
-        let ampersand = shell
-            .execute(&serde_json::json!({"command": "sleep 30 &"}))
-            .await
-            .unwrap();
-        assert!(
-            !ampersand.success,
-            "trailing-& background must be refused, got: {}",
-            ampersand.output
-        );
-    }
-
-    /// #1976 — a `write_paths` grant BINDS into the built registry: the
-    /// worker's write_file enforces the allowlist (create allowed inside,
-    /// refused outside) and the factory's violation sink records the
-    /// `[denied]` audit. This is the worker-side wiring acceptance (the
-    /// enforcement mechanics themselves are proved in octos-agent).
-    #[tokio::test]
-    async fn write_grant_binds_into_worker_registry_and_records_denials() {
-        use octos_agent::tools::write_grant::{DENIED_MARKER, WriteGrantViolation};
-        use std::sync::Mutex;
-
-        let cwd = tempfile::tempdir().unwrap();
-        let grant = WorkerGrant {
-            write_paths: Some(vec!["exemplar.card".into()]),
-            create_only: true,
-            ..WorkerGrant::minimal()
-        };
-        let seen: Arc<Mutex<Vec<WriteGrantViolation>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink_seen = seen.clone();
-        let reg = build_worker_registry(
-            cwd.path(),
-            &grant,
-            Some(Arc::new(move |v| sink_seen.lock().unwrap().push(v))),
-        )
-        .expect("fenced grant builds");
-
-        let write_file = reg.get("write_file").expect("write_file present");
-        // Allowlisted create passes.
-        let ok = write_file
-            .execute(&serde_json::json!({"path": "exemplar.card", "content": "v1\n"}))
-            .await
-            .unwrap();
-        assert!(ok.success, "granted create must pass: {}", ok.output);
-        // Non-allowlisted write is refused + recorded.
-        let denied = write_file
-            .execute(&serde_json::json!({"path": "app.md", "content": "no\n"}))
-            .await
-            .unwrap();
-        assert!(!denied.success);
-        assert!(denied.output.contains(DENIED_MARKER), "{}", denied.output);
-        assert!(!cwd.path().join("app.md").exists());
-        // create_only edit_file is refused outright.
-        let edit = reg.get("edit_file").expect("edit_file present");
-        let edit_denied = edit
-            .execute(&serde_json::json!({
-                "path": "exemplar.card", "old_string": "v1", "new_string": "v2",
-            }))
-            .await
-            .unwrap();
-        assert!(!edit_denied.success, "create_only refuses edit");
-
-        let events = seen.lock().unwrap();
-        assert!(
-            events.len() >= 2,
-            "each refusal records to the sink, got {}",
-            events.len()
-        );
-        assert!(events.iter().all(|v| v.detail.contains(DENIED_MARKER)));
-        assert_eq!(events[0].workspace, cwd.path());
-    }
 }

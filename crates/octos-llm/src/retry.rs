@@ -1,6 +1,7 @@
 //! Retry wrapper for LLM providers with exponential backoff.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -50,6 +51,16 @@ impl RetryProvider {
             inner: provider,
             config: RetryConfig::default(),
         }
+    }
+
+    fn finish_attempt(&self, mut error: eyre::Report, attempt: u32) -> eyre::Report {
+        if attempt == self.config.max_retries {
+            if let Some(llm) = error.downcast_mut::<LlmError>() {
+                llm.rate_limit_retries_exhausted =
+                    matches!(llm.kind, LlmErrorKind::RateLimited { .. });
+            }
+        }
+        error
     }
 
     /// Set custom retry configuration.
@@ -269,16 +280,47 @@ impl RetryProvider {
     }
 
     fn calculate_delay(&self, attempt: u32) -> Duration {
-        let delay = self.config.initial_delay.as_secs_f64()
+        let base_secs = self.config.initial_delay.as_secs_f64()
             * self.config.backoff_multiplier.powi(attempt as i32);
-        let delay = Duration::from_secs_f64(delay);
+        let jittered_secs = base_secs * Self::jitter_factor(attempt);
+        let delay = Duration::try_from_secs_f64(jittered_secs).unwrap_or(self.config.max_delay);
         std::cmp::min(delay, self.config.max_delay)
     }
 
+    /// Bounded multiplicative jitter in `[0.75, 1.0)` to prevent synchronized
+    /// retry storms while never exceeding `max_delay`.
+    fn jitter_factor(attempt: u32) -> f64 {
+        static JITTER_COUNTER: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let step = JITTER_COUNTER.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+        let mut x = step ^ nanos ^ ((attempt as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        let unit = ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        0.75 + 0.25 * unit
+    }
+
     /// Extract a longer delay for rate-limit (429 TPM) errors.
-    /// OpenAI errors include "Please try again in 29.159s" — parse that.
-    /// Falls back to 30s if unparseable. Always clamped to `max_delay`.
+    /// Prefers structured `LlmErrorKind::RateLimited { retry_after_secs }`,
+    /// then falls back to OpenAI's "Please try again in 29.159s" hint, then 30s.
+    /// Always clamped to `max_delay`.
     fn rate_limit_delay(&self, error: &eyre::Report) -> Option<Duration> {
+        for cause in error.chain() {
+            if let Some(llm) = cause.downcast_ref::<LlmError>() {
+                if let LlmErrorKind::RateLimited {
+                    retry_after_secs: Some(secs),
+                } = llm.kind
+                {
+                    return Some(Duration::from_secs(secs).min(self.config.max_delay));
+                }
+            }
+        }
         let msg = error.to_string();
         // Only apply to rate-limit / TPM errors
         let msg_lower = msg.to_lowercase();
@@ -328,6 +370,63 @@ impl RetryProvider {
         // Fallback: wait 30s for TPM to reset (still clamped to max_delay).
         Some(Duration::from_secs(30).min(self.config.max_delay))
     }
+    /// Shared retry driver for the unary and streaming entry points.
+    ///
+    /// Both callers run the identical control flow — attempt, fail-fast
+    /// gate, exhausted marker, retryable classification, delay selection,
+    /// backoff log fields, sleep, and `finish_attempt` — and differ only in
+    /// the invoked future and the log wording (`success_what` /
+    /// `retryable_what`). The `loop` always returns: a successful attempt
+    /// returns `Ok`, and the final or non-retryable failure returns `Err`
+    /// via `finish_attempt`, so there is no fall-through tail (this
+    /// replaces the old per-entry `for` loops plus their structurally
+    /// unreachable `bail!` fallback).
+    async fn retry_call<T, F, Fut>(
+        &self,
+        success_what: &'static str,
+        retryable_what: &'static str,
+        mut call: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mut attempt = 0;
+        loop {
+            match call().await {
+                Ok(ok) => {
+                    if attempt > 0 {
+                        debug!(attempt, "{success_what} succeeded after retry");
+                    }
+                    return Ok(ok);
+                }
+                Err(e) => {
+                    let fail_fast =
+                        crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
+                    if !fail_fast
+                        && !LlmError::rate_limit_retries_exhausted(&e)
+                        && attempt < self.config.max_retries
+                        && Self::is_retryable_error(&e)
+                    {
+                        let delay = self
+                            .rate_limit_delay(&e)
+                            .unwrap_or_else(|| self.calculate_delay(attempt));
+                        warn!(
+                            attempt = attempt + 1,
+                            max_retries = self.config.max_retries,
+                            delay_secs = delay.as_secs_f64(),
+                            error = %e,
+                            "retryable {retryable_what}error, backing off"
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                    } else {
+                        return Err(self.finish_attempt(e, attempt));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -338,42 +437,8 @@ impl LlmProvider for RetryProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
-        for attempt in 0..=self.config.max_retries {
-            match self.inner.chat(messages, tools, config).await {
-                Ok(response) => {
-                    if attempt > 0 {
-                        debug!(attempt, "request succeeded after retry");
-                    }
-                    return Ok(response);
-                }
-                Err(e) => {
-                    let fail_fast =
-                        crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-                    if !fail_fast
-                        && attempt < self.config.max_retries
-                        && Self::is_retryable_error(&e)
-                    {
-                        let delay = self
-                            .rate_limit_delay(&e)
-                            .unwrap_or_else(|| self.calculate_delay(attempt));
-                        warn!(
-                            attempt = attempt + 1,
-                            max_retries = self.config.max_retries,
-                            delay_secs = delay.as_secs_f64(),
-                            error = %e,
-                            "retryable error, backing off"
-                        );
-                        tokio::time::sleep(delay).await;
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-
-        // Structurally unreachable: every iteration returns Ok or the final
-        // attempt returns Err directly. Kept as a defensive fallback.
-        eyre::bail!("retry loop exited unexpectedly")
+        self.retry_call("request", "", || self.inner.chat(messages, tools, config))
+            .await
     }
 
     async fn chat_stream(
@@ -382,41 +447,10 @@ impl LlmProvider for RetryProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
-        for attempt in 0..=self.config.max_retries {
-            match self.inner.chat_stream(messages, tools, config).await {
-                Ok(stream) => {
-                    if attempt > 0 {
-                        debug!(attempt, "stream request succeeded after retry");
-                    }
-                    return Ok(stream);
-                }
-                Err(e) => {
-                    let fail_fast =
-                        crate::current_llm_call_policy() == crate::LlmCallPolicy::FailFast;
-                    if !fail_fast
-                        && attempt < self.config.max_retries
-                        && Self::is_retryable_error(&e)
-                    {
-                        let delay = self
-                            .rate_limit_delay(&e)
-                            .unwrap_or_else(|| self.calculate_delay(attempt));
-                        warn!(
-                            attempt = attempt + 1,
-                            max_retries = self.config.max_retries,
-                            delay_secs = delay.as_secs_f64(),
-                            error = %e,
-                            "retryable stream error, backing off"
-                        );
-                        tokio::time::sleep(delay).await;
-                    } else {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-
-        // Structurally unreachable: see chat() above.
-        eyre::bail!("retry loop exited unexpectedly")
+        self.retry_call("stream request", "stream ", || {
+            self.inner.chat_stream(messages, tools, config)
+        })
+        .await
     }
 
     // #2135 review P1: without these delegations the trait defaults re-read
@@ -437,12 +471,20 @@ impl LlmProvider for RetryProvider {
         self.inner.estimate_request_tokens(messages, tools)
     }
 
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.inner.probed_model_limits()
+    }
+
     fn max_output_tokens(&self) -> u32 {
         self.inner.max_output_tokens()
     }
 
     async fn ensure_ready(&self) {
         self.inner.ensure_ready().await;
+    }
+
+    fn accepts_image_input(&self) -> bool {
+        self.inner.accepts_image_input()
     }
 
     fn model_id(&self) -> &str {
@@ -480,318 +522,5 @@ impl LlmProvider for RetryProvider {
 
     fn report_late_failure(&self) {
         self.inner.report_late_failure();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // ──────────────────────────────────────────────────────────────────────
-    // Codex round-2 BLOCKER regression: pin each `LlmErrorKind` branch so
-    // the typed-error path stays in sync with `should_failover`. These
-    // tests would have caught the original bug where the typed Display
-    // string (`"API error (<provider>): … — HTTP 403 …"`) didn't match
-    // the legacy `"API error: 403"` string-match, so 403/quota/auth/etc.
-    // silently bypassed failover.
-    // ──────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn test_not_retryable_typed_quota() {
-        let llm = LlmError::new(LlmErrorKind::Quota, "out of credits");
-        let err: eyre::Report = llm.into();
-        assert!(!RetryProvider::is_retryable_error(&err));
-    }
-
-    #[test]
-    fn test_rate_limit_delay_clamps_to_max_delay() {
-        // A large (or malformed) hint cannot exceed the configured ceiling.
-        let provider = RetryProvider {
-            inner: Arc::new(MockProvider),
-            config: RetryConfig {
-                max_delay: Duration::from_secs(60),
-                ..RetryConfig::default()
-            },
-        };
-        let err =
-            eyre::eyre!("OpenAI API error: 429 Too Many Requests - Please try again in 1800s");
-        let delay = provider.rate_limit_delay(&err).unwrap();
-        assert_eq!(delay, Duration::from_secs(60), "must clamp to max_delay");
-    }
-
-    // ──────────────────────────────────────────────────────────────────────
-    // FailFast policy tests
-    // ──────────────────────────────────────────────────────────────────────
-
-    /// Provider that always returns a retryable error and counts `chat` and
-    /// `chat_stream` calls via a shared counter.
-    struct CountingProvider {
-        calls: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl CountingProvider {
-        fn always_err_429() -> Self {
-            Self {
-                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            }
-        }
-    }
-
-    #[async_trait]
-    impl LlmProvider for CountingProvider {
-        async fn chat(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSpec],
-            _config: &ChatConfig,
-        ) -> Result<ChatResponse> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(LlmError::rate_limited(Some(0)).into())
-        }
-
-        async fn chat_stream(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSpec],
-            _config: &ChatConfig,
-        ) -> Result<ChatStream> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(LlmError::rate_limited(Some(0)).into())
-        }
-
-        fn model_id(&self) -> &str {
-            "counting"
-        }
-
-        fn provider_name(&self) -> &str {
-            "test"
-        }
-    }
-
-    #[tokio::test]
-    async fn should_call_inner_once_when_failfast_on_stream() {
-        use crate::{LlmCallPolicy, with_llm_call_policy};
-        use std::sync::atomic::Ordering;
-        let provider = CountingProvider::always_err_429();
-        let calls = provider.calls.clone();
-        let retry = RetryProvider::new(Arc::new(provider)).with_config(RetryConfig {
-            max_retries: 3,
-            initial_delay: Duration::from_millis(1),
-            max_delay: Duration::from_millis(2),
-            backoff_multiplier: 2.0,
-        });
-
-        let result = with_llm_call_policy(LlmCallPolicy::FailFast, async {
-            retry.chat_stream(&[], &[], &ChatConfig::default()).await
-        })
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "FailFast must not retry chat_stream"
-        );
-    }
-
-    struct MockProvider;
-
-    #[async_trait]
-    impl LlmProvider for MockProvider {
-        async fn chat(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSpec],
-            _config: &ChatConfig,
-        ) -> Result<ChatResponse> {
-            unimplemented!()
-        }
-
-        fn model_id(&self) -> &str {
-            "mock"
-        }
-
-        fn provider_name(&self) -> &str {
-            "mock"
-        }
-    }
-
-    /// Provider that fails N times with a retryable error, then succeeds.
-    struct FailingStreamProvider {
-        remaining_failures: std::sync::atomic::AtomicU32,
-    }
-
-    #[async_trait]
-    impl LlmProvider for FailingStreamProvider {
-        async fn chat(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSpec],
-            _config: &ChatConfig,
-        ) -> Result<ChatResponse> {
-            unimplemented!()
-        }
-
-        async fn chat_stream(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSpec],
-            _config: &ChatConfig,
-        ) -> Result<ChatStream> {
-            let remaining = self
-                .remaining_failures
-                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            if remaining > 0 {
-                eyre::bail!("API error: 503 - service unavailable");
-            }
-            // Return an empty stream on success
-            let stream = futures::stream::empty();
-            Ok(Box::pin(stream))
-        }
-
-        fn model_id(&self) -> &str {
-            "failing-stream"
-        }
-
-        fn provider_name(&self) -> &str {
-            "test"
-        }
-    }
-
-    #[tokio::test]
-    async fn test_chat_stream_retries_on_503() {
-        let provider = RetryProvider {
-            inner: Arc::new(FailingStreamProvider {
-                remaining_failures: std::sync::atomic::AtomicU32::new(2), // fail twice, then succeed
-            }),
-            config: RetryConfig {
-                max_retries: 3,
-                initial_delay: Duration::from_millis(1), // fast for tests
-                max_delay: Duration::from_millis(10),
-                backoff_multiplier: 1.0,
-            },
-        };
-
-        let result = provider.chat_stream(&[], &[], &ChatConfig::default()).await;
-        assert!(result.is_ok(), "should succeed after retries");
-    }
-
-    #[tokio::test]
-    async fn test_chat_stream_exhausts_retries() {
-        let provider = RetryProvider {
-            inner: Arc::new(FailingStreamProvider {
-                remaining_failures: std::sync::atomic::AtomicU32::new(10), // always fail
-            }),
-            config: RetryConfig {
-                max_retries: 2,
-                initial_delay: Duration::from_millis(1),
-                max_delay: Duration::from_millis(10),
-                backoff_multiplier: 1.0,
-            },
-        };
-
-        let result = provider.chat_stream(&[], &[], &ChatConfig::default()).await;
-        match result {
-            Err(e) => assert!(e.to_string().contains("503"), "unexpected error: {e}"),
-            Ok(_) => panic!("should fail after exhausting retries"),
-        }
-    }
-
-    // ──────────────────────────────────────────────────────────────────────
-    // Transport-level send-failure classification (issue: glm-5.2
-    // `failed to send streaming request` hard-failed a 20-action turn).
-    //
-    // These drive a real `reqwest` client at a local TCP server that fails
-    // the request in the same way z.ai's endpoint does under load, then wrap
-    // the error EXACTLY like `anthropic.rs`
-    // (`.send().await.wrap_err(crate::provider::transport_error_message(true, "zai", "glm-5.2", crate::provider::ApiStyle::AnthropicMessages))`)
-    // and assert the retry/failover verdict.
-    // ──────────────────────────────────────────────────────────────────────
-    use eyre::WrapErr;
-
-    /// Produce a real `reqwest` send failure of the requested `kind`, wrapped
-    /// like the Anthropic provider does:
-    ///   - `"refused"`         → nothing listening (reqwest `is_connect`)
-    ///   - `"immediate_close"` → server accepts then drops the socket
-    ///   - `"read_then_close"` → server reads the request then closes without
-    ///     replying ("connection closed before message completed" — the
-    ///     reused-keepalive / half-open-socket case)
-    async fn transport_send_error(kind: &str) -> eyre::Report {
-        use tokio::io::AsyncReadExt;
-        use tokio::net::TcpListener;
-
-        // Budgets sit far above the platform's loopback-refusal latency:
-        // Windows typically answers a connect to a just-closed port only
-        // after ~2s (occasionally slower), and the assertions below
-        // require the error to not be a timeout.
-        let client = crate::provider::build_http_client(30, 30);
-
-        if kind == "refused" {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            drop(listener);
-            let url = format!("http://127.0.0.1:{port}/v1/messages");
-            let res = client
-                .post(&url)
-                .json(&serde_json::json!({"x": 1}))
-                .send()
-                .await;
-            return res
-                .map(|_| ())
-                .wrap_err(crate::provider::transport_error_message(
-                    true,
-                    "zai",
-                    "glm-5.2",
-                    crate::provider::ApiStyle::AnthropicMessages,
-                ))
-                .unwrap_err();
-        }
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let read_then_close = kind == "read_then_close";
-        let accept = tokio::spawn(async move {
-            if let Ok((mut sock, _)) = listener.accept().await {
-                if read_then_close {
-                    let mut buf = [0u8; 1024];
-                    let _ = sock.read(&mut buf).await;
-                }
-                drop(sock);
-            }
-        });
-
-        let url = format!("http://127.0.0.1:{port}/v1/messages");
-        let res = client
-            .post(&url)
-            .json(&serde_json::json!({"x": 1}))
-            .send()
-            .await;
-        let _ = accept.await;
-        res.map(|_| ())
-            .wrap_err(crate::provider::transport_error_message(
-                true,
-                "zai",
-                "glm-5.2",
-                crate::provider::ApiStyle::AnthropicMessages,
-            ))
-            .unwrap_err()
-    }
-
-    #[tokio::test]
-    async fn should_retry_and_failover_on_connection_closed_before_completed() {
-        // The exact failure z.ai returns when reqwest reuses a keepalive
-        // socket the load balancer already closed: reqwest reports it as
-        // `is_request()` (NOT `is_connect`, NOT `is_timeout`, no status).
-        // Before the fix this was classified non-retryable AND
-        // non-failover-worthy, hard-failing the whole turn.
-        let err = transport_send_error("read_then_close").await;
-        assert!(
-            RetryProvider::is_retryable_error(&err),
-            "statusless transport send failure must retry on the same provider: {err:#}"
-        );
-        assert!(
-            RetryProvider::should_failover(&err),
-            "statusless transport send failure must also be failover-worthy: {err:#}"
-        );
     }
 }

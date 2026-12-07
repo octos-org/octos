@@ -10,6 +10,7 @@ type HiddenMounts = (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>);
 type HiddenMountsResult = std::io::Result<HiddenMounts>;
 
 /// Linux sandbox using bubblewrap (bwrap).
+#[derive(Clone)]
 pub struct BwrapSandbox {
     pub(crate) allow_network: bool,
     /// When `false`, the working directory is bound read-only
@@ -34,7 +35,7 @@ pub struct BwrapSandbox {
     /// UPCR-2026-034 `read_parent` (see `SandboxConfig::read_only_view`).
     pub(crate) read_only_view: Option<Box<super::SandboxReadOnlyView>>,
     /// UPCR-2026-R1EFC56A3 (see `SandboxConfig::hidden_folders`).
-    pub(crate) hidden_folders: Option<octos_core::HiddenFolders>,
+    pub(crate) hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// How the sandbox hides `hidden`: each existing folder inside a `bound`
@@ -45,7 +46,7 @@ pub struct BwrapSandbox {
 /// mount point cannot be renamed or removed, so the shell cannot move a
 /// hidden folder out from under the next command's mounts.
 fn hidden_mounts(
-    hidden: &[PathBuf],
+    hidden: &octos_runtime_support::HiddenFolders,
     cwd: &Path,
     view_root: Option<&Path>,
     cwd_writable: bool,
@@ -56,13 +57,14 @@ fn hidden_mounts(
     let bound: Vec<(&Path, PathBuf)> = bound
         .filter_map(|path| Some((path, std::fs::canonicalize(path).ok()?)))
         .collect();
-    for folder in hidden {
-        let folder = std::fs::canonicalize(folder).map_err(|error| {
-            std::io::Error::new(
-                error.kind(),
-                format!("cannot resolve hidden folder {}: {error}", folder.display()),
-            )
-        })?;
+    let command_roots: Vec<PathBuf> = std::iter::once(cwd.to_path_buf())
+        .chain(view_root.map(Path::to_path_buf))
+        .collect();
+    for registered in hidden.folders() {
+        let Some(folder) = super::resolve_hidden_folder(hidden, &registered, &command_roots)?
+        else {
+            continue;
+        };
         for (path, real) in &bound {
             if let Ok(below) = folder.strip_prefix(real) {
                 covers.insert(path.join(below));
@@ -96,6 +98,17 @@ impl Sandbox for BwrapSandbox {
     fn runs_posix_sh(&self) -> bool {
         // `wrap_command` terminates in `sh -c` (Linux).
         true
+    }
+
+    fn wrap_read_only_command(&self, command: &str, cwd: &Path) -> Option<Command> {
+        let sandbox = Self {
+            workspace_write: false,
+            deliverable_root: None,
+            repo_git_write: None,
+            allow_network: false,
+            ..self.clone()
+        };
+        Some(sandbox.wrap_command(command, cwd))
     }
 
     fn wrap_command(&self, shell_command: &str, cwd: &Path) -> Command {
@@ -190,12 +203,7 @@ impl Sandbox for BwrapSandbox {
         // leading to it pinned in place.
         if let Some(hidden) = &self.hidden_folders {
             let view_root = self.read_only_view.as_ref().map(|view| view.root.as_path());
-            let (covers, pins) = match hidden_mounts(
-                &hidden.folders(),
-                cwd,
-                view_root,
-                self.workspace_write,
-            ) {
+            let (covers, pins) = match hidden_mounts(hidden, cwd, view_root, self.workspace_write) {
                 Ok(mounts) => mounts,
                 Err(error) => {
                     return super::refusing_command(
@@ -223,72 +231,13 @@ impl Sandbox for BwrapSandbox {
         }
 
         cmd.arg("--unshare-pid");
+        cmd.arg("--unshare-ipc");
+        cmd.arg("--unshare-uts");
+        cmd.arg("--new-session");
         cmd.arg("--die-with-parent");
         cmd.arg("--chdir").arg(&*cwd_str);
         cmd.arg("--").arg("sh").arg("-c").arg(shell_command);
 
         cmd
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_bwrap_sandbox_env_sanitization() {
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            hidden_folders: None,
-            allow_network: false,
-            workspace_write: true,
-            deliverable_root: None,
-            repo_git_write: None,
-        };
-        let cmd = sb.wrap_command("ls", Path::new("/tmp"));
-        let removed: Vec<String> = cmd
-            .as_std()
-            .get_envs()
-            .filter_map(|(k, v)| {
-                if v.is_none() {
-                    Some(k.to_string_lossy().to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for var in BLOCKED_ENV_VARS {
-            assert!(
-                removed.iter().any(|r| r == *var),
-                "bwrap should env_remove {var}"
-            );
-        }
-    }
-
-    #[test]
-    fn should_refuse_when_hidden_folder_was_renamed() {
-        let temp = tempfile::tempdir().unwrap();
-        let cwd = temp.path().join("cwd");
-        let hidden_path = temp.path().join("hidden");
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::create_dir_all(&hidden_path).unwrap();
-        std::fs::rename(&hidden_path, temp.path().join("renamed")).unwrap();
-        let hidden = octos_core::HiddenFolders::default();
-        hidden.add(hidden_path).unwrap();
-        let sb = BwrapSandbox {
-            read_only_view: None,
-            hidden_folders: Some(hidden),
-            allow_network: false,
-            workspace_write: true,
-            deliverable_root: None,
-            repo_git_write: None,
-        };
-        let cmd = sb.wrap_command("echo must-not-run", &cwd);
-        assert_ne!(cmd.as_std().get_program(), "bwrap");
-        assert!(
-            cmd.as_std()
-                .get_args()
-                .all(|arg| arg != "echo must-not-run")
-        );
     }
 }

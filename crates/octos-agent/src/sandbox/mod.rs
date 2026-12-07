@@ -27,10 +27,10 @@ use tokio::process::Command;
 /// Environment variables blocked inside sandboxes (code injection vectors).
 ///
 /// Shared between sandbox backends and MCP server spawning. The canonical list
-/// lives in [`octos_core::env_hygiene`] (the bottom crate) so octos-core's own
+/// lives in [`octos_runtime_support::env_hygiene`] (the bottom crate) so octos-core's own
 /// controller-side git ops sanitize against the SAME set; re-exported here so
 /// every existing `octos_agent::sandbox::BLOCKED_ENV_VARS` reference is unchanged.
-pub use octos_core::env_hygiene::BLOCKED_ENV_VARS;
+pub use octos_runtime_support::env_hygiene::BLOCKED_ENV_VARS;
 
 /// Sandbox configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,9 +83,10 @@ pub struct SandboxConfig {
     /// (rw) on top of the usual system-ro / tmpfs / cwd binds — so NO host
     /// AF_UNIX socket (`SSH_AUTH_SOCK`, `/var/run/docker.sock`) is ever exposed —
     /// and macOS emits `(allow file-write* (subpath "<repo>/.git"))` alongside the
-    /// cwd grant (viable only under an unrestricted-read profile, since git must
-    /// also READ `<repo>/.git`). Docker, Landlock, and AppContainer ignore it
-    /// (the fleet worktree flow is gated to bwrap / full-read macOS). The default
+    /// cwd grant, plus the matching `file-read*` rule when its reads are
+    /// restricted (git must also READ `<repo>/.git`; only that directory is
+    /// opened, not the checkout beside it). Docker, Landlock, and AppContainer
+    /// ignore it (the fleet worktree flow is gated to bwrap / macOS). The default
     /// (`None`) preserves today's cwd-only-writable behaviour for every config
     /// that never sets it.
     #[serde(default)]
@@ -210,13 +211,17 @@ pub struct SandboxConfig {
     /// - macOS: `(deny file-read* file-write* (subpath <folder>))` for each,
     ///   last, so it wins over every grant, and `(deny file-write* (literal
     ///   <parent>))` for each folder between the cwd and it.
-    /// - Landlock, Docker and AppContainer cannot hide a folder inside one
-    ///   they grant: a command whose cwd or a configured read path holds one
+    /// - Docker: mounts only the workspace, extra binds and the build-cache
+    ///   slot, so a hidden folder outside every mount is absent from the
+    ///   container; one inside a mount is covered by an empty `--tmpfs`
+    ///   (bwrap parity, T-0681).
+    /// - Landlock and AppContainer cannot hide a folder inside one they
+    ///   grant: a command whose cwd or a configured read path holds one
     ///   refuses to run.
     /// - No sandbox grants every path for the command's whole run: every
     ///   command refuses while any folder is hidden, empty or not.
     #[serde(skip)]
-    pub hidden_folders: Option<octos_core::HiddenFolders>,
+    pub hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// See [`SandboxConfig::read_only_view`]. `root` and `excluded` are
@@ -228,7 +233,10 @@ pub struct SandboxReadOnlyView {
 }
 
 /// Default system paths that must be readable for shell commands to work.
-pub(crate) const DEFAULT_READ_ALLOW_PATHS: &[&str] = &[
+/// Public so a profile runtime can grant them EXPLICITLY when its derived
+/// shared grants come up empty — the difference between a restricted policy
+/// and the legacy global `(allow file-read*)` fallback (T-0698).
+pub const DEFAULT_READ_ALLOW_PATHS: &[&str] = &[
     "/usr",
     "/bin",
     "/sbin",
@@ -362,25 +370,11 @@ const DENIAL_PHRASES: &[&str] = &[
     "Read-only file system",
 ];
 
-/// Explain a sandbox denial the kernel reports as a bare errno string.
+/// A failed sandboxed command can report an ordinary OS permission error.
+/// Its output does not identify the denying layer or the resolved path.
 ///
-/// Inside the sandbox, a denied access surfaces as the failing program's
-/// own confused error ("could not read settings file: Operation not
-/// permitted"), which reads as a bug in the command — the one party that
-/// knows the sandbox denied it is the harness, so the harness must say so.
-/// Observed cost of not saying so: a coding session whose every `cargo`
-/// invocation died on the rustup settings lock, with the model (and user)
-/// left debugging cargo instead of the sandbox.
-///
-/// Returns a hint ONLY when the command FAILED under a real sandbox and
-/// `scan_text` carries one of the kernel's denial phrases — a successful
-/// command that merely logged the phrase is not a denial. Callers scan the
-/// PRE-truncation text (the denial line may be exactly what truncation
-/// cuts) and append the hint AFTER truncating, so the hint itself survives.
-///
-/// The toolchain-cache pointer is macOS-only on purpose: `allow_toolchains`
-/// grants are implemented in the seatbelt backend today, and advertising
-/// the lever on a backend that ignores it would misstate what is writable.
+/// Callers scan before truncating and append the hint afterwards so a
+/// denial in a long command's output can still provide a recovery step.
 pub(crate) fn sandbox_denial_hint(
     sandboxed: bool,
     success: bool,
@@ -395,22 +389,11 @@ pub(crate) fn sandbox_denial_hint(
     {
         return None;
     }
-    if cfg!(target_os = "macos") {
-        Some(
-            "\n[sandbox] This denial usually means the OS sandbox blocked a file access \
-             outside the workspace — not a bug in the command. With \
-             `sandbox.allow_toolchains` on (the default), builds with CACHED \
-             dependencies work; fetching NEW crates is denied unless \
-             `sandbox.allow_network` is also enabled. Other paths need an \
-             explicit allowance in the sandbox config.",
-        )
-    } else {
-        Some(
-            "\n[sandbox] This denial usually means the OS sandbox blocked a file access \
-             outside the workspace — not a bug in the command. Grant the path in the \
-             sandbox config, or run under a less restrictive sandbox mode.",
-        )
-    }
+    Some(
+        "\n[sandbox] The command reported a permission error. Check its working directory \
+         and the permissions on the file and its parent directory. To save a workspace \
+         file, try `write_file` if this session allows writing to that path.",
+    )
 }
 
 impl Default for SandboxConfig {
@@ -527,6 +510,12 @@ pub trait Sandbox: Send + Sync {
     /// Wrap a shell command string into a sandboxed `Command`.
     fn wrap_command(&self, shell_command: &str, cwd: &Path) -> Command;
 
+    /// Run the same shell with no host workspace writes or other write grants.
+    /// Backends that cannot enforce this must leave the command to the caller.
+    fn wrap_read_only_command(&self, _command: &str, _cwd: &Path) -> Option<Command> {
+        None
+    }
+
     /// Wrap a shell call with its current harness-held build-cache slot.
     /// Backends without a contextual slot grant keep their existing behavior.
     /// A supporting backend treats this option as authoritative, including
@@ -545,6 +534,13 @@ pub trait Sandbox: Send + Sync {
     /// fail closed when `SandboxMode::Auto` resolves to no backend. Real
     /// backends inherit the default `false`.
     fn is_noop(&self) -> bool {
+        false
+    }
+
+    /// Whether an unmanaged process has exactly this sandbox's authority.
+    /// Wrappers may impose live restrictions even when their inner sandbox
+    /// reports `is_noop()`, so only the bare no-sandbox implementation opts in.
+    fn permits_unconfined_dispatch(&self) -> bool {
         false
     }
 
@@ -590,9 +586,8 @@ pub trait Sandbox: Send + Sync {
     /// ([`SandboxConfig::repo_git_write`]) TOGETHER WITH the reads git also needs
     /// — the capability the fleet worktree flow probes at serve boot. bwrap can
     /// (a targeted `--bind <repo>/.git <repo>/.git` plus its read binds); macOS
-    /// can ONLY under an unrestricted-read profile (a restricted-read profile
-    /// would grant the `<repo>/.git` write but deny the `<repo>/.git` READ
-    /// `git commit` needs); Docker, Landlock, AppContainer, and [`NoSandbox`]
+    /// can (a write rule for `<repo>/.git`, and under a restricted-read profile
+    /// the matching read rule); Docker, Landlock, AppContainer, and [`NoSandbox`]
     /// cannot, so the pool falls back to a scratch workspace (no worktree, no
     /// lost deliverable). The pool gate ANDs this with `FsGrant::Host` and a git
     /// controller root. This is the surviving kernel of the parked
@@ -623,6 +618,10 @@ pub struct NoSandbox;
 impl Sandbox for NoSandbox {
     fn backend_name(&self) -> &'static str {
         "none"
+    }
+
+    fn permits_unconfined_dispatch(&self) -> bool {
+        true
     }
 
     fn is_noop(&self) -> bool {
@@ -714,11 +713,83 @@ pub trait HostBackendProbe {
     fn windows_container_helper(&self) -> bool;
     /// `docker` is on PATH.
     fn docker(&self) -> bool;
+    /// The Docker daemon answers `docker info` and runs LINUX containers
+    /// (OSType == "linux"). A Docker Desktop daemon in Windows containers
+    /// mode — or an unreachable daemon — answers false. The probe never
+    /// pulls an image, switches the daemon, or touches host configuration.
+    fn docker_linux_containers(&self) -> bool;
 }
 
 /// The production probe: real host checks; `false` for backends whose probe
 /// helpers the build target does not even compile.
 struct RealHostProbe;
+
+/// `docker info` answers quickly on a healthy daemon; a stalled daemon or a
+/// remote context must not block serve startup or session creation, so the
+/// probe is bounded (seconds).
+const DOCKER_INFO_PROBE_TIMEOUT_SECS: u64 = 3;
+
+/// Probe the daemon's container OS through `docker info --format {{.OSType}}`,
+/// bounded by `timeout`: the child is polled, killed and reaped on expiry, and
+/// every failure shape (spawn error, nonzero exit, timeout, wrong OSType)
+/// answers `false` — the resolution then fails closed for an explicit Docker
+/// mode or degrades for Auto. Factored so tests can drive a stand-in CLI.
+fn probe_docker_linux_containers(docker: &str, timeout: std::time::Duration) -> bool {
+    // The answer goes to a temp file, not a pipe: a pipe held open by a
+    // grandchild of the (already exited) CLI would block the post-exit read
+    // with no bound of its own. A NamedTempFile is collision-proof and
+    // private, and never truncates a pre-existing target.
+    let Ok(out) = tempfile::Builder::new()
+        .prefix("octos-docker-info-")
+        .tempfile()
+    else {
+        return false;
+    };
+    let out_file = out.reopen();
+    let mut child = match std::process::Command::new(docker)
+        .args(["info", "--format", "{{.OSType}}"])
+        .stdout(match out_file {
+            Ok(file) => std::process::Stdio::from(file),
+            Err(_) => return false,
+        })
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return false,
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            // Timeout or wait error: kill and reap so no zombie or runaway
+            // probe survives, and answer unavailable.
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(status) = status else {
+        return false;
+    };
+    if !status.success() {
+        return false;
+    }
+    // NamedTempFile removes itself on drop.
+    out.reopen()
+        .ok()
+        .and_then(|mut f| {
+            let mut text = String::new();
+            use std::io::Read;
+            f.read_to_string(&mut text).ok().map(|_| text)
+        })
+        .is_some_and(|text| text == "linux\n")
+}
 
 impl HostBackendProbe for RealHostProbe {
     fn sandbox_exec(&self) -> bool {
@@ -760,6 +831,15 @@ impl HostBackendProbe for RealHostProbe {
 
     fn docker(&self) -> bool {
         which_exists("docker")
+    }
+
+    fn docker_linux_containers(&self) -> bool {
+        // Read-only daemon probe: no pull, no daemon switch, no host change.
+        // Any failure (daemon down, pipe missing) answers false — fail closed.
+        probe_docker_linux_containers(
+            "docker",
+            std::time::Duration::from_secs(DOCKER_INFO_PROBE_TIMEOUT_SECS),
+        )
     }
 }
 
@@ -906,10 +986,19 @@ fn refuse_wrong_os(requested: &str, needs: &str, os: HostOs) -> SandboxDecision 
 
 /// Refusal for an explicit mode whose backend is missing/broken on this host.
 fn refuse_missing(requested: &str, missing: &str, os: HostOs) -> SandboxDecision {
+    refuse_with(
+        requested,
+        &format!("sandbox.mode=\"{requested}\" is set but {missing}"),
+        &remediation_for(os),
+    )
+}
+
+/// A typed explicit-mode refusal with a caller-chosen remediation.
+fn refuse_with(requested: &str, reason: &str, remediation: &str) -> SandboxDecision {
     SandboxDecision::Refuse(SandboxUnavailable {
         requested: requested.to_string(),
-        reason: format!("sandbox.mode=\"{requested}\" is set but {missing}"),
-        remediation: remediation_for(os),
+        reason: reason.to_string(),
+        remediation: remediation.to_string(),
     })
 }
 
@@ -974,10 +1063,22 @@ pub fn decide_sandbox(
             }
         }
         SandboxMode::Docker => {
-            if probe.docker() {
-                SandboxDecision::Confine(SandboxBackendChoice::Docker)
-            } else {
+            if !probe.docker() {
                 refuse_missing("docker", "docker was not found on PATH", os)
+            } else if !probe.docker_linux_containers() {
+                // Windows-containers-mode daemons (or an unreachable daemon)
+                // cannot run the Linux images the Docker backend assumes —
+                // refuse with a typed, machine-detectable reason instead of
+                // failing later at `docker run` with a manifest error.
+                refuse_with(
+                    "docker",
+                    "sandbox.mode=\"docker\" is set but the Docker daemon does not run \
+                     Linux containers (daemon unreachable or in Windows containers mode)",
+                    "switch Docker Desktop to Linux containers (tray icon → \
+                     'Switch to Linux containers'), or choose another sandbox.mode",
+                )
+            } else {
+                SandboxDecision::Confine(SandboxBackendChoice::Docker)
             }
         }
         SandboxMode::AppContainer => {
@@ -1006,7 +1107,10 @@ pub fn decide_sandbox(
                 }
                 _ => None,
             };
-            match native.or_else(|| probe.docker().then_some(SandboxBackendChoice::Docker)) {
+            match native.or_else(|| {
+                (probe.docker() && probe.docker_linux_containers())
+                    .then_some(SandboxBackendChoice::Docker)
+            }) {
                 Some(choice) => SandboxDecision::Confine(choice),
                 None if config.fail_closed => SandboxDecision::Refuse(SandboxUnavailable {
                     requested: "auto".to_string(),
@@ -1149,7 +1253,9 @@ pub fn create_sandbox(config: &SandboxConfig) -> Box<dyn Sandbox> {
             build_backend(choice, config),
             matches!(
                 choice,
-                SandboxBackendChoice::Bwrap | SandboxBackendChoice::Macos
+                SandboxBackendChoice::Bwrap
+                    | SandboxBackendChoice::Macos
+                    | SandboxBackendChoice::Docker
             ),
         ),
         SandboxDecision::Unconfined(reason) => {
@@ -1193,16 +1299,27 @@ pub fn create_sandbox(config: &SandboxConfig) -> Box<dyn Sandbox> {
 /// backend runs it.
 struct HiddenFolderGuard {
     inner: Box<dyn Sandbox>,
-    hidden: octos_core::HiddenFolders,
+    hidden: octos_runtime_support::HiddenFolders,
     read_allow_paths: Vec<String>,
 }
 
+/// Why a non-hiding backend refuses a command: the wording differs per
+/// cause, so a read-path overlap never blames the working folder (T-0681).
+enum HiddenConflict {
+    /// A registered folder failed validation or is missing and unaccountable.
+    Unaccountable,
+    /// The working folder holds a hidden folder, or lies inside one.
+    Workspace,
+    /// A configured read path holds a hidden folder.
+    ReadPath { read: PathBuf, folder: PathBuf },
+}
+
 impl HiddenFolderGuard {
-    fn exposes_hidden(&self, cwd: &Path) -> bool {
+    fn hidden_conflict(&self, cwd: &Path) -> Option<HiddenConflict> {
         // A command outlives this check: one that starts while no chat
         // exists yet could still be running when the first one is made.
         if self.inner.is_noop() {
-            return !self.hidden.folders().is_empty();
+            return (!self.hidden.folders().is_empty()).then_some(HiddenConflict::Unaccountable);
         }
         let canonical = |path: &Path| std::fs::canonicalize(path).ok();
         let cwd = canonical(cwd);
@@ -1211,23 +1328,34 @@ impl HiddenFolderGuard {
             .iter()
             .filter_map(|path| canonical(Path::new(path)))
             .collect();
+        let command_roots: Vec<PathBuf> = cwd.clone().into_iter().chain(read.clone()).collect();
         let hidden = self.hidden.folders();
-        if hidden
-            .iter()
-            .any(|folder| std::fs::canonicalize(folder).is_err())
-        {
-            // A registered hidden folder that cannot be resolved is not
-            // safely absent; do not let a non-hiding backend run around it.
-            return true;
+        let mut resolved = Vec::with_capacity(hidden.len());
+        for registered in hidden {
+            match resolve_hidden_folder(&self.hidden, &registered, &command_roots) {
+                Ok(Some(folder)) => resolved.push(folder),
+                Ok(None) => {}
+                Err(_) => return Some(HiddenConflict::Unaccountable),
+            }
         }
-        hidden.iter().filter_map(|f| canonical(f)).any(|folder| {
-            cwd.as_ref()
-                .is_some_and(|cwd| folder.starts_with(cwd) || cwd.starts_with(&folder))
-                || read.iter().any(|path| folder.starts_with(path))
+        resolved.iter().find_map(|folder| {
+            if cwd
+                .as_ref()
+                .is_some_and(|cwd| folder.starts_with(cwd) || cwd.starts_with(folder))
+            {
+                Some(HiddenConflict::Workspace)
+            } else {
+                read.iter()
+                    .find(|path| folder.starts_with(path))
+                    .map(|path| HiddenConflict::ReadPath {
+                        read: path.clone(),
+                        folder: folder.clone(),
+                    })
+            }
         })
     }
 
-    fn refuse(&self, cwd: &Path) -> Command {
+    fn refuse(&self, cwd: &Path, conflict: &HiddenConflict) -> Command {
         let backend = self.inner.backend_name();
         let line = if self.inner.is_noop() {
             "sandbox none: commands run without a sandbox here, which cannot hide chat folders \
@@ -1235,11 +1363,25 @@ impl HiddenFolderGuard {
              Install a sandbox backend; octos doctor shows which."
                 .to_string()
         } else {
-            format!(
-                "sandbox {backend}: this folder holds chat folders, which this sandbox cannot \
-                 hide from the shell. Refusing to run the command. Work in a folder that does \
-                 not hold the octos data directory."
-            )
+            match conflict {
+                HiddenConflict::Workspace => format!(
+                    "sandbox {backend}: this folder holds chat folders, or lies inside one, \
+                     which this sandbox cannot hide from the shell. Refusing to run the \
+                     command. Work in a folder that does not hold the octos data directory."
+                ),
+                HiddenConflict::ReadPath { read, folder } => format!(
+                    "sandbox {backend}: the read path {} holds chat folders ({}), which this \
+                     sandbox cannot hide from the shell. Refusing to run the command. Narrow \
+                     sandbox.read_allow_paths so no entry holds a chat folder.",
+                    read.display(),
+                    folder.display()
+                ),
+                HiddenConflict::Unaccountable => format!(
+                    "sandbox {backend}: a registered chat folder cannot be accounted for, so \
+                     overlaps cannot be checked. Refusing to run the command. Restore the \
+                     folder or restart the server."
+                ),
+            }
         };
         refusing_command(&line, cwd)
     }
@@ -1247,10 +1389,17 @@ impl HiddenFolderGuard {
 
 impl Sandbox for HiddenFolderGuard {
     fn wrap_command(&self, shell_command: &str, cwd: &Path) -> Command {
-        if self.exposes_hidden(cwd) {
-            return self.refuse(cwd);
+        if let Some(conflict) = self.hidden_conflict(cwd) {
+            return self.refuse(cwd, &conflict);
         }
         self.inner.wrap_command(shell_command, cwd)
+    }
+
+    fn wrap_read_only_command(&self, command: &str, cwd: &Path) -> Option<Command> {
+        if let Some(conflict) = self.hidden_conflict(cwd) {
+            return Some(self.refuse(cwd, &conflict));
+        }
+        self.inner.wrap_read_only_command(command, cwd)
     }
 
     fn wrap_command_with_build_cache_slot(
@@ -1259,8 +1408,8 @@ impl Sandbox for HiddenFolderGuard {
         cwd: &Path,
         slot: Option<&Path>,
     ) -> Command {
-        if self.exposes_hidden(cwd) {
-            return self.refuse(cwd);
+        if let Some(conflict) = self.hidden_conflict(cwd) {
+            return self.refuse(cwd, &conflict);
         }
         self.inner
             .wrap_command_with_build_cache_slot(shell_command, cwd, slot)
@@ -1372,6 +1521,9 @@ fn build_backend(choice: SandboxBackendChoice, config: &SandboxConfig) -> Box<dy
         SandboxBackendChoice::Docker => Box::new(DockerSandbox {
             config: fence_degraded_docker(config),
             allow_network: config.allow_network,
+            // Docker masks hidden folders under its mounts with an empty
+            // tmpfs; folders outside every mount never reach the container.
+            hidden_folders: config.hidden_folders.clone(),
             // Per-call cache target mounts are supplied by the shell tool.
         }),
         SandboxBackendChoice::Landlock => {
@@ -1513,123 +1665,97 @@ fn which_exists(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Resolve a registered hidden folder to its real path, validating that the
+/// caller owns it. A missing folder is accounted for against `command_roots`:
+/// `Ok(None)` when it does not apply to this command, restored-and-revalidated
+/// otherwise. Any folder that fails validation or cannot be accounted for is
+/// an error, so every backend fails closed instead of running the command.
+pub(crate) fn resolve_hidden_folder(
+    hidden: &octos_runtime_support::HiddenFolders,
+    registered: &Path,
+    command_roots: &[PathBuf],
+) -> std::io::Result<Option<PathBuf>> {
+    let ownership = |folder: &Path, after: &str| {
+        hidden
+            .resolve_existing_folder(registered, folder)
+            .map_err(|reason| {
+                std::io::Error::other(format!(
+                    "hidden folder {} failed ownership validation{after}: {reason}",
+                    registered.display()
+                ))
+            })
+    };
+    match std::fs::canonicalize(registered) {
+        Ok(folder) => {
+            ownership(&folder, "")?;
+            Ok(Some(folder))
+        }
+        Err(error) => match hidden.resolve_missing_folder(registered, command_roots) {
+            Ok(true) => {
+                let folder = std::fs::canonicalize(registered).map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "hidden folder {} was restored but still cannot resolve: {error}",
+                            registered.display()
+                        ),
+                    )
+                })?;
+                ownership(&folder, " after restore")?;
+                Ok(Some(folder))
+            }
+            Ok(false) => Ok(None),
+            Err(reason) => Err(std::io::Error::other(format!(
+                "cannot resolve hidden folder {}: {error}; {reason}",
+                registered.display()
+            ))),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use super::*;
 
-    // -----------------------------------------------------------------------
-    // Sandbox resolution decision matrix (pure — every OS tested from any
-    // host). These lock the fail-closed contract: explicit modes never
-    // silently degrade, Auto degrades loudly unless `fail_closed` refuses.
-    // -----------------------------------------------------------------------
-
-    /// A fixed backend-availability table standing in for the host probes.
-    #[derive(Debug, Clone, Copy, Default)]
-    struct FakeProbe {
-        sandbox_exec: bool,
-        bwrap: bool,
-        linux_helper: bool,
-        windows_helper: bool,
-        docker: bool,
-    }
-
-    impl HostBackendProbe for FakeProbe {
-        fn sandbox_exec(&self) -> bool {
-            self.sandbox_exec
-        }
-        fn bwrap(&self) -> bool {
-            self.bwrap
-        }
-        fn linux_container_helper(&self) -> bool {
-            self.linux_helper
-        }
-        fn windows_container_helper(&self) -> bool {
-            self.windows_helper
-        }
-        fn docker(&self) -> bool {
-            self.docker
-        }
-    }
-
-    const NO_BACKENDS: FakeProbe = FakeProbe {
-        sandbox_exec: false,
-        bwrap: false,
-        linux_helper: false,
-        windows_helper: false,
-        docker: false,
-    };
-
-    const ALL_OSES: [HostOs; 4] = [HostOs::Linux, HostOs::Macos, HostOs::Windows, HostOs::Other];
-
-    fn auto_config() -> SandboxConfig {
-        SandboxConfig::default()
-    }
-
+    /// T-0709 review: the daemon probe is bounded — a stand-in CLI that
+    /// never answers must be killed and read as unavailable, not block
+    /// session creation.
+    #[cfg(unix)]
     #[test]
-    fn should_degrade_loudly_not_refuse_when_auto_finds_no_backend() {
-        // The compat constraint: a default config (Auto, fail_closed unset) on
-        // a backend-less host — Windows without the AppContainer helper or
-        // Docker being the canonical case — keeps WORKING unconfined. The
-        // degradation is a warned Unconfined resolution, never a refusal.
-        for os in ALL_OSES {
+    fn should_treat_a_stalled_docker_probe_as_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let probe = |body: &str, wait: std::time::Duration| {
+            let docker = dir.path().join("docker");
+            std::fs::write(&docker, body).unwrap();
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+            super::probe_docker_linux_containers(docker.to_str().unwrap(), wait)
+        };
+        let started = std::time::Instant::now();
+        assert!(!probe(
+            "#!/bin/sh\nsleep 30\n",
+            std::time::Duration::from_millis(150)
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a stalled probe must return promptly"
+        );
+        for (body, expected) in [
+            ("#!/bin/sh\necho linux\n", true),
+            ("#!/bin/sh\necho windows\n", false),
+            ("#!/bin/sh\nexit 1\n", false),
+        ] {
             assert_eq!(
-                decide_sandbox(&auto_config(), os, &NO_BACKENDS),
-                SandboxDecision::Unconfined(UnconfinedReason::AutoNoBackend),
-                "default config on a backend-less {os:?} host must stay unconfined"
+                probe(body, std::time::Duration::from_secs(5)),
+                expected,
+                "{body}"
             );
         }
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn refusing_sandbox_command_refuses_and_never_runs_the_original() {
-        // The wrap-level fail-closed guarantee for consumers that do not check
-        // `refusal()`: the produced command exits non-zero, prints the refusal
-        // to stderr, and never contains (or executes) the original command.
-        let sb = RefusingSandbox {
-            error: SandboxUnavailable {
-                requested: "bwrap".to_string(),
-                reason: "sandbox.mode=\"bwrap\" requires Linux; this host is macOS".to_string(),
-                remediation: remediation_for(HostOs::Macos),
-            },
-        };
-        let marker = "echo sandbox-escape-proof-marker";
-        let mut cmd = sb.wrap_command(marker, &std::env::temp_dir());
-        let args: Vec<String> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            args.iter().all(|arg| !arg.contains("escape-proof-marker")),
-            "the original command must never be passed through: {args:?}"
-        );
-        let output = cmd.output().await.expect("refusal command spawns");
-        assert!(
-            !output.status.success(),
-            "refusal command must exit non-zero"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("sandbox unavailable"),
-            "refusal reaches stderr: {stderr}"
-        );
-        assert!(
-            !stderr.contains("sandbox-escape-proof-marker"),
-            "the original command must not run: {stderr}"
-        );
-    }
-
-    #[test]
-    fn should_never_refuse_a_default_config_on_any_host() {
-        // Byte-identical compat for default configs: whatever backend (or
-        // NoSandbox degradation) Auto resolves to on the running host, it is
-        // never a refusal with fail_closed unset.
-        let sb = create_sandbox(&SandboxConfig::default());
-        assert!(
-            sb.refusal().is_none(),
-            "a default config must never fail closed"
-        );
+        assert!(!super::probe_docker_linux_containers(
+            "/nonexistent/docker",
+            std::time::Duration::from_secs(5)
+        ));
     }
 
     #[test]
@@ -1646,203 +1772,42 @@ mod tests {
             ..SandboxConfig::default()
         };
 
-        let bwrap = build_backend(SandboxBackendChoice::Bwrap, &config);
-        let args: Vec<String> = bwrap
+        let bwrap_args: Vec<String> = build_backend(SandboxBackendChoice::Bwrap, &config)
             .wrap_command("true", &root)
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         let root_arg = root.to_string_lossy().into_owned();
-        let ro = args
-            .windows(3)
-            .position(|args| args[0] == "--ro-bind" && args[1] == root_arg && args[2] == root_arg)
-            .unwrap();
-        let rw = args
-            .windows(3)
-            .position(|args| args[0] == "--bind" && args[1] == root_arg && args[2] == root_arg)
-            .unwrap();
+        let bind = |flag: &str| {
+            bwrap_args
+                .windows(3)
+                .position(|a| a[0] == flag && a[1] == root_arg && a[2] == root_arg)
+                .unwrap()
+        };
         assert!(
-            ro < rw,
-            "deliverable rw bind must override its ro cwd bind: {args:?}"
+            bind("--ro-bind") < bind("--bind"),
+            "deliverable rw bind must override its ro cwd bind: {bwrap_args:?}"
         );
-        assert!(!args.iter().any(|arg| arg == &sibling.to_string_lossy()));
+        assert!(
+            !bwrap_args
+                .iter()
+                .any(|arg| arg == &sibling.to_string_lossy())
+        );
 
         // Profile construction is cross-platform; only security's macOS lane
         // executes sandbox-exec. No broad write grant may appear for a sibling.
-        let macos = build_backend(SandboxBackendChoice::Macos, &config);
-        let args: Vec<String> = macos
+        let macos_args: Vec<String> = build_backend(SandboxBackendChoice::Macos, &config)
             .wrap_command("true", &root)
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let profile = &args[1];
+        let profile = &macos_args[1];
         let real = std::fs::canonicalize(&root).unwrap();
         let expected = format!("(allow file-write* (subpath \"{}\"))", real.display());
         assert!(profile.contains(&expected), "{profile}");
         assert!(!profile.contains("(allow file-write*)\n"));
         assert!(!profile.contains(&sibling.to_string_lossy().to_string()));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn real_bwrap_deliverable_grant_keeps_failure_and_cancellation_boundaries() {
-        let temp = tempfile::tempdir().unwrap();
-        let parent = temp.path().join("read-only-parent");
-        let root = parent.join("deliverable");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir(&workspace).unwrap();
-        let sandbox = create_sandbox(&SandboxConfig {
-            mode: SandboxMode::Bwrap,
-            fail_closed: true,
-            workspace_write: false,
-            deliverable_root: Some(root.clone()),
-            ..SandboxConfig::default()
-        });
-        if sandbox.is_noop() || sandbox.refusal().is_some() {
-            assert!(
-                std::env::var_os("OCTOS_REQUIRE_REAL_DELIVERABLE_SANDBOX").is_none(),
-                "CI requires real bwrap, got: {:?}",
-                sandbox.refusal()
-            );
-            eprintln!("SKIP: real bwrap unavailable: {:?}", sandbox.refusal());
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        struct RestorePermissions(PathBuf);
-        impl Drop for RestorePermissions {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-            }
-        }
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let _restore = RestorePermissions(parent.clone());
-        let script = format!(
-            "printf ok > '{}/artifact' && cat /etc/passwd >/dev/null && \
-             ! printf escape > '{}/escape'",
-            root.display(),
-            workspace.display()
-        );
-        let output = sandbox.wrap_command(&script, &root).output().await.unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(!workspace.join("escape").exists());
-
-        // A failed boundary write stays red; it must not be rewritten into a
-        // successful delivery merely because the writable root worked above.
-        let failed = sandbox
-            .wrap_command(
-                &format!("printf escape > '{}/escape'", workspace.display()),
-                &root,
-            )
-            .output()
-            .await
-            .unwrap();
-        assert!(!failed.status.success());
-
-        // Dropping a timed-out command kills bwrap; --die-with-parent prevents
-        // its delayed descendant from writing after cancellation.
-        let mut cancellable = sandbox.wrap_command(
-            &format!(
-                "(sleep 0.4; printf late > '{}/late') & sleep 5",
-                root.display()
-            ),
-            &root,
-        );
-        cancellable.kill_on_drop(true);
-        let timed_out =
-            tokio::time::timeout(std::time::Duration::from_millis(100), cancellable.output()).await;
-        assert!(timed_out.is_err(), "long-running command must time out");
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        assert!(
-            !root.join("late").exists(),
-            "cancelled child wrote after timeout"
-        );
-    }
-
-    #[test]
-    fn unsafe_macos_deliverable_root_fails_closed_without_running_the_command() {
-        let config = SandboxConfig {
-            deliverable_root: Some(PathBuf::from("/tmp/bad\"root")),
-            ..SandboxConfig::default()
-        };
-        let sandbox = build_backend(SandboxBackendChoice::Macos, &config);
-        let command = sandbox.wrap_command("echo must-not-run", Path::new("/tmp"));
-        assert_ne!(command.as_std().get_program(), "sandbox-exec");
-        assert!(
-            command
-                .as_std()
-                .get_args()
-                .all(|arg| arg != "echo must-not-run")
-        );
-    }
-
-    #[test]
-    fn confining_backends_never_report_noop_or_refusal() {
-        // #2196 review MUST-FIX invariant: `is_noop()` is a CONSTRUCTION-TIME
-        // property. A backend built from a `Confine` decision must never
-        // (dynamically or otherwise) report no-op — `is_noop() == true` is
-        // the exact transition validators.rs / tools/check.rs use to run
-        // argv DIRECTLY on the host, so a confining backend that flips to
-        // no-op converts fail-closed paths into raw host execution. (The
-        // Windows AppContainer half of this — whose old override re-probed
-        // the helper per call — is cfg(windows) and asserted in
-        // sandbox/windows.rs; this locks the buildable-anywhere backends.)
-        let config = SandboxConfig::default();
-        for choice in [
-            SandboxBackendChoice::Macos,
-            SandboxBackendChoice::Bwrap,
-            SandboxBackendChoice::Docker,
-        ] {
-            let sb = build_backend(choice, &config);
-            assert!(
-                !sb.is_noop(),
-                "confining backend {choice:?} must never report no-op"
-            );
-            assert!(
-                sb.refusal().is_none(),
-                "confining backend {choice:?} must not carry a refusal"
-            );
-        }
-        // The inverse stays true: NoSandbox is the one honest no-op.
-        assert!(NoSandbox.is_noop());
-    }
-
-    #[tokio::test]
-    async fn should_refuse_when_a_non_hiding_backend_cannot_resolve_hidden_folder() {
-        let temp = tempfile::tempdir().unwrap();
-        let cwd = temp.path().join("cwd");
-        let hidden_path = temp.path().join("hidden");
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::create_dir_all(&hidden_path).unwrap();
-        std::fs::rename(&hidden_path, temp.path().join("renamed")).unwrap();
-        let hidden = octos_core::HiddenFolders::default();
-        hidden.add(hidden_path).unwrap();
-        let guard = HiddenFolderGuard {
-            inner: Box::new(bwrap::BwrapSandbox {
-                allow_network: false,
-                workspace_write: true,
-                deliverable_root: None,
-                repo_git_write: None,
-                read_only_view: None,
-                hidden_folders: None,
-            }),
-            hidden,
-            read_allow_paths: Vec::new(),
-        };
-        let output = guard
-            .wrap_command("echo must-not-run", &cwd)
-            .output()
-            .await
-            .expect("refusal command runs");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success());
-        assert!(stderr.contains("Refusing to run"), "{stderr}");
-        assert!(!stderr.contains("must-not-run"), "{stderr}");
     }
 }

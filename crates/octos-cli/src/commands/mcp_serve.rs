@@ -205,6 +205,26 @@ impl McpServeCommand {
 #[cfg(feature = "api")]
 const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
 
+/// Slow-client and connection bounds for the HTTP transport (#1598). A client
+/// that trickles its request headers or body is disconnected or answered with
+/// 408 instead of pinning a connection forever, and at most `max_connections`
+/// connections are served at once; further clients wait in the kernel accept
+/// backlog until a slot frees.
+#[cfg(feature = "api")]
+#[derive(Debug, Clone, Copy)]
+struct HttpLimits {
+    header_read: std::time::Duration,
+    body_read: std::time::Duration,
+    max_connections: usize,
+}
+
+#[cfg(feature = "api")]
+const HTTP_LIMITS: HttpLimits = HttpLimits {
+    header_read: std::time::Duration::from_secs(10),
+    body_read: std::time::Duration::from_secs(30),
+    max_connections: 64,
+};
+
 /// rmcp tower service (from octos-agent) behind a bearer-token gate. Extracted
 /// from [`serve_http`] so the gate can be exercised by an integration test
 /// without binding a well-known port.
@@ -216,12 +236,13 @@ fn mcp_http_router(
     server: McpServer,
     token: String,
     allow_non_loopback: bool,
+    body_read: std::time::Duration,
 ) -> (axum::Router, tokio_util::sync::CancellationToken) {
     use std::sync::Arc;
 
     use axum::extract::{Request, State};
     use axum::http::StatusCode;
-    use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH};
+    use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH};
     use axum::middleware::{self, Next};
     use axum::response::{IntoResponse, Response};
     use axum::{Router, body::Body};
@@ -231,8 +252,14 @@ fn mcp_http_router(
     /// oversized `Content-Length` is rejected (413) before any bytes are read;
     /// otherwise the body is buffered with a cap — which also makes an
     /// over-limit *chunked* body (no `Content-Length`) surface as 413 instead of
-    /// the 500 rmcp would map a mid-read length-limit error to.
-    async fn gate(State(token): State<Arc<String>>, request: Request, next: Next) -> Response {
+    /// the 500 rmcp would map a mid-read length-limit error to. A body that
+    /// does not finish arriving within `body_read` gets 408.
+    async fn gate(
+        State(gate): State<Arc<(String, std::time::Duration)>>,
+        request: Request,
+        next: Next,
+    ) -> Response {
+        let (token, body_read) = (&gate.0, gate.1);
         let provided = request
             .headers()
             .get(AUTHORIZATION)
@@ -242,7 +269,13 @@ fn mcp_http_router(
                 octos_core::constant_time_eq(candidate.as_bytes(), token.as_bytes())
             });
         if !authorized {
-            return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+            // Close, so an unauthenticated client cannot keep the slot alive.
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(CONNECTION, "close")],
+                "authentication required",
+            )
+                .into_response();
         }
         // Fast-reject a *declared* oversized body before reading any of it, so a
         // bearer holder cannot pin a connection open by announcing a huge
@@ -258,20 +291,90 @@ fn mcp_http_router(
         }
         // Chunked / unknown-length bodies are still bounded during the read.
         let (parts, body) = request.into_parts();
-        match axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES).await {
-            Ok(bytes) => {
+        match tokio::time::timeout(body_read, axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES)).await
+        {
+            Ok(Ok(bytes)) => {
                 next.run(Request::from_parts(parts, Body::from(bytes)))
                     .await
             }
-            Err(_) => (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response(),
+            Ok(Err(_)) => (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response(),
+            Err(_) => (StatusCode::REQUEST_TIMEOUT, "request body read timed out").into_response(),
         }
     }
 
     let (service, cancel) = server.streamable_http_service(allow_non_loopback);
     let router = Router::new()
         .fallback_service(service)
-        .layer(middleware::from_fn_with_state(Arc::new(token), gate));
+        .layer(middleware::from_fn_with_state(
+            Arc::new((token, body_read)),
+            gate,
+        ));
     (router, cancel)
+}
+
+/// Serve `app` on `listener` until `shutdown` resolves, then drain open
+/// connections. Replaces `axum::serve`, which installs no hyper timer and so
+/// cannot time out a client that never finishes its request headers (#1598).
+#[cfg(feature = "api")]
+async fn serve_mcp_connections(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    limits: HttpLimits,
+    shutdown: impl std::future::Future<Output = ()>,
+) {
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+    use hyper_util::server::conn::auto::Builder;
+    use hyper_util::server::graceful::GracefulShutdown;
+    use hyper_util::service::TowerToHyperService;
+
+    let slots = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
+    let graceful = GracefulShutdown::new();
+    // HTTP/1 only: the auto builder's HTTP/2-preface sniff runs before any
+    // hyper timer, so a client that connects and sends nothing would hold a
+    // slot forever. rmcp's Streamable HTTP clients speak HTTP/1.1.
+    let mut builder = Builder::new(TokioExecutor::new()).http1_only();
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read);
+    tokio::pin!(shutdown);
+    loop {
+        // Take a slot BEFORE accepting, so excess clients queue in the kernel
+        // backlog instead of each costing a task and buffers.
+        if slots.available_permits() == 0 {
+            tracing::warn!(
+                max_connections = limits.max_connections,
+                "mcp-serve http connection limit reached; new clients wait in the accept backlog"
+            );
+        }
+        let slot = tokio::select! {
+            slot = slots.clone().acquire_owned() => slot.expect("semaphore is never closed"),
+            () = &mut shutdown => break,
+        };
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    // e.g. EMFILE: back off instead of spinning on the error.
+                    tracing::warn!(%error, "mcp-serve http accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+            () = &mut shutdown => break,
+        };
+        let connection = builder
+            .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app.clone()))
+            .into_owned();
+        let connection = graceful.watch(connection);
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                tracing::debug!(%error, "mcp-serve http connection ended with an error");
+            }
+            drop(slot);
+        });
+    }
+    graceful.shutdown().await;
 }
 
 /// Serve the MCP Streamable HTTP transport on `bind`, gating every request
@@ -292,23 +395,21 @@ async fn serve_http(server: McpServer, bind: SocketAddr, token: String) -> Resul
         );
     }
 
-    let (app, cancel) = mcp_http_router(server, token, allow_non_loopback);
+    let (app, cancel) = mcp_http_router(server, token, allow_non_loopback, HTTP_LIMITS.body_read);
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .wrap_err_with(|| format!("failed to bind MCP server on {bind}"))?;
     let addr = listener.local_addr().unwrap_or(bind);
     tracing::info!(%addr, "octos mcp-serve http bound (streamable HTTP, bearer required)");
 
-    // Serve until Ctrl+C / SIGTERM. On shutdown, cancel the rmcp service so live
-    // SSE sessions terminate immediately — otherwise axum's graceful drain would
-    // block on those long-lived streams.
-    axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            cancel.cancel();
-        })
-        .await
-        .wrap_err("mcp-serve http server error")?;
+    // Serve until Ctrl+C. On shutdown, cancel the rmcp service so live SSE
+    // sessions terminate immediately — otherwise the graceful drain would block
+    // on those long-lived streams.
+    serve_mcp_connections(listener, app, HTTP_LIMITS, async move {
+        let _ = tokio::signal::ctrl_c().await;
+        cancel.cancel();
+    })
+    .await;
     Ok(())
 }
 
@@ -391,8 +492,6 @@ pub struct AgentLlmFactory {
 }
 
 enum AgentLlmFactoryKind {
-    /// A provider that can be cloned (behind an Arc) for each session.
-    Shared(Arc<dyn LlmProvider>),
     /// A lazy factory that reads config on demand. Used by the production
     /// `McpServeCommand::run_async` path.
     Config(Box<Config>),
@@ -406,16 +505,8 @@ impl AgentLlmFactory {
         })
     }
 
-    /// Build from a preconstructed provider — used by integration tests.
-    pub fn scripted(provider: Arc<dyn LlmProvider>) -> Self {
-        Self {
-            inner: AgentLlmFactoryKind::Shared(provider),
-        }
-    }
-
     fn build_provider(&self) -> Result<Arc<dyn LlmProvider>, McpServerError> {
         match &self.inner {
-            AgentLlmFactoryKind::Shared(p) => Ok(p.clone()),
             AgentLlmFactoryKind::Config(config) => {
                 let provider_name = config
                     .provider
@@ -474,11 +565,6 @@ impl RealSessionDispatch {
     /// Production constructor.
     pub fn new(config: SessionDispatchConfig, factory: AgentLlmFactory) -> Self {
         Self { config, factory }
-    }
-
-    /// Alias used by integration tests for visibility.
-    pub fn new_for_test(config: SessionDispatchConfig, factory: AgentLlmFactory) -> Self {
-        Self::new(config, factory)
     }
 }
 
@@ -614,23 +700,24 @@ impl McpSessionDispatch for RealSessionDispatch {
         // the local chat + session-actor wiring — the MCP-served child
         // session must honour the same preflight-token budget and preserved
         // artifacts declared in workspace_policy.toml.
-        if let Ok(Some(workspace_policy)) = octos_agent::read_workspace_policy(&self.config.cwd) {
-            if let Some(compaction_policy) = workspace_policy.compaction.clone() {
-                use octos_agent::compaction::CompactionRunner;
-                use octos_agent::workspace_policy::CompactionSummarizerKind;
-                let runner = match compaction_policy.summarizer {
-                    CompactionSummarizerKind::LlmIterative => {
-                        CompactionRunner::with_provider(compaction_policy, llm.clone())
-                    }
-                    CompactionSummarizerKind::Extractive => {
-                        CompactionRunner::new(compaction_policy)
-                    }
+        let workspace_policy = octos_agent::read_workspace_policy(&self.config.cwd)
+            .ok()
+            .flatten();
+        if let Some(wp) = &workspace_policy
+            && let Some(compaction_policy) = wp.compaction.clone()
+        {
+            use octos_agent::compaction::CompactionRunner;
+            use octos_agent::workspace_policy::CompactionSummarizerKind;
+            let runner = match compaction_policy.summarizer {
+                CompactionSummarizerKind::LlmIterative => {
+                    CompactionRunner::with_provider(compaction_policy, llm.clone())
                 }
-                .with_workspace_policy(&workspace_policy);
-                agent = agent
-                    .with_compaction_runner(Arc::new(runner))
-                    .with_compaction_workspace(workspace_policy);
+                CompactionSummarizerKind::Extractive => CompactionRunner::new(compaction_policy),
             }
+            .with_workspace_policy(wp);
+            agent = agent
+                .with_compaction_runner(Arc::new(runner))
+                .with_compaction_workspace(wp.clone());
         }
 
         // Run the task — this is the same code path the local chat command
@@ -654,19 +741,7 @@ impl McpSessionDispatch for RealSessionDispatch {
                 },
                 TaskContext {
                     working_dir: self.config.cwd.clone(),
-                    working_memory: vec![octos_core::Message {
-                        role: octos_core::MessageRole::User,
-                        content: prompt,
-                        media: vec![],
-                        tool_calls: None,
-                        tool_call_id: None,
-                        reasoning_content: None,
-                        client_message_id: None,
-                        thread_id: None,
-                        timestamp: chrono::Utc::now(),
-                        source: None,
-                        participant: None,
-                    }],
+                    working_memory: vec![octos_core::Message::user(prompt)],
                     ..Default::default()
                 },
             )
@@ -675,24 +750,22 @@ impl McpSessionDispatch for RealSessionDispatch {
         let task_result = match agent.run_task(&task).await {
             Ok(result) => result,
             Err(err) => {
-                observer.mark_state(TaskLifecycleState::Failed);
-                return Ok(McpSessionOutcome {
-                    final_state: TaskLifecycleState::Failed,
-                    artifact_path: None,
-                    artifact_content: None,
-                    validator_results: Vec::new(),
-                    cost: McpSessionCost::default(),
-                    error: Some(format!("llm_error: {err}")),
-                });
+                return Ok(failed_outcome(
+                    observer,
+                    Vec::new(),
+                    McpSessionCost::default(),
+                    format!("llm_error: {err}"),
+                ));
             }
         };
+
+        let cost = McpSessionCost::from(&task_result.token_usage);
 
         // `run_task` reports budget exhaustion and other soft terminal failures
         // as `Ok(TaskResult { success: false, .. })`. Do not verify a pre-existing
         // artifact in that case: accepting stale output would turn an
         // unsuccessful ARC attempt into Ready.
         if !task_result.success {
-            observer.mark_state(TaskLifecycleState::Failed);
             let detail = task_result.output.trim();
             let error = if detail.is_empty() {
                 "session_failed: agent task reported unsuccessful completion without an explanatory message"
@@ -700,14 +773,7 @@ impl McpSessionDispatch for RealSessionDispatch {
             } else {
                 format!("session_failed: agent task reported unsuccessful completion: {detail}")
             };
-            return Ok(McpSessionOutcome {
-                final_state: TaskLifecycleState::Failed,
-                artifact_path: None,
-                artifact_content: None,
-                validator_results: Vec::new(),
-                cost: McpSessionCost::from(&task_result.token_usage),
-                error: Some(error),
-            });
+            return Ok(failed_outcome(observer, Vec::new(), cost, error));
         }
 
         observer.mark_state(TaskLifecycleState::Verifying);
@@ -718,6 +784,7 @@ impl McpSessionDispatch for RealSessionDispatch {
         // records in its ledger. Missing policy → empty vec (not an error).
         let validator_results = run_completion_validators(
             &self.config.cwd,
+            workspace_policy.as_ref(),
             contract,
             &tools,
             &effective_sandbox_config,
@@ -730,30 +797,24 @@ impl McpSessionDispatch for RealSessionDispatch {
         //   3. First file in `files_to_send`.
         let artifact_path = resolve_artifact_path(
             &self.config.cwd,
+            workspace_policy.as_ref(),
             expected_artifact.as_deref(),
             artifact_name,
             &task_result.files_to_send,
         );
 
-        let cost = McpSessionCost::from(&task_result.token_usage);
-
         // Any required validator failure blocks terminal success — mirrors
         // the local `enforce_spawn_task_contract` path.
-        let required_validator_failed = validator_results
+        if validator_results
             .iter()
-            .any(|outcome| !outcome.required_gate_passed());
-        if required_validator_failed {
-            observer.mark_state(TaskLifecycleState::Failed);
-            return Ok(McpSessionOutcome {
-                final_state: TaskLifecycleState::Failed,
-                artifact_path: None,
-                artifact_content: None,
+            .any(|outcome| !outcome.required_gate_passed())
+        {
+            return Ok(failed_outcome(
+                observer,
                 validator_results,
                 cost,
-                error: Some(
-                    "contract_failed: required completion-phase validator failed; hint: inspect the validator_results entries with status != pass before delivering the artifact".into(),
-                ),
-            });
+                "contract_failed: required completion-phase validator failed; hint: inspect the validator_results entries with status != pass before delivering the artifact",
+            ));
         }
 
         match artifact_path {
@@ -764,15 +825,12 @@ impl McpSessionDispatch for RealSessionDispatch {
                 if arc_request.is_some()
                     && let Err(error) = validate_arc_artifact_location(&self.config.cwd, &path)
                 {
-                    observer.mark_state(TaskLifecycleState::Failed);
-                    return Ok(McpSessionOutcome {
-                        final_state: TaskLifecycleState::Failed,
-                        artifact_path: None,
-                        artifact_content: None,
+                    return Ok(failed_outcome(
+                        observer,
                         validator_results,
                         cost,
-                        error: Some(error.to_string()),
-                    });
+                        error.to_string(),
+                    ));
                 }
                 let artifact_content = read_small_text_artifact(&path);
                 if let Some(response_schema) = arc_request
@@ -786,27 +844,18 @@ impl McpSessionDispatch for RealSessionDispatch {
                                 .to_string()
                         })
                         .and_then(|content| {
-                            serde_json::from_str::<Value>(content)
-                                .map_err(|error| {
-                                    format!(
-                                        "artifact_schema_invalid: artifact is not valid JSON: {error}"
-                                    )
-                                })
+                            serde_json::from_str::<Value>(content).map_err(|error| {
+                                format!(
+                                    "artifact_schema_invalid: artifact is not valid JSON: {error}"
+                                )
+                            })
                         })
                         .and_then(|artifact| {
                             validate_arc_response(response_schema, &artifact)
                                 .map_err(|error| error.to_string())
                         });
                     if let Err(error) = validation {
-                        observer.mark_state(TaskLifecycleState::Failed);
-                        return Ok(McpSessionOutcome {
-                            final_state: TaskLifecycleState::Failed,
-                            artifact_path: None,
-                            artifact_content: None,
-                            validator_results,
-                            cost,
-                            error: Some(error),
-                        });
+                        return Ok(failed_outcome(observer, validator_results, cost, error));
                     }
                 }
                 observer.mark_state(TaskLifecycleState::Ready);
@@ -819,40 +868,44 @@ impl McpSessionDispatch for RealSessionDispatch {
                     error: None,
                 })
             }
-            Some(path) => {
-                observer.mark_state(TaskLifecycleState::Failed);
-                Ok(McpSessionOutcome {
-                    final_state: TaskLifecycleState::Failed,
-                    artifact_path: None,
-                    artifact_content: None,
-                    validator_results,
-                    cost,
-                    error: Some(format!(
-                        "artifact_missing: expected artifact at '{}' but the file is not present; hint: ensure the agent writes the contract artifact before returning",
-                        path.display()
-                    )),
-                })
-            }
+            Some(path) => Ok(failed_outcome(
+                observer,
+                validator_results,
+                cost,
+                format!(
+                    "artifact_missing: expected artifact at '{}' but the file is not present; hint: ensure the agent writes the contract artifact before returning",
+                    path.display()
+                ),
+            )),
             None => {
                 // No artifact path could be resolved. If the task itself
                 // succeeded we still treat this as a contract violation —
                 // MCP callers expect a concrete deliverable.
-                observer.mark_state(TaskLifecycleState::Failed);
-                let hint = if task_result.success {
-                    "contract_failed: agent finished without declaring an artifact_path; hint: pass `expected_artifact` in the MCP input or declare the contract artifact in the workspace policy"
-                } else {
-                    "session_failed: agent loop halted before producing an artifact; hint: check the agent max_iterations budget and LLM provider errors"
-                };
-                Ok(McpSessionOutcome {
-                    final_state: TaskLifecycleState::Failed,
-                    artifact_path: None,
-                    artifact_content: None,
+                Ok(failed_outcome(
+                    observer,
                     validator_results,
                     cost,
-                    error: Some(hint.to_string()),
-                })
+                    "contract_failed: agent finished without declaring an artifact_path; hint: pass `expected_artifact` in the MCP input or declare the contract artifact in the workspace policy",
+                ))
             }
         }
+    }
+}
+
+fn failed_outcome(
+    observer: &dyn SessionLifecycleObserver,
+    validator_results: Vec<ValidatorOutcome>,
+    cost: McpSessionCost,
+    error: impl Into<String>,
+) -> McpSessionOutcome {
+    observer.mark_state(TaskLifecycleState::Failed);
+    McpSessionOutcome {
+        final_state: TaskLifecycleState::Failed,
+        artifact_path: None,
+        artifact_content: None,
+        validator_results,
+        cost,
+        error: Some(error.into()),
     }
 }
 
@@ -862,16 +915,14 @@ impl McpSessionDispatch for RealSessionDispatch {
 /// returned array — the dispatch blocks terminal success on required misses.
 async fn run_completion_validators(
     workspace_root: &std::path::Path,
+    policy: Option<&octos_agent::workspace_policy::WorkspacePolicy>,
     contract: &str,
     tools: &Arc<ToolRegistry>,
     sandbox: &SandboxConfig,
 ) -> Vec<ValidatorOutcome> {
-    let Ok(Some(policy)) = octos_agent::read_workspace_policy(workspace_root) else {
+    let Some(policy) = policy.filter(|p| !p.validation.validators.is_empty()) else {
         return Vec::new();
     };
-    if policy.validation.validators.is_empty() {
-        return Vec::new();
-    }
     // Run workspace command validators *through* the same sandbox the agent's
     // tools use — otherwise a workspace-declared completion command would be an
     // unsandboxed host-exec escape on the mcp-serve path (the validator runner
@@ -897,31 +948,28 @@ async fn run_completion_validators(
 
 fn resolve_artifact_path(
     cwd: &std::path::Path,
+    policy: Option<&octos_agent::workspace_policy::WorkspacePolicy>,
     expected: Option<&std::path::Path>,
     artifact_name: &str,
     files_to_send: &[PathBuf],
 ) -> Option<PathBuf> {
-    if let Some(path) = expected {
-        let absolute = if path.is_absolute() {
+    let resolve = |path: &std::path::Path| {
+        if path.is_absolute() {
             path.to_path_buf()
         } else {
             cwd.join(path)
-        };
-        return Some(absolute);
+        }
+    };
+    if let Some(path) = expected {
+        return Some(resolve(path));
     }
-    if let Ok(Some(policy)) = octos_agent::read_workspace_policy(cwd) {
-        if let Some(pattern) = policy.artifacts.entries.get(artifact_name) {
-            let candidate = if std::path::Path::new(pattern).is_absolute() {
-                PathBuf::from(pattern)
-            } else {
-                cwd.join(pattern)
-            };
-            // Only return a direct file match — globs are deliberately left
-            // to the workspace-contract enforcement path. This keeps the
-            // MCP dispatch cheap and dependency-free.
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    if let Some(pattern) = policy.and_then(|p| p.artifacts.entries.get(artifact_name)) {
+        let candidate = resolve(std::path::Path::new(pattern));
+        // Only return a direct file match — globs are deliberately left
+        // to the workspace-contract enforcement path. This keeps the
+        // MCP dispatch cheap and dependency-free.
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     files_to_send.iter().find(|p| p.is_file()).cloned()
@@ -934,4 +982,78 @@ fn read_small_text_artifact(path: &std::path::Path) -> Option<String> {
         return None;
     }
     std::fs::read_to_string(path).ok()
+}
+
+#[cfg(test)]
+#[cfg(feature = "api")]
+mod http_limit_tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::*;
+
+    struct NoDispatch;
+
+    #[async_trait]
+    impl McpSessionDispatch for NoDispatch {
+        async fn run_session(
+            &self,
+            _: &str,
+            _: &Value,
+            _: &dyn SessionLifecycleObserver,
+        ) -> Result<McpSessionOutcome, McpServerError> {
+            unreachable!("the gate answers before rmcp dispatches")
+        }
+    }
+
+    // #1598: trickled headers/bodies cannot pin a slot, and slots are capped.
+    #[tokio::test]
+    async fn slow_clients_time_out_and_connections_are_capped() {
+        let limits = HttpLimits {
+            header_read: Duration::from_secs(1),
+            body_read: Duration::from_millis(300),
+            max_connections: 1,
+        };
+        let server = McpServer::new(Arc::new(NoDispatch), Arc::new(TaskSupervisor::new()));
+        let (app, _cancel) = mcp_http_router(server, "t".into(), false, limits.body_read);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_mcp_connections(
+            listener,
+            app,
+            limits,
+            std::future::pending(),
+        ));
+
+        async fn send(addr: std::net::SocketAddr, request: &str) -> TcpStream {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream
+        }
+        async fn reply(stream: &mut TcpStream, wait: Duration) -> Option<String> {
+            let mut buf = [0; 64];
+            let n = tokio::time::timeout(wait, stream.read(&mut buf))
+                .await
+                .ok()?;
+            Some(String::from_utf8_lossy(&buf[..n.unwrap_or(0)]).into_owned())
+        }
+        let head = "POST / HTTP/1.1\r\nHost: localhost\r\n";
+        // A silent connection holds the only slot, so a complete request queues;
+        // its 401 closes the connection, freeing the slot for the next client.
+        let mut stalled = send(addr, "").await;
+        let mut queued = send(addr, &format!("{head}\r\n")).await;
+        let early = reply(&mut queued, Duration::from_millis(300)).await;
+        assert_eq!(early, None, "second connection served past the cap");
+        let closed = reply(&mut stalled, Duration::from_secs(5)).await;
+        assert!(closed.is_some(), "silent connection was never timed out");
+        let queued = reply(&mut queued, Duration::from_secs(5)).await.unwrap();
+        assert!(queued.starts_with("HTTP/1.1 401"), "{queued}");
+        // A trickled body is answered 408 instead of holding the slot.
+        let auth = "Authorization: Bearer t\r\nContent-Length: 9\r\n\r\n{";
+        let mut slow_body = send(addr, &format!("{head}{auth}")).await;
+        let timed_out = reply(&mut slow_body, Duration::from_secs(5)).await.unwrap();
+        assert!(timed_out.starts_with("HTTP/1.1 408"), "{timed_out}");
+    }
 }

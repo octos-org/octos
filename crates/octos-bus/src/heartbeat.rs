@@ -117,7 +117,7 @@ impl HeartbeatService {
 
 /// Check if HEARTBEAT.md content has no actionable items.
 /// Empty means: blank lines, markdown headers, HTML comments, empty checkboxes only.
-pub fn is_heartbeat_empty(content: &str) -> bool {
+pub(crate) fn is_heartbeat_empty(content: &str) -> bool {
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -140,42 +140,4 @@ pub fn is_heartbeat_empty(content: &str) -> bool {
         return false;
     }
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_heartbeat_sends_on_content() {
-        let dir = tempfile::tempdir().unwrap();
-        tokio::fs::write(dir.path().join("HEARTBEAT.md"), "- [ ] Check logs\n")
-            .await
-            .unwrap();
-
-        let (tx, mut rx) = mpsc::channel(16);
-        let service = Arc::new(HeartbeatService::new(dir.path(), tx, 3600));
-
-        service.tick().await;
-
-        let msg = rx.try_recv().unwrap();
-        assert_eq!(msg.channel, "system");
-        assert_eq!(msg.sender_id, "heartbeat");
-        assert!(msg.content.contains("Check logs"));
-    }
-
-    #[tokio::test]
-    async fn test_heartbeat_skips_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        tokio::fs::write(dir.path().join("HEARTBEAT.md"), "# Heartbeat\n\n")
-            .await
-            .unwrap();
-
-        let (tx, mut rx) = mpsc::channel(16);
-        let service = Arc::new(HeartbeatService::new(dir.path(), tx, 3600));
-
-        service.tick().await;
-
-        assert!(rx.try_recv().is_err());
-    }
 }

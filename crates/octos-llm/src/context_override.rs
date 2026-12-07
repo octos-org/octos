@@ -48,6 +48,14 @@ impl LlmProvider for ContextWindowOverride {
         self.inner.ensure_ready().await;
     }
 
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        (Some(self.window), self.inner.probed_model_limits().1)
+    }
+
+    fn max_output_tokens(&self) -> u32 {
+        self.inner.max_output_tokens()
+    }
+
     fn context_window(&self) -> u32 {
         self.window
     }
@@ -60,6 +68,10 @@ impl LlmProvider for ContextWindowOverride {
         // #2143 part 3: delegate so a concrete provider's request-size override
         // survives this wrapper (mirrors context_window delegation).
         self.inner.estimate_request_tokens(messages, tools)
+    }
+
+    fn accepts_image_input(&self) -> bool {
+        self.inner.accepts_image_input()
     }
 
     fn model_id(&self) -> &str {

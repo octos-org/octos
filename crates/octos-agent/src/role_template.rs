@@ -34,33 +34,33 @@ use serde_json::{Value, json};
 /// Canonical name for the repository / code reviewer role.
 pub const ROLE_REVIEWER: &str = "reviewer";
 /// Canonical name for the implementation worker role.
-pub const ROLE_IMPLEMENTER: &str = "implementer";
+pub(crate) const ROLE_IMPLEMENTER: &str = "implementer";
 /// Canonical name for the test / verification worker role.
-pub const ROLE_TEST_WORKER: &str = "test_worker";
+pub(crate) const ROLE_TEST_WORKER: &str = "test_worker";
 /// Canonical name for the read-only codebase analyst role.
-pub const ROLE_EXPLORER: &str = "explorer";
+pub(crate) const ROLE_EXPLORER: &str = "explorer";
 
 /// Sentinel for `RoleTemplate::default_sandbox_mode` meaning "use the
 /// session's auto-detected sandbox" (matches `SandboxMode::Auto`).
-pub const SANDBOX_AUTO: &str = "auto";
+pub(crate) const SANDBOX_AUTO: &str = "auto";
 /// Sentinel for `RoleTemplate::default_sandbox_mode` meaning "the role
 /// is read-only and does not need an exec sandbox" (matches
 /// `SandboxMode::None`).
-pub const SANDBOX_NONE: &str = "none";
+pub(crate) const SANDBOX_NONE: &str = "none";
 
 /// Sentinel for `RoleTemplate::default_approval_policy` meaning "ask
 /// the upstream client before exec" (matches `ApprovalPolicy::Ask`).
-pub const APPROVAL_ASK: &str = "ask";
+pub(crate) const APPROVAL_ASK: &str = "ask";
 /// Sentinel for `RoleTemplate::default_approval_policy` meaning "never
 /// prompt; reject ask-required commands at the tool boundary" (matches
 /// `ApprovalPolicy::Never`).
-pub const APPROVAL_NEVER: &str = "never";
+pub(crate) const APPROVAL_NEVER: &str = "never";
 
 /// Tools the default `ToolRegistry::with_builtins`-constructed child
 /// registry reliably registers AND that actually function inside a
 /// detached subagent context (independent of memory store / research
 /// index / session actor / native-spawn delegate wiring). Issue #971
-/// (M14-C) codex P1 fix: `RoleTemplate::to_spawn_compatible_allow`
+/// (M14-C) codex P1 fix: `RoleTemplate::spawn_compatible_allow`
 /// intersects the role's expanded budget with this list so the spawn
 /// tool's availability check does not reject tools that aren't
 /// registered in the stand-alone child runtime.
@@ -140,14 +140,6 @@ impl ModelPreference {
             ModelPreference::Analyst => "analyst",
             ModelPreference::Cheap => "cheap",
         }
-    }
-
-    /// Parse the stable string representation. Unknown values map to
-    /// `None` — callers should treat that as "no preference". Mirrors
-    /// the `FromStr` impl but returns `Option` so callers can keep a
-    /// soft-fallback "no preference" path without converting an error.
-    pub fn parse(value: &str) -> Option<Self> {
-        Self::from_str(value).ok()
     }
 }
 
@@ -269,11 +261,11 @@ impl RoleTemplate {
     /// (read-only roles never advertise a mutating group) carries
     /// through into the runtime allow list unchanged.
     ///
-    /// Use [`Self::to_expanded_tool_names`] instead when feeding the
+    /// Use [`Self::expanded_tool_names`] instead when feeding the
     /// spawn tool's `allowed_tools` field — that consumer does exact-
     /// name lookup against the tool registry and does NOT understand
     /// `group:*` entries, so groups have to be expanded first.
-    pub fn allowed_tools_vec(&self) -> Vec<String> {
+    pub(crate) fn allowed_tools_vec(&self) -> Vec<String> {
         self.allowed_tools
             .iter()
             .map(|entry| (*entry).to_owned())
@@ -300,10 +292,10 @@ impl RoleTemplate {
     /// runtime (e.g. `recall_memory` requires a memory store provider;
     /// `spawn` is only registered by the session actor, not by
     /// `ToolRegistry::with_builtins`). Callers feeding the spawn
-    /// tool's child registry should use [`Self::to_spawn_compatible_allow`]
+    /// tool's child registry should use [`Self::spawn_compatible_allow`]
     /// instead, which intersects this expansion with the set of tools
     /// the default `ToolRegistry::with_builtins` reliably registers.
-    pub fn to_expanded_tool_names(&self) -> Vec<String> {
+    pub(crate) fn expanded_tool_names(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::with_capacity(self.allowed_tools.len());
         for entry in self.allowed_tools {
             if entry.starts_with("group:") {
@@ -327,7 +319,7 @@ impl RoleTemplate {
         out
     }
 
-    /// Filtered variant of [`Self::to_expanded_tool_names`] that emits
+    /// Filtered variant of [`Self::expanded_tool_names`] that emits
     /// only tools the default `ToolRegistry::with_builtins`-built child
     /// registry actually registers. Issue #971 (M14-C) codex P1 fix
     /// (iteration 2): the prior wiring forwarded `recall_memory` /
@@ -343,8 +335,8 @@ impl RoleTemplate {
     /// filtered out at the spawn boundary; if a session actor extends
     /// the child registry with those, the parent's `ToolPolicy` still
     /// gates them through the standard policy plumbing.
-    pub fn to_spawn_compatible_allow(&self) -> Vec<String> {
-        self.to_expanded_tool_names()
+    pub(crate) fn spawn_compatible_allow(&self) -> Vec<String> {
+        self.expanded_tool_names()
             .into_iter()
             .filter(|tool| SPAWN_BUILTIN_TOOLS.contains(&tool.as_str()))
             .collect()
@@ -373,7 +365,7 @@ impl RoleTemplate {
     /// `tester`, or `explorer` agents. This helper keeps that vocabulary
     /// model-visible while resolving the actual role through the backend
     /// registry.
-    pub fn for_codex_agent_type(agent_type: &str) -> Option<&'static RoleTemplate> {
+    pub(crate) fn for_codex_agent_type(agent_type: &str) -> Option<&'static RoleTemplate> {
         let normalized = agent_type.trim().to_ascii_lowercase();
         let role = match normalized.as_str() {
             "review"

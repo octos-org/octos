@@ -22,7 +22,7 @@ use super::{Tool, ToolResult};
 // ---------------------------------------------------------------------------
 
 /// Describes one configurable field for a tool.
-pub struct ConfigField {
+pub(crate) struct ConfigField {
     pub key: &'static str,
     pub description: &'static str,
     pub value_type: ConfigValueType,
@@ -89,9 +89,8 @@ impl ConfigValueType {
 
 /// Returns the configurable fields for a given tool name, or None if the tool
 /// has no configurable fields.
-pub fn configurable_fields(tool_name: &str) -> Option<&'static [ConfigField]> {
+pub(crate) fn configurable_fields(tool_name: &str) -> Option<&'static [ConfigField]> {
     match tool_name {
-        "news_digest" => Some(&NEWS_DIGEST_FIELDS),
         "deep_crawl" => Some(&DEEP_CRAWL_FIELDS),
         "web_search" => Some(&WEB_SEARCH_FIELDS),
         "web_fetch" => Some(&WEB_FETCH_FIELDS),
@@ -101,60 +100,7 @@ pub fn configurable_fields(tool_name: &str) -> Option<&'static [ConfigField]> {
 }
 
 /// All tool names that have configurable fields.
-const CONFIGURABLE_TOOLS: &[&str] = &[
-    "news_digest",
-    "deep_crawl",
-    "web_search",
-    "web_fetch",
-    "browser",
-];
-
-static NEWS_DIGEST_FIELDS: [ConfigField; 6] = [
-    ConfigField {
-        key: "language",
-        description: "Output language",
-        value_type: ConfigValueType::String {
-            allowed: Some(&["zh", "en"]),
-        },
-        default_display: "zh",
-    },
-    ConfigField {
-        key: "hn_top_stories",
-        description: "HN stories to fetch",
-        value_type: ConfigValueType::Integer { min: 5, max: 100 },
-        default_display: "30",
-    },
-    ConfigField {
-        key: "max_rss_items",
-        description: "Items per RSS feed",
-        value_type: ConfigValueType::Integer { min: 5, max: 100 },
-        default_display: "30",
-    },
-    ConfigField {
-        key: "max_deep_fetch_total",
-        description: "Total articles to deep-fetch",
-        value_type: ConfigValueType::Integer { min: 1, max: 50 },
-        default_display: "20",
-    },
-    ConfigField {
-        key: "max_source_chars",
-        description: "Per-source HTML limit",
-        value_type: ConfigValueType::Integer {
-            min: 1000,
-            max: 50000,
-        },
-        default_display: "12000",
-    },
-    ConfigField {
-        key: "max_article_chars",
-        description: "Per-article content limit",
-        value_type: ConfigValueType::Integer {
-            min: 1000,
-            max: 50000,
-        },
-        default_display: "8000",
-    },
-];
+const CONFIGURABLE_TOOLS: &[&str] = &["deep_crawl", "web_search", "web_fetch", "browser"];
 
 static DEEP_CRAWL_FIELDS: [ConfigField; 2] = [
     ConfigField {
@@ -222,6 +168,40 @@ static BROWSER_FIELDS: [ConfigField; 2] = [
 // ---------------------------------------------------------------------------
 // ToolConfigStore
 // ---------------------------------------------------------------------------
+
+/// Look up `tool.key` for the `/config` slash commands; `Err` is the reply.
+fn command_field(tool: &str, key: &str) -> std::result::Result<&'static ConfigField, String> {
+    let fields = configurable_fields(tool).ok_or_else(|| {
+        format!(
+            "Unknown tool '{tool}'. Configurable tools: {}",
+            CONFIGURABLE_TOOLS.join(", ")
+        )
+    })?;
+    fields.iter().find(|f| f.key == key).ok_or_else(|| {
+        let valid: Vec<&str> = fields.iter().map(|f| f.key).collect();
+        format!(
+            "Unknown key '{key}' for {tool}. Valid keys: {}",
+            valid.join(", ")
+        )
+    })
+}
+
+/// Look up `tool.key` for the `configure_tool` tool; `Err` is the failure text.
+fn action_field(tool: &str, key: &str) -> std::result::Result<&'static ConfigField, String> {
+    let fields = configurable_fields(tool).ok_or_else(|| {
+        format!(
+            "Tool '{tool}' has no configurable fields. Configurable tools: {}",
+            CONFIGURABLE_TOOLS.join(", ")
+        )
+    })?;
+    fields.iter().find(|f| f.key == key).ok_or_else(|| {
+        let valid_keys: Vec<&str> = fields.iter().map(|f| f.key).collect();
+        format!(
+            "Unknown key '{key}' for tool '{tool}'. Valid keys: {}",
+            valid_keys.join(", ")
+        )
+    })
+}
 
 /// Persistent per-tool configuration store backed by JSON file.
 pub struct ToolConfigStore {
@@ -322,25 +302,20 @@ impl ToolConfigStore {
     // --- Typed helpers ---
 
     /// Get a string setting.
-    pub async fn get_str(&self, tool: &str, key: &str) -> Option<String> {
+    pub(crate) async fn get_str(&self, tool: &str, key: &str) -> Option<String> {
         self.get(tool, key)
             .await
             .and_then(|v| v.as_str().map(String::from))
     }
 
     /// Get a u64 setting.
-    pub async fn get_u64(&self, tool: &str, key: &str) -> Option<u64> {
+    pub(crate) async fn get_u64(&self, tool: &str, key: &str) -> Option<u64> {
         self.get(tool, key).await.and_then(|v| v.as_u64())
     }
 
     /// Get a usize setting.
-    pub async fn get_usize(&self, tool: &str, key: &str) -> Option<usize> {
+    pub(crate) async fn get_usize(&self, tool: &str, key: &str) -> Option<usize> {
         self.get_u64(tool, key).await.map(|v| v as usize)
-    }
-
-    /// Get a bool setting.
-    pub async fn get_bool(&self, tool: &str, key: &str) -> Option<bool> {
-        self.get(tool, key).await.and_then(|v| v.as_bool())
     }
 
     /// Persist configs to disk atomically (write-to-tmp + rename).
@@ -388,7 +363,7 @@ impl ToolConfigStore {
                     Some(pair) => pair,
                     None => {
                         return format!(
-                            "Invalid key '{}'. Use <tool>.<key> format, e.g. news_digest.language",
+                            "Invalid key '{}'. Use <tool>.<key> format, e.g. web_search.count",
                             parts[1]
                         );
                     }
@@ -403,7 +378,7 @@ impl ToolConfigStore {
                     Some(pair) => pair,
                     None => {
                         return format!(
-                            "Invalid key '{}'. Use <tool>.<key> format, e.g. news_digest.language",
+                            "Invalid key '{}'. Use <tool>.<key> format, e.g. web_search.count",
                             parts[1]
                         );
                     }
@@ -494,28 +469,9 @@ impl ToolConfigStore {
     }
 
     async fn cmd_set(&self, tool: &str, key: &str, raw_value: &str) -> String {
-        let fields = match configurable_fields(tool) {
-            Some(f) => f,
-            None => {
-                return format!(
-                    "Unknown tool '{}'. Configurable tools: {}",
-                    tool,
-                    CONFIGURABLE_TOOLS.join(", ")
-                );
-            }
-        };
-
-        let field = match fields.iter().find(|f| f.key == key) {
-            Some(f) => f,
-            None => {
-                let valid: Vec<&str> = fields.iter().map(|f| f.key).collect();
-                return format!(
-                    "Unknown key '{}' for {}. Valid keys: {}",
-                    key,
-                    tool,
-                    valid.join(", ")
-                );
-            }
+        let field = match command_field(tool, key) {
+            Ok(f) => f,
+            Err(msg) => return msg,
         };
 
         // Parse raw_value according to the field type
@@ -549,28 +505,9 @@ impl ToolConfigStore {
     }
 
     async fn cmd_reset(&self, tool: &str, key: &str) -> String {
-        let fields = match configurable_fields(tool) {
-            Some(f) => f,
-            None => {
-                return format!(
-                    "Unknown tool '{}'. Configurable tools: {}",
-                    tool,
-                    CONFIGURABLE_TOOLS.join(", ")
-                );
-            }
-        };
-
-        let field = match fields.iter().find(|f| f.key == key) {
-            Some(f) => f,
-            None => {
-                let valid: Vec<&str> = fields.iter().map(|f| f.key).collect();
-                return format!(
-                    "Unknown key '{}' for {}. Valid keys: {}",
-                    key,
-                    tool,
-                    valid.join(", ")
-                );
-            }
+        let field = match command_field(tool, key) {
+            Ok(f) => f,
+            Err(msg) => return msg,
         };
 
         if let Err(e) = self.remove(tool, key).await {
@@ -683,11 +620,9 @@ impl Tool for ConfigureToolTool {
                 self.action_reset(input.tool.as_deref(), input.key.as_deref())
                     .await
             }
-            other => Ok(ToolResult {
-                output: format!("Unknown action '{other}'. Valid: list, get, set, reset"),
-                success: false,
-                ..Default::default()
-            }),
+            other => Ok(ToolResult::fail(format!(
+                "Unknown action '{other}'. Valid: list, get, set, reset"
+            ))),
         }
     }
 }
@@ -735,37 +670,27 @@ impl ConfigureToolTool {
             output.push('\n');
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     async fn action_get(&self, tool: Option<&str>) -> Result<ToolResult> {
         let tool = match tool {
             Some(t) => t,
             None => {
-                return Ok(ToolResult {
-                    output: "'tool' parameter is required for 'get' action".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "'tool' parameter is required for 'get' action",
+                ));
             }
         };
 
         let fields = match configurable_fields(tool) {
             Some(f) => f,
             None => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "Tool '{}' has no configurable fields. Configurable tools: {}",
-                        tool,
-                        CONFIGURABLE_TOOLS.join(", ")
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Tool '{}' has no configurable fields. Configurable tools: {}",
+                    tool,
+                    CONFIGURABLE_TOOLS.join(", ")
+                )));
             }
         };
 
@@ -787,11 +712,7 @@ impl ConfigureToolTool {
             ));
         }
 
-        Ok(ToolResult {
-            output,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(output))
     }
 
     async fn action_set(
@@ -803,74 +724,39 @@ impl ConfigureToolTool {
         let tool = match tool {
             Some(t) => t,
             None => {
-                return Ok(ToolResult {
-                    output: "'tool' parameter is required for 'set' action".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "'tool' parameter is required for 'set' action",
+                ));
             }
         };
 
         let key = match key {
             Some(k) => k,
             None => {
-                return Ok(ToolResult {
-                    output: "'key' parameter is required for 'set' action".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "'key' parameter is required for 'set' action",
+                ));
             }
         };
 
         let value = match value {
             Some(v) => v,
             None => {
-                return Ok(ToolResult {
-                    output: "'value' parameter is required for 'set' action".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "'value' parameter is required for 'set' action",
+                ));
             }
         };
 
-        let fields = match configurable_fields(tool) {
-            Some(f) => f,
-            None => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "Tool '{}' has no configurable fields. Configurable tools: {}",
-                        tool,
-                        CONFIGURABLE_TOOLS.join(", ")
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
-            }
-        };
-
-        let field = match fields.iter().find(|f| f.key == key) {
-            Some(f) => f,
-            None => {
-                let valid_keys: Vec<&str> = fields.iter().map(|f| f.key).collect();
-                return Ok(ToolResult {
-                    output: format!(
-                        "Unknown key '{}' for tool '{}'. Valid keys: {}",
-                        key,
-                        tool,
-                        valid_keys.join(", ")
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
-            }
+        let field = match action_field(tool, key) {
+            Ok(f) => f,
+            Err(msg) => return Ok(ToolResult::fail(msg)),
         };
 
         if let Err(msg) = field.value_type.validate(value) {
-            return Ok(ToolResult {
-                output: format!("Invalid value for {tool}.{key}: {msg}"),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Invalid value for {tool}.{key}: {msg}"
+            )));
         }
 
         self.store.set(tool, key, value.clone()).await?;
@@ -880,84 +766,45 @@ impl ConfigureToolTool {
             other => other.to_string(),
         };
 
-        Ok(ToolResult {
-            output: format!(
-                "Set {}.{} = {} (was: {}, type: {})",
-                tool,
-                key,
-                display,
-                field.default_display,
-                field.value_type.type_name()
-            ),
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(format!(
+            "Set {}.{} = {} (was: {}, type: {})",
+            tool,
+            key,
+            display,
+            field.default_display,
+            field.value_type.type_name()
+        )))
     }
 
     async fn action_reset(&self, tool: Option<&str>, key: Option<&str>) -> Result<ToolResult> {
         let tool = match tool {
             Some(t) => t,
             None => {
-                return Ok(ToolResult {
-                    output: "'tool' parameter is required for 'reset' action".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "'tool' parameter is required for 'reset' action",
+                ));
             }
         };
 
         let key = match key {
             Some(k) => k,
             None => {
-                return Ok(ToolResult {
-                    output: "'key' parameter is required for 'reset' action".to_string(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "'key' parameter is required for 'reset' action",
+                ));
             }
         };
 
-        let fields = match configurable_fields(tool) {
-            Some(f) => f,
-            None => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "Tool '{}' has no configurable fields. Configurable tools: {}",
-                        tool,
-                        CONFIGURABLE_TOOLS.join(", ")
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
-            }
-        };
-
-        let field = match fields.iter().find(|f| f.key == key) {
-            Some(f) => f,
-            None => {
-                let valid_keys: Vec<&str> = fields.iter().map(|f| f.key).collect();
-                return Ok(ToolResult {
-                    output: format!(
-                        "Unknown key '{}' for tool '{}'. Valid keys: {}",
-                        key,
-                        tool,
-                        valid_keys.join(", ")
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
-            }
+        let field = match action_field(tool, key) {
+            Ok(f) => f,
+            Err(msg) => return Ok(ToolResult::fail(msg)),
         };
 
         self.store.remove(tool, key).await?;
 
-        Ok(ToolResult {
-            output: format!(
-                "Reset {}.{} to default ({})",
-                tool, key, field.default_display
-            ),
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(format!(
+            "Reset {}.{} to default ({})",
+            tool, key, field.default_display
+        )))
     }
 }

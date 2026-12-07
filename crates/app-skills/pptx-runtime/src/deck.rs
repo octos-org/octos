@@ -219,7 +219,8 @@ pub fn blank(doc: &Presentation) -> Presentation {
 }
 pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     let spec_path = ctx.path(string(r, "spec")?)?;
-    let (spec, sources) = crate::spec::load_with_sources(ctx, &spec_path, r["page"].as_str())?;
+    let (mut spec, sources) = crate::spec::load_with_sources(ctx, &spec_path, r["page"].as_str())?;
+    let ocr_placement = crate::ocr_placement::apply(ctx, &mut spec)?;
     let out = ctx.path(string(r, "output")?)?;
     ensure!(!out.exists(), "use a fresh attempt directory");
     std::fs::create_dir_all(&out)?;
@@ -241,6 +242,13 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
     );
     let mut result = json!({"schema_version":1,"engine_revision":crate::ENGINE_REV,"runtime":"rust","spec":ctx.binding(resolved)?,"editable":ctx.binding(&full)?,"blank":ctx.binding(&blank)?,"pages":spec.pages.iter().map(|p|&p.id).collect::<Vec<_>>(),"quality_approved":false});
     result["sources"] = json!(sources);
+    let lines = crate::source_lines::inventory(ctx, &spec)?;
+    if !lines.is_empty() {
+        result["source_lines"] = json!(lines);
+    }
+    if !ocr_placement.is_empty() {
+        result["ocr_placement"] = json!(ocr_placement);
+    }
     if r["action"] == "cycle" {
         let width = width(r)?;
         result["renders"] = json!({"editable":render_to(ctx,&full_doc,&full,&out.join("rendered"),width)?,"blank":render_to(ctx,&blank_doc,&blank,&out.join("blank-rendered"),width)?});
@@ -250,7 +258,7 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
             &json!({"cycle":draft,"output":out.join("inspection.json")}),
         )?;
         let inspection = ctx.json(ctx.verify(&result["inspection"]["report"])?)?;
-        let qa = crate::qa::assess(ctx, &result, &spec, &inspection, &Value::Null)?;
+        let qa = crate::qa::assess(ctx, &result, &spec, &inspection)?;
         let qa_path = ctx.write_json(out.join("native-qa.json"), &qa)?;
         result["native_qa"] = json!({"report":ctx.binding(qa_path)?,"status":qa["status"],
             "failed":qa["failed"],"unknown":qa["unknown"],"diagnosis":qa["diagnosis"],"quality_approved":false});
@@ -261,18 +269,29 @@ pub fn build(ctx: &Context, r: &Value) -> Result<Value> {
             &out.join("comparisons"),
             r["reuse_comparisons"].as_str(),
         )?;
+        if let Some(pages) = result["renders"]["editable"]["pages"].as_array()
+            && let Some(overview) = crate::review::build_cycle_overview(ctx, &out, &spec, pages)?
+        {
+            result["review_overview"] = overview;
+        }
     }
     let receipt = ctx.write_json(out.join("cycle.json"), &result)?;
     let handoff = if r["action"] == "cycle" {
         json!({"kind":"review_data_not_a_tool","cycle":ctx.binding(&receipt)?,"editable":result["editable"],
-            "renders":result["renders"]["editable"]["pages"],"ready_for_independent_review":true,
+            "renders":result["renders"]["editable"]["pages"],"review_overview":result["review_overview"],"ready_for_independent_review":true,
             "quality_approved":false,"notification_sent":false,
             "next":"This is data in the cycle response, not a tool named peer_review_handoff. Send this first readable cycle through existing peer messaging now; keep issue IDs and compare repairs on the same criteria. No notification has been sent automatically."})
     } else {
         Value::Null
     };
+    let attach_preview = r["attach_preview"].as_bool().unwrap_or(true);
+    let media = if attach_preview && let Some(path) = result["review_overview"]["path"].as_str() {
+        vec![json!(path)]
+    } else {
+        vec![]
+    };
     Ok(
-        json!({"receipt":ctx.binding(receipt)?,"editable":result["editable"],"blank":result["blank"],"renders":result["renders"],"comparisons":result["comparisons"],"inspection":result["inspection"],"native_qa":result["native_qa"],"peer_review_handoff":handoff,"quality_approved":false}),
+        json!({"receipt":ctx.binding(receipt)?,"editable":result["editable"],"blank":result["blank"],"renders":result["renders"],"review_overview":result["review_overview"],"comparisons":result["comparisons"],"inspection":result["inspection"],"native_qa":result["native_qa"],"peer_review_handoff":handoff,"model_media":media,"quality_approved":false}),
     )
 }
 pub fn width(r: &Value) -> Result<u32> {

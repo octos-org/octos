@@ -41,6 +41,37 @@ Python 工具。代理在各 profile 中自动发现；首次制作时再准备 
 本仓库面向嵌入、扩展或集成 Harness 内核的开发者。应用安装和日常编码操作，
 请查看上面的客户端仓库。
 
+### 安装 Octos 运行时（预编译）
+
+要托管客户端所连接的运行时（`octos serve`），直接从已发布的发行资产安装——
+无需克隆仓库或 Rust 工具链：
+
+```bash
+curl -fsSL https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/install.sh | bash -s -- --version v2.1.0-rc.1
+```
+
+- 脚本下载适用于你平台的 `octos-bundle-<target>` 压缩包，并按随包发布的
+  `.sha256` 校验文件验证，然后安装到 `~/.octos/bin`。平台目标：Linux
+  x86-64/ARM64、macOS ARM64、Windows x86-64。
+- `--version TAG` 固定发行版；默认 latest。`install.sh --help` 查看
+  `--prefix`、`--port`、`--uninstall`、`--doctor`。
+- **sudo 说明：** 注册后台服务（Linux 的 `octos-serve` systemd 单元、macOS 的
+  LaunchDaemon）需要 sudo。没有 sudo 时请解压 bundle 直接运行二进制——
+  无需服务：
+
+  ```bash
+  set -e   # 任一下载或校验失败即停止
+  mkdir -p ~/.octos/bin
+  curl -fSLO https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/octos-bundle-x86_64-unknown-linux-gnu.tar.gz
+  curl -fSLO https://github.com/octos-org/octos/releases/download/v2.1.0-rc.1/octos-bundle-x86_64-unknown-linux-gnu.tar.gz.sha256
+  sha256sum -c octos-bundle-x86_64-unknown-linux-gnu.tar.gz.sha256
+  tar xzf octos-bundle-x86_64-unknown-linux-gnu.tar.gz -C ~/.octos/bin
+  ~/.octos/bin/octos serve --port 8080   # 管理仪表板 http://127.0.0.1:8080
+  ```
+
+- 升级即用新 bundle 替换二进制；精确的替换/回滚命令和 Chat 工作区布局说明见
+  [docs/UPGRADE-v2.1.0.md](docs/UPGRADE-v2.1.0.md)。
+
 ## 基于 Octos 构建应用
 
 用 Octos 构建编码应用、带 Agent 能力的桌面应用、研究服务、工作流引擎，或一组
@@ -64,7 +95,7 @@ Rust workspace 可以按应用需要组合：
 | [`octos-memory`](crates/octos-memory) | 持久化记忆、任务经验与检索 |
 | [`octos-llm`](crates/octos-llm) | 模型提供者接口、路由、重试与故障转移 |
 | [`octos-plugin`](crates/octos-plugin) | 技能与插件集成 |
-| [`octos-workflows`](crates/octos-workflows) / [`octos-swarm`](crates/octos-swarm) | 原生工作流定义、并行执行、验证与结果汇总 |
+| [`octos-workflows`](crates/octos-workflows) | 原生工作流定义、并行执行、验证与结果汇总 |
 | [`octos-bus`](crates/octos-bus) / [`octos-cli`](crates/octos-cli) | 会话基础设施、运行时组装、OUP 托管与适配层 |
 
 CLI/服务端使用原生 `search` 和 `deep_crawl` 执行研究。运行时已移除
@@ -79,10 +110,8 @@ cargo build --release -p octos-ffi
 ```
 
 集成到其他 workspace 时，将相关 Octos crates 固定在同一个 Git revision。
-其他宿主语言可以使用 [C ABI](crates/octos-ffi/README.md)、
-[原生 Python 绑定](crates/octos-pyo3/README.md)或
-[Swift/Kotlin 绑定](crates/octos-uniffi/README.md)。C ABI 同时提供动态库和静态库。
-这些绑定提供任务执行接口；下文的 OUP 提供会话、轮次、监督与回放接口。
+其他宿主语言可以使用 [C ABI](crates/octos-ffi/README.md)，它同时提供动态库和静态库。
+C ABI 提供任务执行接口；下文的 OUP 提供会话、轮次、监督与回放接口。
 
 ### 操作系统与处理器架构
 
@@ -94,8 +123,7 @@ features 和原生依赖，具体支持取决于这一组合。
 其他操作系统上的应用可以通过 OUP 接入，也可以移植内核的平台集成部分，包括
 进程执行、文件系统访问与沙箱；应用和内核之间继续使用同一套协议边界。
 
-浏览器应用可以使用 [WASM crate](crates/octos-wasm/README.md)中的协议与工具类型。
-完整 Agent 内核运行在原生环境中，浏览器通过 OUP 与之通信。
+浏览器应用中，完整 Agent 内核运行在原生环境，浏览器通过 OUP 与之通信。
 
 ## 通过 OUP 控制内核
 

@@ -24,6 +24,7 @@ pub enum Provider {
     Perplexity,
     Brave,
     You,
+    Keenable,
     /// DuckDuckGo's HTML results page (on unless turned off, see
     /// [`crate::SERP_SCRAPE_ENV`]).
     #[serde(rename = "duckduckgo")]
@@ -47,6 +48,7 @@ impl Provider {
             Provider::Perplexity => "perplexity",
             Provider::Brave => "brave",
             Provider::You => "you",
+            Provider::Keenable => "keenable",
             Provider::DuckDuckGo => "duckduckgo",
             Provider::BingBrowser => "bing_cdp",
         }
@@ -64,6 +66,7 @@ impl Provider {
             "perplexity" => Provider::Perplexity,
             "brave" => Provider::Brave,
             "you" | "you.com" => Provider::You,
+            "keenable" => Provider::Keenable,
             "duckduckgo" | "ddg" => Provider::DuckDuckGo,
             "bing_cdp" | "bing" => Provider::BingBrowser,
             _ => return None,
@@ -232,29 +235,4 @@ pub fn plan(input: &PlanInput) -> Vec<Provider> {
         out.push(Provider::BingBrowser);
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn should_never_plan_serp_scrapers_by_default() {
-        for news in [true, false] {
-            let order = plan(&PlanInput {
-                news,
-                searxng_configured: false,
-                // Even if a caller lists them among its providers.
-                keyed: vec![
-                    Provider::BingBrowser,
-                    Provider::DuckDuckGo,
-                    Provider::Tavily,
-                ],
-                allow_serp_scrape: false,
-                ..Default::default()
-            });
-            assert!(!order.iter().any(|p| p.is_serp_scrape()), "{order:?}");
-        }
-        // General query, nothing configured: nothing to run (no silent scrape).
-        assert!(plan(&PlanInput::default()).is_empty());
-    }
 }

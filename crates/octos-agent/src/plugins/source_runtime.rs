@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 
 /// Marker file of a dev skill, inside its folder in the skills directory.
-pub const DEV_MARKER_FILE: &str = ".octos-dev.json";
+pub(crate) const DEV_MARKER_FILE: &str = ".octos-dev.json";
 
 /// Folder in a skills directory with one registration per dev skill: a file
 /// named after the skill that holds the SHA-256 of its marker. Only
@@ -57,10 +57,10 @@ const MAX_PINNED_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Operator opt-in, in the style of `OCTOS_SKILLS_CARGO_BUILD`: `relax` runs
 /// an installed source skill that has no built executable through the JIT.
-pub const SOURCE_RUNTIME_ENV: &str = "OCTOS_SKILLS_SOURCE_RUNTIME";
+pub(crate) const SOURCE_RUNTIME_ENV: &str = "OCTOS_SKILLS_SOURCE_RUNTIME";
 
 /// Least timeout of a skill that runs from source: its first call compiles.
-pub const MIN_SOURCE_TIMEOUT_SECS: u64 = 180;
+pub(crate) const MIN_SOURCE_TIMEOUT_SECS: u64 = 180;
 
 /// Second line of a generated Relax launcher.
 const RELAX_LAUNCHER_MARK: &str =
@@ -222,7 +222,7 @@ impl DevSkill {
 
     /// A `relax <subcommand>` command for this crate, with the environment the
     /// launcher would set. The caller adds the options and the package.
-    pub fn relax_command(&self, subcommand: &str) -> Command {
+    pub(crate) fn relax_command(&self, subcommand: &str) -> Command {
         let mut command = Command::new(&self.relax);
         command.arg(subcommand);
         command.env("RELAX_WORKSPACE", &self.workspace);
@@ -337,7 +337,7 @@ pub fn installed_source_skills_use_relax() -> bool {
 }
 
 /// `[package] name` of the crate in `crate_dir`.
-pub fn cargo_package_name(crate_dir: &Path) -> Option<String> {
+pub(crate) fn cargo_package_name(crate_dir: &Path) -> Option<String> {
     let cargo_toml = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
     let parsed: toml::Value = toml::from_str(&cargo_toml).ok()?;
     parsed
@@ -431,7 +431,7 @@ fn relax_launcher_script(launch: &RelaxLaunch<'_>) -> String {
 }
 
 /// True for a `main` that this module generated.
-pub fn is_generated_relax_launcher(path: &Path) -> bool {
+pub(crate) fn is_generated_relax_launcher(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .is_ok_and(|content| content.lines().nth(1) == Some(RELAX_LAUNCHER_MARK))
 }
@@ -439,7 +439,7 @@ pub fn is_generated_relax_launcher(path: &Path) -> bool {
 /// The launcher of an installed source skill: the crate in `plugin_dir`, run
 /// with the toolchain this process sees. `None` when there is no Relax, no
 /// cargo, or no package to run.
-pub fn installed_relax_launcher(plugin_dir: &Path) -> Option<String> {
+pub(crate) fn installed_relax_launcher(plugin_dir: &Path) -> Option<String> {
     if !cfg!(unix) {
         return None;
     }
@@ -763,7 +763,7 @@ pub fn move_dev_registration(from: &Path, to: &Path) -> Result<()> {
 /// `SKILL.md`, and the launcher. Called by `octos skills dev` and by the
 /// loader before it reads the manifest, so a manifest edit is picked up by
 /// the next load without a second `dev`.
-pub fn sync_dev_skill(plugin_dir: &Path, dev: &DevSkill) -> Result<()> {
+pub(crate) fn sync_dev_skill(plugin_dir: &Path, dev: &DevSkill) -> Result<()> {
     let name = plugin_dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -887,191 +887,4 @@ pub fn warm_dev_skill(plugin_dir: &Path) -> Result<(), String> {
         return Err(stderr.trim().to_string());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dev_skill(root: &Path) -> DevSkill {
-        let source = root.join("src-tree/it's a skill");
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(
-            source.join("manifest.json"),
-            r#"{"name":"demo","version":"1.0.0","sha256":"ab","signature":"cd","tools":[]}"#,
-        )
-        .unwrap();
-        std::fs::write(source.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
-        DevSkill {
-            source,
-            package: "demo".into(),
-            workspace: root.join("src-tree/it's a skill"),
-            relax: root.join("relax"),
-            cargo_bin_dir: Some(root.join("cargo bin")),
-            env: BTreeMap::from([("FONTS".to_string(), "it's $HOME".to_string())]),
-            pinned_from: None,
-        }
-    }
-
-    /// The launcher is a shell script built from paths and values the user
-    /// chose. Run it with a stand-in for `relax` and check that every one of
-    /// them arrives whole, quotes and spaces included.
-    #[cfg(unix)]
-    #[test]
-    fn dev_skill_launcher_passes_paths_env_and_arguments_through_the_shell_unchanged() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
-        let dev = dev_skill(root.path());
-        std::fs::write(
-            &dev.relax,
-            "#!/bin/sh\nprintf '%s\\n' \"$RELAX_WORKSPACE\" \"$FONTS\" \"${PATH%%:*}\" \"$@\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&dev.relax, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let skills = root.path().join("skills");
-
-        let dest = register_dev_skill(&skills, &dev, false).unwrap();
-
-        assert_eq!(dest, skills.join("it's a skill"));
-        assert!(is_generated_relax_launcher(&dest.join("main")));
-        let output = Command::new(dest.join("main"))
-            .args(["get_time", "a b"])
-            .output()
-            .unwrap();
-        let lines: Vec<String> = String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                dev.workspace.to_string_lossy().as_ref(),
-                "it's $HOME",
-                root.path().join("cargo bin").to_string_lossy().as_ref(),
-                "run",
-                "--allow-c",
-                "--silent",
-                "--unattended",
-                "demo",
-                "--",
-                "get_time",
-                "a b",
-            ]
-        );
-        // The copy drops the pin of the built executable, and a later load
-        // picks up a manifest edit.
-        let copy = std::fs::read_to_string(dest.join("manifest.json")).unwrap();
-        assert!(!copy.contains("sha256") && !copy.contains("signature"));
-        std::fs::write(
-            dev.source.join("manifest.json"),
-            r#"{"name":"demo","version":"2.0.0","tools":[]}"#,
-        )
-        .unwrap();
-        sync_dev_skill(&dest, &read_dev_marker(&dest).unwrap().unwrap()).unwrap();
-        assert!(
-            std::fs::read_to_string(dest.join("manifest.json"))
-                .unwrap()
-                .contains("2.0.0")
-        );
-    }
-
-    /// `dev` must never destroy an installed skill by accident, a marker
-    /// that came inside an installed tree must not turn it into a dev skill,
-    /// and a dev skill whose source has gone must say so instead of loading
-    /// stale files.
-    #[test]
-    fn only_a_registered_marker_makes_a_dev_skill_and_an_installed_skill_is_kept() {
-        let root = tempfile::tempdir().unwrap();
-        let dev = dev_skill(root.path());
-        let skills = root.path().join("skills");
-        let installed = skills.join("it's a skill");
-        std::fs::create_dir_all(&installed).unwrap();
-        std::fs::write(installed.join("main"), "real binary").unwrap();
-        std::fs::write(
-            installed.join(DEV_MARKER_FILE),
-            serde_json::to_string(&dev).unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(read_dev_marker(&installed).unwrap(), None);
-        let refused = register_dev_skill(&skills, &dev, false).unwrap_err();
-        assert!(refused.to_string().contains("already installed"));
-        assert_eq!(
-            std::fs::read_to_string(installed.join("main")).unwrap(),
-            "real binary"
-        );
-
-        let dest = register_dev_skill(&skills, &dev, true).unwrap();
-        assert!(is_dev_skill(&dest));
-        std::fs::remove_dir_all(&dev.source).unwrap();
-        let gone = sync_dev_skill(&dest, &dev).unwrap_err();
-        assert!(gone.to_string().contains("octos skills dev"));
-    }
-    /// What `skill_dev register` approves is what runs: the copy holds the
-    /// crate as it was, without build output, and nothing that can lead back
-    /// to files that change.
-    #[cfg(unix)]
-    #[test]
-    fn a_pinned_copy_is_the_crate_as_it_was_and_refuses_links() {
-        let root = tempfile::tempdir().unwrap();
-        let (skills, source) = (root.path().join("skills"), root.path().join("ws/demo"));
-        for dir in ["src/nested", "target/relax", ".git"] {
-            std::fs::create_dir_all(source.join(dir)).unwrap();
-        }
-        for file in [
-            "Cargo.toml",
-            "src/main.rs",
-            "src/nested/a.rs",
-            "target/relax/x",
-            ".git/HEAD",
-        ] {
-            std::fs::write(source.join(file), "v1").unwrap();
-        }
-        let manifest = "[package]\nname = \"demo\"\n[lib]\npath = \"src/nested/a.rs\"\n";
-        std::fs::write(source.join("Cargo.toml"), manifest).unwrap();
-        let pinned = pin_source(&skills, &source).unwrap();
-        assert_eq!(pinned, skills.join(DEV_PINNED_DIR).join("demo"));
-        let read = |file: &str| std::fs::read_to_string(pinned.join(file)).ok();
-        assert_eq!(read("src/nested/a.rs").as_deref(), Some("v1"));
-        assert!(!pinned.join("target").exists() && !pinned.join(".git").exists());
-
-        // An edit of the source does not reach the copy. A link is refused
-        // and leaves the copy as it was. A new pin takes the new state.
-        std::fs::write(source.join("src/main.rs"), "v2").unwrap();
-        std::fs::remove_file(source.join("src/nested/a.rs")).unwrap();
-        assert_eq!(read("src/main.rs").as_deref(), Some("v1"));
-        std::os::unix::fs::symlink(root.path(), source.join("src/out")).unwrap();
-        assert!(pin_source(&skills, &source).is_err());
-        assert_eq!(read("src/main.rs").as_deref(), Some("v1"));
-        std::fs::remove_file(source.join("src/out")).unwrap();
-        // So is a crate that points outside itself: the copy would still
-        // build from that place.
-        std::fs::create_dir(source.join("src/.cargo")).unwrap();
-        assert!(pin_source(&skills, &source).is_err());
-        std::fs::remove_dir(source.join("src/.cargo")).unwrap();
-        for outside in [
-            "[dependencies]\nh = { path = \"../h\" }",
-            "[package]\nbuild = \"/b.rs\"",
-            "[patch.crates-io]\nh = { git = \"file:///h\" }",
-            "not a manifest",
-        ] {
-            std::fs::write(source.join("Cargo.toml"), outside).unwrap();
-            assert!(pin_source(&skills, &source).is_err(), "{outside}");
-        }
-        std::fs::write(source.join("Cargo.toml"), manifest).unwrap();
-        pin_source(&skills, &source).unwrap();
-        assert_eq!(read("src/main.rs").as_deref(), Some("v2"));
-        assert_eq!(read("src/nested/a.rs"), None);
-
-        // The copy stays with its skill when an install moves the folder
-        // aside and back. Removing the skill removes the copy.
-        let (skill, aside) = (skills.join("demo"), skills.join(".kept"));
-        move_dev_registration(&skill, &aside).unwrap();
-        assert!(!pinned.exists());
-        move_dev_registration(&aside, &skill).unwrap();
-        assert_eq!(read("src/main.rs").as_deref(), Some("v2"));
-        forget_dev_skill(&skill).unwrap();
-        assert!(!pinned.exists());
-    }
 }

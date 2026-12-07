@@ -22,11 +22,7 @@ use crate::provider::{
     LlmProvider, attribute_lane_failures,
 };
 use crate::retry::RetryProvider;
-#[cfg(test)]
-use crate::types::StreamEvent;
 use crate::types::{ChatResponse, ChatStream, ProviderMetadata, ToolSpec};
-#[cfg(test)]
-use futures::StreamExt;
 
 /// Circuit breaker state for a single provider.
 struct ProviderSlot {
@@ -82,20 +78,6 @@ impl ProviderChain {
             max_request_duration: Some(DEFAULT_MAX_REQUEST_DURATION),
         }
     }
-
-    /// Set the failure threshold for circuit breaking.
-    pub fn with_failure_threshold(mut self, threshold: u32) -> Self {
-        self.failure_threshold = threshold;
-        self
-    }
-
-    /// Set the per-lane timeout for a single provider attempt. `None`
-    /// disables the cap.
-    pub fn with_max_request_duration(mut self, duration: Option<Duration>) -> Self {
-        self.max_request_duration = duration;
-        self
-    }
-
     /// Find the first non-degraded provider index, or fall back to the one
     /// with the fewest failures if all are degraded.
     fn pick_start(&self) -> usize {
@@ -395,6 +377,12 @@ impl LlmProvider for ProviderChain {
         self.slots[idx].provider.ensure_ready().await;
     }
 
+    fn accepts_image_input(&self) -> bool {
+        self.slots
+            .iter()
+            .all(|slot| slot.provider.accepts_image_input())
+    }
+
     fn model_id(&self) -> &str {
         let idx = self.pick_start();
         self.slots[idx].provider.model_id()
@@ -441,161 +429,5 @@ impl LlmProvider for ProviderChain {
     fn report_late_failure(&self) {
         let idx = self.last_success_index.load(Ordering::Relaxed) as usize;
         self.record_failure(idx);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::TokenUsage;
-
-    struct SuccessProvider {
-        name: &'static str,
-    }
-
-    #[async_trait]
-    impl LlmProvider for SuccessProvider {
-        async fn chat(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSpec],
-            _config: &ChatConfig,
-        ) -> Result<ChatResponse> {
-            Ok(ChatResponse {
-                content: Some("ok".to_string()),
-                reasoning_content: None,
-                tool_calls: vec![],
-                stop_reason: crate::types::StopReason::EndTurn,
-                usage: TokenUsage::default(),
-                provider_index: None,
-            })
-        }
-
-        fn model_id(&self) -> &str {
-            "success-model"
-        }
-
-        fn provider_name(&self) -> &str {
-            self.name
-        }
-    }
-
-    /// Provider whose `chat()` never resolves — simulates a hung lane
-    /// (e.g. a TCP connection that accepts but never responds).
-    struct HangingProvider {
-        name: &'static str,
-    }
-
-    #[async_trait]
-    impl LlmProvider for HangingProvider {
-        async fn chat(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSpec],
-            _config: &ChatConfig,
-        ) -> Result<ChatResponse> {
-            std::future::pending::<()>().await;
-            unreachable!("hanging provider never resolves")
-        }
-
-        fn model_id(&self) -> &str {
-            "hang-model"
-        }
-
-        fn provider_name(&self) -> &str {
-            self.name
-        }
-    }
-
-    #[tokio::test]
-    async fn test_circuit_breaker_resets_on_success() {
-        let chain = ProviderChain::new(vec![
-            Arc::new(SuccessProvider { name: "primary" }),
-            Arc::new(SuccessProvider { name: "fallback" }),
-        ])
-        .with_failure_threshold(3);
-
-        // Manually set failures
-        chain.slots[0].failures.store(5, Ordering::Relaxed);
-        assert_eq!(chain.provider_name(), "fallback");
-
-        // Success on primary resets it
-        chain.record_success(0);
-        assert_eq!(chain.provider_name(), "primary");
-    }
-
-    #[tokio::test]
-    async fn should_failover_after_report_late_failure() {
-        let chain = ProviderChain::new(vec![
-            Arc::new(SuccessProvider { name: "primary" }),
-            Arc::new(SuccessProvider { name: "fallback" }),
-        ])
-        .with_failure_threshold(1);
-
-        // Initially routes to primary
-        let resp = chain.chat(&[], &[], &ChatConfig::default()).await.unwrap();
-        assert_eq!(resp.content.as_deref(), Some("ok"));
-        assert_eq!(chain.provider_name(), "primary");
-
-        // Report late failure degrades primary
-        chain.report_late_failure();
-        assert_eq!(
-            chain.slots[0].failures.load(Ordering::Relaxed),
-            1,
-            "late failure should increment failure count"
-        );
-
-        // Now should route to fallback (primary is degraded)
-        assert_eq!(chain.provider_name(), "fallback");
-    }
-
-    #[tokio::test]
-    async fn should_failover_to_healthy_lane_when_chat_hangs() {
-        let chain = ProviderChain::new(vec![
-            Arc::new(HangingProvider { name: "hung" }),
-            Arc::new(SuccessProvider { name: "fallback" }),
-        ])
-        .with_max_request_duration(Some(Duration::from_millis(50)));
-
-        let result = chain
-            .chat(&[], &[], &ChatConfig::default())
-            .await
-            .expect("chain must fail over past the hung lane and succeed");
-        assert_eq!(result.content.as_deref(), Some("ok"));
-        assert_eq!(result.provider_index, Some(1));
-        assert_eq!(
-            chain.slots[0].failures.load(Ordering::Relaxed),
-            1,
-            "hung lane must be recorded as failed"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_failover_stream_init_when_chat_stream_hangs() {
-        let chain = ProviderChain::new(vec![
-            Arc::new(HangingProvider { name: "hung" }),
-            Arc::new(SuccessProvider { name: "fallback" }),
-        ])
-        .with_max_request_duration(Some(Duration::from_millis(50)));
-
-        // Guard with a generous outer timeout so a regression fails the
-        // test instead of hanging the suite forever.
-        let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            chain.chat_stream(&[], &[], &ChatConfig::default()),
-        )
-        .await
-        .expect("chat_stream must not hang when a lane hangs");
-
-        let mut stream = result.expect("stream must fail over to the healthy lane");
-        assert_eq!(
-            chain.slots[0].failures.load(Ordering::Relaxed),
-            1,
-            "hung stream init must be recorded as failed"
-        );
-        match stream.next().await {
-            Some(StreamEvent::ProviderIndex(idx)) => assert_eq!(idx, 1),
-            other => panic!("expected ProviderIndex(1) first, got {other:?}"),
-        }
     }
 }

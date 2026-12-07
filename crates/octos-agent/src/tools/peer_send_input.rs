@@ -33,6 +33,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use eyre::Result;
 use futures::future::BoxFuture;
+use octos_core::task_inputs::DeclaredInput;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -40,7 +41,7 @@ use serde_json::json;
 use super::{Tool, ToolResult};
 
 /// Hard cap on the message payload (bytes).
-pub const PEER_SEND_INPUT_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const PEER_SEND_INPUT_MAX_BYTES: usize = 64 * 1024;
 
 /// Facts the host callback needs to locate the peer session.
 #[derive(Debug, Clone)]
@@ -57,6 +58,11 @@ pub struct PeerSendInputRequest {
     /// genuine retry of the SAME call (same id) still dedups — the invariant
     /// the scheduler requires of every `External` producer.
     pub occurrence_id: String,
+    /// Files the peer needs for THIS message's task (see
+    /// [`octos_core::task_inputs`]). The host checks them against the peer's
+    /// working directory and puts them into the first model request of the
+    /// turn the message starts. Empty when the call declares none.
+    pub inputs: Vec<DeclaredInput>,
 }
 
 /// Monotonic fallback for the occurrence id when no `tool_call_id` is present
@@ -70,6 +76,10 @@ static PEER_SEND_INPUT_OCCURRENCE_SEQ: std::sync::atomic::AtomicU64 =
 pub enum PeerSendInputDelivery {
     /// Newly queued: the peer will process it as its next turn.
     Queued,
+    /// Newly queued, with declared inputs the host did not look at: the
+    /// peer's session is not live, so only the peer's turn can say which of
+    /// them it is given.
+    QueuedUnchecked,
     /// This same tool call (same occurrence id) was already queued, so the
     /// retry was not queued again. Not a new message to the peer.
     AlreadyQueued,
@@ -96,7 +106,6 @@ pub type PeerSendInputAnswerCallback = Arc<
 pub struct PeerSendInputTool {
     send_input: PeerSendInputCallback,
     assignment: bool,
-    page_batch: Option<Arc<dyn Fn(&str) -> Result<Value, String> + Send + Sync>>,
     await_answer: Option<PeerSendInputAnswerCallback>,
 }
 
@@ -105,7 +114,6 @@ impl PeerSendInputTool {
         Self {
             send_input,
             assignment: false,
-            page_batch: None,
             await_answer: None,
         }
     }
@@ -114,15 +122,6 @@ impl PeerSendInputTool {
     /// the host callback. No new agent lifecycle is introduced.
     pub fn as_assignment(mut self) -> Self {
         self.assignment = true;
-        self
-    }
-
-    /// Install only where the host supports frozen, shared-workspace page peers.
-    pub fn with_page_batch(
-        mut self,
-        deliver: impl Fn(&str) -> Result<Value, String> + Send + Sync + 'static,
-    ) -> Self {
-        self.page_batch = Some(Arc::new(deliver));
         self
     }
 
@@ -136,10 +135,10 @@ impl PeerSendInputTool {
 
 #[derive(Debug, Deserialize)]
 struct Input {
-    // peer_handoff returns a display name; the host already resolves either identifier.
-    #[serde(alias = "name")]
     slug: String,
     message: String,
+    #[serde(default)]
+    inputs: Option<Value>,
 }
 
 #[async_trait]
@@ -156,7 +155,7 @@ impl Tool for PeerSendInputTool {
         if self.assignment {
             return "Assign work to an existing workspace peer using its workspace agent_id as slug. Only the current coordinator can assign. Include the task, file ownership, acceptance criteria and context. The member keeps its own session and permissions; busy members queue the assignment. Use peer_gather for results.";
         }
-        "Send a message or task with {slug, message} to a peer returned by peer_list. For automatic \
+        "Send a message or task to a peer returned by peer_list. For automatic \
          same-workspace peers use its workspace agent_id as slug; the target may \
          be idle or busy (busy targets process it after their current turn). \
          The coordinator distributes tasks and gathers results; every member \
@@ -174,7 +173,7 @@ impl Tool for PeerSendInputTool {
     }
 
     fn input_schema(&self) -> Value {
-        let mut schema = json!({
+        json!({
             "type": "object",
             "required": ["slug", "message"],
             "properties": {
@@ -188,16 +187,10 @@ impl Tool for PeerSendInputTool {
                     "minLength": 1,
                     "maxLength": PEER_SEND_INPUT_MAX_BYTES,
                     "description": "The message to inject as the peer's next turn. Include all needed context — the peer cannot see this conversation."
-                }
+                },
+                "inputs": octos_core::task_inputs::declared_inputs_schema()
             }
-        });
-        if self.page_batch.is_some() {
-            schema.as_object_mut().unwrap().remove("required");
-            schema["properties"]["pptx_batch"] = json!({"type":"string","pattern":"^[a-f0-9]{64}$",
-                "description":"Send the prepared page assignments. Pass just the digest returned by pptx_tool(page_assignments). Retrying the same assignment is idempotent."});
-            schema["oneOf"] = json!([{"required":["slug","message"]},{"required":["pptx_batch"]}]);
-        }
-        schema
+        })
     }
 
     async fn execute(&self, args: &Value) -> Result<ToolResult> {
@@ -213,49 +206,13 @@ impl Tool for PeerSendInputTool {
         ctx: &super::ToolContext,
         args: &Value,
     ) -> Result<ToolResult> {
-        if let Some(batch) = args.get("pptx_batch") {
-            let result = (|| {
-                let deliver = self
-                    .page_batch
-                    .as_ref()
-                    .ok_or("PPTX batch delivery is unavailable on this host")?;
-                let digest = batch
-                    .as_str()
-                    .filter(|s| {
-                        s.len() == 64
-                            && s.bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    })
-                    .ok_or("pptx_batch requires the 64-character SHA-256 from page_assignments")?;
-                if args.as_object().is_none_or(|o| o.len() != 1) {
-                    return Err("pptx_batch takes no other arguments".to_string());
-                }
-                deliver(digest)
-            })();
-            return Ok(match result {
-                Ok(receipt) => ToolResult {
-                    success: receipt["failed"].as_u64() == Some(0),
-                    output: receipt.to_string(),
-                    ..Default::default()
-                },
-                Err(error) => ToolResult {
-                    success: false,
-                    output: error,
-                    ..Default::default()
-                },
-            });
-        }
         let input: Input = match serde_json::from_value(args.clone()) {
             Ok(i) => i,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "invalid peer_send_input arguments: {e}. \
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_send_input arguments: {e}. \
                          Required: {{\"slug\": string, \"message\": string}}"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                )));
             }
         };
 
@@ -263,31 +220,32 @@ impl Tool for PeerSendInputTool {
         let message = input.message.trim();
 
         if slug.is_empty() {
-            return Ok(ToolResult {
-                output: "peer_send_input requires a non-empty slug".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "peer_send_input requires a non-empty slug",
+            ));
         }
 
         if message.is_empty() {
-            return Ok(ToolResult {
-                output: "peer_send_input requires a non-empty message".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "peer_send_input requires a non-empty message",
+            ));
         }
 
         if message.len() > PEER_SEND_INPUT_MAX_BYTES {
-            return Ok(ToolResult {
-                output: format!(
-                    "message exceeds {PEER_SEND_INPUT_MAX_BYTES} bytes — \
+            return Ok(ToolResult::fail(format!(
+                "message exceeds {PEER_SEND_INPUT_MAX_BYTES} bytes — \
                      keep the directive concise, include context in the workspace"
-                ),
-                success: false,
-                ..Default::default()
-            });
+            )));
         }
+
+        let inputs = match octos_core::task_inputs::parse_declared_inputs(input.inputs.as_ref()) {
+            Ok(inputs) => inputs,
+            Err(err) => {
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_send_input arguments: {err}"
+                )));
+            }
+        };
 
         // #436 P1 (#4) — the occurrence id makes THIS tool call unique so two
         // distinct sends don't collapse. Prefer the LLM `tool_call_id` (stable
@@ -302,81 +260,52 @@ impl Tool for PeerSendInputTool {
             ctx.tool_id.clone()
         };
 
+        let declared = inputs.len();
+        let with_inputs = match declared {
+            0 => String::new(),
+            declared => format!(
+                "; the {declared} declared input(s) go into that turn's first model request"
+            ),
+        };
         let request = PeerSendInputRequest {
             slug: slug.to_string(),
             message: message.to_string(),
             occurrence_id,
+            inputs,
         };
 
         let delivery = (self.send_input)(request.clone());
         if delivery.is_ok() {
             if let Some(await_answer) = &self.await_answer {
                 if let Some(PeerSendInputRefusal(refusal)) = await_answer(request).await {
-                    return Ok(ToolResult {
-                        output: format!(
-                            "{refusal} — the app that owns peer {slug} refused this input, \
+                    return Ok(ToolResult::fail(format!(
+                        "{refusal} — the app that owns peer {slug} refused this input, \
                              so the peer did not act on it"
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    )));
                 }
             }
         }
         match delivery {
-            Ok(PeerSendInputDelivery::Queued) => Ok(ToolResult {
-                output: format!(
-                    "message sent to peer {slug} — \
-                     the peer will process it as its next turn"
-                ),
-                success: true,
-                ..Default::default()
-            }),
+            Ok(PeerSendInputDelivery::Queued) => Ok(ToolResult::ok(format!(
+                "message sent to peer {slug} — \
+                     the peer will process it as its next turn{with_inputs}"
+            ))),
+            Ok(PeerSendInputDelivery::QueuedUnchecked) => Ok(ToolResult::ok(format!(
+                "message sent to peer {slug} — the peer will process it as its next turn. \
+                     Its {} declared input(s) were NOT checked here: the peer's session is not \
+                     live, so the turn resolves them with the peer's own file access and tells \
+                     the peer if a required one cannot be delivered",
+                declared
+            ))),
             // A retry of THIS call collapsed onto the copy it already queued.
             // Say so rather than claim a fresh send.
-            Ok(PeerSendInputDelivery::AlreadyQueued) => Ok(ToolResult {
-                output: format!(
-                    "already queued by this call — peer {slug} has this input \
+            Ok(PeerSendInputDelivery::AlreadyQueued) => Ok(ToolResult::ok(format!(
+                "already queued by this call — peer {slug} has this input \
                      (not sent again)"
-                ),
-                success: true,
-                ..Default::default()
-            }),
-            Err(e) => Ok(ToolResult {
-                output: format!("failed to send to peer {slug}: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            ))),
+            Err(e) => Ok(ToolResult::fail(format!(
+                "failed to send to peer {slug}: {e}"
+            ))),
         }
-    }
-}
-
-#[cfg(test)]
-mod target_tests {
-    use super::*;
-    use std::sync::atomic::Ordering;
-
-    #[tokio::test]
-    async fn peer_name_and_slug_reach_the_same_target_and_conflicting_keys_are_rejected() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = calls.clone();
-        let tool = PeerSendInputTool::new(Arc::new(move |req| {
-            assert_eq!(req.slug, "page-maker");
-            assert_eq!(req.message, "work");
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok(PeerSendInputDelivery::Queued)
-        }));
-        for field in ["name", "slug"] {
-            let input = json!({(field): "page-maker", "message": "work"});
-            assert!(tool.execute(&input).await.unwrap().success);
-        }
-        assert!(
-            !tool
-                .execute(&json!({"slug":"page-maker","name":"other","message":"work"}))
-                .await
-                .unwrap()
-                .success
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

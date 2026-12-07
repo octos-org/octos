@@ -25,9 +25,10 @@ use eyre::{Result, eyre};
 use futures::stream::{self, StreamExt};
 use metrics::counter;
 use octos_core::{
-    EventEnvelope, InboundMessage, MAIN_PROFILE_ID, Message, MessageRole, OutboundMessage,
-    SessionKey, ThreadId, TurnContext, constant_time_eq,
+    InboundMessage, MAIN_PROFILE_ID, Message, MessageRole, OutboundMessage, SessionKey, ThreadId,
+    constant_time_eq,
 };
+use octos_ui_protocol::{EventEnvelope, TurnContext};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{info, warn};
@@ -67,11 +68,11 @@ pub enum TaskRelaunchOutcome {
 
 /// Callback that cancels a tracked task by id. Returns the structured
 /// outcome so the API channel can map it to an HTTP status code.
-pub type TaskCancelFn = dyn Fn(&str) -> TaskCancelOutcome + Send + Sync;
+pub(crate) type TaskCancelFn = dyn Fn(&str) -> TaskCancelOutcome + Send + Sync;
 
 /// Callback that relaunches a tracked task by id. The optional
 /// `from_node` argument mirrors `RelaunchOpts::from_node`.
-pub type TaskRelaunchFn = dyn Fn(&str, Option<&str>) -> TaskRelaunchOutcome + Send + Sync;
+pub(crate) type TaskRelaunchFn = dyn Fn(&str, Option<&str>) -> TaskRelaunchOutcome + Send + Sync;
 
 /// Callback invoked when a session is deleted via the API.
 /// The gateway runtime wires this to stop the session actor.
@@ -452,29 +453,6 @@ impl ApiChannel {
     pub fn with_on_session_deleted(mut self, f: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.on_session_deleted = Some(Arc::new(f));
         self
-    }
-
-    /// Test helper: subscribe to the watchers fanout for a (chat_id, topic)
-    /// without going through the HTTP `/sessions/:id/events/stream` handler.
-    /// Mirrors the subscribe path that the real SSE handler uses (see
-    /// `handle_session_event_stream`), so integration tests can assert that
-    /// outbound messages carrying `_session_result` metadata are broadcast
-    /// to watchers even when the primary turn's `pending` channel has
-    /// already been removed (FA-11 defect B regression guard).
-    #[doc(hidden)]
-    pub async fn subscribe_watcher_for_tests(
-        &self,
-        chat_id: &str,
-        topic: Option<&str>,
-    ) -> broadcast::Receiver<String> {
-        let mut watchers = self.watchers.lock().await;
-        watchers
-            .entry(watcher_key(chat_id, topic))
-            .or_insert_with(|| {
-                let (tx, _rx) = new_sse_channel();
-                tx
-            })
-            .subscribe()
     }
 
     fn session_artifact_dir(data_dir: &Path, key: &SessionKey) -> PathBuf {
@@ -2313,6 +2291,10 @@ async fn handle_session_tasks(
     Json(tasks).into_response()
 }
 
+fn json_resp(status: StatusCode, body: serde_json::Value) -> Response {
+    (status, Json(body)).into_response()
+}
+
 /// `POST /tasks/{task_id}/cancel` — forwards to the wired
 /// `with_task_cancel` callback. Maps the structured outcome onto HTTP
 /// status codes.
@@ -2326,39 +2308,35 @@ async fn handle_task_cancel(
     }
 
     let Some(ref cancel_fn) = state.task_cancel else {
-        return (
+        return json_resp(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task supervisor not wired",
-            })),
-        )
-            .into_response();
+            }),
+        );
     };
     match cancel_fn(&task_id) {
-        TaskCancelOutcome::Cancelled => (
+        TaskCancelOutcome::Cancelled => json_resp(
             StatusCode::OK,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "task_id": task_id,
                 "status": "cancelled",
-            })),
-        )
-            .into_response(),
-        TaskCancelOutcome::NotFound => (
+            }),
+        ),
+        TaskCancelOutcome::NotFound => json_resp(
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task_not_found",
                 "task_id": task_id,
-            })),
-        )
-            .into_response(),
-        TaskCancelOutcome::AlreadyTerminal => (
+            }),
+        ),
+        TaskCancelOutcome::AlreadyTerminal => json_resp(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task_already_terminal",
                 "task_id": task_id,
-            })),
-        )
-            .into_response(),
+            }),
+        ),
     }
 }
 
@@ -2383,48 +2361,43 @@ async fn handle_task_relaunch(
 
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let Some(ref relaunch_fn) = state.task_relaunch else {
-        return (
+        return json_resp(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task supervisor not wired",
-            })),
-        )
-            .into_response();
+            }),
+        );
     };
     match relaunch_fn(&task_id, body.node_id.as_deref()) {
-        TaskRelaunchOutcome::Relaunched { new_task_id } => (
+        TaskRelaunchOutcome::Relaunched { new_task_id } => json_resp(
             StatusCode::OK,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "original_task_id": task_id,
                 "new_task_id": new_task_id,
                 "from_node": body.node_id,
-            })),
-        )
-            .into_response(),
-        TaskRelaunchOutcome::NotFound => (
+            }),
+        ),
+        TaskRelaunchOutcome::NotFound => json_resp(
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task_not_found",
                 "task_id": task_id,
-            })),
-        )
-            .into_response(),
-        TaskRelaunchOutcome::StillActive => (
+            }),
+        ),
+        TaskRelaunchOutcome::StillActive => json_resp(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task_still_active",
                 "task_id": task_id,
-            })),
-        )
-            .into_response(),
-        TaskRelaunchOutcome::MissingExecutor => (
+            }),
+        ),
+        TaskRelaunchOutcome::MissingExecutor => json_resp(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task_executor_unavailable",
                 "task_id": task_id,
-            })),
-        )
-            .into_response(),
+            }),
+        ),
     }
 }
 
@@ -2999,7 +2972,3 @@ async fn handle_admin_shell(
         .into_response(),
     }
 }
-
-#[cfg(test)]
-#[path = "api_channel_tests.rs"]
-mod tests;

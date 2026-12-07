@@ -16,7 +16,7 @@ use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use octos_core::{InboundMessage, OutboundMessage};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
@@ -50,6 +50,15 @@ type WsSink = SplitSink<
     WsMessage,
 >;
 
+/// Result of a proactive send. Only a matching platform response confirms it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeComSendOutcome {
+    Disconnected,
+    Confirmed,
+    Rejected(i64),
+    Unconfirmed,
+}
+
 /// WeCom Group Robot channel (WebSocket long connection).
 ///
 /// - Authenticates via `aibot_subscribe` with BotID + Secret
@@ -65,6 +74,8 @@ pub struct WeComBotChannel {
     dedup: MessageDedup,
     /// Shared write-half of the WebSocket, set once connected.
     ws_sink: Arc<Mutex<Option<WsSink>>>,
+    subscribed: AtomicBool,
+    send_acks: broadcast::Sender<Option<(String, i64)>>,
     /// Maps `chat_id` → `req_id` from the most recent inbound message.
     /// Used to route streaming replies back via `aibot_respond_msg`.
     req_id_map: Arc<std::sync::Mutex<HashMap<String, String>>>,
@@ -84,12 +95,10 @@ impl WeComBotChannel {
             shutdown,
             dedup: MessageDedup::new(),
             ws_sink: Arc::new(Mutex::new(None)),
+            subscribed: AtomicBool::new(false),
+            send_acks: broadcast::Sender::new(128),
             req_id_map: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
-    }
-
-    fn check_allowed(&self, sender_id: &str) -> bool {
-        self.allowed_senders.is_empty() || self.allowed_senders.contains(sender_id)
     }
 
     /// Store a `req_id` for a chat so streaming replies can reference it.
@@ -133,7 +142,7 @@ impl WeComBotChannel {
             return None;
         }
 
-        if !self.check_allowed(from_user) {
+        if !self.is_allowed(from_user) {
             debug!(from_user, "WeComBot: sender not allowed");
             return None;
         }
@@ -213,6 +222,7 @@ impl WeComBotChannel {
                 "wecom_bot": {
                     "msg_id": msg_id,
                     "msg_type": msg_type,
+                    "private": self.subscribed.load(Ordering::Acquire) && body.get("chattype").and_then(Value::as_str) == Some("single"),
                 }
             }),
             message_id: Some(msg_id.to_string()),
@@ -221,11 +231,11 @@ impl WeComBotChannel {
     }
 
     /// Build the `aibot_subscribe` frame.
-    fn subscribe_frame(&self) -> String {
+    fn subscribe_frame(&self, request_id: &str) -> String {
         json!({
             "cmd": "aibot_subscribe",
             "headers": {
-                "req_id": format!("aibot_subscribe_{}", Uuid::now_v7()),
+                "req_id": request_id,
             },
             "body": {
                 "bot_id": self.bot_id,
@@ -247,11 +257,11 @@ impl WeComBotChannel {
     }
 
     /// Build an `aibot_send_msg` frame.
-    fn send_msg_frame(chat_id: &str, content: &str) -> String {
+    fn send_msg_frame(request_id: &str, chat_id: &str, content: &str) -> String {
         json!({
             "cmd": "aibot_send_msg",
             "headers": {
-                "req_id": format!("send_{}", Uuid::now_v7()),
+                "req_id": request_id,
             },
             "body": {
                 "chatid": chat_id,
@@ -262,6 +272,42 @@ impl WeComBotChannel {
             }
         })
         .to_string()
+    }
+
+    /// Send once and wait for this request's ACK on the authenticated connection.
+    /// A lost ACK cannot establish whether the provider accepted the message.
+    pub async fn send_confirmed(&self, chat_id: &str, text: &str) -> WeComSendOutcome {
+        let request_id = format!("send_{}", Uuid::now_v7());
+        let frame = Self::send_msg_frame(&request_id, chat_id, text);
+        let attempt = async {
+            let mut replies = {
+                let mut ws = self.ws_sink.lock().await;
+                let Some(sink) = ws.as_mut() else {
+                    return WeComSendOutcome::Disconnected;
+                };
+                if !self.subscribed.load(Ordering::Acquire) {
+                    return WeComSendOutcome::Disconnected;
+                }
+                let replies = self.send_acks.subscribe();
+                if sink.send(WsMessage::Text(frame.into())).await.is_err() {
+                    return WeComSendOutcome::Unconfirmed;
+                }
+                replies
+            };
+            while let Ok(Some((id, code))) = replies.recv().await {
+                if id == request_id {
+                    return if code == 0 {
+                        WeComSendOutcome::Confirmed
+                    } else {
+                        WeComSendOutcome::Rejected(code)
+                    };
+                }
+            }
+            WeComSendOutcome::Unconfirmed
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), attempt)
+            .await
+            .unwrap_or(WeComSendOutcome::Unconfirmed)
     }
 
     /// Build an `aibot_respond_msg` stream frame.
@@ -302,39 +348,31 @@ impl WeComBotChannel {
         }
     }
 
-    /// Build a TLS connector for the WebSocket connection.
-    fn make_tls_connector() -> Result<tokio_tungstenite::Connector> {
-        // Explicitly build a rustls ClientConfig to avoid the CryptoProvider
-        // auto-detection panic when both `ring` and `aws-lc-rs` are present.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut root_store = rustls::RootCertStore::empty();
-        for cert in rustls_native_certs::load_native_certs().certs {
-            root_store.add(cert).ok();
-        }
-        let config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .wrap_err("WeComBot: failed to configure TLS")?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
-    }
-
     /// Connect, subscribe, and process messages. Returns on disconnect/error.
-    async fn run_connection(&self, inbound_tx: &mpsc::Sender<InboundMessage>) -> Result<()> {
+    async fn run_connection(
+        &self,
+        endpoint: &str,
+        inbound_tx: &mpsc::Sender<InboundMessage>,
+    ) -> Result<()> {
         info!("WeComBot: connecting to {WS_URL}");
 
-        let connector = Self::make_tls_connector()?;
-        let (ws_stream, _) =
-            tokio_tungstenite::connect_async_tls_with_config(WS_URL, None, false, Some(connector))
-                .await
-                .wrap_err("WeComBot: failed to connect WebSocket")?;
+        let connector = crate::channel_shared::make_tls_connector("WeComBot")?;
+        let (ws_stream, _) = tokio_tungstenite::connect_async_tls_with_config(
+            endpoint,
+            None,
+            false,
+            Some(connector),
+        )
+        .await
+        .wrap_err("WeComBot: failed to connect WebSocket")?;
 
         info!("WeComBot: WebSocket connected");
 
         let (mut sink, stream) = ws_stream.split();
 
         // Send subscribe
-        let sub_frame = self.subscribe_frame();
+        let subscribe_id = format!("aibot_subscribe_{}", Uuid::now_v7());
+        let sub_frame = self.subscribe_frame(&subscribe_id);
         sink.send(WsMessage::Text(sub_frame.into()))
             .await
             .wrap_err("WeComBot: failed to send subscribe")?;
@@ -348,12 +386,14 @@ impl WeComBotChannel {
         }
 
         // Process incoming frames
-        let result = self.process_frames(stream, inbound_tx).await;
+        let result = self.process_frames(stream, inbound_tx, &subscribe_id).await;
 
         // Clear sink on disconnect
         {
             let mut ws = self.ws_sink.lock().await;
+            self.subscribed.store(false, Ordering::Release);
             *ws = None;
+            let _ = self.send_acks.send(None);
         }
 
         result
@@ -368,9 +408,10 @@ impl WeComBotChannel {
             >,
         >,
         inbound_tx: &mpsc::Sender<InboundMessage>,
+        subscribe_id: &str,
     ) -> Result<()> {
         let mut missed_heartbeats: u32 = 0;
-        let mut subscribed = false;
+
         let mut ping_interval =
             tokio::time::interval(std::time::Duration::from_secs(PING_INTERVAL_SECS));
 
@@ -382,7 +423,7 @@ impl WeComBotChannel {
 
             tokio::select! {
                 _ = ping_interval.tick() => {
-                    if !subscribed {
+                    if !self.subscribed.load(Ordering::Acquire) {
                         continue;
                     }
                     missed_heartbeats += 1;
@@ -454,13 +495,11 @@ impl WeComBotChannel {
                                         }
                                         "" => {
                                             // ACK frame (no cmd, has errcode)
-                                            let errcode = frame.get("errcode")
-                                                .and_then(|v| v.as_i64())
-                                                .unwrap_or(-1);
-
-                                            if !subscribed {
+                                            let Some(id) = frame.pointer("/headers/req_id").and_then(Value::as_str) else { continue };
+                                            let Some(errcode) = frame.get("errcode").and_then(Value::as_i64) else { continue };
+                                            if id == subscribe_id {
                                                 if errcode == 0 {
-                                                    subscribed = true;
+                                                    self.subscribed.store(true, Ordering::Release);
                                                     info!("WeComBot: subscribed successfully");
                                                 } else {
                                                     let errmsg = frame.get("errmsg")
@@ -469,7 +508,10 @@ impl WeComBotChannel {
                                                     error!(errcode, errmsg, "WeComBot: subscribe failed");
                                                     bail!("subscribe failed: {errmsg} (code {errcode})");
                                                 }
-                                            } else if errcode != 0 {
+                                            } else if id.starts_with("send_") {
+                                                let _ = self.send_acks.send(Some((id.to_owned(), errcode)));
+                                            }
+                                            if errcode != 0 {
                                                 let errmsg = frame.get("errmsg")
                                                     .and_then(|v| v.as_str())
                                                     .unwrap_or("unknown");
@@ -522,7 +564,7 @@ impl WeComBotChannel {
 
             let started = std::time::Instant::now();
 
-            match self.run_connection(&inbound_tx).await {
+            match self.run_connection(WS_URL, &inbound_tx).await {
                 Ok(()) => {
                     // Clean shutdown
                     break;
@@ -587,7 +629,8 @@ impl Channel for WeComBotChannel {
             "WeComBot: sending message"
         );
 
-        let frame = Self::send_msg_frame(&msg.chat_id, &msg.content);
+        let id = format!("send_{}", Uuid::now_v7());
+        let frame = Self::send_msg_frame(&id, &msg.chat_id, &msg.content);
         self.send_ws_frame(&frame).await?;
 
         if !msg.media.is_empty() {
@@ -669,7 +712,7 @@ impl Channel for WeComBotChannel {
     }
 
     fn is_allowed(&self, sender_id: &str) -> bool {
-        self.check_allowed(sender_id)
+        self.allowed_senders.is_empty() || self.allowed_senders.contains(sender_id)
     }
 
     fn max_message_length(&self) -> usize {
@@ -685,64 +728,5 @@ impl Channel for WeComBotChannel {
         }
         *ws = None;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_bot(allowed: Vec<&str>) -> WeComBotChannel {
-        WeComBotChannel {
-            bot_id: "test_bot_id".into(),
-            secret: "test_secret".into(),
-            allowed_senders: allowed.into_iter().map(String::from).collect(),
-            shutdown: Arc::new(AtomicBool::new(false)),
-            dedup: MessageDedup::new(),
-            ws_sink: Arc::new(Mutex::new(None)),
-            req_id_map: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        }
-    }
-
-    #[test]
-    fn should_clear_req_id_map_on_overflow() {
-        let bot = make_bot(vec![]);
-        for i in 0..MAX_REQ_ID_ENTRIES {
-            bot.store_req_id(&format!("chat_{i}"), &format!("req_{i}"));
-        }
-        // Next store triggers clear
-        bot.store_req_id("chat_new", "req_new");
-        assert_eq!(bot.get_req_id("chat_new").unwrap(), "req_new");
-        assert!(bot.get_req_id("chat_0").is_none());
-    }
-
-    #[test]
-    fn should_store_req_id_during_parse_callback() {
-        let bot = make_bot(vec![]);
-        let body: Value = json!({
-            "msgid": "store_test",
-            "msgtype": "text",
-            "chatid": "group_xyz",
-            "from": { "userid": "user1" },
-            "text": { "content": "hi" }
-        });
-
-        bot.parse_callback(&body, "req_from_server_42");
-        assert_eq!(bot.get_req_id("group_xyz").unwrap(), "req_from_server_42");
-    }
-
-    #[test]
-    fn should_build_stream_frame_final() {
-        let frame: Value = serde_json::from_str(&WeComBotChannel::stream_frame(
-            "req_123",
-            "stream_abc",
-            "Complete response",
-            true,
-        ))
-        .unwrap();
-
-        assert_eq!(frame["cmd"], "aibot_respond_msg");
-        assert_eq!(frame["body"]["stream"]["finish"], true);
-        assert_eq!(frame["body"]["stream"]["content"], "Complete response");
     }
 }

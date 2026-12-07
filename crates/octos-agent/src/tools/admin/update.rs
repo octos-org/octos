@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::{AdminApiContext, Tool, ToolResult};
 
-pub struct UpdateOctosTool {
+pub(crate) struct UpdateOctosTool {
     ctx: Arc<AdminApiContext>,
 }
 
@@ -67,11 +67,9 @@ impl Tool for UpdateOctosTool {
         match input.action.as_str() {
             "check" => self.check_version(token.as_deref()).await,
             "update" => self.do_update(input.version, token.as_deref()).await,
-            other => Ok(ToolResult {
-                output: format!("Unknown action '{other}'. Use 'check' or 'update'."),
-                success: false,
-                ..Default::default()
-            }),
+            other => Ok(ToolResult::fail(format!(
+                "Unknown action '{other}'. Use 'check' or 'update'."
+            ))),
         }
     }
 }
@@ -116,17 +114,9 @@ impl UpdateOctosTool {
                     }
                 }
 
-                Ok(ToolResult {
-                    output: out,
-                    success: true,
-                    ..Default::default()
-                })
+                Ok(ToolResult::ok(out))
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Failed to check version: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!("Failed to check version: {e}"))),
         }
     }
 
@@ -171,11 +161,7 @@ impl UpdateOctosTool {
                     ..Default::default()
                 })
             }
-            Err(e) => Ok(ToolResult {
-                output: format!("Update failed: {e}"),
-                success: false,
-                ..Default::default()
-            }),
+            Err(e) => Ok(ToolResult::fail(format!("Update failed: {e}"))),
         }
     }
 }

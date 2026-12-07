@@ -9,14 +9,15 @@
 //! The tool is deliberately NOT registered anywhere by default — construction
 //! requires the staging callback, which only the serve/WS turn path can
 //! provide (gateway/chat/ACP have no client that can open sessions). The
-//! serve wiring also owns the governance rails: depth-1 (peer sessions never
-//! see the tool) and the per-turn handoff cap live at the wiring site, not
-//! here.
+//! serve wiring also owns the governance rail: depth-1 (peer sessions never
+//! see the tool) lives at the wiring site, not here. Nothing counts or caps
+//! the handoffs of a turn.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use eyre::Result;
+use octos_core::task_inputs::DeclaredInput;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -24,11 +25,11 @@ use super::{Tool, ToolResult};
 
 /// Hard cap on the brief payload (bytes). Mirrors the server-side
 /// `peer/prepare` cap — a brief is a task contract, not blob storage.
-pub const PEER_HANDOFF_BRIEF_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const PEER_HANDOFF_BRIEF_MAX_BYTES: usize = 64 * 1024;
 
 /// Upper bound (chars) on a peer NAME — a short, human-readable handle, not a
 /// payload. The host derives the directory slug from it (capped separately).
-pub const PEER_HANDOFF_NAME_MAX_CHARS: usize = 64;
+pub(crate) const PEER_HANDOFF_NAME_MAX_CHARS: usize = 64;
 
 /// Parsed, validated handoff arguments delivered to the host callback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +67,11 @@ pub struct PeerHandoffRequest {
     /// Optional cumulative token limit for this peer's turns. Omit when the
     /// user did not specify a budget.
     pub token_budget: Option<u64>,
+    /// Files the peer needs to begin (see [`octos_core::task_inputs`]). The
+    /// host checks them against what the peer may read, records them with the
+    /// brief, and puts them into the peer's first model request. Empty when
+    /// the handoff declares none.
+    pub inputs: Vec<DeclaredInput>,
 }
 
 /// Staged-peer facts the host callback returns on success.
@@ -89,6 +95,10 @@ pub struct PeerHandoffStaged {
     pub model_note: Option<String>,
     /// Cumulative peer token limit written at staging, if requested.
     pub token_budget: Option<u64>,
+    /// What the host found when it checked the declared inputs at staging,
+    /// one line per input, surfaced in the tool's success output. `None` when
+    /// the handoff declared none.
+    pub inputs_note: Option<String>,
 }
 
 /// Host staging callback. Synchronous by design: the tool needs the staged
@@ -125,14 +135,12 @@ struct Input {
     task_id: Option<String>,
     #[serde(default)]
     token_budget: Option<u64>,
+    #[serde(default)]
+    inputs: Option<Value>,
 }
 
 fn failure(output: impl Into<String>) -> ToolResult {
-    ToolResult {
-        output: output.into(),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(output)
 }
 
 #[async_trait]
@@ -158,8 +166,8 @@ impl Tool for PeerHandoffTool {
     }
 
     fn concurrency_class(&self) -> super::ConcurrencyClass {
-        // Stateful: reserves peer dirs, may create git worktrees, and burns
-        // the per-turn handoff budget — keep calls serialized.
+        // Stateful: reserves peer dirs and may create git worktrees — keep
+        // calls serialized.
         super::ConcurrencyClass::Exclusive
     }
 
@@ -192,7 +200,8 @@ impl Tool for PeerHandoffTool {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Optional cumulative token budget for this peer. Set only when the user requested a token limit; the peer stops accepting new turns after the limit is reached."
-                }
+                },
+                "inputs": octos_core::task_inputs::declared_inputs_schema()
             }
         })
     }
@@ -229,12 +238,17 @@ impl Tool for PeerHandoffTool {
         if brief.len() > PEER_HANDOFF_BRIEF_MAX_BYTES {
             return Ok(failure(format!(
                 "brief exceeds {PEER_HANDOFF_BRIEF_MAX_BYTES} bytes — a brief is a task \
-                 contract; keep the payload in the workspace and reference it by path."
+                 contract; keep the payload in the workspace and declare it in `inputs` \
+                 (or reference it by path)."
             )));
         }
         if input.token_budget == Some(0) {
             return Ok(failure("token_budget must be a positive integer"));
         }
+        let inputs = match octos_core::task_inputs::parse_declared_inputs(input.inputs.as_ref()) {
+            Ok(inputs) => inputs,
+            Err(err) => return Ok(failure(format!("invalid peer_handoff arguments: {err}"))),
+        };
         // Normalize the optional model lane: trim and drop an empty/whitespace
         // value to `None` so the host only ever sees a real lane key.
         let model = input
@@ -251,8 +265,16 @@ impl Tool for PeerHandoffTool {
             goal_id: input.goal_id,
             task_id: input.task_id,
             token_budget: input.token_budget,
+            inputs,
         };
-        match (self.stage)(request) {
+        let stage = Arc::clone(&self.stage);
+        let staged = match tokio::task::spawn_blocking(move || stage(request)).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                return Ok(failure(format!("peer_handoff staging task failed: {err}")));
+            }
+        };
+        match staged {
             Ok(staged) => {
                 let mut output = format!(
                     "Staged peer '{name}' (slug {slug}, brief at {brief_path}, cwd {cwd}). \
@@ -279,11 +301,14 @@ impl Tool for PeerHandoffTool {
                 if let Some(limit) = staged.token_budget {
                     output.push_str(&format!(" Peer token budget: {limit}."));
                 }
-                Ok(ToolResult {
-                    output,
-                    success: true,
-                    ..Default::default()
-                })
+                if let Some(note) = &staged.inputs_note {
+                    output.push_str(
+                        "\nDeclared inputs, as checked now; they go into the peer's first \
+                         model request:\n",
+                    );
+                    output.push_str(note);
+                }
+                Ok(ToolResult::ok(output))
             }
             Err(err) => Ok(failure(err)),
         }

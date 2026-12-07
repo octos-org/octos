@@ -21,12 +21,6 @@ Octos 在**每一轮**都把**完整的已启用工具集**作为可调用的工
 
 | 工具 | 设置项 | 类型 | 默认值 | 说明 |
 |------|---------|------|---------|-------------|
-| `news_digest` | `language` | `"zh"` / `"en"` | `"zh"` | 新闻摘要的输出语言 |
-| `news_digest` | `hn_top_stories` | 5-100 | 30 | Hacker News 抓取的故事数 |
-| `news_digest` | `max_rss_items` | 5-100 | 30 | 每个 RSS 源的条目数 |
-| `news_digest` | `max_deep_fetch_total` | 1-50 | 20 | 深度抓取的文章总数 |
-| `news_digest` | `max_source_chars` | 1000-50000 | 12000 | 每个来源的 HTML 字符上限 |
-| `news_digest` | `max_article_chars` | 1000-50000 | 8000 | 每篇文章的内容字符上限 |
 | `deep_crawl` | `page_settle_ms` | 500-10000 | 3000 | JS 渲染等待时间（毫秒） |
 | `deep_crawl` | `max_output_chars` | 10000-200000 | 50000 | 输出截断上限 |
 | `web_search` | `count` | 1-10 | 5 | 默认搜索结果数量 |
@@ -41,7 +35,6 @@ Octos 在**每一轮**都把**完整的已启用工具集**作为可调用的工
 /config                              # 显示所有工具设置
 /config web_search                   # 显示 web_search 的设置
 /config set web_search.count 10      # 将默认结果数设为 10
-/config set news_digest.language en  # 将新闻摘要切换为英文
 /config reset web_search.count       # 重置为默认值
 ```
 
@@ -488,7 +481,6 @@ Shell 命令在沙箱中运行以实现隔离。支持三种后端：
 |---------|-----------------------|
 | Telegram | 4000 |
 | Discord | 1900 |
-| Slack | 3900 |
 
 拆分优先级：段落分隔 > 换行符 > 句号结尾 > 空格 > 硬截断。超过 50 块的消息会被截断并添加标记。
 
@@ -505,6 +497,10 @@ Shell 命令在沙箱中运行以实现隔离。支持三种后端：
 - 协议：`session/goal/set`、`session/goal/get`、`session/goal/clear`（通知 `session/goal/updated`、`session/goal/cleared`）。特性标志：必须**同时**协商 `coding.autonomy.v1` **和** `coding.goal_runtime.v1`（只声明组标志会得到 `method_not_supported`）。
 - 适用于「一直做到 X 完成」类工作。清除目标会停止**未来**的再次触发，但**不会**中止已在进行中的轮次——要停止正在运行的工作，请调用 `turn/interrupt`。
 
+#### 操作者状态迁移
+
+`octos goal reopen`（允许 `blocked`/`paused`/`budget_limited` → `active`）与 `octos goal archive`（任意状态 → `archived`，终态且不可逆）通过运行中的 `octos serve` 的本地控制 socket 驱动 `session/goal/operator_transition`。CLI 的退出码报告的是**提交**结果：提交前拒绝（非法迁移、未知 goal）非零退出；已提交的迁移退出码为零。提交后 serve 会回读 live 状态、supervisor store 与 goal ledger 三方；当三方对账不一致时（例如 ledger 文件缺失），命令仍以零退出并在 stdout 报告已提交状态，另在 stderr 输出 `warning: transition committed but three-way reconciliation failed: …`——脚本可依赖退出码判断提交结果、grep stderr 区分降级状态。
+
 ### 循环（Loops）
 
 **循环**是周期性的 agent 运行，有三种模式：**固定间隔**（每 N 秒触发）、**自定步调**（模型通过发出 `<<loop-next-in: …>>` 提示自行决定下次节奏；未指定时默认 15 分钟）或**维护**（每次触发时重新解析并运行一段维护提示——若找到 `loop.md` 覆盖文件则用之，否则用内置默认）。循环持续触发，直到被暂停、删除、达到 10,000 次触发上限——**或到期**：每个循环都会被打上 `expires_at_ms = now + 7 天`，一旦过期，即使未达触发上限，到期扫描也会跳过它。
@@ -519,6 +515,8 @@ Shell 命令在沙箱中运行以实现隔离。支持三种后端：
 ### 任务与轮次控制
 
 - **后台任务**（派生工作、深度搜索、流水线）可被列出与取消：`task/list`、`task/cancel`，输出/产物通过 `task/output/read`、`task/artifact/list`。取消也可经 REST 的 `POST /api/tasks/{id}/cancel` 触达。`task/restart_from_node` **已被接受但尚不能真正重新执行**——生产运行时未接入 relaunch 回调，因此它只会登记一个后继任务，而不会重新运行工作。
+
+**交付文件（Outputs）**：`send_file` 或后台 `files_to_send` 结果交付的文件出现在客户端 Outputs 中，可预览与下载，经 `/api/files` 按 profile 作用域提供；副本在重连后仍可用，直到按 profile 的保留策略清理（默认总字节上限 50 GiB；条目数默认不限、可配置）。完整流程见[用户指南](https://github.com/octos-org/octos/blob/main/docs/user-guide-zh.md)。
 - **运行中的轮次**可用 `turn/interrupt` 中途打断（中止进行中的 LLM 调用与工具）。已提交到会话的消息会保留（可通过回放/hydration 恢复）；只有被打断轮次中尚未提交的流式剩余部分会丢失。`turn/start` 与 `turn/interrupt` **不**受能力门控——始终可用。而独立的**子 agent** 控制（`agent/list`、`agent/status/read`、`agent/interrupt`、`agent/close`）与任务产物（`task/artifact/list|read`）需要 `coding.autonomy.v1` + `coding.agent_control.v1`。
 
 ### 能力协商

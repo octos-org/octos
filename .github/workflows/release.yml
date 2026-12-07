@@ -28,8 +28,8 @@ env:
   RUST_VERSION: "1.97.1"
   # embed-llama: the bundled in-process embedder (llama.cpp, needs cmake on
   # the runner). The macOS job adds Metal below.
-  FEATURES: "api,telegram,discord,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3,embed-llama"
-  SKILL_CRATES: "-p news_fetch -p deep-search -p deep-crawl -p send-email -p account-manager -p voice -p clock -p weather -p office -p smart-home -p skill-evolve"
+  FEATURES: "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3,embed-llama"
+  SKILL_CRATES: "-p deep-search -p deep-crawl -p voice -p weather -p office -p smart-home"
 
 jobs:
   check-version:
@@ -53,12 +53,16 @@ jobs:
           fi
 
   build-macos-arm:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     needs: check-version
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos-arm'
     runs-on: macos-15
     env:
       # Apple Silicon: offload the bundled embedder to Metal.
-      FEATURES: "api,telegram,discord,whatsapp,feishu,twilio,wecom,wecom-bot,audio_mp3,embed-llama-metal"
+      FEATURES: "api,telegram,discord,feishu,wecom,wecom-bot,audio_mp3,embed-llama-metal"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -82,19 +86,6 @@ jobs:
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
-      - name: Build dashboard
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin or /app SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
-          git submodule update --init octos-web
-          bash scripts/build-web-app.sh
-          bash scripts/build-swarm-app.sh
-
       - name: Build
         run: |
           cargo build --release -p octos-cli --features ${{ env.FEATURES }}
@@ -104,6 +95,11 @@ jobs:
       - name: Bundle
         shell: bash
         run: ./scripts/bundle-release.sh octos-bundle-aarch64-apple-darwin.tar.gz
+
+      # Attest build provenance for the bundle and its sidecar (pinned full SHA).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: octos-bundle-*
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -116,6 +112,10 @@ jobs:
             octos-bundle-aarch64-apple-darwin.tar.gz.sha256
 
   build-linux-x86:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     needs: check-version
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux-x86'
     runs-on: ubuntu-latest
@@ -142,19 +142,6 @@ jobs:
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
-      - name: Build dashboard
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin or /app SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
-          git submodule update --init octos-web
-          bash scripts/build-web-app.sh
-          bash scripts/build-swarm-app.sh
-
       - name: Build
         run: |
           cargo build --release -p octos-cli --features ${{ env.FEATURES }}
@@ -165,6 +152,11 @@ jobs:
         shell: bash
         run: ./scripts/bundle-release.sh octos-bundle-x86_64-unknown-linux-gnu.tar.gz
 
+      # Attest build provenance for the bundle and its sidecar (pinned full SHA).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: octos-bundle-*
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-x86
@@ -174,6 +166,10 @@ jobs:
             octos-bundle-x86_64-unknown-linux-gnu.tar.gz.sha256
 
   build-linux-arm:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     needs: check-version
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux-arm'
     runs-on: ubuntu-24.04-arm
@@ -202,19 +198,6 @@ jobs:
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
-      - name: Build dashboard
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin or /app SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
-          git submodule update --init octos-web
-          bash scripts/build-web-app.sh
-          bash scripts/build-swarm-app.sh
-
       - name: Build
         run: |
           cargo build --release -p octos-cli --features ${{ env.FEATURES }}
@@ -225,6 +208,11 @@ jobs:
         shell: bash
         run: ./scripts/bundle-release.sh octos-bundle-aarch64-unknown-linux-gnu.tar.gz
 
+      # Attest build provenance for the bundle and its sidecar (pinned full SHA).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: octos-bundle-*
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-arm
@@ -234,6 +222,10 @@ jobs:
             octos-bundle-aarch64-unknown-linux-gnu.tar.gz.sha256
 
   build-windows:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     needs: check-version
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
@@ -263,20 +255,6 @@ jobs:
           fi
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_dir}=/cargo --remap-path-prefix=${ws_dir}=." >> "$GITHUB_ENV"
 
-      - name: Build dashboard
-        shell: bash
-        run: |
-          # One command per line so `set -e` aborts on ANY failure — a chained
-          # `&&` can let an early failure slip and publish a binary missing the
-          # embedded /admin or /app SPA.
-          cd dashboard
-          npm ci
-          npm run build
-          cd ..
-          git submodule update --init octos-web
-          bash scripts/build-web-app.sh
-          bash scripts/build-swarm-app.sh
-
       - name: Build
         run: |
           cargo build --release -p octos-cli --features ${{ env.FEATURES }}
@@ -286,6 +264,11 @@ jobs:
       - name: Bundle
         shell: bash
         run: ./scripts/bundle-release.sh octos-bundle-x86_64-pc-windows-msvc.zip
+
+      # Attest build provenance for the bundle and its sidecar (pinned full SHA).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: octos-bundle-*
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -329,9 +312,37 @@ jobs:
   #         cache-from: type=gha
   #         cache-to: type=gha,mode=max
 
+  verify-provenance:
+    name: Verify build provenance for all bundles
+    needs: [build-macos-arm, build-linux-x86, build-linux-arm, build-windows]
+    if: ${{ !failure() && !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: artifacts
+
+      - name: Verify attestations for every bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          found=0
+          while IFS= read -r bundle; do
+            found=1
+            echo "Verifying provenance for $bundle"
+            gh attestation verify "$bundle" --repo octos-org/octos
+          done < <(find artifacts -name 'octos-bundle-*' ! -name '*.sha256' | sort)
+          if [ "$found" -eq 0 ]; then
+            echo "::error::no bundle found to verify"
+            exit 1
+          fi
+
   publish:
     if: ${{ !failure() && !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
-    needs: [build-macos-arm, build-linux-x86, build-linux-arm, build-windows]
+    needs: [verify-provenance]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -424,7 +435,7 @@ jobs:
           tar -tzf verify/octos-bundle-x86_64-unknown-linux-gnu.tar.gz >/dev/null
 
   package-publishers:
-    name: Publish npm and Homebrew packages
+    name: Publish Homebrew package
     needs: verify-release
     if: ${{ !failure() && !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
     uses: ./.github/workflows/publish-packages.yml
@@ -435,12 +446,9 @@ jobs:
   distribution-alignment:
     name: Verify distribution alignment
     needs: [verify-release, package-publishers]
-    # The release above is already public by the time the publishers run, so
-    # once npm or Homebrew red, every install channel silently keeps serving
-    # the previous version while the release advertises the new one (v2.0.3
-    # shipped with npm still on latest=2.0.2). This gate runs even when the
-    # publishers failed and holds the release workflow to the observable
-    # distribution state (#2798).
+    # The release above is already public by the time the publishers run.
+    # This gate still runs when publishers fail so Homebrew cannot silently
+    # keep serving the previous version (#2798).
     if: ${{ !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -453,7 +461,7 @@ jobs:
           ref: main
           persist-credentials: false
 
-      - name: Check npm dist-tag and Homebrew formula against the release
+      - name: Check the Homebrew formula against the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -467,43 +475,19 @@ jobs:
             exit 0
           fi
           fail=0
-          # When the publishers claim success, a misaligned channel is what the
-          # gate is for (it fails the run). When they did not, their failure is
-          # already the gate signal and the live checks below are diagnostics
-          # only — re-running an old release after a newer one superseded it
-          # would otherwise always red here (latest and the formula have moved
-          # on), and its "re-run" advice could never succeed.
+          # A publisher/upstream failure remains a gate signal for Homebrew;
+          # a failed publisher downgrades the live checks to diagnostics
+          # because re-running an old release after a newer one would
+          # otherwise always red on a formula that has moved on.
           level=error
           if [ "$PUBLISHERS" = "skipped" ]; then
             echo "::error::package publishers did not run — an upstream job failed and the release is public without verified distributions. Fix the failing job above; re-running the publishers alone will not align it."
             fail=1
             level=warning
           elif [ "$PUBLISHERS" != "success" ]; then
-            echo "::error::package publishers concluded '${PUBLISHERS}' — the release is public while its npm/Homebrew distribution did not complete; re-run 'Publish npm and Homebrew packages' for ${TAG} if no newer release has superseded it."
+            echo "::error::package publishers concluded '${PUBLISHERS}' — the release is public while its Homebrew distribution did not complete; re-run 'Publish Homebrew package' for ${TAG} if no newer release has superseded it."
             fail=1
             level=warning
-          fi
-          # Same dist-tag rule as the npm publish step: stable → latest,
-          # prerelease → its label (2.0.3-rc.11 → rc).
-          case "$version" in
-            *-*) dist_tag="${version#*-}"; dist_tag="${dist_tag%%.*}" ;;
-            *)   dist_tag="latest" ;;
-          esac
-          published=""
-          for attempt in 1 2 3; do
-            published=$(npm view "@octos-org/octos@${version}" version 2>/dev/null || true)
-            [ "$published" = "$version" ] && break
-            [ "$attempt" = 3 ] || sleep 10
-          done
-          if [ "$published" != "$version" ]; then
-            echo "::${level}::@octos-org/octos@${version} is not visible on npm — the ${dist_tag} dist-tag still serves the previous version."
-            [ "$level" = error ] && fail=1
-          else
-            tagged=$(npm view "@octos-org/octos" dist-tags --json 2>/dev/null | jq -r --arg tag "$dist_tag" '.[$tag] // ""' || true)
-            if [ "$tagged" != "$version" ]; then
-              echo "::${level}::npm dist-tag '${dist_tag}' points at '${tagged:-none}', not ${version}."
-              [ "$level" = error ] && fail=1
-            fi
           fi
           # The Homebrew publisher only runs for stable tags — mirror that gate,
           # then hold the tap formula to the published bytes.

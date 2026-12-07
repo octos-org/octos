@@ -47,7 +47,7 @@ use eyre::Result;
 use octos_core::TokenUsage;
 
 use crate::progress::ProgressReporter;
-use octos_core::{PathClassification, SessionScope};
+use octos_runtime_support::{PathClassification, SessionScope};
 
 /// Error a tool returns when the MODEL supplied malformed arguments — a schema
 /// / deserialize failure, as opposed to a genuine execution error. Such
@@ -57,7 +57,7 @@ use octos_core::{PathClassification, SessionScope};
 /// callers should include the underlying detail plus a schema hint the model
 /// can use to self-repair on the next turn.
 #[derive(Debug, Clone)]
-pub struct ToolInputError(String);
+pub(crate) struct ToolInputError(String);
 
 /// Upper bound on a [`ToolInputError`]'s model-facing message. The message can
 /// embed caller-controlled content (unknown parameter names), so it is bounded
@@ -136,7 +136,7 @@ impl Default for ToolPermissions {
 
 impl ToolPermissions {
     /// Allow-all permissions — the zero-value default carried by the context.
-    pub fn allow_all() -> Self {
+    pub(crate) fn allow_all() -> Self {
         Self {
             mode: crate::profile::PermissionMode::Default,
             denied_tools: HashSet::new(),
@@ -152,7 +152,7 @@ impl ToolPermissions {
     /// matches the registry filter from M8.3. The resulting record is
     /// consulted at every tool boundary (see
     /// [`ToolPermissions::is_tool_allowed`]).
-    pub fn from_profile(profile: &crate::profile::ProfileDefinition) -> Self {
+    pub(crate) fn from_profile(profile: &crate::profile::ProfileDefinition) -> Self {
         use crate::profile::ProfileTools;
         let mut denied: HashSet<String> = HashSet::new();
         let mut allowed: Option<HashSet<String>> = None;
@@ -174,23 +174,26 @@ impl ToolPermissions {
         }
     }
 
-    /// Permission tier carried by the envelope. Reserved for future
-    /// per-tier rules; today purely informational.
-    pub fn mode(&self) -> crate::profile::PermissionMode {
-        self.mode
-    }
-
     /// Check whether the named tool is currently permitted.
     ///
     /// Returns `false` when:
     /// - the tool is on the profile's deny list, or
     /// - the profile carries an allow list and the tool is not in it.
-    pub fn is_tool_allowed(&self, tool: &str) -> bool {
-        if self.denied_tools.contains(tool) {
+    pub(crate) fn is_tool_allowed(&self, tool: &str) -> bool {
+        let equivalents = registry::policy_equivalent_tool_names(tool);
+        if equivalents.iter().any(|candidate| {
+            self.denied_tools
+                .iter()
+                .any(|entry| policy::entry_matches(entry, candidate))
+        }) {
             return false;
         }
         match &self.allowed_tools {
-            Some(allow) => allow.contains(tool),
+            Some(allow) => equivalents.iter().any(|candidate| {
+                allow
+                    .iter()
+                    .any(|entry| policy::allow_entry_matches(entry, candidate))
+            }),
             None => true,
         }
     }
@@ -234,12 +237,6 @@ impl Notifications {
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// Whether the inbox is empty (no pending notifications). Always `true`
-    /// until M8.2/M8.3 start enqueueing notifications.
-    pub fn is_empty(&self) -> bool {
-        true
-    }
 }
 
 /// Handle to the ambient app state shared across tools.
@@ -269,8 +266,6 @@ impl AppStateHandle {
 #[derive(Clone)]
 pub struct ToolContext {
     pub tool_id: String,
-    /// Runtime identity of the active artifact-evidence observer.
-    pub continuation_owner: Option<String>,
     pub reporter: Arc<dyn ProgressReporter>,
     /// Local newline-delimited JSON sink for structured harness progress.
     pub harness_event_sink: Option<String>,
@@ -281,6 +276,9 @@ pub struct ToolContext {
     pub agent_definitions: Arc<AgentDefinitions>,
     /// Per-tool permission facts. M8.3 will populate this.
     pub permissions: ToolPermissions,
+    /// Effective grants of the registry handling this call. A snapshot shares
+    /// its binding with the parent, a newly rebound sandbox gets a fresh one.
+    pub effective_permissions: Option<Arc<crate::EffectivePermissions>>,
     /// File-state cache shared across tools in a turn (M8.4).
     ///
     /// File tools consult this cache on read and invalidate it on write. When
@@ -310,11 +308,6 @@ pub struct ToolContext {
     /// dashboard sees the substructure under the parent run_pipeline
     /// invocation.
     pub task_supervisor: Option<Arc<crate::task_supervisor::TaskSupervisor>>,
-    /// M8 parity (W1.A4): shared cost accountant. Pipeline workers
-    /// open a per-node `CostReservationHandle` against the same
-    /// accountant the session uses so spend is unified under the
-    /// parent contract.
-    pub cost_accountant: Option<Arc<crate::cost_ledger::CostAccountant>>,
     /// M8 parity: parent session key when the tool is invoked from a
     /// session actor. Pipeline workers and spawn children carry this so
     /// background-task registration links to the owning session.
@@ -338,7 +331,7 @@ pub struct ToolContext {
     /// plugin tool `work_dir`, file tools, shell, etc. to read from
     /// this field; Phase 3 will retire bespoke validators like
     /// `api_session_workspace_dirs` in favour of
-    /// [`SessionScope::workspace`]. See `octos_core::session_scope`
+    /// [`SessionScope::workspace`]. See `octos_runtime_support::session_scope`
     /// for the contract and migration notes.
     pub session_scope: Option<Arc<SessionScope>>,
     /// Goal ID this tool call is working under (peer-agent-based goal).
@@ -395,6 +388,35 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// The direct SDK entry point has no parent registry. Honor an ambient
+    /// model invocation first. Only standalone calls use the configured
+    /// workspace access of the tool that the host constructed.
+    fn standalone_worker(workspace_write: bool) -> Self {
+        TOOL_CTX.try_with(Clone::clone).unwrap_or_else(|_| Self {
+            effective_permissions: Some(Arc::new(if workspace_write {
+                crate::EffectivePermissions::workspace_write()
+            } else {
+                crate::EffectivePermissions::read_only()
+                    .with_approval_policy(crate::ApprovalPolicy::Never)
+            })),
+            ..Self::zero()
+        })
+    }
+
+    fn native_worker_permissions(&self) -> eyre::Result<crate::EffectivePermissions> {
+        let mut permissions = **self
+            .effective_permissions
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("native worker requires a parent permission binding"))?;
+        // Native workers historically used workspace-scoped file tools and the
+        // safe command policy, even when the parent had full host access.
+        if permissions.is_dangerous() {
+            permissions.permission_profile = crate::PermissionProfile::WorkspaceWrite;
+        }
+        permissions.filesystem_scope = crate::FilesystemScope::Workspace;
+        Ok(permissions)
+    }
+
     /// Zero-value context suitable for unit tests and tools that do not need
     /// live executor wiring. Uses a [`crate::progress::SilentReporter`] and
     /// leaves every M8.x placeholder at its default.
@@ -421,7 +443,6 @@ impl ToolContext {
 
         Self {
             tool_id: String::new(),
-            continuation_owner: None,
             reporter: Arc::new(crate::progress::SilentReporter),
             harness_event_sink: None,
             attachment_paths: Vec::new(),
@@ -429,6 +450,7 @@ impl ToolContext {
             file_attachment_paths: Vec::new(),
             agent_definitions: Arc::new(AgentDefinitions::new()),
             permissions: ToolPermissions::default(),
+            effective_permissions: None,
             file_state_cache: None,
             notifications: Arc::new(Notifications::new()),
             app_state: AppStateHandle::new(),
@@ -436,7 +458,6 @@ impl ToolContext {
             subagent_summary_generator: None,
             llm_provider: Arc::new(NoopProvider),
             task_supervisor: None,
-            cost_accountant: None,
             parent_session_key: None,
             spawn_depth: 0,
             session_scope: None,
@@ -453,13 +474,14 @@ impl ToolContext {
 }
 
 tokio::task_local! {
-    pub(crate) static CONTINUATION_OWNER: String;
-}
-
-tokio::task_local! {
     /// Task-local tool context, scoped per tool invocation in agent.rs.
     pub static TOOL_CTX: ToolContext;
 }
+
+#[cfg(unix)]
+mod managed_file;
+#[cfg(unix)]
+pub mod resource_approval;
 
 mod bridges;
 
@@ -485,7 +507,7 @@ pub struct TurnAttachmentContext {
 
 tokio::task_local! {
     /// Task-local per-turn attachment context, scoped to the current agent run.
-    pub static TURN_ATTACHMENT_CTX: TurnAttachmentContext;
+    pub(crate) static TURN_ATTACHMENT_CTX: TurnAttachmentContext;
 }
 
 /// Progress update from a long-running tool execution.
@@ -576,6 +598,26 @@ pub struct ToolResult {
     pub model_media: Vec<PathBuf>,
 }
 
+impl ToolResult {
+    /// A successful result carrying only model-visible output.
+    pub fn ok(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            success: true,
+            ..Default::default()
+        }
+    }
+
+    /// A failed result carrying only model-visible output.
+    pub fn fail(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            success: false,
+            ..Default::default()
+        }
+    }
+}
+
 /// Trait for implementing tools.
 ///
 /// # Context threading
@@ -600,6 +642,11 @@ pub trait Tool: Send + Sync {
     /// remain callable but need not consume space in discovery results.
     fn is_available(&self) -> bool {
         true
+    }
+
+    /// Native file writers announce every mutation before touching disk.
+    fn records_turn_writes(&self) -> bool {
+        false
     }
 
     /// Tool name (must be unique).
@@ -788,6 +835,14 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether the tool spends model tokens of its own (a sub-agent, an LLM
+    /// synthesis) and reports them in [`ToolResult::tokens_used`] when it
+    /// finishes. A turn stopped while such a tool runs cannot know its total
+    /// usage. Default: `false`.
+    fn reports_token_usage(&self) -> bool {
+        false
+    }
+
     /// Where the tool's code runs ([`ToolOrigin`]). The registry records it
     /// at registration, so a filter can select by origin instead of by
     /// name. Default: [`ToolOrigin::Builtin`].
@@ -798,10 +853,8 @@ pub trait Tool: Send + Sync {
 
 // Tool registry (extracted to its own module)
 pub(crate) mod dispatcher;
-/// Observe-only probe for the read-paging decision (changes no behaviour).
-pub(crate) mod read_paging_probe;
 pub(crate) mod read_window;
-mod registry;
+pub(crate) mod registry;
 pub use registry::{RESERVED_BUILTIN_TOOL_NAMES, ToolOrigin, ToolRegistry};
 
 // Tool policy
@@ -812,7 +865,7 @@ pub use policy::{PolicyDecision, ToolPolicy, keep_tool_in_slides_session};
 // crate root so [`SpawnTool::with_dispatch_policy`] callers can pull
 // the type alongside the other `tools::*` re-exports.
 pub use crate::dispatch_policy::{
-    DispatchBackendMetadata, DispatchPolicy, DispatchTarget, GateDenial, enforce_dispatch_gates,
+    DispatchBackendMetadata, DispatchPolicy, DispatchTarget, GateDenial,
     enforce_dispatch_gates_for_backend,
 };
 
@@ -868,11 +921,10 @@ pub mod save_memory;
 pub mod send_app_card;
 pub mod send_file;
 pub mod shell;
-#[allow(dead_code)]
-pub(crate) mod site_crawl;
 pub mod spawn;
 pub mod synthesize_research;
 pub(crate) mod terminal;
+mod turn_write;
 pub mod watch_external_job;
 pub mod web_fetch;
 pub mod web_search;
@@ -881,6 +933,7 @@ pub mod write_grant;
 
 pub mod admin;
 pub mod browser;
+pub mod cargo_fetch;
 pub mod check;
 pub mod check_background_tasks;
 pub mod check_workspace_contract;
@@ -897,15 +950,12 @@ pub mod code_structure;
 pub use apply_patch::ApplyPatchTool;
 pub use ask_user_question::AskUserQuestionTool;
 pub use coding_tools::{
-    BashTool, CloseAgentTool, DelegateAliasTool, ExecCommandTool, ImageGenerationTool,
-    RequestUserInputTool, ResumeAgentTool, SendInputTool, SpawnAgentTool, ToolCatalogEntry,
-    ToolSearchTool, ToolSuggestTool, UpdatePlanTool, ViewImageTool, WaitAgentTool, WriteStdinTool,
+    CloseAgentTool, ExecCommandTool, ImageGenerationTool, RequestUserInputTool, ResumeAgentTool,
+    SendInputTool, SpawnAgentTool, ToolCatalogEntry, ToolSearchTool, ToolSuggestTool,
+    UpdatePlanTool, ViewImageTool, WaitAgentTool, WriteStdinTool,
 };
 pub use deep_search::DeepSearchTool;
-pub use delegate::{
-    DELEGATED_DENY_GROUP, DELEGATION_METRIC, DelegateTool, DelegationEvent, DelegationOutcome,
-    DepthBudget, MAX_DEPTH, build_delegated_child_policy,
-};
+pub use delegate::DelegateTool;
 pub use diff_edit::DiffEditTool;
 pub use edit_file::EditFileTool;
 pub use glob_tool::GlobTool;
@@ -913,33 +963,25 @@ pub use grep_tool::GrepTool;
 pub use http::HttpTool;
 pub use list_dir::ListDirTool;
 pub use manage_skills::ManageSkillsTool;
-pub use mcp_agent::{
-    DEFAULT_DISPATCH_TIMEOUT_SECS, DEFAULT_HTTP_CONNECT_TIMEOUT_SECS,
-    DEFAULT_HTTP_READ_TIMEOUT_SECS, DispatchContextContract, DispatchOutcome, DispatchRequest,
-    DispatchResponse, HttpMcpAgent, McpAgentBackend, McpAgentBackendConfig, SharedBackend,
-    StdioMcpAgent, build_backend_from_config, build_dispatch_event_payload, dispatch_with_metrics,
-    record_dispatch,
-};
+pub use mcp_agent::{DispatchContextContract, DispatchOutcome, record_dispatch};
 pub use memory_load::MemoryLoadTool;
 pub use memory_note::MemoryNoteTool;
 pub use memory_search::MemorySearchTool;
 pub use message::MessageTool;
 pub use peer_close::{PeerCloseCallback, PeerCloseTool};
-pub use peer_fork::{PeerForkCallback, PeerForkTool};
+pub use peer_fork::PeerForkTool;
 pub use peer_gather::{PeerGatherCallback, PeerGatherTool};
-mod peer_checkpoint_inbox;
 mod peer_publish;
-pub use peer_checkpoint_inbox::PeerCheckpointInboxTool;
 pub use peer_handoff::{
     PeerHandoffCallback, PeerHandoffRequest, PeerHandoffStaged, PeerHandoffTool,
 };
 pub use peer_host_tool::{
-    HOST_TOOL_MAX_ARGS_BYTES, HostRoutedTool, HostToolAudit, HostToolCall, HostToolCallOutcome,
-    HostToolCaller, HostToolConfirm, HostToolDecl, HostToolRisk, HostToolRouter, OccurrenceClaim,
+    HostRoutedTool, HostToolAudit, HostToolCall, HostToolCallOutcome, HostToolCaller,
+    HostToolConfirm, HostToolDecl, HostToolRisk, HostToolRouter, OccurrenceClaim,
 };
 pub use peer_list::{PeerListCallback, PeerListTool};
-pub use peer_publish::{PeerPublishCallback, PeerPublishTool};
-pub use peer_reopen::{PeerReopenCallback, PeerReopenTool};
+pub use peer_publish::PeerPublishTool;
+pub use peer_reopen::PeerReopenTool;
 pub use peer_respond::{
     PeerRespondAnswer, PeerRespondCallback, PeerRespondRequest, PeerRespondTool,
 };
@@ -962,11 +1004,10 @@ pub use watch_external_job::WatchExternalJobTool;
 pub use web_fetch::WebFetchTool;
 pub use web_search::WebSearchTool;
 pub use write_file::WriteFileTool;
-pub use write_grant::{
-    DENIED_MARKER, WriteGrantViolation, WriteGrantViolationSink, WritePathGrant,
-};
+pub use write_grant::{WriteGrantViolation, WriteGrantViolationSink, WritePathGrant};
 
 pub use browser::BrowserTool;
+pub use cargo_fetch::CargoFetchTool;
 pub use check::CheckTool;
 pub use check_background_tasks::CheckBackgroundTasksTool;
 pub use check_workspace_contract::CheckWorkspaceContractTool;
@@ -990,7 +1031,7 @@ use crate::policy::FilesystemScope;
 /// `base_dir` **or** inside the authenticated upload tmpdir.
 ///
 /// This is a thin compatibility wrapper around
-/// [`octos_core::file_handle::resolve_tool_path`] — the unified resolver
+/// [`octos_runtime_support::file_handle::resolve_tool_path`] — the unified resolver
 /// introduced by `refactor: unified file-path resolver`. The wrapper
 /// preserves the historical signature (`(base_dir, user_path) ->
 /// Result<PathBuf>`) so existing tool implementations keep compiling,
@@ -1013,15 +1054,15 @@ use crate::policy::FilesystemScope;
 /// Callers that need to know whether the resolved file lives inside
 /// the upload tmpdir vs the workspace (e.g. for read-only enforcement
 /// on profile files) should call
-/// [`octos_core::file_handle::resolve_tool_path`] directly and inspect
-/// the [`octos_core::file_handle::ToolPathScope`].
+/// [`octos_runtime_support::file_handle::resolve_tool_path`] directly and inspect
+/// the [`octos_runtime_support::file_handle::ToolPathScope`].
 pub fn resolve_path(base_dir: &Path, user_path: &str) -> Result<PathBuf> {
-    match octos_core::file_handle::resolve_tool_path(base_dir, None, user_path) {
+    match octos_runtime_support::file_handle::resolve_tool_path(base_dir, None, user_path) {
         Ok(resolved) => Ok(resolved.absolute),
-        Err(octos_core::file_handle::ToolPathError::Traversal) => {
+        Err(octos_runtime_support::file_handle::ToolPathError::Traversal) => {
             eyre::bail!("path outside working directory: {}", user_path)
         }
-        Err(octos_core::file_handle::ToolPathError::OutsideAllowedRoots) => {
+        Err(octos_runtime_support::file_handle::ToolPathError::OutsideAllowedRoots) => {
             // Preserve the legacy error text — call sites and tests
             // string-match on "absolute paths are not allowed" to
             // identify the upload-tmpdir-only escape rejection.
@@ -1030,7 +1071,7 @@ pub fn resolve_path(base_dir: &Path, user_path: &str) -> Result<PathBuf> {
                 user_path
             )
         }
-        Err(octos_core::file_handle::ToolPathError::DecodeFailed) => {
+        Err(octos_runtime_support::file_handle::ToolPathError::DecodeFailed) => {
             // Should not happen for callers that pass `profile_root =
             // None` (only `pf/...` handles produce `DecodeFailed`). If
             // we ever do see one, surface it as the closest matching
@@ -1041,7 +1082,7 @@ pub fn resolve_path(base_dir: &Path, user_path: &str) -> Result<PathBuf> {
 }
 
 // Note: lexical-normalisation and lossy-canonicalisation now live in
-// `octos_core::file_handle::resolve_tool_path` so every entry point (file
+// `octos_runtime_support::file_handle::resolve_tool_path` so every entry point (file
 // tools, plugin tools, send_file, read_task_output) shares the same
 // machinery. The previously-inline helpers were retired with that
 // unification.
@@ -1057,7 +1098,7 @@ pub fn resolve_path(base_dir: &Path, user_path: &str) -> Result<PathBuf> {
 /// resolves relative paths against `base_dir`. The workspace fence is
 /// explicitly bypassed — the safety guarantee comes from the gating on
 /// `PermissionProfile::DangerFullAccess` + `RuntimeMode::Solo`.
-pub fn resolve_path_with_scope(
+pub(crate) fn resolve_path_with_scope(
     base_dir: &Path,
     user_path: &str,
     filesystem_scope: FilesystemScope,
@@ -1144,7 +1185,7 @@ pub fn refuse_git_internal_path(path: &Path) -> std::result::Result<(), String> 
 /// lexical normalization and (when it exists) its canonical target are all
 /// judged, so `..`, a leading `/../..` or a workspace symlink cannot slip
 /// past. System-wide `/proc` files such as `/proc/cpuinfo` stay readable.
-pub fn is_process_secret_path(path: &Path) -> bool {
+pub(crate) fn is_process_secret_path(path: &Path) -> bool {
     fn private_view(path: &Path) -> bool {
         let text = path.to_string_lossy();
         let text = text.trim_end_matches('/');
@@ -1192,7 +1233,7 @@ pub fn is_process_secret_path(path: &Path) -> bool {
 /// the FINAL component, not symlinked ancestors. To close that gap
 /// before classification we canonicalize both the candidate and each
 /// zone root via [`canonicalize_lossy`], matching the containment
-/// guarantee `octos_core::file_handle::resolve_tool_path` gave the
+/// guarantee `octos_runtime_support::file_handle::resolve_tool_path` gave the
 /// pre-Phase-2C path. See PR #1201 codex review for the precise
 /// scenario (`<workspace>/link/out`).
 ///
@@ -1201,7 +1242,7 @@ pub fn is_process_secret_path(path: &Path) -> bool {
 /// so callers can pass it back to `read_no_follow`/`write_no_follow`
 /// without re-resolving — the canonicalization here is for
 /// classification only.
-pub fn resolve_path_for_session_scope_read(
+pub(crate) fn resolve_path_for_session_scope_read(
     scope: &SessionScope,
     user_path: &str,
 ) -> Result<PathBuf, &'static str> {
@@ -1215,6 +1256,25 @@ pub fn resolve_path_for_session_scope_write(
     user_path: &str,
 ) -> Result<PathBuf, &'static str> {
     resolve_for_scope(scope, user_path, /*for_write=*/ true)
+}
+
+/// Resolve a file tool's `user_path`: through the session scope when the
+/// host threaded one into `ctx` (read- or write-side policy; resolver errors
+/// are reported verbatim), else the legacy `base_dir + FilesystemScope`
+/// resolver kept for `octos chat`. `Err` is the tool's failure result.
+pub(crate) fn resolve_tool_path(
+    ctx: &ToolContext,
+    base_dir: &Path,
+    filesystem_scope: FilesystemScope,
+    user_path: &str,
+    for_write: bool,
+) -> std::result::Result<PathBuf, ToolResult> {
+    match ctx.session_scope.as_deref() {
+        Some(scope) => resolve_for_scope(scope, user_path, for_write)
+            .map_err(|reason| ToolResult::fail(format!("{reason}: {user_path}"))),
+        None => resolve_path_with_scope(base_dir, user_path, filesystem_scope)
+            .map_err(|_| ToolResult::fail(format!("Path outside working directory: {user_path}"))),
+    }
 }
 
 fn resolve_for_scope(
@@ -1258,8 +1318,8 @@ fn resolve_for_scope(
         // `octos chat`) keep resolving handles for back-compat.
         if scope.tenant_id().is_some()
             && matches!(
-                octos_core::file_handle::decode_file_handle(user_path),
-                Some(octos_core::file_handle::FileHandleScope::TempUpload(_))
+                octos_runtime_support::file_handle::decode_file_handle(user_path),
+                Some(octos_runtime_support::file_handle::FileHandleScope::TempUpload(_))
             )
         {
             return Err(
@@ -1267,9 +1327,14 @@ fn resolve_for_scope(
                  read with read_file(\"uploads/<name>\")",
             );
         }
-        match octos_core::file_handle::resolve_tool_path(scope.workspace(), None, user_path) {
+        match octos_runtime_support::file_handle::resolve_tool_path(
+            scope.workspace(),
+            None,
+            user_path,
+        ) {
             Ok(resolved)
-                if resolved.scope == octos_core::file_handle::ToolPathScope::UploadTmpdir =>
+                if resolved.scope
+                    == octos_runtime_support::file_handle::ToolPathScope::UploadTmpdir =>
             {
                 return if for_write {
                     Err("Writes to uploaded files are not permitted")
@@ -1286,8 +1351,8 @@ fn resolve_for_scope(
                 // no longer canonicalises under the upload root — report it as a
                 // missing upload rather than masking it as a workspace path.
                 if matches!(
-                    octos_core::file_handle::decode_file_handle(user_path),
-                    Some(octos_core::file_handle::FileHandleScope::TempUpload(_))
+                    octos_runtime_support::file_handle::decode_file_handle(user_path),
+                    Some(octos_runtime_support::file_handle::FileHandleScope::TempUpload(_))
                 ) {
                     return Err("Uploaded file not found");
                 }
@@ -1387,8 +1452,8 @@ pub(crate) fn upload_handle_namespace_guidance(path: &str) -> Option<&'static st
 pub(crate) fn upload_namespace_redirect(path: &str, workspace_root: &Path) -> Option<&'static str> {
     let guidance = upload_handle_namespace_guidance(path)?;
     let decodes_as_upload = matches!(
-        octos_core::file_handle::decode_file_handle(path),
-        Some(octos_core::file_handle::FileHandleScope::TempUpload(_))
+        octos_runtime_support::file_handle::decode_file_handle(path),
+        Some(octos_runtime_support::file_handle::FileHandleScope::TempUpload(_))
     );
     if decodes_as_upload || !workspace_root.join("up").is_dir() {
         Some(guidance)
@@ -1398,7 +1463,7 @@ pub(crate) fn upload_namespace_redirect(path: &str, workspace_root: &Path) -> Op
 }
 
 /// Lexical normalise (collapse `.`, refuse `..`). Mirrors the helper
-/// inside `octos_core::session_scope` so the canonicalize walk above
+/// inside `octos_runtime_support::session_scope` so the canonicalize walk above
 /// can't absorb a traversal escape.
 pub(crate) fn lexical_normalise_strict(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
@@ -1445,17 +1510,13 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// This function is still useful for directory operations (e.g. list_dir).
 pub async fn reject_symlink(path: &Path) -> Option<ToolResult> {
     match tokio::fs::symlink_metadata(path).await {
-        Ok(meta) if meta.is_symlink() => Some(ToolResult {
-            output: "Symlinks are not allowed".to_string(),
-            success: false,
-            ..Default::default()
-        }),
+        Ok(meta) if meta.is_symlink() => Some(ToolResult::fail("Symlinks are not allowed")),
         _ => None,
     }
 }
 
 /// Check if an I/O error indicates a symlink was rejected (ELOOP from O_NOFOLLOW).
-pub fn is_symlink_error(e: &std::io::Error) -> bool {
+pub(crate) fn is_symlink_error(e: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
         e.raw_os_error() == Some(libc::ELOOP)
@@ -1586,13 +1647,34 @@ pub(crate) async fn read_confined_with_meta(
 async fn read_with_meta(path: &Path, root: Option<&Path>) -> std::io::Result<(String, ReadMeta)> {
     let path = path.to_owned();
     let root = root.map(Path::to_owned);
+    #[cfg(unix)]
+    let managed = resource_approval::APPROVAL
+        .try_with(std::sync::Arc::clone)
+        .ok();
     tokio::task::spawn_blocking(move || {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = if let Some(root) = &root {
             let relative = path.strip_prefix(root).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::PermissionDenied, "outside workspace")
             })?;
-            write_grant::open_confined(root, relative, write_grant::ConfinedLeaf::OpenExistingRead)?
+            let ordinary = || {
+                write_grant::open_confined(
+                    root,
+                    relative,
+                    write_grant::ConfinedLeaf::OpenExistingRead,
+                )
+            };
+            #[cfg(unix)]
+            let file = if let Some(file) = managed {
+                file.file_at(&path)
+                    .and_then(managed_file::ManagedFile::reader)
+                    .map_err(std::io::Error::other)?
+            } else {
+                ordinary()?
+            };
+            #[cfg(not(unix))]
+            let file = ordinary()?;
+            file
         } else {
             open_no_follow_ro(&path)?
         };
@@ -1645,6 +1727,23 @@ async fn read_with_meta(path: &Path, root: Option<&Path>) -> std::io::Result<(St
     .unwrap_or_else(|e| Err(std::io::Error::other(e)))
 }
 
+#[cfg(unix)]
+tokio::task_local! { static CHAT_WRITER: std::sync::Arc<std::fs::File>; }
+
+/// A blocking filesystem mutation may outlive its cancelled Tokio caller.
+/// Keep the current Chat writer lease on the worker until the syscall returns.
+pub fn spawn_file_write<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    #[cfg(unix)]
+    let lease = CHAT_WRITER.try_with(std::sync::Arc::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let _lease = lease;
+        work()
+    })
+}
+
 /// Write content to a file, atomically rejecting symlinks via O_NOFOLLOW on Unix.
 ///
 /// Eliminates the TOCTOU race between `reject_symlink` and `tokio::fs::write`.
@@ -1657,7 +1756,7 @@ pub async fn write_no_follow(path: &Path, content: &[u8]) -> std::io::Result<()>
     }
     let path = path.to_owned();
     let content = content.to_owned();
-    tokio::task::spawn_blocking(move || {
+    spawn_file_write(move || {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -1722,7 +1821,7 @@ pub(crate) async fn write_no_follow_checked(
     }
     let path = path.to_owned();
     let content = content.to_owned();
-    tokio::task::spawn_blocking(move || {
+    spawn_file_write(move || {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
         // No create, no truncate — we must inspect the descriptor before
@@ -1768,24 +1867,12 @@ pub(crate) async fn write_no_follow_checked(
 // divergence, so it is intentionally absent here.
 
 /// Convert a file I/O error to a ToolResult, handling symlink and not-found cases.
-pub fn file_io_error(e: std::io::Error, display_path: &str) -> ToolResult {
+pub(crate) fn file_io_error(e: std::io::Error, display_path: &str) -> ToolResult {
     if is_symlink_error(&e) {
-        ToolResult {
-            output: "Symlinks are not allowed".to_string(),
-            success: false,
-            ..Default::default()
-        }
+        ToolResult::fail("Symlinks are not allowed")
     } else if e.kind() == std::io::ErrorKind::NotFound {
-        ToolResult {
-            output: format!("File not found: {display_path}"),
-            success: false,
-            ..Default::default()
-        }
+        ToolResult::fail(format!("File not found: {display_path}"))
     } else {
-        ToolResult {
-            output: format!("Failed to access {display_path}: {e}"),
-            success: false,
-            ..Default::default()
-        }
+        ToolResult::fail(format!("Failed to access {display_path}: {e}"))
     }
 }

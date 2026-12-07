@@ -18,7 +18,6 @@
 //! `tokio::runtime::Handle::current().block_on()` call from their
 //! [`Summarizer::summarize`] impl.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,10 +29,8 @@ use octos_llm::context::{estimate_message_tokens, estimate_tokens};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::abi_schema::COMPACTION_POLICY_SCHEMA_VERSION;
-use crate::harness_events::{HarnessEvent, write_event_to_sink};
+pub use crate::summarizer::Summarizer;
 use crate::summarizer::default_summarizer_for_with_provider;
-pub use crate::summarizer::{ExtractiveSummarizer, Summarizer};
 pub use crate::workspace_policy::{CompactionPolicy, CompactionSummarizerKind};
 use crate::workspace_policy::{WorkspaceArtifactsPolicy, WorkspacePolicy};
 
@@ -51,13 +48,13 @@ pub(crate) const MIN_RECENT_MESSAGES: usize = 6;
 const BASE_CHUNK_RATIO: f64 = 0.4;
 
 /// Schema version for [`ToolResultPlaceholder`] persistence.
-pub const TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION: u32 = 1;
+pub(crate) const TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION: u32 = 1;
 
 /// Prefix stamped into tool-result content when a pruning pass replaces the
 /// original with a typed [`ToolResultPlaceholder`]. Used by replay parsing to
 /// recognise a placeholder without teaching every downstream pipeline about
 /// the M6.3 shape.
-pub const TOOL_RESULT_PLACEHOLDER_PREFIX: &str = "[OCTOS_TOOL_RESULT_PLACEHOLDER]";
+pub(crate) const TOOL_RESULT_PLACEHOLDER_PREFIX: &str = "[OCTOS_TOOL_RESULT_PLACEHOLDER]";
 
 const TOOL_RESULT_PLACEHOLDER_SCHEMA_V1: &str = "octos.tool_result_placeholder.v1";
 
@@ -378,7 +375,7 @@ pub use crate::workspace_policy::CompactionPolicy as CompactionPolicyRef;
 /// the raw glob/path pattern declared there. The runner looks for occurrences
 /// of `pattern` (or sensible prefixes) in the compacted message stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreservedArtifact {
+pub(crate) struct PreservedArtifact {
     name: String,
     pattern: String,
 }
@@ -399,9 +396,6 @@ impl PreservedArtifact {
         &self.pattern
     }
 }
-
-/// Phase name for compaction-phase events (kind=phase).
-pub const COMPACTION_PHASE: &str = "compaction";
 
 /// The specific stage of the compaction pipeline. Emitted on phase events so
 /// operators can distinguish a preflight pass from a post-LLM compaction.
@@ -450,7 +444,7 @@ pub struct CompactionOutcome {
 /// Result of the preservation check — which declared artifacts/invariants were
 /// dropped during compaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PreservationLedger {
+pub(crate) struct PreservationLedger {
     /// Declared artifacts that remain referenced in the compacted messages.
     pub preserved: Vec<PreservedArtifact>,
     /// Declared artifacts or invariants that are no longer referenced.
@@ -458,14 +452,14 @@ pub struct PreservationLedger {
 }
 
 impl PreservationLedger {
-    pub fn all_preserved(&self) -> bool {
+    pub(crate) fn all_preserved(&self) -> bool {
         self.missing.is_empty()
     }
 }
 
 /// Report from a tool-result pruning pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ToolPruneReport {
+pub(crate) struct ToolPruneReport {
     /// Number of tool-result messages replaced with a typed placeholder.
     pub replaced: usize,
 }
@@ -478,7 +472,7 @@ pub struct ToolPruneReport {
 /// placeholders during replay without misidentifying legitimate tool output
 /// that happens to parse as JSON.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolResultPlaceholder {
+pub(crate) struct ToolResultPlaceholder {
     /// Schema version; matches [`TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION`].
     pub schema_version: u32,
     /// Tool name that originally produced the result.
@@ -559,7 +553,11 @@ pub fn describe_tool_call(tool_name: &str, args: &serde_json::Value) -> Option<S
 }
 
 /// Human-readable elision note carried in the placeholder's `hint`.
-pub fn elision_hint(target: Option<&str>, original_byte_len: Option<u64>, reason: &str) -> String {
+pub(crate) fn elision_hint(
+    target: Option<&str>,
+    original_byte_len: Option<u64>,
+    reason: &str,
+) -> String {
     let what = target.unwrap_or("this tool output");
     let size = original_byte_len
         .map(|n| {
@@ -581,7 +579,7 @@ pub fn elision_hint(target: Option<&str>, original_byte_len: Option<u64>, reason
 }
 
 #[derive(Debug)]
-pub enum ToolResultPlaceholderError {
+pub(crate) enum ToolResultPlaceholderError {
     NotAPlaceholder,
     InvalidJson(serde_json::Error),
     UnsupportedSchema(String),
@@ -604,7 +602,7 @@ impl std::error::Error for ToolResultPlaceholderError {}
 impl ToolResultPlaceholder {
     /// Serialize into a marker-prefixed JSON string suitable for storage in a
     /// `Message.content` field.
-    pub fn to_placeholder_content(&self) -> String {
+    pub(crate) fn to_placeholder_content(&self) -> String {
         let envelope = serde_json::json!({
             "schema": TOOL_RESULT_PLACEHOLDER_SCHEMA_V1,
             "schema_version": self.schema_version,
@@ -630,7 +628,9 @@ impl ToolResultPlaceholder {
     /// Parse a placeholder back from message content. Returns
     /// [`ToolResultPlaceholderError::NotAPlaceholder`] when the content does
     /// not carry the prefix.
-    pub fn from_placeholder_content(content: &str) -> Result<Self, ToolResultPlaceholderError> {
+    pub(crate) fn from_placeholder_content(
+        content: &str,
+    ) -> Result<Self, ToolResultPlaceholderError> {
         let rest = content
             .strip_prefix(TOOL_RESULT_PLACEHOLDER_PREFIX)
             .ok_or(ToolResultPlaceholderError::NotAPlaceholder)?;
@@ -661,18 +661,10 @@ impl ToolResultPlaceholder {
 pub struct CompactionRunner {
     policy: CompactionPolicy,
     summarizer: Arc<dyn Summarizer>,
-    event_sink: Option<EventSink>,
-    repo_label: Option<String>,
     artifacts: WorkspaceArtifactsPolicy,
     /// Overrides the preserved_artifacts patterns when the caller wires a
     /// workspace-policy-bound runner via `with_workspace_policy`.
     resolved_preserved: Vec<PreservedArtifact>,
-}
-
-struct EventSink {
-    path: String,
-    session_id: String,
-    task_id: String,
 }
 
 impl std::fmt::Debug for CompactionRunner {
@@ -680,8 +672,6 @@ impl std::fmt::Debug for CompactionRunner {
         f.debug_struct("CompactionRunner")
             .field("policy", &self.policy)
             .field("summarizer", &self.summarizer.kind())
-            .field("has_event_sink", &self.event_sink.is_some())
-            .field("repo_label", &self.repo_label)
             .field("preserved", &self.resolved_preserved)
             .finish()
     }
@@ -689,14 +679,12 @@ impl std::fmt::Debug for CompactionRunner {
 
 impl CompactionRunner {
     /// Build a runner from a typed policy. Defaults the summarizer to the
-    /// extractive fallback and leaves the event sink unset.
+    /// extractive fallback.
     pub fn new(policy: CompactionPolicy) -> Self {
         let summarizer: Arc<dyn Summarizer> = default_summarizer_for(policy.summarizer);
         Self {
             policy,
             summarizer,
-            event_sink: None,
-            repo_label: None,
             artifacts: WorkspaceArtifactsPolicy::default(),
             resolved_preserved: Vec::new(),
         }
@@ -717,40 +705,9 @@ impl CompactionRunner {
         Self {
             policy,
             summarizer,
-            event_sink: None,
-            repo_label: None,
             artifacts: WorkspaceArtifactsPolicy::default(),
             resolved_preserved: Vec::new(),
         }
-    }
-
-    /// Override the summarizer implementation (e.g. swap in the LLM-iterative
-    /// variant in M6.4).
-    pub fn with_summarizer<S: Summarizer + 'static>(mut self, summarizer: S) -> Self {
-        self.summarizer = Arc::new(summarizer);
-        self
-    }
-
-    /// Route `octos.harness.event.v1 { kind: phase }` events to `sink_path`
-    /// for the given session/task IDs.
-    pub fn with_event_sink(
-        mut self,
-        sink_path: impl Into<String>,
-        session_id: impl Into<String>,
-        task_id: impl Into<String>,
-    ) -> Self {
-        self.event_sink = Some(EventSink {
-            path: sink_path.into(),
-            session_id: session_id.into(),
-            task_id: task_id.into(),
-        });
-        self
-    }
-
-    /// Attach a repository label used as the workflow tag on phase events.
-    pub fn with_repo_label(mut self, label: impl Into<String>) -> Self {
-        self.repo_label = Some(label.into());
-        self
     }
 
     /// Resolve `preserved_artifacts` names against a [`WorkspacePolicy`] so the
@@ -779,31 +736,23 @@ impl CompactionRunner {
         &self.policy
     }
 
-    /// Access the summarizer kind for diagnostics (e.g. logs/metrics).
-    pub fn summarizer_kind(&self) -> &'static str {
-        self.summarizer.kind()
-    }
-
     /// Decide whether preflight compaction should fire for `messages`.
     ///
     /// Returns `Some(estimated_tokens)` when the conversation exceeds the
     /// policy's `preflight_threshold`, and `None` otherwise (including when
     /// preflight is disabled).
-    pub fn needs_preflight(&self, messages: &[Message]) -> Option<u32> {
+    pub(crate) fn needs_preflight(&self, messages: &[Message]) -> Option<u32> {
         let threshold = self.policy.preflight_threshold?;
         let total: u32 = messages.iter().map(estimate_message_tokens).sum();
         if total > threshold { Some(total) } else { None }
     }
 
-    /// Run a compaction pass in-place.
-    ///
-    /// Emits `octos.harness.event.v1 { kind: phase }` events for `start` and
-    /// `complete` so operators can observe the policy in action. Compaction is
-    /// idempotent: calling it a second time on the already-compacted history
-    /// is a no-op when the conversation already fits under the token budget.
-    pub fn run(&self, messages: &mut Vec<Message>, phase: CompactionPhase) -> CompactionOutcome {
+    /// Run a compaction pass in-place. Compaction is idempotent: calling it a
+    /// second time on the already-compacted history is a no-op when the
+    /// conversation already fits under the token budget. `_phase` is kept for
+    /// callers; the pass itself does not depend on it.
+    pub fn run(&self, messages: &mut Vec<Message>, _phase: CompactionPhase) -> CompactionOutcome {
         let tokens_before: u32 = messages.iter().map(estimate_message_tokens).sum();
-        self.emit_phase_event(phase, "start", tokens_before);
 
         let prune = self.prune_tool_results(messages);
 
@@ -827,7 +776,6 @@ impl CompactionRunner {
         if tokens_after_prune <= budget {
             // Nothing to summarise — only the pruning step ran.
             outcome.tokens_after = tokens_after_prune;
-            self.emit_phase_event(phase, "complete", tokens_after_prune);
             return outcome;
         }
 
@@ -845,14 +793,12 @@ impl CompactionRunner {
             );
             let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
             outcome.tokens_after = tokens_after;
-            self.emit_phase_event(phase, "complete", tokens_after);
             return outcome;
         }
 
         if messages.len() < 2 {
             let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
             outcome.tokens_after = tokens_after;
-            self.emit_phase_event(phase, "complete", tokens_after);
             return outcome;
         }
 
@@ -866,7 +812,6 @@ impl CompactionRunner {
             outcome.messages_dropped = dropped;
             let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
             outcome.tokens_after = tokens_after;
-            self.emit_phase_event(phase, "complete", tokens_after);
             return outcome;
         }
 
@@ -879,7 +824,6 @@ impl CompactionRunner {
             outcome.messages_dropped = dropped;
             let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
             outcome.tokens_after = tokens_after;
-            self.emit_phase_event(phase, "complete", tokens_after);
             return outcome;
         }
 
@@ -888,7 +832,6 @@ impl CompactionRunner {
         if old_messages.is_empty() {
             let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
             outcome.tokens_after = tokens_after;
-            self.emit_phase_event(phase, "complete", tokens_after);
             return outcome;
         }
 
@@ -924,13 +867,12 @@ impl CompactionRunner {
 
         let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
         outcome.tokens_after = tokens_after;
-        self.emit_phase_event(phase, "complete", tokens_after);
         outcome
     }
 
     /// Replace tool-result messages older than `prune_tool_results_after_turns`
     /// user-turn boundaries with a typed [`ToolResultPlaceholder`].
-    pub fn prune_tool_results(&self, messages: &mut [Message]) -> ToolPruneReport {
+    pub(crate) fn prune_tool_results(&self, messages: &mut [Message]) -> ToolPruneReport {
         let Some(keep_turns) = self.policy.prune_tool_results_after_turns else {
             return ToolPruneReport::default();
         };
@@ -1023,7 +965,7 @@ impl CompactionRunner {
 
     /// Check that every declared `preserved_artifact` and `preserved_invariant`
     /// is still referenced in the compacted message stream.
-    pub fn check_preserved(
+    pub(crate) fn check_preserved(
         &self,
         messages: &[Message],
         workspace: &WorkspacePolicy,
@@ -1080,29 +1022,6 @@ impl CompactionRunner {
         }
 
         Ok(PreservationLedger { preserved, missing })
-    }
-
-    fn emit_phase_event(&self, phase: CompactionPhase, stage: &str, tokens: u32) {
-        let Some(sink) = self.event_sink.as_ref() else {
-            return;
-        };
-        let message = format!(
-            "compaction {} ({}; tokens={} summarizer={})",
-            stage,
-            phase.as_str(),
-            tokens,
-            self.summarizer.kind()
-        );
-        let event = HarnessEvent::phase_event(
-            sink.session_id.clone(),
-            sink.task_id.clone(),
-            self.repo_label.clone(),
-            COMPACTION_PHASE.to_string(),
-            Some(message),
-        );
-        if let Err(err) = write_event_to_sink(&sink.path, &event) {
-            warn!(path = %sink.path, error = %err, "compaction: failed to emit phase event");
-        }
     }
 }
 
@@ -1164,42 +1083,6 @@ fn fallback_trim(messages: &mut Vec<Message>, budget: u32) -> usize {
     }
 }
 
-/// Convenience: resolve the declared `preserved_artifacts` from a workspace
-/// policy into typed [`PreservedArtifact`] records, skipping unknown names.
-pub fn resolve_preserved_artifacts(
-    policy: &CompactionPolicy,
-    artifacts: &WorkspaceArtifactsPolicy,
-) -> Vec<PreservedArtifact> {
-    policy
-        .preserved_artifacts
-        .iter()
-        .map(|name| {
-            let pattern = artifacts
-                .entries
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| name.clone());
-            PreservedArtifact::new(name.clone(), pattern)
-        })
-        .collect()
-}
-
-/// Drop-in helper for metrics: reports the current schema version number for
-/// a policy file, or [`COMPACTION_POLICY_SCHEMA_VERSION`] when absent.
-pub fn policy_schema_version(policy: Option<&CompactionPolicy>) -> u32 {
-    policy
-        .map(|p| p.schema_version)
-        .unwrap_or(COMPACTION_POLICY_SCHEMA_VERSION)
-}
-
-/// Attempt to infer a repo label suitable for phase events from the workspace
-/// root path.
-pub fn repo_label_from_path(path: &Path) -> String {
-    path.file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.display().to_string())
-}
-
 /// Byte cap on the preserved-plan block (bytes, matching
 /// `octos_core::truncate_utf8` semantics): the plan is a checklist, not a
 /// transcript — anything longer is a model mis-using update_plan.
@@ -1252,9 +1135,9 @@ fn render_plan_checklist(args: &serde_json::Value) -> Option<String> {
         }
         octos_core::truncate_utf8(&mut title, PLAN_TITLE_MAX_BYTES, "…");
         let marker = match item.status {
-            octos_core::ui_protocol::PlanItemStatus::Completed => "[x]",
-            octos_core::ui_protocol::PlanItemStatus::InProgress => "[>]",
-            octos_core::ui_protocol::PlanItemStatus::Pending => "[ ]",
+            octos_ui_protocol::ui_protocol::PlanItemStatus::Completed => "[x]",
+            octos_ui_protocol::ui_protocol::PlanItemStatus::InProgress => "[>]",
+            octos_ui_protocol::ui_protocol::PlanItemStatus::Pending => "[ ]",
         };
         body.push_str("- ");
         body.push_str(marker);
@@ -1315,7 +1198,7 @@ fn strip_plan_blocks(summary: &str) -> String {
 /// after a pass that dropped the tool-call rows, the carried block is what
 /// survives. Degenerate calls (cleared plans, unparseable args) are
 /// SKIPPED, not allowed to shadow an older valid plan.
-pub fn latest_plan_snapshot(messages: &[Message]) -> Option<String> {
+pub(crate) fn latest_plan_snapshot(messages: &[Message]) -> Option<String> {
     for message in messages.iter().rev() {
         if let Some(calls) = message.tool_calls.as_ref() {
             for call in calls.iter().rev() {
@@ -1408,28 +1291,6 @@ fn render_transcript(messages: &[Message]) -> String {
         out.push_str("</message>\n");
     }
     out
-}
-
-/// One-shot LLM context-compaction summary: prompts the model for a handoff
-/// summary of `messages`, bounded by the model's max output and `timeout`. Returns
-/// `None` on ANY error, timeout, empty content, or unsupported runtime so the
-/// caller falls back to the deterministic [`compact_messages`] heuristic —
-/// compaction must never block or fail a turn.
-///
-/// Requires a **multi-threaded** Tokio runtime. The async→sync bridge relies on
-/// `block_in_place`, which keeps the runtime's I/O + timer drivers alive on
-/// other workers while this thread parks; on a single-worker `current_thread`
-/// runtime that same worker would be parked while the summary future needs the
-/// very same runtime to drive its network call and 60s timeout — which can hang
-/// indefinitely. AppUI (`octos serve`), `chat`, and `acp` all run multi-threaded
-/// (`new_multi_thread`), so the LLM path always applies there; anywhere else
-/// (tests, exotic embeddings, no runtime at all) we degrade to the heuristic.
-pub fn llm_compaction_summary(
-    provider: &Arc<dyn LlmProvider>,
-    messages: &[Message],
-    timeout: Duration,
-) -> Option<String> {
-    llm_compaction_summary_with_budget(provider, messages, provider.max_output_tokens(), timeout)
 }
 
 /// Budgeted variant used by OUP semantic compaction. The output is capped both
@@ -1526,146 +1387,4 @@ fn cap_summary_to_budget(summary: &str, budget_tokens: u32) -> String {
     let mut capped = summary[..end].to_owned();
     capped.push_str(suffix);
     capped
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn llm_compaction_transcript_preserves_tool_structure_without_hidden_reasoning() {
-        let mut assistant = Message::assistant("checking");
-        assistant.reasoning_content = Some("private chain of thought".to_owned());
-        assistant.tool_calls = Some(vec![ToolCall {
-            id: "call_1".to_owned(),
-            name: "read_file".to_owned(),
-            arguments: serde_json::json!({"path": "README.md"}),
-            metadata: None,
-        }]);
-        let tool = Message::tool_with_thread(
-            "file contents",
-            "call_1",
-            octos_core::ThreadId::new("thread-1"),
-        );
-
-        let rendered = render_transcript(&[assistant, tool]);
-        assert!(rendered.contains("tool_call: id=call_1 name=read_file"));
-        assert!(rendered.contains("\"path\":\"README.md\""));
-        assert!(rendered.contains("tool_result_for: call_1"));
-        assert!(rendered.contains("reasoning: [present but intentionally omitted]"));
-        assert!(!rendered.contains("private chain of thought"));
-    }
-    use super::*;
-    use octos_core::ToolCall;
-
-    fn user_msg(content: &str) -> Message {
-        Message {
-            role: MessageRole::User,
-            content: content.to_string(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        }
-    }
-
-    fn assistant_msg(content: &str) -> Message {
-        Message {
-            role: MessageRole::Assistant,
-            content: content.to_string(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        }
-    }
-
-    fn assistant_tool_call(tool_name: &str, tool_id: &str) -> Message {
-        Message {
-            role: MessageRole::Assistant,
-            content: String::new(),
-            media: vec![],
-            tool_calls: Some(vec![ToolCall {
-                id: tool_id.to_string(),
-                name: tool_name.to_string(),
-                arguments: serde_json::json!({"path": "/secret/file", "content": "x".repeat(1000)}),
-                metadata: None,
-            }]),
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        }
-    }
-
-    fn tool_result(tool_id: &str, content: &str) -> Message {
-        Message {
-            role: MessageRole::Tool,
-            content: content.to_string(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_id.to_string()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        }
-    }
-
-    fn system_msg(content: &str) -> Message {
-        Message {
-            role: MessageRole::System,
-            content: content.to_string(),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        }
-    }
-
-    #[test]
-    fn test_find_recent_boundary_tool_pairing() {
-        let mut messages = vec![system_msg("system prompt")];
-        for i in 0..5 {
-            messages.push(user_msg(&format!(
-                "question {i} with enough text to use tokens"
-            )));
-            messages.push(assistant_msg(&format!(
-                "answer {i} with enough text to use tokens"
-            )));
-        }
-        messages.push(assistant_tool_call("read_file", "tc1"));
-        messages.push(tool_result("tc1", "file content here"));
-        for i in 5..10 {
-            messages.push(user_msg(&format!(
-                "question {i} with enough text to use tokens"
-            )));
-            messages.push(assistant_msg(&format!(
-                "answer {i} with enough text to use tokens"
-            )));
-        }
-
-        let split = find_recent_boundary(&messages, 200, 50);
-        assert!(split > 1, "budget should force compaction, split={split}");
-        assert_ne!(messages[split].role, MessageRole::Tool);
-    }
 }

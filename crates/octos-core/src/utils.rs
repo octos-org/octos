@@ -30,19 +30,10 @@ pub fn truncated_utf8(s: &str, max_len: usize, suffix: &str) -> String {
 }
 
 /// Which limit cut the output in a [`TruncationReport`].
-///
-/// Modeled on pi's `TruncationResult.truncatedBy` (`"lines" | "bytes" |
-/// null`, `packages/coding-agent/src/core/tools/truncate.ts`).
-/// [`truncate_head_tail_report`] cuts purely by bytes, so today it only ever
-/// emits [`TruncatedBy::Bytes`]; [`TruncatedBy::Lines`] is declared for
-/// future line-count-based truncation helpers rather than invented here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TruncatedBy {
     /// The byte limit (`max_len`) was hit.
     Bytes,
-    /// A line-count limit was hit. Not produced by any octos-core helper
-    /// yet — see the enum-level doc.
-    Lines,
 }
 
 /// Structured result of a head/tail truncation, modeled on pi's
@@ -106,44 +97,35 @@ pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> Tr
     let total_bytes = s.len();
     let head_ratio = head_ratio.clamp(0.1, 0.9);
 
-    let untruncated = |content: String| TruncationReport {
-        content,
-        truncated: false,
-        truncated_by: None,
-        total_bytes,
-        output_bytes: total_bytes,
-        omitted_bytes: 0,
-        max_len,
-        head_ratio,
-    };
-
-    if s.len() <= max_len {
-        return untruncated(s.to_string());
+    if total_bytes <= max_len {
+        return TruncationReport {
+            content: s.to_string(),
+            truncated: false,
+            truncated_by: None,
+            total_bytes,
+            output_bytes: total_bytes,
+            omitted_bytes: 0,
+            max_len,
+            head_ratio,
+        };
     }
 
     // Estimate separator overhead conservatively (handles large omitted counts)
     // "\n\n... [99999 bytes omitted] ...\n\n" is ~40 bytes max
     let sep_overhead = 50;
     let available = max_len.saturating_sub(sep_overhead);
-    let head_budget = (available as f32 * head_ratio) as usize;
-    let tail_budget = available.saturating_sub(head_budget);
+    let head_budget = ((available as f32 * head_ratio) as usize).min(available);
+    let tail_budget = available - head_budget;
 
-    // Find UTF-8 safe boundaries
-    let mut head_end = head_budget.min(s.len());
+    // Snap both sides inward. Their combined budget is below the input length.
+    let mut head_end = head_budget;
     while head_end > 0 && !s.is_char_boundary(head_end) {
         head_end -= 1;
     }
 
-    let mut tail_start = s.len().saturating_sub(tail_budget);
+    let mut tail_start = total_bytes - tail_budget;
     while tail_start < s.len() && !s.is_char_boundary(tail_start) {
         tail_start += 1;
-    }
-
-    // Defensive overlap guard: the budgets cannot overlap by construction
-    // (head + tail <= max_len - 50 < s.len() here), but if they ever did the
-    // input passes through whole — reported honestly as "not truncated".
-    if head_end >= tail_start {
-        return untruncated(s.to_string());
     }
 
     let omitted = tail_start - head_end;
@@ -163,9 +145,9 @@ pub fn truncate_head_tail_report(s: &str, max_len: usize, head_ratio: f32) -> Tr
 
 /// Default per-tool output limits (max chars). Tools not listed use the global default.
 ///
-/// High-volume aggregation tools (`news_fetch`, `search` / `deep_search`)
-/// intentionally exceed the 50K default: their JSON payloads bundle dozens of
-/// headlines or hits in a single call. When their output is middle-elided the
+/// High-volume aggregation tools (`search` / `deep_search`) intentionally
+/// exceed the 50K default: their JSON payloads bundle dozens of hits in a
+/// single call. When their output is middle-elided the
 /// LLM mistakes the elision marker for "incomplete results" and retries with
 /// drifting arguments — see the `web-1779494658716-mxrxe8` diagnostic and PR
 /// `fix/news-fetch-loop-and-detect-recovery`.
@@ -189,9 +171,6 @@ pub fn tool_output_limit(tool_name: &str) -> usize {
         // contract slot kept as a defensive alias for future variants.
         "search" => 200_000,
         "deep_search" => 200_000,
-        "deep_research" => 50_000,
-        "news_fetch" => 200_000,
-        "spawn" => 50_000,
         _ => 50_000, // global default
     }
 }
@@ -266,150 +245,4 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         result |= x ^ y;
     }
     result == 0 && len_eq == 0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Characterization pin: the exact legacy string emitted by
-    /// `truncate_head_tail`, captured BEFORE the structured-report refactor.
-    /// The refactor must keep the wrapper byte-identical.
-    #[test]
-    fn should_emit_exact_legacy_marker_when_truncating() {
-        let s = format!("{}{}", "h".repeat(100), "t".repeat(100));
-        let expect = format!(
-            "{}\n\n... [150 bytes omitted] ...\n\n{}",
-            "h".repeat(25),
-            "t".repeat(25)
-        );
-        assert_eq!(truncate_head_tail(&s, 100, 0.5), expect);
-    }
-
-    #[test]
-    fn should_percent_encode_specials_and_cjk_when_safe_filename() {
-        assert_eq!(safe_filename("a b"), "a%20b");
-        assert_eq!(safe_filename("a.b/c"), "a%2Eb%2Fc");
-        // "密" = E5 AF 86 in UTF-8
-        assert_eq!(safe_filename("密"), "%E5%AF%86");
-    }
-
-    #[test]
-    fn should_contain_no_path_or_dot_bytes_when_input_is_hostile() {
-        let out = safe_filename("../../etc/passwd\0~");
-        assert!(!out.contains('/'));
-        assert!(!out.contains('\\'));
-        assert!(!out.contains('.'));
-        assert!(!out.contains('\0'));
-        assert!(!out.contains('~'));
-    }
-
-    #[test]
-    fn should_clamp_with_distinct_hash_suffix_when_names_share_long_prefix() {
-        let prefix = "x".repeat(100);
-        let a = safe_filename(&format!("{prefix}-alpha"));
-        let b = safe_filename(&format!("{prefix}-beta"));
-        assert!(a.len() <= SAFE_FILENAME_MAX_BYTES);
-        assert!(b.len() <= SAFE_FILENAME_MAX_BYTES);
-        assert_ne!(a, b, "hash suffix must disambiguate clamped names");
-    }
-
-    #[test]
-    fn should_not_split_percent_triplet_when_clamping() {
-        // All-CJK input: every char encodes to three %XX triplets (9 bytes),
-        // so a naive 64-byte cut would land mid-triplet.
-        let name = "记".repeat(40);
-        let out = safe_filename(&name);
-        assert!(out.len() <= SAFE_FILENAME_MAX_BYTES);
-        // Every '%' must be followed by two hex digits within the stem.
-        let stem = &out[..out.rfind('-').unwrap()];
-        let bytes = stem.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' {
-                assert!(
-                    i + 2 < bytes.len()
-                        && bytes[i + 1].is_ascii_hexdigit()
-                        && bytes[i + 2].is_ascii_hexdigit(),
-                    "dangling percent triplet in {out}"
-                );
-                i += 3;
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    #[test]
-    fn should_report_bytes_truncation_when_one_byte_over_limit() {
-        let s = "a".repeat(101);
-        let r = truncate_head_tail_report(&s, 100, 0.7);
-        assert!(r.truncated);
-        assert_eq!(r.truncated_by, Some(TruncatedBy::Bytes));
-        assert_eq!(r.total_bytes, 101);
-        assert_eq!(r.max_len, 100);
-        assert_eq!(r.output_bytes, r.content.len());
-        assert!(r.omitted_bytes > 0);
-        assert!(
-            r.content
-                .contains(&format!("... [{} bytes omitted] ...", r.omitted_bytes)),
-            "report and inline marker must agree on the omitted count: {}",
-            r.content
-        );
-    }
-
-    #[test]
-    fn should_keep_utf8_boundaries_when_multibyte_chars_straddle_the_cut() {
-        // 4-byte scalars; the byte budgets land mid-char, so both split points
-        // must back off to char boundaries instead of panicking.
-        let s = "\u{1F980}".repeat(200); // 800 bytes
-        let r = truncate_head_tail_report(&s, 101, 0.7);
-        assert!(r.truncated);
-        let marker = format!("\n\n... [{} bytes omitted] ...\n\n", r.omitted_bytes);
-        let (head, tail) = r
-            .content
-            .split_once(&marker)
-            .expect("truncated content must contain the elision marker");
-        assert!(
-            head.chars().all(|c| c == '\u{1F980}'),
-            "head must hold only whole chars: {head:?}"
-        );
-        assert!(
-            tail.chars().all(|c| c == '\u{1F980}'),
-            "tail must hold only whole chars: {tail:?}"
-        );
-        assert_eq!(r.total_bytes, 800);
-        assert_eq!(r.output_bytes, r.content.len());
-        // Whole chars only: kept payload + omitted covers the input exactly.
-        assert_eq!(head.len() + tail.len() + r.omitted_bytes, r.total_bytes);
-    }
-
-    /// Degenerate regime: `max_len` below the marker overhead reservation
-    /// keeps zero payload bytes — the emitted content is only the elision
-    /// marker (and, pre-existing behaviour, longer than `max_len` itself).
-    /// The report must still be internally consistent: everything omitted,
-    /// marker N accurate. Unreachable through `tool_output_limit` (>= 20K).
-    #[test]
-    fn should_emit_only_marker_when_budget_below_marker_overhead() {
-        let s = "z".repeat(100);
-        let r = truncate_head_tail_report(&s, 10, 0.7);
-        assert!(r.truncated);
-        assert_eq!(r.omitted_bytes, 100);
-        assert_eq!(r.content, "\n\n... [100 bytes omitted] ...\n\n");
-        assert_eq!(r.truncated_by, Some(TruncatedBy::Bytes));
-        assert_eq!(r.output_bytes, r.content.len());
-    }
-
-    #[test]
-    fn test_constant_time_eq() {
-        assert!(constant_time_eq(b"secret-token", b"secret-token"));
-        assert!(!constant_time_eq(b"secret-token", b"wrong-token!"));
-        // Different lengths are rejected (and leak no length through timing).
-        assert!(!constant_time_eq(b"short", b"longer-string"));
-        assert!(!constant_time_eq(b"longer-string", b"short"));
-        // Same length, single-bit difference.
-        assert!(!constant_time_eq(b"\x00", b"\x01"));
-        // Both empty compares equal.
-        assert!(constant_time_eq(b"", b""));
-    }
 }

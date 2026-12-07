@@ -15,13 +15,13 @@ pub enum PolicyDecision {
 }
 
 /// Metric counter name for policy denials.
-pub const POLICY_DENIAL_COUNTER: &str = "octos_tool_policy_denial_total";
+pub(crate) const POLICY_DENIAL_COUNTER: &str = "octos_tool_policy_denial_total";
 
 /// Deny reason label used when a robot-tier group gates a tool.
-pub const ROBOT_TIER_GATE_REASON: &str = "robot_tier_gate";
+pub(crate) const ROBOT_TIER_GATE_REASON: &str = "robot_tier_gate";
 
 /// Deny reason label used for a non-robot policy deny.
-pub const GENERIC_DENY_REASON: &str = "policy_deny";
+pub(crate) const GENERIC_DENY_REASON: &str = "policy_deny";
 
 /// Tool policy with allow/deny lists and tag-based filtering. Deny always wins over allow.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -88,13 +88,15 @@ impl ToolPolicy {
             }
         }
 
-        // Empty allow list = allow everything not denied.
+        // Empty allow preserves the repository's existing unrestricted default,
+        // including exact-allow-only tools. A NON-EMPTY "*" filter is different:
+        // it must explicitly name those tools rather than expanding implicitly.
         if self.allow.is_empty() {
             return PolicyDecision::Allow;
         }
 
         for entry in &self.allow {
-            if entry_matches(entry, tool_name) {
+            if allow_entry_matches(entry, tool_name) {
                 return PolicyDecision::Allow;
             }
         }
@@ -114,37 +116,6 @@ impl ToolPolicy {
         PolicyDecision::Deny { reason }
     }
 
-    /// Check if a tool is permitted by both name policy and tag requirements.
-    /// When `require_tags` is non-empty, the tool must have at least one matching tag.
-    ///
-    /// SECURITY / BEHAVIOR CHANGE (peer-review fix): untagged tools FAIL a
-    /// non-empty `require_tags` gate. The previous rule ("tools with no tags
-    /// are universal") made the gate fail open on exactly the inputs least
-    /// likely to be audited — plugin/skill binaries, MCP server tools, and
-    /// newly added builtins all default to `tags() == &[]`, so a profile
-    /// confined to `require_tags: [..]` silently exposed all of them. Any
-    /// tool that should pass a tag filter must now declare a matching tag.
-    /// No compat shim: this deployment does not label tools at all (every
-    /// agent is a universal replica of the master, so `require_tags` goes
-    /// unused and the blast radius is zero here), and fail-closed is the
-    /// defensible default for anyone who does opt in.
-    pub fn is_allowed_with_tags(&self, tool_name: &str, tool_tags: &[&str]) -> bool {
-        if !self.is_allowed(tool_name) {
-            return false;
-        }
-
-        // If no tag requirements, pass
-        if self.require_tags.is_empty() {
-            return true;
-        }
-
-        // Tool must have at least one matching required tag. An empty
-        // `tool_tags` therefore never matches — fail closed, per above.
-        tool_tags
-            .iter()
-            .any(|tag| self.require_tags.iter().any(|req| req == tag))
-    }
-
     /// True if the policy has no restrictions.
     pub fn is_empty(&self) -> bool {
         self.allow.is_empty() && self.deny.is_empty() && self.require_tags.is_empty()
@@ -152,11 +123,26 @@ impl ToolPolicy {
 }
 
 /// Check if a policy entry (group, wildcard, or exact name) matches a tool name.
+fn exact_allow_only(tool_name: &str) -> bool {
+    tool_name == "cargo_fetch"
+}
+
+/// Allow-list matching for capabilities whose write/credential effects must be
+/// granted explicitly. Group and wildcard allows never match these tools.
+pub(crate) fn allow_entry_matches(entry: &str, tool_name: &str) -> bool {
+    (!exact_allow_only(tool_name) || entry == tool_name) && entry_matches(entry, tool_name)
+}
+
 pub(crate) fn entry_matches(entry: &str, tool_name: &str) -> bool {
     // Robot-tier groups resolve through the dynamic registry so integrators
     // register tool-to-tier mappings at runtime.
     if entry_is_robot_group(entry) {
         return robot_groups::group_covers_tool(entry, tool_name);
+    }
+    // Deny-only capability classifications. The allow evaluator filters these
+    // entries out for exact-allow tools before reaching this matcher.
+    if exact_allow_only(tool_name) && matches!(entry, "group:fs" | "group:web") {
+        return true;
     }
     // Static named groups (group:fs, group:runtime, ...)
     if let Some(tools) = expand_group(entry) {
@@ -335,7 +321,7 @@ pub const TOOL_GROUPS: &[ToolGroupInfo] = &[
 ];
 
 /// Look up group info by name.
-pub fn tool_group_info(name: &str) -> Option<&'static ToolGroupInfo> {
+pub(crate) fn tool_group_info(name: &str) -> Option<&'static ToolGroupInfo> {
     TOOL_GROUPS.iter().find(|g| g.name == name)
 }
 

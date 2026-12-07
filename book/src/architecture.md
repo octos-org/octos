@@ -5,9 +5,9 @@
 octos is a Rust workspace (Edition 2024, rust-version 1.85.0) providing both a coding agent CLI and a multi-channel messaging gateway. Pure Rust TLS via rustls (no OpenSSL). Error handling via `eyre`/`color-eyre`.
 
 **Workspace members** (from `Cargo.toml`):
-- **Layered core** (7): `octos-core` (shared types) → `octos-memory` + `octos-llm` → `octos-agent` (agent loop, tools, sandbox, MCP, compaction) → `octos-cli` (commands, config, serve/API), plus `octos-bus` (14 channels, sessions, coalescing, cron) and `octos-diagnostics` (powers `octos doctor`).
-- **Agent-adjacent** (4): `octos-plugin` (plugin/skill SDK), `octos-swarm` (multi-agent contract authoring), `octos-sandbox`, `octos-dora-mcp`.
-- **Bundled skill crates** (15): each app skill under `crates/app-skills/` is its own crate — `news`, `deep-search`, `deep-crawl`, `send-email`, `account-manager`, `time`, `weather`, `smart-home`, `wechat-bridge`, `skill-evolve`, and the `harness-starter-{generic,report,audio,coding}` templates — plus `platform-skills/voice` (ASR/TTS).
+- **Layered core** (6): `octos-core` (shared types) → `octos-memory` + `octos-llm` → `octos-agent` (agent loop, tools, sandbox, MCP, compaction) → `octos-cli` (commands, config, serve/API), plus `octos-bus` (14 channels, sessions, coalescing, cron) and `octos-diagnostics` (powers `octos doctor`).
+- **Agent-adjacent** (2): `octos-plugin` (plugin/skill SDK), `octos-sandbox`.
+- **Bundled skill crates** (5): each app skill under `crates/app-skills/` is its own crate — `deep-search`, `deep-crawl`, `weather`, and `smart-home` — plus `platform-skills/voice` (ASR/TTS).
 
 (The web SPA and terminal client live in the separate `octos-web` and `octoscode` repositories and talk to `octos serve` over the UI Protocol.)
 
@@ -29,126 +29,11 @@ octos is a Rust workspace (Edition 2024, rust-version 1.85.0) providing both a c
 
 ---
 
-## octos-core — Foundation Types
-
-Shared types with no internal dependencies. Only depends on serde, chrono, uuid, eyre.
-
-`MessageRole` implements `as_str() -> &'static str` and `Display` for consistent string conversion across providers (system/user/assistant/tool).
-
-### Task Model
-
-```rust
-pub struct Task {
-    pub id: TaskId,                   // UUID v7 (temporal ordering)
-    pub parent_id: Option<TaskId>,    // For subtasks
-    pub status: TaskStatus,
-    pub kind: TaskKind,
-    pub context: TaskContext,
-    pub result: Option<TaskResult>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-```
-
-**TaskId**: Newtype over `Uuid`. Generates UUID v7 via `Uuid::now_v7()`. Implements Display, FromStr, Default.
-
-**TaskStatus** (tagged enum, `"state"` discriminant):
-- `Pending` — awaiting assignment
-- `InProgress { agent_id: AgentId }` — executing
-- `Blocked { reason: String }` — waiting for dependency
-- `Completed` — success
-- `Failed { error: String }` — failure with message
-
-**TaskKind** (tagged enum, `"type"` discriminant):
-- `Plan { goal: String }`
-- `Code { instruction: String, files: Vec<PathBuf> }`
-- `Review { diff: String }`
-- `Test { command: String }`
-- `Custom { name: String, params: serde_json::Value }`
-
-**TaskContext**:
-- `working_dir: PathBuf`, `git_state: Option<GitState>`, `working_memory: Vec<Message>`, `episodic_refs: Vec<EpisodeRef>`, `files_in_scope: Vec<PathBuf>`
-
-**TaskResult**:
-- `success: bool`, `output: String`, `files_modified: Vec<PathBuf>`, `subtasks: Vec<TaskId>`, `token_usage: TokenUsage`
-
-**TokenUsage**: `input_tokens: u32`, `output_tokens: u32` (defaults to 0/0)
-
-### Message Types
-
-```rust
-pub struct Message {
-    pub role: MessageRole,           // System | User | Assistant | Tool
-    pub content: String,
-    pub media: Vec<String>,          // File paths (images, audio)
-    pub tool_calls: Option<Vec<ToolCall>>,
-    pub tool_call_id: Option<String>,
-    pub timestamp: DateTime<Utc>,
-}
-
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: serde_json::Value,
-}
-```
-
-### Gateway Protocol
-
-```rust
-pub struct InboundMessage {       // channel → agent
-    pub channel: String,          // "telegram", "cli", "discord", etc.
-    pub sender_id: String,
-    pub chat_id: String,
-    pub content: String,
-    pub timestamp: DateTime<Utc>,
-    pub media: Vec<String>,
-    pub metadata: serde_json::Value,
-}
-
-pub struct OutboundMessage {      // agent → channel
-    pub channel: String,
-    pub chat_id: String,
-    pub content: String,
-    pub reply_to: Option<String>,
-    pub media: Vec<String>,
-    pub metadata: serde_json::Value,
-}
-```
-
-`InboundMessage::session_key()` derives `SessionKey::new(channel, chat_id)` — format `"{channel}:{chat_id}"`.
-
-### Inter-Agent Coordination
-
-```rust
-pub enum AgentMessage {           // tagged: "type", snake_case
-    TaskAssign { task: Box<Task> },
-    TaskUpdate { task_id: TaskId, status: TaskStatus },
-    TaskComplete { task_id: TaskId, result: TaskResult },
-    ContextRequest { task_id: TaskId, query: String },
-    ContextResponse { task_id: TaskId, context: Vec<Message> },
-}
-```
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-core-a}}
 
 This tagged enum is the **sub-agent** coordination channel. **Peers** coordinate differently — through sovereign sessions and a file blackboard rather than in-band messages; see [Sub-Agents & Peers](#sub-agents--peers).
 
-### Error System
-
-```rust
-pub struct Error {
-    pub kind: ErrorKind,
-    pub context: Option<String>,      // Chained context
-    pub suggestion: Option<String>,   // Actionable fix hint
-}
-```
-
-**ErrorKind variants**: TaskNotFound, AgentNotFound, InvalidStateTransition, LlmError, ApiError (status-aware: 401→check key, 429→rate limit), ToolError, ConfigError, ApiKeyNotSet, UnknownProvider, Timeout, ChannelError, SessionError, IoError, SerializationError, Other(eyre::Report).
-
-### Utilities
-
-`truncate_utf8(s: &mut String, max_len: usize, suffix: &str)` — in-place truncation at UTF-8 char boundaries. Appends suffix after truncation. Used across all tool outputs.
-
----
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-core-b}}
 
 ## octos-llm — LLM Provider Abstraction
 
@@ -478,10 +363,11 @@ File-based persistent memory at `{data_dir}/memory/`:
 - `MEMORY.md` — long-term memory (full overwrite)
 - `YYYY-MM-DD.md` — daily notes (append with date header)
 
-**`get_memory_context()`** builds system prompt injection:
-1. `## Long-term Memory` — full MEMORY.md
+**`get_injectable_context(max_tokens)`** assembles the memory block within a token budget:
+1. `## Long-term Memory` — MEMORY.md, truncated if needed
 2. `## Recent Activity` — 7-day rolling window of daily notes
 3. `## Today's Notes` — current day
+4. `## Memory Bank` — entity summaries
 
 ### HybridIndex — BM25 + Vector Search
 
@@ -867,7 +753,7 @@ pub struct PluginToolDef {
 pub struct PluginLoader;  // stateless, all methods are associated functions
 ```
 
-**`load_into(registry, dirs)`**:
+**`load_into_with_options(registry, dirs, extra_env, options)`**:
 1. Scan each directory for subdirectories
 2. For each subdirectory, look for `manifest.json`
 3. Parse manifest, find executable (try directory name first, then `main`)
@@ -940,38 +826,9 @@ pub enum ProgressEvent {
 }
 ```
 
-#### Implementations (3)
+#### Implementations (2)
 
 **SilentReporter** — no-op, used as default when no reporter is configured.
-
-**ConsoleReporter** — CLI output with ANSI colors and streaming support:
-
-```rust
-pub struct ConsoleReporter {
-    use_colors: bool,
-    verbose: bool,
-    stdout: Mutex<BufWriter<Stdout>>,  // buffered for streaming chunks
-}
-```
-
-| Event | Output |
-|---|---|
-| Thinking | `\r⟳ Thinking... (iteration N)` (overwrites line, yellow) |
-| Response | `◆ first 3 lines...` (cyan, clears Thinking line) |
-| ToolStarted | `\r⚙ Running tool_name...` (overwrites line, yellow) |
-| ToolCompleted | `✓ tool_name (duration)` green or `✗ tool_name` red; verbose: 5 lines of output + `...` |
-| FileModified | `📝 Modified: path` (green) |
-| TokenUsage | `Tokens: N in, N out` (verbose only, dim) |
-| TaskCompleted | `✓ Completed N iterations, Xs` or `✗ Failed after N iterations` |
-| TaskInterrupted | `⚠ Interrupted after N iterations.` (yellow) |
-| MaxIterationsReached | `⚠ Reached max iterations limit (N).` (yellow) |
-| TokenBudgetExceeded | `⚠ Token budget exceeded (used, limit).` (yellow) |
-| StreamChunk | Write to buffered stdout; flush only on `\n` (reduces syscalls) |
-| StreamDone | Flush + newline |
-| CostUpdate | `Tokens: N in / N out \| Cost: $X.XXXX` |
-| TaskStarted | `▶ Task: id` (verbose only, dim) |
-
-**Duration formatting**: >1s → `{:.1}s`, ≤1s → `{N}ms`.
 
 **EventBroadcaster** (feature: `api`, `octos-cli/src/api/events.rs:32`) — process-wide broadcaster that converts progress events to JSON and publishes them on a `tokio::sync::broadcast` channel. No SSE wire path remains in the chat transport; the JSON frames feed the harness/admin `/api/events/harness` endpoint, the swarm event publishers, and the UI Protocol v1 WS bridge:
 
@@ -993,21 +850,9 @@ pub struct EventBroadcaster {
 
 Subscribers receive events via `EventBroadcaster::subscribe() -> broadcast::Receiver<String>`. Send errors (no subscribers) are silently ignored.
 
-### Execution Environments (`exec_env.rs`)
-
-`ExecEnvironment` trait with `exec(cmd, args, env)`, `read_file(path)`, `write_file(path, content)`, `file_exists(path)`, `list_dir(path)`. Two implementations: `LocalEnvironment` (tokio::process::Command) and `DockerEnvironment` (docker exec). Environment variables sanitized via shared `BLOCKED_ENV_VARS`. Docker paths validated against injection characters (`\0`, `\n`, `\r`, `:`). Docker env vars forwarded via `--env` flags.
-
-### Provider Toolsets (`provider_tools.rs`)
-
-`ToolAdjustment` (prefer, demote, aliases, extras) per LLM provider. `ProviderToolsets` registry with `with_defaults()` for openai/anthropic/google. Used to optimize tool presentation per provider (e.g., OpenAI prefers shell/read_file, demotes diff_edit).
-
 ### Typed Turns (`turn.rs`)
 
 `Turn` wraps `Message` with `TurnKind` (UserInput, AssistantResponse, ToolResult, SteeringFollowUp, SystemReminder, RetrievedContext) and iteration number. `turns_to_messages()` converts back to `Vec<Message>` for LLM calls. Enables semantic analysis of conversation history.
-
-### Event Bus (`event_bus.rs`)
-
-`EventBus` with typed `EventSubscriber` for pub/sub within the agent. Decouples event producers (tool execution, LLM calls) from consumers (logging, metrics, UI updates).
 
 ### Loop Detection (`loop_detect.rs`)
 
@@ -1019,11 +864,7 @@ Detects repetitive agent behavior (e.g., calling the same tool with same args). 
 
 ### Steering (`steering.rs`)
 
-`SteeringMessage` with `SteeringSender`/`SteeringReceiver` (mpsc channel). Allows external control of agent behavior mid-conversation (e.g., injecting guidance, changing strategy).
-
-### Prompt Layers (`prompt_layer.rs`)
-
-`PromptLayerBuilder` for composing system prompts from multiple sources (base prompt, persona, user context, memory, skills). Layers are concatenated in order with configurable separators.
+`SteerBuffer` (shared as `SharedSteerBuffer`) queues user input that arrives mid-turn; the agent loop drains it FIFO at the top of each iteration and appends the items as plain user messages. Steering is not an interrupt.
 
 ---
 
@@ -1060,13 +901,9 @@ pub trait Channel: Send + Sync {
 | **CLI** | stdin/stdout | (always) | N/A | N/A |
 | **Telegram** | teloxide long-poll | `telegram` | Bot token (env) | teloxide built-in |
 | **Discord** | serenity gateway | `discord` | Bot token (env) | serenity built-in |
-| **DingTalk** | custom robot send + outgoing robot webhook | `dingtalk` | Webhook URL + signing secret | msgId |
-| **Slack** | Socket Mode (tokio-tungstenite) | `slack` | Bot token + App token | message_ts |
-| **WhatsApp** | WebSocket bridge (ws://localhost:3001) | `whatsapp` | Baileys bridge | HashSet (10K cap, clear on overflow) |
 | **Feishu** | WebSocket (tokio-tungstenite) | `feishu` | App ID + Secret → tenant token (TTL 6000s) | HashSet (10K cap, clear on overflow) |
 | **Email** | IMAP poll + SMTP send | `email` | Username/password, rustls TLS | IMAP UNSEEN flag |
 | **WeCom** | WeCom/WeChat Work API | `wecom` | Corp ID + Agent Secret | message_id |
-| **Twilio** | Twilio SMS/MMS | `twilio` | Account SID + Auth Token | message SID |
 
 **Email specifics**: IMAP `async-imap` with rustls for inbound (poll unseen, mark \Seen). SMTP `lettre` for outbound (port 465=implicit TLS, other=STARTTLS). `mailparse` for RFC822 body extraction. Body truncated via `truncate_utf8(max_body_chars)`.
 
@@ -1086,7 +923,6 @@ Splits oversized messages into channel-safe chunks:
 |---|---|
 | Telegram | 4000 |
 | Discord | 1900 |
-| Slack | 3900 |
 
 **Break preference**: paragraph (`\n\n`) > newline (`\n`) > sentence (`. `) > space (` `) > hard cut.
 
@@ -1131,7 +967,7 @@ Periodic check of `HEARTBEAT.md` (default: 30 min interval). Sends content to ag
 | `status` | Show config, provider, API keys, bootstrap files |
 | `auth login/logout/status` | OAuth PKCE (OpenAI), device code, paste-token |
 | `cron list/add/remove/enable` | CLI cron job management |
-| `channels status/login` | Channel compilation status, WhatsApp bridge setup |
+| `channels status` | Channel compilation status |
 | `skills list/install/remove` | Skill management, GitHub fetch |
 | `office` | Office/workspace management |
 | `account` | Account management |
@@ -1251,8 +1087,6 @@ System messages (cron, heartbeat, spawn results) flow through the same bus with 
 # octos-bus
 telegram = ["teloxide"]
 discord  = ["serenity"]
-slack    = ["tokio-tungstenite"]
-whatsapp = ["tokio-tungstenite"]
 feishu   = ["tokio-tungstenite"]
 email    = ["async-imap", "tokio-rustls", "rustls", "webpki-roots", "lettre", "mailparse"]
 
@@ -1263,18 +1097,14 @@ admin-bot = [...]                   # admin/ directory tools
 
 # octos-bus (additional)
 wecom    = [...]                    # WeCom/WeChat Work channel
-twilio   = [...]                    # Twilio SMS/MMS channel
 
 # octos-cli
 api      = ["axum", "tower-http", "futures"]
 telegram = ["octos-bus/telegram"]
 discord  = ["octos-bus/discord"]
-slack    = ["octos-bus/slack"]
-whatsapp = ["octos-bus/whatsapp"]
 feishu   = ["octos-bus/feishu"]
 email    = ["octos-bus/email"]
 wecom    = ["octos-bus/wecom"]
-twilio   = ["octos-bus/twilio"]
 ```
 
 ---
@@ -1312,8 +1142,8 @@ crates/
 ├── octos-bus/src/
 │   ├── lib.rs, bus.rs, channel.rs, session.rs, coalesce.rs, media.rs
 │   ├── cli_channel.rs, telegram_channel.rs, discord_channel.rs
-│   ├── slack_channel.rs, whatsapp_channel.rs, feishu_channel.rs, email_channel.rs
-│   ├── wecom_channel.rs, twilio_channel.rs, markdown_html.rs
+│   ├── feishu_channel.rs, email_channel.rs
+│   ├── wecom_channel.rs, markdown_html.rs
 │   ├── cron_service.rs, cron_types.rs, heartbeat.rs
 └── octos-cli/src/
     ├── main.rs, config.rs, config_watcher.rs, cron_tool.rs, compaction.rs
@@ -1439,7 +1269,7 @@ octos supports two multi-agent shapes with opposite ownership models.
 
 Sub-agents cannot spawn further sub-agents (spawn tool is always denied in sub-agent policy).
 
-**Peers** (`peer_handoff` / `peer_send_input` / `peer_gather` / `peer_list` / `peer_close` tools) are *sovereign sessions*, not children: a peer has its own durable brief, workspace, `session/open` + `turn/start` lifecycle, and `peers/<slug>/result.md` output, and it survives the originating turn (closing only on client disconnect). Peers are staged on disk (`peer/prepare` stages a 1–8 fleet), tracked live in a process-global peer wire registry (`{profile}:peer:{slug}` → session), and coordinate only through the file blackboard read by `peer_gather` — they never share context in-band. `peer_send_input` reaches a running peer through the gateway actor inbox (gateway) or a durable, persisted **continuation queue** drained ~2 s per-connection / 5 s globally (serve); delivery is **best-effort, single-user**, guarded by an originator check (fail-closed), a depth-1 rail (peers cannot hand off or inject), a 4-handoff-per-turn cap, and a redelivery cap (5 attempts, sequence-advanced so a stuck injection cannot starve newer work). See [Multi-Agent Orchestration](./multi-agent.md) for the full model, delivery path, and known limitations.
+**Peers** (`peer_handoff` / `peer_send_input` / `peer_gather` / `peer_list` / `peer_close` tools) are *sovereign sessions*, not children: a peer has its own durable brief, workspace, `session/open` + `turn/start` lifecycle, and `peers/<slug>/result.md` output, and it survives the originating turn (closing only on client disconnect). Peers are staged on disk (`peer/prepare` stages a 1–8 fleet), tracked live in a process-global peer wire registry (`{profile}:peer:{slug}` → session), and coordinate only through the file blackboard read by `peer_gather` — they never share context in-band. `peer_send_input` reaches a running peer through the gateway actor inbox (gateway) or a durable, persisted **continuation queue** drained ~2 s per-connection / 5 s globally (serve); delivery is **best-effort, single-user**, guarded by an originator check (fail-closed), a depth-1 rail (peers cannot hand off or inject), and a redelivery cap (5 attempts, sequence-advanced so a stuck injection cannot starve newer work). See [Multi-Agent Orchestration](./multi-agent.md) for the full model, delivery path, and known limitations.
 
 ### Multi-Tenant Dashboard
 
@@ -1469,4 +1299,4 @@ Each profile has its own LLM provider, API keys, channels, data directory, and `
 - **Security**: sandbox path injection, env sanitization, SSRF blocking, symlink rejection (O_NOFOLLOW), private IP detection, dedup overflow, tool argument size limits, session segment rolling and load budget, circuit breaker threshold edge cases, MCP schema validation
 - **Channel**: allowed_senders, message parsing, dedup logic, email address extraction
 
-Local CI: `./scripts/ci.sh` (mirrors GitHub Actions + focused subsystem tests). See [TESTING.md](./TESTING.md).
+CI: see [Testing](./testing.md).

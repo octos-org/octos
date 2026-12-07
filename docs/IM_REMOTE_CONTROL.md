@@ -74,8 +74,15 @@ SessionTurnService（从 OUP handlers 抽取的内部服务，新增）
 
 ## 7. 渠道单 owner
 
-- serve 与 gateway 子进程**不得同时轮询/消费同一渠道账号**。引入渠道 owner 声明：渠道配置带 `owner: "gateway" | "serve"`，启用 serve IM 的渠道在 gateway 注册表中被拒绝启动（反向亦然）；owner 判定在渠道启动时 fail-fast。
-- 配置只有一个来源（见 §11 迁移）；运行时再用一个每渠道文件锁防双进程互踩。
+- serve 与 gateway 子进程**不得同时轮询/消费同一个 bot 账号**。owner 按 bot 身份判定，不按配置段名：Telegram bot 的 id 就是 token 开头那串数字，`getMe` 报的也是它。
+- 谁要消费一个 bot，先拿 `~/.octos/bot-owners/telegram-<id>.lock` 的文件锁：serve 为 `serve.im` 里的每个 bot 拿，gateway 的 Telegram 渠道在启动前拿。
+  - 两个 profile，或一个 profile 和 `serve.im`，就算用不同的 env 名指向同一个 bot，也会撞在同一把锁上。
+  - 锁目录按用户放，不按数据目录，所以两个 serve 实例之间也互斥。
+  - 拿不到就拒绝，并写明谁占着（进程说明加 pid）。锁随进程退出释放；gateway 重启时等旧进程放锁，最多等 3 秒。
+- 没有单独的 `owner` 字段：列进 `serve.im` 就是声明这个 bot 归 serve，其余渠道照旧归 gateway。再加一个字段就多了一个来源，两边可能写得不一致。某个 gateway 渠道还写着同一个 bot 时，锁会拒绝那个 gateway，因为 serve 在自动拉起 gateway 之前就先拿了锁。
+- gateway 能正常拿到锁时，默认行为不变。token 里没有 bot id 的，照旧交给 Telegram 报错。
+- token 带 bot id 却拿不到锁，gateway 一律拒绝启动，不会不加锁照跑。拿不到锁有两种情况：bot 已被别的进程占用；锁目录或锁文件用不了。否则两个 gateway 碰上同一个文件系统错误，就会同时消费这个 bot。
+- process manager 把这种拒绝记为配置错误，不再自动重启。
 
 ## 8. IM 里的审批
 
@@ -109,7 +116,7 @@ SessionTurnService（从 OUP handlers 抽取的内部服务，新增）
 
 ### 9.3 恢复与存储
 
-- **断线恢复**：bridge 重启后先跑 §9.1/§9.2 的对账，再恢复消费平台 cursor。Telegram 用 `getUpdates` offset 续拉；Discord 不支持回溯则明确丢弃缺口并 loud 说明，符合"恢复只补状态"语义。
+- **断线恢复**：bridge 重启后先跑 §9.1/§9.2 的对账，再恢复消费平台 cursor。Telegram 用 `getUpdates` offset 续拉（第三刀：处理完才确认，见 §14）；Discord 不支持回溯则明确丢弃缺口并 loud 说明，符合"恢复只补状态"语义。
 - **serve 离线**：渠道侧错误由渠道自身表面呈现；serve 恢复后 bridge 按上面对账。
 - 现有 mpsc 内存 bus 不承担这些保证（T-0093 已点名）；inbox/outbox 用 sqlite 或 append-only 文件，跟 profile 数据目录走。
 
@@ -121,8 +128,16 @@ SessionTurnService（从 OUP handlers 抽取的内部服务，新增）
 
 ## 11. 配置与迁移
 
-- 新配置段 `serve.im`（渠道引用 + binding 列表）。迁移规则：已有 gateway 渠道 entry 默认 owner=gateway，行为不变；运维显式把 `owner` 改为 serve 并补 binding 才启用。`chat_profile_map`/`guild_profile_map`（#3297）在 owner=serve 时由 bridge 读取同一份配置，语义不变。
-- 配置错误 loud：`owner: serve` 但无 binding / allowlist 为空 / binding 指向不存在的 profile——渠道启动即拒绝。
+- 新配置段 `serve.im`，一个 bot 一项：Telegram 条目使用 `type: telegram`、`token_env`、`allowed_senders`（数字 id）、`ttl_secs`（默认 600）和 `bindings`（每条写 `chat`、`sender`、`profile`、`session`）。飞书配置见 §16。
+- 配置只读：serve 启动时读一次。改 binding（包括撤销）要重启 serve 才生效。没有管理界面，也没有新 wire 方法。
+- 迁移：没有 `serve.im` 时什么都不变，配置写回时也不会多出这一段；已有的 gateway 渠道都归 gateway（§7）。
+- 不复用 `chat_profile_map`/`guild_profile_map`：它们未命中时会落到默认 profile（T-0633 B1）。`serve.im` 里出现这两个键，按未知字段拒绝。
+- 配置错误 loud。以下任一种情况，serve 启动即报错退出，错误写明是第几项：
+  - 缺 binding；
+  - allowlist 为空；
+  - profile 不存在；
+  - session 不是该 profile 的 Chat，Code session 也算；
+  - 同一个 bot 列了两次，或已被别的进程占用（§7）。
 
 ## 12. UPCR 与协议边界
 
@@ -138,7 +153,7 @@ SessionTurnService（从 OUP handlers 抽取的内部服务，新增）
 | 单元（SessionTurnService） | 抽取后与 OUP handler 行为一致（同一 fixture 双跑）。 |
 | 集成（假渠道） | 内存 fake Channel 驱动真实 serve：消息→turn→审批（同意/拒绝/过期/重放/非授权 sender）→结果出站；高风险只出 PWA 指引；chat workspace 落位（T-B 合后）。 |
 | e2e（真实渠道沙盒） | 首渠道确定后再排：一个测试 bot + 测试群的全链路。 |
-| 回归 | gateway owner=serve 的渠道在 gateway 拒绝启动；gateway 行为在 owner=gateway 下不变。 |
+| 回归 | serve 占着的 bot，gateway 的渠道拒绝启动；没被占的 bot，gateway 行为不变（§7）。 |
 
 ## 14. 第一刀小 PR
 
@@ -155,11 +170,141 @@ SessionTurnService（从 OUP handlers 抽取的内部服务，新增）
   - 每个调用都带 `BoundChat`：`BoundProfile` 是本 server 服务的 profile；session 必须是这个 profile 的、已存在且可用的 Chat，带 profile 前缀、不带 topic。Code session 不能绑定。没有 `Option` profile，不退到 `_main`，不跨 profile 查找，也不改开别的 session。
   - turn_id 由调用方给。`start` 先在 profile 数据目录（`external_turns/`）落盘这个 id，再启动 turn；同一 id 再来时，返回第一次的结果，不再执行。重启后 `reconcile` 按精确 turn_id 报告每个已记录的 turn：未开始、运行中、已结束，或被重启打断（ledger 重载时补的 `orphaned_by_restart`，不重跑）。不按摘要或时间窗猜测。
   - turn 是 external（UPCR-2026-036）：只保留 external 工具白名单；别处授予的 session 级批准对它不生效；它只能停、只能批自己的 turn 和审批，批准时请求的 scope 一律丢弃。
-- 还没有调用方。fake Channel 绑定核心是 T-0653，配置和单 owner 是 T-0654；附件、IM 审批 UI、持久 outbox 都不在这一刀。
+- 第一个调用方是第二刀 b 的 bridge 核心（T-0653）；配置和单 owner 是 T-0654。附件、IM 审批 UI 和持久 outbox 都不在这一刀。
+
+第二刀 b（T-0653，按 T-0633 评审的 B1–B5 和 P2 出站归属、撤销收窄）：
+
+- **`ServeImBridge`**（`ui_protocol_im_bridge.rs`）：一个 bot 账号（`ImChannelId`：平台加 bot 的数字 id）上，与 bot 的私聊驱动一个既有 Chat。turn 都经 `ExternalTurns` 启动，所以是 external、只写 ledger。
+- **binding**：binding 写死 channel、chat、sender 和目标 `BoundChat`（`BoundProfile` 加规范 SessionKey），id 都是平台的数字 id。构造 bridge 时拒绝以下配置：
+  - 允许名单为空，或 binding 的 sender 不在名单里；
+  - sender 是 Telegram 的共享账号（777000、GroupAnonymousBot、Channel_Bot）；
+  - binding 在别的 channel 上；
+  - 同一 chat 绑两次，或同一 session 绑给两个 chat。
+- **消息**：以下情况都在 chat 里回复拒绝，什么都不执行：
+  - chat 未知（包括已撤销的）、不是私聊；
+  - sender 不是 binding 的那个人，或不是一个人（bot、以 chat 名义发的消息）；
+  - 没有平台 message id（按钮回调没有，bridge 不替它编一个）；
+  - 没有平台发送时间，或按平台时间已超过 TTL（不用 bridge 收件时间）；
+  - 带附件、空文本、未知命令。
+  命令只有 `/status` 和 `/stop`。`/stop` 只停 bridge 自己的、由比它更早的消息起的 turn。平台 message id 在一个 chat 里随发送顺序增长，所以迟到的 `/stop` 停不到它之后才发的消息。每条 `/stop` 的决定（停哪个 turn，或什么都不停）都先写进 profile 数据目录的 `im_bridge_stops/` 再执行。bridge 的 TTL 最多 24 小时（Telegram 未确认的 update 保留 24 小时），超过就拒绝建 bridge。每个决定保留到它的平台时间加 24 小时，过了才清掉。这样无论哪个 bridge、TTL 多长、重启前后或 TTL 调大，都不会接受一条决定已被清掉的 `/stop`；平台与本机的时钟差也不影响。同一条 `/stop` 再来（包括重启后），bridge 看到已有决定就什么都不做；晚到的更早消息起的 turn 也不会被它停掉。
+- **删除的 Chat**：`ExternalTurns::start` 准入前重新确认 Chat 还在，删了就拒绝。准入之后、turn 建 runtime 之前才删的，由 `LedgerConnection` 的 `chats_only` 兜住：runtime 按当时的 chat 记录构建，不是 chat 就以 `runtime_unavailable` 结束，模型和工具都不跑，不会当普通 session 跑。
+- **幂等**：turn_id 由 channel、chat、sender 和平台 message id 哈希得出。重投的消息（重启前后都一样）对应已有的 turn，什么都不执行，也不回复。来源只留在 bridge，模型和 ledger 只看到文本。
+- **出站**：结果回复到原消息。binding 撤销后，结果不再发出。发送失败不重发；这时 turn 的记录保留，留给以后的 outbox 对账。发出或撤销后才 `acknowledge`。
+- serve 里还没有调用方。真实渠道（bus 带出平台时间、数字 id 和 sender 类别）、配置、附件、IM 审批、离线 outbox 和群聊都是后面的刀。
+
+第二刀 c（T-0654，配置与单 owner）：
+
+- serve 在拉起任何 gateway、接受任何请求之前装配 `serve.im`（§11），依次做三步，任何一步失败 serve 都不启动：
+  1. 按 bot id 拿锁（§7）；
+  2. 把每个 binding 解析成 `BoundChat`；
+  3. 把整项交给 `ServeImBridge::new` 检查。
+- 真实的 Telegram 传输还没接，是下一刀。这一刀装好的 bridge 收不到消息，serve 只是占住这个 bot，不让任何 gateway 用。
+
+第三刀（T-0663，Telegram 私聊传输）：
+
+- **Bot API**：`octos-bus` 的 `telegram_api` 只做 `getUpdates` 和 `sendMessage`，走渠道共用的 HTTP client，不依赖 `telegram` feature。不用 teloxide 的 polling，原因有两个：
+  - 它把 update 交出去就确认了；
+  - 它转成 `InboundMessage` 时丢了 chat 类型、sender 类别和平台时间。
+- **收**：每个 bot 一个循环。
+  - 用 `getUpdates` 拉还没确认的消息（只要 `message`），逐条交给 bridge。
+  - bridge 处理完（turn 已落盘，或已在 chat 里回复），才从下一个 offset 再拉；Telegram 正是靠这次请求得知前面的 update 已确认。
+  - 所以重启、断线、Telegram 重发同一个 update，都只会撞上已有的 turn，什么都不跑。
+  - offset 只在 Telegram 那边：它保留未确认的 update 24 小时，过期的由 bridge 的 TTL 拒绝。
+  - 只有处理完一批之后的那一次拉取带 offset，用来确认这一批；其余拉取（上一次为空或失败之后）都从 0 拉，也就是从 Telegram 最早的未确认 update 拉。原因：一周没有 update 之后，Telegram 会随机给下一个 update 编号，可能比旧 offset 小，带着旧 offset 拉会把它没交给 bridge 就确认掉（评审）。最坏情况是确认丢失的那一批再来一次，什么都不会重跑。
+  - 拉取失败按 1 秒起翻倍、最多 60 秒退避，然后继续拉。
+- **识别**：
+  - chat 类型是 `private` 的才算私聊；
+  - `sender_chat` 存在时，sender 是那个 chat（匿名管理员、频道）；
+  - `from.is_bot` 为真的是 bot，否则是人；
+  - `date` 是平台时间；
+  - 没有 `text` 的消息（图片、文件、贴纸、位置、服务消息）一律按附件拒绝。
+- **发**：
+  - 回复按 Telegram 的长度切块，能转 HTML 就发 HTML，第一块回复原消息（原消息已删也照发）；
+  - 没得到应答的发送可能已经送达，不重发，bridge 记为未确认；
+  - 只有因 HTML 解析失败被拒的那一块会改成纯文本再发一次，因为被拒说明它没送达。
+- **token**：只从 `token_env` 读。请求路径里带着 token，所以 `telegram_api` 的错误不带 URL，客户端的 Debug 也不打印 token。
+- **测试**：用本地假 Bot API server，不是真实渠道 e2e。真实 bot、token 和公网入口不在本刀。
+
+传输加固（T-0665，处理 #3365 评审的四条后续）：
+
+- **429**：
+  - Telegram 以发送太快拒绝某一块（429）时，按它给的 `retry_after` 等一次再发这一块。只等不超过 60 秒的；更长就不重发，记为未确认。后面的块照常发。
+  - 拉取遇到 429 时按 `retry_after` 等，最多 60 秒，不用自己的退避。
+  - 只有平台明确拒绝的才会重发，没有应答的发送仍不重发。
+  - 等 429 只用于 turn 结果，它们由各自的投递任务发出。bridge 处理消息时当场给的回复（拒绝、`/status`、`/stop` 的回答）走 `ImChannel::answer`：只发一次，被限流就丢掉并记日志。否则后面的消息（包括同一批里的 `/stop`）会被这次等待卡住最多 60 秒（评审）。
+- **监督**：
+  - 处理一条消息时 panic，会记一条 error（bot、update id、chat），退避后跳过这条，继续处理后面的。
+  - 这一切都在同一个轮询任务里，不另起任务，所以同一个 bot 不会被两处同时轮询，也不会锁还占着却停止轮询。
+- **畸形 update**：`telegram_api` 逐条解析。读不成 update 的那条只保留 id、不带消息，于是它被确认并跳过，不会让整批失败、offset 卡住。日志只记它的 id。
+- **群噪声**：既没绑定、又不是私聊的 chat，bridge 运行期间只回一次「未关联」，之后不再回复（`Handled::Ignored`）。私聊的拒绝照旧每条都回。
 
 ## 15. 待 Claude / shu 定（本文不擅自决定）
 
-1. **首渠道**：Telegram（实现最简）还是飞书/企业微信（国内用户主阵地，WorkBuddy 对标）——T-0093 已明确此项归 shu。
+1. **渠道顺序已定**。按网页计划 §5，Telegram 首发，飞书第二。飞书方案见 §16。
 2. binding 管理面：首版只读配置文件，还是要管理 UI/命令（后者牵动 UPCR 边界）。
 3. 审批 TTL 的具体数值与渠道消息编辑能力的取舍。
 4. Discord 无回溯 API 时的断线语义是否接受"丢弃+loud 说明"。
+
+## 16. 飞书私聊（N25）
+
+### 回调入口与消息归属
+
+首版使用飞书事件订阅的 HTTP 回调。已有 TLS 反向代理把单一路径转给该应用专用的本机监听端口。这样的部署可以沿用飞书的签名验证、解密与 REST 回复代码，平台在服务短暂离线时也能按事件重投。桌面设备如果只有出站连接，需要后续接入长连接传输。[飞书事件订阅与重试](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/event-subscriptions)
+
+本版使用企业自建应用的租户凭据。为机器人开通接收私聊和发送消息权限，并订阅 `im.message.receive_v1`。每个应用一个 `serve.im` 条目。配置指定 `app_id`、应用密钥、Encrypt Key 和 Verification Token 所在的环境变量、`webhook_port`、允许的用户及绑定。回调端口仅监听 IPv4 loopback，代理只需转发 `POST /webhook/event`。serve 与 gateway 以同一 App ID 领取进程锁。登记回调地址时，飞书可以发送无签名的加密 challenge。服务解密、核对 Verification Token 后回显 challenge，此步骤不会创建回合。处理事件时还要校验签名、新鲜度、Verification Token 和事件头中的 App ID。
+
+私聊使用 `im.message.receive_v1`。以 `chat_type=p2p`、`sender_type=user`、`chat_id` 和用户的应用内 `open_id` 匹配静态绑定；目标 profile 和 Chat 在启动时验证。文本交给同一外部回合服务；消息体中的引用或命令不能选择另一个 Chat。平台的字符串 App ID、chat ID、open ID 和 message ID 共同决定幂等键。`message.create_time` 是消息 TTL 和命令先后顺序的依据，同一毫秒无法判明先后时，停止命令只影响严格更早的回合。[飞书消息标识](https://open.feishu.cn/document/server-docs/im-v1/message/intro)
+
+### 重投、断线与审批卡片
+
+回应有效消息之前，bridge 已经完成接收判定并向外部回合服务提交，模型可继续异步运行。平台超时重投、连接中断或 Core 重启时，同一消息仍映射到同一持久化 turn ID。结果通过原消息的 reply 接口发回。飞书明确返回成功和新消息 ID 才记为送达。gateway 共用的回复接口也会报告 HTTP 错误。发送结果不明时由用户在原 Chat 核对。平台重试期外无法保证收到离线期间的消息。
+
+本次交付私聊文本。审批卡片的后续接法沿用 §8。每个按钮只携带单次随机值；服务器将它与应用、绑定的 open ID、chat ID、卡片消息 ID、待决审批和十分钟期限关联。收到 `card.action.trigger` 时用平台认证的操作者身份匹配，原子消费后提交同一审批服务，更新原卡的已处理或过期状态。卡片回调的短响应时限与模型运行、卡片更新分开处理。在该处理器可用前，审批由 Octos 现有界面处理。[飞书卡片回调](https://open.feishu.cn/document/server-docs/im-v1/message-card/delay-update-message-card)
+
+以下配置把一位飞书用户的私聊绑定到已存在的 Octos Chat。将示例标识替换为应用、用户和会话的实际值。把飞书订阅的回调 URL 转发到本机端口 19321 的 `/webhook/event`。
+
+```yaml
+serve:
+  im:
+    - type: feishu
+      app_id: cli_example
+      app_secret_env: FEISHU_APP_SECRET
+      encrypt_key_env: FEISHU_ENCRYPT_KEY
+      verification_token_env: FEISHU_VERIFICATION_TOKEN
+      webhook_port: 19321
+      allowed_senders: [ou_example]
+      bindings:
+        - chat: oc_example
+          sender: ou_example
+          profile: coding
+          session: "coding:api:existing-chat-id"
+```
+
+## 17. 私聊通知订阅
+
+用 `octos serve --web-url https://web.example/` 配置接收者打开通知的网页。Telegram 或飞书的现有 `serve.im` 私聊绑定可增加 `notification_owner`。取值 `"local_admin"` 指没有关联用户的本地管理员档案，`{ "user": "alice" }` 指拥有该档案的指定用户。用户在网页上按会话或定时任务选择通知去向，初始订阅关闭。通知只包含固定事件摘要和需要登录的链接。审批到期后须重新查看会话里的当前审批。
+
+企微机器人也可作为出站去向。例如，先创建本地档案及机器人要绑定的 Octos Chat，再为这个绑定设置以下配置。机器人 ID 使用 ASCII 字母和数字，服务器从指定环境变量读取密钥。
+
+```json
+{
+  "serve": {
+    "im": [{
+      "type": "wecom",
+      "bot_id": "ExampleBot01",
+      "secret_env": "WECOM_BOT_SECRET",
+      "allowed_senders": ["example-user"],
+      "ttl_secs": 600,
+      "bindings": [{
+        "chat": "example-user",
+        "sender": "example-user",
+        "profile": "alice",
+        "session": "alice:api:example-chat",
+        "notification_owner": {"user": "alice"}
+      }]
+    }]
+  }
+}
+```
+
+企微和飞书在本次服务启动后收到绑定用户的首条私聊时确认会话类型。企微使用机器人 WebSocket 主动投递，只有同一请求收到服务端成功回执才显示已送达。丢失回执会显示结果未确认，服务重启后也不会重发该次通知。

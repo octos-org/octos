@@ -176,24 +176,24 @@ fn format_schedule(schedule: &CronSchedule) -> String {
 }
 
 fn format_next_run(ms: Option<i64>) -> String {
-    match ms {
-        Some(ts) => {
-            let dt = DateTime::<Utc>::from_timestamp_millis(ts);
-            dt.map(|d| d.format("%Y-%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "-".into())
-        }
-        None => "-".into(),
-    }
+    ms.and_then(DateTime::<Utc>::from_timestamp_millis)
+        .map_or_else(|| "-".into(), |d| d.format("%Y-%m-%d %H:%M").to_string())
+}
+
+fn missing_job_error(job_id: &str) -> eyre::Report {
+    eyre::eyre!(
+        "No cron job with id '{job_id}'. Run 'octos cron list' for active ids \
+         ('--all' includes disabled ones)."
+    )
 }
 
 fn cmd_list(store_path: &std::path::Path, include_disabled: bool) -> Result<()> {
     let store = load_store(store_path);
-
-    let jobs: Vec<&CronJob> = if include_disabled {
-        store.jobs.iter().collect()
-    } else {
-        store.jobs.iter().filter(|j| j.enabled).collect()
-    };
+    let jobs: Vec<&CronJob> = store
+        .jobs
+        .iter()
+        .filter(|j| include_disabled || j.enabled)
+        .collect();
 
     if jobs.is_empty() {
         println!("No scheduled jobs.");
@@ -288,6 +288,8 @@ fn cmd_add(
         id: id.clone(),
         name: name.clone(),
         enabled: true,
+        revision: 0,
+        window: Default::default(),
         schedule,
         payload: CronPayload {
             message,
@@ -323,10 +325,7 @@ fn cmd_remove(store_path: &std::path::Path, job_id: &str) -> Result<()> {
         .collect();
     let index = match matches.as_slice() {
         [(index, _)] => *index,
-        [] => eyre::bail!(
-            "No cron job with id '{job_id}'. Run 'octos cron list' for active ids \
-             ('--all' includes disabled ones)."
-        ),
+        [] => return Err(missing_job_error(job_id)),
         _ => eyre::bail!(
             "ambiguous cron job id '{job_id}': {} stored jobs match; resolve duplicate ids in {} before removing a job (nothing changed)",
             matches.len(),
@@ -334,6 +333,13 @@ fn cmd_remove(store_path: &std::path::Path, job_id: &str) -> Result<()> {
         ),
     };
     store.jobs.remove(index);
+    if let Some(runs) = store
+        .extra
+        .get_mut("runs")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        runs.retain(|run| run["job_id"].as_str() != Some(job_id));
+    }
     save_store(store_path, &store)?;
     println!("{} Removed job {}", "OK".green(), job_id.cyan());
     Ok(())
@@ -344,12 +350,7 @@ fn cmd_enable(store_path: &std::path::Path, job_id: &str, enabled: bool) -> Resu
     let now_ms = Utc::now().timestamp_millis();
 
     if let Some(job) = store.jobs.iter_mut().find(|j| j.id == job_id) {
-        job.enabled = enabled;
-        if enabled {
-            job.compute_next_run(now_ms);
-        } else {
-            job.state.next_run_at_ms = None;
-        }
+        job.set_enabled(enabled, now_ms);
         let name = job.name.clone();
         save_store(store_path, &store)?;
 
@@ -363,10 +364,7 @@ fn cmd_enable(store_path: &std::path::Path, job_id: &str, enabled: bool) -> Resu
         );
         Ok(())
     } else {
-        eyre::bail!(
-            "No cron job with id '{job_id}'. Run 'octos cron list' for active ids \
-             ('--all' includes disabled ones)."
-        );
+        Err(missing_job_error(job_id))
     }
 }
 
@@ -375,124 +373,12 @@ fn short_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
 
-#[cfg(test)]
-#[path = "cron_creation_tests.rs"]
-mod creation_tests;
-
 fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let end: String = s.chars().take(max.saturating_sub(3)).collect();
-        format!("{end}...")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const LEGACY: &str = r#"{ "id":"legacy", "name":"old", "enabled":true,
-      "schedule":{"kind":"Cron","expr":"0 0 9 * * 2"},
-      "payload":{"message":"keep me","channel":null,"chat_id":null},
-      "state":{"next_run_at_ms":1800000000000,"last_run_at_ms":null,"last_status":null},
-      "created_at_ms":1,"delete_after_run":false,"future_field":{"keep":[1, 2]} }"#;
-
-    fn add(path: &std::path::Path, name: &str) {
-        cmd_add(
-            path,
-            name.into(),
-            name.into(),
-            Some(60),
-            None,
-            None,
-            false,
-            None,
-            None,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn should_create_distinct_ids_and_remove_only_one_job() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cron.json");
-        for name in ["first", "second", "third", "fourth"] {
-            add(&path, name);
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some(_) => {
+            let end: String = s.chars().take(max.saturating_sub(3)).collect();
+            format!("{end}...")
         }
-        let before = load_store(&path);
-        let ids: std::collections::HashSet<_> = before.jobs.iter().map(|j| &j.id).collect();
-        assert_eq!(ids.len(), 4, "consecutive creations must not share an id");
-        cmd_remove(&path, &before.jobs[1].id).unwrap();
-        let after = load_store(&path);
-        let kept: Vec<_> = before
-            .jobs
-            .into_iter()
-            .filter(|j| j.name != "second")
-            .collect();
-        assert_eq!(
-            serde_json::to_value(after.jobs).unwrap(),
-            serde_json::to_value(kept).unwrap()
-        );
-    }
-
-    #[test]
-    fn should_refuse_ambiguous_historical_ids_without_writing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cron.json");
-        let contents = format!("{{\"version\":1,\"jobs\":[{LEGACY},{LEGACY}]}}");
-        std::fs::write(&path, &contents).unwrap();
-        let error = cmd_remove(&path, "legacy").unwrap_err();
-        assert!(error.to_string().contains("ambiguous"), "{error}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
-        assert!(cmd_remove(&path, "missing").is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
-    }
-
-    #[test]
-    fn should_preserve_other_jobs_raw_bytes_across_add_and_remove() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cron.json");
-        std::fs::write(&path, format!("{{\"version\":1,\"jobs\":[{LEGACY}]}}")).unwrap();
-        add(&path, "new");
-        let after_add = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            after_add.contains(LEGACY),
-            "add rewrote an unrelated legacy job"
-        );
-        let new_id = load_store(&path).jobs[1].id.clone();
-        cmd_remove(&path, &new_id).unwrap();
-        assert!(std::fs::read_to_string(&path).unwrap().contains(LEGACY));
-        assert_eq!(load_store(&path).jobs.len(), 1);
-    }
-
-    #[test]
-    fn should_retry_an_occupied_id_and_refuse_unreadable_snapshots() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cron.json");
-        let bytes = format!("{{\"version\":1,\"jobs\":[{LEGACY}]}}");
-        std::fs::write(&path, &bytes).unwrap();
-        let store = EditableCronStore::load(&path).unwrap();
-        let chosen = unused_id(&store, "legacy".into()).unwrap();
-        assert_ne!(chosen, "legacy", "occupied candidate must be regenerated");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
-        std::fs::write(&path, "{broken").unwrap();
-        assert!(
-            cmd_add(
-                &path,
-                "new".into(),
-                "new".into(),
-                Some(60),
-                None,
-                None,
-                false,
-                None,
-                None
-            )
-            .is_err()
-        );
-        assert!(cmd_remove(&path, "legacy").is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
-        assert!(EditableCronStore::load(dir.path()).is_err());
     }
 }

@@ -63,11 +63,12 @@ use octos_llm::ChatResponse;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use super::progress_budget::{MutationEvidence, mutation_response_eligible};
 use super::{Agent, MAX_TOOL_TIMEOUT_SECS};
 use crate::harness_errors::HarnessError;
 use crate::harness_events::{lookup_event_sink_context, write_event_to_sink};
 use crate::hooks::{HookEvent, HookPayload, HookResult};
-use crate::progress::ProgressEvent;
+use crate::progress::{ProgressEvent, ProgressReporter};
 use crate::task_supervisor::{TaskRuntimeState, TaskTerminalGuard};
 use crate::tools::spawn::{BackgroundResultKind, BackgroundResultPayload};
 use crate::tools::{
@@ -103,6 +104,19 @@ type ToolCallResult = (
     bool,
 );
 
+/// Inputs for the serial phase. Grouping the scheduler knobs keeps the
+/// function below clippy's argument-count threshold as progress evidence adds
+/// one more independent switch.
+struct SerialDispatch<'a> {
+    calls: &'a [&'a octos_core::ToolCall],
+    start_cancelled: bool,
+    explicit_send_file_requested: bool,
+    collect_mutations: bool,
+    turn_attachment_ctx: &'a crate::tools::TurnAttachmentContext,
+    tool_timeout: Option<Duration>,
+    tool_timeout_secs: Option<u64>,
+}
+
 fn should_auto_send_tool_files(
     suppress_auto_send_files: bool,
     explicit_send_file_requested: bool,
@@ -129,7 +143,7 @@ fn should_auto_send_tool_files(
 /// - `run_pipeline` (spawn_only pipeline tool registered via manifest)
 /// - `browser` (`tools/browser.rs`)
 /// - `delegate_task` (`tools/delegate.rs`)
-/// - `search` (`tools/deep_search.rs`), `deep_crawl` (`tools/site_crawl.rs`)
+/// - `search` (`tools/deep_search.rs`), `deep_crawl` (`crates/app-skills/deep-crawl/src/main.rs`)
 /// - `synthesize_research` (`tools/synthesize_research.rs`)
 /// - `check` (`tools/check.rs`): a cold `cargo check` legitimately compiles
 ///   the dependency graph; the tool enforces its own 120s child timeout,
@@ -377,13 +391,7 @@ what's missing.";
 pub(super) fn compose_system_prompt(agent: &Agent) -> String {
     let mut content = agent.system_prompt_snapshot();
     content.push_str(TOOL_USE_DISCIPLINE);
-    if let Some(summary) = agent.realtime_sensor_summary() {
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push('\n');
-        content.push_str(&summary);
-    }
+    content.push_str(super::progress_check::APPROACH);
     content
 }
 
@@ -426,6 +434,35 @@ impl Agent {
             .any(|approver| approver == sender_user_id)
         {
             return Err("approver is not authorized".to_string());
+        }
+
+        // Re-check live human_approval_rules so policy changes (e.g., revoking an
+        // approver or upgrading a tool rule to Deny) take effect immediately.
+        if let Some(ref rules) = self.config.human_approval_rules {
+            if let Some(rule) = rules.matching_rule(&pending.request.tool_name) {
+                match rule.action {
+                    crate::approval::ApprovalRuleAction::Deny => {
+                        return Err(format!(
+                            "tool '{}' is denied by current approval policy",
+                            pending.request.tool_name
+                        ));
+                    }
+                    crate::approval::ApprovalRuleAction::AllowOnce => {
+                        if !rule.authorized_approvers.is_empty()
+                            && !rule
+                                .authorized_approvers
+                                .iter()
+                                .any(|approver| approver == sender_user_id)
+                        {
+                            return Err(
+                                "approver is no longer authorized by current approval policy"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    crate::approval::ApprovalRuleAction::DefaultAllow => {}
+                }
+            }
         }
 
         if let Some(ref hooks) = self.hooks {
@@ -493,15 +530,6 @@ impl Agent {
         // batch state, and an approved call resumes outside a turn batch.
         let ctx = ToolContext {
             tool_id: pending.tool_id.clone(),
-            continuation_owner: Some(
-                crate::tools::CONTINUATION_OWNER
-                    .try_with(Clone::clone)
-                    .unwrap_or_else(|_| {
-                        self.parent_session_key
-                            .as_ref()
-                            .map_or_else(|| self.id.to_string(), |s| format!("session:{s}"))
-                    }),
-            ),
             reporter: self.reporter(),
             harness_event_sink: self.harness_event_sink.clone(),
             agent_definitions: self.agent_definitions.clone(),
@@ -515,7 +543,6 @@ impl Agent {
             subagent_summary_generator: self.subagent_summary_generator.clone(),
             llm_provider: self.llm.clone(),
             task_supervisor: Some(self.tools.supervisor()),
-            cost_accountant: self.cost_accountant.clone(),
             parent_session_key: self.parent_session_key.clone(),
             spawn_depth: self.spawn_depth,
             session_scope: self.session_scope.clone(),
@@ -538,6 +565,7 @@ impl Agent {
             // T-0241: an approved call can still be cancelled by a turn
             // interrupt (e.g. a long shell command approved interactively).
             turn_cancel: Some(self.turn_cancel.clone()),
+            effective_permissions: self.tools.effective_permissions.clone(),
             sandbox: Some(self.tools.sandbox()),
             ..ToolContext::zero()
         };
@@ -626,6 +654,7 @@ impl Agent {
         &self,
         tool_call: &octos_core::ToolCall,
         explicit_send_file_requested: bool,
+        collect_mutation: bool,
         turn_attachment_ctx: &crate::tools::TurnAttachmentContext,
     ) -> JoinHandle<ToolCallResult> {
         // Only invalid/unavailable wrappers reach this point: valid dispatch
@@ -706,9 +735,7 @@ impl Agent {
         // M8 parity (W1.A4): clone the agent's cost accountant and
         // parent session key so they propagate to every sub-agent built
         // off this turn's TOOL_CTX (pipeline workers, spawn children).
-        let cost_accountant = self.cost_accountant.clone();
         let parent_session_key = self.parent_session_key.clone();
-        let continuation_owner = crate::tools::CONTINUATION_OWNER.try_with(Clone::clone).ok();
         // Guard C (issue #607): inherit the agent's spawn nesting depth
         // so the foreground and spawn_only `ToolContext` builders below
         // both stamp it onto every tool call. The spawn tool reads
@@ -811,38 +838,12 @@ impl Agent {
                                 "[HOOK DENIED] Tool '{tc_name}' was blocked: {reason}. Do not retry."
                             )
                         };
-                        // Clear the activity chip: this early-return skips the
-                        // normal completion paths, so emit the matching
-                        // ToolCompleted the ToolStarted (above) requires. Without
-                        // it the TUI shows a phantom "Using <tool>" chip forever.
-                        reporter.report(ProgressEvent::ToolCompleted {
-                            name: tc_name.clone(),
-                            tool_id: tc_id.clone(),
-                            success: false,
-                            output_preview: octos_core::truncated_utf8(&deny_msg, 200, "..."),
-                            duration: tool_start.elapsed(),
-                        });
-                        return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: deny_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                            false, // hook denial is a failure — cascade in serial mode
-                            None,
-                            // hook denial is an intentional stop — cascade to peers
-                            true,
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            deny_msg,
+                            tool_start,
                         );
                     }
                     HookResult::Modified(new_args) => {
@@ -881,38 +882,12 @@ impl Agent {
                         let deny_msg = format!(
                             "[POLICY DENIED] Tool '{tc_name}' is blocked by provider policy ({reason}). Do not retry."
                         );
-                        // Clear the activity chip: this early-return skips the
-                        // normal completion paths, so emit the matching
-                        // ToolCompleted the ToolStarted (above) requires. Without
-                        // it the TUI shows a phantom "Using <tool>" chip forever.
-                        reporter.report(ProgressEvent::ToolCompleted {
-                            name: tc_name.clone(),
-                            tool_id: tc_id.clone(),
-                            success: false,
-                            output_preview: octos_core::truncated_utf8(&deny_msg, 200, "..."),
-                            duration: tool_start.elapsed(),
-                        });
-                        return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: deny_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                            false, // policy denial is a failure — cascade in serial mode
-                            None,
-                            // policy denial is an intentional stop — cascade to peers
-                            true,
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            deny_msg,
+                            tool_start,
                         );
                     }
                 }
@@ -937,40 +912,12 @@ impl Agent {
                             "[VALIDATION FAILED] Tool '{tc_name}' rejected input: {msg}\n\n\
                              Fix the input and retry."
                         );
-                        // Clear the activity chip: this early-return skips the
-                        // normal completion paths, so emit the matching
-                        // ToolCompleted the ToolStarted (above) requires. Without
-                        // it the TUI shows a phantom "Using <tool>" chip forever
-                        // (reproduced live on mini5: a bad run_pipeline name left
-                        // an "Orchestrating… (1 active)" chip stuck 15+ min).
-                        reporter.report(ProgressEvent::ToolCompleted {
-                            name: tc_name.clone(),
-                            tool_id: tc_id.clone(),
-                            success: false,
-                            output_preview: octos_core::truncated_utf8(&err_msg, 200, "..."),
-                            duration: tool_start.elapsed(),
-                        });
-                        return (
-                            Message {
-                                role: MessageRole::Tool,
-                                content: err_msg,
-                                media: vec![],
-                                tool_calls: None,
-                                tool_call_id: Some(tc_id),
-                                reasoning_content: None,
-                                client_message_id: None,
-                                thread_id: None,
-                                timestamp: chrono::Utc::now(),
-                                source: None,
-                                participant: None,
-                            },
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                            false,
-                            None,
-                            // pre-execution denial is an intentional stop — cascade
-                            true,
+                        return refused_result(
+                            reporter.as_ref(),
+                            &tc_name,
+                            tc_id,
+                            err_msg,
+                            tool_start,
                         );
                     }
                 }
@@ -1039,35 +986,12 @@ impl Agent {
                          running tasks to finish (or cancel them) before starting more. \
                          Do not retry immediately."
                     );
-                    reporter.report(ProgressEvent::ToolCompleted {
-                        name: tc_name.clone(),
-                        tool_id: tc_id.clone(),
-                        success: false,
-                        output_preview: octos_core::truncated_utf8(&cap_msg, 200, "..."),
-                        duration: tool_start.elapsed(),
-                    });
-                    return (
-                        Message {
-                            role: MessageRole::Tool,
-                            content: cap_msg,
-                            media: vec![],
-                            tool_calls: None,
-                            tool_call_id: Some(tc_id),
-                            reasoning_content: None,
-                            client_message_id: None,
-                            thread_id: None,
-                            timestamp: chrono::Utc::now(),
-                            source: None,
-                            participant: None,
-                        },
-                        Vec::new(),
-                        Vec::new(),
-                        None,
-                        false,
-                        None,
-                        // fanout-cap denial is an intentional stop — cascade
-                        true,
-                    );
+                    return refused_result(reporter.as_ref(), &tc_name, tc_id, cap_msg, tool_start);
+                }
+                // The worker may start after the foreground turn has already
+                // finished. Invalidate before handing the job to a detached task.
+                if let Some(sink) = reporter.turn_write_sink() {
+                    sink.invalidate();
                 }
                 tools.mark_spawn_only_invoked();
                 let bg_supervisor = tools.supervisor();
@@ -1100,9 +1024,7 @@ impl Agent {
                 let bg_subagent_output_router = subagent_output_router.clone();
                 let bg_subagent_summary_generator = subagent_summary_generator.clone();
                 let bg_task_supervisor = Some(bg_supervisor.clone());
-                let bg_cost_accountant = cost_accountant.clone();
                 let bg_parent_session_key = parent_session_key.clone();
-                let bg_continuation_owner = continuation_owner.clone();
                 // Guard C (issue #607): clone the agent's spawn nesting
                 // depth into the spawn_only TOOL_CTX builder.
                 let bg_spawn_depth = spawn_depth;
@@ -1172,13 +1094,34 @@ impl Agent {
                             .spawn_watcher(bg_session_id_for_watcher.as_str(), task_id.as_str());
                     }
                     let bg_started_at = std::time::SystemTime::now();
+                    // Every terminal background-result path (C1 step 3) sends a
+                    // notification for this task that differs only in content,
+                    // media, envelope media and terminal status.
+                    let bg_payload =
+                        |content: String,
+                         media: Vec<String>,
+                         envelope_media: Vec<String>,
+                         status: crate::task_supervisor::TaskStatus| {
+                            BackgroundResultPayload {
+                                task_label: bg_name.clone(),
+                                content,
+                                kind: BackgroundResultKind::Notification,
+                                media,
+                                envelope_media,
+                                originating_thread_id: bg_originating_thread_id.clone(),
+                                task_id: Some(task_id.clone()),
+                                originating_client_message_id: bg_originating_client_message_id
+                                    .clone(),
+                                tool_call_id: Some(bg_tc_id.clone()),
+                                terminal_status: Some(status),
+                            }
+                        };
 
                     // Helper to create TOOL_CTX for plugin stderr progress streaming.
                     // Base it on the zero-value context so M8.x placeholder fields
                     // carry their default-populated values.
                     let make_ctx = || ToolContext {
                         tool_id: bg_tc_id.clone(),
-                        continuation_owner: bg_continuation_owner.clone(),
                         reporter: bg_reporter.clone(),
                         harness_event_sink: harness_event_sink.clone(),
                         attachment_paths: bg_attachment_ctx.attachment_paths.clone(),
@@ -1200,7 +1143,6 @@ impl Agent {
                         subagent_output_router: bg_subagent_output_router.clone(),
                         subagent_summary_generator: bg_subagent_summary_generator.clone(),
                         task_supervisor: bg_task_supervisor.clone(),
-                        cost_accountant: bg_cost_accountant.clone(),
                         parent_session_key: bg_parent_session_key.clone(),
                         // Guard C (issue #607): inherit the parent
                         // agent's spawn nesting depth so spawn-only
@@ -1218,6 +1160,7 @@ impl Agent {
                         // formatting opt-in as the foreground path — without
                         // this the flag silently defaulted to false here.
                         format_after_edit: bg_format_after_edit,
+                        effective_permissions: bg_tools.effective_permissions.clone(),
                         sandbox: Some(bg_session_sandbox.clone()),
                         ..ToolContext::zero()
                     };
@@ -1483,24 +1426,14 @@ impl Agent {
                                     // being recorded as Failed.
                                     let delivery = if let Some(ref sender) = bg_sender {
                                         Some(
-                                            sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: bubble_content,
-                                                kind: BackgroundResultKind::Notification,
-                                                media: output_files.clone(),
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            sender(bg_payload(
                                                 // C1 step 3: contract-Satisfied success path
                                                 // (mark_completed below).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Completed,
-                                                ),
-                                            })
+                                                bubble_content,
+                                                output_files.clone(),
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Completed,
+                                            ))
                                             .await,
                                         )
                                     } else {
@@ -1552,26 +1485,14 @@ impl Agent {
                                                     )
                                                 {
                                                     let _ =
-                                                        sender(BackgroundResultPayload {
-                                                            task_label: bg_name.clone(),
-                                                            content: produced_msg,
-                                                            kind:
-                                                                BackgroundResultKind::Notification,
-                                                            media: vec![],
-                                                            envelope_media: vec![],
-                                                            originating_thread_id:
-                                                                bg_originating_thread_id.clone(),
-                                                            task_id: Some(task_id.clone()),
-                                                            originating_client_message_id:
-                                                                bg_originating_client_message_id
-                                                                    .clone(),
-                                                            tool_call_id: Some(bg_tc_id.clone()),
+                                                        sender(bg_payload(
                                                             // C1 step 3: produced-files
                                                             // follow-up after mark_completed.
-                                                            terminal_status: Some(
-                                                                crate::task_supervisor::TaskStatus::Completed,
-                                                            ),
-                                                        })
+                                                            produced_msg,
+                                                            vec![],
+                                                            vec![],
+                                                            crate::task_supervisor::TaskStatus::Completed,
+                                                        ))
                                                         .await;
                                                 }
                                             }
@@ -1604,23 +1525,14 @@ impl Agent {
                                                 format!("✗ {bg_name} failed: {error}")
                                             }
                                         };
-                                        let _ = sender(BackgroundResultPayload {
-                                            task_label: bg_name.clone(),
-                                            content,
-                                            kind: BackgroundResultKind::Notification,
-                                            media: vec![],
-                                            envelope_media: vec![],
-                                            originating_thread_id: bg_originating_thread_id.clone(),
-                                            task_id: Some(task_id.clone()),
-                                            originating_client_message_id:
-                                                bg_originating_client_message_id.clone(),
-                                            tool_call_id: Some(bg_tc_id.clone()),
+                                        let _ = sender(bg_payload(
                                             // C1 step 3: contract-rejected failure
                                             // (mark_failed above).
-                                            terminal_status: Some(
-                                                crate::task_supervisor::TaskStatus::Failed,
-                                            ),
-                                        })
+                                            content,
+                                            vec![],
+                                            vec![],
+                                            crate::task_supervisor::TaskStatus::Failed,
+                                        ))
                                         .await;
                                     }
                                 }
@@ -1633,24 +1545,14 @@ impl Agent {
                                         });
                                         bg_supervisor.mark_failed(&task_id, err_msg.clone());
                                         if let Some(ref sender) = bg_sender {
-                                            let _ = sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: format!("✗ {bg_name} failed: {err_msg}"),
-                                                kind: BackgroundResultKind::Notification,
-                                                media: vec![],
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            let _ = sender(bg_payload(
                                                 // C1 step 3: required-but-unconfigured
                                                 // contract failure (mark_failed above).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Failed,
-                                                ),
-                                            })
+                                                format!("✗ {bg_name} failed: {err_msg}"),
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
                                             .await;
                                         }
                                         // M8.7 (item 4): early-return path
@@ -1696,24 +1598,14 @@ impl Agent {
                                             );
                                             bg_supervisor.mark_completed(&task_id, Vec::new());
                                             if let Some(ref sender) = bg_sender {
-                                                let _ = sender(BackgroundResultPayload {
-                                                    task_label: bg_name.clone(),
-                                                    content: r.output.clone(),
-                                                    kind: BackgroundResultKind::Notification,
-                                                    media: vec![],
-                                                    envelope_media: vec![],
-                                                    originating_thread_id: bg_originating_thread_id
-                                                        .clone(),
-                                                    task_id: Some(task_id.clone()),
-                                                    originating_client_message_id:
-                                                        bg_originating_client_message_id.clone(),
-                                                    tool_call_id: Some(bg_tc_id.clone()),
+                                                let _ = sender(bg_payload(
                                                     // C1 step 3: text-only success
                                                     // (mark_completed above).
-                                                    terminal_status: Some(
-                                                        crate::task_supervisor::TaskStatus::Completed,
-                                                    ),
-                                                })
+                                                    r.output.clone(),
+                                                    vec![],
+                                                    vec![],
+                                                    crate::task_supervisor::TaskStatus::Completed,
+                                                ))
                                                 .await;
                                             }
                                             if let Some(ref router) = bg_output_router {
@@ -1735,26 +1627,16 @@ impl Agent {
                                         );
                                         bg_supervisor.mark_failed(&task_id, err_msg);
                                         if let Some(ref sender) = bg_sender {
-                                            let _ = sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: format!(
-                                                    "✗ {bg_name} failed: no output files produced"
-                                                ),
-                                                kind: BackgroundResultKind::Notification,
-                                                media: vec![],
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            let _ = sender(bg_payload(
                                                 // C1 step 3: no-files-no-text failure
                                                 // (mark_failed above).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Failed,
+                                                format!(
+                                                    "✗ {bg_name} failed: no output files produced"
                                                 ),
-                                            })
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
                                             .await;
                                         }
                                         // M8.7 (item 4): early-return path
@@ -1879,24 +1761,14 @@ impl Agent {
                                         );
                                         bg_supervisor.mark_failed(&task_id, err_msg.clone());
                                         if let Some(ref sender) = bg_sender {
-                                            let _ = sender(BackgroundResultPayload {
-                                                task_label: bg_name.clone(),
-                                                content: format!("✗ {bg_name} failed: {err_msg}"),
-                                                kind: BackgroundResultKind::Notification,
-                                                media: vec![],
-                                                envelope_media: vec![],
-                                                originating_thread_id: bg_originating_thread_id
-                                                    .clone(),
-                                                task_id: Some(task_id.clone()),
-                                                originating_client_message_id:
-                                                    bg_originating_client_message_id.clone(),
-                                                tool_call_id: Some(bg_tc_id.clone()),
+                                            let _ = sender(bg_payload(
                                                 // C1 step 3: file-delivery failure
                                                 // (mark_failed above).
-                                                terminal_status: Some(
-                                                    crate::task_supervisor::TaskStatus::Failed,
-                                                ),
-                                            })
+                                                format!("✗ {bg_name} failed: {err_msg}"),
+                                                vec![],
+                                                vec![],
+                                                crate::task_supervisor::TaskStatus::Failed,
+                                            ))
                                             .await;
                                         }
                                     } else {
@@ -1971,24 +1843,14 @@ impl Agent {
                                                 } else {
                                                     r.output.clone()
                                                 };
-                                                let _ = sender(BackgroundResultPayload {
-                                                    task_label: bg_name.clone(),
-                                                    content: bubble_content,
-                                                    kind: BackgroundResultKind::Notification,
-                                                    media: vec![],
-                                                    envelope_media: sent_files.clone(),
-                                                    originating_thread_id: bg_originating_thread_id
-                                                        .clone(),
-                                                    task_id: Some(task_id.clone()),
-                                                    originating_client_message_id:
-                                                        bg_originating_client_message_id.clone(),
-                                                    tool_call_id: Some(bg_tc_id.clone()),
+                                                let _ = sender(bg_payload(
                                                     // C1 step 3: file-delivery success
                                                     // (mark_completed above).
-                                                    terminal_status: Some(
-                                                        crate::task_supervisor::TaskStatus::Completed,
-                                                    ),
-                                                })
+                                                    bubble_content,
+                                                    vec![],
+                                                    sent_files.clone(),
+                                                    crate::task_supervisor::TaskStatus::Completed,
+                                                ))
                                                 .await;
 
                                                 // Issue #896: append an
@@ -2048,26 +1910,14 @@ impl Agent {
                                                             bg_tools.workspace_root(),
                                                         )
                                                     {
-                                                        let _ = sender(BackgroundResultPayload {
-                                                            task_label: bg_name.clone(),
-                                                            content: produced_msg,
-                                                            kind:
-                                                                BackgroundResultKind::Notification,
-                                                            media: vec![],
-                                                            envelope_media: vec![],
-                                                            originating_thread_id:
-                                                                bg_originating_thread_id.clone(),
-                                                            task_id: Some(task_id.clone()),
-                                                            originating_client_message_id:
-                                                                bg_originating_client_message_id
-                                                                    .clone(),
-                                                            tool_call_id: Some(bg_tc_id.clone()),
+                                                        let _ = sender(bg_payload(
                                                             // C1 step 3: produced-files
                                                             // follow-up after mark_completed.
-                                                            terminal_status: Some(
-                                                                crate::task_supervisor::TaskStatus::Completed,
-                                                            ),
-                                                        })
+                                                            produced_msg,
+                                                            vec![],
+                                                            vec![],
+                                                            crate::task_supervisor::TaskStatus::Completed,
+                                                        ))
                                                         .await;
                                                     }
                                                 }
@@ -2086,23 +1936,14 @@ impl Agent {
                             bg_supervisor.mark_failed(&task_id, r.output.clone());
                             // Notify session of failure
                             if let Some(ref sender) = bg_sender {
-                                let _ = sender(BackgroundResultPayload {
-                                    task_label: bg_name.clone(),
-                                    content: format!("✗ {} failed: {}", bg_name, r.output),
-                                    kind: BackgroundResultKind::Notification,
-                                    media: vec![],
-                                    envelope_media: vec![],
-                                    originating_thread_id: bg_originating_thread_id.clone(),
-                                    task_id: Some(task_id.clone()),
-                                    originating_client_message_id: bg_originating_client_message_id
-                                        .clone(),
-                                    tool_call_id: Some(bg_tc_id.clone()),
+                                let _ = sender(bg_payload(
                                     // C1 step 3: tool returned non-success
                                     // (mark_failed above).
-                                    terminal_status: Some(
-                                        crate::task_supervisor::TaskStatus::Failed,
-                                    ),
-                                })
+                                    format!("✗ {} failed: {}", bg_name, r.output),
+                                    vec![],
+                                    vec![],
+                                    crate::task_supervisor::TaskStatus::Failed,
+                                ))
                                 .await;
                             }
                         }
@@ -2114,23 +1955,14 @@ impl Agent {
                             );
                             bg_supervisor.mark_failed(&task_id, e.to_string());
                             if let Some(ref sender) = bg_sender {
-                                let _ = sender(BackgroundResultPayload {
-                                    task_label: bg_name.clone(),
-                                    content: format!("✗ {bg_name} error: {e}"),
-                                    kind: BackgroundResultKind::Notification,
-                                    media: vec![],
-                                    envelope_media: vec![],
-                                    originating_thread_id: bg_originating_thread_id.clone(),
-                                    task_id: Some(task_id.clone()),
-                                    originating_client_message_id: bg_originating_client_message_id
-                                        .clone(),
-                                    tool_call_id: Some(bg_tc_id.clone()),
+                                let _ = sender(bg_payload(
                                     // C1 step 3: tool execution errored
                                     // (mark_failed above).
-                                    terminal_status: Some(
-                                        crate::task_supervisor::TaskStatus::Failed,
-                                    ),
-                                })
+                                    format!("✗ {bg_name} error: {e}"),
+                                    vec![],
+                                    vec![],
+                                    crate::task_supervisor::TaskStatus::Failed,
+                                ))
                                 .await;
                             }
                         }
@@ -2179,19 +2011,7 @@ impl Agent {
                     tools.spawn_only_message(&tc_name)
                 };
                 return (
-                    Message {
-                        role: MessageRole::Tool,
-                        content: handle_payload,
-                        media: vec![],
-                        tool_calls: None,
-                        tool_call_id: Some(tc_id),
-                        reasoning_content: None,
-                        client_message_id: None,
-                        thread_id: None,
-                        timestamp: chrono::Utc::now(),
-                        source: None,
-                        participant: None,
-                    },
+                    super::tool_message(tc_id, handle_payload),
                     Vec::new(),
                     Vec::new(),
                     None,
@@ -2204,7 +2024,6 @@ impl Agent {
 
             let ctx = ToolContext {
                 tool_id: tc_id.clone(),
-                continuation_owner: continuation_owner.clone(),
                 reporter: reporter.clone(),
                 harness_event_sink: harness_event_sink.clone(),
                 attachment_paths: attachment_ctx.attachment_paths.clone(),
@@ -2228,7 +2047,6 @@ impl Agent {
                 subagent_output_router: subagent_output_router.clone(),
                 subagent_summary_generator: subagent_summary_generator.clone(),
                 task_supervisor: Some(tools.supervisor()),
-                cost_accountant: cost_accountant.clone(),
                 parent_session_key: parent_session_key.clone(),
                 // Guard C (issue #607): stamp the agent's spawn
                 // nesting depth onto every foreground tool's
@@ -2273,6 +2091,7 @@ impl Agent {
                 // T-0241: cancellable tools (shell kills its process group;
                 // sync spawn children cascade) watch this token.
                 turn_cancel: Some(turn_cancel.clone()),
+                effective_permissions: tools.effective_permissions.clone(),
                 sandbox: Some(session_sandbox.clone()),
                 ..ToolContext::zero()
             };
@@ -2346,11 +2165,7 @@ impl Agent {
                                 tool_id = %tc_id,
                                 "tool dropped after turn-cancel grace"
                             );
-                            Ok(crate::tools::ToolResult {
-                                output: turn_cancelled_message(&tc_name),
-                                success: false,
-                                ..Default::default()
-                            })
+                            Ok(crate::tools::ToolResult::fail(turn_cancelled_message(&tc_name)))
                         }
                     }
                 }
@@ -2462,8 +2277,17 @@ impl Agent {
                         }
                     }
 
-                    let output_preview =
-                        octos_core::truncated_utf8(&tool_result.output, 200, "...");
+                    // Project the media-view model-routing fields out of the
+                    // USER preview BEFORE the 200-byte truncation — after it
+                    // the payload no longer parses and the fields would leak.
+                    let output_preview = octos_core::truncated_utf8(
+                        &crate::tools::coding_tools::strip_model_internal_media_fields(
+                            &tc_name,
+                            &tool_result.output,
+                        ),
+                        200,
+                        "...",
+                    );
 
                     reporter.report(ProgressEvent::ToolCompleted {
                         name: tc_name.clone(),
@@ -2474,7 +2298,17 @@ impl Agent {
                     });
 
                     let success = tool_result.success;
-                    let mut structured_metadata = tool_result.structured_metadata.take();
+                    // Build evidence before later calls can touch the path and
+                    // before previous_content is scrubbed from model metadata.
+                    let evidence = if collect_mutation {
+                        MutationEvidence::from_tool_result(&tc_id, &tool_result).await
+                    } else {
+                        None
+                    };
+                    let mut structured_metadata = match evidence {
+                        Some(evidence) => Some(evidence.into_metadata().1),
+                        None => tool_result.structured_metadata.take(),
+                    };
                     if let Some(serde_json::Value::Object(metadata)) = &mut structured_metadata {
                         metadata.remove("file_created");
                         metadata.remove("previous_content");
@@ -2722,33 +2556,22 @@ impl Agent {
         }
     }
 
-    pub(super) async fn execute_tools(
+    pub(super) async fn execute_tools_with_progress(
         &self,
         response: &ChatResponse,
+        collect_mutations: bool,
     ) -> Result<(
         Vec<Message>,
         Vec<std::path::PathBuf>,
         Vec<std::path::PathBuf>,
         TokenUsage,
         Vec<(String, serde_json::Value)>,
-        // Codex round-2 MAJOR 2 (PR #1187 fixup): per-tool-call success bit
-        // keyed by `tool_call_id`. The dispatcher already computes this for
-        // the M8.8 serial-cascade scheduler (see [`ToolCallResult`] field 5);
-        // we surface it now so `any_tool_invocation_errored` in the
-        // loop_runner can authoritatively decide whether a tool failed
-        // without guessing from content prefixes. The content-based
-        // classifier was missing many real failure shapes — shell
-        // timeouts ("Command timed out after ..."), sandbox path
-        // rejections ("Path outside working directory ..."), browser
-        // navigation failures, plugin tools with `success: false` and
-        // arbitrary error messages — every one of which renders a red
-        // error chip but did NOT carry a recognised error envelope, so
-        // the synth-ack branch would still fabricate a "Background work
-        // started" bubble alongside it.
         Vec<(String, bool)>,
+        Vec<MutationEvidence>,
     )> {
         let effective = self.effective_tool_response(response);
         let response = &effective;
+        let collect_mutations = collect_mutations && mutation_response_eligible(response);
         let tool_names: Vec<&str> = response
             .tool_calls
             .iter()
@@ -2857,25 +2680,28 @@ impl Agent {
                     self.spawn_tool_task(
                         tool_call,
                         explicit_send_file_requested,
+                        collect_mutations,
                         &turn_attachment_ctx,
                     )
                 })
                 .collect();
             let calls: Vec<&octos_core::ToolCall> = response.tool_calls.iter().collect();
-            join_parallel_handles(handles, &calls, tool_timeout).await
+            let reporter = self.reporter();
+            join_parallel_handles(handles, &calls, tool_timeout, reporter.as_ref()).await
         } else if all_exclusive {
             // Serial admission: run each tool in LLM call order, bail out of
             // the remaining calls if any one errors and emit synthetic
             // "cancelled" results so the LLM still sees every tool_call_id.
             let calls: Vec<&octos_core::ToolCall> = response.tool_calls.iter().collect();
-            self.run_serial_calls(
-                &calls,
-                /* start_cancelled */ false,
+            self.run_serial_calls(SerialDispatch {
+                calls: &calls,
+                start_cancelled: false,
                 explicit_send_file_requested,
-                &turn_attachment_ctx,
+                collect_mutations,
+                turn_attachment_ctx: &turn_attachment_ctx,
                 tool_timeout,
                 tool_timeout_secs,
-            )
+            })
             .await
         } else {
             // Mixed admission (#1766): Safe calls in parallel first, then
@@ -2884,6 +2710,7 @@ impl Agent {
             self.execute_mixed_batch(
                 response,
                 explicit_send_file_requested,
+                collect_mutations,
                 &turn_attachment_ctx,
                 tool_timeout,
                 tool_timeout_secs,
@@ -2916,6 +2743,7 @@ impl Agent {
         // authoritatively decide whether the synth-ack branch fires
         // alongside a failed tool. Capacity matches the result count.
         let mut success_by_id: Vec<(String, bool)> = Vec::with_capacity(results.len());
+        let mut mutation_evidence = Vec::new();
 
         for (
             mut message,
@@ -2959,7 +2787,11 @@ impl Agent {
                 tokens_used.cache_write_tokens += tokens.cache_write_tokens;
             }
             if let Some(meta) = tool_structured_metadata {
-                structured_metadata.push(meta);
+                if let Some(evidence) = MutationEvidence::from_metadata(&meta) {
+                    mutation_evidence.push(evidence);
+                } else {
+                    structured_metadata.push(meta);
+                }
             }
         }
         Ok((
@@ -2969,6 +2801,7 @@ impl Agent {
             tokens_used,
             structured_metadata,
             success_by_id,
+            mutation_evidence,
         ))
     }
 
@@ -3039,10 +2872,12 @@ impl Agent {
             usage: Default::default(),
             provider_index: None,
         };
-        let (admitted, blocked) = self.enforce_session_limits_on_tool_calls(&request);
-        if let Some(watch) = admitted.tool_calls.first() {
+        if let Some(watch) = request.tool_calls.first() {
             let native = self.effective_tool_call(watch);
-            match self.spawn_tool_task(&native, true, attachments).await {
+            match self
+                .spawn_tool_task(&native, true, false, attachments)
+                .await
+            {
                 Ok((handle, _, _, _, true, _, _)) => {
                     message.content.push_str("\n[Runtime] External job watch registered automatically. Continue independent work; completion arrives as a notification. ");
                     message.content.push_str(&handle.content);
@@ -3058,11 +2893,6 @@ impl Agent {
                     tracing::warn!(%error, "automatic job watcher registration failed");
                     message.content.push_str("\n[Runtime] Automatic job observation could not start. Inspect the existing receipt; do not resubmit the external job.");
                 }
-            }
-        } else {
-            for refusal in blocked {
-                message.content.push('\n');
-                message.content.push_str(&refusal.content);
             }
         }
         self.tools.release_automatic_job(&key);
@@ -3099,15 +2929,16 @@ impl Agent {
     /// inside `spawn_tool_task` → `ToolRegistry::execute_with_context`. Cleanup
     /// of the human-wait call comes from the user answering or a turn
     /// interrupt/abort draining the pending question — never from this wrap.
-    async fn run_serial_calls(
-        &self,
-        calls: &[&octos_core::ToolCall],
-        start_cancelled: bool,
-        explicit_send_file_requested: bool,
-        turn_attachment_ctx: &crate::tools::TurnAttachmentContext,
-        tool_timeout: Option<Duration>,
-        tool_timeout_secs: Option<u64>,
-    ) -> Vec<ToolCallResult> {
+    async fn run_serial_calls(&self, dispatch: SerialDispatch<'_>) -> Vec<ToolCallResult> {
+        let SerialDispatch {
+            calls,
+            start_cancelled,
+            explicit_send_file_requested,
+            collect_mutations,
+            turn_attachment_ctx,
+            tool_timeout,
+            tool_timeout_secs,
+        } = dispatch;
         let mut results: Vec<ToolCallResult> = Vec::with_capacity(calls.len());
         let mut cancelled = start_cancelled;
 
@@ -3129,8 +2960,12 @@ impl Agent {
                 continue;
             }
 
-            let mut handle =
-                self.spawn_tool_task(tool_call, explicit_send_file_requested, turn_attachment_ctx);
+            let mut handle = self.spawn_tool_task(
+                tool_call,
+                explicit_send_file_requested,
+                collect_mutations,
+                turn_attachment_ctx,
+            );
 
             // `None` (human-wait batch) awaits the handle directly — no finite
             // wrap — so the human-wait call cannot be detached by a ceiling.
@@ -3175,6 +3010,7 @@ impl Agent {
                         tool_id = %tool_call.id,
                         "serial tool execution timed out"
                     );
+                    report_timed_out(self.reporter().as_ref(), tool_call, elapsed_secs);
                     timed_out_result(tool_call, elapsed_secs)
                 }
             };
@@ -3216,6 +3052,7 @@ impl Agent {
         &self,
         response: &ChatResponse,
         explicit_send_file_requested: bool,
+        collect_mutations: bool,
         turn_attachment_ctx: &crate::tools::TurnAttachmentContext,
         tool_timeout: Option<Duration>,
         tool_timeout_secs: Option<u64>,
@@ -3238,12 +3075,19 @@ impl Agent {
         let handles: Vec<_> = safe_calls
             .iter()
             .map(|(_, tool_call)| {
-                self.spawn_tool_task(tool_call, explicit_send_file_requested, turn_attachment_ctx)
+                self.spawn_tool_task(
+                    tool_call,
+                    explicit_send_file_requested,
+                    collect_mutations,
+                    turn_attachment_ctx,
+                )
             })
             .collect();
         let safe_refs: Vec<&octos_core::ToolCall> =
             safe_calls.iter().map(|(_, tool_call)| *tool_call).collect();
-        let safe_results = join_parallel_handles(handles, &safe_refs, tool_timeout).await;
+        let reporter = self.reporter();
+        let safe_results =
+            join_parallel_handles(handles, &safe_refs, tool_timeout, reporter.as_ref()).await;
 
         // Phase-1 verdict: a Safe failure with the cascade bit set (real
         // error / hook denial / panic / timeout — NOT a `ToolInputError`,
@@ -3263,14 +3107,15 @@ impl Agent {
             .map(|(_, tool_call)| *tool_call)
             .collect();
         let exclusive_results = self
-            .run_serial_calls(
-                &exclusive_refs,
-                safe_failure_cancels_exclusive,
+            .run_serial_calls(SerialDispatch {
+                calls: &exclusive_refs,
+                start_cancelled: safe_failure_cancels_exclusive,
                 explicit_send_file_requested,
+                collect_mutations,
                 turn_attachment_ctx,
                 tool_timeout,
                 tool_timeout_secs,
-            )
+            })
             .await;
 
         // Reassemble in the ORIGINAL LLM call order. Every original index
@@ -3329,6 +3174,7 @@ async fn join_parallel_handles(
     handles: Vec<JoinHandle<ToolCallResult>>,
     calls: &[&octos_core::ToolCall],
     tool_timeout: Option<Duration>,
+    reporter: &dyn ProgressReporter,
 ) -> Vec<ToolCallResult> {
     match tool_timeout {
         Some(dur) => {
@@ -3352,6 +3198,7 @@ async fn join_parallel_handles(
                             stopped_within_grace = stopped,
                             "tool execution timed out -- abort requested with bounded cleanup wait"
                         );
+                        report_timed_out(reporter, tc, elapsed_secs);
                         results.push(timed_out_result(tc, elapsed_secs));
                     }
                 }
@@ -3388,31 +3235,45 @@ fn turn_cancelled_message(tool_name: &str) -> String {
     )
 }
 
+/// A failed call's result: the tool message plus no files, usage or metadata.
+/// `cascades` says whether it cancels the remaining peers of a serial batch.
+fn failed_result(tool_call_id: String, message: String, cascades: bool) -> ToolCallResult {
+    (
+        super::tool_message(tool_call_id, message),
+        Vec::new(),
+        Vec::new(),
+        None,
+        false,
+        None,
+        cascades,
+    )
+}
+
+/// Refuse a call before it runs: report the matching `ToolCompleted` (the
+/// early return skips the normal completion path, and without it the UI keeps
+/// a phantom "Using <tool>" chip) and return a cascading failure.
+fn refused_result(
+    reporter: &dyn ProgressReporter,
+    tool_name: &str,
+    tool_call_id: String,
+    message: String,
+    started: Instant,
+) -> ToolCallResult {
+    reporter.report(ProgressEvent::ToolCompleted {
+        name: tool_name.to_string(),
+        tool_id: tool_call_id.clone(),
+        success: false,
+        output_preview: octos_core::truncated_utf8(&message, 200, "..."),
+        duration: started.elapsed(),
+    });
+    failed_result(tool_call_id, message, true)
+}
+
 /// Build a synthetic tool-result message for a tool call that never
 /// started because the turn was already cancelled (T-0241). Same shape as
 /// [`cancelled_result`] so protocol pairing is preserved.
 fn cancelled_result_for(tool_name: &str, tool_id: &str) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: turn_cancelled_message(tool_name),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_id.to_owned()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        false,
-    )
+    failed_result(tool_id.to_owned(), turn_cancelled_message(tool_name), false)
 }
 
 /// Preserve protocol pairing for a call not started because the user steered.
@@ -3429,31 +3290,39 @@ fn steering_deferred_result(tool_call: &octos_core::ToolCall) -> ToolCallResult 
 /// Build a synthetic tool-result message for a peer that was cancelled after
 /// a sibling tool errored in a serial (M8.8) batch.
 fn cancelled_result(tool_call: &octos_core::ToolCall) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: format!(
-                "Tool '{}' cancelled due to earlier sibling error in the same batch. Re-issue this call on the next turn if still needed.",
-                tool_call.name
-            ),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        // a cancelled peer raised no error of its own — do not further cascade
+    failed_result(
+        tool_call.id.clone(),
+        format!(
+            "Tool '{}' cancelled due to earlier sibling error in the same batch. Re-issue this call on the next turn if still needed.",
+            tool_call.name
+        ),
         false,
     )
+}
+
+/// Report a call the dispatcher stopped at its timeout as a failed completion.
+///
+/// The aborted task never reaches its own `ToolCompleted` report. Without
+/// this one the UI keeps the call's activity chip forever, and the loop's
+/// idle-progress watchdog counts the whole tool run as idle time: a command
+/// allowed 300s or more ended the turn with "[needs_replan] Idle progress
+/// timeout" the moment it timed out, instead of handing the timeout back to
+/// the model. A bounded timeout is progress, not a wedged loop.
+fn report_timed_out(
+    reporter: &dyn ProgressReporter,
+    tool_call: &octos_core::ToolCall,
+    elapsed_secs: u64,
+) {
+    reporter.report(ProgressEvent::ToolCompleted {
+        name: tool_call.name.clone(),
+        tool_id: tool_call.id.clone(),
+        success: false,
+        output_preview: format!(
+            "Tool '{}' timed out after {} seconds",
+            tool_call.name, elapsed_secs
+        ),
+        duration: Duration::from_secs(elapsed_secs),
+    });
 }
 
 /// Build a synthetic tool-result message for a call that was still pending
@@ -3463,900 +3332,21 @@ fn cancelled_result(tool_call: &octos_core::ToolCall) -> ToolCallResult {
 /// work started" bubble without content-prefix matching. The spawned task
 /// itself is NOT aborted — it keeps running detached for cleanup.
 fn timed_out_result(tool_call: &octos_core::ToolCall, elapsed_secs: u64) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: format!(
-                "Tool '{}' timed out after {} seconds",
-                tool_call.name, elapsed_secs
-            ),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        // a timeout cascades to peers the same way a regular error does
+    failed_result(
+        tool_call.id.clone(),
+        format!(
+            "Tool '{}' timed out after {} seconds",
+            tool_call.name, elapsed_secs
+        ),
         true,
     )
 }
 
 /// Build a tool-result message describing a panic inside a spawned tool task.
 fn panic_result(tool_call: &octos_core::ToolCall, reason: &str) -> ToolCallResult {
-    (
-        Message {
-            role: MessageRole::Tool,
-            content: format!("Tool '{}' panicked: {}", tool_call.name, reason),
-            media: vec![],
-            tool_calls: None,
-            tool_call_id: Some(tool_call.id.clone()),
-            reasoning_content: None,
-            client_message_id: None,
-            thread_id: None,
-            timestamp: chrono::Utc::now(),
-            source: None,
-            participant: None,
-        },
-        Vec::new(),
-        Vec::new(),
-        None,
-        false,
-        None,
-        // a panic is an unexpected hard failure — cascade to peers
+    failed_result(
+        tool_call.id.clone(),
+        format!("Tool '{}' panicked: {}", tool_call.name, reason),
         true,
     )
-}
-
-#[cfg(test)]
-mod tests {
-
-    // ------------------------------------------------------------------
-    // FIX 1: fast read-only tools must not inherit the 1800s timeout.
-    // ------------------------------------------------------------------
-
-    // ------------------------------------------------------------------
-    // Parallel batch timeout must NOT discard already-completed results.
-    // ------------------------------------------------------------------
-
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use async_trait::async_trait;
-    use octos_core::{AgentId, ToolCall};
-    use octos_llm::{
-        ChatConfig, ChatResponse, LlmProvider, StopReason, TokenUsage as LlmTokenUsage, ToolSpec,
-    };
-    use octos_memory::EpisodeStore;
-
-    use crate::agent::{Agent, AgentConfig};
-    use crate::tools::{Tool, ToolRegistry, ToolResult};
-
-    /// `execute_tools` never talks to the LLM, so the provider only has to
-    /// satisfy the trait bounds (mirrors loop_runner's `InertProvider`).
-    struct NoChatProvider;
-
-    #[async_trait]
-    impl LlmProvider for NoChatProvider {
-        async fn chat(
-            &self,
-            _messages: &[octos_core::Message],
-            _tools: &[ToolSpec],
-            _config: &ChatConfig,
-        ) -> eyre::Result<ChatResponse> {
-            unreachable!("execute_tools must not call the provider");
-        }
-
-        fn model_id(&self) -> &str {
-            "inert"
-        }
-
-        fn provider_name(&self) -> &str {
-            "inert"
-        }
-    }
-
-    async fn no_chat_agent(dir: &std::path::Path, agent_id: &str, tools: ToolRegistry) -> Agent {
-        let memory = Arc::new(EpisodeStore::open(dir.join("memory")).await.unwrap());
-        Agent::new(
-            AgentId::new(agent_id),
-            Arc::new(NoChatProvider),
-            tools,
-            memory,
-        )
-    }
-
-    struct ChildUsageTool;
-
-    #[async_trait]
-    impl Tool for ChildUsageTool {
-        fn name(&self) -> &str {
-            "child_usage_fixture"
-        }
-        fn description(&self) -> &str {
-            "Report synthetic child model usage"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type":"object"})
-        }
-        async fn execute(&self, args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            let factor = args["factor"].as_u64().unwrap() as u32;
-            Ok(ToolResult {
-                output: "child complete".into(),
-                success: true,
-                tokens_used: Some(octos_core::TokenUsage {
-                    input_tokens: 10 * factor,
-                    output_tokens: 20 * factor,
-                    reasoning_tokens: 7 * factor,
-                    cache_read_tokens: 3 * factor,
-                    cache_write_tokens: 2 * factor,
-                }),
-                ..Default::default()
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn child_tool_batch_preserves_all_usage_counters() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tools = ToolRegistry::new();
-        tools.register(ChildUsageTool);
-        let agent = no_chat_agent(dir.path(), "child-usage", tools).await;
-        let response = ChatResponse {
-            content: None,
-            reasoning_content: None,
-            tool_calls: (1..=2)
-                .map(|factor| ToolCall {
-                    id: format!("child_{factor}"),
-                    name: "child_usage_fixture".into(),
-                    arguments: serde_json::json!({"factor": factor}),
-                    metadata: None,
-                })
-                .collect(),
-            stop_reason: StopReason::ToolUse,
-            usage: LlmTokenUsage::default(),
-            provider_index: None,
-        };
-        let (_, _, _, usage, _, success) = agent.execute_tools(&response).await.unwrap();
-        assert!(success.iter().all(|(_, ok)| *ok));
-        assert_eq!(usage.input_tokens, 30);
-        assert_eq!(usage.output_tokens, 60);
-        assert_eq!(usage.reasoning_tokens, 21);
-        assert_eq!(usage.cache_read_tokens, 9);
-        assert_eq!(usage.cache_write_tokens, 6);
-    }
-
-    /// Completes immediately with a distinctive real output.
-    struct InstantTool;
-
-    #[async_trait]
-    impl Tool for InstantTool {
-        fn name(&self) -> &str {
-            "fast_tool"
-        }
-
-        fn description(&self) -> &str {
-            "test tool that completes immediately"
-        }
-
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            Ok(ToolResult {
-                output: "FAST_TOOL_REAL_OUTPUT".to_string(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn fixed_dispatcher_native_timeout_cancels_mutation_and_drops_future() {
-        let dir = tempfile::tempdir().unwrap();
-        let dropped = Arc::new(AtomicBool::new(false));
-        let mutated = Arc::new(AtomicBool::new(false));
-        let mut tools = ToolRegistry::with_builtins(dir.path());
-        tools.register(DropAwareExclusiveTool {
-            dropped: dropped.clone(),
-        });
-        tools.register(MutatingTool {
-            mutated: mutated.clone(),
-        });
-
-        let agent = no_chat_agent(dir.path(), "dispatch-timeout", tools)
-            .await
-            .with_config(crate::AgentConfig {
-                default_interactive_tool_timeout_secs: 1,
-                tool_timeout_secs: 1,
-                ..Default::default()
-            });
-        let calls = ["drop_aware_exclusive_tool", "mutating_tool"]
-            .iter()
-            .enumerate()
-            .map(|(idx, name)| ToolCall {
-                id: format!("call_{idx}"),
-                name: "run_tool".into(),
-                arguments: serde_json::json!({"name":name,"arguments":{}}),
-                metadata: None,
-            })
-            .collect();
-        let response = ChatResponse {
-            content: None,
-            reasoning_content: None,
-            tool_calls: calls,
-            stop_reason: StopReason::ToolUse,
-            usage: LlmTokenUsage::default(),
-            provider_index: None,
-        };
-        let (messages, _, _, _, _, success) = agent.execute_tools(&response).await.unwrap();
-        assert!(dropped.load(Ordering::SeqCst));
-        assert!(!mutated.load(Ordering::SeqCst));
-        assert!(messages[0].content.contains("drop_aware_exclusive_tool"));
-        assert_eq!(
-            success,
-            [("call_0".into(), false), ("call_1".into(), false)]
-        );
-    }
-
-    /// Sleeps far past the batch ceiling so the batch timeout always fires
-    /// while this call is still pending.
-    struct SleepingTool;
-
-    #[async_trait]
-    impl Tool for SleepingTool {
-        fn name(&self) -> &str {
-            "slow_tool"
-        }
-
-        fn description(&self) -> &str {
-            "test tool that outlives the batch timeout"
-        }
-
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            Ok(ToolResult {
-                output: "SLOW_TOOL_REAL_OUTPUT".to_string(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
-
-    struct DropAwareExclusiveTool {
-        dropped: Arc<AtomicBool>,
-    }
-
-    struct ExecutionLeaseDropSignal(Arc<AtomicBool>);
-
-    impl Drop for ExecutionLeaseDropSignal {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-
-    struct HeldWriterTool {
-        started: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-        finished: Arc<tokio::sync::Notify>,
-        output: std::path::PathBuf,
-        exclusive: bool,
-    }
-
-    #[async_trait]
-    impl Tool for HeldWriterTool {
-        fn name(&self) -> &str {
-            "held_writer"
-        }
-
-        fn description(&self) -> &str {
-            "write only after the test releases the native tool future"
-        }
-
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-
-        fn concurrency_class(&self) -> crate::tools::ConcurrencyClass {
-            if self.exclusive {
-                crate::tools::ConcurrencyClass::Exclusive
-            } else {
-                crate::tools::ConcurrencyClass::Safe
-            }
-        }
-
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            self.started.notify_one();
-            self.release.notified().await;
-            std::fs::write(&self.output, "written after caller exit")?;
-            self.finished.notify_one();
-            Ok(ToolResult {
-                output: "writer finished".into(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn should_release_execution_lease_when_native_tool_abort_completes() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("aborted-output");
-        let started = Arc::new(tokio::sync::Notify::new());
-        let lease_released = Arc::new(AtomicBool::new(false));
-        let mut tools = ToolRegistry::new();
-        tools.register(HeldWriterTool {
-            started: started.clone(),
-            release: Arc::new(tokio::sync::Notify::new()),
-            finished: Arc::new(tokio::sync::Notify::new()),
-            output: output.clone(),
-            exclusive: true,
-        });
-        let agent = no_chat_agent(dir.path(), "abort-writer", tools)
-            .await
-            .with_execution_lifetime_guard(Arc::new(ExecutionLeaseDropSignal(
-                lease_released.clone(),
-            )));
-        let handle = agent.spawn_tool_task(
-            &tool_call("call_abort", "held_writer"),
-            false,
-            &crate::tools::TurnAttachmentContext::default(),
-        );
-        tokio::time::timeout(Duration::from_secs(5), started.notified())
-            .await
-            .unwrap();
-        drop(agent);
-        assert!(!lease_released.load(Ordering::SeqCst));
-        handle.abort();
-        assert!(handle.await.unwrap_err().is_cancelled());
-        assert!(lease_released.load(Ordering::SeqCst));
-        assert!(!output.exists(), "cancelled writer must not have written");
-    }
-
-    #[async_trait]
-    impl Tool for DropAwareExclusiveTool {
-        fn name(&self) -> &str {
-            "drop_aware_exclusive_tool"
-        }
-
-        fn description(&self) -> &str {
-            "test tool that records cancellation"
-        }
-
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-
-        fn concurrency_class(&self) -> crate::tools::ConcurrencyClass {
-            crate::tools::ConcurrencyClass::Exclusive
-        }
-
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            struct DropSignal(Arc<AtomicBool>);
-            impl Drop for DropSignal {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::SeqCst);
-                }
-            }
-            let _signal = DropSignal(self.dropped.clone());
-            std::future::pending::<eyre::Result<ToolResult>>().await
-        }
-    }
-
-    fn tool_call(id: &str, name: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            name: name.to_string(),
-            arguments: serde_json::json!({}),
-            metadata: None,
-        }
-    }
-
-    /// Exclusive tool that fails with a `ToolInputError` (malformed model
-    /// arguments). Its failure must NOT cancel well-formed siblings (#1690).
-    struct InputErrorTool;
-
-    #[async_trait]
-    impl Tool for InputErrorTool {
-        fn name(&self) -> &str {
-            "bad_input_tool"
-        }
-        fn description(&self) -> &str {
-            "always fails input validation"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        fn concurrency_class(&self) -> crate::tools::ConcurrencyClass {
-            crate::tools::ConcurrencyClass::Exclusive
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            Err(crate::tools::ToolInputError::new(
-                "invalid bad_input_tool input: missing field `target`",
-            )
-            .into())
-        }
-    }
-
-    /// Exclusive tool that HARD-errors (a genuine execution failure, not an
-    /// input error) — this MUST still cascade to peers.
-    struct HardErrorTool;
-
-    #[async_trait]
-    impl Tool for HardErrorTool {
-        fn name(&self) -> &str {
-            "hard_error_tool"
-        }
-        fn description(&self) -> &str {
-            "always errors mid-execution"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        fn concurrency_class(&self) -> crate::tools::ConcurrencyClass {
-            crate::tools::ConcurrencyClass::Exclusive
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            Err(eyre::eyre!("boom: unexpected runtime failure"))
-        }
-    }
-
-    /// Exclusive tool that succeeds with a distinctive output — the
-    /// well-formed sibling behind a failing peer.
-    struct GoodExclusiveTool;
-
-    #[async_trait]
-    impl Tool for GoodExclusiveTool {
-        fn name(&self) -> &str {
-            "good_tool"
-        }
-        fn description(&self) -> &str {
-            "succeeds with distinctive output"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        fn concurrency_class(&self) -> crate::tools::ConcurrencyClass {
-            crate::tools::ConcurrencyClass::Exclusive
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            Ok(ToolResult {
-                output: "GOOD_REAL_OUTPUT".to_string(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
-
-    /// Run one `execute_tools` batch against a fresh throwaway agent and
-    /// return the result messages plus the per-call success bits.
-    async fn run_batch_with_config(
-        tool_calls: Vec<ToolCall>,
-        tools: ToolRegistry,
-        config: AgentConfig,
-    ) -> (Vec<octos_core::Message>, Vec<(String, bool)>) {
-        let dir = tempfile::tempdir().unwrap();
-        let agent = no_chat_agent(dir.path(), "batch", tools)
-            .await
-            .with_config(config);
-        let response = ChatResponse {
-            content: None,
-            reasoning_content: None,
-            tool_calls,
-            stop_reason: StopReason::ToolUse,
-            usage: LlmTokenUsage::default(),
-            provider_index: None,
-        };
-        let (messages, _fm, _fs, _tok, _st, success_by_id) = agent
-            .execute_tools(&response)
-            .await
-            .expect("execute_tools must not error");
-        (messages, success_by_id)
-    }
-
-    async fn run_batch(
-        tool_calls: Vec<ToolCall>,
-        tools: ToolRegistry,
-    ) -> (Vec<octos_core::Message>, Vec<(String, bool)>) {
-        run_batch_with_config(
-            tool_calls,
-            tools,
-            AgentConfig {
-                save_episodes: false,
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
-    async fn run_serial_pair(
-        first: &str,
-        second: &str,
-        tools: ToolRegistry,
-    ) -> Vec<octos_core::Message> {
-        let (messages, _success_by_id) = run_batch(
-            vec![
-                tool_call("call_first", first),
-                tool_call("call_second", second),
-            ],
-            tools,
-        )
-        .await;
-        messages
-    }
-
-    #[tokio::test]
-    async fn input_error_does_not_cancel_well_formed_sibling() {
-        // #1690: a malformed-arguments failure has no side effects, so the
-        // well-formed sibling behind it in the serial batch must still run.
-        let mut tools = ToolRegistry::new();
-        tools.register(InputErrorTool);
-        tools.register(GoodExclusiveTool);
-        let messages = run_serial_pair("bad_input_tool", "good_tool", tools).await;
-
-        let second = messages
-            .iter()
-            .find(|m| m.tool_call_id.as_deref() == Some("call_second"))
-            .expect("sibling result present");
-        assert!(
-            second.content.contains("GOOD_REAL_OUTPUT"),
-            "well-formed sibling was cancelled by an input-error peer: {:?}",
-            second.content
-        );
-        assert!(
-            !second
-                .content
-                .contains("cancelled due to earlier sibling error")
-        );
-
-        // And the input error's DETAIL reaches the model (#1690 repair hint).
-        let first = messages
-            .iter()
-            .find(|m| m.tool_call_id.as_deref() == Some("call_first"))
-            .expect("failed call result present");
-        assert!(
-            first.content.contains("missing field `target`"),
-            "input-error detail must reach the model: {:?}",
-            first.content
-        );
-    }
-
-    #[tokio::test]
-    async fn hard_error_still_cancels_sibling() {
-        // Contrapositive: a genuine execution error must STILL cascade so a
-        // real mid-batch failure stops dependent work.
-        let mut tools = ToolRegistry::new();
-        tools.register(HardErrorTool);
-        tools.register(GoodExclusiveTool);
-        let messages = run_serial_pair("hard_error_tool", "good_tool", tools).await;
-
-        let second = messages
-            .iter()
-            .find(|m| m.tool_call_id.as_deref() == Some("call_second"))
-            .expect("sibling result present");
-        assert!(
-            second
-                .content
-                .contains("cancelled due to earlier sibling error"),
-            "a genuine execution error must still cancel siblings: {:?}",
-            second.content
-        );
-    }
-
-    #[tokio::test]
-    async fn should_record_cancelled_result_when_turn_cancel_fires() {
-        // T-0241: a tool that cannot self-cancel (no token awareness — this
-        // fixture sleeps) must still stop blocking the turn within the
-        // bounded grace once the turn token fires, and the transcript must
-        // record an honest cancelled result instead of dangling the call
-        // until the tool's own timeout (30s here).
-        let dir = tempfile::tempdir().unwrap();
-        let mut tools = ToolRegistry::new();
-        tools.register(SleepingTool);
-        let token = tokio_util::sync::CancellationToken::new();
-        let agent = no_chat_agent(dir.path(), "turn-cancel", tools)
-            .await
-            .with_turn_cancel(token.clone());
-
-        let response = ChatResponse {
-            content: None,
-            reasoning_content: None,
-            tool_calls: vec![tool_call("call_slow", "slow_tool")],
-            stop_reason: StopReason::ToolUse,
-            usage: LlmTokenUsage::default(),
-            provider_index: None,
-        };
-
-        let canceller = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            token.cancel();
-        });
-        let started = std::time::Instant::now();
-        let (messages, _files_modified, _files_to_send, _tokens, _structured, success_by_id) =
-            agent
-                .execute_tools(&response)
-                .await
-                .expect("execute_tools must not error on turn cancel");
-        canceller.await.unwrap();
-
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(6),
-            "turn cancel must not wait for the tool's own 30s sleep: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].tool_call_id.as_deref(), Some("call_slow"));
-        assert!(
-            messages[0]
-                .content
-                .contains("was cancelled because the turn was interrupted"),
-            "honest cancelled result: {:?}",
-            messages[0].content
-        );
-        assert!(
-            !messages[0].content.contains("SLOW_TOOL_REAL_OUTPUT"),
-            "a dropped tool must not report success output: {:?}",
-            messages[0].content
-        );
-        assert!(
-            success_by_id.contains(&("call_slow".to_string(), false)),
-            "cancelled call reports success=false: {success_by_id:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_skip_tool_that_starts_after_turn_cancelled() {
-        // T-0241: an interrupt that lands BEFORE the tool worker's first
-        // poll must prevent execution entirely while preserving pairing.
-        let dir = tempfile::tempdir().unwrap();
-        let mut tools = ToolRegistry::new();
-        tools.register(InstantTool);
-        let token = tokio_util::sync::CancellationToken::new();
-        token.cancel();
-        let agent = no_chat_agent(dir.path(), "turn-cancel-pre", tools)
-            .await
-            .with_turn_cancel(token);
-
-        let response = ChatResponse {
-            content: None,
-            reasoning_content: None,
-            tool_calls: vec![tool_call("call_fast", "fast_tool")],
-            stop_reason: StopReason::ToolUse,
-            usage: LlmTokenUsage::default(),
-            provider_index: None,
-        };
-        let (messages, ..) = agent.execute_tools(&response).await.expect("execute_tools");
-        assert_eq!(messages.len(), 1);
-        assert!(
-            messages[0]
-                .content
-                .contains("was cancelled because the turn was interrupted"),
-            "pre-cancelled call is skipped with honest result: {:?}",
-            messages[0].content
-        );
-        assert!(
-            !messages[0].content.contains("FAST_TOOL_REAL_OUTPUT"),
-            "pre-cancelled tool must not execute: {:?}",
-            messages[0].content
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn should_not_wait_forever_for_blocking_task_after_abort() {
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let mut handle = tokio::spawn(async move {
-            entered_tx.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        });
-        entered_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("task should enter blocking code");
-
-        let started = std::time::Instant::now();
-        let joined =
-            super::abort_and_join_with_grace(&mut handle, std::time::Duration::from_millis(10))
-                .await;
-
-        assert!(!joined, "blocking task cannot acknowledge abort in time");
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(100),
-            "dispatcher waited for blocking code after abort",
-        );
-    }
-
-    // ------------------------------------------------------------------
-    // #1766 — mixed-batch two-phase dispatch: Safe calls run in parallel
-    // first (phase 1), Exclusive calls run serially in LLM order (phase 2),
-    // and results are reassembled in the ORIGINAL LLM call order.
-    // ------------------------------------------------------------------
-
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // #1768: pre-mutation workspace snapshots
-    // ------------------------------------------------------------------
-
-    /// Exclusive tool that flips the shared flag `SnapshotReadTool` observes.
-    struct MutatingTool {
-        mutated: Arc<AtomicBool>,
-    }
-
-    #[async_trait]
-    impl Tool for MutatingTool {
-        fn name(&self) -> &str {
-            "mutating_tool"
-        }
-        fn description(&self) -> &str {
-            "flips the shared mutation flag"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        fn concurrency_class(&self) -> crate::tools::ConcurrencyClass {
-            crate::tools::ConcurrencyClass::Exclusive
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            self.mutated.store(true, Ordering::SeqCst);
-            Ok(ToolResult {
-                output: "MUTATION_DONE".to_string(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
-
-    /// Safe (default class) tool that hard-errors — a genuine execution
-    /// failure whose cascade bit must cancel the whole Exclusive phase.
-    struct SafeHardErrorTool;
-
-    #[async_trait]
-    impl Tool for SafeHardErrorTool {
-        fn name(&self) -> &str {
-            "safe_hard_error_tool"
-        }
-        fn description(&self) -> &str {
-            "safe reader that always errors mid-execution"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            Err(eyre::eyre!("safe boom: reader exploded"))
-        }
-    }
-
-    /// Safe pair-gate: each call waits on a shared 2-party barrier, so BOTH
-    /// calls must be in flight simultaneously to complete. Proves the
-    /// mixed-batch Safe phase actually runs in parallel — under serial
-    /// dispatch the first call would block alone until the per-call timeout
-    /// fired.
-    struct RendezvousTool {
-        barrier: Arc<tokio::sync::Barrier>,
-    }
-
-    #[async_trait]
-    impl Tool for RendezvousTool {
-        fn name(&self) -> &str {
-            "rendezvous_tool"
-        }
-        fn description(&self) -> &str {
-            "completes only when both sibling calls are in flight"
-        }
-        fn input_schema(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        async fn execute(&self, _args: &serde_json::Value) -> eyre::Result<ToolResult> {
-            self.barrier.wait().await;
-            Ok(ToolResult {
-                output: "RENDEZVOUS_OK".to_string(),
-                success: true,
-                ..Default::default()
-            })
-        }
-    }
-
-    fn result_for<'a>(messages: &'a [octos_core::Message], id: &str) -> &'a octos_core::Message {
-        messages
-            .iter()
-            .find(|m| m.tool_call_id.as_deref() == Some(id))
-            .unwrap_or_else(|| panic!("no result message for tool_call_id {id}"))
-    }
-
-    #[tokio::test]
-    async fn mixed_batch_runs_safe_calls_in_parallel() {
-        // Two Safe calls gated on a 2-party rendezvous barrier: they can
-        // only complete if BOTH are in flight at once. Under the old serial
-        // fallback the first call would block alone until the per-call
-        // timeout fired and cascaded; under #1766 phase 1 they release each
-        // other immediately.
-        let barrier = Arc::new(tokio::sync::Barrier::new(2));
-        let mut tools = ToolRegistry::new();
-        tools.register(RendezvousTool { barrier });
-        tools.register(GoodExclusiveTool);
-        let calls = vec![
-            tool_call("call_r1", "rendezvous_tool"),
-            tool_call("call_r2", "rendezvous_tool"),
-            tool_call("call_excl", "good_tool"),
-        ];
-        let (messages, _success_by_id) = run_batch_with_config(
-            calls,
-            tools,
-            AgentConfig {
-                // Keep the failure mode (serial dispatch deadlocking on the
-                // barrier) a fast per-call timeout instead of a hung test.
-                default_interactive_tool_timeout_secs: 2,
-                tool_timeout_secs: 2,
-                save_episodes: false,
-                ..Default::default()
-            },
-        )
-        .await;
-
-        assert!(
-            result_for(&messages, "call_r1")
-                .content
-                .contains("RENDEZVOUS_OK"),
-            "first Safe call must run concurrently with its sibling: {:?}",
-            result_for(&messages, "call_r1").content
-        );
-        assert!(
-            result_for(&messages, "call_r2")
-                .content
-                .contains("RENDEZVOUS_OK")
-        );
-        assert!(
-            result_for(&messages, "call_excl")
-                .content
-                .contains("GOOD_REAL_OUTPUT"),
-            "Exclusive phase must still run after a parallel Safe phase: {:?}",
-            result_for(&messages, "call_excl").content
-        );
-    }
-
-    #[tokio::test]
-    async fn mixed_batch_safe_error_cancels_every_exclusive_call() {
-        // #1766 acceptance criterion: an error in any Safe call still
-        // triggers the "cancelled due to sibling error" synthetic result for
-        // the Exclusive calls — position-independently. The failing reader
-        // here sits AFTER the Exclusive call in LLM order, and the Exclusive
-        // call is still cancelled: no mutation runs once a sibling read
-        // failed in phase 1.
-        let mut tools = ToolRegistry::new();
-        tools.register(GoodExclusiveTool);
-        tools.register(SafeHardErrorTool);
-        let calls = vec![
-            tool_call("call_excl", "good_tool"),
-            tool_call("call_bad_read", "safe_hard_error_tool"),
-        ];
-        let (messages, success_by_id) = run_batch(calls, tools).await;
-
-        assert!(
-            result_for(&messages, "call_excl")
-                .content
-                .contains("cancelled due to earlier sibling error"),
-            "a failed Safe call must cancel the whole Exclusive phase: {:?}",
-            result_for(&messages, "call_excl").content
-        );
-        assert!(
-            result_for(&messages, "call_bad_read")
-                .content
-                .contains("safe boom"),
-            "the Safe failure detail must reach the model: {:?}",
-            result_for(&messages, "call_bad_read").content
-        );
-        assert!(success_by_id.contains(&("call_excl".to_string(), false)));
-        assert!(success_by_id.contains(&("call_bad_read".to_string(), false)));
-    }
 }

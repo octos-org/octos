@@ -5,6 +5,9 @@ extend-ignore-identifiers-re = [
 ]
 
 [default.extend-identifiers]
+# Generated UPCR identifier, including its spelling in this filename.
+R36BA863C = "R36BA863C"
+OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R36BA863C_DELIVERED_TEXT_EDIT = "OCTOS_UI_PROTOCOL_CHANGE_REQUEST_UPCR_2026_R36BA863C_DELIVERED_TEXT_EDIT"
 # *sigh* this just isn't worth the cost of fixing
 AttributeIDSupressMenu = "AttributeIDSupressMenu"
 

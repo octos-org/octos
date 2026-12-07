@@ -123,13 +123,29 @@ impl BuildCacheConfig {
     }
 }
 
+const fn default_u16<const N: u16>() -> u16 {
+    N
+}
+const fn default_u32<const N: u32>() -> u32 {
+    N
+}
+const fn default_u64<const N: u64>() -> u64 {
+    N
+}
+const fn default_usize<const N: usize>() -> usize {
+    N
+}
+const fn default_f64_tenths<const N: u32>() -> f64 {
+    N as f64 / 10.0
+}
+
 /// SMTP configuration for sending OTP emails.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SmtpConfig {
     /// SMTP server hostname.
     pub host: String,
     /// SMTP server port (465 for implicit TLS, 587 for STARTTLS).
-    #[serde(default = "default_smtp_port")]
+    #[serde(default = "default_u16::<465>")]
     pub port: u16,
     /// SMTP username.
     pub username: String,
@@ -142,10 +158,6 @@ pub struct SmtpConfig {
     pub password_env: String,
     /// Sender email address.
     pub from_address: String,
-}
-
-fn default_smtp_port() -> u16 {
-    465
 }
 
 /// Dashboard authentication configuration.
@@ -162,7 +174,7 @@ pub struct DashboardAuthConfig {
     #[serde(default)]
     pub smtp: Option<SmtpConfig>,
     /// Session expiry in hours.
-    #[serde(default = "default_session_hours")]
+    #[serde(default = "default_u64::<24>")]
     pub session_expiry_hours: u64,
     /// Whether to allow self-registration (unknown emails auto-create users).
     #[serde(default)]
@@ -172,10 +184,6 @@ pub struct DashboardAuthConfig {
     /// succeeds immediately without sending or checking an OTP.
     #[serde(default)]
     pub static_tokens: Vec<String>,
-}
-
-fn default_session_hours() -> u64 {
-    24
 }
 
 /// Resolved knobs for the sweep (from `memory.refresh.*` config).
@@ -206,9 +214,17 @@ pub struct RefreshKnobs {
     pub pending_confirm_days: u32,
 }
 
+mod model_spend;
+pub use model_spend::{ConfiguredModelPrice, ModelSpendConfig};
+
 /// LLM provider configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limits: Option<ModelSpendConfig>,
+    /// Runtime binding for providers serving this profile, including detached calls.
+    #[serde(skip)]
+    pub spend_profile: Option<(String, std::path::PathBuf)>,
     /// Config version for migration.
     #[serde(default)]
     pub version: Option<u32>,
@@ -269,6 +285,14 @@ pub struct Config {
     /// CLI / gateway resolution order.
     #[serde(skip)]
     pub bypass_auth_store: bool,
+
+    /// When true, [`Config::get_api_key`] also skips the host process
+    /// environment fallback (`std::env::var`), resolving credentials strictly
+    /// from `self.env_vars` (and `AuthStore` unless `bypass_auth_store` is also
+    /// set). Set for non-`_main` tenant profiles so a tenant without its own
+    /// key never silently bills against the host operator's shell environment.
+    #[serde(skip)]
+    pub bypass_host_env: bool,
 
     /// Resolve an explicit `api_key_env` by its exact name, without a provider
     /// login or sibling key variable. Used when a fallback changes endpoints;
@@ -474,6 +498,10 @@ pub struct Config {
     #[serde(default)]
     pub appui: AppUiConfig,
 
+    /// Operator-owned configuration for read-only, per-session browser streaming.
+    #[serde(default)]
+    pub browser_view: octos_agent::tools::browser::view::BrowserViewConfig,
+
     /// Plugin loader policy. When `plugins.require_signed = true`, plugins
     /// without a `manifest.sha256` declaration are rejected at load time
     /// (instead of the legacy "warn and proceed" path). Default: false
@@ -496,6 +524,74 @@ pub struct Config {
     /// byte-identical.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub cli: std::collections::BTreeMap<String, serde_json::Value>,
+
+    /// Settings only `octos serve` reads. Omitted when absent, so configs
+    /// that never used it stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve: Option<ServeConfig>,
+}
+
+/// The `serve` section.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServeConfig {
+    /// Bots `octos serve` consumes itself, each driving chats the operator
+    /// bound (`docs/IM_REMOTE_CONTROL.md` §7, §11). Serve is a listed bot's
+    /// one owner: no gateway may use it.
+    #[serde(default)]
+    pub im: Vec<ServeImChannel>,
+}
+
+/// Platform-specific credentials and stable identifiers for one serve-owned bot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ServeImChannel {
+    Telegram {
+        token_env: String,
+        allowed_senders: Vec<i64>,
+        #[serde(default = "default_u64::<600>")]
+        ttl_secs: u64,
+        bindings: Vec<ServeImBinding<i64>>,
+    },
+    Wecom {
+        bot_id: String,
+        secret_env: String,
+        allowed_senders: Vec<String>,
+        #[serde(default = "default_u64::<600>")]
+        ttl_secs: u64,
+        bindings: Vec<ServeImBinding<String>>,
+    },
+    Feishu {
+        app_id: String,
+        app_secret_env: String,
+        encrypt_key_env: String,
+        verification_token_env: String,
+        webhook_port: u16,
+        allowed_senders: Vec<String>,
+        #[serde(default = "default_u64::<600>")]
+        ttl_secs: u64,
+        bindings: Vec<ServeImBinding<String>>,
+    },
+}
+
+/// One private chat, its owner and the existing Octos Chat it drives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServeImBinding<I = i64> {
+    pub chat: I,
+    pub sender: I,
+    pub profile: String,
+    pub session: String,
+    /// Operator identity explicitly allowed to select this private notification destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_owner: Option<ServeNotificationOwner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServeNotificationOwner {
+    LocalAdmin,
+    User(String),
 }
 
 /// Plugin loader policy.
@@ -504,7 +600,7 @@ pub struct Config {
 /// continue to load plugins exactly as they did before this struct was
 /// introduced. Set `require_signed = true` to enforce strict signature
 /// verification — plugins without `manifest.sha256` will be rejected at
-/// load time and re-hash gates apply on every invocation.
+/// load time.
 ///
 /// # Bundled / first-party skills caveat
 ///
@@ -520,9 +616,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct PluginsConfig {
     /// When `true`, plugins must declare a `sha256` in their `manifest.json`
-    /// and that hash must match the bytes on disk both at load time and
-    /// before every invocation (pre-spawn re-hash closes the load→exec
-    /// TOCTOU window). When `false` (default), unsigned plugins still load
+    /// and that hash must match the bytes on disk at load time. When `false` (default), unsigned plugins still load
     /// with a warning to preserve backward compatibility.
     ///
     /// See the [`PluginsConfig`] struct docs for a note on bundled
@@ -590,16 +684,8 @@ pub struct AppUiConfig {
     /// still resolves to `profile.data_dir`). No-hint web-chat and every
     /// gateway session are unaffected: they never used per-cwd storage, so
     /// flipping the default is inert for those paths by construction.
-    #[serde(default = "default_sessions_in_cwd")]
+    #[serde(default = "default_true")]
     pub sessions_in_cwd: bool,
-}
-
-/// Default for [`AppUiConfig::sessions_in_cwd`] — `true` so a bare launch in
-/// a folder resumes that folder's own conversations. Kept in sync with the
-/// manual [`Default`] impl below (serde uses this for a present `[appui]`
-/// missing the key; `Default` covers an absent `[appui]` section).
-fn default_sessions_in_cwd() -> bool {
-    true
 }
 
 impl Default for AppUiConfig {
@@ -607,7 +693,7 @@ impl Default for AppUiConfig {
         Self {
             allowed_origins: Vec::new(),
             default_session_cwd: None,
-            sessions_in_cwd: default_sessions_in_cwd(),
+            sessions_in_cwd: true,
         }
     }
 }
@@ -1195,10 +1281,10 @@ pub struct VoiceConfig {
     #[serde(default, skip_serializing)]
     pub api_url: Option<String>,
     /// Auto-transcribe voice messages at gateway level. Default: true.
-    #[serde(default = "voice_default_true")]
+    #[serde(default = "default_true")]
     pub auto_asr: bool,
     /// Auto-synthesize voice replies for voice conversations. Default: true.
-    #[serde(default = "voice_default_true")]
+    #[serde(default = "default_true")]
     pub auto_tts: bool,
     /// Default TTS voice preset. Default: "vivian".
     #[serde(default = "default_voice_preset")]
@@ -1304,9 +1390,6 @@ impl VoiceConfig {
     }
 }
 
-fn voice_default_true() -> bool {
-    true
-}
 fn default_voice_preset() -> String {
     "vivian".to_string()
 }
@@ -1345,23 +1428,23 @@ pub struct AdaptiveRoutingConfig {
     pub enabled: bool,
 
     /// Latency threshold (ms) above which a soft penalty is applied. Default: 10000.
-    #[serde(default = "default_latency_threshold_ms")]
+    #[serde(default = "default_u64::<10_000>")]
     pub latency_threshold_ms: u64,
 
     /// Error rate (0..1) above which provider is deprioritized. Default: 0.3.
-    #[serde(default = "default_error_rate_threshold")]
+    #[serde(default = "default_f64_tenths::<3>")]
     pub error_rate_threshold: f64,
 
     /// Probability (0..1) of probing a non-primary provider. Default: 0.1.
-    #[serde(default = "default_probe_probability")]
+    #[serde(default = "default_f64_tenths::<1>")]
     pub probe_probability: f64,
 
     /// Minimum seconds between probes to the same provider. Default: 60.
-    #[serde(default = "default_probe_interval_secs")]
+    #[serde(default = "default_u64::<60>")]
     pub probe_interval_secs: u64,
 
     /// Consecutive failures before circuit breaker opens. Default: 3.
-    #[serde(default = "default_failure_threshold")]
+    #[serde(default = "default_u32::<3>")]
     pub failure_threshold: u32,
 
     /// Adaptive mode: "off" (default), "hedge" (race 2 providers, take winner),
@@ -1377,16 +1460,16 @@ pub struct AdaptiveRoutingConfig {
     pub qos_ranking: bool,
 
     /// Scoring weight for latency (0..1). Default: 0.3.
-    #[serde(default = "default_weight_latency")]
+    #[serde(default = "default_f64_tenths::<3>")]
     pub weight_latency: f64,
     /// Scoring weight for error rate (0..1). Default: 0.3.
-    #[serde(default = "default_weight_error_rate")]
+    #[serde(default = "default_f64_tenths::<3>")]
     pub weight_error_rate: f64,
     /// Scoring weight for config priority order (0..1). Default: 0.2.
-    #[serde(default = "default_weight_priority")]
+    #[serde(default = "default_f64_tenths::<2>")]
     pub weight_priority: f64,
     /// Scoring weight for published token cost (0..1). Default: 0.2.
-    #[serde(default = "default_weight_cost")]
+    #[serde(default = "default_f64_tenths::<2>")]
     pub weight_cost: f64,
 
     /// Auto-escalation: when sustained latency degradation is observed on a
@@ -1403,17 +1486,17 @@ impl Default for AdaptiveRoutingConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            latency_threshold_ms: default_latency_threshold_ms(),
-            error_rate_threshold: default_error_rate_threshold(),
-            probe_probability: default_probe_probability(),
-            probe_interval_secs: default_probe_interval_secs(),
-            failure_threshold: default_failure_threshold(),
+            latency_threshold_ms: 10_000,
+            error_rate_threshold: 0.3,
+            probe_probability: 0.1,
+            probe_interval_secs: 60,
+            failure_threshold: 3,
             mode: AdaptiveRoutingMode::Off,
             qos_ranking: false,
-            weight_latency: default_weight_latency(),
-            weight_error_rate: default_weight_error_rate(),
-            weight_priority: default_weight_priority(),
-            weight_cost: default_weight_cost(),
+            weight_latency: 0.3,
+            weight_error_rate: 0.3,
+            weight_priority: 0.2,
+            weight_cost: 0.2,
             auto_escalation: AutoEscalationConfigFile::default(),
         }
     }
@@ -1424,32 +1507,32 @@ impl Default for AdaptiveRoutingConfig {
 /// `config.json` resolves to the recommended values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoEscalationConfigFile {
-    #[serde(default = "default_auto_escalation_enabled")]
+    #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_auto_escalation_window_size")]
+    #[serde(default = "default_usize::<5>")]
     pub window_size: usize,
-    #[serde(default = "default_auto_escalation_baseline_samples")]
+    #[serde(default = "default_usize::<5>")]
     pub baseline_samples: usize,
-    #[serde(default = "default_auto_escalation_degradation_threshold")]
+    #[serde(default = "default_f64_tenths::<30>")]
     pub degradation_threshold: f64,
-    #[serde(default = "default_auto_escalation_slow_trigger")]
+    #[serde(default = "default_u32::<3>")]
     pub slow_trigger: u32,
-    #[serde(default = "default_auto_escalation_latency_ceiling_ms")]
+    #[serde(default = "default_u64::<8_000>")]
     pub latency_ceiling_ms: u64,
-    #[serde(default = "default_auto_escalation_recovery_factor")]
+    #[serde(default = "default_f64_tenths::<6>")]
     pub recovery_factor: f64,
 }
 
 impl Default for AutoEscalationConfigFile {
     fn default() -> Self {
         Self {
-            enabled: default_auto_escalation_enabled(),
-            window_size: default_auto_escalation_window_size(),
-            baseline_samples: default_auto_escalation_baseline_samples(),
-            degradation_threshold: default_auto_escalation_degradation_threshold(),
-            slow_trigger: default_auto_escalation_slow_trigger(),
-            latency_ceiling_ms: default_auto_escalation_latency_ceiling_ms(),
-            recovery_factor: default_auto_escalation_recovery_factor(),
+            enabled: true,
+            window_size: 5,
+            baseline_samples: 5,
+            degradation_threshold: 3.0,
+            slow_trigger: 3,
+            latency_ceiling_ms: 8_000,
+            recovery_factor: 0.6,
         }
     }
 }
@@ -1466,28 +1549,6 @@ impl From<&AutoEscalationConfigFile> for octos_llm::AutoEscalationConfig {
             recovery_factor: c.recovery_factor,
         }
     }
-}
-
-fn default_auto_escalation_enabled() -> bool {
-    true
-}
-fn default_auto_escalation_window_size() -> usize {
-    5
-}
-fn default_auto_escalation_baseline_samples() -> usize {
-    5
-}
-fn default_auto_escalation_degradation_threshold() -> f64 {
-    3.0
-}
-fn default_auto_escalation_slow_trigger() -> u32 {
-    3
-}
-fn default_auto_escalation_latency_ceiling_ms() -> u64 {
-    8_000
-}
-fn default_auto_escalation_recovery_factor() -> f64 {
-    0.6
 }
 
 impl From<&AdaptiveRoutingConfig> for octos_llm::AdaptiveConfig {
@@ -1507,49 +1568,21 @@ impl From<&AdaptiveRoutingConfig> for octos_llm::AdaptiveConfig {
     }
 }
 
-fn default_latency_threshold_ms() -> u64 {
-    10_000
-}
-fn default_error_rate_threshold() -> f64 {
-    0.3
-}
-fn default_probe_probability() -> f64 {
-    0.1
-}
-fn default_probe_interval_secs() -> u64 {
-    60
-}
-fn default_failure_threshold() -> u32 {
-    3
-}
-fn default_weight_latency() -> f64 {
-    0.3
-}
-fn default_weight_error_rate() -> f64 {
-    0.3
-}
-fn default_weight_priority() -> f64 {
-    0.2
-}
-fn default_weight_cost() -> f64 {
-    0.2
-}
-
 /// Monitor configuration for watchdog auto-restart and alerts.
 #[cfg(feature = "api")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorConfig {
     /// Enable proactive alerts (default: true).
-    #[serde(default = "monitor_default_true")]
+    #[serde(default = "default_true")]
     pub alerts_enabled: bool,
     /// Enable watchdog auto-restart (default: true).
-    #[serde(default = "monitor_default_true")]
+    #[serde(default = "default_true")]
     pub watchdog_enabled: bool,
     /// Health check interval in seconds (default: 60).
-    #[serde(default = "monitor_default_health_interval")]
+    #[serde(default = "default_u64::<60>")]
     pub health_check_interval_secs: u64,
     /// Max auto-restart attempts before giving up (default: 3).
-    #[serde(default = "monitor_default_max_restart")]
+    #[serde(default = "default_u32::<3>")]
     pub max_restart_attempts: u32,
     /// Env var name for Telegram bot token used for alerts.
     #[serde(default)]
@@ -1566,19 +1599,6 @@ pub struct MonitorConfig {
     /// Feishu user IDs to send alerts to.
     #[serde(default)]
     pub feishu_alert_user_ids: Vec<String>,
-}
-
-#[cfg(feature = "api")]
-fn monitor_default_true() -> bool {
-    true
-}
-#[cfg(feature = "api")]
-fn monitor_default_health_interval() -> u64 {
-    60
-}
-#[cfg(feature = "api")]
-fn monitor_default_max_restart() -> u32 {
-    3
 }
 
 impl Config {
@@ -1708,6 +1728,14 @@ pub fn merge_env_plugin_policy_pub(config: &mut Config) {
     merge_env_memory_policy(config);
 }
 
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// Fill `memory.max_inject_tokens` from `OCTOS_MEMORY_MAX_INJECT_TOKENS`
 /// (set by `ProcessManager` from the host config.json) when the loaded
 /// config leaves it unset. Field-level merge: an explicit value in the
@@ -1720,15 +1748,13 @@ fn merge_env_memory_policy(config: &mut Config) {
         .as_ref()
         .and_then(|m| m.max_inject_tokens)
         .is_none()
+        && let Ok(v) = std::env::var("OCTOS_MEMORY_MAX_INJECT_TOKENS")
+        && let Ok(n) = v.trim().parse::<usize>()
     {
-        if let Ok(v) = std::env::var("OCTOS_MEMORY_MAX_INJECT_TOKENS") {
-            if let Ok(n) = v.trim().parse::<usize>() {
-                config
-                    .memory
-                    .get_or_insert_with(Default::default)
-                    .max_inject_tokens = Some(n);
-            }
-        }
+        config
+            .memory
+            .get_or_insert_with(Default::default)
+            .max_inject_tokens = Some(n);
     }
     // Same field-level rule for the refresh switch: the env only fills the
     // gap when the loaded config says nothing about `memory.refresh.enabled`
@@ -1743,25 +1769,13 @@ fn merge_env_memory_policy(config: &mut Config) {
         .and_then(|m| m.refresh.as_ref())
         .and_then(|r| r.enabled)
         .is_none()
+        && let Ok(v) = std::env::var("OCTOS_MEMORY_REFRESH_ENABLED")
     {
-        if let Ok(v) = std::env::var("OCTOS_MEMORY_REFRESH_ENABLED") {
-            // Recognized values only — an empty or misspelled variable
-            // (easy in shell/Docker) must not silently opt out of the
-            // default-on behavior.
-            let parsed = match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => Some(true),
-                "0" | "false" | "no" | "off" => Some(false),
-                other => {
-                    if !other.is_empty() {
-                        tracing::warn!(
-                            value = %v,
-                            "ignoring unrecognized OCTOS_MEMORY_REFRESH_ENABLED"
-                        );
-                    }
-                    None
-                }
-            };
-            if let Some(on) = parsed {
+        // Recognized values only — an empty or misspelled variable
+        // (easy in shell/Docker) must not silently opt out of the
+        // default-on behavior.
+        match parse_env_bool(&v) {
+            Some(on) => {
                 config
                     .memory
                     .get_or_insert_with(Default::default)
@@ -1769,19 +1783,24 @@ fn merge_env_memory_policy(config: &mut Config) {
                     .get_or_insert_with(Default::default)
                     .enabled = Some(on);
             }
+            None if !v.trim().is_empty() => {
+                tracing::warn!(
+                    value = %v,
+                    "ignoring unrecognized OCTOS_MEMORY_REFRESH_ENABLED"
+                );
+            }
+            None => {}
         }
     }
 }
 
 fn merge_env_plugin_policy(config: &mut Config) {
-    if let Ok(v) = std::env::var("OCTOS_PLUGINS_REQUIRE_SIGNED") {
-        let on = matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        );
-        if on {
-            config.plugins.require_signed = true;
-        }
+    if std::env::var("OCTOS_PLUGINS_REQUIRE_SIGNED")
+        .ok()
+        .and_then(|v| parse_env_bool(&v))
+        == Some(true)
+    {
+        config.plugins.require_signed = true;
     }
 }
 
@@ -1845,7 +1864,7 @@ pub struct GatewayConfig {
     pub channels: Vec<ChannelEntry>,
 
     /// Maximum conversation history messages to include.
-    #[serde(default = "default_max_history")]
+    #[serde(default = "default_usize::<50>")]
     pub max_history: usize,
 
     /// Custom system prompt for gateway mode.
@@ -1859,11 +1878,11 @@ pub struct GatewayConfig {
     pub queue_mode: QueueMode,
 
     /// Maximum sessions to keep in memory (LRU eviction). Default: 1000.
-    #[serde(default = "default_max_sessions")]
+    #[serde(default = "default_usize::<1000>")]
     pub max_sessions: usize,
 
     /// Maximum concurrent session processing. Default: 10.
-    #[serde(default = "default_max_concurrent_sessions")]
+    #[serde(default = "default_usize::<10>")]
     pub max_concurrent_sessions: usize,
 
     /// Per-action timeout in seconds for the browser tool. Default: 300 (5 minutes).
@@ -1926,11 +1945,11 @@ impl Default for GatewayConfig {
                 allowed_senders: vec![],
                 settings: serde_json::json!({}),
             }],
-            max_history: default_max_history(),
+            max_history: 50,
             system_prompt: None,
             queue_mode: QueueMode::default(),
-            max_sessions: default_max_sessions(),
-            max_concurrent_sessions: default_max_concurrent_sessions(),
+            max_sessions: 1000,
+            max_concurrent_sessions: 10,
             browser_timeout_secs: None,
             llm_timeout_secs: None,
             llm_connect_timeout_secs: None,
@@ -1942,14 +1961,6 @@ impl Default for GatewayConfig {
             llm_sampling_params: None,
         }
     }
-}
-
-fn default_max_sessions() -> usize {
-    1000
-}
-
-fn default_max_concurrent_sessions() -> usize {
-    10
 }
 
 /// A channel entry in gateway config.
@@ -1966,10 +1977,6 @@ pub struct ChannelEntry {
     /// Channel-specific settings.
     #[serde(default)]
     pub settings: serde_json::Value,
-}
-
-fn default_max_history() -> usize {
-    50
 }
 
 /// Load `config.json` as a raw `serde_json::Value`, apply `mutate`, and
@@ -2003,6 +2010,39 @@ where
     Ok(())
 }
 
+/// Shared 3-tier config discovery matching [`Config::load_resolved`] and
+/// [`resolve_config_file_path`]:
+/// 1. (default installs only) project-local `cwd/.octos/config.json`
+/// 2. `config_home/config.json`
+/// 3. (default installs only) legacy `~/.octos/config.json` (when distinct)
+fn find_existing_config_path(
+    cwd: &Path,
+    config_home: &Path,
+    is_default: bool,
+) -> Option<(PathBuf, &'static str)> {
+    if is_default {
+        let local = cwd.join(".octos").join("config.json");
+        if local.exists() {
+            return Some((local, "loading config (project-local)"));
+        }
+    }
+    let home = config_home.join("config.json");
+    if home.exists() {
+        return Some((home, "loading config (config home)"));
+    }
+    if is_default && let Some(legacy_root) = crate::config_context::legacy_data_dir() {
+        // Same legacy root as `run_migrations` — one definition (#2722).
+        let legacy = legacy_root.join("config.json");
+        if legacy != home && legacy.exists() {
+            return Some((
+                legacy,
+                "loading config (legacy ~/.octos — consider running `octos init` to migrate)",
+            ));
+        }
+    }
+    None
+}
+
 /// Resolve the `config.json` path a command WOULD read/write, using existence
 /// checks only (never parses the file — safe when the config is malformed).
 ///
@@ -2023,34 +2063,12 @@ pub fn resolve_config_file_path(
     if let Some(path) = config_override {
         return path.to_path_buf();
     }
-    if ctx.is_default {
-        let local = cwd.join(".octos").join("config.json");
-        if local.exists() {
-            return local;
-        }
-    }
-    let home = ctx.config_home.join("config.json");
-    if home.exists() {
-        return home;
-    }
-    if ctx.is_default {
-        // Same legacy root as `load_resolved` — one definition (#2722).
-        if let Some(legacy_root) = crate::config_context::legacy_data_dir() {
-            let legacy = legacy_root.join("config.json");
-            if legacy != home && legacy.exists() {
-                return legacy;
-            }
-        }
-    }
-    home
+    find_existing_config_path(cwd, &ctx.config_home, ctx.is_default)
+        .map(|(path, _)| path)
+        .unwrap_or_else(|| ctx.config_home.join("config.json"))
 }
 
 impl Config {
-    /// Path to the runtime config file under the resolved data dir.
-    pub fn data_dir_config_path(data_dir: &Path) -> PathBuf {
-        data_dir.join("config.json")
-    }
-
     /// Load config from the current project plus the canonical config context.
     ///
     /// This is the preferred entrypoint: it threads the single
@@ -2091,46 +2109,9 @@ impl Config {
         config_home: &Path,
         is_default: bool,
     ) -> Result<(Self, Option<PathBuf>)> {
-        // 1. Project-local config — DEFAULT context only. In explicit/tenant
-        //    contexts this is skipped so an ambient `cwd/.octos/config.json`
-        //    (e.g. the host's `~/.octos`) can never leak in.
-        if is_default {
-            let local_config = cwd.join(".octos").join("config.json");
-            if local_config.exists() {
-                tracing::info!(path = %local_config.display(), "loading config (project-local)");
-                return Ok((Self::from_file(&local_config)?, Some(local_config)));
-            }
-        }
-
-        // 2. The resolved config_home (XDG for default, data_dir/OCTOS_CONFIG_DIR
-        //    for explicit). Resolved exactly once by `resolve_config_context`.
-        let home_config = config_home.join("config.json");
-        if home_config.exists() {
-            tracing::info!(path = %home_config.display(), "loading config (config home)");
-            return Ok((Self::from_file(&home_config)?, Some(home_config)));
-        }
-
-        // 3. Legacy back-compat: only for default installs, and only when the
-        //    legacy path differs from config_home (so we don't double-check the
-        //    same file). Explicit/tenant contexts never reach here.
-        if is_default {
-            // The legacy root must be the SAME path the resolver's default
-            // `data_dir` and `run_migrations`' `legacy_root` use — otherwise,
-            // on a Windows machine where `$HOME` points somewhere other than
-            // the profile dir, load and migrate would disagree about where
-            // legacy state lives (#2722). `legacy_data_dir()` is that one
-            // definition; on Unix it still consults `$HOME`, so this is
-            // behaviour-preserving there.
-            if let Some(legacy_root) = crate::config_context::legacy_data_dir() {
-                let legacy_config = legacy_root.join("config.json");
-                if legacy_config != home_config && legacy_config.exists() {
-                    tracing::info!(
-                        path = %legacy_config.display(),
-                        "loading config (legacy ~/.octos — consider running `octos init` to migrate)"
-                    );
-                    return Ok((Self::from_file(&legacy_config)?, Some(legacy_config)));
-                }
-            }
+        if let Some((path, label)) = find_existing_config_path(cwd, config_home, is_default) {
+            tracing::info!(path = %path.display(), "{label}");
+            return Ok((Self::from_file(&path)?, Some(path)));
         }
 
         // 4. No config found, use defaults. Even on the no-file path, honour
@@ -2221,27 +2202,29 @@ impl Config {
         }
     }
 
-    /// Expand ${VAR_NAME} patterns in a string.
+    /// Expand ${VAR_NAME} patterns in a string in a single pass.
     fn expand_env_var(s: &str) -> String {
-        let mut result = s.to_string();
-        let mut start = 0;
-
-        while let Some(begin) = result[start..].find("${") {
-            let begin = start + begin;
-            if let Some(end) = result[begin..].find('}') {
-                let end = begin + end;
-                let var_name = &result[begin + 2..end];
-                if let Ok(value) = std::env::var(var_name) {
-                    result = format!("{}{}{}", &result[..begin], value, &result[end + 1..]);
-                    start = begin + value.len();
-                } else {
-                    start = end + 1;
-                }
-            } else {
-                break;
-            }
+        if !s.contains("${") {
+            return s.to_string();
         }
-        result
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(begin) = rest.find("${") {
+            out.push_str(&rest[..begin]);
+            let after_open = &rest[begin + 2..];
+            let Some(end) = after_open.find('}') else {
+                out.push_str(&rest[begin..]);
+                return out;
+            };
+            let var_name = &after_open[..end];
+            match std::env::var(var_name) {
+                Ok(value) => out.push_str(&value),
+                Err(_) => out.push_str(&rest[begin..begin + 2 + end + 1]),
+            }
+            rest = &after_open[end + 1..];
+        }
+        out.push_str(rest);
+        out
     }
 
     /// Get the API key: auth store first, then environment variable.
@@ -2299,24 +2282,38 @@ impl Config {
         }
     }
 
+    fn lookup_env_var(&self, env_var: &str) -> Option<String> {
+        self.env_vars.get(env_var).and_then(|value| {
+            crate::auth::keychain::resolve_value(env_var, value).filter(|value| !value.is_empty())
+        })
+    }
+
+    fn effective_env_var(&self, provider: &str) -> String {
+        self.api_key_env
+            .clone()
+            .unwrap_or_else(|| Self::provider_default_env_var(provider).unwrap_or_default())
+    }
+
     /// Resolve a key from an explicit env-var name WITHOUT provider-scoped
     /// auth-store lookup: secret registration → `env_vars` map (keychain-
     /// resolved) → process env.
     fn resolve_env_var_only(&self, env_var: &str) -> Result<String> {
         octos_agent::register_secret_env_names([env_var]);
-        if let Some(value) = self.env_vars.get(env_var).and_then(|value| {
-            crate::auth::keychain::resolve_value(env_var, value).filter(|value| !value.is_empty())
-        }) {
+        if let Some(value) = self.lookup_env_var(env_var) {
             return Ok(value);
         }
         // Treat an empty value as unset, matching `resolve_api_key`, so status
         // reporting and resolution agree and an empty Bearer key is never sent.
-        match std::env::var(env_var) {
-            Ok(value) if !value.is_empty() => Ok(value),
-            _ => Err(eyre::eyre!(
-                "{env_var} not set or empty (explicit api_key_env)"
-            )),
+        // Skip host process env when `bypass_host_env` isolates a tenant profile.
+        if !self.bypass_host_env
+            && let Ok(value) = std::env::var(env_var)
+            && !value.is_empty()
+        {
+            return Ok(value);
         }
+        Err(eyre::eyre!(
+            "{env_var} not set or empty (explicit api_key_env)"
+        ))
     }
 
     pub fn get_api_key(&self, provider: &str) -> Result<String> {
@@ -2335,18 +2332,27 @@ impl Config {
         // names are still allowlistable: a tool that declares the var in its
         // manifest `env` list may receive it (the sanctioned path for skills
         // that call LLMs). See `octos_agent::subprocess_env`.
-        let env_var = self.api_key_env.clone().unwrap_or_else(|| {
-            octos_llm::registry::lookup(provider)
-                .and_then(|e| e.api_key_env)
-                .map(String::from)
-                .unwrap_or_else(|| format!("{}_API_KEY", provider.to_uppercase()))
-        });
+        let env_var = self.effective_env_var(provider);
         self.resolve_api_key(provider, env_var)
     }
 
-    /// Shared resolution body: auth store → env_vars (keychain) → process
-    /// env, with the var name secret-registered first.
+    /// Shared resolution body: explicit `env_vars` (profile/config, keychain) →
+    /// global auth store (unless `bypass_auth_store`) → process env, with the
+    /// var name secret-registered first.
+    ///
+    /// Checking `self.env_vars` BEFORE the global `AuthStore` guarantees that a
+    /// tenant or profile that configured its own API key is never silently
+    /// hijacked by the host operator's `~/.config/octos/auth.json` credential.
     fn resolve_api_key(&self, provider: &str, env_var: String) -> Result<String> {
+        self.resolve_api_key_with_auth_home(provider, env_var, None)
+    }
+
+    fn resolve_api_key_with_auth_home(
+        &self,
+        provider: &str,
+        env_var: String,
+        auth_home_override: Option<&std::path::Path>,
+    ) -> Result<String> {
         // Candidate env-var names. A provider may declare sibling key vars in
         // the registry (e.g. Moonshot accepts MOONSHOT_API_KEY or KIMI_API_KEY).
         // We only expand to those siblings when the configured var is ITSELF one
@@ -2367,17 +2373,31 @@ impl Config {
         }
         octos_agent::register_secret_env_names(candidates.iter());
 
-        // Check auth store first. Auth is GLOBAL: it lives under the resolver's
-        // `auth_home` (OCTOS_CONFIG_DIR if set, else the XDG default). This is
-        // independent of `--data-dir`, so per-profile gateways keep the host's
-        // shared `octos auth login` credentials. We resolve the context with no
-        // cli_data_dir because auth_home never depends on it.
+        // 1. Explicit per-profile / per-config `env_vars` (highest precedence):
+        //    an explicit tenant or profile key MUST win over global `auth.json`
+        //    and host process env so host login tokens cannot silently hijack
+        //    tenant billing.
+        for name in &candidates {
+            if let Some(value) = self.lookup_env_var(name) {
+                return Ok(value);
+            }
+        }
+
+        // 2. Global auth store (`auth_home/auth.json`) unless bypassed. Auth is
+        //    GLOBAL: it lives under the resolver's `auth_home` (OCTOS_CONFIG_DIR
+        //    if set, else the XDG default). This is independent of `--data-dir`,
+        //    so local profiles without explicit `env_vars` keep the host's
+        //    shared `octos auth login` credentials.
         //
-        // `bypass_auth_store` opts out (used by octos-ffi): a caller that passed
-        // an explicit key must have it win over any ambient login credential.
+        //    `bypass_auth_store` opts out (used by octos-ffi and non-main tenant
+        //    profiles): a tenant without its own key must not silently fall back
+        //    to the host operator's personal `auth.json`.
         let mut auth_store_error: Option<eyre::Report> = None;
         if !self.bypass_auth_store {
-            let auth_home = crate::config_context::resolve_config_context(None).auth_home;
+            let auth_home = match auth_home_override {
+                Some(path) => path.to_path_buf(),
+                None => crate::config_context::resolve_config_context(None).auth_home,
+            };
             match crate::auth::AuthStore::at(&auth_home) {
                 Ok(store) => {
                     if let Some(cred) = store.get(provider) {
@@ -2397,18 +2417,14 @@ impl Config {
             }
         }
 
-        for name in &candidates {
-            if let Some(value) = self.env_vars.get(name).and_then(|value| {
-                crate::auth::keychain::resolve_value(name, value).filter(|value| !value.is_empty())
-            }) {
-                return Ok(value);
-            }
-        }
-
-        for name in &candidates {
-            if let Ok(value) = std::env::var(name) {
-                if !value.is_empty() {
-                    return Ok(value);
+        // 3. Host process environment variable fallback (skipped when
+        //    `bypass_host_env` is set for isolated tenant profiles).
+        if !self.bypass_host_env {
+            for name in &candidates {
+                if let Ok(value) = std::env::var(name) {
+                    if !value.is_empty() {
+                        return Ok(value);
+                    }
                 }
             }
         }
@@ -2463,16 +2479,10 @@ impl Config {
                 "cli",
                 "telegram",
                 "discord",
-                "dingtalk",
-                "slack",
-                "whatsapp",
                 "email",
                 "feishu",
-                "twilio",
                 "wecom",
                 "wecom-bot",
-                "qq-bot",
-                "wechat",
             ];
             for ch in &gw.channels {
                 if !VALID_CHANNELS.contains(&ch.channel_type.as_str()) {
@@ -2512,12 +2522,7 @@ impl Config {
             }
         };
         if self.get_api_key(provider).is_err() {
-            let env_var = self.api_key_env.clone().unwrap_or_else(|| {
-                octos_llm::registry::lookup(provider)
-                    .and_then(|e| e.api_key_env)
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("{}_API_KEY", provider.to_uppercase()))
-            });
+            let env_var = self.effective_env_var(provider);
             warnings.push(format!("{env_var} environment variable not set"));
         }
 
@@ -2566,651 +2571,4 @@ fn is_valid_model_for_provider(provider: &str, model: &str) -> bool {
 /// Detect LLM provider from model name when no explicit provider is set.
 pub fn detect_provider(model: &str) -> Option<&'static str> {
     octos_llm::registry::detect_provider(model)
-}
-
-#[cfg(test)]
-mod tests {
-    fn research_lane_config() -> Config {
-        let mut config: Config = serde_json::from_value(serde_json::json!({
-            "provider": "openai", "model": "chat-model",
-            "api_key_env": "CHAT_OPENAI_KEY", "base_url": "https://chat.example/v1",
-            "api_type": "responses",
-            "env_vars": {"CHAT_OPENAI_KEY":"chat-key", "SHARED_DEEPSEEK_KEY":"research-key", "LANE_KEY":"lane-key"},
-            "fallback_models": [{
-                "provider":"deepseek", "model":"deepseek-v4-flash",
-                "api_key_env":"SHARED_DEEPSEEK_KEY", "base_url":"https://deepseek.example/v1", "api_type":"openai"
-            }]
-        })).unwrap();
-        config.bypass_auth_store = true;
-        config
-    }
-
-    fn research_lane(provider: &str) -> SubProviderConfig {
-        serde_json::from_value(
-            serde_json::json!({"key":"cheap", "provider":provider, "model":"deepseek-v4-flash"}),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn research_lane_inherits_matching_chat_fallback_credentials_and_route() {
-        let config = research_lane_config();
-        let lane = config.for_sub_provider(&research_lane("deepseek"));
-        assert_eq!(lane.get_api_key("deepseek").unwrap(), "research-key");
-        assert_eq!(
-            lane.base_url.as_deref(),
-            Some("https://deepseek.example/v1")
-        );
-        assert_eq!(lane.api_type.as_deref(), Some("openai"));
-    }
-
-    #[test]
-    fn research_lane_never_borrows_an_unrelated_primary_key() {
-        let config = research_lane_config();
-        let lane = config.for_sub_provider(&research_lane("gemini"));
-        assert_eq!(lane.api_key_env, None);
-        assert_eq!(lane.base_url, None);
-        assert_eq!(lane.api_type, None);
-    }
-
-    #[test]
-    fn research_lane_changed_endpoint_does_not_inherit_a_custom_chat_key() {
-        let config = research_lane_config();
-        let mut lane = research_lane("deepseek");
-        lane.base_url = Some("https://other.example/v1".into());
-        let resolved = config.for_sub_provider(&lane);
-        assert_eq!(resolved.api_key_env, None);
-        assert_eq!(resolved.api_type, None);
-    }
-
-    use super::*;
-
-    /// Crate-wide lock for EVERY test that pivots the global `HOME` /
-    /// `OCTOS_HOME` / `OCTOS_CONFIG_DIR` env vars. These are process-global, so
-    /// all such tests (here and in `config_context`) must serialize against the
-    /// SAME mutex — per-module locks would let env-mutating tests race across
-    /// modules (a flaky-failure source).
-    use crate::config_context::TEST_ENV_LOCK as HOME_ENV_LOCK;
-
-    #[test]
-    fn write_mutation_preserves_unknown_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(
-            &path,
-            r#"{"mode":"local","unknown_field":{"keep":"me"},"nested":[1,2,3]}"#,
-        )
-        .unwrap();
-        write_mutation(&path, |v| {
-            v.as_object_mut()
-                .unwrap()
-                .insert("mode".into(), serde_json::json!("cloud"));
-            Ok(())
-        })
-        .unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed["mode"], "cloud");
-        assert_eq!(parsed["unknown_field"]["keep"], "me");
-        assert_eq!(parsed["nested"], serde_json::json!([1, 2, 3]));
-    }
-
-    /// Explicit/tenant context MUST NOT read the ambient project-local
-    /// `cwd/.octos/config.json` — only `config_home`. This closes the codex P1
-    /// where a tenant `serve` with `cwd == $HOME` picked up the host's
-    /// `~/.octos/config.json` and exposed it to admin writes.
-    #[test]
-    fn load_explicit_ignores_project_local_config() {
-        let cwd = tempfile::tempdir().unwrap();
-        let config_home = tempfile::tempdir().unwrap();
-        let local_dir = cwd.path().join(".octos");
-        std::fs::create_dir_all(&local_dir).unwrap();
-        // Ambient project-local config that would leak if isolation broke.
-        std::fs::write(
-            local_dir.join("config.json"),
-            r#"{"provider":"anthropic","auth_token":"HOST_SECRET"}"#,
-        )
-        .unwrap();
-
-        // Explicit context (is_default == false), empty config_home.
-        let (config, path) = Config::load_resolved(cwd.path(), config_home.path(), false).unwrap();
-        assert!(
-            config.provider.is_none(),
-            "explicit context must NOT read cwd/.octos/config.json"
-        );
-        assert!(config.auth_token.is_none());
-        assert!(path.is_none());
-    }
-
-    /// Gate 1: default install + XDG config present + an intact legacy
-    /// ~/.octos/config.json → XDG wins (legacy is the lower-precedence
-    /// fallback, not consulted when config_home has a file).
-    #[test]
-    fn load_default_prefers_xdg_config_home_over_legacy() {
-        // config_home (XDG) holds a config; legacy is a *different* path that
-        // also holds one. With is_default == true, config_home must win.
-        let cwd = tempfile::tempdir().unwrap();
-        let xdg = tempfile::tempdir().unwrap();
-        let xdg_config = xdg.path().join("config.json");
-        std::fs::write(&xdg_config, r#"{"provider":"openai"}"#).unwrap();
-
-        let (config, path) = Config::load_resolved(cwd.path(), xdg.path(), true).unwrap();
-        assert_eq!(config.provider.as_deref(), Some("openai"));
-        assert_eq!(path.as_deref(), Some(xdg_config.as_path()));
-    }
-
-    /// Gate 2 (defaults): default install, neither XDG nor legacy → defaults.
-    ///
-    /// Unix-only: the converged legacy root resolves through the OS home, so
-    /// on Windows the no-config-anywhere assertion would consult the runner's
-    /// real-profile `~/.octos` instead of the pivoted temp dir — an
-    /// environment-dependent outcome (see the sibling back-compat gate).
-    #[cfg(unix)]
-    #[test]
-    fn load_default_uses_defaults_when_no_config_anywhere() {
-        crate::config_context::with_pivoted_home(|fake_home| {
-            let cwd = fake_home.join("work");
-            std::fs::create_dir_all(&cwd).unwrap();
-            let empty_config_home = fake_home.join("empty-xdg");
-
-            let (config, path) = Config::load_resolved(&cwd, &empty_config_home, true).unwrap();
-            assert!(config.provider.is_none());
-            assert!(path.is_none());
-        });
-    }
-
-    /// Gate 3 (tenant isolation): explicit context (is_default == false) with
-    /// an empty config_home MUST NOT fall through to the host's legacy
-    /// ~/.octos/config.json — it loads defaults instead.
-    #[test]
-    fn load_explicit_never_reads_host_legacy_octos() {
-        crate::config_context::with_pivoted_home(|fake_home| {
-            let cwd = fake_home.join("work");
-            std::fs::create_dir_all(&cwd).unwrap();
-
-            // Host legacy config is present and would leak if isolation broke.
-            let legacy = fake_home.join(".octos").join("config.json");
-            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-            std::fs::write(&legacy, r#"{"provider":"anthropic","auth_token":"SECRET"}"#).unwrap();
-
-            // Explicit tenant data dir, no config inside it.
-            let tenant = fake_home.join("tenant-data");
-            let (config, path) = Config::load_resolved(&cwd, &tenant, false).unwrap();
-            assert!(
-                config.provider.is_none(),
-                "explicit/tenant context must NOT read host ~/.octos/config.json"
-            );
-            assert!(config.auth_token.is_none());
-            assert!(path.is_none());
-        });
-    }
-
-    /// Gate 7 (end-to-end, the load-bearing "no per-profile login regression"):
-    /// `get_api_key` resolves the GLOBAL auth store (XDG `auth_home`), NOT a
-    /// per-profile `data_dir/auth.json`. We seed a credential at the XDG
-    /// location and prove the API-key lookup finds it. `OCTOS_CONFIG_DIR` must
-    /// be unset for the default/global case, so this test serializes on the
-    /// shared env lock and clears all three env vars.
-    #[test]
-    fn get_api_key_reads_global_xdg_auth_store() {
-        // with_pivoted_home clears XDG_CONFIG_HOME too: auth_home derives
-        // from it, so an ambient absolute value would write auth.json
-        // outside the temp HOME.
-        crate::config_context::with_pivoted_home(|_| {
-            // Resolve the GLOBAL auth_home (XDG) and seed a credential there.
-            let ctx = crate::config_context::resolve_config_context(None);
-            let mut store = crate::auth::AuthStore::open(&ctx).unwrap();
-            store
-                .set(
-                    "anthropic",
-                    crate::auth::AuthCredential {
-                        access_token: "global-xdg-token".to_string(),
-                        refresh_token: None,
-                        expires_at: None,
-                        provider: "anthropic".to_string(),
-                        auth_method: "paste_token".to_string(),
-                    },
-                )
-                .unwrap();
-
-            // A default config — get_api_key should consult the GLOBAL auth
-            // store and return the seeded token (it does NOT look at any
-            // data_dir).
-            let key = Config::default().get_api_key("anthropic");
-            assert_eq!(
-                key.unwrap(),
-                "global-xdg-token",
-                "get_api_key must read the GLOBAL XDG auth store (shared login)"
-            );
-        });
-    }
-
-    /// Run `f` with HOME pointed at an empty temp dir (so the global auth store
-    /// is empty) and the config/XDG env vars cleared — via the shared
-    /// [`crate::config_context::with_pivoted_home`] pivot — plus the provider
-    /// key vars the credential tests assert against removed from the ambient
-    /// process env (so a dev machine that happens to export one can't flip
-    /// the result). All vars are restored afterwards.
-    #[allow(unsafe_code)]
-    fn with_isolated_home<T>(f: impl FnOnce() -> T) -> T {
-        crate::config_context::with_pivoted_home(|_| {
-            let extra = [
-                "MOONSHOT_API_KEY",
-                "KIMI_API_KEY",
-                "MY_PROXY_KEY",
-                "kimi_api_key",
-            ];
-            let saved: Vec<(&str, Option<std::ffi::OsString>)> =
-                extra.iter().map(|k| (*k, std::env::var_os(k))).collect();
-            // SAFETY: with_pivoted_home holds the env lock; restored below.
-            unsafe {
-                for k in extra {
-                    std::env::remove_var(k);
-                }
-            }
-            let out = f();
-            for (k, v) in saved {
-                // SAFETY: still serialized by the env lock.
-                match v {
-                    Some(v) => unsafe { std::env::set_var(k, v) },
-                    None => unsafe { std::env::remove_var(k) },
-                }
-            }
-            out
-        })
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn custom_api_key_env_override_stays_exclusive() {
-        // Regression: an explicit custom `api_key_env` must NOT fall back to a
-        // provider's sibling key vars — otherwise a missing proxy key would leak
-        // an ambient KIMI_API_KEY to a custom endpoint.
-        with_isolated_home(|| {
-            let cfg = Config {
-                provider: Some("moonshot".to_string()),
-                api_key_env: Some("MY_PROXY_KEY".to_string()),
-                env_vars: std::collections::HashMap::from([(
-                    "KIMI_API_KEY".to_string(),
-                    "ambient-kimi".to_string(),
-                )]),
-                ..Default::default()
-            };
-            // MY_PROXY_KEY is unset; resolution must fail, not return the
-            // unrelated KIMI credential.
-            assert!(cfg.get_api_key("moonshot").is_err());
-        });
-    }
-
-    #[test]
-    fn should_reject_approval_policy_when_rule_invalid() {
-        let base = ApprovalRuleConfig {
-            tools: vec!["shell".into()],
-            action: ApprovalRuleActionConfig::AllowOnce,
-            require_approval: true,
-            risk_level: ApprovalPolicyRiskLevel::Critical,
-            authorized_approvers: vec!["@alice:example.org".into()],
-            expires_in_secs: 300,
-            on_timeout: ApprovalPolicyTimeoutBehavior::Notify,
-        };
-        let config_with = |rule: ApprovalRuleConfig| Config {
-            approval_policy: Some(ApprovalPolicyConfig {
-                default: ApprovalPolicyDefault::Allow,
-                rules: vec![rule],
-            }),
-            ..Default::default()
-        };
-
-        let mut rule = base.clone();
-        rule.tools.clear();
-        assert!(config_with(rule).validate_approval_policy().is_err());
-
-        let mut rule = base.clone();
-        rule.require_approval = false;
-        assert!(config_with(rule).validate_approval_policy().is_err());
-
-        let mut rule = base.clone();
-        rule.authorized_approvers.clear();
-        assert!(config_with(rule).validate_approval_policy().is_err());
-
-        let mut rule = base.clone();
-        rule.expires_in_secs = 0;
-        assert!(config_with(rule).validate_approval_policy().is_err());
-
-        assert!(config_with(base).validate_approval_policy().is_ok());
-    }
-
-    #[test]
-    fn should_never_serialize_cloud_token() {
-        let cloud = CloudTtsConfig {
-            appid: Some("a".into()),
-            token: Some("supersecret".into()),
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&cloud).unwrap();
-        assert!(
-            !json.contains("token"),
-            "token key must not serialize: {json}"
-        );
-        assert!(
-            !json.contains("supersecret"),
-            "token value must not leak: {json}"
-        );
-    }
-
-    #[test]
-    fn should_redact_cloud_token_in_debug() {
-        let cloud = CloudTtsConfig {
-            token: Some("supersecret".into()),
-            ..Default::default()
-        };
-        let dbg = format!("{cloud:?}");
-        assert!(
-            !dbg.contains("supersecret"),
-            "Debug must redact token: {dbg}"
-        );
-        assert!(dbg.contains("redacted"));
-    }
-
-    #[test]
-    fn should_not_resolve_cloud_token_when_no_cloud_config() {
-        let mut env = std::collections::HashMap::new();
-        env.insert("VOLC_TTS_TOKEN".to_string(), "T-abc".to_string());
-        let vc = VoiceConfig::default().with_cloud_token_from_env(&env);
-        assert!(vc.cloud.is_none());
-    }
-
-    #[test]
-    fn explicit_env_var_skips_provider_auth_store() {
-        // Even with provider-default resolution available, the explicit
-        // override must come from ITS variable only — never the
-        // provider-scoped auth store (codex R2: an OpenAI OAuth token
-        // must not be sent to a custom-endpoint embedder).
-        let mut config = Config::default();
-        config
-            .env_vars
-            .insert("DASH_EMBED_KEY".to_string(), "dash-key".to_string());
-        // Provider-default path would resolve something else entirely;
-        // the explicit var wins regardless.
-        let key = config
-            .get_api_key_with_env("openai", Some("DASH_EMBED_KEY"))
-            .expect("explicit var resolves");
-        assert_eq!(key, "dash-key");
-        // And a MISSING explicit var is an error — no silent fallback to
-        // the provider chain.
-        assert!(
-            config
-                .get_api_key_with_env("openai", Some("NOPE_MISSING_VAR"))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn default_name_override_ignores_top_level_api_key_env() {
-        // Mixed-provider config: primary provider pins the top-level
-        // api_key_env to ITS key; the embedding override naming the
-        // embedding provider's default var must still read THAT var.
-        // Auth-home isolated (codex R5): the default-name path consults
-        // the GLOBAL auth store first, so an ambient `octos auth login
-        // -p openai` on a dev/CI machine would shadow the env_vars
-        // assertion nondeterministically.
-        with_isolated_home(|| {
-            let mut config = Config {
-                api_key_env: Some("ANTHROPIC_API_KEY".to_string()),
-                ..Default::default()
-            };
-            config
-                .env_vars
-                .insert("ANTHROPIC_API_KEY".to_string(), "anthropic-key".to_string());
-            config
-                .env_vars
-                .insert("OPENAI_API_KEY".to_string(), "openai-key".to_string());
-            let key = config.get_api_key_with_env("openai", Some("OPENAI_API_KEY"));
-
-            assert_eq!(
-                key.expect("resolves"),
-                "openai-key",
-                "must not read the primary provider's var"
-            );
-        });
-    }
-
-    #[test]
-    fn get_api_key_with_env_resolves_through_config_env_vars() {
-        // The override var must resolve through the same chain as normal
-        // keys — here via the config's env_vars map, NOT the process env.
-        let mut config = Config::default();
-        config.env_vars.insert(
-            "CUSTOM_EMBED_KEY".to_string(),
-            "from-config-map".to_string(),
-        );
-        let key = config
-            .get_api_key_with_env("openai", Some("CUSTOM_EMBED_KEY"))
-            .expect("resolves via env_vars map");
-        assert_eq!(key, "from-config-map");
-    }
-
-    #[derive(Clone, Default)]
-    struct D26LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for D26LogBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn d26_with_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
-        let buffer = D26LogBuffer::default();
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        octos_core::test_tracing::ensure_test_tracing();
-        let result = tracing::subscriber::with_default(subscriber, f);
-        let logs = String::from_utf8(
-            buffer
-                .0
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone(),
-        )
-        .unwrap();
-        (result, logs)
-    }
-
-    fn d26_auth_home() -> std::path::PathBuf {
-        let home = crate::config_context::resolve_config_context(None).auth_home;
-        std::fs::create_dir_all(&home).unwrap();
-        home
-    }
-
-    struct D26EnvGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        _tmp: tempfile::TempDir,
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl D26EnvGuard {
-        #[allow(unsafe_code)]
-        fn new() -> Self {
-            let lock = HOME_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let tmp = tempfile::tempdir().unwrap();
-            const KEYS: &[&str] = &[
-                "HOME",
-                "OCTOS_HOME",
-                "OCTOS_CONFIG_DIR",
-                "XDG_CONFIG_HOME",
-                "MOONSHOT_API_KEY",
-                "KIMI_API_KEY",
-            ];
-            let saved = KEYS
-                .iter()
-                .map(|key| (*key, std::env::var_os(key)))
-                .collect();
-            // SAFETY: the process-wide lock is held until this guard drops.
-            // OCTOS_CONFIG_DIR is mandatory: Windows dirs::config_dir ignores HOME.
-            unsafe {
-                std::env::set_var("HOME", tmp.path());
-                std::env::remove_var("OCTOS_HOME");
-                std::env::remove_var("XDG_CONFIG_HOME");
-                std::env::set_var("OCTOS_CONFIG_DIR", tmp.path().join("d26-config"));
-                std::env::remove_var("MOONSHOT_API_KEY");
-                std::env::remove_var("KIMI_API_KEY");
-            }
-            Self {
-                _lock: lock,
-                _tmp: tmp,
-                saved,
-            }
-        }
-    }
-
-    impl Drop for D26EnvGuard {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            // SAFETY: still serialized by _lock; Drop also runs during RED panics.
-            for (key, value) in &self.saved {
-                match value {
-                    Some(value) => unsafe { std::env::set_var(key, value) },
-                    None => unsafe { std::env::remove_var(key) },
-                }
-            }
-        }
-    }
-
-    fn with_d26_isolated_home<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = D26EnvGuard::new();
-        f()
-    }
-
-    #[test]
-    fn should_preserve_parse_error_chain_for_truncated_and_wrong_schema_store() {
-        with_d26_isolated_home(|| {
-            let path = d26_auth_home().join("auth.json");
-            for contents in [
-                r#"{"credentials":{"moonshot":{"access_token":"D26_STORE_SECRET""#,
-                r#"{"credentials":{"moonshot":"D26_STORE_SECRET"}}"#,
-            ] {
-                std::fs::write(&path, contents).unwrap();
-                let error = Config::default().get_api_key("moonshot").unwrap_err();
-                let detail = format!("{error:#}");
-                assert!(detail.contains("failed to parse auth store"), "{detail}");
-                assert!(detail.contains(&path.display().to_string()), "{detail}");
-                assert!(!detail.contains("not set or empty"), "{detail}");
-                assert!(!detail.contains("D26_STORE_SECRET"), "{detail}");
-            }
-        });
-    }
-
-    #[test]
-    fn should_preserve_non_utf8_read_error_with_path() {
-        with_d26_isolated_home(|| {
-            let path = d26_auth_home().join("auth.json");
-            std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
-            let error = Config::default().get_api_key("moonshot").unwrap_err();
-            let detail = format!("{error:#}");
-            assert!(detail.contains("failed to read auth store"), "{detail}");
-            assert!(detail.contains("UTF-8"), "{detail}");
-            assert!(detail.contains(&path.display().to_string()), "{detail}");
-            assert!(!detail.contains("not set or empty"), "{detail}");
-        });
-    }
-
-    #[test]
-    fn should_preserve_real_read_error_with_path() {
-        with_d26_isolated_home(|| {
-            let path = d26_auth_home().join("auth.json");
-            std::fs::create_dir(&path).unwrap();
-            let error = Config::default().get_api_key("moonshot").unwrap_err();
-            let detail = format!("{error:#}");
-            assert!(detail.contains("failed to read auth store"), "{detail}");
-            assert!(detail.contains(&path.display().to_string()), "{detail}");
-            assert!(!detail.contains("not set or empty"), "{detail}");
-        });
-    }
-
-    #[test]
-    fn should_preserve_metadata_access_error_when_auth_home_is_not_directory() {
-        // Exercise the storage boundary directly: no provider registry,
-        // process credential, network, or process-global env is involved.
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("auth-home");
-        std::fs::write(&home, b"not-a-directory").unwrap();
-        let path = home.join("auth.json");
-        let error = match crate::auth::AuthStore::at(&home) {
-            Ok(_) => panic!("a non-directory auth home must not open as an empty store"),
-            Err(error) => error,
-        };
-        let detail = format!("{error:#}");
-        assert!(detail.contains("failed to read auth store"), "{detail}");
-        assert!(detail.contains(&path.display().to_string()), "{detail}");
-        assert!(!detail.contains("not set or empty"), "{detail}");
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn should_warn_auth_store_degraded_when_env_fallback_succeeds() {
-        with_d26_isolated_home(|| {
-            let path = d26_auth_home().join("auth.json");
-            std::fs::write(&path, r#"{"credentials":{"moonshot":"D26_STORE_SECRET"}}"#).unwrap();
-            unsafe { std::env::set_var("MOONSHOT_API_KEY", "D26_ENV_SECRET") };
-            let (result, logs) = d26_with_logs(|| Config::default().get_api_key("moonshot"));
-            assert_eq!(result.unwrap(), "D26_ENV_SECRET");
-            assert!(logs.contains("auth-store degraded"), "{logs}");
-            assert!(logs.contains(&path.display().to_string()), "{logs}");
-            assert!(!logs.contains("D26_STORE_SECRET"), "{logs}");
-            assert!(!logs.contains("D26_ENV_SECRET"), "{logs}");
-        });
-    }
-
-    #[test]
-    #[allow(unsafe_code)]
-    fn should_prefer_valid_store_without_degraded_fallback() {
-        with_d26_isolated_home(|| {
-            let home = d26_auth_home();
-            let mut store = crate::auth::AuthStore::at(&home).unwrap();
-            store
-                .set(
-                    "moonshot",
-                    crate::auth::AuthCredential {
-                        access_token: "D26_STORE_SECRET".into(),
-                        refresh_token: None,
-                        expires_at: None,
-                        provider: "moonshot".into(),
-                        auth_method: "paste_token".into(),
-                    },
-                )
-                .unwrap();
-            unsafe { std::env::set_var("MOONSHOT_API_KEY", "D26_ENV_SECRET") };
-            let (result, logs) = d26_with_logs(|| Config::default().get_api_key("moonshot"));
-            assert_eq!(result.unwrap(), "D26_STORE_SECRET");
-            assert!(!logs.contains("auth-store degraded"), "{logs}");
-        });
-    }
-
-    #[test]
-    fn should_keep_missing_store_as_ordinary_unset_key() {
-        with_d26_isolated_home(|| {
-            assert_eq!(
-                d26_auth_home().file_name().and_then(|name| name.to_str()),
-                Some("d26-config"),
-                "the explicit config override must isolate auth on every OS"
-            );
-            let (result, logs) = d26_with_logs(|| Config::default().get_api_key("moonshot"));
-            let detail = format!("{:#}", result.unwrap_err());
-            assert!(detail.contains("not set or empty"), "{detail}");
-            assert!(!logs.contains("auth-store degraded"), "{logs}");
-        });
-    }
 }

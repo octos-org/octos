@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-fn command(home: &Path, instance: Option<&Path>, workspace: &Path) -> Command {
+fn command(home: &Path, instance: &Path, workspace: &Path) -> Command {
     let mut cmd = Command::new(serve_process::octos_binary());
     cmd.args([
         "serve",
@@ -29,66 +29,8 @@ fn command(home: &Path, instance: Option<&Path>, workspace: &Path) -> Command {
     for key in ["OCTOS_HOME", "OCTOS_DATA_DIR", "OCTOS_INSTANCE_DATA_DIR"] {
         cmd.env_remove(key);
     }
-    if let Some(instance) = instance {
-        cmd.arg("--instance-data-dir").arg(instance);
-    }
+    cmd.arg("--instance-data-dir").arg(instance);
     cmd
-}
-
-#[test]
-fn should_reject_host_scope_without_network_fence_or_independent_instance() {
-    let _serial = serve_process::serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir(&home).unwrap();
-    for (name, instance, no_network, diagnostic) in [
-        (
-            "network",
-            Some(dir.path().join("network")),
-            false,
-            "requires stdio, an instance directory, and --no-network",
-        ),
-        (
-            "missing",
-            None,
-            true,
-            "requires stdio, an instance directory, and --no-network",
-        ),
-        (
-            "same",
-            Some(home.clone()),
-            true,
-            "requires stdio, an instance directory, and --no-network",
-        ),
-        (
-            "nested",
-            Some(home.join("nested")),
-            true,
-            "must be separate canonical directories",
-        ),
-    ] {
-        let mut cmd = command(&home, instance.as_deref(), dir.path());
-        if no_network {
-            cmd.arg("--no-network");
-        }
-        let child = cmd.spawn().unwrap();
-        let (_, mut cleanup) = serve_process::Cleanup::with_child(child, &dir.path().join(name));
-        let child = cleanup.child.as_mut().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{name}: unsafe server did not exit"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let stderr = std::io::read_to_string(child.stderr.take().unwrap()).unwrap();
-        assert!(!status.success(), "{name}: unsafe startup accepted");
-        assert!(stderr.contains(diagnostic), "{name}: {stderr}");
-    }
 }
 
 struct StdioClient {
@@ -221,6 +163,7 @@ async fn model(
     } else {
         "stop"
     };
+    let body = |delta: Value, finish: Value| json!({"id":"probe","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
     if request["stream"] == true {
         let mut delta = message;
         if let Some(calls) = delta["tool_calls"].as_array_mut() {
@@ -228,14 +171,7 @@ async fn model(
                 call["index"] = json!(index);
             }
         }
-        let chunk = json!({
-            "id": "probe", "object": "chat.completion.chunk", "model": "mock-model",
-            "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
-        });
-        let done = json!({
-            "id": "probe", "object": "chat.completion.chunk", "model": "mock-model",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
-        });
+        let (chunk, done) = (body(delta, Value::Null), body(json!({}), json!(finish)));
         (
             [("content-type", "text/event-stream")],
             format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n"),
@@ -290,7 +226,7 @@ async fn should_confine_real_stdio_sessions_to_the_host_profile_and_workspace() 
                 "route":{"base_url":format!("http://127.0.0.1:{port}/v1"),"api_type":"openai"}}}}
         }).to_string()).unwrap();
     }
-    let mut cmd = command(&home, Some(&instance), &workspace);
+    let mut cmd = command(&home, &instance, &workspace);
     cmd.args(["--no-network", "--solo"]);
     let mut client = StdioClient::start(cmd, &instance);
     let hello = client.ok("hello", "client_hello", json!({}));

@@ -68,8 +68,18 @@ impl ActivityTrackingReporter {
 
 impl ProgressReporter for ActivityTrackingReporter {
     fn report(&self, event: ProgressEvent) {
-        self.activity.mark_activity();
+        if !matches!(
+            &event,
+            ProgressEvent::StreamChunk { text, .. } | ProgressEvent::ReasoningChunk { text, .. }
+                if text.is_empty()
+        ) {
+            self.activity.mark_activity();
+        }
         self.delegate.report(event);
+    }
+
+    fn turn_write_sink(&self) -> Option<&dyn crate::progress::TurnWriteSink> {
+        self.delegate.turn_write_sink()
     }
 
     /// Issue #960 fix: forward the inner reporter's bound `thread_id`

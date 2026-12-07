@@ -380,3 +380,5 @@ unchanged.
 - WebSocket and stdio expose identical method/result/error/event shapes.
 - Octoscode hides inspection controls on old servers and renders task tree plus
   artifact browser when capabilities are present.
+
+For `task/artifact/list`, a task-scoped result includes the owning session ID and the resolved task ID even when `artifacts` is empty. If both selectors are provided, the resolved agent must belong to that task.

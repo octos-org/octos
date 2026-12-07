@@ -44,9 +44,7 @@ mod closed_registry;
 mod escalate;
 mod pool;
 mod worker;
-
-#[cfg(test)]
-mod testutil;
+mod worktree_run;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -157,18 +155,6 @@ impl AgentFactory {
         }
     }
 
-    /// Override the agent-loop iteration ceiling.
-    pub fn with_max_iterations(mut self, max_iterations: u32) -> Self {
-        self.max_iterations = max_iterations;
-        self
-    }
-
-    /// Override the per-attempt total-token ceiling (`None` = unlimited).
-    pub fn with_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
-        self.max_tokens = max_tokens;
-        self
-    }
-
     /// #1976 — set the `[denied]` write-grant violation sink threaded onto
     /// every AGENT registry (fenced write_file / edit_file record here on a
     /// refusal). The host builds one that appends a `[denied]`-class finding
@@ -188,7 +174,7 @@ impl AgentFactory {
     /// `grant` is the per-attempt [`SandboxGrant`] scope (network + full-FS
     /// write) folded onto the factory's base sandbox. Pass
     /// `SandboxGrant::default()` for the base (network-off, cwd-only) worker.
-    pub fn sandbox_for(&self, cwd: &Path, grant: SandboxGrant) -> Arc<dyn Sandbox> {
+    pub(crate) fn sandbox_for(&self, cwd: &Path, grant: SandboxGrant) -> Arc<dyn Sandbox> {
         (self.sandbox_factory)(cwd, grant)
     }
 
@@ -205,7 +191,7 @@ impl AgentFactory {
     /// into; the agent path threads the attempt's real slot (which
     /// [`run_attempt`] reads after the turn), while the acceptance-validator
     /// path passes a throwaway (validators never call tools).
-    pub fn build_registry_with(
+    pub(crate) fn build_registry_with(
         &self,
         cwd: &Path,
         sandbox: Arc<dyn Sandbox>,

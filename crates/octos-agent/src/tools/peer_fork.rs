@@ -28,7 +28,7 @@ use super::{Tool, ToolResult};
 /// Host callback that forks a peer. Arguments: the trimmed identifier (name
 /// or slug) and an optional new name; returns `(new_slug, confirmation)` or
 /// an error string.
-pub type PeerForkCallback =
+pub(crate) type PeerForkCallback =
     Arc<dyn Fn(String, Option<String>) -> Result<(String, String), String> + Send + Sync>;
 
 /// `peer_fork` tool. See the module docs for the fork semantics.
@@ -97,35 +97,23 @@ impl Tool for PeerForkTool {
         let input: Input = match serde_json::from_value(args.clone()) {
             Ok(i) => i,
             Err(e) => {
-                return Ok(ToolResult {
-                    output: format!(
-                        "invalid peer_fork arguments: {e}. \
+                return Ok(ToolResult::fail(format!(
+                    "invalid peer_fork arguments: {e}. \
                          Required: {{\"slug\": string, \"name\"?: string}}"
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                )));
             }
         };
         let ident = input.slug.trim();
         if ident.is_empty() {
-            return Ok(ToolResult {
-                output: "peer_fork requires a non-empty source peer name or slug".to_owned(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "peer_fork requires a non-empty source peer name or slug",
+            ));
         }
         match (self.fork)(ident.to_owned(), input.name) {
-            Ok((new_slug, message)) => Ok(ToolResult {
-                output: format!("{message}\nnew peer slug: {new_slug}"),
-                success: true,
-                ..Default::default()
-            }),
-            Err(message) => Ok(ToolResult {
-                output: message,
-                success: false,
-                ..Default::default()
-            }),
+            Ok((new_slug, message)) => Ok(ToolResult::ok(format!(
+                "{message}\nnew peer slug: {new_slug}"
+            ))),
+            Err(message) => Ok(ToolResult::fail(message)),
         }
     }
 }

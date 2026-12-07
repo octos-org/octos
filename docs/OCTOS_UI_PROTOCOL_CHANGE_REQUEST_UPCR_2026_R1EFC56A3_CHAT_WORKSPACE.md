@@ -69,10 +69,12 @@ A connection that does not request it sees byte-identical replies.
   above the legacy data directory is not refused by that rule, because the data
   directory may sit in a project (`--data-dir`, `OCTOS_HOME`) or in the user's
   home, and refusing those would refuse the project or the home itself. The
-  server-level root follows the legacy ancestor rule: startup still refuses any
-  overlap with a profile data directory, and it refuses a Code workspace at or
-  below the root, but it allows a larger ancestor workspace such as a standard
-  install's `$HOME`; the root itself is in the precomputed hidden set. Such a
+  server-level root follows the legacy ancestor rule: startup refuses any
+  overlap with a legacy profile chats root, and it refuses a Code workspace at
+  or below the root, but it allows a profile data directory or larger workspace
+  that is only an ancestor (including a standard install whose `_main` data
+  directory is the state home itself); the root itself is in the precomputed
+  hidden set. Such a
   session still never reaches a chat folder of any profile. One workspace may hold several profiles' data directories (a project
   above them), so the reserved folders are the legacy `chats` folders of every
   profile the server stores or has started, plus the server-level root, not only
@@ -91,10 +93,23 @@ A connection that does not request it sees byte-identical replies.
     binding each folder between a writable working folder and it over itself,
     so a command cannot rename one to move a reserved folder out from under
     the next command. macOS denies reading and writing them, and writing the
-    folders between the working folder and them. Landlock, Docker and
+    folders between the working folder and them. Docker mounts only the
+    working folder, extra binds and the build-cache slot, so a reserved
+    folder outside every mount is absent from the container; one inside a
+    mount is covered with an empty `--tmpfs` (T-0681). Landlock and
     AppContainer cannot hide a folder inside one they grant, so there a
     command whose working folder (or a configured read path) holds one
-    refuses to run. Without a sandbox (`sandbox.enabled = false`,
+    refuses to run. If a registered folder is missing when a command is
+    wrapped, only a server-level root known to be empty may be repaired, and
+    only when this command's workspace/read roots cannot reach it; it is
+    recreated privately and hidden. Once the root can hold a chat, its
+    directory identity is recorded and validated on every command wrap, using
+    the registered path as the lookup key; a symlink or replacement directory
+    keeps commands refused until the original directory is restored. A legacy
+    root always keeps the command refused
+    because the folder may have been renamed into the command's reach. Restore
+    it, or have an operator verify deletion and unregister it with the repair
+    flow. Without a sandbox (`sandbox.enabled = false`,
     `mode = "none"`, or `auto` finding no backend) a command can read any
     path the server can for as long as it runs, and a chat may be made
     while it runs, so every command refuses while any profile's `chats`
@@ -148,8 +163,9 @@ A connection that does not request it sees byte-identical replies.
 
 - A chat's folder is either `<profile data dir>/chats/<name>/` for a profile
   already present when the server starts, or
-  `<shared server data root>/chats/<profile>/<name>/` for a Profile registered
-  while the server runs. `<profile>` and `<name>` are SHA-256-derived path
+  `<shared server data root>/chat-workspaces/<profile>/<name>/` for a Profile
+  registered while the server runs. `<profile>` and `<name>` are SHA-256-derived
+  path
   components; the server-level root is created before the first sandbox. Every
   chat folder is created with mode `0700`.
   `<name>` is the first 32 hex digits of SHA-256 of the session id without its
@@ -265,6 +281,18 @@ The file tools resolve every path through the scope:
   migrated. A rollback to an older binary cannot see chats stored under the
   server-level root, but those folders and records remain on disk and become
   visible again after upgrading.
+- "Existing" is decided by real pre-upgrade data, not by the profile record's
+  existence (T-0670): at startup a profile's legacy root counts only when it
+  holds content (an empty directory an older startup created, or no
+  directory, is not evidence). A profile without legacy data creates every
+  chat under the server-level root, including after a restart. A symlink or
+  non-directory entry at the legacy root counts as evidence so the root stays
+  reserved and reads of it fail closed.
+- Pre-release #3326 development instances that used `<server data root>/chats`
+  as the server-level root are moved to `<server data root>/chat-workspaces` on
+  startup. If that old path is also a startup profile's legacy chats root, it
+  stays in place. If both old and new server roots contain data, startup
+  refuses rather than merging or choosing one.
 - Old clients cannot create or list chats.
 - An old server rejects `session/chat/create` as an unknown method.
 - An old server ignores `work_mode` on `session/list` and returns its ordinary
@@ -279,3 +307,10 @@ The file tools resolve every path through the scope:
 - Moving a session between Chat and Code.
 - The web client adding `session.work_mode.v1` and `session.chat_workspace.v1`
   to the features it requests. That is a web task.
+
+### Test-only follow-up (T-0655)
+
+Chat workspace tests unregister hidden roots belonging only to their own
+TempDir when the fixture ends, and test helpers prune fixture roots that an
+earlier test already deleted. This changes no protocol, product, or production
+runtime behavior.

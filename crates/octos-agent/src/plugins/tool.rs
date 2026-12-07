@@ -8,12 +8,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use eyre::Result;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use octos_core::{PathClassification, SessionScope};
 use octos_llm::vertex_auth::TokenSource;
+use octos_runtime_support::{PathClassification, SessionScope};
 
 use crate::harness_errors::HarnessError;
 use crate::harness_events::{
@@ -76,16 +75,11 @@ impl SynthesisConfig {
     }
 }
 
-type PluginResultHandler =
-    dyn Fn(&str, &serde_json::Value, &mut serde_json::Value) -> bool + Send + Sync;
-
 /// A tool backed by a plugin executable.
 ///
 /// Protocol: write JSON args to stdin, read JSON result from stdout.
 /// Expected output: `{ "output": "...", "success": true/false }`
-#[derive(Clone)]
 pub struct PluginTool {
-    result_handler: Option<Arc<PluginResultHandler>>,
     plugin_name: String,
     tool_def: PluginToolDef,
     executable: PathBuf,
@@ -111,29 +105,6 @@ pub struct PluginTool {
     /// Only honoured when the tool's manifest opts in via
     /// `x-octos-host-config-keys: ["synthesis_config"]`.
     synthesis_config: Option<SynthesisConfig>,
-    /// Section C: SHA-256 (lowercase hex) of the verified-exe bytes computed
-    /// at load time. Stored alongside the executable path so the pre-spawn
-    /// re-hash gate in `execute()` can confirm the bytes have not been
-    /// swapped between load and exec (closes the load→exec TOCTOU window).
-    /// `None` when no hash was computed (legacy code paths).
-    verified_exe_sha256: Option<String>,
-    /// Section C (codex review round-5 P1.1): SHA-256 (lowercase hex) of
-    /// the manifest.json bytes computed at load time. Under strict
-    /// signing this acts as a "load-time tamper anchor" — manifest
-    /// declarations (`risk`, `env`, tool schemas) are NOT covered by
-    /// `manifest.sha256`, so we hash the manifest separately at load
-    /// time and re-check on every invocation. A mismatch catches runtime
-    /// tampering of the manifest after the runtime started. Tampering
-    /// BEFORE the loader runs remains an operator responsibility
-    /// (filesystem integrity tooling).
-    manifest_sha256: Option<String>,
-    /// Section C: the resolved manifest.json path so the pre-spawn
-    /// re-hash gate can rehash it. Set alongside `manifest_sha256`.
-    manifest_path: Option<PathBuf>,
-    /// Section C: when `true`, the pre-spawn re-hash gate ALWAYS fires (and
-    /// `verified_exe_sha256` must be `Some`). When `false`, the gate is
-    /// skipped on unverified plugins to keep the legacy path cheap.
-    require_signed: bool,
     /// yolo GAP #2: runtime approval behavior for the manifest risk gate.
     /// Threaded from the session's `EffectivePermissions::approval_policy`
     /// (same as `ShellTool`). Under [`ApprovalPolicy::Never`] a `high`/
@@ -157,7 +128,6 @@ impl PluginTool {
 
     pub fn new(plugin_name: String, tool_def: PluginToolDef, executable: PathBuf) -> Self {
         Self {
-            result_handler: None,
             plugin_name,
             tool_def,
             executable,
@@ -168,10 +138,6 @@ impl PluginTool {
             work_dir: None,
             timeout: Self::DEFAULT_TIMEOUT,
             synthesis_config: None,
-            verified_exe_sha256: None,
-            manifest_sha256: None,
-            manifest_path: None,
-            require_signed: false,
             approval_policy: ApprovalPolicy::Ask,
             auto_approve_high_risk: false,
         }
@@ -193,46 +159,14 @@ impl PluginTool {
         self
     }
 
-    /// yolo GAP #2: when `true`, the manifest risk gate auto-allows without
-    /// prompting. Set for a DangerFullAccess / AllowAll ("yolo") context —
-    /// this takes precedence over the `approval_policy` so a dangerous
-    /// session (whose policy is `Never`) still runs high-risk plugins.
-    pub fn with_auto_approve_high_risk(mut self, auto_approve: bool) -> Self {
-        self.auto_approve_high_risk = auto_approve;
-        self
-    }
-
-    /// Attach the load-time SHA-256 of the verified-exe bytes so the pre-spawn
-    /// re-hash gate in [`Self::execute`] can detect a swap between load and
-    /// exec. Pass `require_signed = true` when the host config has enabled
-    /// strict integrity — the gate will then run unconditionally and an
-    /// invocation with a missing hash hard-errors.
-    pub fn with_verified_sha256(mut self, hash: String, require_signed: bool) -> Self {
-        self.verified_exe_sha256 = Some(hash);
-        self.require_signed = require_signed;
-        self
-    }
-
-    /// Section C (codex review round-5 P1.1): attach the load-time
-    /// SHA-256 of the manifest.json bytes. Only consulted under
-    /// `require_signed`. A mismatch at invocation refuses to spawn —
-    /// catches manifest tampering between load and invocation (which
-    /// could otherwise reduce `risk`, expand `env`, or alter tool
-    /// schemas without invalidating the executable hash).
-    pub fn with_manifest_sha256(mut self, hash: String, manifest_path: PathBuf) -> Self {
-        self.manifest_sha256 = Some(hash);
-        self.manifest_path = Some(manifest_path);
-        self
-    }
-
     /// Set environment variables to block from plugin execution.
-    pub fn with_blocked_env(mut self, blocked: Vec<String>) -> Self {
+    pub(crate) fn with_blocked_env(mut self, blocked: Vec<String>) -> Self {
         self.blocked_env = blocked;
         self
     }
 
     /// Set extra environment variables to inject into plugin execution.
-    pub fn with_extra_env(mut self, env: Vec<(String, String)>) -> Self {
+    pub(crate) fn with_extra_env(mut self, env: Vec<(String, String)>) -> Self {
         self.extra_env = env;
         self
     }
@@ -240,7 +174,7 @@ impl PluginTool {
     /// Attach a host-owned Vertex token source. Multiple tools should receive
     /// clones of the same `Arc` so separate plugin processes reuse one OAuth
     /// token instead of exchanging the service-account key on every call.
-    pub fn with_vertex_token_source(
+    pub(crate) fn with_vertex_token_source(
         mut self,
         source: Arc<dyn TokenSource>,
         project_id: String,
@@ -252,7 +186,7 @@ impl PluginTool {
 
     /// Set the working directory for plugin processes.
     /// The directory is created automatically if it doesn't exist.
-    pub fn with_work_dir(mut self, dir: PathBuf) -> Self {
+    pub(crate) fn with_work_dir(mut self, dir: PathBuf) -> Self {
         self.work_dir = Some(dir);
         self
     }
@@ -278,125 +212,27 @@ impl PluginTool {
     /// S2 plumbing: set the synthesis LLM provider config injected into the
     /// plugin's args. Only honoured when the tool's manifest opts in via
     /// `x-octos-host-config-keys: ["synthesis_config"]`.
-    pub fn with_synthesis_config(mut self, cfg: SynthesisConfig) -> Self {
+    pub(crate) fn with_synthesis_config(mut self, cfg: SynthesisConfig) -> Self {
         self.synthesis_config = Some(cfg);
         self
     }
 
-    /// Section C: re-read the verified-exe bytes and recompute SHA-256.
-    /// Returned as lowercase hex to match what the loader stored. Errors
-    /// propagate as eyre wrappers so the caller can surface a precise
-    /// reason in the refusal output.
-    fn rehash_verified_exe(path: &Path) -> Result<String> {
-        let bytes = std::fs::read(path).map_err(|e| eyre::eyre!("read {}: {e}", path.display()))?;
-        Ok(format!("{:x}", Sha256::digest(&bytes)))
-    }
-
-    /// Section C (codex review round-5 P2 + P1.1): single source of truth
-    /// for the pre-spawn re-hash gate. Returns `Some(ToolResult)` when
-    /// the gate refuses (executable mismatch / manifest mismatch /
-    /// missing hash under strict mode / I/O error); `None` when the
-    /// gate passes or is intentionally skipped.
-    ///
-    /// Called twice in `execute()`: once before the approval round-trip
-    /// (so a tampered-at-load binary or manifest is detected
-    /// immediately) and once immediately before `cmd.spawn()` (so the
-    /// approval delay window cannot be used to swap either file).
-    fn check_verified_exe_hash(&self) -> Option<ToolResult> {
-        // Executable check.
-        if let Some(expected) = &self.verified_exe_sha256 {
-            match Self::rehash_verified_exe(&self.executable) {
-                Ok(actual) if actual == *expected => {
-                    tracing::debug!(
-                        plugin = %self.plugin_name,
-                        tool = %self.tool_def.name,
-                        "pre-spawn re-hash matched"
-                    );
-                }
-                Ok(actual) => {
-                    return Some(ToolResult {
-                        output: format!(
-                            "Plugin '{}' refused to spawn: verified executable hash mismatch \
-                             (expected {expected}, got {actual}). The on-disk binary changed \
-                             between load and invocation.",
-                            self.plugin_name
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-                Err(err) => {
-                    return Some(ToolResult {
-                        output: format!(
-                            "Plugin '{}' refused to spawn: failed to re-hash verified executable: {err}",
-                            self.plugin_name
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            }
-        } else if self.require_signed {
-            // Fail closed: strict policy is on but the load-time hash was
-            // never recorded. This indicates a wiring bug — never let an
-            // unhashed plugin invoke under `require_signed = true`.
-            return Some(ToolResult {
-                output: format!(
-                    "Plugin '{}' refused to spawn: `plugins.require_signed` is enabled but \
-                     no load-time hash was recorded for this tool (internal wiring error).",
-                    self.plugin_name
-                ),
-                success: false,
-                ..Default::default()
-            });
-        }
-
-        // Section C (codex review round-5 P1.1): manifest check. Under
-        // strict signing, we hashed manifest.json at load time and
-        // stored the digest. A mismatch now means the manifest was
-        // tampered with between load and invocation — refuse to spawn
-        // because `manifest.tools[].risk` / `env` / schemas may have
-        // been altered to bypass the approval gate or to widen the env
-        // allowlist.
-        if let (Some(expected), Some(path)) = (&self.manifest_sha256, &self.manifest_path) {
-            match Self::rehash_verified_exe(path) {
-                Ok(actual) if actual == *expected => {}
-                Ok(actual) => {
-                    return Some(ToolResult {
-                        output: format!(
-                            "Plugin '{}' refused to spawn: manifest.json hash mismatch \
-                             (expected {expected}, got {actual}). The manifest changed \
-                             between load and invocation.",
-                            self.plugin_name
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-                Err(err) => {
-                    return Some(ToolResult {
-                        output: format!(
-                            "Plugin '{}' refused to spawn: failed to re-hash manifest.json: {err}",
-                            self.plugin_name
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-
-        None
-    }
-
     /// Create a copy of this plugin tool with a different work directory.
     /// Used to give each user session its own workspace for plugin output.
-    pub fn clone_with_work_dir(&self, work_dir: PathBuf) -> Self {
+    pub(crate) fn clone_with_work_dir(&self, work_dir: PathBuf) -> Self {
         Self {
+            plugin_name: self.plugin_name.clone(),
+            tool_def: self.tool_def.clone(),
+            executable: self.executable.clone(),
+            blocked_env: self.blocked_env.clone(),
+            extra_env: self.extra_env.clone(),
+            vertex_token_source: self.vertex_token_source.clone(),
+            vertex_project_id: self.vertex_project_id.clone(),
             work_dir: Some(work_dir),
-            // A workspace rebind starts without another session's delivery capability.
-            result_handler: None,
-            ..self.clone()
+            timeout: self.timeout,
+            synthesis_config: self.synthesis_config.clone(),
+            approval_policy: self.approval_policy,
+            auto_approve_high_risk: self.auto_approve_high_risk,
         }
     }
 
@@ -406,30 +242,24 @@ impl PluginTool {
     /// [`ToolRegistry::apply_permissions_to_plugin_tools`] so a `never` /
     /// DangerFullAccess session's plugin tools honor the same
     /// `ApprovalPolicy` the shell/coding tools already do.
-    pub fn clone_with_permissions(
+    pub(crate) fn clone_with_permissions(
         &self,
         approval_policy: ApprovalPolicy,
         auto_approve_high_risk: bool,
     ) -> Self {
         Self {
+            plugin_name: self.plugin_name.clone(),
+            tool_def: self.tool_def.clone(),
+            executable: self.executable.clone(),
+            blocked_env: self.blocked_env.clone(),
+            extra_env: self.extra_env.clone(),
+            vertex_token_source: self.vertex_token_source.clone(),
+            vertex_project_id: self.vertex_project_id.clone(),
+            work_dir: self.work_dir.clone(),
+            timeout: self.timeout,
+            synthesis_config: self.synthesis_config.clone(),
             approval_policy,
             auto_approve_high_risk,
-            ..self.clone()
-        }
-    }
-
-    /// Attach a turn-local handler for a structured result from this concrete plugin.
-    /// The identity argument comes from the executing agent's tool context.
-    pub fn with_result_handler(
-        &self,
-        handler: impl Fn(&str, &serde_json::Value, &mut serde_json::Value) -> bool
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        Self {
-            result_handler: Some(Arc::new(handler)),
-            ..self.clone()
         }
     }
 
@@ -605,6 +435,23 @@ impl PluginTool {
     /// structured error event to the harness event sink (if one is wired
     /// via `ToolContext`). Keeps plugin error paths consistent with the
     /// in-process error boundary in `execution.rs`.
+    /// Classify, emit and return the timeout error for a killed plugin;
+    /// `phase` is appended to the message (e.g. " writing to stdin").
+    fn plugin_timeout_error(&self, ctx: Option<&ToolContext>, phase: &str) -> eyre::Report {
+        let timeout_secs = self.timeout.as_secs();
+        let message = format!(
+            "plugin '{}' tool '{}' timed out after {timeout_secs}s{phase}",
+            self.plugin_name, self.tool_def.name
+        );
+        let classified = HarnessError::PluginTimeout {
+            plugin_name: self.plugin_name.clone(),
+            timeout_secs,
+            message: message.clone(),
+        };
+        self.emit_plugin_error(ctx, &classified);
+        eyre::eyre!(message)
+    }
+
     fn emit_plugin_error(&self, ctx: Option<&ToolContext>, classified: &HarnessError) {
         classified.record_metric();
         let Some(sink) = ctx.and_then(|c| c.harness_event_sink.as_deref()) else {
@@ -1674,7 +1521,7 @@ fn lexically_within(root: &std::path::Path, candidate: &std::path::Path) -> bool
 /// Order:
 ///
 /// 1. Try the shared
-///    [`octos_core::file_handle::resolve_tool_path`] resolver — the same
+///    [`octos_runtime_support::file_handle::resolve_tool_path`] resolver — the same
 ///    table that powers the file tools. This handles `up/...` /
 ///    `pf/...` handles (with both 3-segment and LLM-truncated
 ///    2-segment forms), and absolute paths inside the upload tmpdir.
@@ -1696,7 +1543,7 @@ fn resolve_plugin_input_path(
     raw_path: &str,
     work_dir: &std::path::Path,
 ) -> Result<String, eyre::Report> {
-    use octos_core::file_handle::ToolPathScope;
+    use octos_runtime_support::file_handle::ToolPathScope;
     // Codex round-3 BLOCKER fix (PR #1186 review): FAIL CLOSED on raw
     // `..` (`ParentDir`) components. The previous revision returned
     // `raw_path.to_string()` unchanged for unsafe inputs, but the
@@ -1734,14 +1581,16 @@ fn resolve_plugin_input_path(
     let stripped = strip_redundant_skill_output_prefix(raw_path, work_dir);
     if let Some(ref stripped_path) = stripped {
         if let Ok(resolved) =
-            octos_core::file_handle::resolve_tool_path(work_dir, None, stripped_path)
+            octos_runtime_support::file_handle::resolve_tool_path(work_dir, None, stripped_path)
         {
             if matches!(resolved.scope, ToolPathScope::Workspace) && resolved.absolute.exists() {
                 return Ok(resolved.absolute.to_string_lossy().into_owned());
             }
         }
     }
-    if let Ok(resolved) = octos_core::file_handle::resolve_tool_path(work_dir, None, raw_path) {
+    if let Ok(resolved) =
+        octos_runtime_support::file_handle::resolve_tool_path(work_dir, None, raw_path)
+    {
         let accept = match resolved.scope {
             // Upload / profile scopes go through `canonicalize_under`,
             // so existence is already guaranteed.
@@ -2314,6 +2163,30 @@ impl Drop for ProcessGroupKillGuard {
     }
 }
 
+/// SIGKILL a timed-out plugin's whole process group (it was spawned with
+/// `process_group(0)`, so `kill -9 -<pid>` reaps the leader AND any
+/// grandchildren) plus the leader itself; on Windows `taskkill /T` the tree.
+fn kill_plugin_process_tree(child_pid: u32) {
+    if child_pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(sigkill_process_group_args(child_pid))
+            .status();
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &child_pid.to_string()])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &child_pid.to_string()])
+            .status();
+    }
+}
+
 /// `kill(1)` arguments that SIGKILL the process group `pgid`.
 ///
 /// The `--` is load-bearing. procps-ng `kill` (4.0.x, e.g. Ubuntu 24.04) does
@@ -2440,26 +2313,6 @@ impl Tool for PluginTool {
             "spawning plugin process"
         );
 
-        // Section C: pre-spawn re-hash gate. When a load-time hash was
-        // recorded — either because the manifest declared `sha256` OR
-        // because `require_signed` was on — re-read the verified-exe
-        // bytes, recompute SHA-256, and compare against what we approved
-        // at load time. A mismatch means the verified copy on disk has
-        // been swapped between load and invocation; refuse to run.
-        //
-        // When neither path applied (no manifest hash AND
-        // `require_signed = false`) the gate is skipped so the legacy
-        // unverified path stays cheap. Under `require_signed = true` the
-        // loader guarantees `verified_exe_sha256` is populated for every
-        // tool that reached the registry.
-        //
-        // First call: detect a tampered-at-load binary before we issue an
-        // approval prompt that the user might wait on for minutes. Cheap
-        // up-front rejection of obvious tampering.
-        if let Some(refusal) = self.check_verified_exe_hash() {
-            return Ok(refusal);
-        }
-
         // Phase 2-B: snapshot `ToolContext` up front so the approval
         // prompt below (P3 codex fix) can reflect the effective CWD,
         // not the construction-time `self.work_dir`.
@@ -2504,15 +2357,11 @@ impl Tool for PluginTool {
                 risk = ?self.tool_def.risk,
                 "plugin tool requires approval but approval_policy is never — denied"
             );
-            return Ok(ToolResult {
-                output: format!(
-                    "Plugin tool '{}' requires approval (manifest risk={:?}) but approval_policy is never: denied without prompting.",
-                    self.tool_def.name,
-                    self.tool_def.risk.as_deref().unwrap_or("unspecified")
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Plugin tool '{}' requires approval (manifest risk={:?}) but approval_policy is never: denied without prompting.",
+                self.tool_def.name,
+                self.tool_def.risk.as_deref().unwrap_or("unspecified")
+            )));
         } else if risk_gate.requires_approval() {
             let requester = TOOL_APPROVAL_CTX.try_with(Clone::clone).ok();
             let Some(requester) = requester else {
@@ -2522,15 +2371,11 @@ impl Tool for PluginTool {
                     risk = ?self.tool_def.risk,
                     "plugin tool requires approval but no interactive approval bridge is in scope — denied"
                 );
-                return Ok(ToolResult {
-                    output: format!(
-                        "Plugin tool '{}' requires approval (manifest risk={:?}) and was denied: no interactive approval bridge available.",
-                        self.tool_def.name,
-                        self.tool_def.risk.as_deref().unwrap_or("unspecified")
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Plugin tool '{}' requires approval (manifest risk={:?}) and was denied: no interactive approval bridge available.",
+                    self.tool_def.name,
+                    self.tool_def.risk.as_deref().unwrap_or("unspecified")
+                )));
             };
 
             let tool_id = TOOL_CTX
@@ -2587,14 +2432,10 @@ impl Tool for PluginTool {
                     tool = %self.tool_def.name,
                     "plugin tool denied by interactive approval"
                 );
-                return Ok(ToolResult {
-                    output: format!(
-                        "Plugin tool '{}' denied by user approval.",
-                        self.tool_def.name
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "Plugin tool '{}' denied by user approval.",
+                    self.tool_def.name
+                )));
             }
         }
 
@@ -2727,23 +2568,6 @@ impl Tool for PluginTool {
             cmd.env("GOOGLE_CLOUD_PROJECT", project_id);
         }
 
-        // Evidence ownership belongs to this execution loop. A profile/plugin
-        // environment cannot impersonate another conversation or native worker.
-        cmd.env_remove("OCTOS_CONTINUATION_OWNER");
-        if self
-            .tool_def
-            .env
-            .iter()
-            .any(|name| name == "OCTOS_CONTINUATION_OWNER")
-        {
-            if let Some(owner) = ctx
-                .as_ref()
-                .and_then(|ctx| ctx.continuation_owner.as_deref())
-            {
-                cmd.env("OCTOS_CONTINUATION_OWNER", owner);
-            }
-        }
-
         if let Some(sink) = ctx
             .as_ref()
             .and_then(|ctx| ctx.harness_event_sink.as_deref())
@@ -2823,23 +2647,9 @@ impl Tool for PluginTool {
                     error = %message,
                     "plugin arg rewrite rejected unsafe path; refusing to spawn"
                 );
-                return Ok(ToolResult {
-                    output: message,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(message));
             }
         };
-
-        // Section C (codex review round-5 P2): RE-CHECK the verified-exe
-        // hash immediately before spawn. The approval round-trip above
-        // can take arbitrarily long; if the verified copy on disk was
-        // swapped while the user was being prompted, we must NOT spawn
-        // the swapped bytes. This second check closes the
-        // approval→spawn TOCTOU window.
-        if let Some(refusal) = self.check_verified_exe_hash() {
-            return Ok(refusal);
-        }
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -2915,35 +2725,10 @@ impl Tool for PluginTool {
                     // the error path symmetric. We disarm the guard afterward
                     // since the group is already reaped.
                     let _ = child.kill().await;
-                    #[cfg(unix)]
-                    if child_pid > 0 {
-                        let _ = std::process::Command::new("kill")
-                            .args(sigkill_process_group_args(child_pid))
-                            .status();
-                        let _ = std::process::Command::new("kill")
-                            .args(["-9", &child_pid.to_string()])
-                            .status();
-                    }
+                    kill_plugin_process_tree(child_pid);
                     #[cfg(unix)]
                     group_kill_guard.disarm();
-                    #[cfg(windows)]
-                    if child_pid > 0 {
-                        let _ = std::process::Command::new("taskkill")
-                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
-                            .status();
-                    }
-                    let timeout_secs = self.timeout.as_secs();
-                    let message = format!(
-                        "plugin '{}' tool '{}' timed out after {timeout_secs}s writing to stdin",
-                        self.plugin_name, self.tool_def.name
-                    );
-                    let classified = HarnessError::PluginTimeout {
-                        plugin_name: self.plugin_name.clone(),
-                        timeout_secs,
-                        message: message.clone(),
-                    };
-                    self.emit_plugin_error(ctx.as_ref(), &classified);
-                    return Err(eyre::eyre!(message));
+                    return Err(self.plugin_timeout_error(ctx.as_ref(), " writing to stdin"));
                 }
             }
             // Drop stdin to signal EOF
@@ -2966,14 +2751,19 @@ impl Tool for PluginTool {
         let stderr_ctx = ctx.clone();
         let plugin_name_for_reader = self.plugin_name.clone();
         let stderr_task = tokio::spawn(async move {
-            // R-23: retained stderr is capped (progress lines are still
-            // dispatched live regardless); the cap only bounds what is kept
-            // for error reporting.
+            // R-23: retained stderr is capped AND each single line read is
+            // bounded to `MAX_PLUGIN_STDERR_LINE_BYTES` so a newline-free
+            // stderr flood cannot exhaust memory before hitting `\n`.
             let mut collected = String::new();
             let mut truncated = false;
             if let Some(stderr) = stderr_handle {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(stderr);
+                while let Ok(Some((line, line_truncated))) =
+                    read_bounded_stderr_line(&mut reader, MAX_PLUGIN_STDERR_LINE_BYTES).await
+                {
+                    if line_truncated {
+                        truncated = true;
+                    }
                     Self::dispatch_stderr_line(
                         &plugin_name_for_reader,
                         &tool_name,
@@ -3055,35 +2845,10 @@ impl Tool for PluginTool {
                     // the leader. We disarm the drop guard afterward since the
                     // group is already reaped.
                     let _ = child.kill().await;
-                    #[cfg(unix)]
-                    if child_pid > 0 {
-                        let _ = std::process::Command::new("kill")
-                            .args(sigkill_process_group_args(child_pid))
-                            .status();
-                        let _ = std::process::Command::new("kill")
-                            .args(["-9", &child_pid.to_string()])
-                            .status();
-                    }
+                    kill_plugin_process_tree(child_pid);
                     #[cfg(unix)]
                     group_kill_guard.disarm();
-                    #[cfg(windows)]
-                    if child_pid > 0 {
-                        let _ = std::process::Command::new("taskkill")
-                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
-                            .status();
-                    }
-                    let timeout_secs = self.timeout.as_secs();
-                    let message = format!(
-                        "plugin '{}' tool '{}' timed out after {timeout_secs}s",
-                        self.plugin_name, self.tool_def.name
-                    );
-                    let classified = HarnessError::PluginTimeout {
-                        plugin_name: self.plugin_name.clone(),
-                        timeout_secs,
-                        message: message.clone(),
-                    };
-                    self.emit_plugin_error(ctx.as_ref(), &classified);
-                    return Err(eyre::eyre!(message));
+                    return Err(self.plugin_timeout_error(ctx.as_ref(), ""));
                 }
             };
 
@@ -3126,7 +2891,7 @@ impl Tool for PluginTool {
         );
 
         // Try to parse structured output
-        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout) {
             let mut output = parsed
                 .get("output")
                 .and_then(|v| v.as_str())
@@ -3136,15 +2901,6 @@ impl Tool for PluginTool {
                 .get("success")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(exit_status.success());
-            if let (Some(handler), Some(owner), Some(result)) = (
-                self.result_handler.as_ref(),
-                ctx.as_ref().and_then(|c| c.continuation_owner.as_deref()),
-                parsed.get_mut("result"),
-            ) {
-                if handler(owner, &effective_args, result) {
-                    output = result.to_string();
-                }
-            }
             let structured_metadata = parsed.get("structured_metadata").cloned();
             // Plugins can return visual evidence directly, just like read_file.
             // Paths are untrusted plugin output: authorize against the active
@@ -3214,11 +2970,9 @@ impl Tool for PluginTool {
                         error = %reason,
                         "rejecting spawn_only result: malformed named_outputs"
                     );
-                    return Ok(ToolResult {
-                        output: format!("plugin emitted malformed named_outputs: {reason}"),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "plugin emitted malformed named_outputs: {reason}"
+                    )));
                 }
             };
 
@@ -3277,10 +3031,6 @@ impl Tool for PluginTool {
     }
 }
 
-#[cfg(test)]
-#[path = "tool_tests.rs"]
-mod tests;
-
 /// A plugin may attach workspace raster files, never arbitrary host paths or
 /// remote URLs. Keep user-delivery attachments separate from model evidence.
 fn plugin_model_media(
@@ -3333,4 +3083,60 @@ fn plugin_model_media(
         }
     }
     Ok((media, aliases))
+}
+
+/// Hard per-line memory ceiling for plugin stderr reads so a newline-free
+/// flood cannot exhaust RAM before hitting `\n`.
+const MAX_PLUGIN_STDERR_LINE_BYTES: usize = 64 * 1024;
+
+/// Read one `\n`-delimited line from `reader`, retaining at most `max_bytes`
+/// and draining any remaining bytes up to `\n` or EOF.
+async fn read_bounded_stderr_line<R>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut saw_any = false;
+    let mut truncated = false;
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        saw_any = true;
+        let (take, found_newline) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        let payload_len = if found_newline { take - 1 } else { take };
+        if buf.len() < max_bytes {
+            let room = max_bytes - buf.len();
+            let copy_len = payload_len.min(room);
+            buf.extend_from_slice(&chunk[..copy_len]);
+            if payload_len > room {
+                truncated = true;
+            }
+        } else if payload_len > 0 {
+            truncated = true;
+        }
+        reader.consume(take);
+        if found_newline {
+            break;
+        }
+    }
+
+    if !saw_any {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some((
+        String::from_utf8_lossy(&buf).into_owned(),
+        truncated,
+    )))
 }

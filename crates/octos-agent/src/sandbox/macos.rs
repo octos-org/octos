@@ -160,10 +160,10 @@ pub struct MacosSandbox {
     /// "<repo>/.git"))` ALONGSIDE the cwd grant — NOT a global `(allow
     /// file-write*)` (which would let a full-FS worker rewrite ANY host file,
     /// e.g. a LaunchAgent, ABOVE its grant) — so a Host-granted worktree worker's
-    /// `git commit` can reach `<repo>/.git` (outside its cwd). Viable ONLY under
-    /// an unrestricted-read profile (empty `read_allow_paths` → global
-    /// `(allow file-read*)`), since git must also READ `<repo>/.git`; the pool
-    /// gate (`supports_repo_git_write`) enforces that. Default `None` = today's
+    /// `git commit` can reach `<repo>/.git` (outside its cwd). Git must also
+    /// READ that directory, so under a restricted-read profile the same grant
+    /// emits `(allow file-read* (subpath "<repo>/.git"))` — the git dir only,
+    /// never the rest of the repository's checkout. Default `None` = today's
     /// cwd-only writable behaviour. The operator's explicit grant, NOT a fence.
     pub(crate) repo_git_write: Option<PathBuf>,
     /// Outer-loop #4 (docs/build-cache-pool.md §7.2) — the build-cache pool
@@ -201,7 +201,7 @@ pub struct MacosSandbox {
     /// UPCR-2026-034 `read_parent` (see `SandboxConfig::read_only_view`).
     pub(crate) read_only_view: Option<Box<super::SandboxReadOnlyView>>,
     /// UPCR-2026-R1EFC56A3 (see `SandboxConfig::hidden_folders`).
-    pub(crate) hidden_folders: Option<octos_core::HiddenFolders>,
+    pub(crate) hidden_folders: Option<octos_runtime_support::HiddenFolders>,
 }
 
 /// Whether `path` would break out of an SBPL string literal.
@@ -244,7 +244,11 @@ fn read_only_view_rules(view: &super::SandboxReadOnlyView, real_cwd: &str) -> Op
 /// so the shell cannot rename one to move the folder out from under these
 /// rules. `None` when a path cannot be written into SBPL safely (the caller
 /// refuses to run).
-fn hidden_folder_rules(hidden: &[std::path::PathBuf], real_cwd: &Path) -> Option<String> {
+fn hidden_folder_rules(
+    hidden: &octos_runtime_support::HiddenFolders,
+    real_cwd: &Path,
+    read_allow_paths: &[String],
+) -> Option<String> {
     let mut rules = String::new();
     let mut deny = |rule: &str, path: &Path| {
         let path = path.to_string_lossy();
@@ -254,9 +258,15 @@ fn hidden_folder_rules(hidden: &[std::path::PathBuf], real_cwd: &Path) -> Option
         rules.push_str(&format!("(deny {rule} \"{path}\"))\n"));
         Some(())
     };
-    for folder in hidden {
-        let real = std::fs::canonicalize(folder).ok()?;
-        for path in [folder, &real] {
+    let command_roots: Vec<std::path::PathBuf> = std::iter::once(real_cwd.to_path_buf())
+        .chain(read_allow_paths.iter().map(std::path::PathBuf::from))
+        .collect();
+    for registered in hidden.folders() {
+        let Some(real) = super::resolve_hidden_folder(hidden, &registered, &command_roots).ok()?
+        else {
+            continue;
+        };
+        for path in [&registered, &real] {
             deny("file-read* file-write* (subpath", path)?;
         }
         let between = real.ancestors().skip(1);
@@ -273,12 +283,11 @@ impl Sandbox for MacosSandbox {
     }
 
     fn supports_repo_git_write(&self) -> bool {
-        // A `(subpath "<repo>/.git")` rule grants the `.git` WRITE, but
-        // `git commit` must also READ `<repo>/.git`. That read only holds under an
-        // UNRESTRICTED-read profile (empty `read_allow_paths` → global
-        // `(allow file-read*)`); a restricted-read profile would grant the write
-        // but deny the read, so the worktree flow must fall back to scratch.
-        self.read_allow_paths.is_empty()
+        // `git commit` must WRITE and READ `<repo>/.git`. The write is a
+        // `(subpath "<repo>/.git")` rule; the read holds under an
+        // unrestricted-read profile by itself, and under a restricted-read one
+        // because `wrap_command` emits the matching read rule with the grant.
+        true
     }
 
     fn runs_posix_sh(&self) -> bool {
@@ -376,9 +385,55 @@ impl Sandbox for MacosSandbox {
             String::new()
         };
 
-        // Build file-read rules: global if no read_allow_paths, restricted otherwise
+        // The repo `.git` common dir a worktree worker is granted, as SBPL sees
+        // it (canonical) — `None` when there is no such grant, or when it is
+        // not honoured: a #1976 write fence wins over it (reported where the
+        // fence is emitted), and a path with SBPL metacharacters is never
+        // injected (fail closed — the commit fails, caught by the worker's
+        // verification, rather than a rule being injected).
+        let granted_git_dir = match (&self.repo_git_write, &self.write_allow_globs) {
+            (Some(git_dir), None) => {
+                let real_git = std::fs::canonicalize(git_dir)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| git_dir.to_string_lossy().to_string());
+                if has_sbpl_metachars(&real_git) {
+                    tracing::error!(
+                        "repo_git_write path contains SBPL metacharacters, granting cwd-only write"
+                    );
+                    None
+                } else {
+                    Some(real_git)
+                }
+            }
+            _ => None,
+        };
+
+        // Build file-read rules: global if no read_allow_paths, restricted otherwise.
+        // In the legacy global-read profile, keep the `(allow file-read*)` line
+        // and layer explicit last-match-wins denies over sensitive credential
+        // directories under $HOME unless the workspace itself resides there.
         let read_rules = if self.read_allow_paths.is_empty() && !self.strict_read_paths {
-            "(allow file-read*)".to_string()
+            let mut rules = vec!["(allow file-read*)".to_string()];
+            if let Some(home) = dirs::home_dir() {
+                let real_cwd_path = Path::new(&real_cwd);
+                for rel in [".ssh", ".aws", ".octos", ".gnupg", ".kube"] {
+                    let sensitive = home.join(rel);
+                    let raw_str = sensitive.to_string_lossy().to_string();
+                    if !has_sbpl_metachars(&raw_str) && !real_cwd_path.starts_with(&sensitive) {
+                        rules.push(format!("(deny file-read* (subpath \"{raw_str}\"))"));
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(&sensitive) {
+                        let canon_str = canon.to_string_lossy().to_string();
+                        if canon_str != raw_str
+                            && !has_sbpl_metachars(&canon_str)
+                            && !real_cwd_path.starts_with(&canon)
+                        {
+                            rules.push(format!("(deny file-read* (subpath \"{canon_str}\"))"));
+                        }
+                    }
+                }
+            }
+            rules.join("\n")
         } else {
             let mut rules = Vec::new();
             // dyld needs to stat "/" during process startup (macOS Sequoia+).
@@ -390,6 +445,12 @@ impl Sandbox for MacosSandbox {
             rules.push("(allow file-read-metadata)".to_string());
             // Always allow reading the workspace (use canonical path for SBPL)
             rules.push(format!("(allow file-read* (subpath \"{real_cwd}\"))"));
+            // A worktree worker's git reads the repository's `.git` common dir
+            // (objects, refs, its own worktree admin dir) as well as writing
+            // it. The git dir only: the checkout beside it stays unreadable.
+            if let Some(real_git) = &granted_git_dir {
+                rules.push(format!("(allow file-read* (subpath \"{real_git}\"))"));
+            }
             // Add configured read paths -- validate each for SBPL metacharacters
             // to prevent sandbox profile injection (same check as cwd above).
             for path in &self.read_allow_paths {
@@ -450,11 +511,11 @@ impl Sandbox for MacosSandbox {
         //   so `git commit` can reach objects/refs/worktree-admin OUTSIDE the cwd.
         //   This is TARGETED, NOT a global `(allow file-write*)` — a full-FS
         //   worker must not be able to rewrite arbitrary host files (e.g. plant a
-        //   LaunchAgent) ABOVE its grant. Only reached under unrestricted reads
-        //   (see `supports_repo_git_write`), which the pool gate enforces. The
-        //   `.git` path is validated for SBPL metacharacters; on failure it falls
-        //   back to cwd-only write (fail closed — the commit fails, caught by the
-        //   worker's branch-advance check, rather than injecting a rule).
+        //   LaunchAgent) ABOVE its grant. The matching READ of that directory is
+        //   emitted with the read rules above (`granted_git_dir`). The `.git`
+        //   path is validated for SBPL metacharacters; on failure it falls back
+        //   to cwd-only write (fail closed — the commit fails, caught by the
+        //   worker's verification, rather than injecting a rule).
         // - `workspace_write` (default): grant `file-write*` to the cwd subpath.
         // - neither (read-only profile): OMIT the grant so `(deny default)`
         //   denies the write. `/dev/null` stays writable regardless so shell
@@ -510,22 +571,13 @@ impl Sandbox for MacosSandbox {
                 );
             }
             rules
-        } else if let Some(git_dir) = &self.repo_git_write {
-            let real_git = std::fs::canonicalize(git_dir)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| git_dir.to_string_lossy().to_string());
-            if real_git
-                .bytes()
-                .any(|b| b < 0x20 || b == 0x7F || b == b'(' || b == b')' || b == b'\\' || b == b'"')
-            {
-                tracing::error!(
-                    "repo_git_write path contains SBPL metacharacters, granting cwd-only write"
-                );
-                format!("{cwd_write_rule}{toolchain_write_rules}")
-            } else {
-                format!(
+        } else if self.repo_git_write.is_some() {
+            match &granted_git_dir {
+                Some(real_git) => format!(
                     "{cwd_write_rule}(allow file-write* (subpath \"{real_git}\"))\n{toolchain_write_rules}"
-                )
+                ),
+                // Not injectable (reported above): cwd-only write.
+                None => format!("{cwd_write_rule}{toolchain_write_rules}"),
             }
         } else if self.workspace_write {
             format!("{cwd_write_rule}{toolchain_write_rules}")
@@ -636,19 +688,21 @@ impl Sandbox for MacosSandbox {
         // session that is not a chat), whatever the rules above grant.
         let hidden_rules = match &self.hidden_folders {
             None => String::new(),
-            Some(hidden) => match hidden_folder_rules(&hidden.folders(), Path::new(&real_cwd)) {
-                Some(rules) => rules,
-                None => {
-                    tracing::error!(
-                        "hidden folder is unavailable or contains SBPL metacharacters, refusing to execute"
-                    );
-                    let mut cmd = Command::new("sh");
-                    cmd.arg("-c").arg(
+            Some(hidden) => {
+                match hidden_folder_rules(hidden, Path::new(&real_cwd), &self.read_allow_paths) {
+                    Some(rules) => rules,
+                    None => {
+                        tracing::error!(
+                            "hidden folder is unavailable or contains SBPL metacharacters, refusing to execute"
+                        );
+                        let mut cmd = Command::new("sh");
+                        cmd.arg("-c").arg(
                         "echo 'sandbox error: hidden folder is unavailable or invalid' >&2; exit 1",
                     );
-                    return cmd;
+                        return cmd;
+                    }
                 }
-            },
+            }
         };
 
         let profile = format!(
@@ -661,7 +715,7 @@ impl Sandbox for MacosSandbox {
 (allow mach-lookup)
 (allow mach-register)
 (allow ipc-posix*)
-(allow signal)
+(allow signal (target self))
 (allow file-ioctl)
 {read_rules}
 (allow file-write* (literal "/dev/null"))
@@ -697,12 +751,54 @@ impl Sandbox for MacosSandbox {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use super::*;
 
+    /// The SBPL profile a config produces, straight off the wrapped command.
+    /// Off-target the Macos backend arm fails closed with a refusal command
+    /// (no `-p` profile), so the policy-text tests below cannot run there.
+    #[cfg(not(target_os = "windows"))]
+    fn sbpl_profile(read_allow_paths: &[&str], strict: bool, cwd: &Path) -> String {
+        let config = crate::sandbox::SandboxConfig {
+            read_allow_paths: read_allow_paths.iter().map(|p| (*p).to_owned()).collect(),
+            strict_read_paths: strict,
+            ..Default::default()
+        };
+        let sandbox =
+            super::super::build_backend(crate::sandbox::SandboxBackendChoice::Macos, &config);
+        let cmd = sandbox.wrap_command("true", cwd);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|arg| arg == "-p").unwrap();
+        args[at + 1].clone()
+    }
+
+    /// T-0698: an explicit operator read list (or the derived system paths
+    /// under strict) yields a restricted policy — the profile text has NO
+    /// bare global `(allow file-read*)` line. The legacy unconfigured empty
+    /// list keeps the documented global-read default for the raw CLI path.
+    #[cfg(not(target_os = "windows"))]
     #[test]
-    fn should_refuse_rules_when_hidden_folder_was_deleted() {
+    fn should_never_widen_derived_read_grants_to_a_global_read() {
         let temp = tempfile::tempdir().unwrap();
-        let missing = temp.path().join("deleted-hidden");
-        assert!(hidden_folder_rules(&[missing], temp.path()).is_none());
+        let cwd = temp.path();
+        let bare_global = |profile: &str| profile.lines().any(|line| line == "(allow file-read*)");
+        for (paths, strict, expect_global) in [
+            (&[][..], false, true), // legacy default keeps the global read
+            (&[][..], true, false), // strict derives system paths instead
+            (&["/usr", "/bin"][..], true, false),
+            (&["/usr"][..], false, false),
+        ] {
+            assert_eq!(
+                bare_global(&sbpl_profile(paths, strict, cwd)),
+                expect_global,
+                "{paths:?} strict={strict}"
+            );
+        }
+        let derived = sbpl_profile(&["/usr", "/bin"], true, cwd);
+        assert!(derived.contains("(allow file-read* (subpath ") && derived.contains("\"/usr\""));
     }
 }

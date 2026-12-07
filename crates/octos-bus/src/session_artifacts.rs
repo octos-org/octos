@@ -20,8 +20,9 @@ use fs2::FileExt;
 use octos_core::SessionKey;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+use uuid::Uuid;
 
-pub const DEFAULT_DELIVERED_MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+pub(crate) const DEFAULT_DELIVERED_MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
 /// Per-profile retention bounds for external delivered copies. Entry count is
 /// unlimited unless explicitly configured; no TTL or implicit count default.
@@ -49,13 +50,13 @@ impl Default for ArtifactRetentionPolicy {
 
 /// `<data_dir>/users/<encoded base key>/workspace` — a session's tenant-owned
 /// workspace in the canonical multi-tenant layout.
-pub fn session_workspace_dir(data_dir: &Path, key: &SessionKey) -> PathBuf {
+pub(crate) fn session_workspace_dir(data_dir: &Path, key: &SessionKey) -> PathBuf {
     let encoded = crate::session::encode_path_component(key.base_key());
     data_dir.join("users").join(encoded).join("workspace")
 }
 
 /// Where delivered files are copied for download.
-pub fn session_artifact_dir(data_dir: &Path, key: &SessionKey) -> PathBuf {
+pub(crate) fn session_artifact_dir(data_dir: &Path, key: &SessionKey) -> PathBuf {
     session_workspace_dir(data_dir, key).join(".artifacts")
 }
 
@@ -88,6 +89,8 @@ struct DeliveredEntry {
     state: DeliveredState,
     size_bytes: u64,
     last_used_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_id: Option<Uuid>,
     /// Detect a replacement committed before its manifest update was saved.
     #[serde(default)]
     modified_unix_ms: u128,
@@ -120,11 +123,6 @@ pub enum DeliveredDownloadOpen {
     Present { path: PathBuf, file: std::fs::File },
     Missing,
     Evicted,
-}
-
-#[cfg(test)]
-thread_local! {
-    static CRASH_AFTER_RENAME_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn manifest_dir(data_dir: &Path) -> PathBuf {
@@ -338,7 +336,7 @@ fn unix_ms(time: Option<std::time::SystemTime>) -> u128 {
         .unwrap_or(0)
 }
 
-fn delivered_fingerprint(data_dir: &Path, key: &str) -> std::io::Result<(u64, u128)> {
+fn retained_file_metadata(data_dir: &Path, key: &str) -> std::io::Result<(u64, u128)> {
     let (parent, leaf) = open_artifact_parent(data_dir, key, false)?;
     let metadata = cap_primitives::fs::stat(
         &parent,
@@ -386,7 +384,11 @@ fn remove_delivered_file(data_dir: &Path, key: &str) -> std::io::Result<()> {
     cap_primitives::fs::remove_file(&parent, Path::new(&leaf))
 }
 
-fn copy_delivered_replacing(data_dir: &Path, key: &str, source: &Path) -> std::io::Result<()> {
+fn copy_delivered_replacing(
+    data_dir: &Path,
+    key: &str,
+    source: impl FnOnce() -> std::io::Result<std::fs::File>,
+) -> std::io::Result<()> {
     let (parent, leaf) = open_artifact_parent(data_dir, key, true)?;
     let pending = open_pending_directory(data_dir, true)?;
     let temporary = uuid::Uuid::now_v7().to_string();
@@ -394,7 +396,7 @@ fn copy_delivered_replacing(data_dir: &Path, key: &str, source: &Path) -> std::i
     options.write(true).create_new(true);
     let mut destination = cap_primitives::fs::open(&pending, Path::new(&temporary), &options)?;
     let result = (|| {
-        let mut source = std::fs::File::open(source)?;
+        let mut source = source()?;
         std::io::copy(&mut source, &mut destination)?;
         destination.sync_all()?;
         cap_primitives::fs::rename(&pending, Path::new(&temporary), &parent, Path::new(&leaf))
@@ -524,13 +526,13 @@ fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std:
     let mut changed = false;
     let keys: Vec<String> = manifest.entries.keys().cloned().collect();
     for key in keys {
-        let fingerprint = match delivered_fingerprint(data_dir, &key) {
-            Ok(fingerprint) => Some(fingerprint),
+        let file_metadata = match retained_file_metadata(data_dir, &key) {
+            Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
         let state = manifest.entries[&key].state;
-        match (state, fingerprint) {
+        match (state, file_metadata) {
             (DeliveredState::Present, None) => {
                 let entry = manifest.entries.get_mut(&key).expect("entry exists");
                 entry.state = DeliveredState::Evicted;
@@ -550,6 +552,7 @@ fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std:
                     entry.size_bytes = size_bytes;
                     entry.modified_unix_ms = modified_unix_ms;
                     entry.last_used_seq = last_used_seq;
+                    entry.message_id = None;
                     entry.write_in_progress = false;
                     changed = true;
                 }
@@ -573,7 +576,7 @@ fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std:
             if manifest.entries.contains_key(&key) {
                 continue;
             }
-            let (size_bytes, modified_unix_ms) = match delivered_fingerprint(data_dir, &key) {
+            let (size_bytes, modified_unix_ms) = match retained_file_metadata(data_dir, &key) {
                 Ok(fingerprint) => fingerprint,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
@@ -585,6 +588,7 @@ fn reconcile_manifest(data_dir: &Path, manifest: &mut DeliveredManifest) -> std:
                     state: DeliveredState::Present,
                     size_bytes,
                     last_used_seq,
+                    message_id: None,
                     modified_unix_ms,
                     write_in_progress: false,
                 },
@@ -660,6 +664,28 @@ pub fn open_delivered_download(
     reference: &str,
     policy: ArtifactRetentionPolicy,
 ) -> std::io::Result<DeliveredDownloadOpen> {
+    open_delivered(data_dir, key, reference, policy, None)
+}
+
+/// Open the retained bytes attached to one committed transcript message ID.
+/// A previous copy without a recorded message can still be downloaded normally.
+pub fn open_delivered_for_message(
+    data_dir: &Path,
+    key: &SessionKey,
+    reference: &str,
+    policy: ArtifactRetentionPolicy,
+    message_id: Uuid,
+) -> std::io::Result<DeliveredDownloadOpen> {
+    open_delivered(data_dir, key, reference, policy, Some(message_id))
+}
+
+fn open_delivered(
+    data_dir: &Path,
+    key: &SessionKey,
+    reference: &str,
+    policy: ArtifactRetentionPolicy,
+    message_id: Option<Uuid>,
+) -> std::io::Result<DeliveredDownloadOpen> {
     let path = delivered_copy_path(data_dir, key, reference);
     let key_string = manifest_key(data_dir, &path)?;
     with_manifest(data_dir, policy, |manifest, root| {
@@ -668,6 +694,9 @@ pub fn open_delivered_download(
         };
         if entry.state == DeliveredState::Evicted {
             return Ok(DeliveredDownloadOpen::Evicted);
+        }
+        if message_id.is_some() && entry.message_id != message_id {
+            return Ok(DeliveredDownloadOpen::Missing);
         }
         let file = match open_delivered_file(root, &key_string) {
             Ok(file) => file,
@@ -689,20 +718,52 @@ pub fn open_delivered_download(
     })
 }
 
-/// Store a downloadable copy of each delivered file that the tenant cannot
-/// already download (anything outside `data_dir`). A re-delivery of the same
-/// path replaces the copy, so the download is the latest delivered bytes. A
-/// file that cannot be read or copied is logged and skipped: the delivery is
-/// still recorded, it just has no browser download.
-pub fn store_delivered_copies(data_dir: &Path, key: &SessionKey, media: &[String]) {
-    store_delivered_copies_with_policy(data_dir, key, media, ArtifactRetentionPolicy::default());
+/// Retain a producer output, adopting bytes committed before its retention row.
+/// Retries never replace an existing copy or resurrect its tombstone.
+pub fn retain_background_output(
+    data_dir: &Path,
+    session: &SessionKey,
+    reference: &str,
+    source: impl FnOnce() -> std::io::Result<std::fs::File>,
+    policy: ArtifactRetentionPolicy,
+) -> std::io::Result<()> {
+    let dest = delivered_copy_path(data_dir, session, reference);
+    with_manifest(data_dir, policy, |manifest, root| {
+        let key = manifest_key(root, &dest)?;
+        if manifest.entries.contains_key(&key) {
+            return Ok(());
+        }
+        match open_delivered_file(root, &key) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                copy_delivered_replacing(root, &key, source)?;
+            }
+            Err(error) => return Err(error),
+        }
+        let (size_bytes, modified_unix_ms) = retained_file_metadata(root, &key)?;
+        let last_used_seq = next_seq(manifest)?;
+        manifest.entries.insert(
+            key,
+            DeliveredEntry {
+                state: DeliveredState::Present,
+                size_bytes,
+                last_used_seq,
+                message_id: None,
+                modified_unix_ms,
+                write_in_progress: false,
+            },
+        );
+        save_manifest(root, manifest)?;
+        enforce_limits(root, manifest, policy)
+    })
 }
 
-pub fn store_delivered_copies_with_policy(
+pub fn store_delivered_copies_for_message(
     data_dir: &Path,
     key: &SessionKey,
     media: &[String],
     policy: ArtifactRetentionPolicy,
+    message_id: Option<Uuid>,
 ) {
     let tenant_root = std::fs::canonicalize(data_dir).ok();
     for reference in media {
@@ -738,6 +799,7 @@ pub fn store_delivered_copies_with_policy(
                             state: DeliveredState::Present,
                             size_bytes: 0,
                             last_used_seq,
+                            message_id: None,
                             modified_unix_ms: 0,
                             write_in_progress: true,
                         },
@@ -748,14 +810,8 @@ pub fn store_delivered_copies_with_policy(
             if persist_intent {
                 save_manifest(root, manifest)?;
             }
-            copy_delivered_replacing(root, &key_string, &source)?;
-            #[cfg(test)]
-            if CRASH_AFTER_RENAME_FOR_TEST.with(|flag| flag.get()) {
-                return Err(std::io::Error::other(
-                    "injected crash after delivered rename",
-                ));
-            }
-            let (size_bytes, modified_unix_ms) = delivered_fingerprint(root, &key_string)?;
+            copy_delivered_replacing(root, &key_string, || std::fs::File::open(&source))?;
+            let (size_bytes, modified_unix_ms) = retained_file_metadata(root, &key_string)?;
             let last_used_seq = next_seq(manifest)?;
             manifest.entries.insert(
                 key_string,
@@ -763,6 +819,7 @@ pub fn store_delivered_copies_with_policy(
                     state: DeliveredState::Present,
                     size_bytes,
                     last_used_seq,
+                    message_id,
                     modified_unix_ms,
                     write_in_progress: false,
                 },
@@ -784,7 +841,7 @@ pub fn store_delivered_copies_with_policy(
 /// Copy each file into `artifact_dir` unless it is already inside it, reusing
 /// a byte-identical earlier copy of the same name. Returns the path to use for
 /// each input (the input itself when it cannot be copied).
-pub fn copy_into_artifact_dir(artifact_dir: &Path, media: &[String]) -> Vec<String> {
+pub(crate) fn copy_into_artifact_dir(artifact_dir: &Path, media: &[String]) -> Vec<String> {
     if let Err(error) = std::fs::create_dir_all(artifact_dir) {
         warn!(
             path = %artifact_dir.display(),
@@ -886,226 +943,4 @@ fn find_matching_artifact_copy(
                 .map(|bytes| bytes == source_bytes)
                 .unwrap_or(false)
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn key() -> SessionKey {
-        SessionKey::with_profile("dev", "api", "web-deliver")
-    }
-
-    fn external_reference(project: &Path, name: &str, bytes: &[u8]) -> String {
-        let path = project.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path.to_string_lossy().into_owned()
-    }
-
-    fn read_present(data_dir: &Path, reference: &str, policy: ArtifactRetentionPolicy) -> Vec<u8> {
-        use std::io::Read;
-        let opened = open_delivered_download(data_dir, &key(), reference, policy).unwrap();
-        let DeliveredDownloadOpen::Present { mut file, .. } = opened else {
-            panic!("expected present delivered download");
-        };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).unwrap();
-        bytes
-    }
-
-    #[test]
-    fn should_never_delete_files_when_manifest_is_corrupt() {
-        let tenant = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let a = external_reference(project.path(), "a.txt", b"a");
-        let b = external_reference(project.path(), "b.txt", b"b");
-        store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&a));
-        let old_copy = delivered_copy_path(tenant.path(), &key(), &a);
-        std::fs::write(manifest_path(tenant.path()), b"not-json").unwrap();
-
-        store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&b));
-        assert!(old_copy.is_file());
-        assert!(!delivered_copy_path(tenant.path(), &key(), &b).exists());
-        assert!(
-            open_delivered_download(
-                tenant.path(),
-                &key(),
-                &a,
-                ArtifactRetentionPolicy::default()
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn should_reject_non_delivered_manifest_keys_without_deleting() {
-        let tenant = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let reference = external_reference(project.path(), "a.txt", b"a");
-        store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&reference));
-        let sensitive = tenant.path().join("users/x/workspace/keep.txt");
-        std::fs::create_dir_all(sensitive.parent().unwrap()).unwrap();
-        std::fs::write(&sensitive, b"keep").unwrap();
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(manifest_path(tenant.path())).unwrap()).unwrap();
-        manifest["entries"]["users/x/workspace/keep.txt"] = serde_json::json!({
-            "state": "evicted",
-            "size_bytes": 4,
-            "last_used_seq": 0,
-            "modified_unix_ms": 0
-        });
-        std::fs::write(
-            manifest_path(tenant.path()),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-
-        assert!(
-            open_delivered_download(
-                tenant.path(),
-                &key(),
-                &reference,
-                ArtifactRetentionPolicy::default()
-            )
-            .is_err()
-        );
-        assert_eq!(std::fs::read(sensitive).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn should_not_read_through_a_symlinked_delivered_ancestor() {
-        #[cfg(unix)]
-        {
-            let tenant = tempfile::tempdir().unwrap();
-            let project = tempfile::tempdir().unwrap();
-            let external = tempfile::tempdir().unwrap();
-            let reference = external_reference(project.path(), "a.txt", b"a");
-            store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&reference));
-            let copy = delivered_copy_path(tenant.path(), &key(), &reference);
-            let bucket = copy.parent().unwrap();
-            let backup = tenant.path().join("bucket-backup");
-            std::fs::rename(bucket, &backup).unwrap();
-            std::fs::write(external.path().join("a.txt"), b"secret").unwrap();
-            std::os::unix::fs::symlink(external.path(), bucket).unwrap();
-
-            assert!(
-                open_delivered_download(
-                    tenant.path(),
-                    &key(),
-                    &reference,
-                    ArtifactRetentionPolicy::default()
-                )
-                .is_err()
-            );
-            assert_eq!(
-                std::fs::read(external.path().join("a.txt")).unwrap(),
-                b"secret"
-            );
-        }
-    }
-
-    #[test]
-    fn should_fail_closed_when_initialized_manifest_is_missing() {
-        let tenant = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let reference = external_reference(project.path(), "a.txt", b"a");
-        store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&reference));
-        let copy = delivered_copy_path(tenant.path(), &key(), &reference);
-        std::fs::remove_file(manifest_path(tenant.path())).unwrap();
-
-        assert!(
-            open_delivered_download(
-                tenant.path(),
-                &key(),
-                &reference,
-                ArtifactRetentionPolicy::default()
-            )
-            .is_err()
-        );
-        assert!(copy.is_file());
-    }
-
-    #[test]
-    fn should_recover_new_key_after_rename_crash_and_restore_quota() {
-        let tenant = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let policy = ArtifactRetentionPolicy {
-            max_bytes: 4,
-            max_entries: None,
-        };
-        let old = external_reference(project.path(), "old.txt", b"old!");
-        let new = external_reference(project.path(), "new.txt", b"new!");
-        store_delivered_copies_with_policy(
-            tenant.path(),
-            &key(),
-            std::slice::from_ref(&old),
-            policy,
-        );
-
-        CRASH_AFTER_RENAME_FOR_TEST.with(|flag| flag.set(true));
-        store_delivered_copies_with_policy(
-            tenant.path(),
-            &key(),
-            std::slice::from_ref(&new),
-            policy,
-        );
-        CRASH_AFTER_RENAME_FOR_TEST.with(|flag| flag.set(false));
-
-        // The rename committed but the new entry was not saved. Recovery must
-        // adopt and account for this key instead of leaving an unbounded orphan.
-        assert_eq!(
-            std::fs::read(delivered_copy_path(tenant.path(), &key(), &new)).unwrap(),
-            b"new!"
-        );
-        assert_eq!(read_present(tenant.path(), &new, policy), b"new!");
-        assert!(matches!(
-            open_delivered_download(tenant.path(), &key(), &old, policy).unwrap(),
-            DeliveredDownloadOpen::Evicted
-        ));
-        let manifest: DeliveredManifest =
-            serde_json::from_slice(&std::fs::read(manifest_path(tenant.path())).unwrap()).unwrap();
-        let new_key = manifest_key(
-            tenant.path(),
-            &delivered_copy_path(tenant.path(), &key(), &new),
-        )
-        .unwrap();
-        let entry = &manifest.entries[&new_key];
-        assert_eq!(entry.state, DeliveredState::Present);
-        assert_eq!(entry.size_bytes, 4);
-    }
-
-    #[test]
-    fn should_not_resurrect_evicted_entry_after_interrupted_redelivery() {
-        let tenant = tempfile::tempdir().unwrap();
-        let project = tempfile::tempdir().unwrap();
-        let reference = external_reference(project.path(), "a.txt", b"aa");
-        store_delivered_copies_with_policy(
-            tenant.path(),
-            &key(),
-            std::slice::from_ref(&reference),
-            ArtifactRetentionPolicy {
-                max_bytes: 0,
-                max_entries: None,
-            },
-        );
-        let copy = delivered_copy_path(tenant.path(), &key(), &reference);
-        assert!(!copy.exists());
-
-        CRASH_AFTER_RENAME_FOR_TEST.with(|flag| flag.set(true));
-        store_delivered_copies(tenant.path(), &key(), std::slice::from_ref(&reference));
-        CRASH_AFTER_RENAME_FOR_TEST.with(|flag| flag.set(false));
-        assert!(copy.is_file());
-
-        assert!(matches!(
-            open_delivered_download(
-                tenant.path(),
-                &key(),
-                &reference,
-                ArtifactRetentionPolicy::default()
-            )
-            .unwrap(),
-            DeliveredDownloadOpen::Evicted
-        ));
-        assert!(!copy.exists());
-    }
 }

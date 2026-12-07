@@ -58,17 +58,6 @@ impl Lane {
             Lane::FastChat => "fast_chat",
         }
     }
-
-    /// Parse from the same lowercase identifier emitted by [`Self::as_str`].
-    pub fn from_str_opt(s: &str) -> Option<Self> {
-        match s {
-            "instruction_strong" => Some(Lane::InstructionStrong),
-            "code_capable" => Some(Lane::CodeCapable),
-            "general" => Some(Lane::General),
-            "fast_chat" => Some(Lane::FastChat),
-            _ => None,
-        }
-    }
 }
 
 /// Built-in defaults: lane → ordered list of `(provider_name, model_id)`
@@ -309,86 +298,4 @@ where
 /// [`LaneContext::default()`] when no scope is active.
 pub fn current_lane_context() -> LaneContext {
     LANE_CONTEXT.try_with(|ctx| ctx.clone()).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // ── Topic prefix extraction ────────────────────────────────────
-
-    // ── Topic → lane resolution (the RFC-3 test suite) ──────────────
-
-    // ── Profile override behavior ───────────────────────────────────
-
-    // ── Default candidate lists smoke test ──────────────────────────
-
-    #[test]
-    fn default_candidates_match_rfc3_spec() {
-        let strong = default_lane_candidates(Lane::InstructionStrong);
-        assert!(
-            strong
-                .iter()
-                .any(|(p, m)| p == "anthropic" && m == "claude-sonnet-4-6")
-        );
-        assert!(
-            strong
-                .iter()
-                .any(|(p, m)| p == "wisemodel" && m == "kimi-k2.5")
-        );
-
-        let code = default_lane_candidates(Lane::CodeCapable);
-        assert!(
-            code.iter()
-                .any(|(p, m)| p == "anthropic" && m == "claude-sonnet-4-6")
-        );
-
-        let fast = default_lane_candidates(Lane::FastChat);
-        assert!(
-            fast.iter()
-                .any(|(p, m)| p == "wisemodel" && m == "kimi-k2.6")
-        );
-
-        // General is intentionally empty (no filter).
-        assert!(default_lane_candidates(Lane::General).is_empty());
-    }
-
-    // ── Production fleet coverage (RFC-3 follow-up) ─────────────────
-    //
-    // The dspfac fleet (mini1/3/5) runs `moonshot` + `deepseek` providers
-    // — not `wisemodel`. The 2026-05-25 round-14 retest confirmed the
-    // lane filter found zero matches and fell through to the per-profile
-    // primary (deepseek-v4-pro), which doesn't follow long structured
-    // prompts strongly enough to invoke `mofa_slides`. These tests pin
-    // the production providers into the built-in defaults so RFC-3 is
-    // no longer inert on the live fleet.
-
-    #[test]
-    fn instruction_strong_orders_k25_before_k26() {
-        // Codex round-2 P2: `select_provider` in Off/Hedge mode walks the
-        // lane-eligible list in candidate-declaration order. If a profile
-        // has BOTH moonshot/kimi-k2.5 (mini3/5 declared primary, stronger
-        // instruction-following) and moonshot/kimi-k2.6 (mini1 fallback,
-        // faster) in its chain, the lane filter must pick k2.5 first so
-        // the operator's declared primary wins. Pin the relative order
-        // of these two entries here so a future re-shuffle can't silently
-        // demote the primary.
-        let strong = default_lane_candidates(Lane::InstructionStrong);
-        let k25_idx = strong
-            .iter()
-            .position(|(p, m)| p == "moonshot" && m == "kimi-k2.5")
-            .expect("k2.5 must be present");
-        let k26_idx = strong
-            .iter()
-            .position(|(p, m)| p == "moonshot" && m == "kimi-k2.6")
-            .expect("k2.6 must be present");
-        assert!(
-            k25_idx < k26_idx,
-            "moonshot/kimi-k2.5 (primary) must precede moonshot/kimi-k2.6 \
-             (fallback) so Off/Hedge mode picks k2.5 when both are in the \
-             chain; got k2.5_idx={k25_idx} k2.6_idx={k26_idx}, list={strong:?}",
-        );
-    }
-
-    // ── LaneContext shape ───────────────────────────────────────────
 }

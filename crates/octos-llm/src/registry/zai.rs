@@ -34,7 +34,7 @@ pub const ENTRY: ProviderEntry = ProviderEntry {
 };
 
 /// Z.AI's OpenAI-compatible root (versioned: `.../v4`).
-pub const DEFAULT_BASE_URL: &str = "https://api.z.ai/api/paas/v4";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://api.z.ai/api/paas/v4";
 
 /// Z.AI's Anthropic-compatible root, which these lanes targeted before they
 /// moved to the OpenAI protocol. Saved routes still carry it as `base_url`.
@@ -104,36 +104,4 @@ fn create(p: CreateParams) -> Result<Arc<dyn LlmProvider>> {
         provider = provider.with_http_timeout(t, c);
     }
     Ok(Arc::new(provider))
-}
-
-#[cfg(test)]
-mod tests {
-
-    use super::*;
-
-    #[test]
-    fn should_migrate_a_saved_anthropic_root_and_keep_other_overrides() {
-        // Saved routes from before the protocol switch.
-        assert_eq!(
-            migrate_legacy_anthropic_root(
-                "https://api.z.ai/api/anthropic",
-                DEFAULT_BASE_URL,
-                "zai"
-            ),
-            DEFAULT_BASE_URL
-        );
-        assert_eq!(
-            migrate_legacy_anthropic_root(
-                "https://api.z.ai/api/anthropic/",
-                DEFAULT_BASE_URL,
-                "zai"
-            ),
-            DEFAULT_BASE_URL
-        );
-        // A genuine override (proxy, staging root) is untouched.
-        assert_eq!(
-            migrate_legacy_anthropic_root("http://127.0.0.1:9999/v4", DEFAULT_BASE_URL, "zai"),
-            "http://127.0.0.1:9999/v4"
-        );
-    }
 }

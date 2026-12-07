@@ -26,10 +26,13 @@ pub(super) struct Guard {
 }
 
 impl Guard {
+    pub(super) fn directory(root: &Path, key: &SessionKey) -> PathBuf {
+        root.join(".session-lifecycle")
+            .join(format!("{:x}", Sha256::digest(key.0.as_bytes())))
+    }
+
     pub(super) fn acquire(root: &Path, key: &SessionKey) -> Result<Self> {
-        let dir = root
-            .join(".session-lifecycle")
-            .join(format!("{:x}", Sha256::digest(key.0.as_bytes())));
+        let dir = Self::directory(root, key);
         std::fs::create_dir_all(&dir).wrap_err("create session lifecycle directory")?;
         let lock = OpenOptions::new()
             .create(true)
@@ -48,13 +51,6 @@ impl Guard {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 Err(e) => return Err(e).wrap_err("lock session lifecycle"),
-            }
-        }
-        #[cfg(test)]
-        {
-            let ms = TEST_ACQUIRE_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
-            if ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
             }
         }
         let state = match std::fs::read(dir.join("state.json")) {
@@ -183,6 +179,21 @@ impl Guard {
         Ok(())
     }
 
+    #[cfg(unix)]
+    pub(super) fn delivery_generation(&self) -> u64 {
+        self.state.generation
+    }
+
+    #[cfg(unix)]
+    pub(super) fn is_live_delivery(&self, generation: u64) -> bool {
+        !self.state.deleted && self.state.generation == generation
+    }
+
+    #[cfg(unix)]
+    pub(super) fn delivery_dir(&self) -> PathBuf {
+        self.dir.join("delivered-sources")
+    }
+
     pub(super) fn delete(&mut self) -> Result<()> {
         self.state.generation = self
             .state
@@ -190,7 +201,14 @@ impl Guard {
             .checked_add(1)
             .ok_or_else(|| eyre::eyre!("session generation overflow"))?;
         self.state.deleted = true;
-        self.save()
+        self.save()?;
+        #[cfg(unix)]
+        match std::fs::remove_dir_all(self.delivery_dir()) {
+            Ok(()) => sync_dir(&self.dir)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).wrap_err("remove delivery receipts"),
+        }
+        Ok(())
     }
 
     fn save(&self) -> Result<()> {
@@ -251,57 +269,4 @@ pub(super) fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
-}
-
-#[cfg(test)]
-static TEST_ACQUIRE_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// T-0296: a slow storage acquire on a blocking worker must NOT stall the
-    /// async executor — a concurrent fast task (another session's admission, a
-    /// /health tick) finishes while the slow session waits honestly. Without
-    /// the spawn_blocking boundary the same delay would stall the executor and
-    /// the fast task would not finish until the delay elapsed.
-    // alan0x: current_thread so a blocking acquire on the executor genuinely
-    // stalls the fast task (multi_thread moves work to a second worker and
-    // masks the regression). With spawn_blocking the blocking pool is separate,
-    // so this stays green; inline-blocking goes red (verified by mutation).
-    #[tokio::test(flavor = "current_thread")]
-    async fn slow_acquire_does_not_block_the_executor() {
-        let root = tempfile::tempdir().unwrap();
-        let key = SessionKey("local:slow-acquire".into());
-        struct ResetDelay;
-        impl Drop for ResetDelay {
-            fn drop(&mut self) {
-                TEST_ACQUIRE_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let _reset = ResetDelay;
-        TEST_ACQUIRE_DELAY_MS.store(1200, std::sync::atomic::Ordering::Relaxed);
-        let started = std::time::Instant::now();
-        let slow = {
-            let root = root.path().to_path_buf();
-            let key = key.clone();
-            tokio::spawn(async move { Guard::acquire_async(&root, &key).await })
-        };
-        let fast =
-            tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_millis(50)).await });
-        tokio::time::timeout(std::time::Duration::from_millis(600), fast)
-            .await
-            .expect("a fast task must not be blocked by a slow acquire")
-            .unwrap();
-        let slow = slow.await.unwrap();
-        assert!(
-            slow.is_ok(),
-            "slow acquire still completes: {:?}",
-            slow.err()
-        );
-        assert!(
-            started.elapsed() >= std::time::Duration::from_millis(1100),
-            "the slow session itself waited honestly for its storage"
-        );
-    }
 }

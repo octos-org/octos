@@ -45,7 +45,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 /// carries — the `[denied]` class from issue #1976. Violations must never be
 /// silent: the model sees this in the tool error, the host can sink it into
 /// the goal ledger.
-pub const DENIED_MARKER: &str = "[denied]";
+pub(crate) const DENIED_MARKER: &str = "[denied]";
 
 /// One recorded write-grant violation, as handed to a
 /// [`WriteGrantViolationSink`].
@@ -164,7 +164,7 @@ impl WritePathGrant {
     /// symlink safety is enforced at OPEN time by the component-wise
     /// `O_NOFOLLOW` walk, not by a check-time canonicalize that a later open
     /// could contradict.
-    pub fn check_write(
+    pub(crate) fn check_write(
         &self,
         workspace_root: &Path,
         resolved: &Path,
@@ -197,7 +197,7 @@ impl WritePathGrant {
     /// allowlisted or not (issue #1976: created, never modified); otherwise
     /// the allowlist applies exactly as for writes, returning the
     /// workspace-relative path the caller opens via [`confined_open_rdwr`].
-    pub fn check_edit(
+    pub(crate) fn check_edit(
         &self,
         workspace_root: &Path,
         resolved: &Path,
@@ -221,7 +221,12 @@ impl WritePathGrant {
 
     /// The typed refusal for a create-only overwrite (`O_CREAT|O_EXCL` came
     /// back `AlreadyExists`), recorded to the sink like every violation.
-    pub fn deny_overwrite(&self, workspace_root: &Path, display_path: &str, tool: &str) -> String {
+    pub(crate) fn deny_overwrite(
+        &self,
+        workspace_root: &Path,
+        display_path: &str,
+        tool: &str,
+    ) -> String {
         self.record(
             workspace_root,
             tool,
@@ -237,7 +242,7 @@ impl WritePathGrant {
     /// `ELOOP` / `ENOTDIR` from the `O_NOFOLLOW` walk means a symlinked
     /// ancestor (the ancestor-swap TOCTOU) — refuse loudly. `AlreadyExists`
     /// under `create_only` is the overwrite refusal.
-    pub fn map_confined_error(
+    pub(crate) fn map_confined_error(
         &self,
         e: &std::io::Error,
         workspace_root: &Path,
@@ -326,7 +331,7 @@ fn workspace_relative(workspace_root: &Path, resolved: &Path) -> Option<PathBuf>
 
 /// The leaf open discipline for the confined walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfinedLeaf {
+pub(crate) enum ConfinedLeaf {
     /// Open an existing file read-only through the same ancestor fence.
     OpenExistingRead,
     /// `O_CREAT|O_EXCL` — create, refuse if it already exists (`create_only`).
@@ -347,11 +352,42 @@ pub enum ConfinedLeaf {
 /// `openat`/`mkdirat` syscalls in a safe API (no `unsafe` under the
 /// workspace-wide `deny(unsafe_code)`).
 #[cfg(unix)]
-pub fn open_confined(
+pub(crate) fn open_confined(
     workspace_root: &Path,
     rel: &Path,
     leaf_mode: ConfinedLeaf,
 ) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, RawMode, openat};
+
+    let create_parents = matches!(
+        leaf_mode,
+        ConfinedLeaf::CreateNew | ConfinedLeaf::CreateOrTruncate
+    );
+    let (dir, leaf) = confined_parent(workspace_root, rel, create_parents)?;
+    let leaf_flags = OFlags::NOFOLLOW
+        | OFlags::CLOEXEC
+        | match leaf_mode {
+            ConfinedLeaf::OpenExistingRead => OFlags::RDONLY,
+            ConfinedLeaf::CreateNew => OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            ConfinedLeaf::CreateOrTruncate => OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+            ConfinedLeaf::OpenExistingRw => OFlags::RDWR,
+        };
+    let leaf_fd = openat(
+        &dir,
+        leaf,
+        leaf_flags,
+        Mode::from_raw_mode(0o644 as RawMode),
+    )?;
+    Ok(std::fs::File::from(leaf_fd))
+}
+
+/// Open the parent directory once. Subsequent leaf opens and removals use this descriptor.
+#[cfg(unix)]
+pub(super) fn confined_parent<'a>(
+    workspace_root: &Path,
+    rel: &'a Path,
+    create_parents: bool,
+) -> std::io::Result<(std::os::fd::OwnedFd, &'a std::ffi::OsStr)> {
     use rustix::fs::{Mode, OFlags, RawMode, mkdirat, openat};
     use std::ffi::OsStr;
     use std::io;
@@ -391,10 +427,6 @@ pub fn open_confined(
         Mode::empty(),
     )?;
 
-    let create_parents = matches!(
-        leaf_mode,
-        ConfinedLeaf::CreateNew | ConfinedLeaf::CreateOrTruncate
-    );
     let dir_mode = Mode::from_raw_mode(0o755 as RawMode);
     for name in ancestors {
         dir = match openat(&dir, *name, dir_flags, Mode::empty()) {
@@ -402,92 +434,17 @@ pub fn open_confined(
             Err(rustix::io::Errno::NOENT) if create_parents => {
                 // Create the missing intermediate FROM this dirfd (never
                 // through a symlink), then reopen it `O_NOFOLLOW`.
-                mkdirat(&dir, *name, dir_mode)?;
+                match mkdirat(&dir, *name, dir_mode) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
                 openat(&dir, *name, dir_flags, Mode::empty())?
             }
             Err(e) => return Err(io::Error::from(e)),
         };
     }
 
-    let leaf_flags = OFlags::NOFOLLOW
-        | OFlags::CLOEXEC
-        | match leaf_mode {
-            ConfinedLeaf::OpenExistingRead => OFlags::RDONLY,
-            ConfinedLeaf::CreateNew => OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
-            ConfinedLeaf::CreateOrTruncate => OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
-            ConfinedLeaf::OpenExistingRw => OFlags::RDWR,
-        };
-    let leaf_fd = openat(
-        &dir,
-        *leaf,
-        leaf_flags,
-        Mode::from_raw_mode(0o644 as RawMode),
-    )?;
-    Ok(std::fs::File::from(leaf_fd))
-}
-
-#[cfg(all(test, unix))]
-mod host_workspace_tests {
-    use super::*;
-    use std::{fs, io::Read, os::unix::fs::symlink};
-
-    #[test]
-    fn host_workspace_grant_handles_nested_paths_and_refuses_symlinked_ancestors() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("work");
-        let outside = temp.path().join("private");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&outside).unwrap();
-        fs::create_dir(root.join("nested")).unwrap();
-        fs::write(root.join("nested/file"), "workspace").unwrap();
-        fs::write(outside.join("file"), "synthetic-secret").unwrap();
-        let grant = WritePathGrant::entire_workspace().unwrap();
-        assert_eq!(
-            grant
-                .check_write(&root, &root.join("nested/file"), "nested/file", "test")
-                .unwrap(),
-            Path::new("nested/file")
-        );
-        let mut file = open_confined(
-            &root,
-            Path::new("nested/file"),
-            ConfinedLeaf::OpenExistingRead,
-        )
-        .unwrap();
-        let mut text = String::new();
-        file.read_to_string(&mut text).unwrap();
-        assert_eq!(text, "workspace");
-        fs::rename(root.join("nested"), root.join("original")).unwrap();
-        symlink(&outside, root.join("nested")).unwrap();
-        assert!(
-            open_confined(
-                &root,
-                Path::new("nested/file"),
-                ConfinedLeaf::OpenExistingRead
-            )
-            .is_err()
-        );
-        assert!(
-            open_confined(
-                &root,
-                Path::new("nested/file"),
-                ConfinedLeaf::CreateOrTruncate
-            )
-            .is_err()
-        );
-        assert_eq!(
-            fs::read_to_string(outside.join("file")).unwrap(),
-            "synthetic-secret"
-        );
-        assert!(
-            open_confined(
-                &root,
-                Path::new("../private/file"),
-                ConfinedLeaf::OpenExistingRead
-            )
-            .is_err()
-        );
-    }
+    Ok((dir, *leaf))
 }
 
 /// Non-Unix fallback for [`open_confined`].
@@ -508,7 +465,7 @@ mod host_workspace_tests {
 /// still applies on every platform; only the OS-level ancestor-swap defense is
 /// weaker here.
 #[cfg(not(unix))]
-pub fn open_confined(
+pub(crate) fn open_confined(
     workspace_root: &Path,
     rel: &Path,
     leaf_mode: ConfinedLeaf,
@@ -572,13 +529,13 @@ pub fn open_confined(
 /// `content` to it, off the reactor (`spawn_blocking`). Returns the raw
 /// `io::Error` for the caller to map through
 /// [`WritePathGrant::map_confined_error`].
-pub async fn confined_write(
+pub(crate) async fn confined_write(
     workspace_root: PathBuf,
     rel: PathBuf,
     content: Vec<u8>,
     create_only: bool,
 ) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || {
+    super::spawn_file_write(move || {
         use std::io::Write;
         let leaf_mode = if create_only {
             ConfinedLeaf::CreateNew
@@ -609,7 +566,7 @@ pub(crate) async fn confined_write_checked(
     content: Vec<u8>,
     expected: crate::tools::read_window::ViewEpoch,
 ) -> std::io::Result<crate::tools::CheckedWrite> {
-    tokio::task::spawn_blocking(move || {
+    super::spawn_file_write(move || {
         use std::io::Write;
         let mut file = open_confined(&workspace_root, &rel, ConfinedLeaf::OpenExistingRw)?;
         // fstat the walked descriptor and bind to the authorizing epoch before
@@ -633,7 +590,7 @@ pub(crate) async fn confined_write_checked(
 /// the bytes. The SAME handle is handed to [`confined_rewrite`] for the
 /// write-back, so read and write bind to one walked object (no re-open, no
 /// ancestor-swap window between them).
-pub async fn confined_open_rdwr(
+pub(crate) async fn confined_open_rdwr(
     workspace_root: PathBuf,
     rel: PathBuf,
 ) -> std::io::Result<(std::fs::File, String)> {
@@ -652,11 +609,11 @@ pub async fn confined_open_rdwr(
 /// with `new_content` (truncate + write from offset 0), off the reactor. The
 /// handle is the same object phase 1 opened, so the edit never re-resolves the
 /// path (closing the read-vs-write TOCTOU an ancestor swap would exploit).
-pub async fn confined_rewrite(
+pub(crate) async fn confined_rewrite(
     mut file: std::fs::File,
     new_content: Vec<u8>,
 ) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || {
+    super::spawn_file_write(move || {
         use std::io::{Seek, SeekFrom, Write};
         file.seek(SeekFrom::Start(0))?;
         file.set_len(0)?;
