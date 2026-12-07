@@ -350,6 +350,14 @@ jobs:
             echo "::error::no bundle found to verify"
             exit 1
           fi
+          # An orphan sidecar (its bundle missing) is unverified bytes the
+          # collect step would still copy onto the release — refuse it.
+          while IFS= read -r orphan; do
+            if [ ! -f "${orphan%.sha256}" ]; then
+              echo "::error::$orphan has no bundle; refusing to publish an unverified sidecar"
+              exit 1
+            fi
+          done < <(find artifacts -name 'octos-bundle-*.sha256' | sort)
 
   publish:
     if: ${{ !failure() && !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
