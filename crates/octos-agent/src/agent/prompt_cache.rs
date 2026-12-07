@@ -1,245 +1,280 @@
-//! Redacted prompt-prefix observability.
+//! Redacted prompt-prefix hashing and `PromptCacheContext` construction.
 //!
 //! Prompt caches reuse the provider-normalized model-input prefix, not the
-//! literal HTTP JSON body and not semantically-similar text. Phase 0 records a
-//! provider-neutral manifest at the final agent/LLM boundary: only hashes,
-//! roles, counts, and approximate token sizes leave this module. Provider
-//! adapters can later add their own normalized manifests without logging raw
-//! prompt or tool-schema content.
+//! literal HTTP JSON body and not semantically-similar text. Only hashes,
+//! roles, counts, and approximate token sizes leave this module.
 
-use octos_core::Message;
+use octos_core::{Message, MessageRole, ToolCall};
 use octos_llm::{
     PromptCacheContext, SemanticCheckpointHint, ToolSpec, ToolSpecCacheSegment,
-    cached_tool_spec_artifacts, canonical_object_keys,
+    cached_tool_spec_artifacts,
 };
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::ser::{SerializeMap, SerializeSeq};
+use serde::{Serialize, Serializer};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const PROMPT_FINGERPRINT_SCHEMA: &str = "octos.prompt-cache-fingerprint.v1";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(super) struct PromptSegmentFingerprint {
-    pub kind: String,
-    pub hash: String,
-    pub estimated_tokens: usize,
+#[derive(Default)]
+struct HashingCounter {
+    hasher: Sha256,
+    bytes: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(super) struct PromptFingerprint {
-    pub schema: &'static str,
-    pub input_hash: String,
-    pub stable_prefix_hash: String,
-    pub conversation_hash: String,
-    pub system_segments: Vec<PromptSegmentFingerprint>,
-    pub tool_segments: Vec<PromptSegmentFingerprint>,
-    pub conversation_segments: Vec<PromptSegmentFingerprint>,
-    pub estimated_tokens: usize,
+impl std::io::Write for HashingCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hasher.update(buf);
+        self.bytes += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
-fn uncached_tool_segments(tools: &[ToolSpec]) -> Vec<PromptSegmentFingerprint> {
-    tools
-        .iter()
-        .map(|tool| {
-            let stable = json!({
-                "name": tool.name,
-                "description": tool.description,
-                "input_schema": tool.input_schema,
-            });
-            let estimated_tokens = estimate_json_tokens(&stable);
-            PromptSegmentFingerprint {
-                kind: format!("tool:{}", tool.name),
-                hash: hash_json(stable),
-                estimated_tokens,
+/// Stream any `serde_json::Value` with object keys sorted deeply, without
+/// cloning the tree. Pins the digest to content regardless of `preserve_order`,
+/// and preserves exact compact JSON byte length for token estimation.
+struct CanonicalValue<'a>(&'a Value);
+
+impl Serialize for CanonicalValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(map) => {
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                let mut obj = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    obj.serialize_entry(k, &CanonicalValue(v))?;
+                }
+                obj.end()
             }
-        })
-        .collect()
-}
-
-/// Build the exact same tool fingerprints as `uncached_tool_segments`, but only
-/// once per immutable registry snapshot. Any serialization error declines the
-/// cache so the original path (and its established error behavior) remains the
-/// fallback rather than an error being hidden behind a stale artifact.
-fn cacheable_tool_segments_with_encoder(
-    tools: &[ToolSpec],
-    mut encode: impl FnMut(&Value) -> serde_json::Result<Vec<u8>>,
-) -> Option<Vec<ToolSpecCacheSegment>> {
-    tools
-        .iter()
-        .map(|tool| {
-            let stable = json!({
-                "name": tool.name,
-                "description": tool.description,
-                "input_schema": tool.input_schema,
-            });
-            let estimated_tokens = encode(&stable).ok()?.len().div_ceil(4).max(1);
-            let canonical = canonical_object_keys(stable);
-            let canonical_bytes = encode(&canonical).ok()?;
-            Some(ToolSpecCacheSegment {
-                kind: format!("tool:{}", tool.name),
-                hash: format!("sha256:{:x}", Sha256::digest(canonical_bytes)),
-                estimated_tokens,
-            })
-        })
-        .collect()
-}
-
-pub(crate) fn cacheable_tool_segments(tools: &[ToolSpec]) -> Option<Vec<ToolSpecCacheSegment>> {
-    cacheable_tool_segments_with_encoder(tools, serde_json::to_vec)
-}
-
-pub(super) fn fingerprint_prompt(messages: &[Message], tools: &[ToolSpec]) -> PromptFingerprint {
-    let mut system_segments = Vec::new();
-    let mut conversation_segments = Vec::new();
-    // Position-aware: only the LEADING run of System rows is stable prefix. A
-    // System row that follows any non-System row is volatile tail data (a hook
-    // note, a checkpoint) and belongs to the conversation projection; counting
-    // it as prefix reported its churn as `stable_prefix_changed` and rotated
-    // the non-OUP fallback epoch mid-turn.
-    let mut in_leading_system_run = true;
-    for message in messages {
-        let stable = json!({
-            "role": message.role.as_str(),
-            "content": message.content,
-            "media": message.media,
-            "tool_calls": message.tool_calls,
-            "tool_call_id": message.tool_call_id,
-            "reasoning_content": message.reasoning_content,
-        });
-        let estimated_tokens = estimate_json_tokens(&stable);
-        let segment = PromptSegmentFingerprint {
-            kind: format!("message:{}", message.role.as_str()),
-            hash: hash_json(stable),
-            estimated_tokens,
-        };
-        if in_leading_system_run && message.role == octos_core::MessageRole::System {
-            system_segments.push(segment);
-        } else {
-            in_leading_system_run = false;
-            conversation_segments.push(segment);
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&CanonicalValue(item))?;
+                }
+                seq.end()
+            }
+            other => other.serialize(serializer),
         }
     }
+}
 
-    // Preserve registry order. Reordering tools changes the provider-visible
-    // stable prefix even when the set of tool names is identical. Registry-
-    // owned immutable slices carry exact precomputed segments; every other
-    // slice retains the original uncached implementation.
-    let tool_segments = cached_tool_spec_artifacts(tools)
-        .map(|artifacts| {
-            artifacts
-                .segments
-                .iter()
-                .map(|segment| PromptSegmentFingerprint {
-                    kind: segment.kind.clone(),
-                    hash: segment.hash.clone(),
-                    estimated_tokens: segment.estimated_tokens,
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_else(|| uncached_tool_segments(tools));
+#[derive(Serialize)]
+struct CanonicalToolSpec<'a> {
+    description: &'a str,
+    input_schema: CanonicalValue<'a>,
+    name: &'a str,
+}
 
-    let stable_prefix_hash = hash_segments(system_segments.iter().chain(tool_segments.iter()));
-    let conversation_hash = hash_segments(conversation_segments.iter());
-    let input_hash = hash_json(json!({
-        "schema": PROMPT_FINGERPRINT_SCHEMA,
-        "stable_prefix_hash": stable_prefix_hash,
-        "conversation_hash": conversation_hash,
-    }));
-    let estimated_tokens = system_segments
-        .iter()
-        .chain(tool_segments.iter())
-        .chain(conversation_segments.iter())
-        .map(|segment| segment.estimated_tokens)
-        .sum();
+#[derive(Serialize)]
+struct CanonicalToolCall<'a> {
+    arguments: CanonicalValue<'a>,
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<CanonicalValue<'a>>,
+    name: &'a str,
+}
 
-    PromptFingerprint {
-        schema: PROMPT_FINGERPRINT_SCHEMA,
-        input_hash,
-        stable_prefix_hash,
-        conversation_hash,
-        system_segments,
-        tool_segments,
-        conversation_segments,
-        estimated_tokens,
+#[derive(Serialize)]
+struct CanonicalMessage<'a> {
+    content: &'a str,
+    media: &'a [String],
+    reasoning_content: Option<&'a str>,
+    role: &'a str,
+    tool_call_id: Option<&'a str>,
+    tool_calls: Option<Vec<CanonicalToolCall<'a>>>,
+}
+
+#[derive(Serialize)]
+struct SegmentRef<'a> {
+    hash: &'a str,
+    kind: &'a str,
+}
+
+fn hash_canonical<T: Serialize>(value: &T) -> Option<(String, usize)> {
+    let mut counter = HashingCounter::default();
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some((
+        format!("sha256:{:x}", counter.hasher.finalize()),
+        counter.bytes,
+    ))
+}
+
+fn hash_canonical_lossy<T: Serialize>(value: &T) -> (String, usize) {
+    hash_canonical(value).unwrap_or_else(|| (format!("sha256:{:x}", Sha256::digest([])), 0))
+}
+
+/// Hash a small JSON object whose `(key, value)` pairs are already sorted.
+fn hash_pairs(pairs: &[(&str, &str)]) -> String {
+    debug_assert!(pairs.windows(2).all(|w| w[0].0 < w[1].0));
+    let mut counter = HashingCounter::default();
+    let mut ser = serde_json::Serializer::new(&mut counter);
+    if let Ok(mut map) = ser.serialize_map(Some(pairs.len())) {
+        for (k, v) in pairs {
+            let _ = map.serialize_entry(k, v);
+        }
+        let _ = SerializeMap::end(map);
     }
+    format!("sha256:{:x}", counter.hasher.finalize())
+}
+
+fn segment_from_hash(kind: String, (hash, bytes): (String, usize)) -> ToolSpecCacheSegment {
+    ToolSpecCacheSegment {
+        kind,
+        hash,
+        estimated_tokens: bytes.div_ceil(4).max(1),
+    }
+}
+
+fn fingerprint_message(message: &Message) -> ToolSpecCacheSegment {
+    let tool_calls = message.tool_calls.as_ref().map(|calls| {
+        calls
+            .iter()
+            .map(|call: &ToolCall| CanonicalToolCall {
+                arguments: CanonicalValue(&call.arguments),
+                id: &call.id,
+                metadata: call.metadata.as_ref().map(CanonicalValue),
+                name: &call.name,
+            })
+            .collect()
+    });
+    let hashed = hash_canonical_lossy(&CanonicalMessage {
+        content: &message.content,
+        media: &message.media,
+        reasoning_content: message.reasoning_content.as_deref(),
+        role: message.role.as_str(),
+        tool_call_id: message.tool_call_id.as_deref(),
+        tool_calls,
+    });
+    segment_from_hash(format!("message:{}", message.role.as_str()), hashed)
+}
+
+fn fingerprint_tool(tool: &ToolSpec) -> Option<ToolSpecCacheSegment> {
+    let hashed = hash_canonical(&CanonicalToolSpec {
+        description: &tool.description,
+        input_schema: CanonicalValue(&tool.input_schema),
+        name: &tool.name,
+    })?;
+    Some(segment_from_hash(format!("tool:{}", tool.name), hashed))
+}
+
+/// Precompute tool segments once per immutable registry snapshot; any
+/// serialization error declines the cache so the fallback path handles it.
+pub(crate) fn cacheable_tool_segments(tools: &[ToolSpec]) -> Option<Vec<ToolSpecCacheSegment>> {
+    tools.iter().map(fingerprint_tool).collect()
+}
+
+fn hash_segments<'a>(segments: impl Iterator<Item = &'a ToolSpecCacheSegment>) -> String {
+    let mut counter = HashingCounter::default();
+    let mut ser = serde_json::Serializer::new(&mut counter);
+    if let Ok(mut seq) = ser.serialize_seq(None) {
+        for s in segments {
+            let _ = seq.serialize_element(&SegmentRef {
+                hash: &s.hash,
+                kind: &s.kind,
+            });
+        }
+        let _ = SerializeSeq::end(seq);
+    }
+    format!("sha256:{:x}", counter.hasher.finalize())
 }
 
 /// Cache identity is derived from SESSION identity only. `AdaptiveRouter`
 /// re-runs slot selection on every call, so hashing `provider_name()` /
 /// `model_id()` here made `prompt_cache_key` and the fallback epoch flap with a
 /// circuit breaker and routed the request away from the server holding the
-/// prefix (ADR, OpenAI-compatible adapters). Two endpoints sharing one key is
-/// harmless: they are separate cache spaces. Route attribution comes from the
-/// per-call fingerprint manifests, never from these hashes.
+/// prefix (ADR, OpenAI-compatible adapters).
 pub(super) fn build_prompt_cache_context(
-    fingerprint: &PromptFingerprint,
     messages: &[Message],
+    tools: &[ToolSpec],
     session_key: Option<&str>,
     authoritative_epoch_id: Option<&str>,
     emit_semantic_boundaries: bool,
 ) -> PromptCacheContext {
-    // Never put a raw session/channel/user id on the provider wire. The
-    // deterministic hash is stable across turns and bounded below OpenAI's
-    // documented 64-character prompt_cache_key limit.
-    let affinity_hash = hash_json(json!({
-        "schema": PROMPT_FINGERPRINT_SCHEMA,
-        "session": session_key.unwrap_or("anonymous"),
-    }));
-    let affinity_key = format!(
-        "octos-{}",
-        affinity_hash
-            .trim_start_matches("sha256:")
-            .chars()
-            .take(58)
-            .collect::<String>()
-    );
-    // Fallback epoch (no authoritative OUP manager): observability-only. It
-    // names "same session, same stable prefix" for the manifests and must not
-    // rotate with the dynamic route; route identity is attributed from the
-    // manifests' provider/model fields instead.
+    // Only the LEADING run of System rows is stable prefix; a System row after
+    // any non-System row is volatile tail data (hook note, checkpoint).
+    let leading_system_rows = messages
+        .iter()
+        .take_while(|message| message.role == MessageRole::System)
+        .count();
+    let system_segments: Vec<ToolSpecCacheSegment> = messages[..leading_system_rows]
+        .iter()
+        .map(fingerprint_message)
+        .collect();
+    // Preserve registry order; reuse cached registry segments by reference.
+    let cached_tools = cached_tool_spec_artifacts(tools);
+    let uncached_tools;
+    let tool_segments: &[ToolSpecCacheSegment] = match cached_tools.as_ref() {
+        Some(artifacts) => artifacts.segments.as_slice(),
+        None => {
+            uncached_tools = tools
+                .iter()
+                .map(|tool| {
+                    fingerprint_tool(tool).unwrap_or_else(|| {
+                        segment_from_hash(
+                            format!("tool:{}", tool.name),
+                            (format!("sha256:{:x}", Sha256::digest([])), 0),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            &uncached_tools
+        }
+    };
+    let stable_prefix_hash = hash_segments(system_segments.iter().chain(tool_segments.iter()));
+
+    // Never put a raw session/channel/user id on the provider wire. Bounded
+    // below OpenAI's documented 64-character `prompt_cache_key` limit.
+    let session = session_key.unwrap_or("anonymous");
+    let affinity_hash = hash_pairs(&[("schema", PROMPT_FINGERPRINT_SCHEMA), ("session", session)]);
+    let affinity_hex = affinity_hash.trim_start_matches("sha256:");
+    let affinity_key = format!("octos-{}", &affinity_hex[..58.min(affinity_hex.len())]);
     let epoch_id = authoritative_epoch_id
         .map(str::to_owned)
         .unwrap_or_else(|| {
-            hash_json(json!({
-                "schema": "octos.prompt-cache-epoch.v1",
-                "session": session_key.unwrap_or("anonymous"),
-                "stable_prefix_hash": fingerprint.stable_prefix_hash,
-            }))
+            hash_pairs(&[
+                ("schema", "octos.prompt-cache-epoch.v1"),
+                ("session", session),
+                ("stable_prefix_hash", &stable_prefix_hash),
+            ])
         });
 
-    let stable_tokens = fingerprint
-        .system_segments
-        .iter()
-        .chain(fingerprint.tool_segments.iter())
-        .map(|segment| segment.estimated_tokens)
-        .sum::<usize>();
-    let total_tokens = fingerprint.estimated_tokens;
-    let mut prefix_tokens = stable_tokens;
-    let mut rolling_hash = fingerprint.stable_prefix_hash.clone();
-    let eligible_boundaries = semantic_boundary_kinds(messages);
     let semantic_boundaries = if emit_semantic_boundaries {
-        fingerprint
-            .conversation_segments
+        let conversation = &messages[leading_system_rows..];
+        let conversation_segments: Vec<ToolSpecCacheSegment> =
+            conversation.iter().map(fingerprint_message).collect();
+        let stable_tokens: usize = system_segments
             .iter()
-            .zip(eligible_boundaries)
+            .chain(tool_segments.iter())
+            .map(|segment| segment.estimated_tokens)
+            .sum();
+        let total_tokens = stable_tokens
+            + conversation_segments
+                .iter()
+                .map(|segment| segment.estimated_tokens)
+                .sum::<usize>();
+        let mut prefix_tokens = stable_tokens;
+        let mut rolling_hash = stable_prefix_hash.clone();
+        conversation_segments
+            .iter()
+            .zip(semantic_boundary_kinds(conversation))
             .enumerate()
             .filter_map(|(index, (segment, boundary_kind))| {
                 prefix_tokens = prefix_tokens.saturating_add(segment.estimated_tokens);
-                rolling_hash = hash_json(json!({
-                    "previous": rolling_hash,
-                    "kind": segment.kind,
-                    "segment": segment.hash,
-                }));
+                rolling_hash = hash_pairs(&[
+                    ("kind", &segment.kind),
+                    ("previous", &rolling_hash),
+                    ("segment", &segment.hash),
+                ]);
                 let boundary_kind = boundary_kind?;
+                let hex = rolling_hash.trim_start_matches("sha256:");
                 Some(SemanticCheckpointHint {
-                    boundary_id: format!(
-                        "{boundary_kind}-{index}-{}",
-                        rolling_hash
-                            .trim_start_matches("sha256:")
-                            .chars()
-                            .take(16)
-                            .collect::<String>()
-                    ),
+                    boundary_id: format!("{boundary_kind}-{index}-{}", &hex[..16.min(hex.len())]),
                     boundary_kind: boundary_kind.to_owned(),
                     prefix_hash: rolling_hash.clone(),
                     prefix_token_estimate: prefix_tokens,
@@ -260,48 +295,32 @@ pub(super) fn build_prompt_cache_context(
     PromptCacheContext {
         affinity_key,
         epoch_id,
-        stable_prefix_hash: fingerprint.stable_prefix_hash.clone(),
+        stable_prefix_hash,
         semantic_boundaries,
     }
 }
 
 /// Mark only boundaries at which every preceding semantic interaction is
-/// complete. In particular, a parallel assistant tool-call batch has no
-/// checkpoint after the call row or an intermediate result; the boundary is
-/// emitted only after all expected results are present. This keeps optional
-/// local recurrent-state restoration correctness-neutral.
-fn semantic_boundary_kinds(messages: &[Message]) -> Vec<Option<&'static str>> {
-    // Same row set as `fingerprint_prompt`'s conversation segments (skip only
-    // the leading System run) so the two zip together position-for-position;
-    // a tail System row is a conversation row that carries no boundary.
-    let leading_system_rows = messages
-        .iter()
-        .take_while(|message| message.role == octos_core::MessageRole::System)
-        .count();
-    let conversation = messages[leading_system_rows..].iter().collect::<Vec<_>>();
+/// complete (parallel assistant tool-call batches emit a boundary only once
+/// all expected results are present).
+fn semantic_boundary_kinds(conversation: &[Message]) -> Vec<Option<&'static str>> {
     conversation
         .iter()
         .enumerate()
         .map(|(index, message)| match message.role {
-            octos_core::MessageRole::User => {
+            MessageRole::User => {
                 if message.content.trim_start().starts_with("<context_event") {
                     Some("context_event")
                 } else {
                     Some("user_turn")
                 }
             }
-            octos_core::MessageRole::Assistant => {
-                if message
-                    .tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| !calls.is_empty())
-                {
-                    None
-                } else {
-                    Some("assistant_final")
-                }
-            }
-            octos_core::MessageRole::Tool => {
+            MessageRole::Assistant => message
+                .tool_calls
+                .as_deref()
+                .is_none_or(<[_]>::is_empty)
+                .then_some("assistant_final"),
+            MessageRole::Tool => {
                 let Some(call_index) = (0..index).rev().find(|candidate| {
                     conversation[*candidate]
                         .tool_calls
@@ -309,55 +328,24 @@ fn semantic_boundary_kinds(messages: &[Message]) -> Vec<Option<&'static str>> {
                         .is_some_and(|calls| !calls.is_empty())
                         && conversation[*candidate + 1..index]
                             .iter()
-                            .all(|row| row.role == octos_core::MessageRole::Tool)
+                            .all(|row| row.role == MessageRole::Tool)
                 }) else {
                     return Some("orphan_tool_output");
                 };
-                let expected = conversation[call_index]
+                let calls = conversation[call_index]
                     .tool_calls
-                    .as_ref()
-                    .expect("candidate has tool calls")
+                    .as_deref()
+                    .unwrap_or_default();
+                calls
                     .iter()
-                    .map(|call| call.id.as_str())
-                    .collect::<std::collections::HashSet<_>>();
-                let observed = conversation[call_index + 1..=index]
-                    .iter()
-                    .filter_map(|row| row.tool_call_id.as_deref())
-                    .collect::<std::collections::HashSet<_>>();
-                expected.is_subset(&observed).then_some("tool_interaction")
+                    .all(|call| {
+                        conversation[call_index + 1..=index]
+                            .iter()
+                            .any(|row| row.tool_call_id.as_deref() == Some(call.id.as_str()))
+                    })
+                    .then_some("tool_interaction")
             }
-            octos_core::MessageRole::System => None,
+            MessageRole::System => None,
         })
         .collect()
-}
-
-fn hash_segments<'a>(segments: impl Iterator<Item = &'a PromptSegmentFingerprint>) -> String {
-    hash_json(Value::Array(
-        segments
-            .map(|segment| {
-                json!({
-                    "kind": segment.kind,
-                    "hash": segment.hash,
-                })
-            })
-            .collect(),
-    ))
-}
-
-fn estimate_json_tokens(value: &Value) -> usize {
-    serde_json::to_vec(value)
-        .map(|bytes| bytes.len().div_ceil(4).max(1))
-        .unwrap_or(1)
-}
-
-/// Canonicalize before hashing: the fingerprint inputs embed foreign JSON
-/// (provider tool-call arguments, registered tool schemas) whose key order
-/// octos does not choose, and with serde_json's `preserve_order` feature on —
-/// the octos-cli build graph's shape — `to_vec` would otherwise fingerprint
-/// that order, splitting one logical input across cache identities (the
-/// octos-agent face of the #2633 key-order class).
-fn hash_json(value: Value) -> String {
-    let bytes = serde_json::to_vec(&canonical_object_keys(value)).unwrap_or_default();
-    let digest = Sha256::digest(bytes);
-    format!("sha256:{digest:x}")
 }
