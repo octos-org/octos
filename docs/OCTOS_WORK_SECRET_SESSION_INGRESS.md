@@ -2,8 +2,6 @@
 
 Status: implemented
 
-Issue: #296
-
 ## Purpose
 
 Work secrets are short-lived, session-scoped credentials for external CLI
@@ -41,12 +39,25 @@ appear in the listing rather than showing up as revoked.
 
 ```bash
 octos auth list-work-secrets
+octos auth list-work-secrets --status active --profile dspfac --json
 ```
 
-Lists every recorded grant, in recorded order, with its session, profile,
-token hash prefix, created/expires timestamps, ttl, and status (active /
-expired / revoked, with the revocation time). The bearer token itself is
-never stored, so only its SHA-256 hash can be shown.
+Lists recorded grants in deterministic order — sorted by `expires_at`,
+`created_at`, `session_id`, then `token_hash` — with identical ordering in
+human-readable and `--json` output. Each entry shows its session, profile,
+token hash prefix (and full SHA-256 hash in `--json`), created/expires
+timestamps, ttl, and status (`active` / `expired` / `revoked`, with the
+revocation time). The bearer token itself is never stored, so no raw token or
+encoded secret is ever printed by `list-work-secrets`.
+
+- `--status <all|active|expired|revoked>` (default: `all`): revoked grants stay
+  listed by default for audit visibility; pass `--status active` to exclude
+  expired and revoked entries.
+- `--profile <profile_id>` and `--session <session_id>`: exact-match filters.
+- `--json`: emits a structured JSON object (`store_path`, `generated_at`,
+  `grants`) suitable for scripting.
+- Re-issuing for the same session replaces its earlier grant in place (the
+  earlier entry is removed rather than kept as a revoked entry).
 
 ## Connect
 
