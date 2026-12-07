@@ -180,6 +180,10 @@ impl TeamStore {
             &db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
+        ensure!(
+            !db.is_readonly(rusqlite::MAIN_DB)?,
+            "team database is read-only"
+        );
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
@@ -218,6 +222,48 @@ impl TeamStore {
             roots_dir,
             tenant_id: tenant_id.into(),
         })
+    }
+
+    /// Open an already-existing team SQLite store without creating directories,
+    /// files, or tables. Returns `Ok(None)` strictly when `team.sqlite` does not
+    /// exist (`NotFound`), and fails closed on permission, symlink, mode, or I/O
+    /// errors so disabled deployments never silently skip team revocation.
+    pub fn open_existing(team_dir: &Path, tenant_id: impl Into<String>) -> Result<Option<Self>> {
+        let db_path = team_dir.join("team.sqlite");
+        let meta = match db_path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).wrap_err_with(|| format!("stat team db {}", db_path.display()));
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+                "team database must be a private regular file"
+            );
+        }
+        #[cfg(not(unix))]
+        ensure!(meta.is_file(), "team database must be a regular file");
+        let db = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        ensure!(
+            !db.is_readonly(rusqlite::MAIN_DB)?,
+            "team database is read-only"
+        );
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")?;
+        let roots_dir = team_dir.join("roots");
+        let roots_dir = std::fs::canonicalize(&roots_dir).unwrap_or(roots_dir);
+        Ok(Some(Self {
+            connection: Mutex::new(db),
+            roots_dir,
+            tenant_id: tenant_id.into(),
+        }))
     }
 
     pub fn roots_dir(&self) -> &Path {

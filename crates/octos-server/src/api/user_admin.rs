@@ -361,6 +361,10 @@ pub async fn delete_user(
         return Err(StatusCode::NOT_FOUND);
     }
 
+    // Fail closed before touching any profiles/user files if team revocation
+    // against an active or existing persisted team DB fails.
+    super::team_auth::revoke_team_for_user(&state, &id)?;
+
     if let Some(ref pm) = state.process_manager {
         let _ = pm.stop(&id).await;
     }
@@ -409,16 +413,17 @@ async fn delete_user_profiles(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     for sub in sub_accounts {
-        delete_profile_record(state, profile_store, &sub).await?;
         // Sub-accounts can have their own login users (created with
-        // `id == sub.id` in admin.rs / auth_handlers.rs). Delete those rows
-        // and revoke their auth sessions + team memberships/invitations too.
+        // `id == sub.id` in admin.rs / auth_handlers.rs). Revoke team access
+        // and delete those login users before removing profile files so a
+        // failing team DB aborts cleanly (fail-closed).
         if super::team_auth::delete_user_and_revoke(state, &sub.id)
             .await?
             .1
         {
             tracing::info!(user_id = %sub.id, "delete_user: cascaded sub-account login user");
         }
+        delete_profile_record(state, profile_store, &sub).await?;
     }
 
     if let Some(parent) = parent {
