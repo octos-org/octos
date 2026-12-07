@@ -60,18 +60,12 @@ async fn handle_session_hydrate(
         return;
     }
 
-    let store = match ws.resolve_open_store(
+    let store = or_reply!(ws, id, ws.resolve_open_store(
         state,
         connection_profile_id,
         &params.session_id,
         params.session_ref.as_deref(),
-    ) {
-        Ok(store) => store,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    ));
     if store.is_none()
         && (ledger.storage_session_id(&params.session_id) != params.session_id
             || ledger.has_recovered_scoped_history(&params.session_id))
@@ -122,13 +116,7 @@ async fn handle_session_hydrate(
             .snapshot_for_store_async(storage_key.clone(), params.after.clone())
             .await
     };
-    let (mut replayed, head_cursor) = match snapshot {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let (mut replayed, head_cursor) = or_reply!(ws, id, snapshot);
     replayed.retain(|event| {
         replayed_event_visible_to_connection(event, ws.connection_id, approvals, questions)
     });
