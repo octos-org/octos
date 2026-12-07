@@ -141,6 +141,7 @@ async fn collect_session_turns(
                 completed_at: proj.completed_at,
                 completed_at_durable: proj.completed_at_durable,
                 thread_id,
+                            im_sender: None,
             }
         })
         .collect();

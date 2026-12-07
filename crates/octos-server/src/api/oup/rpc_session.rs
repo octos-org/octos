@@ -125,42 +125,6 @@ pub(super) fn is_auth_scope_violation(error: &RpcError) -> bool {
         .unwrap_or(false)
 }
 
-// The session/open pipeline needs the approval and question stores, live
-// forwarders, negotiated features, and the caller's profile scope as separate
-// pieces — a flat dependency list, not a missing struct.
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(super) async fn handle_session_open(
-    ws: &WsConnection,
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    live_forwarders: &SharedLiveForwarders,
-    connection_profile_id: Option<&str>,
-    pinned_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    id: String,
-    params: SessionOpenParams,
-    session_ingress: bool,
-) -> bool {
-    handle_session_open_with_mode(
-        ws,
-        state,
-        ledger,
-        approvals,
-        questions,
-        live_forwarders,
-        connection_profile_id,
-        pinned_profile_id,
-        features,
-        id,
-        params,
-        session_ingress,
-        false,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_session_open_with_mode(
     ws: &WsConnection,
@@ -268,6 +232,27 @@ pub(super) async fn handle_session_open_with_mode(
         state,
         connection_profile_id,
         &outcome.store,
+        &mut outcome.result.opened.capabilities,
+    );
+    workspace_diff::advertise(
+        ws,
+        state,
+        &outcome.store,
+        outcome.result.opened.work_mode,
+        &mut outcome.result.opened.capabilities,
+    );
+    session_worktree::advertise(
+        ws,
+        state,
+        &outcome.store,
+        outcome.result.opened.work_mode,
+        &mut outcome.result.opened.capabilities,
+    );
+    snapshot_toggle::advertise(
+        ws,
+        state,
+        &outcome.store,
+        outcome.result.opened.work_mode,
         &mut outcome.result.opened.capabilities,
     );
     let spend_profile = pinned_profile_id
@@ -1453,38 +1438,6 @@ pub(super) struct SessionOpenOutcome {
     pub(super) profile_scope: Option<String>,
 }
 
-// Threading both the approval store and the (UPCR-2026-023) question store
-// through the session/open contract pushes this past clippy's 7-arg lint;
-// the parameters are a flat dependency list, not a missing struct.
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(super) async fn open_session_result(
-    state: &Arc<AppState>,
-    ledger: &Arc<UiProtocolLedger>,
-    forwarders: &SharedLiveForwarders,
-    approvals: &PendingApprovalStore,
-    questions: &PendingQuestionStore,
-    connection_id: ConnectionId,
-    connection_profile_id: Option<&str>,
-    pinned_profile_id: Option<&str>,
-    features: ConnectionUiFeatures,
-    params: SessionOpenParams,
-) -> Result<SessionOpenOutcome, RpcError> {
-    open_session_result_with_mode(
-        state,
-        ledger,
-        forwarders,
-        approvals,
-        questions,
-        connection_id,
-        connection_profile_id,
-        pinned_profile_id,
-        features,
-        params,
-        false,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn open_session_result_with_mode(
     state: &Arc<AppState>,
@@ -1699,7 +1652,7 @@ pub(super) async fn open_session_result_with_mode(
                 // storage identity. No-op when the store wasn't relocated.
                 if requested_workspace
                     .as_ref()
-                    .is_some_and(|requested| requested != &runtime.workspace_root)
+                    .is_some_and(|requested| requested != &runtime.logical_workspace_root)
                 {
                     return Err(shared_transcript_error());
                 }
@@ -1724,10 +1677,10 @@ pub(super) async fn open_session_result_with_mode(
                     embedder: runtime.profile.embedder.clone(),
                     recall: Some(runtime.memory.recall.clone()),
                 });
-                effective_workspace_root = Some(runtime.workspace_root.clone());
+                effective_workspace_root = Some(runtime.logical_workspace_root.clone());
                 effective_runtime_hint = effective_workspace_hint
                     .as_ref()
-                    .map(|_| runtime.workspace_root.clone());
+                    .map(|_| runtime.logical_workspace_root.clone());
                 // Sticky marker: record this profile as the folder's active one
                 // so a later bare launch resumes it deterministically (beats the
                 // store-mtime recency fallback in `derive_sticky_profile`). Gated
@@ -1737,11 +1690,11 @@ pub(super) async fn open_session_result_with_mode(
                 // (client cwd OR operator `appui_default_session_cwd`), and a
                 // no-hint (web/gateway) session that stays in its data-dir
                 // workspace never drops a stray marker there. Written to the
-                // runtime's canonical `workspace_root` (the store's actual parent,
+                // runtime's canonical `logical_workspace_root` (the store's actual parent,
                 // post-canonicalize), not the raw hint. Best-effort in the helper.
                 if state.session_cache.sessions_in_cwd() && effective_workspace_hint.is_some() {
                     crate::runtime::session::write_active_profile_marker(
-                        &runtime.workspace_root,
+                        &runtime.logical_workspace_root,
                         &profile_runtime.profile_id,
                         match connection_profile_id {
                             Some(profile_id) => crate::runtime::session::ActiveProfileOwner::User {

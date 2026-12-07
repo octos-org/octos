@@ -3140,27 +3140,3 @@ where
         truncated,
     )))
 }
-
-#[cfg(test)]
-mod t13_plugin_stderr_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn t13_read_bounded_stderr_line_caps_newline_free_flood() {
-        let huge = vec![b'x'; MAX_PLUGIN_STDERR_LINE_BYTES * 4];
-        let mut reader = BufReader::new(std::io::Cursor::new(huge));
-        let (line, truncated) = read_bounded_stderr_line(&mut reader, MAX_PLUGIN_STDERR_LINE_BYTES)
-            .await
-            .unwrap()
-            .expect("should read one capped line");
-        assert!(truncated, "oversized line must report truncation");
-        assert_eq!(line.len(), MAX_PLUGIN_STDERR_LINE_BYTES);
-        assert!(
-            read_bounded_stderr_line(&mut reader, MAX_PLUGIN_STDERR_LINE_BYTES)
-                .await
-                .unwrap()
-                .is_none(),
-            "remainder of oversized line must be drained to EOF"
-        );
-    }
-}

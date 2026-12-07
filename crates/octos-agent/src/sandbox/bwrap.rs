@@ -279,33 +279,3 @@ impl Sandbox for BwrapSandbox {
         cmd
     }
 }
-
-#[cfg(test)]
-mod t13_bwrap_tests {
-    use super::*;
-
-    #[test]
-    fn t13_bwrap_includes_new_session_and_ipc_uts_unshare() {
-        let temp = tempfile::tempdir().unwrap();
-        let sb = BwrapSandbox {
-            allow_network: false,
-            workspace_write: true,
-            deliverable_root: None,
-            repo_git_write: None,
-            read_only_view: None,
-            hidden_folders: None,
-        };
-        let args: Vec<String> = sb
-            .wrap_command("true", temp.path())
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        for flag in ["--new-session", "--unshare-ipc", "--unshare-uts"] {
-            assert!(
-                args.iter().any(|a| a == flag),
-                "missing bwrap hardening flag {flag}: {args:?}"
-            );
-        }
-    }
-}

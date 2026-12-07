@@ -22,7 +22,6 @@
 //! `octos serve` makes a bridge for each `serve.im` bot (T-0654), fed by
 //! Telegram polling or a Feishu callback. The tests here drive it with a
 //! fake channel. Telegram projects eligible approvals onto private-chat buttons.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashSet;
 
@@ -289,7 +288,7 @@ pub(crate) enum Handled {
     Refused(Refusal),
     /// A turn with this message's id already exists; nothing ran and
     /// nothing was answered.
-    Duplicate(TurnRecord),
+    Duplicate,
     /// A command, answered in the chat (a `/stop` by the stopped turn's
     /// result).
     Answered,
@@ -415,14 +414,6 @@ impl<I: PlatformId> ServeImBridge<I> {
             verified_private: Default::default(),
             buttons: StdMutex::default(),
         }))
-    }
-
-    /// Unbind `chat`. Its next message is refused, and the result of a turn
-    /// still running for it is not sent.
-    pub(crate) async fn revoke(&self, chat: I) {
-        self.lock_bindings().retain(|binding| binding.chat != chat);
-        self.invalidate_matching(|entry| entry.chat == chat, "This chat is no longer linked.")
-            .await;
     }
 
     fn lock_bindings(&self) -> std::sync::MutexGuard<'_, Vec<ImBinding<I>>> {
@@ -597,7 +588,7 @@ impl<I: PlatformId> ServeImBridge<I> {
             .await
         {
             Ok(Started::Now) => {}
-            Ok(Started::Already(record)) => return Handled::Duplicate(record),
+            Ok(Started::Already) => return Handled::Duplicate,
             Err(error) => {
                 let refusal = Refusal::NotStarted(error.message);
                 return self
@@ -1115,6 +1106,5 @@ fn turn_id_for<I: PlatformId>(binding: &ImBinding<I>, message_id: I) -> TurnId {
 }
 
 #[cfg(any(test, feature = "test-util"))]
-#[cfg_attr(not(test), allow(dead_code))]
 #[path = "ui_protocol_im_bridge_tests.rs"]
 pub mod tests;

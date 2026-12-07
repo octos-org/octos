@@ -909,25 +909,6 @@ impl Drop for BtwInFlightGuard {
     }
 }
 
-/// Test-only provider override so handler tests can exercise the full
-/// `session/btw` flow without constructing a `ProfileRuntime`.
-#[cfg(test)]
-pub(super) fn btw_test_provider_slot() -> &'static StdMutex<Option<Arc<dyn octos_llm::LlmProvider>>>
-{
-    static SLOT: OnceLock<StdMutex<Option<Arc<dyn octos_llm::LlmProvider>>>> = OnceLock::new();
-    SLOT.get_or_init(|| StdMutex::new(None))
-}
-
-pub(super) fn btw_test_provider() -> Option<Arc<dyn octos_llm::LlmProvider>> {
-    #[cfg(test)]
-    if let Ok(slot) = btw_test_provider_slot().lock() {
-        if let Some(llm) = slot.as_ref() {
-            return Some(llm.clone());
-        }
-    }
-    None
-}
-
 /// Clear a turn's draft slot at ADMISSION (synchronously, before the turn task
 /// can stream): `turn_id` is client-supplied with no global uniqueness check,
 /// so a reused id must start from a clean slate instead of inheriting the
@@ -1339,30 +1320,23 @@ pub(super) async fn handle_session_btw(
 
         // The profile's shared provider chain — same profile the transcript
         // came from. `profile_runtime` also carries the data dir for the
-        // usage ledger; the test override provides a bare provider only.
+        // usage ledger.
         let (llm, profile_runtime): (
             Arc<dyn octos_llm::LlmProvider>,
             Option<Arc<crate::runtime::ProfileRuntime>>,
-        ) = match btw_test_provider() {
-            Some(llm) => (llm, None),
-            None => {
-                match ensure_session_profile_runtime(&state, active_profile_id.as_deref()).await {
-                    Ok(Some(runtime)) => (runtime.llm.clone(), Some(runtime)),
-                    Ok(None) => {
-                        let _ = send_rpc_error(
-                            &ws,
-                            Some(id),
-                            RpcError::runtime_not_ready(
-                                "no LLM provider available for this session",
-                            ),
-                        );
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = send_rpc_error(&ws, Some(id), error);
-                        return;
-                    }
-                }
+        ) = match ensure_session_profile_runtime(&state, active_profile_id.as_deref()).await {
+            Ok(Some(runtime)) => (runtime.llm.clone(), Some(runtime)),
+            Ok(None) => {
+                let _ = send_rpc_error(
+                    &ws,
+                    Some(id),
+                    RpcError::runtime_not_ready("no LLM provider available for this session"),
+                );
+                return;
+            }
+            Err(error) => {
+                let _ = send_rpc_error(&ws, Some(id), error);
+                return;
             }
         };
 

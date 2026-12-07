@@ -10,15 +10,16 @@ Protocol: `octos-ui/v1alpha1`
 This inventory reconciles the shipped AppUI/UI Protocol wire surface with the
 spec and UPCR documents. The authoritative source remains code:
 
-- commands: `crates/octos-core/src/ui_protocol.rs::UI_PROTOCOL_COMMAND_METHODS`,
+- commands: `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_COMMAND_METHODS`,
   `UI_PROTOCOL_FIRST_SERVER_METHODS`, plus
-  `crates/octos-cli/src/api/ui_protocol_transport.rs::APPUI_EXTRA_METHODS`
+  `crates/octos-server/src/api/oup/constants.rs::APPUI_EXTRA_METHODS`
 - notifications:
-  `crates/octos-core/src/ui_protocol.rs::UI_PROTOCOL_NOTIFICATION_METHODS`
-- executable route fixture:
-  `e2e/fixtures/appui-conformance/m18-route-inventory.json`
-- parity runner:
-  `e2e/scripts/m18-appui-transport-parity-soak.mjs`
+  `crates/octos-ui-protocol/src/ui_protocol.rs::UI_PROTOCOL_NOTIFICATION_METHODS`
+- executable route enforcement: the dispatcher's supported-methods table in
+  `crates/octos-server/src/api/ui_protocol_transport.rs`
+- historical (deleted by #3514, no longer executable): the Core-side
+  `e2e/` conformance fixture and parity runner; fixture replay lives on the
+  octoscode-web side (T-0929 decision)
 
 ## Commands
 
@@ -139,7 +140,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `session/btw` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `user_question/respond` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `session/rollback` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
-| `session/append_message` | shipped, UPCR-2026-042 — record-only history write (no turn, no model call) |
+| `session/append_message` | shipped, UPCR-2026-042 — record-only history write (no turn, no model call); optional `session_ref` binding selection and connection-scoped resolution UPCR-2026-060 |
 | `session/fork` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `monitor/create` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
 | `monitor/list` | shipped; backfilled from code constants (spec-vs-impl audit 2026-08-21) |
@@ -265,7 +266,7 @@ form an additional live stream. See the [spec §14](OCTOS_UI_PROTOCOL_V1_SPEC_20
 | `peer/team/message_received` | durable record of a delivered workspace peer message; gated by `peer.team_message_record.v1` (UPCR-2026-RF506E103) |
 
 > **Audit note (2026-08-21):** commands were backfilled from the code constants of
-> truth (`UI_PROTOCOL_COMMAND_METHODS` in `crates/octos-core/src/ui_protocol.rs` plus
+> truth (`UI_PROTOCOL_COMMAND_METHODS` in `crates/octos-ui-protocol/src/ui_protocol.rs` plus
 > `APPUI_EXTRA_METHODS`). Notifications above are now the full
 > `UI_PROTOCOL_NOTIFICATION_METHODS` list. `message/persisted` (UPCR-2026-012) was
 > **retired**: the ledger explicitly skips it (`ui_protocol_ledger.rs:1001`) and tests
@@ -298,7 +299,7 @@ form an additional live stream. See the [spec §14](OCTOS_UI_PROTOCOL_V1_SPEC_20
 snapshot. This raw AppUI extension is handled before the typed notification
 codec by compatible clients and is not part of `UI_PROTOCOL_NOTIFICATION_METHODS`.
 See the workspace-team contract in the OUP specification and
-`crates/octos-cli/src/api/ui_protocol_workspace_team.rs`.
+`crates/octos-server/src/api/ui_protocol_workspace_team.rs`.
 
 The seven `memory/*` methods also accept optional `session_id`, gated by
 `memory.session_scope.v1` (UPCR-2026-068). Omission keeps auth-profile routing;

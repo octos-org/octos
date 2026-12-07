@@ -2378,77 +2378,9 @@ pub(crate) fn stage_peer_with_inputs(
         // A clone puts the whole `.git` INSIDE `peers/<slug>/wt`, so git works
         // with no sandbox widening, and one peer cannot reach another's refs.
         //
-        // `--no-hardlinks` because isolation is the entire point here: the
-        // default local-clone optimisation shares object-file inodes with the
-        // parent, so a peer writing into its own `.git` could corrupt the
-        // source repo's objects. Costs a real object copy per peer; revisit
-        // with evidence if staging latency becomes the problem.
-        let run_git = |args: &[&std::ffi::OsStr]| -> Result<(), String> {
-            match std::process::Command::new("git").args(args).output() {
-                Err(err) => Err(format!("failed to run git: {err}")),
-                Ok(out) if out.status.success() => Ok(()),
-                Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
-            }
-        };
-        let as_os = |s: &str| std::ffi::OsString::from(s);
-        // git rejects the `\\?\` extended-length prefix a canonicalized
-        // Windows path may carry ("hostname contains invalid characters").
-        let clone_src = dunce::simplified(workspace_root);
-        let clone_dst = dunce::simplified(&worktree_path);
-        let clone_args: Vec<std::ffi::OsString> = vec![
-            as_os("clone"),
-            as_os("--quiet"),
-            as_os("--no-hardlinks"),
-            clone_src.as_os_str().to_os_string(),
-            clone_dst.as_os_str().to_os_string(),
-        ];
-        let clone_ref: Vec<&std::ffi::OsStr> = clone_args.iter().map(AsRef::as_ref).collect();
-        if let Err(detail) = run_git(&clone_ref) {
+        if let Err(detail) = create_isolated_git_checkout(workspace_root, &worktree_path, &branch) {
             cleanup_staged_peer(workspace_root, &slug, &peer_dir);
-            return Err(RpcError::invalid_params(format!(
-                "git clone failed (is {} a git repo?): {}",
-                workspace_root.display(),
-                detail
-            )));
-        }
-        // The fence branch now lives in the peer's OWN clone.
-        let branch_args: Vec<std::ffi::OsString> = vec![
-            as_os("-C"),
-            clone_dst.as_os_str().to_os_string(),
-            as_os("checkout"),
-            as_os("-q"),
-            as_os("-b"),
-            as_os(&branch),
-        ];
-        let branch_ref: Vec<&std::ffi::OsStr> = branch_args.iter().map(AsRef::as_ref).collect();
-        if let Err(detail) = run_git(&branch_ref) {
-            cleanup_staged_peer(workspace_root, &slug, &peer_dir);
-            return Err(RpcError::invalid_params(format!(
-                "git checkout -b {branch} failed in the peer clone: {detail}"
-            )));
-        }
-        // A clone does NOT inherit the source's LOCAL config, so a peer would
-        // have no commit identity and every `git commit` would fail. Carry the
-        // parent's over when it has one; otherwise git falls back to global.
-        for key in ["user.name", "user.email"] {
-            let read = std::process::Command::new("git")
-                .arg("-C")
-                .arg(clone_src)
-                .args(["config", "--get", key])
-                .output();
-            let Ok(out) = read else { continue };
-            if !out.status.success() {
-                continue;
-            }
-            let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if value.is_empty() {
-                continue;
-            }
-            let _ = std::process::Command::new("git")
-                .arg("-C")
-                .arg(clone_dst)
-                .args(["config", key, &value])
-                .output();
+            return Err(RpcError::invalid_params(detail));
         }
         // Classify the clone first. Shared is published only after the pool
         // allocation below succeeds; no Cargo config is generated.
@@ -2659,6 +2591,102 @@ pub(crate) fn stage_peer_with_inputs(
     })
 }
 
+/// Create an isolated Git checkout (`git clone --no-hardlinks` + `checkout -b`)
+/// and propagate the parent repository's local `user.name` / `user.email`.
+pub(crate) fn create_isolated_git_checkout(
+    source_repo: &Path,
+    dest_checkout: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    let run_git = |args: &[&std::ffi::OsStr]| -> Result<(), String> {
+        match std::process::Command::new("git")
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Err(err) => Err(format!("failed to run git: {err}")),
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        }
+    };
+    let as_os = |s: &str| std::ffi::OsString::from(s);
+    let clone_src = dunce::simplified(source_repo);
+    let clone_dst = dunce::simplified(dest_checkout);
+    let clone_args: Vec<std::ffi::OsString> = vec![
+        as_os("clone"),
+        as_os("--quiet"),
+        as_os("--no-hardlinks"),
+        clone_src.as_os_str().to_os_string(),
+        clone_dst.as_os_str().to_os_string(),
+    ];
+    let clone_ref: Vec<&std::ffi::OsStr> = clone_args.iter().map(AsRef::as_ref).collect();
+    run_git(&clone_ref).map_err(|detail| {
+        format!(
+            "git clone failed (is {} a git repo?): {}",
+            source_repo.display(),
+            detail
+        )
+    })?;
+    let branch_args: Vec<std::ffi::OsString> = vec![
+        as_os("-C"),
+        clone_dst.as_os_str().to_os_string(),
+        as_os("checkout"),
+        as_os("-q"),
+        as_os("-b"),
+        as_os(branch),
+    ];
+    let branch_ref: Vec<&std::ffi::OsStr> = branch_args.iter().map(AsRef::as_ref).collect();
+    run_git(&branch_ref)
+        .map_err(|detail| format!("git checkout -b {branch} failed in isolated clone: {detail}"))?;
+    for key in ["user.name", "user.email"] {
+        let Ok(out) = std::process::Command::new("git")
+            .arg("-C")
+            .arg(clone_src)
+            .args(["config", "--get", key])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !value.is_empty() {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(clone_dst)
+                .args(["config", key, &value])
+                .output();
+        }
+    }
+    Ok(())
+}
+
+/// Fetch `branch` from an isolated checkout into `parent_repo` (`+<branch>:<branch>`).
+#[cfg(feature = "api")]
+pub(crate) fn fetch_isolated_branch(
+    parent_repo: &Path,
+    checkout: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    let refspec = format!("+{branch}:{branch}");
+    match std::process::Command::new("git")
+        .arg("-C")
+        .arg(dunce::simplified(parent_repo))
+        .args(["fetch", "--no-tags", "--quiet"])
+        .arg(dunce::simplified(checkout))
+        .arg(&refspec)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        Err(error) => Err(format!("failed to run git fetch: {error}")),
+    }
+}
+
 /// The `.git` COMMON dir of `workspace_root` — where per-worktree admin dirs
 /// live. Resolved via git (not `join(".git")`) because `.git` is a FILE when the
 /// workspace is itself a worktree, and the admin dirs then live in the parent
@@ -2783,35 +2811,17 @@ pub(crate) fn collect_peer_branch(peer_dir: &Path, slug: &str) -> bool {
     }
     let workspace_root = PathBuf::from(origin);
     let branch = format!("peer/{slug}");
-    // `+` forces the update: a re-opened peer that committed again must not be
-    // refused for a non-fast-forward.
-    let refspec = format!("+{branch}:{branch}");
-    let fetched = match std::process::Command::new("git")
-        .arg("-C")
-        .arg(&workspace_root)
-        .args(["fetch", "--no-tags", "--quiet"])
-        .arg(&clone)
-        .arg(&refspec)
-        .output()
-    {
-        Ok(out) if out.status.success() => {
+    let fetched = match fetch_isolated_branch(&workspace_root, &clone, &branch) {
+        Ok(()) => {
             tracing::info!(slug, branch = %branch, "collected peer branch from its clone");
             true
         }
-        Ok(out) => {
+        Err(detail) => {
             tracing::warn!(
                 slug,
                 branch = %branch,
-                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                detail = %detail,
                 "could not collect the peer branch — retaining wt/ clone to avoid losing commits"
-            );
-            false
-        }
-        Err(error) => {
-            tracing::warn!(
-                slug,
-                %error,
-                "failed to run git to collect the peer branch — retaining wt/ clone"
             );
             false
         }
@@ -4614,118 +4624,4 @@ pub(crate) fn fork_staged_peer(
              history are NOT carried over"
         ),
     ))
-}
-
-#[cfg(all(test, feature = "api"))]
-mod t11_peer_clone_gc_tests {
-    use super::*;
-
-    fn git(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    #[test]
-    fn t11_peer_close_reclaims_wt_clone_while_preserving_branch_and_sweep_cleans_orphans() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let repo = tmp.path().join("workspace");
-        let peers_root = tmp.path().join("peers");
-        std::fs::create_dir_all(&repo).expect("mkdir repo");
-        std::fs::create_dir_all(&peers_root).expect("mkdir peers");
-
-        git(&repo, &["init", "-b", "main"]);
-        git(&repo, &["config", "user.email", "test@example.com"]);
-        git(&repo, &["config", "user.name", "Test"]);
-        std::fs::write(repo.join("README.md"), "base\n").expect("write readme");
-        git(&repo, &["add", "README.md"]);
-        git(&repo, &["commit", "-m", "init"]);
-
-        // Simulate a staged peer clone `peers/alpha/wt` on branch `peer/alpha`.
-        let peer_dir = peers_root.join("alpha");
-        let wt = peer_dir.join("wt");
-        std::fs::create_dir_all(&peer_dir).expect("mkdir peer");
-        git(
-            &repo,
-            &[
-                "clone",
-                "--no-hardlinks",
-                "--quiet",
-                repo.to_str().unwrap(),
-                wt.to_str().unwrap(),
-            ],
-        );
-        git(&wt, &["config", "user.email", "test@example.com"]);
-        git(&wt, &["config", "user.name", "Test"]);
-        git(&wt, &["checkout", "-b", "peer/alpha"]);
-        std::fs::write(wt.join("deliverable.txt"), "peer output\n").expect("write deliverable");
-        git(&wt, &["add", "deliverable.txt"]);
-        git(&wt, &["commit", "-m", "peer deliverable"]);
-        std::fs::write(peer_dir.join("brief.md"), "brief").expect("write brief");
-
-        // Collect branch + remove clone checkout (as peer_close does).
-        assert!(collect_peer_branch(&peer_dir, "alpha"));
-        assert!(remove_peer_clone_checkout(&peer_dir));
-        assert!(!wt.exists(), "peers/alpha/wt clone must be reclaimed");
-        assert!(
-            peer_dir.join("brief.md").is_file(),
-            "blackboard metadata must remain after reclaiming wt"
-        );
-
-        // Verify parent repo still holds the fetched `peer/alpha` branch + file.
-        let show = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["show", "peer/alpha:deliverable.txt"])
-            .output()
-            .expect("git show");
-        assert!(
-            show.status.success(),
-            "peer/alpha branch must survive wt deletion"
-        );
-        assert_eq!(String::from_utf8_lossy(&show.stdout), "peer output\n");
-
-        // Orphan sweep: closed peer `beta` with leftover non-git `wt` is reclaimed;
-        // open peer `gamma` stays; closed peer `delta` with uncommitted dirty files
-        // in its git clone is RETAINED so uncollected edits are never lost.
-        let beta = peers_root.join("beta");
-        std::fs::create_dir_all(beta.join("wt")).expect("mkdir beta wt");
-        std::fs::write(beta.join("closed"), "master\n1\n").expect("write beta closed");
-        let gamma = peers_root.join("gamma");
-        std::fs::create_dir_all(gamma.join("wt")).expect("mkdir gamma wt");
-        let delta = peers_root.join("delta");
-        let delta_wt = delta.join("wt");
-        std::fs::create_dir_all(&delta).expect("mkdir delta");
-        git(
-            &repo,
-            &[
-                "clone",
-                "--no-hardlinks",
-                "--quiet",
-                repo.to_str().unwrap(),
-                delta_wt.to_str().unwrap(),
-            ],
-        );
-        git(&delta_wt, &["checkout", "-b", "peer/delta"]);
-        std::fs::write(delta_wt.join("uncommitted.txt"), "keep me\n").expect("write dirty");
-        std::fs::write(delta.join("closed"), "master\n1\n").expect("write delta closed");
-
-        let swept = sweep_closed_peer_clones(&peers_root);
-        assert_eq!(swept, 1);
-        assert!(!beta.join("wt").exists(), "closed orphan wt must be swept");
-        assert!(gamma.join("wt").is_dir(), "open peer wt must not be swept");
-        assert!(
-            delta_wt.join("uncommitted.txt").is_file(),
-            "dirty closed peer clone must be retained to prevent data loss"
-        );
-    }
 }

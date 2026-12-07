@@ -7,21 +7,17 @@ octos is a 39-member Rust workspace (Edition 2024, rust-version 1.85.0) providin
 For the background-task delivery model used by web chat, see [SESSION_EVENT_ARCHITECTURE.md](SESSION_EVENT_ARCHITECTURE.md).
 For the next hardening/generalization round after the runtime refactor, see [OCTOS_RUNTIME_PHASE2.md](OCTOS_RUNTIME_PHASE2.md).
 
-**Workspace members**:
-- **20 octos-* crates**:
-  - Foundation and integrations: `octos-core`, `octos-diagnostics`, `octos-research`, `octos-plugin`, `octos-sandbox`
-  - Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`
-  - Host and execution: `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
-  - Bindings: `octos-ffi` (C ABI)
-- **5 app-skill workspace crates**, all auto-bootstrapped at gateway startup (the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs`): deep-search, deep-crawl, weather, office, smart-home
-- **1 platform-skill crate**: voice (auto-bootstrapped)
+**Workspace members** (the `members` list in `Cargo.toml` is the source of truth — do not copy a count into this document):
+- Foundation and integrations: `octos-core`, `octos-ui-protocol`, `octos-runtime-support`, `octos-diagnostics`, `octos-research`, `octos-plugin`, `octos-sandbox`
+- Runtime: `octos-memory`, `octos-llm`, `octos-agent`, `octos-bus`, `octos-workflows`
+- Host and execution: `octos-server`, `octos-cli`, `octos-services`, `octos-store`, `octos-fleet`, `octos-fleet-worker`, `octos-embed-llama`
+- Bindings: `octos-ffi` (C ABI)
+- App-skill workspace crates (auto-bootstrapped at gateway startup are exactly the contents of `BUNDLED_APP_SKILLS` in `crates/octos-agent/src/bundled_app_skills.rs` — deep-search, deep-crawl, weather, office, smart-home; `pptx-runtime` is a member but not auto-bootstrapped)
+- Platform-skill crate: voice (auto-bootstrapped)
 
 Current internal dependency directions (consumer → dependency), including the two layering exceptions still being removed:
 
 ```
-octos-pyo3 / octos-uniffi → octos-ffi → octos-cli
-octos-wasm ───────────────────────────────→ octos-core
-
 octos-cli ──→ octos-agent ──→ octos-bus ──→ octos-core
     │             │   │                         ↑
     │             │   └──→ octos-llm ───────────┤
@@ -35,6 +31,7 @@ octos-cli ──→ octos-agent ──→ octos-bus ──→ octos-core
 
 ---
 
+<!-- ANCHOR: arch-octos-core-a -->
 ## octos-core — Foundation Types
 
 Shared types with no internal dependencies. Only depends on serde, chrono, uuid, eyre.
@@ -136,6 +133,9 @@ pub enum AgentMessage {           // tagged: "type", snake_case
 }
 ```
 
+<!-- ANCHOR_END: arch-octos-core-a -->
+
+<!-- ANCHOR: arch-octos-core-b -->
 ### Error System
 
 ```rust
@@ -153,6 +153,8 @@ pub struct Error {
 `truncate_utf8(s: &mut String, max_len: usize, suffix: &str)` — in-place truncation at UTF-8 char boundaries. Appends suffix after truncation. Used across all tool outputs.
 
 ---
+
+<!-- ANCHOR_END: arch-octos-core-b -->
 
 ## octos-llm — LLM Provider Abstraction
 
@@ -410,13 +412,30 @@ Two implementations:
 
 ### EpisodeStore
 
-redb database at `.octos/episodes.redb` with three tables:
+SQLite database in WAL mode at `<data_dir>/episodes.db` (rusqlite). On first
+open after an upgrade, a legacy `episodes.redb` store is migrated one-shot
+into SQLite and renamed to `episodes.redb.bak`. Tables:
 
 | Table | Key | Value | Purpose |
 |---|---|---|---|
-| episodes | &str (episode_id) | &str (JSON) | Full episode records |
-| cwd_index | &str (working_dir) | &str (JSON array of IDs) | Directory-scoped lookup |
-| embeddings | &str (episode_id) | &[u8] (bincode Vec<f32>) | Vector embeddings |
+| episodes | TEXT (episode_id) | TEXT (JSON) | Full episode records |
+| cwd_index | TEXT (working_dir) | TEXT (JSON array of IDs) | Directory-scoped lookup |
+| embeddings | TEXT (episode_id) | BLOB (bincode Vec<f32>) | Vector embeddings |
+
+SQLite is opened with `journal_mode=WAL`, `synchronous=NORMAL` and a
+5-second `busy_timeout`. WAL supports **concurrent readers and writers
+across `octos serve` and `octos gateway`** (store.rs `open_inner`):
+opening always succeeds on the persistent `episodes.db` and returns a live
+`db` handle — there is **no lock-contention fallback to memory** on this
+path and no writes are dropped. (`open_or_degraded`/`is_degraded()` remain
+for API compatibility but currently always report non-degraded here.)
+
+The recall store is the real contrast: `RecallStore` keeps its single-writer
+redb database `recall.redb`, and `RecallStore::open_or_degraded` **does**
+fall back to an in-memory store when another process holds the redb lock
+(`DatabaseAlreadyOpen` — e.g. `octos gateway` beside `octos serve`). In that
+mode searches cover only what this process ingests, nothing is persisted,
+and the HNSW graph is never dumped; `is_degraded()` reports it.
 
 ```rust
 pub struct Episode {
@@ -1476,10 +1495,10 @@ crates/
 │   │  protocol_v2.rs, types.rs
 ├── octos-sandbox/src/
 │   └── main.rs    (Windows AppContainer helper binary)
-├── app-skills/    (5 workspace crates, all auto-bootstrapped via
-│                    BUNDLED_APP_SKILLS:
+├── app-skills/    (BUNDLED_APP_SKILLS auto-bootstraps:
 │                      deep-search, deep-crawl,
-│                      weather, office, smart-home.)
+│                      weather, office, smart-home; pptx-runtime is a
+│                      workspace member but not auto-bootstrapped.)
 └── platform-skills/voice/   (batch ASR via ASR_API_URL or OminiX fallback;
                               preset-voice TTS via OminiX. Cloning lives in
                               mofa-fm / fm_tts, not here.)

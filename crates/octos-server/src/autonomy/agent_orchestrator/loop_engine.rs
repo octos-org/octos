@@ -3654,7 +3654,6 @@ pub(super) fn loop_runtime_denied_error(
 pub(super) fn loop_runtime_wait_error(record: &AutonomyLoopRecord, wait: &WaitUntil) -> RpcError {
     let detail = match wait {
         WaitUntil::At(_) => "loop is not yet due",
-        WaitUntil::SelfPacedSignal => "self-paced loop is waiting for its next signal",
         WaitUntil::RuntimeIdle(_) => "runtime is not idle",
     };
     let mut error = autonomy_error(

@@ -1055,6 +1055,31 @@ octos cron enable <job-id> --disable
 
 **运行时失败恢复（M8.9）**：`spawn_only` 任务失败时，监督者用结构化恢复负载重新驱动 LLM —— 当前轮次不会被静默丢弃。
 
+### 11.10b 交付文件：Outputs、预览、下载与找回
+
+把文件交回给你的工具（`send_file`、以 `files_to_send` 呈现的后台工具结果）
+产出**交付文件**。服务端为每个交付文件保留一份按 profile 保留限额约束的
+租户副本，客户端的 **Outputs** 区域负责列出并支持预览与下载（具体界面见
+[Octoscode Web](https://github.com/octos-org/octoscode-web) 客户端；本指南只
+描述服务端行为）。
+
+**下载**：`GET /api/files/{filename}`（或查询参数变体）提供文件。交付文件
+按 profile 限定作用域：仅当发起请求的 profile 确实拥有该交付路径时才提供
+——其它 profile 交付的文件绝不提供（`403 access denied`），且没有跨
+profile 回退。普通工作区文件走同样的作用域解析并以 no-follow 语义读取。
+
+**保留与清理**：交付副本按 profile 的**总字节**有上限——默认 50 GiB；
+**条目数默认不设上限**，只有显式配置 `max_entries` 才会封顶（没有 TTL
+或隐式条数限制）。被保留策略清理后，下载端点返回 `410` 并带
+`artifact_cleaned`——副本不可恢复，需从源头重新生成。保留清理只影响交付
+副本，不会动你的原始工作区文件。
+
+**重开/重连后的找回**：交付副本落盘保存，不依赖在线连接。交付事件本身
+（`file/attached`，经 `event.file_attached.v1` 协商）是 durable 的账本
+记录：重连后会随事件补播重放，客户端按既有 manifest 去重，或直接从
+Outputs 重新打开文件。归属仍按 profile 与确切交付路径限定——不存在跨
+profile、跨工作区共享——副本在保留清理前一直可找回。
+
 ---
 
 ## 12. 内置应用技能

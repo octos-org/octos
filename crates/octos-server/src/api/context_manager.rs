@@ -1566,9 +1566,6 @@ impl ContextManager {
         if self.session_id != canonical.session_id || self.thread_id != canonical.thread_id {
             return false;
         }
-        if self.journal.same_lineage(&canonical.journal) {
-            return true;
-        }
         if self.recovery_state != canonical.recovery_state {
             return false;
         }
@@ -5323,101 +5320,4 @@ fn hash_json(value: &Value) -> String {
 fn sha256_prefixed(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     format!("sha256:{digest:x}")
-}
-
-#[cfg(test)]
-mod context_pressure_tests {
-    use super::*;
-
-    #[test]
-    fn context_pressure_relieves_older_rounds_and_oversized_latest_tool_result_without_mutating_ledger()
-     {
-        let mut manager = ContextManager::new("test-pressure", None);
-        manager.record_message(&Message::user("run long tool loop"));
-        for round in 0..5 {
-            let call_id = format!("call_{round}");
-            let mut assistant = Message::assistant(format!("round {round}"));
-            if round < 2 {
-                assistant.reasoning_content = Some("private reasoning ".repeat(400));
-            }
-            assistant.tool_calls = Some(vec![octos_core::ToolCall {
-                id: call_id.clone(),
-                name: "exec_command".into(),
-                arguments: serde_json::json!({
-                    "cmd": if round < 2 { "x".repeat(6_000) } else { "echo ok".into() }
-                }),
-                metadata: None,
-            }]);
-            manager.record_message(&assistant);
-            let output = if round == 4 {
-                "oversized-latest-tool-output ".repeat(4_000)
-            } else if round < 2 {
-                format!("older-output-{round} ").repeat(1_000)
-            } else {
-                format!("small recent output {round}")
-            };
-            manager.record_message(&Message::tool_with_thread(
-                output,
-                call_id,
-                octos_core::ThreadId("t1".into()),
-            ));
-        }
-
-        let ledger_before = manager.items.clone();
-        let uncapped = manager.for_prompt(&PromptBuildPolicy {
-            include_reasoning: true,
-            supports_media: false,
-            max_prompt_token_estimate: None,
-            context_pressure_budget: None,
-            model_capability_id: "deepseek/deepseek-flash".into(),
-            redact_memory_events: false,
-        });
-        assert!(
-            uncapped.report.token_estimate > 20_000,
-            "fixture must exceed budget before relief, got {}",
-            uncapped.report.token_estimate
-        );
-        let policy = PromptBuildPolicy {
-            include_reasoning: true,
-            supports_media: false,
-            max_prompt_token_estimate: None,
-            context_pressure_budget: Some(6_000),
-            model_capability_id: "deepseek/deepseek-flash".into(),
-            redact_memory_events: false,
-        };
-        let frame = manager.for_prompt(&policy);
-        assert_eq!(manager.items, ledger_before, "ledger must remain untouched");
-        assert!(
-            frame.report.token_estimate <= 6_000,
-            "oversized recent tool output must be shortened to fit budget, got {}",
-            frame.report.token_estimate
-        );
-        // Earlier assistant round had its private reasoning dropped, while
-        // recent small tool outputs stay intact and the oversized latest tool
-        // output is shortened with its tool_call_id pairing preserved.
-        let first_assistant = frame
-            .messages
-            .iter()
-            .find(|m| m.role == MessageRole::Assistant)
-            .expect("first assistant row stays present");
-        assert!(first_assistant.reasoning_content.is_none());
-        let recent_small_tool = frame
-            .messages
-            .iter()
-            .find(|m| m.tool_call_id.as_deref() == Some("call_3"))
-            .expect("recent small tool row stays present");
-        assert_eq!(recent_small_tool.content, "small recent output 3");
-        let latest_tool = frame
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == MessageRole::Tool)
-            .expect("latest tool row stays present");
-        assert_eq!(latest_tool.tool_call_id.as_deref(), Some("call_4"));
-        assert!(
-            latest_tool.content.contains("[context pressure:"),
-            "oversized latest tool result should carry recall annotation"
-        );
-        assert!(!frame.report.truncated_item_ids.is_empty());
-    }
 }

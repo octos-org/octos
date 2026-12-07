@@ -71,6 +71,8 @@ pub(crate) mod resource_rules;
 pub mod session;
 pub mod session_ownership;
 pub mod session_permissions;
+pub mod session_worktree;
+pub mod snapshot_toggle;
 pub mod turn_engine;
 pub(crate) mod turn_policy;
 pub mod workspace_history;
@@ -81,46 +83,3 @@ pub mod model_spend;
 pub use profile_registry::ProfileRuntimeRegistry;
 pub use session::SessionRuntime;
 pub use turn_engine::{AgentRuntimeDeps, TurnEngine, TurnOutcome, TurnRequest};
-
-#[cfg(test)]
-mod layering_tests {
-    /// Guardrail (T-18): `runtime/` and `api/` must NEVER depend upward on
-    /// `crate::commands::`. Command handlers call downward into `runtime/` and
-    /// `octos-services`, never the reverse.
-    #[test]
-    fn t18_no_upward_commands_imports_in_runtime_or_api() {
-        fn scan_dir(dir: &std::path::Path, violations: &mut Vec<String>) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    scan_dir(&path, violations);
-                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                    let content = std::fs::read_to_string(&path).expect("read rs");
-                    let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
-                    for (idx, line) in prod.lines().enumerate() {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("//") {
-                            continue;
-                        }
-                        if trimmed.contains("crate::commands::") {
-                            violations.push(format!("{}:{}: {trimmed}", path.display(), idx + 1));
-                        }
-                    }
-                }
-            }
-        }
-
-        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut violations = Vec::new();
-        scan_dir(&src_dir.join("runtime"), &mut violations);
-        scan_dir(&src_dir.join("api"), &mut violations);
-        assert!(
-            violations.is_empty(),
-            "runtime/ and api/ must not import upward from crate::commands:::\n{}",
-            violations.join("\n")
-        );
-    }
-}

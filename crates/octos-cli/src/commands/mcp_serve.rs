@@ -492,8 +492,6 @@ pub struct AgentLlmFactory {
 }
 
 enum AgentLlmFactoryKind {
-    /// A provider that can be cloned (behind an Arc) for each session.
-    Shared(Arc<dyn LlmProvider>),
     /// A lazy factory that reads config on demand. Used by the production
     /// `McpServeCommand::run_async` path.
     Config(Box<Config>),
@@ -507,16 +505,8 @@ impl AgentLlmFactory {
         })
     }
 
-    /// Build from a preconstructed provider — used by integration tests.
-    pub fn scripted(provider: Arc<dyn LlmProvider>) -> Self {
-        Self {
-            inner: AgentLlmFactoryKind::Shared(provider),
-        }
-    }
-
     fn build_provider(&self) -> Result<Arc<dyn LlmProvider>, McpServerError> {
         match &self.inner {
-            AgentLlmFactoryKind::Shared(p) => Ok(p.clone()),
             AgentLlmFactoryKind::Config(config) => {
                 let provider_name = config
                     .provider

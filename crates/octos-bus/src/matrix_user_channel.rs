@@ -781,12 +781,6 @@ fn sanitize_matrix_error_body(raw: &str, truncated: bool) -> String {
     out
 }
 
-#[cfg(test)]
-fn initial_sync_retry_delay() -> Duration {
-    Duration::from_millis(10)
-}
-
-#[cfg(not(test))]
 fn initial_sync_retry_delay() -> Duration {
     Duration::from_secs(1)
 }

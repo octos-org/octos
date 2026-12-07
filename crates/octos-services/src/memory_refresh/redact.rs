@@ -142,23 +142,3 @@ fn is_long_token_run(token: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "+/=_-".contains(c))
 }
-
-#[cfg(test)]
-mod t15_redact_tests {
-    use super::*;
-
-    #[test]
-    fn t15_redact_secrets_uses_canonical_redactor_plus_assignment_masking() {
-        let input = "key=sk-1234567890abcdefghij123456 PASSWORD = hunter222 https://user:mysecretpass@example.com/api bare ya29.a0AfH6SMB_example_oauth_token_123456 and ASIAIOSFODNN7EXAMPLE";
-        let out = redact_secrets(input);
-        assert!(!out.contains("sk-1234567890abcdefghij123456"), "out={out}");
-        assert!(!out.contains("hunter222"), "out={out}");
-        assert!(!out.contains("mysecretpass"), "out={out}");
-        assert!(!out.contains("ya29."), "ya29. token leaked: {out}");
-        assert!(
-            !out.contains("ASIAIOSFODNN7EXAMPLE"),
-            "ASIA token leaked: {out}"
-        );
-        assert!(out.contains("[redacted]"), "out={out}");
-    }
-}

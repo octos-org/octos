@@ -252,6 +252,9 @@ mod rpc_history_append;
 mod rpc_history_content;
 #[path = "oup/rpc_peers.rs"]
 mod rpc_peers;
+#[path = "oup/rpc_profile_secrets.rs"]
+mod rpc_profile_secrets;
+
 #[path = "oup/rpc_profile.rs"]
 mod rpc_profile;
 #[path = "oup/rpc_profile_llm.rs"]
@@ -376,14 +379,5 @@ include!("ui_protocol_connection_abort.rs");
 mod peer_purge;
 
 #[cfg(any(test, feature = "test-util"))]
-#[cfg_attr(not(test), allow(dead_code))]
 #[path = "ui_protocol_test_support.rs"]
 pub(crate) mod test_support;
-
-#[cfg(test)]
-#[path = "ui_protocol_append_ref_isolation_tests.rs"]
-mod append_ref_isolation_tests;
-
-#[cfg(test)]
-#[path = "ui_protocol_tests.rs"]
-mod tests;

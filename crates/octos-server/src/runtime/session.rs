@@ -3,7 +3,7 @@
 //! See the crate-level [`super`] module docs and
 //! `docs/M11-PROFILE-SESSION-RUNTIME-ADR.md` for the two-scope model.
 //! This file owns the [`SessionRuntime`] type and the M11-C
-//! implementation of [`SessionRuntime::bootstrap`].
+//! implementation of [`SessionRuntime::bootstrap_with_permissions`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,6 +97,11 @@ pub struct SessionRuntime {
     /// operations (`read_file`, `write_file`, `edit_file`, ...)
     /// are scoped to this root by [`Self::tools`].
     pub workspace_root: PathBuf,
+
+    /// The logical project workspace root (equals `workspace_root` unless an
+    /// isolated session worktree is active, in which case transcripts and
+    /// workspace registration remain anchored here).
+    pub logical_workspace_root: PathBuf,
 
     /// Per-session plugin scratch directory. Plugins are spawned
     /// with this as their cwd / `OCTOS_PLUGIN_WORK_DIR` so
@@ -262,7 +267,41 @@ impl SessionRuntime {
         }
     }
 
-    /// Construct a [`SessionRuntime`] for the given session key.
+    /// Tell the agent which slash commands the client on connection `owner`
+    /// declared on `session/open` (octoscode#664); an empty list clears them.
+    /// Per-turn agents inherit it via the snapshot. Returns the names that
+    /// were accepted, for the `session/open` result to echo.
+    pub fn apply_client_commands(&self, owner: u64, commands: &[String]) -> Vec<String> {
+        let mut current = self
+            .client_commands_owner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let accepted = accepted_client_commands(commands);
+        *current = (!accepted.is_empty()).then_some(owner);
+        self.agent.set_prompt_segment(
+            SLASH_COMMANDS_SEGMENT_NAME,
+            render_client_commands(&accepted),
+        );
+        accepted
+    }
+
+    /// Clear the declared commands when connection `owner` closes, unless a
+    /// later `session/open` from another connection has replaced them.
+    pub fn release_client_commands(&self, owner: u64) {
+        let mut current = self
+            .client_commands_owner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *current == Some(owner) {
+            *current = None;
+            self.agent
+                .set_prompt_segment(SLASH_COMMANDS_SEGMENT_NAME, String::new());
+        }
+    }
+
+    /// Construct a [`SessionRuntime`] for the given session key with an
+    /// explicit effective permission profile. AppUI integration should resolve
+    /// and gate requested permission profiles before calling this hook.
     ///
     /// See the M11-C contract in `workstreams/M11-runtime-unification.md`
     /// § "M11-C" and the M11-A doc comments preserved on this file
@@ -323,76 +362,6 @@ impl SessionRuntime {
     /// agent construction fails, or session-manager load fails.
     /// A partially constructed [`SessionRuntime`] is never
     /// returned.
-    pub async fn bootstrap(
-        profile: &Arc<ProfileRuntime>,
-        session_key: SessionKey,
-        workspace_hint: Option<PathBuf>,
-    ) -> Result<Arc<Self>> {
-        Self::bootstrap_with_permissions(
-            profile,
-            session_key,
-            workspace_hint,
-            EffectivePermissions::workspace_write(),
-        )
-        .await
-    }
-
-    /// Tell the agent which slash commands the client on connection `owner`
-    /// declared on `session/open` (octoscode#664); an empty list clears them.
-    /// Per-turn agents inherit it via the snapshot. Returns the names that
-    /// were accepted, for the `session/open` result to echo.
-    pub fn apply_client_commands(&self, owner: u64, commands: &[String]) -> Vec<String> {
-        let mut current = self
-            .client_commands_owner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let accepted = accepted_client_commands(commands);
-        *current = (!accepted.is_empty()).then_some(owner);
-        self.agent.set_prompt_segment(
-            SLASH_COMMANDS_SEGMENT_NAME,
-            render_client_commands(&accepted),
-        );
-        accepted
-    }
-
-    /// Clear the declared commands when connection `owner` closes, unless a
-    /// later `session/open` from another connection has replaced them.
-    pub fn release_client_commands(&self, owner: u64) {
-        let mut current = self
-            .client_commands_owner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *current == Some(owner) {
-            *current = None;
-            self.agent
-                .set_prompt_segment(SLASH_COMMANDS_SEGMENT_NAME, String::new());
-        }
-    }
-
-    /// [`Self::bootstrap`] with an explicit `sessions_in_cwd` flag. The
-    /// convenience [`Self::bootstrap`] hard-codes `false` (legacy per-profile
-    /// storage); this variant lets the AppUi path (and tests) request the
-    /// per-project relocation when a cwd hint is present.
-    pub async fn bootstrap_in_cwd(
-        profile: &Arc<ProfileRuntime>,
-        session_key: SessionKey,
-        workspace_hint: Option<PathBuf>,
-        sessions_in_cwd: bool,
-    ) -> Result<Arc<Self>> {
-        Self::bootstrap_with_permissions_and_sandbox(
-            profile,
-            session_key,
-            workspace_hint,
-            EffectivePermissions::workspace_write(),
-            None,
-            sessions_in_cwd,
-        )
-        .await
-    }
-
-    /// Construct a [`SessionRuntime`] with an explicit effective permission
-    /// profile. AppUI integration should resolve and gate requested permission
-    /// profiles before calling this hook.
     pub async fn bootstrap_with_permissions(
         profile: &Arc<ProfileRuntime>,
         session_key: SessionKey,
@@ -536,11 +505,22 @@ impl SessionRuntime {
         let chat_records_dir = profile.data_dir.clone();
         let workspace_hint = chat_root.clone().or(workspace_hint);
         let had_workspace_hint = workspace_hint.is_some() && !is_chat;
-        let workspace_root = resolve_workspace_root(profile, &session_key, workspace_hint)?;
+        let logical_workspace_root = resolve_workspace_root(profile, &session_key, workspace_hint)?;
+        let active_worktree = if is_chat || bootstrapped_binding.is_bound_or_refused() {
+            None
+        } else {
+            super::session_worktree::active_execution_root(
+                &profile.data_dir,
+                &logical_workspace_root,
+                &session_key,
+            )
+        };
+        let has_worktree = active_worktree.is_some();
+        let workspace_root = active_worktree.unwrap_or_else(|| logical_workspace_root.clone());
         let workspace_profile = if is_chat {
             Arc::clone(profile)
         } else {
-            profile.for_workspace(&workspace_root).await?
+            profile.for_workspace(&logical_workspace_root).await?
         };
         let profile = &workspace_profile;
         std::fs::create_dir_all(&workspace_root).wrap_err_with(|| {
@@ -556,7 +536,7 @@ impl SessionRuntime {
         // pattern would leave open under concurrent bootstrap or
         // operator edit. `AlreadyExists` is treated as success.
         if permissions.file_access.allows_write() {
-            bootstrap_session_policy(&workspace_root)?;
+            bootstrap_session_policy(&logical_workspace_root)?;
         }
 
         // Step 3: resolve the plugin work dir without materializing it.
@@ -642,7 +622,7 @@ impl SessionRuntime {
         // the same root by construction.
         let sessions_root = resolve_sessions_root(
             profile,
-            &workspace_root,
+            &logical_workspace_root,
             had_workspace_hint,
             sessions_in_cwd,
         );
@@ -864,7 +844,7 @@ impl SessionRuntime {
         let workspace_under_data = canon_ws.starts_with(&canon_data_dir);
         // Use the data_dir form that actually prefixes workspace_root so the
         // scope's root is a true ancestor (raw-vs-raw for no-hint, else canon).
-        let scope_root = if workspace_under_data {
+        let scope_root = if workspace_under_data && !has_worktree {
             if workspace_root.starts_with(&raw_data_dir) {
                 raw_data_dir.clone()
             } else {
@@ -873,12 +853,7 @@ impl SessionRuntime {
         } else {
             workspace_root.clone()
         };
-        // A host-bound app session (UPCR-2026-034) gets no shared zones:
-        // a kernel-provisioned app workspace lives under the data dir, but
-        // the profile's `research/` and `skills/` hold what the system agent
-        // and other apps wrote.
-        // A chat gets none either: its folder is its whole filesystem.
-        let fenced = bound_memory_namespace.is_some() || is_chat;
+        let fenced = bound_memory_namespace.is_some() || is_chat || has_worktree;
         let scope_zones: Vec<PathBuf> =
             if !super::host_scope::active() && workspace_under_data && !fenced {
                 DEFAULT_MULTI_TENANT_SHARED_ZONE_NAMES
@@ -1018,19 +993,22 @@ impl SessionRuntime {
         // OUTSIDE the chat-workspaces hidden root at process-umask modes
         // (0775/0444), surviving `session/delete`. `snapshot/list` for a
         // chat therefore honestly reports none.
-        let snapshot_manager = if !is_chat
-            && let Some(snapshot_cfg) = profile.snapshots.as_ref().filter(|cfg| cfg.enabled)
-        {
-            octos_agent::SnapshotManager::new(
-                profile.data_dir.join("snapshots"),
-                workspace_root.clone(),
-                snapshot_cfg.keep_last,
-            )
-            .map(|manager| {
-                // Snapshots and restores never reach a chat folder either.
-                let reserved = super::chat_workspace::reserved_folders();
-                std::sync::Arc::new(manager.with_hidden_folders(reserved))
-            })
+        let snapshot_manager = if !is_chat {
+            let cfg = super::snapshot_toggle::effective_snapshot_config(
+                &profile.data_dir,
+                &workspace_root,
+                profile.snapshots.as_ref(),
+            );
+            cfg.enabled
+                .then(|| {
+                    super::snapshot_toggle::build_workspace_snapshot_manager(
+                        &profile.data_dir,
+                        workspace_root.clone(),
+                        &cfg,
+                    )
+                })
+                .flatten()
+                .map(std::sync::Arc::new)
         } else {
             None
         };
@@ -1147,10 +1125,10 @@ impl SessionRuntime {
         // derived workspace, an app-owned namespace or an ephemeral chat must
         // not be rediscovered as a project session after a restart.
         if !bootstrapped_binding.is_bound_or_refused()
-            && sessions_root == project_sessions_root(&workspace_root, &profile.profile_id)
+            && sessions_root == project_sessions_root(&logical_workspace_root, &profile.profile_id)
         {
             if let Err(error) =
-                super::workspace_history::remember(&profile.data_dir, &workspace_root)
+                super::workspace_history::remember(&profile.data_dir, &logical_workspace_root)
             {
                 tracing::warn!(%error, profile_id = %profile.profile_id, "could not remember project session store");
             }
@@ -1160,6 +1138,7 @@ impl SessionRuntime {
             session_key,
             profile: Arc::clone(profile),
             workspace_root,
+            logical_workspace_root,
             plugin_work_dir,
             sandbox,
             permissions,

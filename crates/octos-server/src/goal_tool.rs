@@ -451,28 +451,6 @@ impl GoalGetTool {
         self.data_dir = Some(data_dir);
         self
     }
-
-    /// Back-compat alias for callers that already computed the peers root.
-    /// Strips the trailing `peers` component ONLY when it is the final
-    /// component; otherwise treats the input as the data dir directly. This
-    /// avoids the bug where `with_peers_root("/x/data")` would silently
-    /// re-root to `/x`.
-    pub fn with_peers_root(mut self, peers_root: std::path::PathBuf) -> Self {
-        let data_dir = if peers_root
-            .file_name()
-            .map(|n| n == "peers")
-            .unwrap_or(false)
-        {
-            peers_root
-                .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or(peers_root.clone())
-        } else {
-            peers_root
-        };
-        self.data_dir = Some(data_dir);
-        self
-    }
 }
 
 #[async_trait]

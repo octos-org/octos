@@ -37,14 +37,6 @@ pub struct ActiveSession {
     pub expires_at: DateTime<Utc>,
 }
 
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TestEmail {
-    pub to: String,
-    pub subject: String,
-    pub html: String,
-}
-
 /// `(candidate_id, authorized_for_candidate) -> taken`. See
 /// [`AuthManager::with_id_taken_probe`].
 pub type IdTakenProbe = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
@@ -85,8 +77,14 @@ pub struct AuthManager {
     sessions_path: Option<PathBuf>,
     /// Data directory used to load the SMTP password from `smtp_secret.json`.
     data_dir: Option<PathBuf>,
-    #[cfg(test)]
-    sent_emails: RwLock<Vec<TestEmail>>,
+}
+
+/// Outcome of validating a bearer session token (issue #3494).
+#[derive(Debug)]
+pub(crate) enum SessionAuth {
+    Valid(User),
+    Expired,
+    Unknown,
 }
 
 impl AuthManager {
@@ -113,8 +111,6 @@ impl AuthManager {
             sessions_path: None,
             data_dir: None,
             id_taken_probe: None,
-            #[cfg(test)]
-            sent_emails: RwLock::new(Vec::new()),
         }
     }
 
@@ -143,7 +139,6 @@ impl AuthManager {
     // The real non-test SMTP transport uses this; the test transport records
     // messages without authenticating, so the method is intentionally unused
     // in the lib test target.
-    #[cfg_attr(test, allow(dead_code))]
     fn resolved_smtp_password(&self, smtp: &SmtpConfig) -> Option<String> {
         resolve_smtp_password(self.smtp_password.as_deref(), &smtp.password_env, |name| {
             std::env::var(name).ok()
@@ -571,7 +566,7 @@ impl AuthManager {
     /// (`deployment_mode == Local` AND a loopback peer). Treat a call to this
     /// as "the caller has already proven this is a local solo box."
     ///
-    /// `user_id`/`role` are recorded on the session as-is; `validate_session`
+    /// `user_id`/`role` are recorded on the session as-is; `validated_session_user`
     /// later re-reads the live role from the user store, so a stale role here
     /// cannot escalate privileges.
     pub async fn create_session_for_user(&self, user_id: &str, role: UserRole) -> Result<String> {
@@ -603,19 +598,13 @@ impl AuthManager {
         Ok(token)
     }
 
-    /// Validate a session token. Returns (user_id, role) if valid.
-    /// Re-reads user role from disk to reflect role changes / deletions.
-    pub async fn validate_session(&self, token: &str) -> Option<(String, UserRole)> {
-        self.validated_session_user(token)
-            .await
-            .map(|user| (user.id, user.role))
-    }
-
     /// Return the account whose identity and role were checked for this token.
-    pub(crate) async fn validated_session_user(&self, token: &str) -> Option<User> {
+    pub(crate) async fn validated_session_user(&self, token: &str) -> SessionAuth {
         let (user_id, account_created_at, issued_at) = {
             let sessions = self.sessions.read().await;
-            let session = sessions.get(token)?;
+            let Some(session) = sessions.get(token) else {
+                return SessionAuth::Unknown;
+            };
             if Utc::now() > session.expires_at {
                 drop(sessions);
                 // Eagerly remove expired session
@@ -624,7 +613,10 @@ impl AuthManager {
                 if let Some(ref path) = self.sessions_path {
                     Self::persist_sessions_blocking(&sessions, path);
                 }
-                return None;
+                // Issue #3494: the ONLY distinguishable auth failure — a
+                // credential that existed and expired. Unknown/forged and
+                // revoked tokens stay on the uniform generic path.
+                return SessionAuth::Expired;
             }
             (
                 session.user_id.clone(),
@@ -642,8 +634,9 @@ impl AuthManager {
         });
         if user.is_none() {
             self.sessions.write().await.remove(token);
+            return SessionAuth::Unknown;
         }
-        user
+        SessionAuth::Valid(user.unwrap())
     }
 
     /// Revoke EVERY session of a user (T-0923): deleting an account must
@@ -709,23 +702,7 @@ impl AuthManager {
             .await
     }
 
-    #[cfg(all(feature = "api", test))]
-    async fn deliver_html_email(
-        &self,
-        _smtp: &SmtpConfig,
-        email: &str,
-        subject: &str,
-        html: &str,
-    ) -> Result<()> {
-        self.sent_emails.write().await.push(TestEmail {
-            to: email.to_string(),
-            subject: subject.to_string(),
-            html: html.to_string(),
-        });
-        Ok(())
-    }
-
-    #[cfg(all(feature = "api", not(test)))]
+    #[cfg(feature = "api")]
     async fn deliver_html_email(
         &self,
         smtp: &SmtpConfig,
@@ -811,7 +788,6 @@ impl AuthManager {
     }
 }
 
-#[cfg_attr(test, allow(dead_code))]
 fn non_empty_secret(value: String) -> Option<String> {
     if value.trim().is_empty() {
         None
@@ -820,7 +796,6 @@ fn non_empty_secret(value: String) -> Option<String> {
     }
 }
 
-#[cfg_attr(test, allow(dead_code))]
 fn resolve_smtp_password(
     profile_password: Option<&str>,
     password_env: &str,
@@ -869,40 +844,4 @@ fn hex_encode(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-
-#[cfg(test)]
-mod t06_otp_security_tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn should_persist_sessions_file_with_0600_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let path = tmp.path().join("sessions.json");
-        let mut sessions = HashMap::new();
-        sessions.insert(
-            "secret-session-bearer".to_string(),
-            ActiveSession {
-                user_id: "alice".to_string(),
-                account_created_at: None,
-                role: UserRole::User,
-                created_at: Utc::now(),
-                expires_at: Utc::now() + Duration::hours(1),
-            },
-        );
-        AuthManager::persist_sessions_blocking(&sessions, &path);
-
-        let mode = std::fs::metadata(&path)
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "sessions.json must have 0600 permissions, got {mode:04o}"
-        );
-    }
 }

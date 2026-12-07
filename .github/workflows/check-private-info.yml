@@ -26,7 +26,12 @@ jobs:
           set -euo pipefail
           if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
             BASE="origin/${GITHUB_BASE_REF}"
-            git fetch origin "${GITHUB_BASE_REF}" --depth=1 || true
+            # Full-depth fetch: a --depth=1 fetch would create a shallow
+            # boundary at the base tip, making "origin/BASE..SHA" expand to
+            # the ENTIRE reachable history whenever the base tip is not
+            # reachable from SHA (e.g. main moved after the PR was created)
+            # — that is exactly how archive/* tag commits got scanned (#3775).
+            git fetch origin "${GITHUB_BASE_REF}" || true
             RANGE="${BASE}..${GITHUB_SHA}"
           else
             BEFORE="${GITHUB_EVENT_BEFORE:-}"
@@ -75,6 +80,7 @@ jobs:
           echo "${GITLEAKS_SHA256}  ${TARBALL}" | sha256sum -c -
           tar -xzf "${TARBALL}" -C /tmp gitleaks
           /tmp/gitleaks detect --source . --log-opts="${RANGE}" --no-banner --redact --verbose
+          echo "commits scanned: $(git rev-list --count $RANGE)"
 
       - name: Screen custom private content patterns (vars.BLOCKED_CONTENT_PATTERNS)
         shell: python3 {0}

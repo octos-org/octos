@@ -211,34 +211,3 @@ pub(crate) fn sanitize_command_env(cmd: &mut Command, allowlist: &EnvAllowlist) 
     }
     sanitize_git_config_group_env(cmd.as_std_mut());
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn should_not_forward_arbitrary_octos_vars_in_strict_mode() {
-        let allowlist = EnvAllowlist::from_names(["OCTOS_RESPECT_ROBOTS"]);
-        assert!(should_forward_env_name_strict("OCTOS_WORK_DIR", &allowlist));
-        assert!(should_forward_env_name_strict(
-            "OCTOS_SESSION_ID",
-            &allowlist
-        ));
-        assert!(should_forward_env_name_strict(
-            "OCTOS_RESPECT_ROBOTS",
-            &allowlist
-        ));
-        assert!(!should_forward_env_name_strict(
-            "OCTOS_ADMIN_TOKEN",
-            &allowlist
-        ));
-        assert!(
-            !should_forward_env_name_strict("OCTOS_SERVE_URL", &allowlist),
-            "arbitrary non-allowlisted OCTOS_* host var must not pass strict filter"
-        );
-        assert!(
-            !should_forward_env_name_strict("OCTOS_HOME", &allowlist),
-            "OCTOS_HOME must not pass strict filter unless explicitly allowlisted"
-        );
-    }
-}

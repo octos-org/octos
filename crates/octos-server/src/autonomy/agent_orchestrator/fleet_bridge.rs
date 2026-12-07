@@ -200,9 +200,6 @@ impl InProcessAgentOrchestrator {
         let mut state = self.state();
         state.fleet_pools.remove(profile_id);
         state.fleet_ledger_data_dirs.remove(profile_id);
-        if state.default_fleet_profile_id.as_deref() == Some(profile_id) {
-            state.default_fleet_profile_id = state.fleet_pools.keys().next().cloned();
-        }
     }
 
     /// The installed fleet-kernel store, cloned out of the lock (`Arc`
@@ -227,15 +224,10 @@ impl InProcessAgentOrchestrator {
     ) {
         let profile_id = profile_id.into();
         let mut state = self.state();
-        let should_default =
-            state.default_fleet_profile_id.is_none() || profile_id == octos_core::MAIN_PROFILE_ID;
         state.fleet_pools.insert(profile_id.clone(), pool);
         state
             .fleet_ledger_data_dirs
-            .insert(profile_id.clone(), ledger_data_dir);
-        if should_default {
-            state.default_fleet_profile_id = Some(profile_id);
-        }
+            .insert(profile_id, ledger_data_dir);
     }
 
     /// Look up the [`FleetWorkerPool`] registered for `profile_id`.
@@ -250,61 +242,12 @@ impl InProcessAgentOrchestrator {
         !self.state().fleet_pools.is_empty()
     }
 
-    /// #1857 PR 5a — install a live fleet worker pool under its own
-    /// `pool.keeper_profile_id()`. Mirrors [`Self::set_fleet_store`]; `None`
-    /// on the chat/gateway boot paths (no fleet kernel) and in unit tests that
-    /// don't dispatch.
-    pub fn set_fleet_pool(&self, pool: Arc<FleetWorkerPool>) {
-        let profile_id = pool.keeper_profile_id().to_string();
-        let mut state = self.state();
-        let should_default =
-            state.default_fleet_profile_id.is_none() || profile_id == octos_core::MAIN_PROFILE_ID;
-        state.fleet_pools.insert(profile_id.clone(), pool);
-        if should_default {
-            state.default_fleet_profile_id = Some(profile_id);
-        }
-    }
-
-    /// The default installed fleet worker pool (`Arc` clone out of the lock).
-    /// Prefer [`Self::fleet_pool_for_profile`] whenever a `profile_id` is known.
-    pub fn fleet_pool(&self) -> Option<Arc<FleetWorkerPool>> {
-        let state = self.state();
-        if let Some(default_id) = state.default_fleet_profile_id.as_deref()
-            && let Some(pool) = state.fleet_pools.get(default_id)
-        {
-            return Some(Arc::clone(pool));
-        }
-        state.fleet_pools.values().next().cloned()
-    }
-
-    /// #1865/#1964 — install the default keeper profile's data dir for
-    /// fleet-driven goal-ledger syncs. Prefer [`Self::register_fleet_pool`] in
-    /// multi-profile serve boots.
-    pub fn set_fleet_ledger_data_dir(&self, data_dir: std::path::PathBuf) {
-        let mut state = self.state();
-        if let Some(default_id) = state.default_fleet_profile_id.clone() {
-            state
-                .fleet_ledger_data_dirs
-                .insert(default_id, data_dir.clone());
-        }
-        state.fleet_ledger_data_dir = Some(data_dir);
-    }
-
-    /// Look up the goal-ledger data dir for `profile_id`, falling back to the
-    /// legacy single-profile `fleet_ledger_data_dir` only when no per-profile
-    /// dirs are registered.
+    /// Look up the goal-ledger data dir registered for `profile_id`.
     pub(crate) fn fleet_ledger_data_dir_for_profile(
         &self,
         profile_id: &str,
     ) -> Option<std::path::PathBuf> {
-        let state = self.state();
-        if let Some(dir) = state.fleet_ledger_data_dirs.get(profile_id) {
-            return Some(dir.clone());
-        }
-        if state.fleet_ledger_data_dirs.is_empty() {
-            return state.fleet_ledger_data_dir.clone();
-        }
-        None
+        self.state().fleet_ledger_data_dirs.get(profile_id).cloned()
     }
 
     /// #1857 PR 4a — drain the fleet outbox once against this orchestrator's

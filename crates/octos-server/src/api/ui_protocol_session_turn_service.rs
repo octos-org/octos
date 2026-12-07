@@ -748,7 +748,6 @@ impl<'a> SessionTurnService<'a> {
         let grant_guard =
             lock_background_grant_observation(state, &session_id, &grant_profile).await;
         let background_grants = load_background_grants(state).await;
-        await_ingress_bind_admission_gate(&session_id).await;
         // `None` => admitted. `Some(refusal)` => refused; an occupied session
         // carries the id of the turn that actually holds it. The id is captured in the SAME
         // lock scope that makes the decision (never by re-acquiring the registry

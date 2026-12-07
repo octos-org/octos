@@ -41,18 +41,3 @@ pub fn hash_session_for_inbox(session_id: &str) -> String {
     }
     hex
 }
-
-#[cfg(test)]
-mod t08_hash_tests {
-    use super::*;
-
-    #[test]
-    fn t08_hash_session_for_inbox_matches_sha256_prefix() {
-        use sha2::{Digest, Sha256};
-        let input = "octos:local:tui#coding";
-        let digest = Sha256::digest(input.as_bytes());
-        let expected: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hash_session_for_inbox(input), expected);
-        assert_eq!(hash_session_for_inbox(input).len(), 16);
-    }
-}

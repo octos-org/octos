@@ -114,6 +114,7 @@ pub(super) async fn run_standalone_turn(
         // UPCR-2026-014 (M9-α-9): legacy WS turn-start path; topic is
         // not in scope here (the SSE bridge surfaces it via α-9).
         topic: None,
+        im_sender: None,
     });
     // An accepted WebSocket turn keeps running even if its initial lifecycle
     // delivery races a disconnect. The ledger already contains turn/started.
@@ -4145,14 +4146,28 @@ pub(super) async fn run_standalone_turn(
                     // #1632 P1); the reprice fallback covers legacy paths.
                     let estimated_cost_usd = response.estimated_spend_usd.or_else(|| {
                         model.as_deref().and_then(model_pricing).map(|pricing| {
-                            pricing.cost_with_cache_for_provider(
-                                provider.as_deref().unwrap_or(""),
-                                model.as_deref().unwrap_or(""),
-                                response.token_usage.input_tokens,
-                                response.token_usage.output_tokens,
-                                response.token_usage.cache_read_tokens,
-                                response.token_usage.cache_write_tokens,
-                            )
+                            match provider_metadata.as_ref() {
+                                // Authoritative cache lane from the answering
+                                // slot: a relabeled Anthropic proxy prices its
+                                // cache reads at the real lane, not the label.
+                                Some(meta) => pricing.cost_with_cache_for_metadata(
+                                    meta,
+                                    response.token_usage.input_tokens,
+                                    response.token_usage.output_tokens,
+                                    response.token_usage.cache_read_tokens,
+                                    response.token_usage.cache_write_tokens,
+                                ),
+                                // Legacy rows without metadata keep the
+                                // provider-string heuristic.
+                                None => pricing.cost_with_cache_for_provider(
+                                    provider.as_deref().unwrap_or(""),
+                                    model.as_deref().unwrap_or(""),
+                                    response.token_usage.input_tokens,
+                                    response.token_usage.output_tokens,
+                                    response.token_usage.cache_read_tokens,
+                                    response.token_usage.cache_write_tokens,
+                                ),
+                            }
                         })
                     });
                     let cost_source = if estimated_cost_usd.is_some() {
@@ -4344,6 +4359,12 @@ pub(super) async fn run_standalone_turn(
                     && let Some(usage_ledger) = usage_ledger_for_result.as_ref()
                     && !run_usage_recorded_task.swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
+                    // An incomplete-response failure still carries the
+                    // answering slot's metadata on its partial payload; price
+                    // from that authoritative lane when present.
+                    let partial_metadata = error
+                        .downcast_ref::<octos_agent::IncompleteResponseError>()
+                        .and_then(|e| e.partial.provider_metadata.as_ref());
                     record_unfinished_run_usage(
                         usage_ledger,
                         &usage_profile_id_for_result,
@@ -4351,6 +4372,7 @@ pub(super) async fn run_standalone_turn(
                         &usage_run_id_for_result,
                         run_provider_task.clone(),
                         run_model_task.clone(),
+                        partial_metadata,
                         usage,
                     )
                     .await;
@@ -5455,6 +5477,9 @@ pub(super) async fn run_standalone_turn(
                 &turn_id.0.to_string(),
                 run_provider.clone(),
                 run_model.clone(),
+                // The interrupted task stopped before any response metadata
+                // existed; the string fallback stands for this legacy row.
+                None,
                 &stopped_usage,
             )
             .await;

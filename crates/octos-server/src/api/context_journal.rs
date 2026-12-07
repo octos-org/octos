@@ -41,14 +41,6 @@ impl Tracking {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     #[cfg(feature = "api")]
-    pub(super) fn same_lineage(&self, other: &Self) -> bool {
-        let left = self.get();
-        let right = other.get();
-        left.path == right.path
-            && left.checkpoint_id == right.checkpoint_id
-            && left.offset == right.offset
-    }
-    #[cfg(feature = "api")]
     pub(super) fn rebase(&self, newer: &Self, difference: usize) {
         let mut cursor = newer.get();
         cursor.dirty_from = cursor.dirty_from.min(difference);
@@ -114,6 +106,37 @@ fn journal_session_prefix(root: &Path) -> String {
     )
     .replace(':', "-");
     format!("{session}-")
+}
+
+/// Remove every transition sidecar for the session of `root` EXCEPT
+/// `keep` (the just-promoted active journal). Reuses remove_store's
+/// session-prefix match, so only same-session orphans go away — other
+/// sessions' stores and the current active file are untouched. Individual
+/// failures are tolerated and logged: cleanup must never block a
+/// successful promotion, and a crash mid-cleanup leaves only garbage that
+/// the next promotion will collect.
+fn remove_stale_journals(root: &Path, keep: &Path) {
+    let prefix = journal_session_prefix(root);
+    let Some(parent) = root.parent() else { return };
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        if entry.path() == keep {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with(&prefix) && name.ends_with(".transitions.jsonl")) {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_file(entry.path())
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, file = %entry.path().display(), "obsolete context journal cleanup deferred");
+        }
+    }
 }
 
 #[cfg(feature = "api")]
@@ -309,14 +332,13 @@ fn persist_checkpoint_locked(
     let next_journal = journal_for(&root, Some(&id));
     atomic_write_bytes(&next_journal, &[])?;
     atomic_write_bytes(&root, &bytes)?;
-    // Root now names the new journal. The old one is only garbage, never a
-    // recovery candidate; interruption here leaves an unreferenced file.
-    if journal != next_journal
-        && let Err(error) = std::fs::remove_file(&journal)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(%error, "obsolete context journal cleanup deferred");
-    }
+    // Root now names the new journal. Every OTHER sidecar for this session
+    // is an orphan: the previous active one and any file left behind by an
+    // interrupted earlier promotion. Clean them up under the same lock —
+    // the just-promoted active journal is the only recovery candidate, so
+    // compaction semantics are unchanged even if cleanup is skipped by a
+    // crash.
+    remove_stale_journals(&root, &next_journal);
     manager
         .journal
         .saved(root.clone(), Some(id), 0, manager.ledger_items.len());
@@ -400,6 +422,50 @@ fn persist_incremental_bounded(
     Ok(root)
 }
 
+/// One-shot warning when a root snapshot without a checkpoint id leaves a
+/// non-legacy sidecar unread. The one-shot is keyed on the canonical journal
+/// root (NOT the bare session id) and consumed only when an ignored sidecar
+/// is actually present: a root whose first load found nothing still warns
+/// when a sidecar appears later, and two roots sharing one session each
+/// stay individually visible.
+fn warn_orphan_sidecar_ignored(root: &Path, session_id: &str) -> bool {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    static WARNED: std::sync::Mutex<Option<HashSet<PathBuf>>> = std::sync::Mutex::new(None);
+    let prefix = journal_session_prefix(root);
+    let Some(parent) = root.parent() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let ignored = entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&prefix)
+                && name.ends_with(".transitions.jsonl")
+                && !name.starts_with(&format!("{prefix}legacy"))
+        })
+        .count();
+    if ignored == 0 {
+        return false;
+    }
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    let warned = warned.get_or_insert_with(HashSet::new);
+    if !warned.insert(root.to_path_buf()) {
+        return false;
+    }
+    tracing::warn!(
+        session = session_id,
+        root = %root.display(),
+        ignored,
+        "context journal root lacks a checkpoint id — non-legacy sidecar(s) ignored"
+    );
+    true
+}
+
 pub(super) fn load_snapshot(
     data_dir: &Path,
     session_id: &str,
@@ -421,6 +487,11 @@ pub(super) fn load_snapshot(
     }
     let journal = journal_path(data_dir, session_id);
     let Some(id) = snapshot.journal_checkpoint_id.clone() else {
+        // The root predates checkpoint ids (or lost its header). Any
+        // non-legacy sidecar for this session is then IGNORED — it can never
+        // be matched without the id. Surface that downgrade once per session
+        // per process so silent transition loss is observable.
+        let _ = warn_orphan_sidecar_ignored(&root, session_id);
         return Ok(Some((snapshot, 0)));
     };
     let bytes = match std::fs::read(&journal) {

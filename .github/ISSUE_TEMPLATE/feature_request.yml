@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest an improvement or new capability
+title: "feature: "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first — this saves everyone time.
+
+        Large or wire-visible changes go through the process in
+        [docs/CI_POLICY.md](../../docs/CI_POLICY.md); UI Protocol changes
+        need a UPCR record (see `docs/OCTOS_UI_PROTOCOL_CHANGE_REQUEST_TEMPLATE.md`).
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: The concrete use case or failure mode you hit.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: What should octos do? Keep it as small as you can.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional. Other approaches, or why existing features are not enough.

@@ -98,11 +98,26 @@ pub(super) async fn raw_profile_llm_upsert(
             .or_else(|| dashboard_family_api_key_env(&family_id)),
         api_type: nonempty(params.selection.route.api_type).or_else(|| Some("openai".into())),
     };
+    // Issue #3494: a pasted key is persisted only as a scoped keychain
+    // marker (masked/no-op keeps the existing secret; no plaintext
+    // fallback). On failure the profile is untouched.
+    let mut pending_secret_restore: Option<(String, Option<String>)> = None;
     if let (Some(api_key_env), Some(api_key)) = (
         route.api_key_env.as_ref(),
         secret_from_value(params.api_key),
     ) {
-        profile.config.env_vars.insert(api_key_env.clone(), api_key);
+        let (stored, prior) = rpc_profile_secrets::persist_pasted_key_as_marker(
+            &mut profile.config.env_vars,
+            api_key_env,
+            &api_key,
+            &profile_id,
+        )?;
+        if stored {
+            pending_secret_restore = Some((
+                crate::auth::keychain::scoped_account(api_key_env, &profile_id),
+                prior,
+            ));
+        }
     }
 
     // #2166 typed inference schema: the upsert payload is the COMPLETE
@@ -170,9 +185,17 @@ pub(super) async fn raw_profile_llm_upsert(
     crate::api::admin::relocate_keychain_backed_secrets(&mut profile.config.env_vars, &profile_id)
         .map_err(|(_, msg)| RpcError::invalid_params(msg))?;
     profile.updated_at = Utc::now();
-    store
-        .save_with_merge(&mut profile)
-        .map_err(|err| RpcError::internal_error(format!("failed to save profile: {err}")))?;
+    if let Err(err) = store.save_with_merge(&mut profile) {
+        // Issue #3494: the profile write failed — restore the credential
+        // store so the unchanged profile's marker resolves to the old
+        // secret, never the pasted one.
+        if let Some((account, prior)) = pending_secret_restore.as_ref() {
+            rpc_profile_secrets::restore_scoped_secret(account, prior.as_deref());
+        }
+        return Err(RpcError::internal_error(format!(
+            "failed to save profile: {err}"
+        )));
+    }
     // #2164: a saved-but-still-cached provider chain used to serve the next
     // turn (ensure returned the existing dynamic or startup runtime
     // immediately). Run the shared post-commit transition instead: evict the
@@ -983,25 +1006,64 @@ pub(crate) fn snapshot_context_for_session(
     session_id: &SessionKey,
 ) -> Result<(bool, Option<octos_agent::SnapshotManager>), RpcError> {
     let profile_id = raw_scoped_llm_profile_id(None, Some(session_id), connection_profile_id)?;
-    let runtime = resolve_session_profile_runtime(state, Some(&profile_id));
-    let enabled = runtime
-        .as_ref()
-        .and_then(|rt| rt.snapshots.as_ref())
-        .is_some_and(|cfg| cfg.enabled);
-    let keep_last = runtime
-        .as_ref()
-        .and_then(|rt| rt.snapshots.as_ref())
-        .map(|cfg| cfg.keep_last)
-        .unwrap_or(octos_agent::DEFAULT_SNAPSHOT_KEEP_LAST);
-    let Some(workspace_root) = session_workspace_root_for_state(state, session_id) else {
+    let parent_root =
+        session_workspace_root_for_profile(state.server_runtime(), Some(&profile_id), session_id)
+            .or_else(|| session_workspace_root_for_state(state, session_id));
+    snapshot_context_with_root(state, &profile_id, session_id, parent_root)
+}
+
+fn snapshot_context_for_ws_session(
+    ws: &WsConnection,
+    state: &Arc<AppState>,
+    connection_profile_id: Option<&str>,
+    session_id: &SessionKey,
+) -> Result<(bool, Option<octos_agent::SnapshotManager>), RpcError> {
+    if let Ok(Some(op)) = ws.resolve_open_store(state, connection_profile_id, session_id, None) {
+        let parent_root = op.workspace.as_ref().map(|w| w.root.clone()).or_else(|| {
+            session_workspace_root_for_profile(
+                state.server_runtime(),
+                Some(&op.profile),
+                &op.wire_id,
+            )
+        });
+        return snapshot_context_with_root(state, &op.profile, &op.wire_id, parent_root);
+    }
+    snapshot_context_for_session(state, connection_profile_id, session_id)
+}
+
+fn snapshot_context_with_root(
+    state: &Arc<AppState>,
+    profile_id: &str,
+    session_id: &SessionKey,
+    parent_root: Option<PathBuf>,
+) -> Result<(bool, Option<octos_agent::SnapshotManager>), RpcError> {
+    let storage = snapshot_toggle::resolve_profile_snapshot_storage(state, profile_id).ok();
+    let Some(parent_root) = parent_root else {
+        let enabled = storage
+            .as_ref()
+            .and_then(|(_, cfg)| cfg.as_ref())
+            .is_some_and(|cfg| cfg.enabled);
         return Ok((enabled, None));
     };
-    let manager = runtime.and_then(|rt| {
-        octos_agent::SnapshotManager::new(rt.data_dir.join("snapshots"), workspace_root, keep_last)
-    });
-    let reserved = crate::runtime::chat_workspace::reserved_folders();
-    let manager = manager.map(|manager| manager.with_hidden_folders(reserved));
-    Ok((enabled, manager))
+    let Some((data_dir, profile_cfg)) = storage else {
+        return Ok((false, None));
+    };
+    let workspace_root =
+        session_worktree::effective_git_root(state, profile_id, &parent_root, session_id);
+    if path_overlaps_chat_folders(state, &workspace_root) {
+        return Ok((false, None));
+    }
+    let cfg = crate::runtime::snapshot_toggle::effective_snapshot_config(
+        &data_dir,
+        &workspace_root,
+        profile_cfg.as_ref(),
+    );
+    let manager = crate::runtime::snapshot_toggle::build_workspace_snapshot_manager(
+        &data_dir,
+        workspace_root,
+        &cfg,
+    );
+    Ok((cfg.enabled, manager))
 }
 
 /// Render one wire row per retained snapshot, newest first.
@@ -1035,13 +1097,14 @@ pub(super) fn snapshot_rows(manager: &octos_agent::SnapshotManager) -> Vec<Value
 
 /// `snapshot/list` (#1768): the session workspace's undo points.
 pub(super) fn raw_snapshot_list(
+    ws: &WsConnection,
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
     connection_profile_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let params: RawSnapshotListParams = parse_raw_params(request)?;
     let (enabled, manager) =
-        snapshot_context_for_session(state, connection_profile_id, &params.session_id)?;
+        snapshot_context_for_ws_session(ws, state, connection_profile_id, &params.session_id)?;
     let (available, snapshots) = match manager.as_ref() {
         Some(manager) => (true, snapshot_rows(manager)),
         None => (false, Vec::new()),
@@ -1059,6 +1122,7 @@ pub(super) fn raw_snapshot_list(
 /// under a running agent would yank files out from under its tools. The
 /// restore itself takes a pre-restore snapshot first, so it is undoable.
 pub(super) async fn raw_snapshot_restore(
+    ws: &WsConnection,
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
     connection_profile_id: Option<&str>,
@@ -1072,7 +1136,7 @@ pub(super) async fn raw_snapshot_restore(
         .with_data(json!({ "reason": "turn_running" })));
     }
     let (_enabled, manager) =
-        snapshot_context_for_session(state, connection_profile_id, &params.session_id)?;
+        snapshot_context_for_ws_session(ws, state, connection_profile_id, &params.session_id)?;
     let Some(manager) = manager else {
         return Err(RpcError::invalid_params(
             "snapshots are not available for this session (no workspace, or git is not installed)",

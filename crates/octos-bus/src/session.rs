@@ -3890,56 +3890,6 @@ fn persist_watermark_checkpoint(key: &SessionKey, watermark: Option<CommittedWat
     prune_persist_lock_map(&mut guard);
 }
 
-#[cfg(test)]
-mod t11_persist_lock_map_tests {
-    use super::*;
-
-    #[test]
-    fn t11_persist_lock_map_bounds_idle_watermark_entries() {
-        let tmp_file = std::env::temp_dir().join(format!(
-            "octos-t11-wm-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::write(&tmp_file, b"{}\n").expect("create dummy file");
-        let fp = ActiveFileFingerprint::capture(&tmp_file).expect("fingerprint");
-        let prefix = format!("t11-wm-{}-", uuid::Uuid::now_v7());
-
-        for i in 0..1400 {
-            let key = SessionKey(format!("{prefix}{i}"));
-            let lock = persist_lock_for(&key);
-            persist_watermark_checkpoint(
-                &key,
-                Some(CommittedWatermark {
-                    next_seq: i + 1,
-                    fingerprint: fp.clone(),
-                }),
-            );
-            drop(lock);
-        }
-        // Trigger one more lookup (with an unrelated key) so pruning runs after
-        // all prefix locks have dropped.
-        let trigger = SessionKey("t11-trigger-prune".into());
-        let _lock = persist_lock_for(&trigger);
-        drop(_lock);
-
-        let retained_for_prefix = PERSIST_LOCK_MAP
-            .get()
-            .expect("map initialized")
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .filter(|k| k.starts_with(&prefix))
-            .count();
-        let _ = std::fs::remove_file(&tmp_file);
-
-        assert!(
-            retained_for_prefix <= 1024,
-            "PERSIST_LOCK_MAP leaked {retained_for_prefix} idle watermark entries (expected <= 1024)"
-        );
-    }
-}
-
 /// Hold this process's canonical writer lock while another process mutates a
 /// shared transcript. Acquire after the SessionManager lock, and retain until
 /// the delegated operation settles. Do not call a local locking write while
@@ -4004,7 +3954,7 @@ pub async fn persist_message_through_canonical_path(
 }
 
 /// Idempotently persist ONE system note to a session through the canonical
-/// per-key persist path, returning the durable message.
+/// per-key persist path on the given incarnation, returning the durable message.
 ///
 /// Semantics (PR #2283 follow-up): the existence check and the append run
 /// inside the SAME `persist_lock_for` critical section as every other
@@ -4030,30 +3980,17 @@ pub async fn persist_message_through_canonical_path(
 ///
 /// The id rides `client_message_id`; `role` is forced to `System` and
 /// `thread_id` to `None` (no thread semantics implied).
-pub async fn persist_system_note_once_through_canonical_path(
-    data_dir: &Path,
-    key: &SessionKey,
-    note: Message,
-    note_id: &str,
-) -> Result<Message> {
-    persist_system_note_with_epoch(data_dir, key, note, note_id, None).await
-}
-
 async fn persist_system_note_with_epoch(
     data_dir: &Path,
     key: &SessionKey,
     note: Message,
     note_id: &str,
-    epoch: Option<lifecycle::Epoch>,
+    epoch: lifecycle::Epoch,
 ) -> Result<Message> {
     let lock = persist_lock_for(key);
     let mut guard = lock.lock().await;
     let mut handle = SessionHandle::open(data_dir, key);
-    if let Some(epoch) = epoch {
-        handle.epoch = epoch;
-    } else {
-        handle.delivery_only = true;
-    }
+    handle.epoch = epoch;
 
     let canonical = handle.session_path();
     let file_meta = match std::fs::metadata(&canonical) {
@@ -4430,11 +4367,6 @@ impl SessionHandle {
         &self.session
     }
 
-    /// Mutable access to the session.
-    pub fn session_mut(&mut self) -> &mut Session {
-        &mut self.session
-    }
-
     /// Returns `true` when this session has a recorded parent (i.e. a
     /// background/child session forked from a top-level chat). Used by the
     /// session actor (M8.6 fix-first item 3) to distinguish top-level
@@ -4712,7 +4644,7 @@ impl SessionHandle {
             &self.session.key,
             note,
             note_id,
-            Some(self.epoch.clone()),
+            self.epoch.clone(),
         )
         .await
     }

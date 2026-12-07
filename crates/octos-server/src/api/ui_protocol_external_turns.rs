@@ -20,7 +20,6 @@
 //! they keep the external tool allowlist, a session-wide approval granted
 //! elsewhere does not approve for them, and this entry can interrupt and
 //! answer only its own turns and approvals, never recording a scope.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use super::session_turn_service::{
     Refused, SessionTurnService, TurnCaller, TurnRun, TurnRunner, run_admitted_turn,
@@ -129,7 +128,7 @@ pub(crate) enum Started {
     /// The turn was admitted and runs now.
     Now,
     /// A turn with this id already exists; nothing new runs.
-    Already(TurnRecord),
+    Already,
 }
 
 /// The ledger's account of `turn_id` on `session_id`.
@@ -247,7 +246,7 @@ impl ExternalTurns {
         let _starting = self.starting.lock().await;
         match self.record(chat, &turn_id).await? {
             TurnRecord::NotStarted => {}
-            existing => return Ok(Started::Already(existing)),
+            _ => return Ok(Started::Already),
         }
         // Still a chat now, not only when it was bound: a deleted chat's id
         // would otherwise run as an ordinary session. Its turn checks again
@@ -569,6 +568,5 @@ impl TurnRunner for ExternalRunner {
 }
 
 #[cfg(any(test, feature = "test-util"))]
-#[cfg_attr(not(test), allow(dead_code))]
 #[path = "ui_protocol_external_turns_tests.rs"]
 pub(super) mod tests;

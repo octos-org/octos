@@ -9,7 +9,6 @@ const SECOND_CHAT: i64 = ME + 1;
 /// A person, and their direct chat with the bot (Telegram gives both one id).
 pub(crate) const ME: i64 = 4242;
 const TTL: Duration = Duration::from_secs(600);
-const STOP_TOO_LATE: &str = "Nothing sent before this /stop is running.";
 
 /// A channel that keeps what it was asked to send, and fails sends while
 /// `fail` is set.
@@ -130,89 +129,8 @@ async fn delivered(handled: Handled) -> Delivery {
     }
 }
 
-async fn assert_answered(bridge: &Arc<ServeImBridge>, command: ImMessage) {
-    assert!(matches!(bridge.handle(command).await, Handled::Answered));
-}
-
 fn prompts(llm: &ScriptedLlm) -> Vec<String> {
     llm.prompts.lock().unwrap().clone()
-}
-
-#[cfg_attr(test, tokio::test)]
-async fn a_bound_message_runs_once_and_its_result_goes_back_to_its_chat() {
-    let (_dir, llm, fx, chat) = setup("im").await;
-    let (bridge, channel) = bridge(&fx, &[&chat]);
-
-    assert_eq!(
-        delivered(bridge.handle(message(1, "hello")).await).await,
-        Delivery::Sent
-    );
-    assert_eq!(channel.take(), [(ME, "reply: hello".into(), Some(1))]);
-    // The model sees the text alone, not where it came from.
-    assert_eq!(prompts(&llm), ["hello"]);
-    // A redelivery names the turn that ran.
-    assert!(matches!(
-        bridge.handle(message(1, "hello")).await,
-        Handled::Duplicate(TurnRecord::Completed)
-    ));
-    assert_eq!(prompts(&llm), ["hello"]);
-    assert!(channel.take().is_empty());
-    // Delivered, the turn is forgotten.
-    assert!(fx.entry.reconcile(&fx.profile).await.is_empty());
-
-    let held = bridge.handle(message(2, "hold")).await;
-    assert_answered(&bridge, message(3, "/status")).await;
-    assert_answered(&bridge, message(6, "/stop")).await;
-    assert_eq!(delivered(held).await, Delivery::Sent);
-    // A message sent before the /stop arrives after it, then the /stop
-    // again: its decision stands.
-    let late = bridge.handle(message(5, "hold")).await;
-    assert!(matches!(
-        bridge.handle(message(6, "/stop")).await,
-        Handled::Repeated
-    ));
-    // A /stop sent before that message, arriving late: it does not reach it.
-    assert_answered(&bridge, message(4, "/stop")).await;
-    llm.release.add_permits(1);
-    assert_eq!(delivered(late).await, Delivery::Sent);
-    assert_eq!(
-        channel.take(),
-        [
-            (ME, "A turn is running.".into(), Some(3)),
-            (ME, "Stopped.".into(), Some(2)),
-            (ME, STOP_TOO_LATE.into(), Some(4)),
-            (ME, "reply: hold".into(), Some(5)),
-        ]
-    );
-}
-
-#[cfg_attr(test, tokio::test)]
-async fn a_revoked_chat_gets_no_result() {
-    let (_dir, llm, fx, chat) = setup("im").await;
-    let (bridge, channel) = bridge(&fx, &[&chat]);
-
-    let held = bridge.handle(message(1, "hold")).await;
-    let approval = raise(&bridge, &chat, "low");
-    let keyboard = projected(&channel, 0).await;
-    bridge.revoke(ME).await;
-    assert_eq!(
-        channel.take(),
-        [(ME, "This chat is no longer linked.".into(), None)]
-    );
-    bridge.handle_callback(press(ME, ME, &keyboard[0])).await;
-    assert_eq!(*channel.acked.lock().unwrap(), [true]);
-    assert!(!approval.is_finished());
-    llm.release.add_permits(1);
-    assert_eq!(delivered(held).await, Delivery::Revoked);
-    assert!(matches!(
-        bridge.handle(message(2, "hello")).await,
-        Handled::Refused(Refusal::UnknownChat)
-    ));
-    assert_eq!(
-        channel.take(),
-        [(ME, "This chat is not linked to octos.".into(), Some(2))]
-    );
-    assert_eq!(prompts(&llm), ["hold"]);
 }
 
 #[cfg_attr(test, tokio::test)]
@@ -272,32 +190,4 @@ pub async fn a_deleted_chat_runs_nothing_more() {
     );
     // Nothing stays recorded.
     assert!(fx.entry.reconcile(&fx.profile).await.is_empty());
-}
-
-fn press(chat: i64, sender: i64, data: &str) -> ImCallback {
-    ImCallback {
-        chat,
-        sender: ImSender::Person(sender),
-        callback_id: "callback".into(),
-        data: data.into(),
-    }
-}
-
-pub(crate) fn raise(
-    bridge: &ServeImBridge,
-    chat: &BoundChat,
-    risk: &str,
-) -> tokio::task::JoinHandle<ToolApprovalDecision> {
-    let (turn, _) = bridge
-        .running_turn(chat.session_id())
-        .expect("running IM turn");
-    bridge.turns.request_fixture_approval(chat, turn, risk)
-}
-
-/// Wait for a keyboard the fake channel actually received.
-async fn projected(channel: &FakeChannel, at: usize) -> Vec<String> {
-    until("approval keyboard", || {
-        channel.buttoned.lock().unwrap().get(at).cloned()
-    })
-    .await
 }

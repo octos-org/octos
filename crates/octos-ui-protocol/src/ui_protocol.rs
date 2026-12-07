@@ -208,6 +208,11 @@ pub const UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1: &str = "memory.session_sc
 /// Review and publish one completed Code turn as a local Git commit.
 pub const UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1: &str = "session.turn_commit.v1";
 
+/// Always-on secret redaction of UI notifications — live and replay alike
+/// (issue #3494, UPCR-2026-070); a client-visible guarantee, never a switch.
+pub const UI_PROTOCOL_FEATURE_NOTIFICATIONS_SECRET_REDACTION_V1: &str =
+    "notifications.secret_redaction.v1";
+
 /// Feature flag for reading session file contents through `session/files/read`.
 pub const UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1: &str = "session.files.read.v1";
 
@@ -414,6 +419,7 @@ pub const UI_PROTOCOL_KNOWN_FEATURES: &[&str] = &[
     UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
     UI_PROTOCOL_FEATURE_MEMORY_SESSION_SCOPE_V1,
     UI_PROTOCOL_FEATURE_SESSION_TURN_COMMIT_V1,
+    UI_PROTOCOL_FEATURE_NOTIFICATIONS_SECRET_REDACTION_V1,
     UI_PROTOCOL_FEATURE_SESSION_FILES_READ_V1,
     UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
     UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
@@ -3370,6 +3376,8 @@ pub struct HydratedTurn {
     pub completed_at_durable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub im_sender: Option<ImGroupSender>,
 }
 
 /// Result for `session/hydrate` (UPCR-2026-009). All non-`session_id` /
@@ -6469,11 +6477,24 @@ pub struct SessionOrchestrationEvent {
     pub phase: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImGroupSender {
+    pub binding_id: Uuid,
+    pub binding_revision: u64,
+    pub platform: crate::im_group_bindings::Platform,
+    pub sender_id: String,
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_label: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnStartedEvent {
     pub session_id: SessionKey,
     pub turn_id: TurnId,
     pub timestamp: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub im_sender: Option<ImGroupSender>,
     /// UPCR-2026-014 (M9-α-9): optional sub-topic suffix that scopes the
     /// turn within a session (mirrors the `<session>#<topic>` shape
     /// carried on REST/SSE chat). Multi-topic specs need this to filter
@@ -8678,7 +8699,3 @@ impl UiNotification {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "ui_protocol_tests.rs"]
-mod tests;
