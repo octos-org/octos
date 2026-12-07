@@ -758,15 +758,6 @@ pub fn retain_background_output(
     })
 }
 
-pub fn store_delivered_copies_with_policy(
-    data_dir: &Path,
-    key: &SessionKey,
-    media: &[String],
-    policy: ArtifactRetentionPolicy,
-) {
-    store_delivered_copies_for_message(data_dir, key, media, policy, None);
-}
-
 pub fn store_delivered_copies_for_message(
     data_dir: &Path,
     key: &SessionKey,

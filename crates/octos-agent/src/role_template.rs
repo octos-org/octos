@@ -141,14 +141,6 @@ impl ModelPreference {
             ModelPreference::Cheap => "cheap",
         }
     }
-
-    /// Parse the stable string representation. Unknown values map to
-    /// `None` — callers should treat that as "no preference". Mirrors
-    /// the `FromStr` impl but returns `Option` so callers can keep a
-    /// soft-fallback "no preference" path without converting an error.
-    pub fn parse(value: &str) -> Option<Self> {
-        Self::from_str(value).ok()
-    }
 }
 
 impl FromStr for ModelPreference {

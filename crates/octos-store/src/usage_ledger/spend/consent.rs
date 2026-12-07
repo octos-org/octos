@@ -1,6 +1,6 @@
 //! One-attempt spending decisions. Authorization belongs to the calling runtime.
 use super::*;
-use octos_core::ui_protocol::{ApprovalId, TurnId};
+use octos_ui_protocol::ui_protocol::{ApprovalId, TurnId};
 
 // Kept after denial so recovery cannot admit the refused attempt. The session
 // index contains only work still waiting for a decision or for dispatch.

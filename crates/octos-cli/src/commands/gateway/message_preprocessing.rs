@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use eyre::WrapErr;
 use octos_bus::ChannelManager;
-use octos_core::{InboundMessage, OutboundMessage};
+use octos_core::InboundMessage;
 use tracing::warn;
 
 const MAX_SCANNED_PDF_FALLBACK_BYTES: u64 = 25 * 1024 * 1024;
@@ -218,7 +218,10 @@ async fn classify_pdf_text(path: &Path) -> PdfTextStatus {
 }
 
 fn has_meaningful_pdf_text(text: &str) -> bool {
-    text.chars().filter(|ch| ch.is_alphanumeric()).count() >= MIN_MEANINGFUL_PDF_ALNUM_CHARS
+    text.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .nth(MIN_MEANINGFUL_PDF_ALNUM_CHARS - 1)
+        .is_some()
 }
 
 fn has_pdf_magic(path: &Path) -> bool {
@@ -429,24 +432,21 @@ pub fn resolve_reply_target(
     default_cron_chat_id: &str,
 ) -> (String, String) {
     if inbound.channel == "system" {
-        let ch = inbound
-            .metadata
-            .get("deliver_to_channel")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+        let meta_str = |key: &str| {
+            inbound
+                .metadata
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        };
+        let ch = meta_str("deliver_to_channel")
             .unwrap_or(default_cron_channel)
             .to_string();
-        let cid = inbound
-            .metadata
-            .get("deliver_to_chat_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if !default_cron_chat_id.is_empty() {
-                    default_cron_chat_id
-                } else {
-                    &inbound.chat_id
-                }
+        let cid = meta_str("deliver_to_chat_id")
+            .unwrap_or(if default_cron_chat_id.is_empty() {
+                &inbound.chat_id
+            } else {
+                default_cron_chat_id
             })
             .to_string();
         (ch, cid)
@@ -455,17 +455,7 @@ pub fn resolve_reply_target(
     }
 }
 
-/// Build a simple text reply to send back on the same channel/chat.
-pub fn make_reply(channel: &str, chat_id: &str, content: impl Into<String>) -> OutboundMessage {
-    OutboundMessage {
-        channel: channel.to_string(),
-        chat_id: chat_id.to_string(),
-        content: content.into(),
-        reply_to: None,
-        media: vec![],
-        metadata: serde_json::json!({}),
-    }
-}
+pub(crate) use crate::gateway_dispatcher::make_reply;
 
 /// Transcribe audio by spawning the voice platform skill binary.
 async fn transcribe_via_skill(voice_binary: &Path, input_json: &str) -> eyre::Result<String> {

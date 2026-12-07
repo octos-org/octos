@@ -76,7 +76,7 @@ pub(crate) fn resolve_profile_data_root(
 ) -> PathBuf {
     let runtime_root = resolve_instance_runtime_root(state_home, cwd);
     let fallback = || runtime_root.join("profiles").join(profile_id).join("data");
-    let Ok(store) = crate::profiles::ProfileStore::open(state_home, &runtime_root) else {
+    let Ok(store) = crate::profiles::ProfileStore::open_read_only(state_home, &runtime_root) else {
         return fallback();
     };
     match store.get(profile_id) {

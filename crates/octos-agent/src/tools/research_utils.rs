@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr};
-use octos_core::{Message, MessageRole, TokenUsage};
+use octos_core::{Message, TokenUsage};
 use octos_llm::{ChatConfig, LlmProvider};
 use tracing::{info, warn};
 
@@ -145,19 +145,12 @@ pub async fn extract_findings(
          Sources:\n\n{sources}"
     );
 
-    let messages = vec![Message {
-        role: MessageRole::User,
-        content: prompt,
-        media: vec![],
-        tool_calls: None,
-        tool_call_id: None,
-        reasoning_content: None,
-        client_message_id: None,
-        thread_id: None,
-        timestamp: chrono::Utc::now(),
-        source: None,
-        participant: None,
-    }];
+    one_shot_chat(llm, prompt).await
+}
+
+/// Send one map-reduce prompt at temperature 0 and return the text and usage.
+async fn one_shot_chat(llm: &dyn LlmProvider, prompt: String) -> Result<(String, TokenUsage)> {
+    let messages = vec![Message::user(prompt)];
 
     let config = ChatConfig {
         max_tokens: Some(8192),
@@ -218,38 +211,7 @@ pub async fn merge_findings(
         count = partials.len(),
     );
 
-    let messages = vec![Message {
-        role: MessageRole::User,
-        content: prompt,
-        media: vec![],
-        tool_calls: None,
-        tool_call_id: None,
-        reasoning_content: None,
-        client_message_id: None,
-        thread_id: None,
-        timestamp: chrono::Utc::now(),
-        source: None,
-        participant: None,
-    }];
-
-    let config = ChatConfig {
-        max_tokens: Some(8192),
-        temperature: Some(0.0),
-        // One-shot: each map-reduce prompt is unique and sent exactly once —
-        // opt out of the 1.25x cache-write premium.
-        cache_retention: octos_llm::CacheRetention::None,
-        ..Default::default()
-    };
-
-    let response = llm.chat(&messages, &[], &config).await?;
-    let usage = TokenUsage {
-        input_tokens: response.usage.input_tokens,
-        output_tokens: response.usage.output_tokens,
-        cache_read_tokens: response.usage.cache_read_tokens,
-        cache_write_tokens: response.usage.cache_write_tokens,
-        ..Default::default()
-    };
-    Ok((response.content.unwrap_or_default(), usage))
+    one_shot_chat(llm, prompt).await
 }
 
 /// Resolve research directory from whatever the LLM provides.
@@ -299,33 +261,6 @@ pub fn resolve_research_dir(data_dir: &Path, input: &str) -> Option<PathBuf> {
     }
 
     warn!(input = %input, "could not resolve research directory");
-    None
-}
-
-/// Extract the URL from a source file's YAML frontmatter.
-///
-/// Parses the `---\nurl: <url>\n---` header used by deep_search output files.
-pub fn extract_url_from_frontmatter(content: &str) -> Option<String> {
-    let content = content.trim_start();
-    if !content.starts_with("---") {
-        return None;
-    }
-
-    // Find closing ---
-    let rest = &content[3..];
-    let end = rest.find("---")?;
-    let frontmatter = &rest[..end];
-
-    for line in frontmatter.lines() {
-        let line = line.trim();
-        if let Some(url) = line.strip_prefix("url:") {
-            let url = url.trim();
-            if !url.is_empty() {
-                return Some(url.to_string());
-            }
-        }
-    }
-
     None
 }
 

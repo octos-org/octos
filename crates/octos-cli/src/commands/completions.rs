@@ -63,8 +63,8 @@ fn print_dynamic(category: DynamicCategory) {
                 println!("{provider}");
             }
         }
-        DynamicCategory::Sessions => print_session_names(),
-        DynamicCategory::Skills => print_skill_names(),
+        DynamicCategory::Sessions => print_octos_dir_stems("sessions"),
+        DynamicCategory::Skills => print_octos_dir_stems("skills"),
     }
 }
 
@@ -79,7 +79,7 @@ fn model_names() -> Vec<String> {
 /// families).
 fn model_names_from(catalog: BTreeMap<String, Vec<String>>) -> Vec<String> {
     let mut models: Vec<String> = catalog.into_values().flatten().collect();
-    models.sort();
+    models.sort_unstable();
     models.dedup();
     models
 }
@@ -95,22 +95,12 @@ fn provider_names() -> Vec<&'static str> {
     names
 }
 
-fn print_session_names() {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let sessions_dir = cwd.join(".octos").join("sessions");
-    if let Ok(entries) = std::fs::read_dir(sessions_dir) {
-        for entry in entries.flatten() {
-            if let Some(name) = entry.path().file_stem().and_then(|n| n.to_str()) {
-                println!("{name}");
-            }
-        }
-    }
-}
-
-fn print_skill_names() {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let skills_dir = cwd.join(".octos").join("skills");
-    if let Ok(entries) = std::fs::read_dir(skills_dir) {
+fn print_octos_dir_stems(subdir: &str) {
+    let dir = std::env::current_dir()
+        .unwrap_or_default()
+        .join(".octos")
+        .join(subdir);
+    if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.path().file_stem().and_then(|n| n.to_str()) {
                 println!("{name}");

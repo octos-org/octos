@@ -1,5 +1,6 @@
 //! Google Gemini provider implementation.
 
+use crate::discovery::{DiscoveryProtocol, ModelOutputDiscovery, OutputProbe};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use futures::StreamExt;
@@ -77,6 +78,7 @@ enum GeminiAuth {
 
 /// Google Gemini provider.
 pub struct GeminiProvider {
+    output_probe: OutputProbe,
     client: Client,
     /// Separate client for streaming requests, built without a total request
     /// timeout so a healthy long generation is never cut off mid-stream. See
@@ -91,6 +93,7 @@ impl GeminiProvider {
     /// Create a new Gemini provider authenticating with an AI Studio API key.
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
+            output_probe: Default::default(),
             client: crate::provider::build_http_client(
                 crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
                 crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
@@ -112,6 +115,7 @@ impl GeminiProvider {
         token: Arc<dyn TokenSource>,
     ) -> Self {
         Self {
+            output_probe: Default::default(),
             client: crate::provider::build_http_client(
                 crate::provider::DEFAULT_LLM_TIMEOUT_SECS,
                 crate::provider::DEFAULT_LLM_CONNECT_TIMEOUT_SECS,
@@ -130,12 +134,7 @@ impl GeminiProvider {
     }
 
     /// Create a Vertex-mode provider from a service account. The GCP project is
-    /// taken from the service account's `project_id`.
-    pub fn vertex_from_service_account(sa: ServiceAccount, model: impl Into<String>) -> Self {
-        Self::vertex_from_service_account_with_timeout(sa, model, None)
-    }
-
-    /// Like [`vertex_from_service_account`], but threads the provider's HTTP
+    /// taken from the service account's `project_id`. Threads the provider's HTTP
     /// timeout into the OAuth token-exchange client as well. Without this the
     /// token fetcher uses an unbounded `reqwest::Client`, so a stalled token
     /// endpoint would block a Vertex chat past the configured LLM timeout before
@@ -169,6 +168,7 @@ impl GeminiProvider {
 
     /// Set a custom base URL (AI Studio mode only; ignored for Vertex).
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.output_probe = Default::default();
         self.base_url = base_url.into();
         self
     }
@@ -248,6 +248,7 @@ impl GeminiProvider {
             tools: build_gemini_tools(tools),
             generation_config: Some(build_gemini_generation_config(
                 config,
+                self.request_output_tokens(config, messages, tools),
                 &format!("{}/{}", self.provider_name(), self.model),
             )?),
             // Explicit cached-content handles require create/refresh/delete
@@ -264,6 +265,20 @@ impl GeminiProvider {
     }
 }
 
+impl ModelOutputDiscovery for GeminiProvider {
+    fn output_endpoint(&self) -> Option<(&OutputProbe, DiscoveryProtocol, &str, &str)> {
+        let GeminiAuth::ApiKey(key) = &self.auth else {
+            return None;
+        };
+        Some((
+            &self.output_probe,
+            DiscoveryProtocol::GeminiList,
+            &self.base_url,
+            key.expose_secret(),
+        ))
+    }
+}
+
 #[async_trait]
 impl LlmProvider for GeminiProvider {
     async fn chat(
@@ -272,6 +287,7 @@ impl LlmProvider for GeminiProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatResponse> {
+        let config = &self.output_config(config, messages, tools).await;
         let request = self.build_request(messages, tools, config)?;
 
         let url = self.build_url(false);
@@ -295,6 +311,7 @@ impl LlmProvider for GeminiProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let body = response.text().await.unwrap_or_default();
             let body = crate::provider::truncate_error_body(&body);
             return Err(crate::error::LlmError::from_status_with_label(
@@ -302,6 +319,7 @@ impl LlmProvider for GeminiProvider {
                 &body,
                 format!("{}/{}", self.provider_name(), self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::GeminiGenerateContent)
             .into());
         }
@@ -323,6 +341,7 @@ impl LlmProvider for GeminiProvider {
         tools: &[ToolSpec],
         config: &ChatConfig,
     ) -> Result<ChatStream> {
+        let config = &self.output_config(config, messages, tools).await;
         let request = self.build_request(messages, tools, config)?;
 
         let url = self.build_url(true);
@@ -346,6 +365,7 @@ impl LlmProvider for GeminiProvider {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = crate::error::LlmError::parse_retry_after_secs(response.headers());
             let text = response.text().await.unwrap_or_default();
             let body = crate::provider::truncate_error_body(&text);
             return Err(crate::error::LlmError::from_status_with_label(
@@ -353,6 +373,7 @@ impl LlmProvider for GeminiProvider {
                 &body,
                 format!("{}/{}", self.provider_name(), self.model),
             )
+            .with_retry_after(retry_after)
             .with_api_style(crate::provider::ApiStyle::GeminiGenerateContent)
             .into());
         }
@@ -367,6 +388,14 @@ impl LlmProvider for GeminiProvider {
             .flat_map(futures::stream::iter);
 
         Ok(Box::pin(event_stream))
+    }
+
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        self.output_probe.cached()
+    }
+
+    async fn ensure_ready(&self) {
+        self.probe_output_limits_once().await;
     }
 
     fn model_id(&self) -> &str {
@@ -491,6 +520,7 @@ struct GeminiInlineData {
 /// Build the Gemini generation config from ChatConfig.
 fn build_gemini_generation_config(
     config: &ChatConfig,
+    max_output_tokens: Option<u32>,
     provider_label: &str,
 ) -> Result<GeminiGenerationConfig> {
     use crate::config::{ReasoningEffort, ResponseFormat};
@@ -531,7 +561,7 @@ fn build_gemini_generation_config(
     };
 
     Ok(GeminiGenerationConfig {
-        max_output_tokens: config.max_tokens,
+        max_output_tokens,
         temperature: config.temperature,
         thinking_config,
         response_mime_type,

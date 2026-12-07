@@ -10,6 +10,7 @@
 pub mod abi_schema;
 mod agent;
 pub use agent::result_md_owner_content_is_peer;
+pub use tokio_util::sync::CancellationToken;
 pub mod agents;
 pub mod approval;
 pub mod arc_task;
@@ -21,11 +22,8 @@ pub mod bridge;
 pub mod builtin_skills;
 pub mod bundled_app_skills;
 pub mod compaction;
-pub mod compaction_tiered;
 pub mod cost_ledger;
 pub mod dispatch_policy;
-pub mod event_bus;
-pub mod exec_env;
 pub mod file_state_cache;
 pub mod format;
 pub mod harness_errors;
@@ -45,9 +43,6 @@ pub mod profile;
 pub mod progress;
 pub mod prompt_context;
 pub mod prompt_guard;
-pub mod prompt_layer;
-pub mod provider_tools;
-pub mod recorder;
 mod resource_skills;
 pub mod role_template;
 pub mod sandbox;
@@ -90,16 +85,13 @@ pub use agent::{
     Agent, AgentConfig, AssistantSegmentProvenance, ConversationResponse,
     DEFAULT_SESSION_TIMEOUT_SECS, DEFAULT_TOOL_TIMEOUT_SECS, DEFAULT_WORKER_PROMPT,
     FailedConversationProgress, IncompleteResponseError, PartialTurnUsage, PromptSegmentProvider,
-    RealtimeController, TASK_REPORTER, TokenTracker,
+    TASK_REPORTER, TokenTracker,
     loop_state::{
         LoopDecision, LoopRetryCounters, LoopRetryLimits, LoopRetryState, OCTOS_LOOP_RETRY_TOTAL,
     },
     memory::MIN_EPISODE_SIMILARITY,
     normalize_tool_call_id,
-    realtime::{
-        Heartbeat, HeartbeatState, RealtimeConfig, RealtimeHookEnricher, SensorContextInjector,
-        SensorSnapshot, SensorSource,
-    },
+    realtime::RealtimeConfig,
     rich_output,
     turn_failure::TurnFailure,
     verifier::{AgentVerifierConfig, ErrorClass, VerifierVerdict},
@@ -110,20 +102,11 @@ pub use approval::{
     ApprovalValidationError, HumanApprovalRules, PendingApproval, PendingApprovalDraft,
     PendingApprovalStore as HumanPendingApprovalStore,
 };
-pub use compaction_tiered::{
-    ApiMicroCompactionConfig, DEFAULT_TIER1_MAX_AGE_TURNS, DEFAULT_TIER1_MAX_SIZE_BYTES_PER_RESULT,
-    FullCompactor, MicroCompactionPolicy, Tier1Report, TieredCompactionRunner,
-};
-pub use cost_ledger::{
-    BudgetProjection, BudgetRejectionReason, ContractCostRollup, CostAccountant,
-    CostAttributionEvent, CostBudgetPolicy, CostLedger, PersistentCostLedger, project_cost_usd,
-};
+pub use cost_ledger::{BudgetProjection, BudgetRejectionReason, CostBudgetPolicy};
 pub use dispatch_policy::{
-    DispatchBackendMetadata, DispatchPolicy, DispatchTarget, GateDenial, enforce_dispatch_gates,
+    DispatchBackendMetadata, DispatchPolicy, DispatchTarget, GateDenial,
     enforce_dispatch_gates_for_backend,
 };
-pub use event_bus::{EventBus, EventSubscriber};
-pub use exec_env::{DockerEnvironment, ExecEnvironment, ExecOutput, LocalEnvironment};
 pub use file_state_cache::{CacheEntry as FileCacheEntry, FileStateCache, FileStateCacheBuilder};
 pub use harness_errors::{HarnessError, HarnessErrorEvent, OCTOS_LOOP_ERROR_TOTAL, RecoveryHint};
 pub use harness_events::{
@@ -150,13 +133,10 @@ pub use policy::{
     ApprovalPolicy, EffectivePermissions, FileAccessMode, FilesystemScope, NetworkPolicy,
     PermissionProfile, PermissionProfileError, RuntimeMode,
 };
-pub use progress::{ConsoleReporter, ProgressEvent, ProgressReporter, SilentReporter};
+pub use progress::{ProgressEvent, ProgressReporter, SilentReporter};
 pub use prompt_context::{
     PromptContextManager, PromptContextPhase, PromptContextReport, PromptContextRequest,
 };
-pub use prompt_layer::PromptLayerBuilder;
-pub use provider_tools::{ProviderToolsets, ToolAdjustment};
-pub use recorder::BlackBoxRecorder;
 pub use role_template::{
     ModelPreference, ROLE_REVIEWER, RoleTemplate, RoleTemplateSummary, UnknownModelPreference,
 };
@@ -165,13 +145,11 @@ pub use session::{SessionLimits, SessionState, SessionStateHandle, SessionUsage}
 pub use session_usage::{SessionUsageHandle, SessionUsageSnapshot, SharedSessionUsage};
 pub use skills::{SkillFilter, SkillInfo, SkillsLoader};
 pub use snapshot::{
-    DEFAULT_SNAPSHOT_KEEP_LAST, SnapshotConfig, SnapshotEditConflict, SnapshotId, SnapshotInfo,
-    SnapshotManager,
+    DEFAULT_SNAPSHOT_KEEP_LAST, DEFAULT_SNAPSHOT_MAX_BYTES, MAX_SNAPSHOT_MAX_BYTES,
+    MIN_SNAPSHOT_MAX_BYTES, SnapshotCancelled, SnapshotConfig, SnapshotEditConflict,
+    SnapshotEstimate, SnapshotId, SnapshotInfo, SnapshotLimitExceeded, SnapshotManager,
 };
-pub use steering::{
-    SharedSteerBuffer, SteerBuffer, SteerDrainedCallback, SteeringMessage, SteeringReceiver,
-    SteeringSender,
-};
+pub use steering::{SharedSteerBuffer, SteerBuffer, SteerDrainedCallback};
 pub use subagent_output::{AppendResult, SubAgentOutputRouter};
 pub use subagent_summary::{
     AgentSummaryGenerator, SubAgentSummaryRegistry, SubAgentSummaryWatcher,
@@ -187,10 +165,9 @@ pub use tools::{
     AskUserQuestionTool, BackgroundResultKind, BackgroundResultPayload, BrowserTool,
     CheckBackgroundTasksTool, CheckWorkspaceContractTool, ConcurrencyClass, ConfigureToolTool,
     DeepSearchTool, DelegateTool, DiffEditTool, DispatchContextContract, DispatchOutcome,
-    DispatchRequest, DispatchResponse, EditFileTool, GlobTool, GrepTool, HostRoutedTool,
-    HostToolAudit, HostToolCall, HostToolCallOutcome, HostToolCaller, HostToolConfirm,
-    HostToolDecl, HostToolRisk, HostToolRouter, HttpMcpAgent, ListDirTool, MakeTypeEntry,
-    ManageSkillsTool, McpAgentBackend, McpAgentBackendConfig, MemoryLoadTool, MemoryNoteTool,
+    EditFileTool, GlobTool, GrepTool, HostRoutedTool, HostToolAudit, HostToolCall,
+    HostToolCallOutcome, HostToolCaller, HostToolConfirm, HostToolDecl, HostToolRisk,
+    HostToolRouter, ListDirTool, MakeTypeEntry, ManageSkillsTool, MemoryLoadTool, MemoryNoteTool,
     MemorySearchTool, MessageTool, MofaDescribeContentTypeTool, MofaMakeTool, OccurrenceClaim,
     PeerCloseCallback, PeerCloseTool, PeerForkTool, PeerGatherCallback, PeerGatherTool,
     PeerHandoffCallback, PeerHandoffRequest, PeerHandoffStaged, PeerHandoffTool, PeerListCallback,
@@ -198,14 +175,14 @@ pub use tools::{
     PeerRespondRequest, PeerRespondTool, PeerSendInputAnswerCallback, PeerSendInputCallback,
     PeerSendInputDelivery, PeerSendInputRefusal, PeerSendInputRequest, PeerSendInputTool,
     PolicyDecision, ReadFileTool, ReadTaskOutputTool, RecallMemoryTool, RecordMemoryUseTool,
-    RobotToolRegistry, SaveMemoryTool, SendAppCardTool, SendFileTool, SharedBackend, ShellTool,
-    SpawnTool, StdioMcpAgent, SynthesizeResearchTool, Tool, ToolApprovalDecision,
-    ToolApprovalRequest, ToolApprovalRequester, ToolConfigStore, ToolOrigin, ToolPolicy,
-    ToolRegistry, ToolResult, TurnAttachmentContext, UserQuestionOutcome, UserQuestionRequest,
-    UserQuestionRequester, WebFetchTool, WebSearchTool, WriteFileTool,
+    RobotToolRegistry, SaveMemoryTool, SendAppCardTool, SendFileTool, ShellTool, SpawnTool,
+    SynthesizeResearchTool, Tool, ToolApprovalDecision, ToolApprovalRequest, ToolApprovalRequester,
+    ToolConfigStore, ToolOrigin, ToolPolicy, ToolRegistry, ToolResult, TurnAttachmentContext,
+    UserQuestionOutcome, UserQuestionRequest, UserQuestionRequester, WebFetchTool, WebSearchTool,
+    WriteFileTool,
     admin::{AdminApiContext, register_admin_api_tools},
-    build_backend_from_config, install_robot_registry, keep_tool_in_slides_session,
-    make_dispatcher_with_entries, record_dispatch,
+    install_robot_registry, keep_tool_in_slides_session, make_dispatcher_with_entries,
+    record_dispatch,
 };
 pub use turn::{Turn, TurnKind, turns_to_messages};
 pub use validators::{
@@ -215,8 +192,8 @@ pub use validators::{
 pub use workspace_git::{
     WorkspaceArtifactStatus, WorkspaceCheckStatus, WorkspaceContractStatus, WorkspaceProjectKind,
     WorkspaceValidationFailure, WorkspaceValidationPhase, initialize_and_commit,
-    inspect_workspace_contract, inspect_workspace_contract_at_root, inspect_workspace_contracts,
-    list_workspace_repos, snapshot_workspace_turn,
+    inspect_workspace_contract, inspect_workspace_contracts, list_workspace_repos,
+    snapshot_workspace_turn,
 };
 pub use workspace_policy::{
     CompactionPolicy, CompactionSummarizerKind, ValidationPolicy, Validator, ValidatorPhaseKind,

@@ -25,9 +25,10 @@ use eyre::{Result, eyre};
 use futures::stream::{self, StreamExt};
 use metrics::counter;
 use octos_core::{
-    EventEnvelope, InboundMessage, MAIN_PROFILE_ID, Message, MessageRole, OutboundMessage,
-    SessionKey, ThreadId, TurnContext, constant_time_eq,
+    InboundMessage, MAIN_PROFILE_ID, Message, MessageRole, OutboundMessage, SessionKey, ThreadId,
+    constant_time_eq,
 };
+use octos_ui_protocol::{EventEnvelope, TurnContext};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{info, warn};
@@ -2290,6 +2291,10 @@ async fn handle_session_tasks(
     Json(tasks).into_response()
 }
 
+fn json_resp(status: StatusCode, body: serde_json::Value) -> Response {
+    (status, Json(body)).into_response()
+}
+
 /// `POST /tasks/{task_id}/cancel` — forwards to the wired
 /// `with_task_cancel` callback. Maps the structured outcome onto HTTP
 /// status codes.
@@ -2303,39 +2308,35 @@ async fn handle_task_cancel(
     }
 
     let Some(ref cancel_fn) = state.task_cancel else {
-        return (
+        return json_resp(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task supervisor not wired",
-            })),
-        )
-            .into_response();
+            }),
+        );
     };
     match cancel_fn(&task_id) {
-        TaskCancelOutcome::Cancelled => (
+        TaskCancelOutcome::Cancelled => json_resp(
             StatusCode::OK,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "task_id": task_id,
                 "status": "cancelled",
-            })),
-        )
-            .into_response(),
-        TaskCancelOutcome::NotFound => (
+            }),
+        ),
+        TaskCancelOutcome::NotFound => json_resp(
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task_not_found",
                 "task_id": task_id,
-            })),
-        )
-            .into_response(),
-        TaskCancelOutcome::AlreadyTerminal => (
+            }),
+        ),
+        TaskCancelOutcome::AlreadyTerminal => json_resp(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task_already_terminal",
                 "task_id": task_id,
-            })),
-        )
-            .into_response(),
+            }),
+        ),
     }
 }
 
@@ -2360,48 +2361,43 @@ async fn handle_task_relaunch(
 
     let body = body.map(|Json(b)| b).unwrap_or_default();
     let Some(ref relaunch_fn) = state.task_relaunch else {
-        return (
+        return json_resp(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task supervisor not wired",
-            })),
-        )
-            .into_response();
+            }),
+        );
     };
     match relaunch_fn(&task_id, body.node_id.as_deref()) {
-        TaskRelaunchOutcome::Relaunched { new_task_id } => (
+        TaskRelaunchOutcome::Relaunched { new_task_id } => json_resp(
             StatusCode::OK,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "original_task_id": task_id,
                 "new_task_id": new_task_id,
                 "from_node": body.node_id,
-            })),
-        )
-            .into_response(),
-        TaskRelaunchOutcome::NotFound => (
+            }),
+        ),
+        TaskRelaunchOutcome::NotFound => json_resp(
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task_not_found",
                 "task_id": task_id,
-            })),
-        )
-            .into_response(),
-        TaskRelaunchOutcome::StillActive => (
+            }),
+        ),
+        TaskRelaunchOutcome::StillActive => json_resp(
             StatusCode::CONFLICT,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task_still_active",
                 "task_id": task_id,
-            })),
-        )
-            .into_response(),
-        TaskRelaunchOutcome::MissingExecutor => (
+            }),
+        ),
+        TaskRelaunchOutcome::MissingExecutor => json_resp(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
+            serde_json::json!({
                 "error": "task_executor_unavailable",
                 "task_id": task_id,
-            })),
-        )
-            .into_response(),
+            }),
+        ),
     }
 }
 

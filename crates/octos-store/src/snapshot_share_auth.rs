@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeDelta, Utc};
 use eyre::{Result, WrapErr, bail, ensure, eyre};
-use octos_core::snapshot_shares::{CreateParams, Share, Snapshot, Source};
+use octos_ui_protocol::snapshot_shares::{CreateParams, Share, Snapshot, Source};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };

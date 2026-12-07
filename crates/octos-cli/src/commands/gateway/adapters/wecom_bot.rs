@@ -1,10 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use eyre::WrapErr;
 use octos_bus::ChannelManager;
 
-use super::{BotOwners, settings_str};
+use super::{BotOwners, require_env_setting, settings_str};
 use crate::config::ChannelEntry;
 
 pub fn register(
@@ -14,9 +13,7 @@ pub fn register(
     owners: &mut BotOwners<'_>,
 ) -> eyre::Result<()> {
     let bot_id = settings_str(&entry.settings, "bot_id", "");
-    let secret_env = settings_str(&entry.settings, "secret_env", "WECOM_BOT_SECRET");
-    let secret = std::env::var(&secret_env)
-        .wrap_err_with(|| format!("{secret_env} environment variable not set"))?;
+    let secret = require_env_setting(&entry.settings, "secret_env", "WECOM_BOT_SECRET")?;
     if bot_id.is_empty() {
         eyre::bail!("wecom-bot channel requires settings.bot_id");
     }

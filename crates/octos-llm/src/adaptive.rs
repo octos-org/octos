@@ -18,10 +18,13 @@ use tracing::{debug, info, warn};
 use crate::config::ChatConfig;
 use crate::content_classifier::{ClassificationDecision, ContentClassifier};
 use crate::credential_pool::{CredentialPool, ErrorId, rotation_reason};
+use crate::error::{LlmError, LlmErrorKind};
 use crate::provider::{
-    LANE_FAILED_FAIL_FAST, LANES_EXHAUSTED, LaneFailure, LlmProvider, attribute_lane_failures,
+    LANE_FAILED_FAIL_FAST, LANE_FAILED_NOT_FAILOVER_WORTHY, LANES_EXHAUSTED, LaneFailure,
+    LlmProvider, attribute_lane_failures,
 };
 use crate::responsiveness::ResponsivenessObserver;
+use crate::retry::RetryProvider;
 use crate::types::{ChatResponse, ChatStream, ProviderMetadata, ToolSpec};
 
 // ---------------------------------------------------------------------------
@@ -757,6 +760,11 @@ tokio::task_local! {
 #[derive(Debug, Default)]
 pub(crate) struct TurnPin {
     slot: std::sync::atomic::AtomicU64,
+    /// Last slot index (+1, or 0 if unset) that actually served a response
+    /// inside this turn (e.g. after failover), so late-failure and stream
+    /// throughput reports attribute to the serving lane rather than the
+    /// initially pinned lane.
+    served_slot: std::sync::atomic::AtomicU64,
 }
 
 impl TurnPin {
@@ -774,6 +782,15 @@ impl TurnPin {
         let _ = self
             .slot
             .compare_exchange(0, encoded, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    fn set_served(&self, idx: usize) {
+        self.served_slot.store((idx as u64) + 1, Ordering::Relaxed);
+    }
+
+    fn served(&self) -> Option<usize> {
+        let raw = self.served_slot.load(Ordering::Relaxed);
+        (raw != 0).then(|| (raw - 1) as usize)
     }
 }
 
@@ -1571,7 +1588,7 @@ impl AdaptiveRouter {
                         if v > 0 {
                             v
                         } else {
-                            crate::context::context_window_tokens(s.provider.model_id()) as u64
+                            u64::from(s.provider.context_window())
                         }
                     },
                     max_output: {
@@ -1579,7 +1596,9 @@ impl AdaptiveRouter {
                         if v > 0 {
                             v
                         } else {
-                            crate::context::max_output_tokens(s.provider.model_id()) as u64
+                            s.provider
+                                .resolved_output_limits()
+                                .map_or(0, |(_, output)| u64::from(output))
                         }
                     },
                 }
@@ -2136,6 +2155,17 @@ impl AdaptiveRouter {
                     Ok(resp) => Some(Ok(resp)),
                     // Primary failed — try alternate sequentially (it was
                     // cancelled by select); name both lanes if it fails too.
+                    Err(first) if !RetryProvider::should_failover(&first) => {
+                        let failures = [LaneFailure::capture(
+                            self.slots[primary_idx].provider.as_ref(),
+                            &first,
+                        )];
+                        Some(Err(attribute_lane_failures(
+                            first,
+                            LANE_FAILED_NOT_FAILOVER_WORTHY,
+                            &failures,
+                        )))
+                    }
                     Err(first) => Some(
                         self.hedge_alternate(
                             primary_idx,
@@ -2166,6 +2196,9 @@ impl AdaptiveRouter {
                     Ok(resp) => Some(Ok(resp)),
                     // Alternate failed — try primary sequentially; name both
                     // lanes if it fails too.
+                    // Alternate failed — always try primary sequentially (even if
+                    // the speculative alternate returned ModelNotFound, it must
+                    // never suppress a healthy primary).
                     Err(first) => Some(
                         self.hedge_alternate(
                             alternate_idx,
@@ -2239,11 +2272,18 @@ impl AdaptiveRouter {
             crate::context::RouteDecision::Fits => messages,
             crate::context::RouteDecision::Refit(refit) => refit,
             crate::context::RouteDecision::Skip => {
-                return Err(eyre::eyre!(
-                    "route {} skipped: request does not fit its context window ({} tokens)",
-                    self.slots[idx].provider.provider_name(),
-                    self.slots[idx].provider.context_window()
-                ));
+                let limit = self.slots[idx].provider.context_window();
+                return Err(LlmError::new(
+                    LlmErrorKind::ContextOverflow {
+                        limit: Some(limit),
+                        used: None,
+                    },
+                    format!(
+                        "route {} skipped: request does not fit its context window ({limit} tokens)",
+                        self.slots[idx].provider.provider_name(),
+                    ),
+                )
+                .into());
             }
         };
         let start = Instant::now();
@@ -2255,6 +2295,10 @@ impl AdaptiveRouter {
 
         match &result {
             Ok(resp) => {
+                self.last_selected.store(idx as u32, Ordering::Relaxed);
+                if let Some(pin) = current_turn_pin() {
+                    pin.set_served(idx);
+                }
                 self.slots[idx]
                     .metrics
                     .record_success_with_alpha(elapsed_us, self.config.ema_alpha);
@@ -2346,11 +2390,18 @@ impl AdaptiveRouter {
             crate::context::RouteDecision::Fits => messages,
             crate::context::RouteDecision::Refit(refit) => refit,
             crate::context::RouteDecision::Skip => {
-                return Err(eyre::eyre!(
-                    "route {} skipped: request does not fit its context window ({} tokens)",
-                    self.slots[idx].provider.provider_name(),
-                    self.slots[idx].provider.context_window()
-                ));
+                let limit = self.slots[idx].provider.context_window();
+                return Err(LlmError::new(
+                    LlmErrorKind::ContextOverflow {
+                        limit: Some(limit),
+                        used: None,
+                    },
+                    format!(
+                        "route {} skipped: request does not fit its context window ({limit} tokens)",
+                        self.slots[idx].provider.provider_name(),
+                    ),
+                )
+                .into());
             }
         };
         let start = Instant::now();
@@ -2362,6 +2413,10 @@ impl AdaptiveRouter {
 
         match &result {
             Ok(_) => {
+                self.last_selected.store(idx as u32, Ordering::Relaxed);
+                if let Some(pin) = current_turn_pin() {
+                    pin.set_served(idx);
+                }
                 // For streaming, we only measure time-to-first-byte (stream init)
                 self.slots[idx]
                     .metrics
@@ -2448,9 +2503,12 @@ impl LlmProvider for AdaptiveRouter {
                     self.slots[start_idx].provider.as_ref(),
                     &e,
                 )];
-                if self.slots.len() == 1 || fail_fast {
+                let failover_worthy = RetryProvider::should_failover(&e);
+                if self.slots.len() == 1 || fail_fast || !failover_worthy {
                     let outcome = if fail_fast {
                         LANE_FAILED_FAIL_FAST
+                    } else if !failover_worthy {
+                        LANE_FAILED_NOT_FAILOVER_WORTHY
                     } else {
                         LANES_EXHAUSTED
                     };
@@ -2512,6 +2570,13 @@ impl LlmProvider for AdaptiveRouter {
                             );
                             failures
                                 .push(LaneFailure::capture(self.slots[idx].provider.as_ref(), &e));
+                            if !RetryProvider::should_failover(&e) {
+                                return Err(attribute_lane_failures(
+                                    e,
+                                    LANE_FAILED_NOT_FAILOVER_WORTHY,
+                                    &failures,
+                                ));
+                            }
                             last_error = e;
                         }
                     }
@@ -2549,9 +2614,12 @@ impl LlmProvider for AdaptiveRouter {
                     self.slots[start_idx].provider.as_ref(),
                     &e,
                 )];
-                if self.slots.len() == 1 || fail_fast {
+                let failover_worthy = RetryProvider::should_failover(&e);
+                if self.slots.len() == 1 || fail_fast || !failover_worthy {
                     let outcome = if fail_fast {
                         LANE_FAILED_FAIL_FAST
+                    } else if !failover_worthy {
+                        LANE_FAILED_NOT_FAILOVER_WORTHY
                     } else {
                         LANES_EXHAUSTED
                     };
@@ -2606,6 +2674,13 @@ impl LlmProvider for AdaptiveRouter {
                             );
                             failures
                                 .push(LaneFailure::capture(self.slots[idx].provider.as_ref(), &e));
+                            if !RetryProvider::should_failover(&e) {
+                                return Err(attribute_lane_failures(
+                                    e,
+                                    LANE_FAILED_NOT_FAILOVER_WORTHY,
+                                    &failures,
+                                ));
+                            }
                             last_error = e;
                         }
                     }
@@ -2728,7 +2803,17 @@ impl LlmProvider for AdaptiveRouter {
     }
 
     fn report_late_failure(&self) {
-        let (idx, _) = self.pinned_slot();
+        let idx = current_turn_pin()
+            .and_then(|pin| pin.served())
+            .filter(|&i| i < self.slots.len())
+            .unwrap_or_else(|| {
+                let last = self.last_selected.load(Ordering::Relaxed) as usize;
+                if last < self.slots.len() {
+                    last
+                } else {
+                    self.pinned_slot().0
+                }
+            });
         self.slots[idx].metrics.record_failure();
         let consec = self.slots[idx]
             .metrics
@@ -2741,6 +2826,25 @@ impl LlmProvider for AdaptiveRouter {
                 "provider circuit breaker opened (late failure)"
             );
         }
+    }
+
+    fn report_stream_metrics(&self, output_tokens: u32, stream_duration_us: u64) {
+        let idx = current_turn_pin()
+            .and_then(|pin| pin.served())
+            .filter(|&i| i < self.slots.len())
+            .unwrap_or_else(|| {
+                let last = self.last_selected.load(Ordering::Relaxed) as usize;
+                if last < self.slots.len() {
+                    last
+                } else {
+                    self.pinned_slot().0
+                }
+            });
+        self.slots[idx].metrics.record_throughput(
+            output_tokens,
+            stream_duration_us,
+            self.config.ema_alpha,
+        );
     }
 }
 

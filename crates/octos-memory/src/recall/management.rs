@@ -68,12 +68,12 @@ impl RecallStore {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<String>, Option<String>)> {
-        let meta = self
-            .meta
+        let st = self
+            .state
             .read()
             .map_err(|_| eyre::eyre!("Recall metadata lock poisoned"))?;
         let mut sources = BTreeSet::new();
-        for item in meta.values() {
+        for item in st.meta.values() {
             if item.kind != RecordKind::Knowledge && cursor.is_none_or(|c| item.source.as_str() > c)
             {
                 sources.insert(item.source.as_str());

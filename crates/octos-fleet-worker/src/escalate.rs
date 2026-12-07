@@ -113,13 +113,10 @@ impl Tool for EscalateTool {
             .unwrap_or_default()
             .to_string();
         if reason.is_empty() {
-            return Ok(ToolResult {
-                output: "escalate: `reason` is required — describe what you tried and exactly \
-                         which capability you need."
-                    .to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "escalate: `reason` is required — describe what you tried and exactly \
+                         which capability you need.",
+            ));
         }
         let requested_grant = parse_requested_grant(args.get("requested_grant"));
         // Record into the shared slot; last write wins. `run_attempt` reads this
@@ -129,15 +126,26 @@ impl Tool for EscalateTool {
             requested_grant,
             reason,
         });
-        Ok(ToolResult {
-            output: "escalation recorded. Your attempt will yield to the master (operator) for a \
+        Ok(ToolResult::ok(
+            "escalation recorded. Your attempt will yield to the master (operator) for a \
                      grant decision; if approved, this task re-runs with the widened capability. \
-                     You do not need to do anything else."
-                .to_string(),
-            success: true,
-            ..Default::default()
-        })
+                     You do not need to do anything else.",
+        ))
     }
+}
+
+/// The non-empty trimmed strings of a JSON array; `None` when absent or not
+/// an array.
+fn trimmed_strings(value: Option<&Value>) -> Option<Vec<String>> {
+    value.and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
 }
 
 /// Parse the ADVISORY `requested_grant` wire object (same shape as goal_plan's
@@ -162,19 +170,7 @@ fn parse_requested_grant(value: Option<&Value>) -> WorkerGrant {
             match mode {
                 "full" => NetworkGrant::Full,
                 "hosts" => {
-                    let hosts: Vec<String> = net
-                        .get("hosts")
-                        .and_then(Value::as_array)
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let hosts = trimmed_strings(net.get("hosts")).unwrap_or_default();
                     // An empty allowlist is meaningless as a REQUEST; record it
                     // as None (the keeper picks the real grant anyway).
                     if hosts.is_empty() {
@@ -188,19 +184,8 @@ fn parse_requested_grant(value: Option<&Value>) -> WorkerGrant {
         })
         .unwrap_or_default();
 
-    let tools: Vec<String> = obj
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .filter(|t: &Vec<String>| !t.is_empty())
+    let tools = trimmed_strings(obj.get("tools"))
+        .filter(|t| !t.is_empty())
         .unwrap_or_else(|| WorkerGrant::minimal().tools);
 
     let fs = match obj.get("fs").and_then(Value::as_str).map(str::trim) {

@@ -18,10 +18,10 @@
 //!   `BackgroundTask::tool_call_id`; the LLM never supplies a path.
 //! - For `file` mode the LLM-supplied path is resolved against
 //!   `workspace_root` through
-//!   [`octos_core::file_handle::resolve_tool_path`]. Workspace-relative
+//!   [`octos_runtime_support::file_handle::resolve_tool_path`]. Workspace-relative
 //!   paths reject traversal, absolute paths must lie inside the
 //!   workspace root, and any resolution outside the
-//!   [`octos_core::file_handle::ToolPathScope::Workspace`] scope is
+//!   [`octos_runtime_support::file_handle::ToolPathScope::Workspace`] scope is
 //!   refused — this tool does not surface uploads or profile files.
 //!   The file is also restricted to one of the task's `output_files`,
 //!   which the supervisor records once the task has completed.
@@ -203,11 +203,10 @@ impl Tool for ReadTaskOutputTool {
         let task = match self.supervisor.get_task(&input.task_handle) {
             Some(t) => t,
             None => {
-                return Ok(ToolResult {
-                    output: format!("task_handle '{}' not found", input.task_handle),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "task_handle '{}' not found",
+                    input.task_handle
+                )));
             }
         };
 
@@ -215,14 +214,10 @@ impl Tool for ReadTaskOutputTool {
         // session's task output even if it guesses a `task_handle`.
         if let Some(ref owner) = task.session_key {
             if owner != &self.session_key {
-                return Ok(ToolResult {
-                    output: format!(
-                        "task_handle '{}' belongs to a different session",
-                        input.task_handle
-                    ),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "task_handle '{}' belongs to a different session",
+                    input.task_handle
+                )));
             }
         }
 
@@ -261,11 +256,7 @@ impl Tool for ReadTaskOutputTool {
         };
 
         let trimmed = truncate_to_cap(body);
-        Ok(ToolResult {
-            output: trimmed,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(trimmed))
     }
 }
 
@@ -380,7 +371,7 @@ impl ReadTaskOutputTool {
 /// `output_files` field (which are often absolute under the workspace).
 ///
 /// Routed through the unified
-/// [`octos_core::file_handle::resolve_tool_path`] resolver since the
+/// [`octos_runtime_support::file_handle::resolve_tool_path`] resolver since the
 /// unified table already encodes "absolute inside workspace OR
 /// workspace-relative" semantics. Only the [`ToolPathScope::Workspace`]
 /// scope is permitted here — upload-tmpdir / profile-root scopes would
@@ -388,7 +379,7 @@ impl ReadTaskOutputTool {
 /// `output_files` whitelist, which is the whole point of this tool's
 /// gating.
 fn resolve_handle_path(workspace_root: &Path, user_path: &str) -> Result<PathBuf> {
-    use octos_core::file_handle::{ToolPathError, ToolPathScope, resolve_tool_path};
+    use octos_runtime_support::file_handle::{ToolPathError, ToolPathScope, resolve_tool_path};
     match resolve_tool_path(workspace_root, None, user_path) {
         Ok(resolved) => {
             if resolved.scope == ToolPathScope::Workspace {
@@ -494,7 +485,7 @@ fn reject_symlinked_ancestors(workspace_root: &Path, resolved: &Path) -> Result<
 }
 
 // Note: the previous `normalize_inside_workspace` helper retired with
-// the migration to `octos_core::file_handle::resolve_tool_path`. The
+// the migration to `octos_runtime_support::file_handle::resolve_tool_path`. The
 // unified resolver does the absolute-vs-workspace containment check
 // (with macOS firmlink collapsing) so this duplicate is no longer
 // needed.

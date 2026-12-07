@@ -12,7 +12,7 @@
 //! - [`run_shutdown_phase`] — used by `octos skills remove` to fire
 //!   the optional `shutdown` lifecycle steps before deletion.
 //! - [`register_http_skills_on_startup`] — used by every agent boot
-//!   path (chat / gateway / serve) AFTER the sync `PluginLoader::load_into`
+//!   path (chat / gateway / serve) AFTER the sync `PluginLoader::load_into_with_options`
 //!   has registered the static skills; walks each plugin dir for
 //!   `tool_discovery: { type: "http", base_url: "..." }` manifests
 //!   and registers their HTTP-backed tools.
@@ -186,7 +186,7 @@ pub async fn activate_skill(
     match &manifest.tool_discovery {
         ToolDiscovery::Static => {
             // Important #2 fix from PR #1260 review: load ONLY this skill,
-            // not its parent directory. The previous `load_into(&[parent])`
+            // not its parent directory. Loading `&[parent]` instead
             // scanned every sibling skill folder as a side-effect, leaking
             // their tools into the registry on install.
             //
@@ -329,7 +329,7 @@ pub async fn run_shutdown_phase(skill_dir: &Path, lifecycle_allowed: bool) {
 /// and register their HTTP-backed tools into `registry`.
 ///
 /// Called from the agent boot path (chat / gateway / serve) AFTER the
-/// sync [`PluginLoader::load_into`] has registered the static skills.
+/// sync [`PluginLoader::load_into_with_options`] has registered the static skills.
 /// Finding 2 (PR #1260 review): the first HTTP discovery failure hard-
 /// fails the whole boot — an installed HTTP-backed skill with a missing
 /// bridge must not register zero tools and pretend to succeed.

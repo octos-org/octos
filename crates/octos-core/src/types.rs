@@ -4,9 +4,21 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-// Re-export `TurnId` (the protocol identity) so consumers of the typed
-// `Message` constructors can pull all three identity newtypes from one place.
-pub use crate::ui_protocol::TurnId;
+/// Stable identity for one client-visible turn.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TurnId(pub Uuid);
+
+impl TurnId {
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for TurnId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Client-supplied message correlation token.
 ///
@@ -353,6 +365,32 @@ impl Message {
             timestamp: Utc::now(),
         }
     }
+
+    /// Create a tool-result message bound to an explicit [`ThreadId`].
+    ///
+    /// Tool replies inherit the originating user turn's thread so a
+    /// late-arriving tool result lands under the right user bubble even when
+    /// later turns have rotated the per-chat sticky `thread_id`.
+    pub fn tool_with_thread(
+        content: impl Into<String>,
+        tool_call_id: impl Into<String>,
+        thread_id: ThreadId,
+    ) -> Self {
+        Self {
+            role: MessageRole::Tool,
+            content: content.into(),
+            media: vec![],
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+            reasoning_content: None,
+            client_message_id: None,
+            thread_id: Some(thread_id.0),
+            source: None,
+            participant: None,
+            timestamp: Utc::now(),
+        }
+    }
+
     /// Create a user message.
     ///
     /// Legacy constructor retained for backwards compatibility with tests,

@@ -79,7 +79,11 @@ the old server — they reappear after upgrading again.
 If you also run a web client: match it to the runtime's companion release.
 The octos-web SPA embedded at `/app/` is deprecated; the supported browser
 client is [Octoscode Web](https://github.com/octos-org/octoscode-web), whose
-getting-started guide lists the compatible runtime versions.
+getting-started guide lists the compatible runtime versions. After upgrading,
+files an agent hands back (`send_file`, background results) appear in the
+client's Outputs for preview and download; see the
+[user guide](https://github.com/octos-org/octos/blob/main/docs/user-guide.md#1110b-delivered-files-outputs-preview-download-and-recovery)
+for retention and recovery behaviour.
 
 ## Server Chat workspaces move out of legacy `chats`
 
