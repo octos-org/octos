@@ -107,6 +107,27 @@ pub(super) async fn run_standalone_turn(
 ) {
     let session_id = params.session_id.clone();
     let turn_id = params.turn_id.clone();
+    // Errored terminal + scope eviction + early return, shared by every pre-dispatch failure below.
+    macro_rules! fail_turn {
+        ($code:expr, $message:expr, $steer:expr, $peers:expr) => {{
+            try_emit_terminal(
+                &turn_state,
+                TerminalReason::Errored,
+                &ws,
+                &ledger,
+                &session_id,
+                &turn_id,
+                Some(($code, $message)),
+                None,
+                $steer,
+                $peers,
+            )
+            .await
+            .unwrap_or_else(report_terminal_delivery_error);
+            contracts.scopes.evict_turn(&session_id, &turn_id);
+            return;
+        }};
+    }
     let started = UiNotification::TurnStarted(octos_ui_protocol::ui_protocol::TurnStartedEvent {
         session_id: session_id.clone(),
         turn_id: turn_id.clone(),
@@ -188,23 +209,12 @@ pub(super) async fn run_standalone_turn(
             &state,
             active_profile_id.as_deref().unwrap_or("<unset>"),
         );
-        try_emit_terminal(
-            &turn_state,
-            TerminalReason::Errored,
-            &ws,
-            &ledger,
-            &session_id,
-            &turn_id,
-            Some(("runtime_unavailable", error.as_str())),
-            None,
+        fail_turn!(
+            "runtime_unavailable",
+            error.as_str(),
             steer_buffer.as_ref(),
-            None,
-            // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-        )
-        .await
-        .unwrap_or_else(report_terminal_delivery_error);
-        contracts.scopes.evict_turn(&session_id, &turn_id);
-        return;
+            None
+        );
     };
 
     let workspace_profile_id = workspace_profile_scope(active_profile_id.as_deref(), &session_id);
@@ -233,40 +243,20 @@ pub(super) async fn run_standalone_turn(
                     "peer '{slug}' token budget exhausted ({} used / {} limit)",
                     status.used, status.limit
                 );
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("peer_token_budget_exceeded", message.as_str())),
-                    None,
+                fail_turn!(
+                    "peer_token_budget_exceeded",
+                    message.as_str(),
                     steer_buffer.as_ref(),
-                    Some(&peer_budget_root),
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                    Some(&peer_budget_root)
+                );
             }
             Err(message) => {
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("peer_token_budget_unavailable", message.as_str())),
-                    None,
+                fail_turn!(
+                    "peer_token_budget_unavailable",
+                    message.as_str(),
                     steer_buffer.as_ref(),
-                    Some(&peer_budget_root),
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                    Some(&peer_budget_root)
+                );
             }
             Ok(_) => {}
         }
@@ -299,23 +289,12 @@ pub(super) async fn run_standalone_turn(
             Ok(permissions) => permissions,
             Err(error) => {
                 let message = error.message.clone();
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("permission_denied", message.as_str())),
-                    None,
+                fail_turn!(
+                    "permission_denied",
+                    message.as_str(),
                     steer_buffer.as_ref(),
-                    None,
-                    // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                    None
+                );
             }
         };
     let session_runtime = match state
@@ -331,23 +310,12 @@ pub(super) async fn run_standalone_turn(
     {
         Ok(rt) => rt,
         Err(error) => {
-            try_emit_terminal(
-                &turn_state,
-                TerminalReason::Errored,
-                &ws,
-                &ledger,
-                &session_id,
-                &turn_id,
-                Some(("runtime_unavailable", &error.to_string())),
-                None,
+            fail_turn!(
+                "runtime_unavailable",
+                &error.to_string(),
                 steer_buffer.as_ref(),
-                None,
-                // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-            )
-            .await
-            .unwrap_or_else(report_terminal_delivery_error);
-            contracts.scopes.evict_turn(&session_id, &turn_id);
-            return;
+                None
+            );
         }
     };
     #[cfg(unix)]
@@ -361,22 +329,7 @@ pub(super) async fn run_standalone_turn(
                     .and_then(|data| data.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or("runtime_unavailable");
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some((kind, &error.message)),
-                    None,
-                    steer_buffer.as_ref(),
-                    None,
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                fail_turn!(kind, &error.message, steer_buffer.as_ref(), None);
             }
         }
     } else {
@@ -399,22 +352,12 @@ pub(super) async fn run_standalone_turn(
             &session_id,
         )
     {
-        try_emit_terminal(
-            &turn_state,
-            TerminalReason::Errored,
-            &ws,
-            &ledger,
-            &session_id,
-            &turn_id,
-            Some(("session_binding_closed", &reason)),
-            None,
+        fail_turn!(
+            "session_binding_closed",
+            &reason,
             steer_buffer.as_ref(),
-            None,
-        )
-        .await
-        .unwrap_or_else(report_terminal_delivery_error);
-        contracts.scopes.evict_turn(&session_id, &turn_id);
-        return;
+            None
+        );
     }
     // T-0653: the runtime was just built from the live chat record. A
     // connection that may drive only chats does not run in a session that is
@@ -429,22 +372,7 @@ pub(super) async fn run_standalone_turn(
         None
     };
     if let Some(message) = missing_target {
-        try_emit_terminal(
-            &turn_state,
-            TerminalReason::Errored,
-            &ws,
-            &ledger,
-            &session_id,
-            &turn_id,
-            Some(("runtime_unavailable", message)),
-            None,
-            steer_buffer.as_ref(),
-            None,
-        )
-        .await
-        .unwrap_or_else(report_terminal_delivery_error);
-        contracts.scopes.evict_turn(&session_id, &turn_id);
-        return;
+        fail_turn!("runtime_unavailable", message, steer_buffer.as_ref(), None);
     }
     let turn_end_hooks = session_runtime.profile.hook_executor.clone();
     let turn_end_hook_ctx = octos_agent::HookContext {
@@ -2779,22 +2707,12 @@ pub(super) async fn run_standalone_turn(
                 Err(error) => {
                     // Eligible peers must not escape the bounded pool by
                     // falling back to a private, unbounded target directory.
-                    try_emit_terminal(
-                        &turn_state,
-                        TerminalReason::Errored,
-                        &ws,
-                        &ledger,
-                        &session_id,
-                        &turn_id,
-                        Some(("build_cache_unavailable", &error.message)),
-                        None,
+                    fail_turn!(
+                        "build_cache_unavailable",
+                        &error.message,
                         steer_buffer.as_ref(),
-                        Some(&peers_root),
-                    )
-                    .await
-                    .unwrap_or_else(report_terminal_delivery_error);
-                    contracts.scopes.evict_turn(&session_id, &turn_id);
-                    return;
+                        Some(&peers_root)
+                    );
                 }
             };
             if let Some(slot) = held_slot {
@@ -3007,23 +2925,12 @@ pub(super) async fn run_standalone_turn(
                     %error,
                     "voice_turn: failed to resolve profile ASR language"
                 );
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("profile_config_unavailable", &error.to_string())),
-                    None,
+                fail_turn!(
+                    "profile_config_unavailable",
+                    &error.to_string(),
                     steer_buffer.as_ref(),
-                    peers_root.as_deref(),
-                    // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                    peers_root.as_deref()
+                );
             }
         }
     } else {
@@ -3111,23 +3018,12 @@ pub(super) async fn run_standalone_turn(
                 error_metadata,
             )),
         );
-        try_emit_terminal(
-            &turn_state,
-            TerminalReason::Errored,
-            &ws,
-            &ledger,
-            &session_id,
-            &turn_id,
-            Some(("voice_asr_unavailable", error_message)),
+        fail_turn!(
+            "voice_asr_unavailable",
+            error_message,
             None,
-            None,
-            peers_root.as_deref(),
-            // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-        )
-        .await
-        .unwrap_or_else(report_terminal_delivery_error);
-        contracts.scopes.evict_turn(&session_id, &turn_id);
-        return;
+            peers_root.as_deref()
+        );
     }
     let voice_transcripts = voice_asr.accepted_transcripts;
     let had_audio_input = !voice_transcripts.is_empty();
@@ -3285,22 +3181,12 @@ pub(super) async fn run_standalone_turn(
         Ok(token) => token,
         Err(error) => {
             let message = format!("cannot persist peer turn lifetime: {error}");
-            try_emit_terminal(
-                &turn_state,
-                TerminalReason::Errored,
-                &ws,
-                &ledger,
-                &session_id,
-                &turn_id,
-                Some(("peer_lifetime_unavailable", &message)),
-                None,
+            fail_turn!(
+                "peer_lifetime_unavailable",
+                &message,
                 steer_buffer.as_ref(),
-                Some(&session_runtime.profile.data_dir.join("peers")),
-            )
-            .await
-            .unwrap_or_else(report_terminal_delivery_error);
-            contracts.scopes.evict_turn(&session_id, &turn_id);
-            return;
+                Some(&session_runtime.profile.data_dir.join("peers"))
+            );
         }
     };
     if let Some(flag) = turn_dispatched.as_ref() {
