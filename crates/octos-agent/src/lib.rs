@@ -192,8 +192,8 @@ pub use validators::{
 pub use workspace_git::{
     WorkspaceArtifactStatus, WorkspaceCheckStatus, WorkspaceContractStatus, WorkspaceProjectKind,
     WorkspaceValidationFailure, WorkspaceValidationPhase, initialize_and_commit,
-    inspect_workspace_contract, inspect_workspace_contracts,
-    list_workspace_repos, snapshot_workspace_turn,
+    inspect_workspace_contract, inspect_workspace_contracts, list_workspace_repos,
+    snapshot_workspace_turn,
 };
 pub use workspace_policy::{
     CompactionPolicy, CompactionSummarizerKind, ValidationPolicy, Validator, ValidatorPhaseKind,

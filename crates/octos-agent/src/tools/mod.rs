@@ -85,7 +85,6 @@ impl std::fmt::Display for ToolInputError {
     }
 }
 
-
 impl std::error::Error for ToolInputError {}
 
 /// Registry of [`AgentDefinition`]-style manifests available to tools.
@@ -238,7 +237,6 @@ impl Notifications {
     pub fn new() -> Self {
         Self::default()
     }
-
 }
 
 /// Handle to the ambient app state shared across tools.

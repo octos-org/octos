@@ -38,7 +38,6 @@ impl SafetyTier {
             Self::EmergencyOverride => "emergency_override",
         }
     }
-
 }
 
 impl fmt::Display for SafetyTier {
@@ -62,7 +61,6 @@ impl fmt::Display for InvalidSafetyTier {
         )
     }
 }
-
 
 impl std::error::Error for InvalidSafetyTier {}
 

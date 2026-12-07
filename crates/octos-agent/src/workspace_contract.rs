@@ -637,7 +637,6 @@ pub struct ProjectRootValidatorReport {
 }
 
 impl ProjectRootValidatorReport {
-
     pub(crate) fn first_failure_reason(&self) -> Option<String> {
         self.failures
             .first()

@@ -105,7 +105,6 @@ impl SubAgentSummaryRegistry {
         watcher.abort();
         Some(watcher)
     }
-
 }
 
 /// Source of the activity lines fed into the summary LLM.

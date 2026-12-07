@@ -141,7 +141,6 @@ impl ModelPreference {
             ModelPreference::Cheap => "cheap",
         }
     }
-
 }
 
 impl FromStr for ModelPreference {
@@ -168,7 +167,6 @@ impl fmt::Display for UnknownModelPreference {
         write!(f, "unknown model preference: {:?}", self.0)
     }
 }
-
 
 impl std::error::Error for UnknownModelPreference {}
 
