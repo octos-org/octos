@@ -1,3 +1,7 @@
+[profile.release.package.octos-pptx]
+# The skill loader caps the installed executable including its embedded fonts.
+strip = "symbols"
+
 [workspace]
 resolver = "2"
 members = [

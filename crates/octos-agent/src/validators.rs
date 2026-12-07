@@ -2241,7 +2241,7 @@ fn glob_files(workspace_root: &Path, pattern: &str) -> Result<Vec<PathBuf>, Stri
 }
 
 /// Read the first 32 bytes of a file for magic-byte sniffing.
-fn read_magic_prefix(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_magic_prefix(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(|err| format!("open failed: {err}"))?;
     let mut buf = [0u8; 32];

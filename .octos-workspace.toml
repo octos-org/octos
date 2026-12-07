@@ -24,7 +24,6 @@ on_completion = []
 image_png = "**/*.png"
 podcast_audio = "**/podcast_full_*.*"
 primary_audio = "*.mp3"
-slides_pptx = "**/*.pptx"
 
 [spawn_tasks.deep_search]
 on_verify = []
@@ -146,18 +145,6 @@ kind = "http_probe"
 url_template = "${output.deploy_url}"
 expected_status = 200
 expected_contains = "<!DOCTYPE"
-
-[spawn_tasks.mofa_slides]
-artifact = "slides_pptx"
-on_verify = []
-on_failure = ["notify_user:Slide generation failed"]
-
-[[spawn_tasks.mofa_slides.on_completion]]
-kind = "magic_bytes"
-glob = ""
-format = "pptx"
-source = "spawn_only_files"
-extension = "pptx"
 
 [spawn_tasks.podcast_generate]
 artifact = "podcast_audio"

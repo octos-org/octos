@@ -5017,31 +5017,14 @@ pub(super) fn persist_goal_cleared_durable(
         return;
     };
     let now = now_ms();
-    let goal = AutonomyGoalRecord {
-        profile_id: profile_id.to_owned(),
-        goal_id: format!("cleared_{}", now.max(0)),
-        objective: String::new(),
-        status: "cleared".to_owned(),
-        token_budget: GOAL_DEFAULT_TOKEN_BUDGET,
-        tokens_used: 0,
-        time_used_seconds: 0,
-        ledger_additive_tokens: 0,
-        ledger_additive_time_seconds: 0,
-        created_at_ms: now,
-        updated_at_ms: now,
-        continuations_used: 0,
-        last_continued_at_ms: 0,
-        rate_window_start_ms: now,
-        rate_window_count: 0,
-        wrap_up_emitted: false,
-        consecutive_failed_turns: 0,
-        no_progress_turns: 0,
-        fleet_id: None,
-        controller_workspace_root: None,
-        controller_workspace_has_runtime_hint: None,
-        revision: 0,
-        wrap_up_generation: 0,
-    };
+    let goal = AutonomyGoalRecord::fresh(
+        profile_id,
+        format!("cleared_{}", now.max(0)),
+        "",
+        "cleared",
+        GOAL_DEFAULT_TOKEN_BUDGET,
+        now,
+    );
     let (event_id, event) = build_goal_state_event(session_id, &goal, true);
     let _ = store.append_event(event_id, event);
 }

@@ -146,7 +146,12 @@ fn scan_directory(
 
     for entry in entries {
         let child_path = entry.path();
-        if !child_path.is_dir() {
+        if !child_path.is_dir()
+            || entry
+                .file_name()
+                .to_str()
+                .is_some_and(crate::is_retired_slides_skill)
+        {
             continue;
         }
 
@@ -156,6 +161,7 @@ fn scan_directory(
         }
 
         match load_plugin_entry(&child_path, &manifest_path, origin, env_vars) {
+            Ok(plugin) if crate::is_retired_slides_skill(&plugin.manifest.id) => continue,
             Ok(plugin) => results.push(plugin),
             Err(err) => {
                 let plugin_id = recover_manifest_id(&manifest_path);
