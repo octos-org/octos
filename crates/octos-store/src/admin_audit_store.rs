@@ -67,34 +67,14 @@ impl AdminAuditQuery {
     }
 
     fn matches(&self, entry: &AdminAuditEntry) -> bool {
-        if self
-            .actor
-            .as_deref()
-            .is_some_and(|actor| entry.actor != actor)
-        {
-            return false;
-        }
-        if self
-            .action
-            .as_deref()
-            .is_some_and(|action| entry.action != action)
-        {
-            return false;
-        }
-        if self
-            .target_id
-            .as_deref()
-            .is_some_and(|target| entry.target_id != target)
-        {
-            return false;
-        }
-        if self.from.is_some_and(|from| entry.timestamp < from) {
-            return false;
-        }
-        if self.to.is_some_and(|to| entry.timestamp > to) {
-            return false;
-        }
-        true
+        self.actor.as_deref().is_none_or(|a| entry.actor == a)
+            && self.action.as_deref().is_none_or(|a| entry.action == a)
+            && self
+                .target_id
+                .as_deref()
+                .is_none_or(|t| entry.target_id == t)
+            && self.from.is_none_or(|from| entry.timestamp >= from)
+            && self.to.is_none_or(|to| entry.timestamp <= to)
     }
 }
 

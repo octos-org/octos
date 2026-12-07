@@ -4,6 +4,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use eyre::{Result, WrapErr};
+use serde::de::DeserializeOwned;
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn unique_temp_path(target: &Path) -> std::io::Result<PathBuf> {
@@ -57,6 +60,25 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+pub(crate) fn read_json_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let body = match std::fs::read_to_string(path) {
+        Ok(body) => body,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).wrap_err_with(|| format!("failed to read {}", path.display())),
+    };
+    let value = serde_json::from_str(&body)
+        .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
+    Ok(Some(value))
+}
+
+pub(crate) fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).wrap_err_with(|| format!("failed to delete {}", path.display())),
+    }
 }
 
 #[cfg(test)]
