@@ -181,7 +181,6 @@ pub(super) async fn run_standalone_turn(
     if !announce_turn_started(
         ws.as_ref(),
         &ledger,
-        &contracts,
         &turn_state,
         &session_id,
         &turn_id,
@@ -190,6 +189,7 @@ pub(super) async fn run_standalone_turn(
     )
     .await
     {
+        contracts.scopes.evict_turn(&session_id, &turn_id);
         return;
     }
 

@@ -267,7 +267,6 @@ pub(super) async fn run_native_code_review_turn(
     if !announce_turn_started(
         &ws,
         &ledger,
-        &contracts,
         &turn_state,
         &session_id,
         &turn_id,
@@ -276,6 +275,7 @@ pub(super) async fn run_native_code_review_turn(
     )
     .await
     {
+        contracts.scopes.evict_turn(&session_id, &turn_id);
         return;
     }
 

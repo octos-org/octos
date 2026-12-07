@@ -2124,14 +2124,12 @@ pub(crate) async fn settle_leftover_steers(
 }
 
 /// Send `turn/started`. A connection-bound transport that cannot deliver it
-/// settles the turn as errored and evicts its scope; `false` tells the caller
-/// to stop. An accepted WebSocket turn keeps running even if this delivery
+/// settles the turn as errored; `false` tells the caller to evict the turn's
+/// scope and stop. An accepted WebSocket turn keeps running even if this delivery
 /// races a disconnect: the ledger already contains `turn/started`.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn announce_turn_started(
     ws: &dyn TurnConnection,
     ledger: &UiProtocolLedger,
-    contracts: &UiProtocolContractStores,
     turn_state: &TokioMutex<TurnState>,
     session_id: &SessionKey,
     turn_id: &TurnId,
@@ -2157,7 +2155,6 @@ pub(super) async fn announce_turn_started(
         turn_id,
     )
     .await;
-    contracts.scopes.evict_turn(session_id, turn_id);
     false
 }
 
