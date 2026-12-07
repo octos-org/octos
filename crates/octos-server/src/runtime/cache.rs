@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use eyre::Result;
@@ -134,6 +135,8 @@ pub struct SessionRuntimeCache {
     /// than profile-scoped because a permission change targets one session
     /// but its runtime may be cached under any of several profile ids.
     session_generations: SessionGenerations,
+    /// Monotonic origin for per-entry atomic `last_used_us` timestamps.
+    created_at: Instant,
     max_size: usize,
     idle_ttl: Duration,
     byte_budget: u64,
@@ -160,23 +163,43 @@ pub struct SessionRuntimeCache {
 }
 
 /// Internal cache entry. Pairs the cached [`SessionRuntime`] with
-/// the timestamp of its most recent access for LRU bookkeeping.
+/// an atomic timestamp of its most recent access for lock-free LRU updates.
 struct CacheEntry {
     /// The cached per-session runtime.
     runtime: Arc<SessionRuntime>,
     peer_permissions: Option<EffectivePermissions>,
-    /// Monotonic timestamp of the most recent
-    /// [`SessionRuntimeCache::get_or_init`] hit. Used by the
-    /// eviction logic to identify idle entries.
-    last_used: Instant,
+    /// Microseconds since `SessionRuntimeCache::created_at` of the most recent
+    /// hit or keep-alive. Atomic so warm hits and keep-alives need only a
+    /// shared read lock on the map.
+    last_used_us: AtomicU64,
     /// Coarse cache-admission weight: runtime base + current cached transcript.
     /// Not an RSS measurement.
     estimated_bytes: u64,
 }
 
+impl CacheEntry {
+    fn touch(&self, now_us: u64) {
+        self.last_used_us.store(now_us, Ordering::Relaxed);
+    }
+
+    fn last_used_us(&self) -> u64 {
+        self.last_used_us.load(Ordering::Relaxed)
+    }
+}
+
+fn elapsed_us(origin: Instant) -> u64 {
+    origin.elapsed().as_micros().min(u64::MAX as u128) as u64
+}
+
 #[derive(Default)]
 struct CacheState {
     entries: HashMap<CacheKey, CacheEntry>,
+    /// Active `Arc<ProfileRuntime>` pointer per `profile_id`. Any cached entry
+    /// for a replaced profile holds a strong `Arc<ProfileRuntime>`, so its
+    /// address remains live and distinct until pruned; checking this map lets
+    /// warm hits stay O(1) under a shared read lock instead of scanning all
+    /// entries under a global write lock.
+    active_profiles: HashMap<String, usize>,
     estimated_bytes: u64,
 }
 
@@ -189,8 +212,19 @@ impl CacheState {
         self.entries.get(key)
     }
 
-    fn get_mut(&mut self, key: &CacheKey) -> Option<&mut CacheEntry> {
-        self.entries.get_mut(key)
+    fn profile_is_current(&self, profile: &Arc<ProfileRuntime>) -> bool {
+        self.active_profiles.get(&profile.profile_id).copied()
+            == Some(Arc::as_ptr(profile) as usize)
+    }
+
+    fn prune_stale_profile(&mut self, profile: &Arc<ProfileRuntime>) {
+        let ptr = Arc::as_ptr(profile) as usize;
+        if self.active_profiles.get(&profile.profile_id).copied() != Some(ptr) {
+            self.retain(|(profile_id, _, _), entry| {
+                profile_id != &profile.profile_id || Arc::ptr_eq(&entry.runtime.profile, profile)
+            });
+            self.active_profiles.insert(profile.profile_id.clone(), ptr);
+        }
     }
 
     fn insert(&mut self, key: CacheKey, entry: CacheEntry) -> Option<CacheEntry> {
@@ -241,7 +275,7 @@ impl CacheState {
             let Some(lru_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
+                .min_by_key(|(_, entry)| entry.last_used_us())
                 .map(|(key, _)| key.clone())
             else {
                 break;
@@ -254,10 +288,6 @@ impl CacheState {
         self.entries.iter()
     }
 
-    fn iter_mut(&mut self) -> std::collections::hash_map::IterMut<'_, CacheKey, CacheEntry> {
-        self.entries.iter_mut()
-    }
-
     fn keys(&self) -> std::collections::hash_map::Keys<'_, CacheKey, CacheEntry> {
         self.entries.keys()
     }
@@ -265,6 +295,13 @@ impl CacheState {
     fn values(&self) -> std::collections::hash_map::Values<'_, CacheKey, CacheEntry> {
         self.entries.values()
     }
+}
+
+enum ProbeOutcome {
+    Hit(Arc<SessionRuntime>, u64),
+    StaleProfile,
+    StaleEntry(Arc<SessionRuntime>),
+    Miss,
 }
 
 /// Per-call outcome of probing the inflight map for a key. We use
@@ -345,6 +382,7 @@ impl SessionRuntimeCache {
     /// the sweep disabled — `get_or_init` and `invalidate` still
     /// work; only the periodic idle sweep is skipped.
     pub fn new(max_size: usize, idle_ttl: Duration) -> Self {
+        let created_at = Instant::now();
         let inner = Arc::new(tokio::sync::RwLock::new(CacheState::default()));
         let shutdown = Arc::new(Notify::new());
         let session_generations = SessionGenerations::default();
@@ -357,6 +395,7 @@ impl SessionRuntimeCache {
             let shutdown = Arc::clone(&shutdown);
             handle.spawn(background_sweep_loop(
                 inner,
+                created_at,
                 idle_ttl,
                 shutdown,
                 Arc::clone(&session_generations),
@@ -368,6 +407,7 @@ impl SessionRuntimeCache {
             inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             generations: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_generations,
+            created_at,
             max_size,
             idle_ttl,
             byte_budget: DEFAULT_BYTE_BUDGET_BYTES,
@@ -483,14 +523,16 @@ impl SessionRuntimeCache {
     ) -> Option<Arc<SessionRuntime>> {
         let key_root = self.sessions_root_for_hint(profile, workspace_hint.as_deref());
         let key = (profile.profile_id.clone(), session_key, key_root);
-        let mut guard = self.inner.write().await;
-        let entry = guard.get_mut(&key)?;
-        if !Arc::ptr_eq(&entry.runtime.profile, profile) || !entry.runtime.app_binding_is_current()
-        {
-            return None;
-        }
-        entry.last_used = Instant::now();
-        Some(Arc::clone(&entry.runtime))
+        let runtime = {
+            let guard = self.inner.read().await;
+            let entry = guard.get(&key)?;
+            if !Arc::ptr_eq(&entry.runtime.profile, profile) {
+                return None;
+            }
+            entry.touch(elapsed_us(self.created_at));
+            Arc::clone(&entry.runtime)
+        };
+        runtime.app_binding_is_current().then_some(runtime)
     }
 
     /// The exact root used by both cached lookup and runtime bootstrap.
@@ -567,45 +609,62 @@ impl SessionRuntimeCache {
         let key = (profile.profile_id.clone(), session_key.clone(), key_root);
 
         loop {
-            // Fast path: a matching profile allocation may reuse the cached
-            // session. The profile id alone is insufficient because runtime
-            // replacement intentionally keeps that stable.
-            let cache_hit = {
-                let mut guard = self.inner.write().await;
-                // A replacement ProfileRuntime may also move the profile's
-                // data directory, which changes the sessions-root component
-                // of every cache key. Remove entries owned by the previous
-                // allocation across all roots before probing the new key.
-                guard.retain(|(profile_id, _, _), entry| {
-                    profile_id != &profile.profile_id
-                        || Arc::ptr_eq(&entry.runtime.profile, profile)
-                });
-                let mut hit = None;
-                if let Some(entry) = guard.get_mut(&key) {
-                    if Arc::ptr_eq(&entry.runtime.profile, profile) {
-                        // UPCR-2026-035: a runtime cached before its session
-                        // was bound (or rebound) to an app is stale — it
-                        // carries the profile's memory, its workspace and its
-                        // permissions. Drop it and rebuild.
-                        // UPCR-2026-R1EFC56A3: likewise a chat whose folder
-                        // was removed or replaced since it was cached.
-                        if (entry.peer_permissions == peer_permissions
-                            || self.session_generation(&session_key) != permissions_epoch)
-                            && entry.runtime.app_binding_is_current()
-                            && entry.runtime.chat_binding_is_current()
-                        {
-                            entry.last_used = Instant::now();
-                            hit = Some(Arc::clone(&entry.runtime));
-                        } else {
-                            guard.remove(&key);
-                        }
+            // Fast path: O(1) lookup under a shared read lock with atomic LRU
+            // touch. Only profile replacement or stale-entry eviction escalates
+            // to the write lock.
+            let probe = {
+                let guard = self.inner.read().await;
+                if !guard.profile_is_current(profile) {
+                    ProbeOutcome::StaleProfile
+                } else if let Some(entry) = guard.get(&key) {
+                    if !Arc::ptr_eq(&entry.runtime.profile, profile) {
+                        ProbeOutcome::StaleProfile
+                    } else if entry.peer_permissions == peer_permissions
+                        || self.session_generation(&session_key) != permissions_epoch
+                    {
+                        entry.touch(elapsed_us(self.created_at));
+                        ProbeOutcome::Hit(Arc::clone(&entry.runtime), entry.estimated_bytes)
+                    } else {
+                        ProbeOutcome::StaleEntry(Arc::clone(&entry.runtime))
+                    }
+                } else {
+                    ProbeOutcome::Miss
+                }
+            };
+            match probe {
+                ProbeOutcome::Hit(runtime, cached_bytes) => {
+                    // Check app/chat bindings outside the cache lock so
+                    // filesystem checks never stall concurrent readers.
+                    if runtime.app_binding_is_current() && runtime.chat_binding_is_current() {
+                        self.refresh_entry_weight(&key, &runtime, cached_bytes)
+                            .await;
+                        return Ok(runtime);
+                    }
+                    let mut guard = self.inner.write().await;
+                    if guard
+                        .get(&key)
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.runtime, &runtime))
+                    {
+                        guard.remove(&key);
                     }
                 }
-                hit
-            };
-            if let Some(runtime) = cache_hit {
-                self.refresh_entry_weight(&key, &runtime).await;
-                return Ok(runtime);
+                ProbeOutcome::StaleProfile => {
+                    let mut guard = self.inner.write().await;
+                    guard.prune_stale_profile(profile);
+                    if guard.get(&key).is_some() {
+                        continue;
+                    }
+                }
+                ProbeOutcome::StaleEntry(runtime) => {
+                    let mut guard = self.inner.write().await;
+                    if guard
+                        .get(&key)
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.runtime, &runtime))
+                    {
+                        guard.remove(&key);
+                    }
+                }
+                ProbeOutcome::Miss => {}
             }
 
             // Miss: claim or join the single-flight inflight slot.
@@ -732,12 +791,20 @@ impl SessionRuntimeCache {
     /// waiting for the SessionManager lock (delete takes those in the opposite
     /// order). If invalidation/replacement wins meanwhile, there is nothing to
     /// update and the already-returned Arc remains valid outside the cache.
-    async fn refresh_entry_weight(&self, key: &CacheKey, runtime: &Arc<SessionRuntime>) {
+    async fn refresh_entry_weight(
+        &self,
+        key: &CacheKey,
+        runtime: &Arc<SessionRuntime>,
+        cached_bytes: u64,
+    ) {
         let transcript_bytes = {
             let sessions = runtime.sessions.lock().await;
             sessions.estimated_cached_transcript_bytes(&runtime.session_key)
         };
         let estimated_bytes = SESSION_RUNTIME_BASE_BYTES.saturating_add(transcript_bytes);
+        if estimated_bytes == cached_bytes {
+            return;
+        }
         let mut guard = self.inner.write().await;
         if guard
             .get(key)
@@ -787,29 +854,28 @@ impl SessionRuntimeCache {
         // The profile allocation may have changed while this key was being
         // bootstrapped. Its sessions root is part of the key, so evict stale
         // allocations across every root rather than only the exact key below.
-        guard.retain(|(profile_id, _, _), entry| {
-            profile_id != &runtime.profile.profile_id
-                || Arc::ptr_eq(&entry.runtime.profile, &runtime.profile)
-        });
+        guard.prune_stale_profile(&runtime.profile);
 
         // If a runtime is already present (e.g. another task
         // bootstrapped in a prior single-flight era and inserted
         // before our claim), bump its timestamp and return its
         // `Arc` — the caller will hand THAT Arc back, not the
         // redundant one we built.
-        let existing = guard.get_mut(&key).and_then(|entry| {
+        let now_us = elapsed_us(self.created_at);
+        let existing = guard.get(&key).and_then(|entry| {
             if Arc::ptr_eq(&entry.runtime.profile, &runtime.profile)
                 && entry.peer_permissions == peer_permissions
             {
-                entry.last_used = Instant::now();
-                Some(Arc::clone(&entry.runtime))
+                entry.touch(now_us);
+                Some((Arc::clone(&entry.runtime), entry.estimated_bytes))
             } else {
                 None
             }
         });
-        if let Some(canonical) = existing {
+        if let Some((canonical, cached_bytes)) = existing {
             drop(guard);
-            self.refresh_entry_weight(&key, &canonical).await;
+            self.refresh_entry_weight(&key, &canonical, cached_bytes)
+                .await;
             return canonical;
         }
 
@@ -819,7 +885,7 @@ impl SessionRuntimeCache {
         if guard.len() >= self.max_size {
             if let Some(lru_key) = guard
                 .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
+                .min_by_key(|(_, entry)| entry.last_used_us())
                 .map(|(k, _)| k.clone())
             {
                 guard.remove(&lru_key);
@@ -832,7 +898,7 @@ impl SessionRuntimeCache {
             CacheEntry {
                 runtime,
                 peer_permissions,
-                last_used: Instant::now(),
+                last_used_us: AtomicU64::new(now_us),
                 estimated_bytes: SESSION_RUNTIME_BASE_BYTES,
             },
         );
@@ -885,6 +951,7 @@ impl SessionRuntimeCache {
         }
         let mut guard = self.inner.write().await;
         guard.retain(|(key_profile, _, _), _| key_profile != profile_id);
+        guard.active_profiles.remove(profile_id);
     }
 
     fn profile_generation(&self, profile_id: &str) -> u64 {
@@ -989,10 +1056,11 @@ impl SessionRuntimeCache {
     /// Returns how many cached entries were refreshed (0 when the Session is
     /// not cached, which needs no keep-alive).
     pub async fn keep_session_alive(&self, session: &SessionKey) -> usize {
-        let mut guard = self.inner.write().await;
+        let now_us = elapsed_us(self.created_at);
+        let guard = self.inner.read().await;
         let mut refreshed = 0usize;
-        for (_, entry) in guard.iter_mut().filter(|((_, key, _), _)| key == session) {
-            entry.last_used = Instant::now();
+        for (_, entry) in guard.iter().filter(|((_, key, _), _)| key == session) {
+            entry.touch(now_us);
             refreshed += 1;
         }
         refreshed
@@ -1024,17 +1092,27 @@ impl Drop for SessionRuntimeCache {
 
 async fn background_sweep_loop(
     inner: CacheStorage,
+    created_at: Instant,
     idle_ttl: Duration,
     shutdown: Arc<Notify>,
     session_generations: SessionGenerations,
 ) {
+    let ttl_us = idle_ttl.as_micros().min(u64::MAX as u128) as u64;
     loop {
         tokio::select! {
             _ = shutdown.notified() => break,
             _ = tokio::time::sleep(BACKGROUND_SWEEP_INTERVAL) => {
-                let now = Instant::now();
+                let now_us = elapsed_us(created_at);
                 let mut guard = inner.write().await;
-                guard.retain(|_, entry| now.duration_since(entry.last_used) < idle_ttl);
+                guard.retain(|_, entry| now_us.saturating_sub(entry.last_used_us()) < ttl_us);
+                let remaining_profiles: std::collections::HashSet<String> = guard
+                    .entries
+                    .keys()
+                    .map(|(pid, _, _)| pid.clone())
+                    .collect();
+                guard
+                    .active_profiles
+                    .retain(|pid, _| remaining_profiles.contains(pid));
                 drop(guard);
                 // A subscription alone creates a zero-generation entry. Once
                 // its last job leaves, absence has the same generation.
