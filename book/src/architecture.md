@@ -28,7 +28,7 @@ The workspace member list lives in the [root Cargo manifest](https://github.com/
 
 {{#include ../../docs/ARCHITECTURE.md:arch-octos-core-a}}
 
-This tagged enum is the **sub-agent** coordination channel. **Peers** coordinate differently — through sovereign sessions and a file blackboard rather than in-band messages; see [Sub-Agents & Peers](#sub-agents--peers).
+For multi-agent coordination — sub-agents spawned within a turn and sovereign **Peers** communicating through a file blackboard rather than in-band messages — see [Sub-Agents & Peers](#sub-agents--peers).
 
 {{#include ../../docs/ARCHITECTURE.md:arch-octos-core-b}}
 
@@ -530,7 +530,8 @@ The unused `octos-pipeline` crate was removed in #3044; see git history.
 ```
 crates/
 ├── octos-core/src/
-│   ├── lib.rs, task.rs, types.rs, error.rs, gateway.rs, message.rs, utils.rs
+│   └── lib.rs, task.rs, types.rs, gateway.rs, utils.rs, abort.rs, bounded_read.rs,
+│       media.rs, resource_rules.rs, resume.rs, secret_redaction.rs, spend.rs, task_inputs.rs
 ├── octos-llm/src/
 │   ├── lib.rs, provider.rs, config.rs, types.rs, retry.rs, failover.rs, sse.rs
 │   ├── embedding.rs, pricing.rs, context.rs, transcription.rs, vision.rs
