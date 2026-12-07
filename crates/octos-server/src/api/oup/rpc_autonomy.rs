@@ -1396,6 +1396,7 @@ pub(super) fn handle_client_hello_rpc(
     features.spend_access = spend_rpc::settings_owner(ws, state, connection_headers, None).is_ok();
     features.snapshot_sharing = ws.snapshot_owner.is_some();
     features.browser_view &= ws.browser_authenticated;
+    features.browser_handoff &= ws.browser_authenticated && features.browser_view;
     ws.update_live_features(*features);
     let transport = if features.stdio_transport {
         "stdio"

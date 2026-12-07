@@ -1280,6 +1280,7 @@ pub(crate) struct ConnectionUiFeatures {
     /// UPCR-2026-060: durable Workspace and opaque SessionRef catalog flows.
     pub(super) workspace_session_refs_v1: bool,
     pub(super) browser_view: bool,
+    pub(super) browser_handoff: bool,
     /// UPCR-2026-R9631FCFB: bounded authenticated catalog bootstrap.
     pub(super) catalog_bootstrap_v1: bool,
     /// UPCR-2026-062: profile-scoped MCP connector management.
@@ -1464,6 +1465,7 @@ impl ConnectionUiFeatures {
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
             ),
             browser_view: has_ui_feature(headers, query, browser_view::FEATURE),
+            browser_handoff: has_ui_feature(headers, query, browser_view::HANDOFF_FEATURE),
             workspace_session_refs_v1: has_ui_feature(
                 headers,
                 query,
@@ -1553,6 +1555,7 @@ impl ConnectionUiFeatures {
             // The negotiated session/list result shape is opt-in; legacy stdio
             // clients without a feature list must keep the legacy listing.
             browser_view: false,
+            browser_handoff: false,
             workspace_session_refs_v1: false,
             catalog_bootstrap_v1: false,
             chat_connector_consent: false,
@@ -1641,6 +1644,7 @@ impl ConnectionUiFeatures {
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_SESSION_EXECUTION_ENVIRONMENT_V1,
             ),
             browser_view: !stdio_transport && has(browser_view::FEATURE),
+            browser_handoff: !stdio_transport && has(browser_view::HANDOFF_FEATURE),
             workspace_session_refs_v1: has(
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_WORKSPACE_SESSION_REFS_V1,
             ),
@@ -1910,6 +1914,9 @@ impl ConnectionUiFeatures {
         }
         if self.browser_view && self.workspace_session_refs_v1 && !self.stdio_transport {
             browser_view::advertise(&mut capabilities);
+            if self.browser_handoff {
+                browser_view::advertise_handoff(&mut capabilities);
+            }
         }
         if cfg!(unix) && self.delivered_text_edit && !self.stdio_transport {
             push_capability_feature(&mut capabilities.supported_features, EDIT_FEATURE);
