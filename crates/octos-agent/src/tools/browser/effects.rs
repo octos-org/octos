@@ -305,7 +305,9 @@ pub async fn inspect_download_target(
     if !matches!(parsed.scheme(), "http" | "https") {
         bail!("only http:// and https:// downloads are allowed");
     }
-    if let Some(msg) = check_ssrf(&download_url).await {
+    if !config.allows_explicit_loopback(&download_url)
+        && let Some(msg) = check_ssrf(&download_url).await
+    {
         bail!("{msg}");
     }
     let destination_origin = display_origin(&download_url)

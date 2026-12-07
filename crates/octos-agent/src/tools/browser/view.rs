@@ -153,6 +153,22 @@ impl BrowserViewConfig {
         display_origin(url).is_some_and(|origin| self.allowed_origins.contains(&origin))
     }
 
+    pub(super) fn allows_explicit_loopback(&self, url: &str) -> bool {
+        self.allows(url)
+            && Url::parse(url).ok().is_some_and(|u| {
+                matches!(
+                    u.host(),
+                    Some(url::Host::Ipv4(ip)) if ip.is_loopback()
+                ) || matches!(
+                    u.host(),
+                    Some(url::Host::Ipv6(ip)) if ip.is_loopback()
+                ) || matches!(
+                    u.host(),
+                    Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost")
+                )
+            })
+    }
+
     pub fn isolated_profile_root(&self) -> Option<PathBuf> {
         let dir = self.profile_storage_dir.as_ref()?;
         if !self.handoff_enabled || !dir.is_absolute() {

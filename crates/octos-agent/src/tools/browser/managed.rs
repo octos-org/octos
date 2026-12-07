@@ -1,19 +1,27 @@
 //! Browsers owned by admitted session stores. Only a tool action may launch one.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use chromiumoxide::Page;
+use chromiumoxide::cdp::browser_protocol::browser::{
+    EventDownloadProgress, EventDownloadWillBegin,
+};
 use chromiumoxide::cdp::browser_protocol::page::{
     EventFrameNavigated, EventNavigatedWithinDocument,
 };
+use chromiumoxide::listeners::EventStream;
 use eyre::{Result, bail};
 use futures::StreamExt;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
 
 use super::BrowserSession;
+use super::downloads::{
+    cancel_cdp_download, set_download_behavior_allow, set_download_behavior_deny,
+};
+use super::effects::{BrowserEffectOutcome, BrowserEffectSnapshot};
 use super::handoff::{
     BrowserInputEvent, ControlMode, ControlSnapshot, HandoffError, dispatch_cdp_input,
     origins_match,
@@ -128,6 +136,8 @@ impl SessionBrowsers {
             state: watch::Sender::new(initial),
             action: Mutex::new(()),
             rejected_navigation: AtomicU64::new(0),
+            dispatched_actions: StdMutex::new(HashSet::new()),
+            download_active: AtomicBool::new(false),
         });
         map.insert(binding, Arc::downgrade(&browser));
         browser
@@ -144,6 +154,7 @@ pub struct BrowserUpdate {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub frame: Option<Arc<BrowserFrame>>,
     pub control: ControlSnapshot,
+    pub effect: BrowserEffectSnapshot,
 }
 
 impl BrowserUpdate {
@@ -155,11 +166,17 @@ impl BrowserUpdate {
         }
     }
 
-    fn idle_preserving_remember(reason: Option<&'static str>, prev: &ControlSnapshot) -> Self {
+    fn idle_preserving_remember(reason: Option<&'static str>, prev: &BrowserUpdate) -> Self {
         let mut next = Self::idle(reason);
         if !matches!(reason, Some("forgotten" | "session_deleted")) {
-            next.control.remember_login = prev.remember_login;
-            next.control.remember_login_expires_at = prev.remember_login_expires_at;
+            next.control.remember_login = prev.control.remember_login;
+            next.control.remember_login_expires_at = prev.control.remember_login_expires_at;
+            if prev.effect.outcome == BrowserEffectOutcome::Unknown {
+                next.effect.outcome = BrowserEffectOutcome::Unknown;
+                next.effect.outcome_detail = prev.effect.outcome_detail.clone();
+                next.effect.unknown_outcome_origin = prev.effect.unknown_outcome_origin.clone();
+                next.effect.unknown_outcome_summary = prev.effect.unknown_outcome_summary.clone();
+            }
         }
         next
     }
@@ -220,11 +237,110 @@ pub struct SessionBrowser {
     state: watch::Sender<BrowserUpdate>,
     pub(super) action: Mutex<()>,
     pub(super) rejected_navigation: AtomicU64,
+    dispatched_actions: StdMutex<HashSet<String>>,
+    pub download_active: AtomicBool,
 }
 
 impl SessionBrowser {
     pub fn state(&self) -> BrowserUpdate {
         self.state.borrow().clone()
+    }
+
+    pub fn subscribe_state(&self) -> watch::Receiver<BrowserUpdate> {
+        self.state.subscribe()
+    }
+
+    pub fn update_effect(&self, f: impl FnOnce(&mut BrowserEffectSnapshot)) {
+        self.state.send_modify(|s| {
+            f(&mut s.effect);
+            s.updated_at = chrono::Utc::now();
+        });
+    }
+
+    pub fn try_mark_dispatched(&self, action_id: &str) -> bool {
+        let mut set = self
+            .dispatched_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if set.len() > 256 {
+            set.clear();
+        }
+        set.insert(action_id.to_owned())
+    }
+
+    pub fn has_unknown_outcome(&self) -> bool {
+        self.state.borrow().effect.outcome == BrowserEffectOutcome::Unknown
+    }
+
+    pub fn set_unknown_outcome(&self, origin: String, summary: String, detail: String) {
+        self.update_effect(|e| {
+            e.pending_action_id = None;
+            e.pending_kind = None;
+            e.downloading = false;
+            e.outcome = BrowserEffectOutcome::Unknown;
+            e.outcome_detail = Some(detail);
+            e.unknown_outcome_origin = Some(origin);
+            e.unknown_outcome_summary = Some(summary);
+        });
+    }
+
+    pub async fn check_effect_state(&self) -> Result<(bool, BrowserUpdate), HandoffError> {
+        if !self.config.effects_enabled {
+            return Err(HandoffError::Disabled);
+        }
+        {
+            let live = self.live.lock().await;
+            if let Some(running) = live.as_ref() {
+                let _ = self.live_verified_origin(running).await;
+            }
+        }
+        let mut cleared = false;
+        self.state.send_modify(|s| {
+            if s.effect.outcome == BrowserEffectOutcome::Unknown {
+                cleared = true;
+                s.effect.outcome = BrowserEffectOutcome::Idle;
+                s.effect.outcome_detail = Some("Page state checked by owner".to_owned());
+                s.effect.unknown_outcome_origin = None;
+                s.effect.unknown_outcome_summary = None;
+                s.updated_at = chrono::Utc::now();
+            }
+        });
+        Ok((cleared, self.state.borrow().clone()))
+    }
+
+    pub async fn begin_cdp_download(
+        &self,
+        staging_dir: &Path,
+    ) -> Result<(
+        EventStream<EventDownloadWillBegin>,
+        EventStream<EventDownloadProgress>,
+    )> {
+        let live = self.live.lock().await;
+        let running = live
+            .as_ref()
+            .ok_or_else(|| eyre::eyre!("Session browser is not running"))?;
+        let will_begin = running
+            .chrome
+            .browser
+            .event_listener::<EventDownloadWillBegin>()
+            .await?;
+        let progress = running
+            .chrome
+            .browser
+            .event_listener::<EventDownloadProgress>()
+            .await?;
+        set_download_behavior_allow(&running.chrome.browser, staging_dir).await?;
+        Ok((will_begin, progress))
+    }
+
+    pub async fn finish_cdp_download(&self, cancel_guid: Option<&str>) {
+        let live = self.live.lock().await;
+        if let Some(running) = live.as_ref() {
+            if let Some(guid) = cancel_guid {
+                cancel_cdp_download(&running.chrome.browser, guid).await;
+            }
+            let _ = set_download_behavior_deny(&running.chrome.browser).await;
+        }
     }
 
     pub fn forgotten_epoch(&self) -> u64 {
@@ -364,7 +480,7 @@ impl SessionBrowser {
             } else {
                 "executable_missing"
             };
-            let prev = self.state.borrow().control.clone();
+            let prev = self.state.borrow().clone();
             self.state
                 .send_replace(BrowserUpdate::idle_preserving_remember(Some(reason), &prev));
             eyre::eyre!("Could not start the session browser ({reason})")
@@ -407,8 +523,8 @@ impl SessionBrowser {
             pid: sysinfo::Pid::from_u32(pid),
             directory: dir,
         });
-        let prev_ctrl = self.state.borrow().control.clone();
-        let mut initial = BrowserUpdate::idle_preserving_remember(None, &prev_ctrl);
+        let prev_state = self.state.borrow().clone();
+        let mut initial = BrowserUpdate::idle_preserving_remember(None, &prev_state);
         initial.browser_generation = Some(generation);
         initial.page_generation = Some(self.generations.fetch_add(1, Ordering::Relaxed));
         initial.viewport = Some(self.viewport());
@@ -447,7 +563,7 @@ impl SessionBrowser {
             {
                 checkpoint_cookies(&running.chrome.page, &paths.cookies_file).await;
             }
-            let prev = self.state.borrow().control.clone();
+            let prev = self.state.borrow().clone();
             self.state
                 .send_replace(BrowserUpdate::idle_preserving_remember(reason, &prev));
             running.chrome.shutdown().await;
@@ -951,7 +1067,7 @@ async fn monitor_process(browser: Weak<SessionBrowser>, generation: u64) {
             if let Some((_, paths)) = owner.active_profile_for_bound_owner() {
                 checkpoint_cookies(&running.chrome.page, &paths.cookies_file).await;
             }
-            let prev = owner.state.borrow().control.clone();
+            let prev = owner.state.borrow().clone();
             owner
                 .state
                 .send_replace(BrowserUpdate::idle_preserving_remember(reason, &prev));

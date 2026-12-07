@@ -778,6 +778,11 @@ impl Agent {
             TOOL_APPROVAL_CTX.try_with(std::sync::Arc::clone).ok();
         let captured_user_question_ctx: Option<std::sync::Arc<dyn UserQuestionRequester>> =
             USER_QUESTION_CTX.try_with(std::sync::Arc::clone).ok();
+        let captured_browser_effect_ctx: Option<
+            std::sync::Arc<dyn crate::tools::BrowserEffectBridge>,
+        > = crate::tools::BROWSER_EFFECT_CTX
+            .try_with(std::sync::Arc::clone)
+            .ok();
         // #1958: tokio task-locals are not inherited across `tokio::spawn`, so
         // a tool that makes its OWN `provider.chat()` sub-call (notably
         // `goal_update`'s completion verifier via `run_goal_completion_verifier`)
@@ -2141,22 +2146,31 @@ impl Agent {
                 octos_llm::with_llm_call_policy(captured_call_policy, exec_future),
             );
             let exec_future = async move {
-                match (&captured_approval_ctx, &captured_user_question_ctx) {
-                    (Some(approval), Some(question)) => {
-                        TOOL_APPROVAL_CTX
-                            .scope(
-                                approval.clone(),
-                                USER_QUESTION_CTX.scope(question.clone(), exec_future),
-                            )
-                            .await
+                let run_with_approval = async move {
+                    match (&captured_approval_ctx, &captured_user_question_ctx) {
+                        (Some(approval), Some(question)) => {
+                            TOOL_APPROVAL_CTX
+                                .scope(
+                                    approval.clone(),
+                                    USER_QUESTION_CTX.scope(question.clone(), exec_future),
+                                )
+                                .await
+                        }
+                        (Some(approval), None) => {
+                            TOOL_APPROVAL_CTX.scope(approval.clone(), exec_future).await
+                        }
+                        (None, Some(question)) => {
+                            USER_QUESTION_CTX.scope(question.clone(), exec_future).await
+                        }
+                        (None, None) => exec_future.await,
                     }
-                    (Some(approval), None) => {
-                        TOOL_APPROVAL_CTX.scope(approval.clone(), exec_future).await
-                    }
-                    (None, Some(question)) => {
-                        USER_QUESTION_CTX.scope(question.clone(), exec_future).await
-                    }
-                    (None, None) => exec_future.await,
+                };
+                if let Some(effect_bridge) = captured_browser_effect_ctx {
+                    crate::tools::BROWSER_EFFECT_CTX
+                        .scope(effect_bridge, run_with_approval)
+                        .await
+                } else {
+                    run_with_approval.await
                 }
             };
             // T-0241: race the tool against the turn cancel token. Tools
