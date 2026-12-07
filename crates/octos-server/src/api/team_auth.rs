@@ -310,24 +310,47 @@ impl TeamRuntime {
     }
 }
 
-/// Authoritative login-user deletion boundary: revokes auth sessions,
-/// revokes team memberships/grants/open invitations/tokens (fail-closed),
-/// and deletes the user record from `UserStore`.
-pub async fn delete_user_and_revoke(
-    state: &AppState,
-    user_id: &str,
-) -> Result<(usize, bool), axum::http::StatusCode> {
-    let sessions_revoked = if let Some(ref auth) = state.auth_manager {
-        auth.revoke_sessions_for_user(user_id).await
-    } else {
-        0
-    };
+/// Revoke team memberships, grants, and open invitations for `user_id`.
+/// When team workspaces are currently disabled (`state.team_workspaces` is
+/// `None`), opens any ALREADY-EXISTING `{data_dir}/team-workspaces/team.sqlite`
+/// without creating files or mounting RPCs and revokes inside its `IMMEDIATE`
+/// transaction (fail-closed on any I/O or DB error).
+pub fn revoke_team_for_user(state: &AppState, user_id: &str) -> Result<(), axum::http::StatusCode> {
     if let Some(ref team) = state.team_workspaces {
         team.revoke_deleted_user(user_id).map_err(|error| {
             tracing::error!(user_id = %user_id, %error, "failed to revoke team access for deleted user");
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    } else if let Some(data_dir) = state.admin_token_store.path().parent() {
+        let team_dir = data_dir.join("team-workspaces");
+        let store = TeamStore::open_existing(&team_dir, "default").map_err(|error| {
+            tracing::error!(user_id = %user_id, %error, "failed to open existing team store for user deletion");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        if let Some(store) = store {
+            store.revoke_user_account(user_id).map_err(|error| {
+                tracing::error!(user_id = %user_id, %error, "failed to revoke persisted team access for deleted user");
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        }
     }
+    Ok(())
+}
+
+/// Authoritative login-user deletion boundary: revokes team memberships,
+/// grants, open invitations, and tokens (fail-closed, including against any
+/// existing persisted team DB while team workspaces are disabled), revokes
+/// auth sessions, and deletes the user record from `UserStore`.
+pub async fn delete_user_and_revoke(
+    state: &AppState,
+    user_id: &str,
+) -> Result<(usize, bool), axum::http::StatusCode> {
+    revoke_team_for_user(state, user_id)?;
+    let sessions_revoked = if let Some(ref auth) = state.auth_manager {
+        auth.revoke_sessions_for_user(user_id).await
+    } else {
+        0
+    };
     let deleted = if let Some(ref us) = state.user_store {
         us.delete(user_id).map_err(|error| {
             tracing::error!(user_id = %user_id, %error, "failed to delete user from UserStore");

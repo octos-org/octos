@@ -74,6 +74,15 @@ pub async fn purge_by_profile_id(
     let subs = profile_store
         .list_sub_accounts(profile_id)
         .unwrap_or_default();
+
+    // Fail closed before removing any profile dirs/JSONs if team revocation
+    // against an active or existing persisted team DB fails.
+    for sub in &subs {
+        super::team_auth::revoke_team_for_user(state, &sub.id)
+            .map_err(|_| eyre::eyre!("failed to revoke team access for sub-account {}", sub.id))?;
+    }
+    super::team_auth::revoke_team_for_user(state, profile_id)
+        .map_err(|_| eyre::eyre!("failed to revoke team access for user {profile_id}"))?;
     for sub in &subs {
         if let Some(pm) = state.process_manager.as_ref() {
             let _ = pm.stop(&sub.id).await;
