@@ -3063,6 +3063,11 @@ impl ContextManager {
             || original_bytes > self.tool_output_policy.inline_raw_threshold_bytes)
             .then(|| format!("tool-output/{raw_sha256}.txt"));
         let ui_preview_content = tool_output_preview(&model_visible_content);
+        let ui_preview_content = if matches!(tool_name.as_str(), "view_image" | "view_video") {
+            crate::api::handlers::strip_model_internal_media_fields(&ui_preview_content)
+        } else {
+            ui_preview_content
+        };
         let ui_preview = Some(ToolOutputPreviewLink {
             preview_ref: format!("appui/tool-output-preview/{tool_call_id}"),
             bytes: ui_preview_content.len(),
