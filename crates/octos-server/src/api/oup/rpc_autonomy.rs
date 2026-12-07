@@ -1294,7 +1294,7 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
             // reach the client AND get recorded in `appui-transcript.jsonl`.
             // NO-OP in normal production (env-gated evidence write + the
             // notifications are still correct production wire frames).
-            for notification in record_autonomy_rpc_evidence(request.method.as_str(), &result) {
+            for notification in autonomy_rpc_notifications(request.method.as_str(), &result) {
                 let _ = send_notification_durable(ws, ledger, notification);
             }
             let _ = send_rpc_result(ws, id, result);
@@ -1396,6 +1396,7 @@ pub(super) fn handle_client_hello_rpc(
     features.spend_access = spend_rpc::settings_owner(ws, state, connection_headers, None).is_ok();
     features.snapshot_sharing = ws.snapshot_owner.is_some();
     features.browser_view &= ws.browser_authenticated;
+    features.browser_handoff &= ws.browser_authenticated && features.browser_view;
     ws.update_live_features(*features);
     let transport = if features.stdio_transport {
         "stdio"

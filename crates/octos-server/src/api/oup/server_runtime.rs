@@ -20,8 +20,6 @@ pub(crate) type SkillScanInflightMap =
 /// separate `AppState` instances).
 pub struct ServerRuntime {
     pub(crate) active_turns: SharedActiveTurns,
-    pub(crate) turn_persist_cursors: TurnPersistCursors,
-    pub(crate) turn_persist_cursor_prune_throttle: Arc<StdMutex<Option<std::time::Instant>>>,
     pub(crate) session_workspaces: Arc<SessionWorkspaceStore>,
     pub(crate) session_open_profiles: Arc<SessionOpenProfileStore>,
     pub(crate) session_context_statuses: Arc<SessionContextStatusStore>,
@@ -58,8 +56,6 @@ impl ServerRuntime {
     pub fn new() -> Self {
         Self {
             active_turns: Arc::new(TokioMutex::new(HashMap::new())),
-            turn_persist_cursors: Arc::new(TokioMutex::new(HashMap::new())),
-            turn_persist_cursor_prune_throttle: Arc::new(StdMutex::new(None)),
             session_workspaces: Arc::new(SessionWorkspaceStore::default()),
             session_open_profiles: Arc::new(SessionOpenProfileStore::default()),
             session_context_statuses: Arc::new(SessionContextStatusStore::default()),

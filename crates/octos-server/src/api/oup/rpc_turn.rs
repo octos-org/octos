@@ -24,13 +24,7 @@ pub(super) async fn handle_review_start(
         return;
     }
 
-    let params: RawReviewStartParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let params: RawReviewStartParams = or_reply!(ws, id, parse_raw_params(request));
     // UPCR-2026-031: a client-chosen review turn id is being admitted from
     // here until the registry insert below.
     let _admission = params
@@ -303,13 +297,7 @@ pub(super) async fn handle_voice_admit(
     id: String,
     request: &RpcRequest<Value>,
 ) {
-    let params: RawVoiceAdmitParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let params: RawVoiceAdmitParams = or_reply!(ws, id, parse_raw_params(request));
     if params.request_id.trim().is_empty() {
         let _ = send_rpc_error(
             ws,
@@ -492,13 +480,7 @@ pub(super) async fn handle_voice_commit_admission(
     id: String,
     request: &RpcRequest<Value>,
 ) {
-    let mut params: RawVoiceCommitAdmissionParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let mut params: RawVoiceCommitAdmissionParams = or_reply!(ws, id, parse_raw_params(request));
     let session_id =
         voice_session_with_topic(&params.turn.session_id, params.turn.topic.as_deref());
     if let Err(error) = validate_session_scope(
@@ -813,13 +795,7 @@ pub(super) async fn handle_turn_steer(
     id: String,
     request: &RpcRequest<Value>,
 ) {
-    let params: RawTurnSteerParams = match parse_raw_params(request) {
-        Ok(params) => params,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let params: RawTurnSteerParams = or_reply!(ws, id, parse_raw_params(request));
     if params.require_active && params.expected_turn_id.is_none() {
         let _ = send_rpc_error(
             ws,
@@ -1204,15 +1180,13 @@ pub(super) async fn maybe_spawn_appui_master_continuation_runner(
 
     // M15-F5 (#44), Codex P2: a scheduled loop fire (self-paced / fixed /
     // maintenance) or goal continuation reaches the runtime here, NOT through
-    // the manual `loop/fire_now` RPC. Emit the `loop/fired` /
-    // goal-continuation evidence + server→client notification so the soak
-    // verifier sees the scheduled fire on the wire and in the ledger.
-    for notification in scheduled_continuation_notifications(
+    // the manual `loop/fire_now` RPC. Emit the `loop/fired` notification so
+    // the scheduled fire is on the wire and in the ledger.
+    if let Some(notification) = scheduled_loop_fired_notification(
         &session_id,
         &profile_id,
         &continuation.reason,
         continuation.loop_id.as_ref().map(|id| id.as_str()),
-        continuation.goal_id.as_ref().map(|id| id.as_str()),
     ) {
         let _ = send_notification_durable(ws, ledger, notification);
     }
@@ -3002,13 +2976,11 @@ pub(super) async fn handle_user_question_respond(
         return;
     }
 
-    let outcome = match contracts.user_questions.respond_with_context(&params) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let outcome = or_reply!(
+        ws,
+        id,
+        contracts.user_questions.respond_with_context(&params)
+    );
 
     let result = match serde_json::to_value(&outcome.result) {
         Ok(value) => value,
@@ -3046,20 +3018,7 @@ pub(super) async fn handle_approval_scopes_list(
     let result = octos_ui_protocol::ui_protocol::ApprovalScopesListResult {
         scopes: scopes.list_for_session(&params.session_id),
     };
-    match serde_json::to_value(result) {
-        Ok(result) => {
-            let _ = send_rpc_result(ws, id, result);
-        }
-        Err(error) => {
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                RpcError::internal_error(format!(
-                    "failed to serialize approval/scopes/list result: {error}"
-                )),
-            );
-        }
-    }
+    send_serialized_rpc_result(ws, id, "approval/scopes/list", result);
 }
 
 /// `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0): remove one remembered
@@ -3099,20 +3058,7 @@ pub(super) async fn handle_approval_scopes_revoke(
     let result = octos_ui_protocol::ui_protocol::ApprovalScopesRevokeResult {
         revoked: scopes.revoke(&params.session_id, kind, &match_key),
     };
-    match serde_json::to_value(result) {
-        Ok(result) => {
-            let _ = send_rpc_result(ws, id, result);
-        }
-        Err(error) => {
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                RpcError::internal_error(format!(
-                    "failed to serialize approval/scopes/revoke result: {error}"
-                )),
-            );
-        }
-    }
+    send_serialized_rpc_result(ws, id, "approval/scopes/revoke", result);
 }
 
 pub(super) async fn handle_diff_preview_get(
@@ -3133,20 +3079,7 @@ pub(super) async fn handle_diff_preview_get(
     }
 
     match diff_previews.get(params) {
-        Ok(result) => match serde_json::to_value(result) {
-            Ok(result) => {
-                let _ = send_rpc_result(ws, id, result);
-            }
-            Err(error) => {
-                let _ = send_rpc_error(
-                    ws,
-                    Some(id),
-                    RpcError::internal_error(format!(
-                        "failed to serialize diff/preview/get result: {error}"
-                    )),
-                );
-            }
-        },
+        Ok(result) => send_serialized_rpc_result(ws, id, "diff/preview/get", result),
         Err(error) => {
             let _ = send_rpc_error(ws, Some(id), error);
         }
@@ -3182,20 +3115,7 @@ pub(super) async fn handle_task_output_read(
     };
     let data_dir = sessions.lock().await.data_dir();
     match ui_protocol_task_output::read_task_output_from_data_dir(&data_dir, params) {
-        Ok(result) => match serde_json::to_value(result) {
-            Ok(result) => {
-                let _ = send_rpc_result(ws, id, result);
-            }
-            Err(error) => {
-                let _ = send_rpc_error(
-                    ws,
-                    Some(id),
-                    RpcError::internal_error(format!(
-                        "failed to serialize task/output/read result: {error}"
-                    )),
-                );
-            }
-        },
+        Ok(result) => send_serialized_rpc_result(ws, id, "task/output/read", result),
         Err(error) => {
             let _ = send_rpc_error(ws, Some(id), error);
         }
@@ -3419,13 +3339,7 @@ pub(super) async fn handle_task_cancel(
         }
     }
 
-    let store = match task_query_store_or_error(state) {
-        Ok(store) => store,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let store = or_reply!(ws, id, task_query_store_or_error(state));
     match ensure_task_in_session(state, session_id, &task_id).and_then(|()| {
         store
             .cancel_task(&task_id.to_string())
@@ -3722,13 +3636,7 @@ pub(super) async fn handle_task_restart_from_node(
         }
     }
 
-    let store = match task_query_store_or_error(state) {
-        Ok(store) => store,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let store = or_reply!(ws, id, task_query_store_or_error(state));
     let opts = octos_agent::RelaunchOpts {
         from_node: from_node.clone(),
     };

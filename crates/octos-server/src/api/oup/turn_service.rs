@@ -107,6 +107,27 @@ pub(super) async fn run_standalone_turn(
 ) {
     let session_id = params.session_id.clone();
     let turn_id = params.turn_id.clone();
+    // Errored terminal + scope eviction + early return, shared by every pre-dispatch failure below.
+    macro_rules! fail_turn {
+        ($code:expr, $message:expr, $steer:expr, $peers:expr) => {{
+            try_emit_terminal(
+                &turn_state,
+                TerminalReason::Errored,
+                &ws,
+                &ledger,
+                &session_id,
+                &turn_id,
+                Some(($code, $message)),
+                None,
+                $steer,
+                $peers,
+            )
+            .await
+            .unwrap_or_else(report_terminal_delivery_error);
+            contracts.scopes.evict_turn(&session_id, &turn_id);
+            return;
+        }};
+    }
     let started = UiNotification::TurnStarted(octos_ui_protocol::ui_protocol::TurnStartedEvent {
         session_id: session_id.clone(),
         turn_id: turn_id.clone(),
@@ -188,23 +209,12 @@ pub(super) async fn run_standalone_turn(
             &state,
             active_profile_id.as_deref().unwrap_or("<unset>"),
         );
-        try_emit_terminal(
-            &turn_state,
-            TerminalReason::Errored,
-            &ws,
-            &ledger,
-            &session_id,
-            &turn_id,
-            Some(("runtime_unavailable", error.as_str())),
-            None,
+        fail_turn!(
+            "runtime_unavailable",
+            error.as_str(),
             steer_buffer.as_ref(),
-            None,
-            // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-        )
-        .await
-        .unwrap_or_else(report_terminal_delivery_error);
-        contracts.scopes.evict_turn(&session_id, &turn_id);
-        return;
+            None
+        );
     };
 
     let workspace_profile_id = workspace_profile_scope(active_profile_id.as_deref(), &session_id);
@@ -233,40 +243,20 @@ pub(super) async fn run_standalone_turn(
                     "peer '{slug}' token budget exhausted ({} used / {} limit)",
                     status.used, status.limit
                 );
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("peer_token_budget_exceeded", message.as_str())),
-                    None,
+                fail_turn!(
+                    "peer_token_budget_exceeded",
+                    message.as_str(),
                     steer_buffer.as_ref(),
-                    Some(&peer_budget_root),
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                    Some(&peer_budget_root)
+                );
             }
             Err(message) => {
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("peer_token_budget_unavailable", message.as_str())),
-                    None,
+                fail_turn!(
+                    "peer_token_budget_unavailable",
+                    message.as_str(),
                     steer_buffer.as_ref(),
-                    Some(&peer_budget_root),
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                    Some(&peer_budget_root)
+                );
             }
             Ok(_) => {}
         }
@@ -299,23 +289,12 @@ pub(super) async fn run_standalone_turn(
             Ok(permissions) => permissions,
             Err(error) => {
                 let message = error.message.clone();
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("permission_denied", message.as_str())),
-                    None,
+                fail_turn!(
+                    "permission_denied",
+                    message.as_str(),
                     steer_buffer.as_ref(),
-                    None,
-                    // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                    None
+                );
             }
         };
     let session_runtime = match state
@@ -331,23 +310,12 @@ pub(super) async fn run_standalone_turn(
     {
         Ok(rt) => rt,
         Err(error) => {
-            try_emit_terminal(
-                &turn_state,
-                TerminalReason::Errored,
-                &ws,
-                &ledger,
-                &session_id,
-                &turn_id,
-                Some(("runtime_unavailable", &error.to_string())),
-                None,
+            fail_turn!(
+                "runtime_unavailable",
+                &error.to_string(),
                 steer_buffer.as_ref(),
-                None,
-                // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-            )
-            .await
-            .unwrap_or_else(report_terminal_delivery_error);
-            contracts.scopes.evict_turn(&session_id, &turn_id);
-            return;
+                None
+            );
         }
     };
     #[cfg(unix)]
@@ -361,22 +329,7 @@ pub(super) async fn run_standalone_turn(
                     .and_then(|data| data.get("kind"))
                     .and_then(Value::as_str)
                     .unwrap_or("runtime_unavailable");
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some((kind, &error.message)),
-                    None,
-                    steer_buffer.as_ref(),
-                    None,
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                fail_turn!(kind, &error.message, steer_buffer.as_ref(), None);
             }
         }
     } else {
@@ -399,22 +352,12 @@ pub(super) async fn run_standalone_turn(
             &session_id,
         )
     {
-        try_emit_terminal(
-            &turn_state,
-            TerminalReason::Errored,
-            &ws,
-            &ledger,
-            &session_id,
-            &turn_id,
-            Some(("session_binding_closed", &reason)),
-            None,
+        fail_turn!(
+            "session_binding_closed",
+            &reason,
             steer_buffer.as_ref(),
-            None,
-        )
-        .await
-        .unwrap_or_else(report_terminal_delivery_error);
-        contracts.scopes.evict_turn(&session_id, &turn_id);
-        return;
+            None
+        );
     }
     // T-0653: the runtime was just built from the live chat record. A
     // connection that may drive only chats does not run in a session that is
@@ -429,22 +372,7 @@ pub(super) async fn run_standalone_turn(
         None
     };
     if let Some(message) = missing_target {
-        try_emit_terminal(
-            &turn_state,
-            TerminalReason::Errored,
-            &ws,
-            &ledger,
-            &session_id,
-            &turn_id,
-            Some(("runtime_unavailable", message)),
-            None,
-            steer_buffer.as_ref(),
-            None,
-        )
-        .await
-        .unwrap_or_else(report_terminal_delivery_error);
-        contracts.scopes.evict_turn(&session_id, &turn_id);
-        return;
+        fail_turn!("runtime_unavailable", message, steer_buffer.as_ref(), None);
     }
     let turn_end_hooks = session_runtime.profile.hook_executor.clone();
     let turn_end_hook_ctx = octos_agent::HookContext {
@@ -2779,22 +2707,12 @@ pub(super) async fn run_standalone_turn(
                 Err(error) => {
                     // Eligible peers must not escape the bounded pool by
                     // falling back to a private, unbounded target directory.
-                    try_emit_terminal(
-                        &turn_state,
-                        TerminalReason::Errored,
-                        &ws,
-                        &ledger,
-                        &session_id,
-                        &turn_id,
-                        Some(("build_cache_unavailable", &error.message)),
-                        None,
+                    fail_turn!(
+                        "build_cache_unavailable",
+                        &error.message,
                         steer_buffer.as_ref(),
-                        Some(&peers_root),
-                    )
-                    .await
-                    .unwrap_or_else(report_terminal_delivery_error);
-                    contracts.scopes.evict_turn(&session_id, &turn_id);
-                    return;
+                        Some(&peers_root)
+                    );
                 }
             };
             if let Some(slot) = held_slot {
@@ -3007,23 +2925,12 @@ pub(super) async fn run_standalone_turn(
                     %error,
                     "voice_turn: failed to resolve profile ASR language"
                 );
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("profile_config_unavailable", &error.to_string())),
-                    None,
+                fail_turn!(
+                    "profile_config_unavailable",
+                    &error.to_string(),
                     steer_buffer.as_ref(),
-                    peers_root.as_deref(),
-                    // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                    peers_root.as_deref()
+                );
             }
         }
     } else {
@@ -3111,23 +3018,12 @@ pub(super) async fn run_standalone_turn(
                 error_metadata,
             )),
         );
-        try_emit_terminal(
-            &turn_state,
-            TerminalReason::Errored,
-            &ws,
-            &ledger,
-            &session_id,
-            &turn_id,
-            Some(("voice_asr_unavailable", error_message)),
+        fail_turn!(
+            "voice_asr_unavailable",
+            error_message,
             None,
-            None,
-            peers_root.as_deref(),
-            // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-        )
-        .await
-        .unwrap_or_else(report_terminal_delivery_error);
-        contracts.scopes.evict_turn(&session_id, &turn_id);
-        return;
+            peers_root.as_deref()
+        );
     }
     let voice_transcripts = voice_asr.accepted_transcripts;
     let had_audio_input = !voice_transcripts.is_empty();
@@ -3285,22 +3181,12 @@ pub(super) async fn run_standalone_turn(
         Ok(token) => token,
         Err(error) => {
             let message = format!("cannot persist peer turn lifetime: {error}");
-            try_emit_terminal(
-                &turn_state,
-                TerminalReason::Errored,
-                &ws,
-                &ledger,
-                &session_id,
-                &turn_id,
-                Some(("peer_lifetime_unavailable", &message)),
-                None,
+            fail_turn!(
+                "peer_lifetime_unavailable",
+                &message,
                 steer_buffer.as_ref(),
-                Some(&session_runtime.profile.data_dir.join("peers")),
-            )
-            .await
-            .unwrap_or_else(report_terminal_delivery_error);
-            contracts.scopes.evict_turn(&session_id, &turn_id);
-            return;
+                Some(&session_runtime.profile.data_dir.join("peers"))
+            );
         }
     };
     if let Some(flag) = turn_dispatched.as_ref() {
@@ -3506,11 +3392,6 @@ pub(super) async fn run_standalone_turn(
         let prompt_commit = if skip_internal_user_persist {
             Ok(None)
         } else {
-            // A client can reuse a terminal turn's id. Persistence cursors
-            // guard re-entry of one dispatch, never a later accepted request.
-            agent_server_runtime.turn_persist_cursors.lock().await.remove(&(
-                agent_session_id.0.clone(), turn_thread_id_for_persist.clone(),
-            ));
             let mut user = postturn_context_batch::prompt_row(
                 voice_user_content_for_persist.as_deref().unwrap_or(&prompt),
                 prompt_attribution_for_agent.as_ref(),
@@ -3754,54 +3635,12 @@ pub(super) async fn run_standalone_turn(
                     // drop the preamble's hint).
                     let mut last_persisted_preamble_assistant: Option<String> = None;
                     let mut skipped_internal_user = false;
-                    // NEW-16 defense-in-depth: per-turn message-index
-                    // cursor. The main fix is the append-only
-                    // `turn_output_log` upstream — but if some edge
-                    // path re-entered this persist loop for the SAME
-                    // `(session, turn)` pair, we MUST NOT double-write
-                    // the same indexed row.
-                    //
-                    // Codex round-3 P1+P2: switched from immediate
-                    // end-of-turn GC to TTL-based opportunistic
-                    // pruning. The entry stays alive long enough for
-                    // any realistic queued re-entry to observe it,
-                    // and stale entries (from abort/panic paths
-                    // where the outer task was cancelled) get
-                    // pruned by subsequent persist activity rather
-                    // than relying on cancellation-safe cleanup.
-                    let persist_cursors = Arc::clone(&agent_server_runtime.turn_persist_cursors);
-                    let cursor_key = (
-                        agent_session_id.0.clone(),
-                        turn_thread_id_for_persist.clone(),
-                    );
-                    let cursor_already_advanced = {
-                        let mut cursors = persist_cursors.lock().await;
-                        prune_stale_turn_persist_cursors(&agent_server_runtime, &mut cursors);
-                        cursors.get(&cursor_key).map(|e| e.next_index).unwrap_or(0)
-                    };
                     for (message_index, message) in response.messages.iter().cloned().enumerate() {
                         if (skip_internal_user_persist || initial_user_persisted)
                             && !skipped_internal_user
                             && message.role == MessageRole::User
                         {
                             skipped_internal_user = true;
-                            continue;
-                        }
-                        // NEW-16 defense-in-depth: skip indexes already
-                        // persisted for this `(session, turn)` pair.
-                        // `cursor_already_advanced` reflects the
-                        // highest-index-already-written + 1 (i.e. the
-                        // NEXT index that needs writing). If the
-                        // current index is below that watermark, an
-                        // earlier invocation already wrote it.
-                        if message_index < cursor_already_advanced {
-                            tracing::debug!(
-                                session = %agent_session_id.0,
-                                turn = %turn_thread_id_for_persist,
-                                message_index,
-                                cursor_already_advanced,
-                                "NEW-16 cursor guard skipped already-persisted message in this turn"
-                            );
                             continue;
                         }
                         // Preserve the first failure and its retry cursor. Later
@@ -3854,30 +3693,6 @@ pub(super) async fn run_standalone_turn(
                             .await
                         {
                             Ok(seq) => {
-                            // NEW-16: advance the per-turn cursor
-                            // ONLY after the JSONL write succeeded
-                            // (and inside the session lock — note
-                            // that `sessions` is the lock guard, so
-                            // anyone re-entering the persist loop on
-                            // this `(session, turn)` will see the
-                            // updated cursor on their next read).
-                            //
-                            // Codex round-3: timestamp the entry so
-                            // the TTL pruner can evict it.
-                            {
-                                let mut cursors = persist_cursors.lock().await;
-                                let now = std::time::Instant::now();
-                                let entry = cursors.entry(cursor_key.clone()).or_insert(
-                                    TurnPersistCursorEntry {
-                                        next_index: 0,
-                                        last_touched_at: now,
-                                    },
-                                );
-                                if message_index + 1 > entry.next_index {
-                                    entry.next_index = message_index + 1;
-                                }
-                                entry.last_touched_at = now;
-                            }
                             context_batch.record(&saved_for_context, seq);
                             cursor = Some(UiCursor {
                                 stream: agent_session_id.0.clone(),
@@ -3998,37 +3813,7 @@ pub(super) async fn run_standalone_turn(
                             // not apply) and its content equals
                             // `response.content` (so it is the
                             // final-assistant carrier).
-                            //
-                            // NEW-16 codex review P1: extend the per-turn
-                            // cursor guard to cover the synthesised final
-                            // assistant row too. Treat it as VIRTUAL
-                            // index `response.messages.len()` — the slot
-                            // immediately past the last log row. If a
-                            // re-entry into this persist block sees the
-                            // cursor advanced to `messages.len() + 1`,
-                            // the final row has already been written and
-                            // the second invocation must skip.
-                            let final_virtual_index = response.messages.len();
-                            let cursor_already_at_final = {
-                                let c = persist_cursors.lock().await;
-                                c.get(&cursor_key).map(|e| e.next_index).unwrap_or(0)
-                                    > final_virtual_index
-                            };
-                            if cursor_already_at_final {
-                                tracing::debug!(
-                                    session = %agent_session_id.0,
-                                    turn = %turn_thread_id_for_persist,
-                                    final_virtual_index,
-                                    "NEW-16 cursor guard skipped already-persisted synthetic \
-                                     final assistant row in this turn"
-                                );
-                                // The final row was committed by an earlier
-                                // invocation. Flip `final_assistant_persisted`
-                                // so downstream signalling (oneshot send)
-                                // sees the same state as the original
-                                // successful path.
-                                final_assistant_persisted = true;
-                            } else if first_persistence_error.is_none() {
+                            if first_persistence_error.is_none() {
                                 let to_save =
                                     pre_stamp_turn_thread_id(message, &turn_thread_id_for_persist);
                                 let saved_for_context = to_save.clone();
@@ -4040,22 +3825,6 @@ pub(super) async fn run_standalone_turn(
                                     .await;
                                 match commit {
                                     Ok(seq) => {
-                                    // Advance the cursor past the virtual
-                                    // final-row index so a re-entry skips it.
-                                    {
-                                        let mut c = persist_cursors.lock().await;
-                                        let now = std::time::Instant::now();
-                                        let entry = c.entry(cursor_key.clone()).or_insert(
-                                            TurnPersistCursorEntry {
-                                                next_index: 0,
-                                                last_touched_at: now,
-                                            },
-                                        );
-                                        if final_virtual_index + 1 > entry.next_index {
-                                            entry.next_index = final_virtual_index + 1;
-                                        }
-                                        entry.last_touched_at = now;
-                                    }
                                     context_batch.record(&saved_for_context, seq);
                                     cursor = Some(UiCursor {
                                         stream: agent_session_id.0.clone(),
@@ -4100,20 +3869,6 @@ pub(super) async fn run_standalone_turn(
                     if let Err(error) = context_batch.finish() {
                         warn!(session = %agent_session_id.0, %error, "failed to persist post-turn context batch snapshot");
                     }
-                    // NEW-16 codex round-3 P1+P2: do NOT GC the
-                    // cursor here AND do NOT GC at the bottom of
-                    // `run_standalone_turn`. The TTL pruner
-                    // (`prune_stale_turn_persist_cursors`) handles
-                    // eviction opportunistically on subsequent
-                    // persist activity. That covers:
-                    //   - queued same-`(session, turn)` re-entry
-                    //     (entry stays alive until TTL expires)
-                    //   - abort/panic paths (outer GC would be
-                    //     skipped on cancellation; TTL evicts
-                    //     anyway)
-                    //   - long-running server map bound (TTL
-                    //     caps memory at "entries created within
-                    //     the last 5 minutes")
                 }
                 // #1158 codex P2 rev3 follow-up: distinguish two
                 // shapes of "empty captured reply":
@@ -5571,10 +5326,10 @@ pub(super) async fn run_standalone_turn(
     // (`transition_to_terminal_settling_steers`) already returned every
     // leftover BEFORE the terminal frame, and the state lock in
     // `handle_turn_steer` guarantees nothing was accepted after the flip —
-    // so this is a safety net that should find an empty buffer. If it ever
-    // does not, returning late is still better than dropping the text.
+    // so this normally finds an empty buffer; returning late is still better
+    // than dropping the text.
     if let Some(buffer) = steer_buffer.as_ref() {
-        let late = settle_leftover_steers(
+        settle_leftover_steers(
             buffer,
             SteerReturnSink::Live {
                 ws: &ws,
@@ -5585,30 +5340,7 @@ pub(super) async fn run_standalone_turn(
             interrupt_observed,
         )
         .await;
-        if late > 0 {
-            warn!(
-                session = %session_id.0,
-                turn = %turn_id.0,
-                late,
-                "turn/steer leftovers found AFTER the terminal gate — ordering invariant violated"
-            );
-        }
     }
-
-    // NEW-16 codex round-3 P1+P2: GC moved from here to the
-    // TTL-based opportunistic pruner inside the persist block.
-    // Earlier rounds 1-2 evicted here, but that left two gaps:
-    //   1. A queued same-`(session, turn)` re-entry scheduled
-    //      AFTER this outer task completed would see a cleaned
-    //      cursor and could re-persist (the guard's whole point
-    //      was to prevent that).
-    //   2. Connection-close abort of the OUTER
-    //      `run_standalone_turn` future would skip this GC line
-    //      entirely, leaking entries until process restart.
-    // The TTL pruner solves both: cursor lives long enough for
-    // realistic re-entries, and stale entries get evicted by
-    // subsequent persist activity rather than relying on a
-    // cancellation-safe cleanup path.
 
     // Wave4-A: emit a final `router/status` snapshot adjacent to
     // `turn/completed` so clients see the actual provider that ran

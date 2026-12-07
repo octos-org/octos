@@ -68,13 +68,11 @@ pub(super) async fn handle_session_rollback(
         );
         return;
     };
-    let (replayed, head_cursor) = match ledger.snapshot_with_cursor(&params.session_id, None) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let (replayed, head_cursor) = or_reply!(
+        ws,
+        id,
+        ledger.snapshot_with_cursor(&params.session_id, None)
+    );
 
     // Guard: refuse to rewind while a turn is in flight for this session.
     // Detected via the same process-global active-turn registry the
@@ -640,13 +638,11 @@ pub(super) async fn handle_thread_graph_get(
     // Atomic snapshot for `at`/`cursor` consistency. We don't actually
     // need the events here, but the cursor read piggybacks off the same
     // helper so the wire result echoes the head-of-snapshot moment.
-    let (_events, head_cursor) = match ledger.snapshot_with_cursor(&params.session_id, None) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let (_events, head_cursor) = or_reply!(
+        ws,
+        id,
+        ledger.snapshot_with_cursor(&params.session_id, None)
+    );
 
     // #919.1: route to the profile's session manager when under profile auth.
     let Some(sessions) = resolve_sessions_for_lookup(
@@ -2462,19 +2458,17 @@ pub(super) async fn handle_memory_overview(
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
-    let profile_id = match resolve_memory_profile_id(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    ) {
-        Ok(profile_id) => profile_id,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let profile_id = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_id(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method,
+        )
+    );
     let result = crate::api::memory_panel::MemoryQueryService::new(state.clone())
         .overview(&profile_id)
         .await;
@@ -2527,19 +2521,17 @@ pub(super) async fn handle_memory_entity(
         return;
     };
     let entity_name = params.name.clone();
-    let profile_id = match resolve_memory_profile_id(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    ) {
-        Ok(profile_id) => profile_id,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let profile_id = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_id(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method,
+        )
+    );
     let result = crate::api::memory_panel::MemoryQueryService::new(state.clone())
         .entity(&profile_id, params.name)
         .await;
@@ -2713,28 +2705,19 @@ pub(super) async fn handle_memory_search(
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
-    let filter = match memory_search_filter(&params) {
-        Ok(filter) => filter,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
-    let (profile_id, runtime) = match resolve_memory_profile_runtime(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    )
-    .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let filter = or_reply!(ws, id, memory_search_filter(&params));
+    let (profile_id, runtime) = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_runtime(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method,
+        )
+        .await
+    );
     let query = params.query.trim().to_owned();
     let query_vector = match runtime.embedder.as_ref() {
         Some(embedder) => match embedder.embed(&[query.as_str()]).await {
@@ -2809,21 +2792,18 @@ pub(super) async fn handle_memory_load(
         );
         return;
     }
-    let (profile_id, runtime) = match resolve_memory_profile_runtime(
-        state,
-        headers,
-        &identity,
-        params.session_id.as_deref(),
-        method,
-    )
-    .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let (profile_id, runtime) = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_runtime(
+            state,
+            headers,
+            &identity,
+            params.session_id.as_deref(),
+            method,
+        )
+        .await
+    );
     let recall = runtime.recall.clone();
     let lookup_id = record_id.clone();
     let fetched = tokio::task::spawn_blocking(move || {
@@ -3069,28 +3049,14 @@ pub(super) async fn handle_memory_ingest(
     };
     let session_id = params.session_id.clone();
     let embed_requested = params.embed.unwrap_or(true);
-    let ValidatedMemoryIngest { records, vectors } = match validate_memory_ingest(params) {
-        Ok(validated) => validated,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
-    let (profile_id, runtime) = match resolve_memory_profile_runtime(
-        state,
-        headers,
-        &identity,
-        session_id.as_deref(),
-        method,
-    )
-    .await
-    {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    let ValidatedMemoryIngest { records, vectors } =
+        or_reply!(ws, id, validate_memory_ingest(params));
+    let (profile_id, runtime) = or_reply!(
+        ws,
+        id,
+        resolve_memory_profile_runtime(state, headers, &identity, session_id.as_deref(), method,)
+            .await
+    );
     let mut embedded = 0usize;
     let (records, vectors): (Vec<octos_memory::Record>, Vec<Option<Vec<f32>>>) = match vectors {
         Some(vectors) => (records, vectors),

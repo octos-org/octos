@@ -461,7 +461,7 @@ pub(super) fn ledger_event_matches_topic_scope(
 /// leaks across tenants on every shared/unprofiled wire session key — which is
 /// exactly what `session/goal/updated` and `session/goal/cleared` did — and
 /// what the `loop/*` and `monitor/*` frames beside them did, since most of them
-/// are appended DURABLY by the same `record_autonomy_rpc_evidence` ->
+/// are appended DURABLY by the same `autonomy_rpc_notifications` ->
 /// `send_notification_durable` dispatch and all of them carry tenant text
 /// (goal objective, loop prompt, monitor argv/name).
 ///
