@@ -1332,37 +1332,10 @@ impl HiddenFolderGuard {
         let hidden = self.hidden.folders();
         let mut resolved = Vec::with_capacity(hidden.len());
         for registered in hidden {
-            match std::fs::canonicalize(&registered) {
-                Ok(folder) => {
-                    if self
-                        .hidden
-                        .resolve_existing_folder(&registered, &folder)
-                        .is_err()
-                    {
-                        return Some(HiddenConflict::Unaccountable);
-                    }
-                    resolved.push(folder);
-                }
-                Err(_) => match self
-                    .hidden
-                    .resolve_missing_folder(&registered, &command_roots)
-                {
-                    Ok(true) => match std::fs::canonicalize(&registered) {
-                        Ok(folder) => {
-                            if self
-                                .hidden
-                                .resolve_existing_folder(&registered, &folder)
-                                .is_err()
-                            {
-                                return Some(HiddenConflict::Unaccountable);
-                            }
-                            resolved.push(folder);
-                        }
-                        Err(_) => return Some(HiddenConflict::Unaccountable),
-                    },
-                    Ok(false) => {}
-                    Err(_) => return Some(HiddenConflict::Unaccountable),
-                },
+            match resolve_hidden_folder(&self.hidden, &registered, &command_roots) {
+                Ok(Some(folder)) => resolved.push(folder),
+                Ok(None) => {}
+                Err(_) => return Some(HiddenConflict::Unaccountable),
             }
         }
         resolved.iter().find_map(|folder| {
@@ -1690,6 +1663,54 @@ fn which_exists(bin: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Resolve a registered hidden folder to its real path, validating that the
+/// caller owns it. A missing folder is accounted for against `command_roots`:
+/// `Ok(None)` when it does not apply to this command, restored-and-revalidated
+/// otherwise. Any folder that fails validation or cannot be accounted for is
+/// an error, so every backend fails closed instead of running the command.
+pub(crate) fn resolve_hidden_folder(
+    hidden: &octos_runtime_support::HiddenFolders,
+    registered: &Path,
+    command_roots: &[PathBuf],
+) -> std::io::Result<Option<PathBuf>> {
+    let ownership = |folder: &Path, after: &str| {
+        hidden
+            .resolve_existing_folder(registered, folder)
+            .map_err(|reason| {
+                std::io::Error::other(format!(
+                    "hidden folder {} failed ownership validation{after}: {reason}",
+                    registered.display()
+                ))
+            })
+    };
+    match std::fs::canonicalize(registered) {
+        Ok(folder) => {
+            ownership(&folder, "")?;
+            Ok(Some(folder))
+        }
+        Err(error) => match hidden.resolve_missing_folder(registered, command_roots) {
+            Ok(true) => {
+                let folder = std::fs::canonicalize(registered).map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "hidden folder {} was restored but still cannot resolve: {error}",
+                            registered.display()
+                        ),
+                    )
+                })?;
+                ownership(&folder, " after restore")?;
+                Ok(Some(folder))
+            }
+            Ok(false) => Ok(None),
+            Err(reason) => Err(std::io::Error::other(format!(
+                "cannot resolve hidden folder {}: {error}; {reason}",
+                registered.display()
+            ))),
+        },
+    }
 }
 
 #[cfg(test)]

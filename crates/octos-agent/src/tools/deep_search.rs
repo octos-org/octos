@@ -594,7 +594,7 @@ const RENDER_BOUND: Duration = Duration::from_secs(45);
 /// is extracted.
 #[cfg(feature = "browser")]
 async fn render_page(url: &str, bound: Duration) -> Result<octos_research::reader::Rendered> {
-    use chromiumoxide::browser::{Browser, BrowserConfig};
+    use chromiumoxide::browser::Browser;
     use chromiumoxide::cdp::browser_protocol::fetch::{
         ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams, RequestPattern,
         RequestStage,
@@ -606,23 +606,8 @@ async fn render_page(url: &str, bound: Duration) -> Result<octos_research::reade
 
     let executable = super::web_search::detect_browser_executable()
         .ok_or_else(|| eyre::eyre!("no Chrome/Chromium executable detected"))?;
-    let temp_dir = tempfile::Builder::new()
-        .prefix("octos-research-render-")
-        .tempdir()
-        .wrap_err("failed to create temp dir for Chrome")?;
-    let mut builder = BrowserConfig::builder()
-        .chrome_executable(&executable)
-        .user_data_dir(temp_dir.path())
-        .arg("--headless=new")
-        .arg("--disable-dev-shm-usage")
-        .arg("--disable-extensions")
-        .arg("--disable-background-networking");
-    for var in crate::sandbox::BLOCKED_ENV_VARS {
-        builder = builder.env(*var, "");
-    }
-    let config = builder
-        .build()
-        .map_err(|e| eyre::eyre!("failed to build browser config: {e}"))?;
+    let (config, _temp_dir) =
+        super::web_search::headless_browser_config(&executable, "octos-research-render-")?;
 
     let fut = async {
         let (mut browser, mut handler) = Browser::launch(config)

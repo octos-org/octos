@@ -1697,36 +1697,44 @@ pub(super) async fn set_identifiable_user_agent(page: &chromiumoxide::Page) {
 /// rendered HTML, and parse out result rows. Kept separate from
 /// `WebSearchTool` so the bounded-timeout wrapper owns the future and Chrome is
 /// reliably torn down on cancellation.
+/// A headless Chrome config with a fresh temp profile (`prefix`) and the
+/// shared blocked env vars (LD_PRELOAD, etc.) blanked. Keep the returned
+/// temp dir alive for as long as the browser runs.
+#[cfg(feature = "browser")]
+pub(super) fn headless_browser_config(
+    executable: &std::path::Path,
+    prefix: &str,
+) -> Result<(chromiumoxide::browser::BrowserConfig, tempfile::TempDir)> {
+    let temp_dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .wrap_err("failed to create temp dir for Chrome")?;
+    let mut builder = chromiumoxide::browser::BrowserConfig::builder()
+        .chrome_executable(executable)
+        .user_data_dir(temp_dir.path())
+        .arg("--headless=new")
+        .arg("--disable-dev-shm-usage")
+        .arg("--disable-extensions")
+        .arg("--disable-background-networking");
+    for var in crate::sandbox::BLOCKED_ENV_VARS {
+        builder = builder.env(*var, "");
+    }
+    let config = builder
+        .build()
+        .map_err(|e| eyre::eyre!("failed to build browser config: {e}"))?;
+    Ok((config, temp_dir))
+}
+
 #[cfg(feature = "browser")]
 async fn render_and_parse_bing(
     executable: std::path::PathBuf,
     query: &str,
     count: u8,
 ) -> Result<Vec<(String, String, String)>> {
-    use chromiumoxide::browser::{Browser, BrowserConfig};
+    use chromiumoxide::browser::Browser;
     use futures::StreamExt;
 
-    let temp_dir = tempfile::Builder::new()
-        .prefix("octos-websearch-cdp-")
-        .tempdir()
-        .wrap_err("failed to create temp dir for Chrome")?;
-
-    let mut builder = BrowserConfig::builder()
-        .chrome_executable(&executable)
-        .user_data_dir(temp_dir.path())
-        .arg("--headless=new")
-        .arg("--disable-dev-shm-usage")
-        .arg("--disable-extensions")
-        .arg("--disable-background-networking");
-
-    // Sanitize environment: blank out the shared blocked vars (LD_PRELOAD, etc).
-    for var in crate::sandbox::BLOCKED_ENV_VARS {
-        builder = builder.env(*var, "");
-    }
-
-    let config = builder
-        .build()
-        .map_err(|e| eyre::eyre!("failed to build browser config: {e}"))?;
+    let (config, _temp_dir) = headless_browser_config(&executable, "octos-websearch-cdp-")?;
 
     let (mut browser, mut handler) = Browser::launch(config)
         .await

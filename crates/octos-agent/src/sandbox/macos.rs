@@ -262,20 +262,9 @@ fn hidden_folder_rules(
         .chain(read_allow_paths.iter().map(std::path::PathBuf::from))
         .collect();
     for registered in hidden.folders() {
-        let real = match std::fs::canonicalize(&registered) {
-            Ok(real) => {
-                hidden.resolve_existing_folder(&registered, &real).ok()?;
-                real
-            }
-            Err(_) => match hidden.resolve_missing_folder(&registered, &command_roots) {
-                Ok(true) => {
-                    let real = std::fs::canonicalize(&registered).ok()?;
-                    hidden.resolve_existing_folder(&registered, &real).ok()?;
-                    real
-                }
-                Ok(false) => continue,
-                Err(_) => return None,
-            },
+        let Some(real) = super::resolve_hidden_folder(hidden, &registered, &command_roots).ok()?
+        else {
+            continue;
         };
         for path in [&registered, &real] {
             deny("file-read* file-write* (subpath", path)?;
