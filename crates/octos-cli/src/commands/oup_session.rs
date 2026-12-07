@@ -92,13 +92,12 @@ impl OupSession {
             UI_PROTOCOL_FEATURE_SESSION_WORKSPACE_CWD_V1,
             UI_PROTOCOL_FEATURE_SESSION_HYDRATE_V1,
             UI_PROTOCOL_FEATURE_APPROVAL_TYPED_V1,
-            UI_PROTOCOL_FEATURE_USER_QUESTION_V1,
             UI_PROTOCOL_FEATURE_CONTEXT_LIFECYCLE_V1,
             UI_PROTOCOL_FEATURE_CONTEXT_SEMANTIC_CACHE_V1,
             UI_PROTOCOL_FEATURE_AUXILIARY_REST_TO_WS_V1,
         ];
-        if !questions {
-            supported_features.retain(|feature| *feature != UI_PROTOCOL_FEATURE_USER_QUESTION_V1);
+        if questions {
+            supported_features.push(UI_PROTOCOL_FEATURE_USER_QUESTION_V1);
         }
         client
             .request(
@@ -169,6 +168,7 @@ impl OupSession {
             .try_lock()
             .map_err(|_| eyre::eyre!("session already has an active turn"))?;
         let turn_id = TurnId(uuid::Uuid::now_v7());
+        let turn_id_str = turn_id.0.to_string();
         let result = async {
         let mut events = self.events.lock().await;
         self.client.request(methods::TURN_START, json!({
@@ -218,7 +218,7 @@ impl OupSession {
                 }
             }
             if let UiNotification::EnvelopeV2(envelope) = &event
-                && envelope.envelope.turn_id == turn_id.0.to_string() {
+                && envelope.envelope.turn_id == turn_id_str {
                 if !seen.insert((envelope.envelope.thread_id.clone(), envelope.envelope.seq)) {
                     continue;
                 }
@@ -275,8 +275,7 @@ impl OupSession {
                 tokio::select! {
                     reply = &mut reply => {
                         if let Some(command) = reply? {
-                            let request = command.into_rpc_request("frontend-reply")?;
-                            self.client.request(&request.method, request.params).await?;
+                            self.send_frontend_command(command).await?;
                         }
                         break;
                     }
@@ -292,17 +291,25 @@ impl OupSession {
         if result.is_err() {
             // A failed renderer or lagged receiver must not strand a live
             // turn. Address only our own turn, never a newer continuation.
-            let _ = self
-                .client
-                .request(
-                    methods::TURN_INTERRUPT,
-                    json!({
-                        "session_id": self.session_id, "turn_id": turn_id,
-                    }),
-                )
-                .await;
+            let _ = self.interrupt_turn(&turn_id).await;
         }
         result
+    }
+
+    async fn interrupt_turn(&self, turn_id: &TurnId) -> Result<()> {
+        self.client
+            .request(
+                methods::TURN_INTERRUPT,
+                json!({ "session_id": self.session_id, "turn_id": turn_id }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn send_frontend_command(&self, command: UiCommand) -> Result<()> {
+        let request = command.into_rpc_request("frontend-reply")?;
+        self.client.request(&request.method, request.params).await?;
+        Ok(())
     }
 
     async fn maybe_interrupt(
@@ -312,14 +319,7 @@ impl OupSession {
         sent: &mut bool,
     ) -> Result<bool> {
         if !*sent && cancelled.load(Ordering::Acquire) {
-            self.client
-                .request(
-                    methods::TURN_INTERRUPT,
-                    json!({
-                        "session_id": self.session_id, "turn_id": turn_id,
-                    }),
-                )
-                .await?;
+            self.interrupt_turn(turn_id).await?;
             *sent = true;
         }
         Ok(*sent)
@@ -344,8 +344,7 @@ impl OupSession {
             if event.session_id() == &self.session_id
                 && let Some(command) = frontend.event(event).await?
             {
-                let request = command.into_rpc_request("frontend-reply")?;
-                self.client.request(&request.method, request.params).await?;
+                self.send_frontend_command(command).await?;
             }
         }
     }

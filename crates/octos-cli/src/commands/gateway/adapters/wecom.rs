@@ -2,10 +2,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use eyre::WrapErr;
 use octos_bus::ChannelManager;
 
-use super::{settings_str, settings_u64};
+use super::{require_env_setting, settings_str, settings_u64};
 use crate::config::ChannelEntry;
 
 pub fn register(
@@ -14,12 +13,9 @@ pub fn register(
     shutdown: &Arc<AtomicBool>,
     media_dir: &Path,
 ) -> eyre::Result<()> {
-    let corp_id_env = settings_str(&entry.settings, "corp_id_env", "WECOM_CORP_ID");
-    let secret_env = settings_str(&entry.settings, "agent_secret_env", "WECOM_AGENT_SECRET");
-    let corp_id = std::env::var(&corp_id_env)
-        .wrap_err_with(|| format!("{corp_id_env} environment variable not set"))?;
-    let agent_secret = std::env::var(&secret_env)
-        .wrap_err_with(|| format!("{secret_env} environment variable not set"))?;
+    let corp_id = require_env_setting(&entry.settings, "corp_id_env", "WECOM_CORP_ID")?;
+    let agent_secret =
+        require_env_setting(&entry.settings, "agent_secret_env", "WECOM_AGENT_SECRET")?;
     let agent_id = settings_str(&entry.settings, "agent_id", "");
     let verification_token = settings_str(&entry.settings, "verification_token", "");
     let encoding_aes_key = settings_str(&entry.settings, "encoding_aes_key", "");
