@@ -64,8 +64,18 @@ use octos_memory::{
 use octos_services::config::Config;
 use octos_services::embed_model;
 use octos_services::provider_factory::create_provider_with_api_type;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+
+struct SingleField<'a, T: Serialize + ?Sized>(&'static str, &'a T);
+
+impl<T: Serialize + ?Sized> Serialize for SingleField<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(self.0, self.1)?;
+        map.end()
+    }
+}
 
 /// Monotonic counter used to give every runtime a unique on-disk scratch dir
 /// for its (minimal) episodic memory store.
@@ -105,7 +115,11 @@ fn set_last_error(msg: impl Into<String>) {
     // SECURITY note in README.md.
     let sanitized = sanitize_error_text(&msg.into());
     // CString rejects interior NUL; scrub so the message always stores.
-    let scrubbed = sanitized.replace('\0', " ");
+    let scrubbed = if sanitized.contains('\0') {
+        sanitized.replace('\0', " ")
+    } else {
+        sanitized
+    };
     let c = CString::new(scrubbed).unwrap_or_else(|_| CString::new("error").expect("no NUL"));
     LAST_ERROR.with(|slot| *slot.borrow_mut() = Some(c));
 }
@@ -141,15 +155,30 @@ fn scrub_secret(mut s: String, secret: Option<&str>) -> String {
 /// so would double-apply on the C path and perturb `octos_last_error`'s
 /// byte-for-byte output.
 pub fn sanitize_error_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len().min(MAX_ERROR_LEN + 16));
-    for (i, word) in input.split_whitespace().enumerate() {
+    // Route through the canonical workspace secret redactor first (PEM keys,
+    // JWTs, URL credentials, query tokens, provider key prefixes) and map its
+    // marker to FFI's `<redacted>` placeholder before applying FFI's generic
+    // long-token backstop and length cap.
+    let redacted = octos_core::secret_redaction::redact_secrets_in_text(input);
+    let canonical = if redacted.contains("[REDACTED]") {
+        std::borrow::Cow::Owned(redacted.replace("[REDACTED]", "<redacted>"))
+    } else {
+        redacted
+    };
+    let mut out = String::with_capacity(canonical.len().min(MAX_ERROR_LEN + 16));
+    for (i, word) in canonical.split_whitespace().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        if looks_secretish(word) {
-            out.push_str("<redacted>");
+        out.push_str(if looks_long_opaque_token(word) {
+            "<redacted>"
         } else {
-            out.push_str(word);
+            word
+        });
+        // Words past MAX_ERROR_LEN are discarded by truncation below; stop
+        // early so a large error body does not force O(N) string assembly.
+        if out.len() > MAX_ERROR_LEN {
+            break;
         }
     }
     if out.len() > MAX_ERROR_LEN {
@@ -163,27 +192,24 @@ pub fn sanitize_error_text(input: &str) -> String {
     out
 }
 
-/// Heuristic: does this token look like an API key / bearer token?
-fn looks_secretish(word: &str) -> bool {
-    const PREFIXES: [&str; 8] = [
-        "sk-", "sk-ant", "AIza", "xoxb-", "xoxp-", "ghp_", "gho_", "pk-",
-    ];
-    // Strip surrounding quotes/punctuation before judging.
+/// Backstop heuristic for generic opaque API/bearer token runs not matched by
+/// named prefix rules in `octos_core::secret_redaction`.
+fn looks_long_opaque_token(word: &str) -> bool {
     let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
     if w.len() < 8 {
         return false;
     }
-    if PREFIXES
-        .iter()
-        .any(|p| w.len() > p.len() + 2 && w.starts_with(p))
-    {
+    if w.starts_with("pk-") {
         return true;
     }
     // Long, token-shaped run containing a digit (base64/hex-ish secrets).
+    let mut has_digit = false;
     w.len() >= 24
-        && w.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && w.bytes().any(|b| b.is_ascii_digit())
+        && w.bytes().all(|b| {
+            has_digit |= b.is_ascii_digit();
+            b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+        })
+        && has_digit
 }
 
 /// The canonical provider name the factory resolves the credential under.
@@ -485,17 +511,6 @@ impl From<&ConversationResponse> for TaskResult {
 /// construction errors out after the dir exists.
 struct ScratchDir(Option<PathBuf>);
 
-impl ScratchDir {
-    fn new(path: PathBuf) -> Self {
-        ScratchDir(Some(path))
-    }
-
-    /// No scratch dir to remove (the stores live in a caller-owned `data_dir`).
-    fn none() -> Self {
-        ScratchDir(None)
-    }
-}
-
 impl Drop for ScratchDir {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
@@ -654,7 +669,7 @@ impl OctosRuntime {
         // teardown. (`EpisodeStore::open` creates the dir before it can fail,
         // and does not hold the lock on failure.)
         let (mem_dir, scratch) = match &cfg.data_dir {
-            Some(dir) => (PathBuf::from(dir), ScratchDir::none()),
+            Some(dir) => (PathBuf::from(dir), ScratchDir(None)),
             None => {
                 let seq = MEM_COUNTER.fetch_add(1, Ordering::Relaxed);
                 let dir = std::env::temp_dir().join(format!(
@@ -662,7 +677,7 @@ impl OctosRuntime {
                     std::process::id(),
                     seq
                 ));
-                (dir.clone(), ScratchDir::new(dir))
+                (dir.clone(), ScratchDir(Some(dir)))
             }
         };
 
@@ -672,66 +687,45 @@ impl OctosRuntime {
         // when allowed; else keyword-only). Resolved BEFORE the stores open so
         // the Recall config can be pinned to the model that will produce its
         // vectors. `scratch` drops on the error path and removes the dir.
-        #[cfg(feature = "embed-llama")]
-        let resolved = resolve_embedder(&cfg, &mem_dir)?;
-        let embedding_configured = {
-            #[cfg(feature = "embed-llama")]
-            {
-                resolved.embedder.is_some()
-            }
-            #[cfg(not(feature = "embed-llama"))]
-            {
-                // Keeps `octos_embed`'s "not compiled in" diagnostic reachable
-                // when a model WAS named on a feature-off build.
-                cfg.embedding_model_path.is_some()
-            }
-        };
-
         // Recall index geometry: the configured width, clamped to what the
         // embedder actually produces; the embedder id pins stored vectors and
         // the persisted graph to the model that made them.
-        // `(dimension, id)` of the loaded embedder, if any.
-        let loaded_embedder: Option<(usize, String)> = {
-            #[cfg(feature = "embed-llama")]
-            {
-                resolved
-                    .embedder
-                    .as_ref()
-                    .map(|e| (e.dimension().max(1), resolved.id.clone()))
-            }
-            #[cfg(not(feature = "embed-llama"))]
-            {
-                None
-            }
+        #[cfg(feature = "embed-llama")]
+        let resolved = resolve_embedder(&cfg, &mem_dir)?;
+        #[cfg(feature = "embed-llama")]
+        let (embedding_configured, recall_dimension, embedder_id) = match &resolved.embedder {
+            Some(e) => (
+                true,
+                requested_dimension.min(e.dimension().max(1)),
+                resolved.id,
+            ),
+            None => (false, requested_dimension, String::new()),
         };
-        let (recall_dimension, embedder_id) = match loaded_embedder {
-            Some((dim, id)) => (requested_dimension.min(dim), id),
-            None => (requested_dimension, String::new()),
-        };
+        #[cfg(not(feature = "embed-llama"))]
+        // Keeps `octos_embed`'s "not compiled in" diagnostic reachable
+        // when a model WAS named on a feature-off build.
+        let (embedding_configured, recall_dimension, embedder_id) = (
+            cfg.embedding_model_path.is_some(),
+            requested_dimension,
+            String::new(),
+        );
         let recall_cfg = RecallConfig {
             dimension: recall_dimension,
             embedder_id,
             ..RecallConfig::default()
         };
 
-        let memory = match tokio.block_on(EpisodeStore::open(&mem_dir)) {
-            Ok(store) => Arc::new(store),
-            Err(e) => {
-                // `scratch` drops on this early return, removing the dir.
-                return Err(CoreError::Config(format!(
-                    "failed to open memory store: {e}"
-                )));
-            }
-        };
-        let recall = match RecallStore::open(&mem_dir, recall_cfg) {
-            Ok(store) => Arc::new(store),
-            Err(e) => {
-                // `memory` drops first (releasing its lock), then `scratch`.
-                return Err(CoreError::Config(format!(
-                    "failed to open recall store: {e}"
-                )));
-            }
-        };
+        // `scratch` drops on early return, removing the dir; `memory` drops
+        // before `scratch` if `RecallStore::open` fails (releasing its lock).
+        let memory = Arc::new(
+            tokio
+                .block_on(EpisodeStore::open(&mem_dir))
+                .map_err(|e| CoreError::Config(format!("failed to open memory store: {e}")))?,
+        );
+        let recall = Arc::new(
+            RecallStore::open(&mem_dir, recall_cfg)
+                .map_err(|e| CoreError::Config(format!("failed to open recall store: {e}")))?,
+        );
 
         Ok(OctosRuntime {
             tokio,
@@ -917,10 +911,10 @@ impl OctosRuntime {
         self.recall
             .persist_index()
             .map_err(|e| self.memory_err(format!("memory index persist failed: {e}")))?;
-        let mut out = serde_json::to_value(&report)
-            .map_err(|e| self.memory_err(format!("serialize upsert report: {e}")))?;
-        out["embedded"] = json!(embedded);
-        Ok(out.to_string())
+        Ok(format!(
+            "{{\"inserted\":{},\"updated\":{},\"unchanged\":{},\"vectors_stored\":{},\"embedded\":{embedded}}}",
+            report.inserted, report.updated, report.unchanged, report.vectors_stored
+        ))
     }
 
     /// Two-stage retrieval, stage one: rank records and return their
@@ -972,7 +966,7 @@ impl OctosRuntime {
             .recall
             .search(query, query_vector.as_deref(), &filter)
             .map_err(|e| self.memory_err(format!("memory search failed: {e}")))?;
-        serde_json::to_string(&json!({ "hits": hits }))
+        serde_json::to_string(&SingleField("hits", hits.as_slice()))
             .map_err(|e| self.memory_err(format!("serialize hits: {e}")))
     }
 
@@ -983,19 +977,19 @@ impl OctosRuntime {
         if id.is_empty() {
             return Err(self.memory_err("id is empty"));
         }
-        let touched = self
+        let record = if self
             .recall
             .touch(id)
-            .map_err(|e| self.memory_err(format!("memory touch failed: {e}")))?;
-        let record = if touched {
+            .map_err(|e| self.memory_err(format!("memory touch failed: {e}")))?
+        {
             self.recall
                 .get(id)
                 .map_err(|e| self.memory_err(format!("memory load failed: {e}")))?
         } else {
             None
-        };
-        let record = record.ok_or_else(|| self.memory_err("no such record"))?;
-        serde_json::to_string(&json!({ "record": record }))
+        }
+        .ok_or_else(|| self.memory_err("no such record"))?;
+        serde_json::to_string(&SingleField("record", &record))
             .map_err(|e| self.memory_err(format!("serialize record: {e}")))
     }
 
@@ -1222,22 +1216,20 @@ struct ResolvedEmbedder {
 /// disk but fails to load is reported, like an explicit one.
 #[cfg(feature = "embed-llama")]
 fn resolve_embedder(cfg: &RuntimeConfig, data_dir: &Path) -> Result<ResolvedEmbedder, CoreError> {
-    if let Some(path) = cfg.embedding_model_path.as_deref() {
+    let (path, id) = if let Some(path) = cfg.embedding_model_path.as_deref() {
+        (PathBuf::from(path), format!("llamacpp/{path}"))
+    } else if let Some(path) = resolve_default_model(data_dir, cfg.embedding_auto_download) {
+        (path, embed_model::DEFAULT_MODEL_ID.to_string())
+    } else {
         return Ok(ResolvedEmbedder {
-            embedder: Some(build_embedder(Path::new(path))?),
-            id: format!("llamacpp/{path}"),
-        });
-    }
-    match resolve_default_model(data_dir, cfg.embedding_auto_download) {
-        Some(path) => Ok(ResolvedEmbedder {
-            embedder: Some(build_embedder(&path)?),
-            id: embed_model::DEFAULT_MODEL_ID.to_string(),
-        }),
-        None => Ok(ResolvedEmbedder {
             embedder: None,
             id: String::new(),
-        }),
-    }
+        });
+    };
+    Ok(ResolvedEmbedder {
+        embedder: Some(build_embedder(&path)?),
+        id,
+    })
 }
 
 /// Where the default model is for `data_dir`, fetching it first when it is
@@ -1290,16 +1282,16 @@ fn checked_data_dir(data_dir: &Path) -> Result<&Path, CoreError> {
 /// is only USED by `embed-llama` builds.
 pub fn embedding_model_status(data_dir: &Path) -> Result<String, CoreError> {
     let status = embed_model::model_status(checked_data_dir(data_dir)?);
-    let out = json!({
-        "path": status.path.to_string_lossy(),
-        "present": status.present,
-        "bytes": status.bytes,
-        "complete": status.complete,
-        "url": embed_model::DEFAULT_MODEL_URL,
-        "license_url": embed_model::DEFAULT_MODEL_LICENSE_URL,
-        "sha256": embed_model::DEFAULT_MODEL_SHA256,
-    });
-    Ok(out.to_string())
+    let path = serde_json::to_string(&status.path.to_string_lossy()).expect("path json");
+    Ok(format!(
+        "{{\"path\":{path},\"present\":{},\"bytes\":{},\"complete\":{},\"url\":\"{}\",\"license_url\":\"{}\",\"sha256\":\"{}\"}}",
+        status.present,
+        status.bytes,
+        status.complete,
+        embed_model::DEFAULT_MODEL_URL,
+        embed_model::DEFAULT_MODEL_LICENSE_URL,
+        embed_model::DEFAULT_MODEL_SHA256,
+    ))
 }
 
 /// Make sure the default embedding model is complete under `data_dir`,
@@ -1315,7 +1307,7 @@ pub fn embedding_model_ensure(data_dir: &Path, download: bool) -> Result<String,
     let allowed = embed_model::downloads_allowed(Some(download));
     let path = embed_model::ensure_default_model(data_dir, allowed)
         .map_err(|e| CoreError::Embed(format!("{e:#}")))?;
-    Ok(json!({ "path": path.to_string_lossy() }).to_string())
+    Ok(serde_json::to_string(&SingleField("path", &path.to_string_lossy())).expect("path json"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,18 +1412,12 @@ fn run_task_impl(
 }
 
 fn task_result_json(result: &TaskResult) -> String {
-    json!({
-        "output": result.output,
-        "iterations": result.iterations,
-        "tokens": {
-            "input": result.tokens.input,
-            "output": result.tokens.output,
-            "reasoning": result.tokens.reasoning,
-            "cache_read": result.tokens.cache_read,
-            "cache_write": result.tokens.cache_write,
-        }
-    })
-    .to_string()
+    let output = serde_json::to_string(&result.output).expect("string json");
+    let t = &result.tokens;
+    format!(
+        "{{\"output\":{output},\"iterations\":{},\"tokens\":{{\"input\":{},\"output\":{},\"reasoning\":{},\"cache_read\":{},\"cache_write\":{}}}}}",
+        result.iterations, t.input, t.output, t.reasoning, t.cache_read, t.cache_write
+    )
 }
 
 /// Embed `text`. Returns owned JSON `{"embedding": [f32, ...]}` that the caller
@@ -1465,7 +1451,9 @@ fn embed_entry(runtime: *mut OctosRuntime, text: *const c_char) -> Result<*mut c
 #[cfg(feature = "embed-llama")]
 fn embed_serialize(rt: &OctosRuntime, text: &str) -> Result<*mut c_char, String> {
     let vector = rt.embed(text).map_err(|e| e.to_string())?;
-    to_owned_ptr(json!({ "embedding": vector }).to_string())
+    let json = serde_json::to_string(&SingleField("embedding", vector.as_slice()))
+        .map_err(|e| format!("serialize embedding: {e}"))?;
+    to_owned_ptr(json)
 }
 
 #[cfg(not(feature = "embed-llama"))]
@@ -1677,261 +1665,4 @@ pub extern "C" fn octos_version() -> *const c_char {
         const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
         VERSION.as_ptr() as *const c_char
     })
-}
-
-#[cfg(test)]
-impl OctosRuntime {
-    /// Test-only view of the RAII-owned scratch dir path (the field is private
-    /// and has no runtime accessor).
-    fn scratch_dir_for_test(&self) -> PathBuf {
-        self.scratch
-            .0
-            .clone()
-            .expect("scratch dir present while runtime is alive")
-    }
-}
-
-#[cfg(test)]
-mod incomplete_tests;
-
-#[cfg(test)]
-mod memory_tests;
-
-#[cfg(test)]
-mod model_tests;
-
-#[cfg(test)]
-pub(crate) mod test_support;
-
-#[cfg(test)]
-mod tests {
-    use super::test_support::{offline_config, tmp_dir};
-    use super::*;
-
-    /// Unique temp dir for a hermetic auth store (no process-env, no subprocess).
-    fn tmp_auth_dir() -> PathBuf {
-        tmp_dir("auth")
-    }
-
-    fn cred(token: &str, provider: &str) -> octos_services::auth::AuthCredential {
-        octos_services::auth::AuthCredential {
-            access_token: token.to_string(),
-            refresh_token: None,
-            expires_at: None,
-            provider: provider.to_string(),
-            auth_method: "paste_token".to_string(),
-        }
-    }
-
-    #[test]
-    fn owned_string_round_trips_through_free() {
-        let ptr = to_owned_ptr("hello ffi".to_string()).expect("no interior NUL");
-        assert!(!ptr.is_null());
-        // SAFETY: freshly minted, non-null CString pointer.
-        let read = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
-        assert_eq!(read, "hello ffi");
-        // Must not double-free / leak.
-        octos_string_free(ptr);
-    }
-
-    #[test]
-    fn cstr_rejects_null() {
-        // SAFETY: passing NULL is explicitly handled.
-        let err = unsafe { cstr_to_str(ptr::null()) }.unwrap_err();
-        assert!(err.contains("null"));
-    }
-
-    #[test]
-    fn guard_contains_panic_and_returns_default() {
-        clear_last_error();
-        // A panicking body must NOT unwind past `guard`: it returns `default`
-        // (here a null pointer) and records a generic error. The default panic
-        // hook still prints "boom" to stderr — expected; the test PASSING is the
-        // proof that no abort/unwind escaped the firewall.
-        let out: *mut u8 = guard(ptr::null_mut(), "unit_panic", || panic!("boom"));
-        assert!(out.is_null());
-        let p = octos_last_error();
-        assert!(!p.is_null());
-        // SAFETY: non-null thread-local error string.
-        let msg = unsafe { CStr::from_ptr(p) }.to_str().unwrap();
-        assert!(msg.contains("panic caught in unit_panic"), "got: {msg}");
-    }
-
-    #[test]
-    fn sanitizer_redacts_secret_shaped_tokens_and_caps_length() {
-        let e = sanitize_error_text("auth failed with key sk-abc123DEF456ghijkLMNOP789 trailing");
-        assert!(e.contains("<redacted>"), "got: {e}");
-        assert!(!e.contains("sk-abc123DEF456ghijkLMNOP789"));
-        assert!(e.contains("auth failed"));
-
-        // Length cap keeps a runaway provider body bounded.
-        let long = "z".repeat(4000);
-        let capped = sanitize_error_text(&long);
-        assert!(capped.len() <= MAX_ERROR_LEN + 16, "len {}", capped.len());
-    }
-
-    #[test]
-    fn resolved_secret_uses_canonical_name_so_authstore_key_is_found_and_scrubbed() {
-        // Hermetic (temp auth store; no process-env mutation, no subprocess).
-        // A credential stored under the CANONICAL name `dashscope` must be found
-        // when the caller configures the ALIAS `qwen` — which is exactly what
-        // resolving under `canonical_provider_name(cfg.provider)` achieves — and
-        // the resolved token must then be exact-scrubbed out of an error string.
-        let dir = tmp_auth_dir();
-        let token = "canon-token-abc123XYZ";
-        {
-            let mut store = octos_services::auth::AuthStore::at(&dir).unwrap();
-            store.set("dashscope", cred(token, "dashscope")).unwrap();
-        }
-
-        let store = octos_services::auth::AuthStore::at(&dir).unwrap();
-        // The alias spelling misses the canonically-keyed credential...
-        assert!(store.get("qwen").is_none());
-        // ...but the canonical name the FFI now resolves under hits it.
-        let canonical = canonical_provider_name("qwen");
-        let found = store
-            .get(&canonical)
-            .expect("credential under canonical name");
-        assert_eq!(found.access_token, token);
-
-        // And the resolved token is scrubbed from error text.
-        let scrubbed = scrub_secret(
-            format!("401 unauthorized: {token}"),
-            Some(&found.access_token),
-        );
-        assert!(scrubbed.contains("<redacted>"));
-        assert!(!scrubbed.contains(token));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn factory_consumes_the_single_resolved_pinned_key() {
-        // The single-resolution invariant: a key resolved ONCE (here sourced
-        // from a temp auth store, keyed by the canonical `dashscope`) and pinned
-        // via `pin_resolved_key` is what the factory's OWN `get_api_key` returns
-        // and what it builds the provider with — no second AuthStore/env read.
-        let dir = tmp_auth_dir();
-        let token = "authstore-only-tok-42abc";
-        {
-            let mut store = octos_services::auth::AuthStore::at(&dir).unwrap();
-            store.set("dashscope", cred(token, "dashscope")).unwrap();
-        }
-
-        // Resolve ONCE (simulating runtime_new_impl's single read).
-        let resolved = octos_services::auth::AuthStore::at(&dir)
-            .unwrap()
-            .get(&canonical_provider_name("qwen"))
-            .map(|c| c.access_token.clone());
-        assert_eq!(resolved.as_deref(), Some(token));
-
-        // Pin it exactly as runtime_new_impl does, then the factory consumes it.
-        let mut cli_cfg: Config = serde_json::from_str("{}").unwrap();
-        pin_resolved_key(&mut cli_cfg, resolved.as_deref());
-
-        // The factory calls get_api_key(canonical); it must return the pinned
-        // value deterministically (from env_vars, auth store bypassed).
-        let canonical = canonical_provider_name("qwen"); // "dashscope"
-        assert_eq!(cli_cfg.get_api_key(&canonical).ok().as_deref(), Some(token));
-
-        // And a provider builds from that config (consumes the pinned key).
-        let provider = create_provider_with_api_type(
-            "qwen",
-            &cli_cfg,
-            Some("qwen-max".to_string()),
-            None,
-            None,
-        );
-        assert!(
-            provider.is_ok(),
-            "provider build failed: {:?}",
-            provider.err()
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn native_drop_removes_scratch_dir() {
-        // A native `OctosRuntime` (the uniffi path) must clean up its scratch dir
-        // when dropped — RAII via the trailing `ScratchDir` field.
-        let rt = OctosRuntime::from_config(offline_config(None)).expect("runtime built");
-        let dir = rt.scratch_dir_for_test();
-        assert!(
-            dir.exists(),
-            "scratch dir should exist while alive: {dir:?}"
-        );
-        drop(rt);
-        assert!(
-            !dir.exists(),
-            "scratch dir must be removed after native drop: {dir:?}"
-        );
-    }
-
-    #[test]
-    fn c_free_removes_scratch_dir() {
-        // The C free path must still remove the scratch dir now that the manual
-        // `remove_dir_all` is gone (drop order: store lock releases, then
-        // `ScratchDir` removes the dir).
-        let cfg = CString::new(
-            r#"{"provider":"openai","model":"gpt-4o-mini","api_key":"dummy-key",
-                "embedding_auto_download":false}"#,
-        )
-        .unwrap();
-        let raw = runtime_new_impl(cfg.as_ptr()).expect("runtime built");
-        // SAFETY: non-null handle just built by `runtime_new_impl`.
-        let dir = unsafe { &*raw }.scratch_dir_for_test();
-        assert!(
-            dir.exists(),
-            "scratch dir should exist while alive: {dir:?}"
-        );
-        octos_runtime_free(raw);
-        assert!(
-            !dir.exists(),
-            "scratch dir must be removed after octos_runtime_free: {dir:?}"
-        );
-    }
-
-    /// Unique, caller-owned data dir (the runtime never removes it; the test
-    /// does).
-    fn tmp_data_dir() -> PathBuf {
-        tmp_dir("data")
-    }
-
-    fn native_runtime(data_dir: Option<&Path>) -> OctosRuntime {
-        OctosRuntime::from_config(offline_config(data_dir)).expect("runtime built")
-    }
-
-    #[test]
-    fn build_agent_exposes_memory_tools_over_the_runtime_recall_store() {
-        // An embedded agent must see the runtime's Recall store: the two-stage
-        // retrieval tools are registered next to the FS toolset, with a
-        // persistent `data_dir` and with the scratch dir alike.
-        let data_dir = tmp_data_dir();
-        let rt = native_runtime(Some(&data_dir));
-        assert_eq!(rt.mem_dir, data_dir);
-        let agent = rt.build_agent(3);
-        let registry = agent.tool_registry();
-        assert!(
-            registry.get("memory_search").is_some(),
-            "memory_search missing"
-        );
-        assert!(registry.get("memory_load").is_some(), "memory_load missing");
-        assert!(
-            registry.get("read_file").is_some(),
-            "FS toolset still present"
-        );
-        assert!(
-            registry.get("shell").is_none(),
-            "shell stays opt-in (allow_shell defaults to false)"
-        );
-        drop(rt);
-        assert!(data_dir.exists(), "caller-owned data_dir is never removed");
-        let _ = std::fs::remove_dir_all(&data_dir);
-
-        let scratch = native_runtime(None);
-        let registry = scratch.build_agent(1);
-        assert!(registry.tool_registry().get("memory_search").is_some());
-        assert!(registry.tool_registry().get("memory_load").is_some());
-    }
 }

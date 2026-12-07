@@ -7,7 +7,6 @@ use tracing::{info, warn};
 
 use super::Agent;
 use crate::compaction::CompactionPhase;
-use crate::compaction_tiered::Tier1Report;
 use crate::prompt_context::{PromptContextPhase, PromptContextRequest};
 
 impl Agent {
@@ -92,22 +91,7 @@ impl Agent {
         let original_count = messages.len();
         let dropped = split - 1;
         messages.drain(1..split);
-        messages.insert(
-            1,
-            Message {
-                role: MessageRole::System,
-                content: summary_text,
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: chrono::Utc::now(),
-                source: None,
-                participant: None,
-            },
-        );
+        messages.insert(1, Message::system(summary_text));
         self.invalidate_compacted_file_reads();
 
         info!(
@@ -163,59 +147,6 @@ impl Agent {
         // preflight summary too so that conversation is still saved
         // (codex #1618 P2).
         Ok(outcome.summary)
-    }
-
-    /// M8.5 tier 1: cheap per-turn micro-compaction.  Runs the
-    /// [`crate::compaction_tiered::MicroCompactionPolicy`] in-place across the
-    /// current message list so the next LLM request inherits placeholder-
-    /// shaped tool results instead of the original payloads. Runs only when a
-    /// [`crate::compaction_tiered::TieredCompactionRunner`] is wired.
-    ///
-    /// Callers must pass `protected_tool_call_ids` — any tool_call_id listed
-    /// there is left untouched, preserving the M6 contract-gated artifact
-    /// guarantees for pending retry buckets.
-    pub(super) fn run_tier1_compaction(
-        &self,
-        messages: &mut [Message],
-        protected_tool_call_ids: &[String],
-        pass: crate::compaction_tiered::Tier1Pass,
-    ) -> Tier1Report {
-        if self.prompt_context_manager.is_some() {
-            return Tier1Report::default();
-        }
-        let Some(runner) = self.tiered_compaction.as_ref() else {
-            return Tier1Report::default();
-        };
-        let report = runner.run_tier1(messages, protected_tool_call_ids, pass);
-        if report.performed() {
-            self.invalidate_compacted_file_reads();
-            info!(
-                results_pruned = report.results_pruned,
-                bytes_reclaimed = report.bytes_reclaimed,
-                protected = protected_tool_call_ids.len(),
-                "harness M8.5 tier-1 micro-compaction fired"
-            );
-            metrics::counter!(
-                "octos_tier1_compaction_pruned_total",
-                "scope" => "tool_results".to_string(),
-            )
-            .increment(report.results_pruned as u64);
-        }
-        report
-    }
-
-    /// M8.5 tier 2: build the opaque `context_management` payload when the
-    /// attached [`crate::compaction_tiered::TieredCompactionRunner`] has the
-    /// feature enabled and the active provider speaks the Anthropic wire
-    /// format.  Call-sites merge the returned JSON into
-    /// `ChatConfig.context_management`; returning `None` means the request
-    /// should be sent untouched.
-    pub(super) fn build_tier2_context_management(&self) -> Option<serde_json::Value> {
-        if self.prompt_context_manager.is_some() {
-            return None;
-        }
-        let runner = self.tiered_compaction.as_ref()?;
-        runner.build_tier2_payload_for(self.llm.provider_name())
     }
 
     /// Run declarative compaction per-iteration (after M0 message prep). Only

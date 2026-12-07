@@ -4,6 +4,7 @@
 //! - Episode storage (summaries of completed tasks)
 //! - Memory store (long-term, daily notes)
 
+pub mod consolidate;
 pub mod guard;
 
 mod episode;
@@ -29,6 +30,6 @@ pub use recall::{
 };
 pub use record::{MAX_ABSTRACT_BYTES, MAX_BODY_BYTES, MAX_TITLE_BYTES, Record, RecordKind, Trust};
 pub use store::{
-    DEFAULT_DIMENSION as EPISODIC_INDEX_DIMENSION, EpisodeStore, EpisodeStoreLocked,
-    is_episode_store_locked,
+    DEFAULT_DIMENSION as EPISODIC_INDEX_DIMENSION, EmbeddingSpace, EmbeddingSpaceMismatch,
+    EpisodeStore, EpisodeStoreLocked, is_episode_store_locked,
 };

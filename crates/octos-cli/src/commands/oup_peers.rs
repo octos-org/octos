@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use eyre::Result;
-use octos_core::{SessionKey, ui_protocol::*};
+use octos_core::SessionKey;
+use octos_ui_protocol::ui_protocol::*;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -28,7 +29,11 @@ impl OupPeerHost {
     pub(crate) fn event(&self, event: &UiNotification) {
         match event {
             UiNotification::PeerStaged(event) => {
-                self.open_peer(event.clone());
+                // Server-autonomous peers are already opened and started
+                // server-side; avoid opening a duplicate client transport.
+                if event.server_autonomous != Some(true) {
+                    self.open_peer(event.clone());
+                }
             }
             UiNotification::PeerClosed(event) => {
                 let key = SessionKey(format!("{}#{}", event.session_id.base_key(), event.topic));
@@ -140,6 +145,7 @@ impl OupPeerHost {
                 cwd: cwd.to_string_lossy().into_owned(),
                 slug,
                 profile_id: profile_id.to_owned(),
+                server_autonomous: None,
             };
             if let Some(ready) = self.open_peer(event) {
                 ready
@@ -153,6 +159,7 @@ impl OupPeerHost {
     }
 
     pub(crate) async fn close(&self) {
+        self.state.server_runtime().shutdown_autonomous_peers();
         let peers = std::mem::take(&mut *self.peers.lock().unwrap());
         for (stop, _) in peers.values() {
             stop.cancel();
@@ -165,6 +172,7 @@ impl OupPeerHost {
 
 impl Drop for OupPeerHost {
     fn drop(&mut self) {
+        self.state.server_runtime().shutdown_autonomous_peers();
         // Cancellation lets the owner close the OUP transport and settle its
         // server-side work; aborting the task would skip that cleanup.
         for (stop, _) in self.peers.get_mut().unwrap().values() {

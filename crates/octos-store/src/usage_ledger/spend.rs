@@ -78,8 +78,8 @@ impl Attempt {
 }
 
 fn policy(tx: &WriteTransaction, key: &str) -> Result<Option<Policy>> {
-    let table = tx.open_table(POLICIES)?;
-    Ok(table
+    Ok(tx
+        .open_table(POLICIES)?
         .get(key)?
         .map(|v| serde_json::from_str(v.value()))
         .transpose()?)
@@ -143,11 +143,10 @@ impl Attempt {
     fn funds(&self, tx: &WriteTransaction, profile: &str) -> Result<Funds> {
         let profile_policy = policy(tx, &limits_key(profile, None)?)?;
         let profile_revision = profile_policy.as_ref().map_or(0, |p| p.revision);
-        let (daily, session) = match profile_policy.map(|p| p.limits) {
-            Some(SpendLimits::Profile { daily, per_session }) => (daily, per_session),
-            None => (None, None),
-            _ => return Err(eyre::eyre!("invalid profile spend policy")),
-        };
+        let ProfileSpendLimits {
+            daily_microusd: daily,
+            per_session_microusd: session,
+        } = profile_limits(profile_policy.as_ref())?;
         let mut job_revision = 0;
         let mut job_limit = None;
         if let Some(id) = &self.job
@@ -160,7 +159,8 @@ impl Attempt {
             job_limit = lifetime;
         }
         let balances = tx.open_table(BALANCES)?;
-        let mut accounts = Vec::new();
+        let unknown = tx.open_table(UNKNOWN)?;
+        let mut accounts = Vec::with_capacity(3);
         for (key, (scope, limit)) in self.accounts(profile)?.into_iter().zip([
             (SpendScope::Day(self.day), daily),
             (SpendScope::Session, session),
@@ -169,7 +169,7 @@ impl Attempt {
             let (charged, reserved) = balances.get(key.as_str())?.map_or((0, 0), |v| v.value());
             if self.maximum > 0 && limit.is_some() {
                 ensure!(
-                    !cost_unknown(tx, &key, profile, &scope)?,
+                    !cost_unknown_in(&unknown, &key, profile, &scope)?,
                     "Unpriced spend prevents admission for this budget"
                 );
             }
@@ -424,13 +424,12 @@ pub enum SpendSettingsUpdate {
     Stale(SpendSettings),
 }
 
-fn cost_unknown(
-    tx: &WriteTransaction,
+fn cost_unknown_in(
+    unknown: &impl ReadableTable<&'static str, ()>,
     key: &str,
     profile: &str,
     scope: &SpendScope,
 ) -> Result<bool> {
-    let unknown = tx.open_table(UNKNOWN)?;
     Ok(unknown.get(key)?.is_some()
         || (matches!(scope, SpendScope::Session)
             && unknown
@@ -579,6 +578,7 @@ impl PersistentUsageLedger {
         if start.is_some() {
             let day = Utc::now().date_naive();
             let table = tx.open_table(BALANCES)?;
+            let unknown = tx.open_table(UNKNOWN)?;
             let mut balance = |name, key: String, date, scope| -> Result<()> {
                 let (charged_microusd, reserved_microusd) =
                     table.get(key.as_str())?.map_or((0, 0), |v| v.value());
@@ -588,7 +588,7 @@ impl PersistentUsageLedger {
                         utc_date: date,
                         charged_microusd,
                         reserved_microusd,
-                        cost_unknown: cost_unknown(&tx, &key, profile, &scope)?,
+                        cost_unknown: cost_unknown_in(&unknown, &key, profile, &scope)?,
                     },
                 );
                 Ok(())

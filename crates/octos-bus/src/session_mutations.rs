@@ -111,11 +111,7 @@ impl SessionManager {
     fn mutation_paths(&self, key: &SessionKey) -> [PathBuf; 2] {
         [
             self.session_path(key),
-            self.data_dir()
-                .join("users")
-                .join(encode_path_component(key.base_key()))
-                .join("sessions")
-                .join(SessionHandle::topic_filename(key)),
+            per_user_session_path(&self.data_dir(), key),
         ]
     }
 
@@ -132,10 +128,7 @@ impl SessionManager {
         tokio::task::spawn_blocking(move || -> Result<Vec<SessionKey>> {
             let mut keys = requested.clone();
             for base in requested.iter().filter(|key| key.topic().is_none()) {
-                let canonical_dir = root
-                    .join("users")
-                    .join(encode_path_component(base.base_key()))
-                    .join("sessions");
+                let canonical_dir = user_sessions_dir(&root, base.base_key());
                 for (dir, canonical) in [(&canonical_dir, true), (&flat_dir, false)] {
                     let entries = match std::fs::read_dir(dir) {
                         Ok(entries) => entries,

@@ -139,8 +139,13 @@ impl AuthStore {
         self.data.credentials.iter().map(|(k, v)| (k.as_str(), v))
     }
 
-    /// Save to disk with restrictive permissions.
+    /// Save to disk atomically with restrictive (`0600`) permissions set at creation time.
     fn save(&self) -> Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         let dir = self
             .path
             .parent()
@@ -148,24 +153,38 @@ impl AuthStore {
         std::fs::create_dir_all(dir)?;
 
         let json = serde_json::to_string_pretty(&self.data)?;
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("auth.json");
+        let tmp_path = dir.join(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
 
-        // Create file with 0600 permissions atomically (no race window)
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&self.path)?;
+        let write_result = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
             file.write_all(json.as_bytes())?;
-        }
+            file.sync_all()?;
+            Ok(())
+        })();
 
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&self.path, &json)?;
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
         }
 
         Ok(())

@@ -8,14 +8,13 @@ mod matrix_integration;
 mod message_preprocessing;
 pub(crate) mod profile_factory;
 pub mod prompt;
-pub(crate) mod session_ui;
+pub(crate) use crate::gateway_dispatcher::build_profiled_session_key;
 mod skills_handler;
 
 use std::path::PathBuf;
 
 use clap::Args;
 use eyre::{Result, WrapErr};
-use octos_core::{MAIN_PROFILE_ID, SessionKey};
 use tracing::warn;
 
 use super::Executable;
@@ -121,16 +120,6 @@ fn resolve_dispatch_profile_id(
             Ok(None)
         }
     }
-}
-
-pub(crate) fn build_profiled_session_key(
-    profile_id: Option<&str>,
-    channel: &str,
-    chat_id: &str,
-    topic: &str,
-) -> SessionKey {
-    let effective_profile_id = profile_id.unwrap_or(MAIN_PROFILE_ID);
-    SessionKey::with_profile_topic(effective_profile_id, channel, chat_id, topic)
 }
 
 /// #1506 — true when an operator-pinned route (the channel stamped

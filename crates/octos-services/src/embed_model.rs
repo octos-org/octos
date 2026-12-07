@@ -106,6 +106,15 @@ pub fn downloads_allowed(config_flag: Option<bool>) -> bool {
     config_flag.unwrap_or(true)
 }
 
+fn active_downloads() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ACTIVE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
 /// Start a background download of the default model without blocking a
 /// session/profile bootstrap. Existing fetch locking and SHA verification are
 /// shared with the synchronous path, and duplicate first-use callers coalesce.
@@ -113,17 +122,9 @@ pub fn spawn_default_model_download(data_dir: &Path, download: bool) {
     if !downloads_allowed(Some(download)) || model_status(data_dir).complete {
         return;
     }
-    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-        std::sync::OnceLock::new();
     let key = data_dir.to_path_buf();
-    {
-        let mut active = ACTIVE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !active.insert(key.clone()) {
-            return;
-        }
+    if !active_downloads().insert(key.clone()) {
+        return;
     }
     if let Err(error) = std::thread::Builder::new()
         .name("octos-model-download-background".into())
@@ -131,19 +132,11 @@ pub fn spawn_default_model_download(data_dir: &Path, download: bool) {
             if let Err(error) = ensure_default_model(&key, true) {
                 tracing::warn!(%error, "background default embedding model download failed");
             }
-            ACTIVE
-                .get_or_init(Default::default)
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&key);
+            active_downloads().remove(&key);
         })
     {
         tracing::warn!(%error, "failed to spawn background model download");
-        ACTIVE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(data_dir);
+        active_downloads().remove(data_dir);
     }
 }
 
@@ -269,18 +262,87 @@ fn download_and_verify(
             .user_agent(concat!("octos/", env!("CARGO_PKG_VERSION")))
             .build()
             .wrap_err("failed to build the download client")?;
-        let mut response = client
-            .get(source.url)
+        // A leftover prefix from an earlier failed attempt in THIS process
+        // (`.part.<pid>` is process-scoped). Only trust it when its size is
+        // nonzero and strictly smaller than the pinned total.
+        let prefix_bytes = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let mut request = client.get(source.url);
+        if prefix_bytes > 0 && prefix_bytes < source.bytes {
+            tracing::info!(
+                prefix_mb = prefix_bytes / (1024 * 1024),
+                "resuming the embedding model download from the leftover prefix"
+            );
+            request = request.header(reqwest::header::RANGE, format!("bytes={prefix_bytes}-"));
+        }
+        let mut response = request
             .send()
             .await
             .wrap_err("model download request failed")?
             .error_for_status()
             .wrap_err("model download refused")?;
-        let mut file = std::fs::File::create(&part)
-            .wrap_err_with(|| format!("failed to create {}", part.display()))?;
+        let mut resuming = false;
+        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            let (start, end, total_len) = parse_content_range(
+                response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok()),
+            );
+            // A 206 is usable only as the exact resume remainder we asked
+            // for: a nonzero prefix, Content-Range starting at the prefix,
+            // ending at total-1, and the pinned total size. A 206 on a plain
+            // GET (no prefix) or with any other shape is NOT trusted — the
+            // fallback below fetches the full file instead.
+            let valid_resume = prefix_bytes > 0
+                && start == Some(prefix_bytes)
+                && end == Some(source.bytes.saturating_sub(1))
+                && total_len == Some(source.bytes);
+            if valid_resume {
+                resuming = true;
+            } else {
+                // Discard the mismatched response and fetch the full file
+                // with a plain GET within the remaining budget. The fallback
+                // response must pass the SAME strict gate: only an exact 200
+                // is usable — a second 206 (even with a well-formed body) is
+                // not a safe source and would bypass verification.
+                tracing::warn!(
+                    "unexpected Content-Range on resume — fetching the full file instead"
+                );
+                response = client
+                    .get(source.url)
+                    .send()
+                    .await
+                    .wrap_err("model download request failed")?
+                    .error_for_status()
+                    .wrap_err("model download refused")?;
+                if response.status() != reqwest::StatusCode::OK {
+                    bail!(
+                        "model download fallback returned {}; refusing to continue unverified",
+                        response.status()
+                    );
+                }
+            }
+        }
+        let mut file = if resuming {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&part)
+                .wrap_err_with(|| format!("failed to append to {}", part.display()))?
+        } else {
+            std::fs::File::create(&part)
+                .wrap_err_with(|| format!("failed to create {}", part.display()))?
+        };
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
         let mut next_report: u64 = 0;
+        if resuming {
+            // Seed the running hash state from the prefix so the final
+            // whole-file value still matches the pinned release hash.
+            let mut prefix_file = std::fs::File::open(&part)
+                .wrap_err_with(|| format!("failed to read {}", part.display()))?;
+            std::io::copy(&mut prefix_file, &mut hasher).wrap_err("prefix hash read failed")?;
+            total = prefix_bytes;
+        }
         while let Some(chunk) = response
             .chunk()
             .await
@@ -318,4 +380,23 @@ fn download_and_verify(
         tracing::info!(path = %dest.display(), "default embedding model ready");
         Ok(())
     })
+}
+
+/// Parse a `Content-Range: bytes <start>-<end>/<total>` header. Returns
+/// `(start, end, total)`; any field is `None` when the header is absent or
+/// malformed. All three numbers must be present for a 206 to be usable.
+fn parse_content_range(value: Option<&str>) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let Some(value) = value else {
+        return (None, None, None);
+    };
+    let Some(body) = value.trim().strip_prefix("bytes ") else {
+        return (None, None, None);
+    };
+    let Some((range, total)) = body.split_once('/') else {
+        return (None, None, None);
+    };
+    let Some((start, end)) = range.split_once('-') else {
+        return (None, None, None);
+    };
+    (start.parse().ok(), end.parse().ok(), total.parse().ok())
 }

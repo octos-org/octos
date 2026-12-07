@@ -8,7 +8,7 @@
   "tools": [
     {
       "name": "pptx_tool",
-      "description": "Build/edit editable PPTX, render PNG, inspect layout, enforce native QA gates, propose text fit, localize text with OCR (macOS), compare/crop images and record review evidence. No Python, Node or LibreOffice. Read the pptx skill for schemas; action=help lists operations. Outputs are workspace files. Read returned PNGs with read_file to review their pixels; success does not approve design. Use operations to combine crop/OCR/patch/cycle steps in one call; explicit images and review_view return pixels directly to the model. Stops on first failed step; no automatic quality approval.",
+      "description": "Build/edit editable PPTX, render slides, inspect layout, enforce native QA gates, propose text fit, and build compact JPEG review_sheet contact/comparison sheets returned directly in model_media. No Python, Node, ImageMagick or LibreOffice. `cycle` automatically attaches a compact [design|render] review-overview.jpg; use `review_sheet` (with .jpg output and normalized 0..1 boxes) to inspect multiple slides or suspect regions in one call. Standalone top-level `crop` is disabled; bundle mechanical steps with `operations`. Success does not approve design.",
       "concurrency_class": "exclusive",
       "input_schema": {
         "type": "object",
@@ -16,9 +16,21 @@
           "action"
         ],
         "properties": {
-          "design": {"type":"string","description":"Original image for source_lines intake"},
-          "ocr": {"type":"string","description":"Source OCR file for source_lines intake"},
-          "additional_lines": {"type":"array","items":{"type":"object"},"description":"Extra lines observed on the original in OCR canvas coordinates"},
+          "design": {
+            "type": "string",
+            "description": "Original image for source_lines intake"
+          },
+          "ocr": {
+            "type": "string",
+            "description": "For action=source_lines: workspace OCR JSON with {source_sha256, canvas:[w,h], lines:[{text,box:[x,y,w,h]}]}. Never call action=ocr if doctor reports ocr.available=false (e.g. Linux)."
+          },
+          "additional_lines": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Extra lines observed on the original in OCR canvas coordinates"
+          },
           "action": {
             "type": "string",
             "enum": [
@@ -49,20 +61,25 @@
               "qa_check",
               "qa_help",
               "operations",
-              "review_view"
+              "review_view",
+              "review_sheet"
             ]
           },
           "spec": {
-            "type": "string"
+            "type": "string",
+            "description": "Workspace path to the deck JSON spec file."
           },
           "input": {
-            "type": "string"
+            "type": "string",
+            "description": "Workspace path to an input PPTX or image file."
           },
           "output": {
-            "type": "string"
+            "type": "string",
+            "description": "Fresh output file or directory path; actions such as patch/cycle refuse to overwrite existing paths."
           },
           "page": {
-            "type": "string"
+            "type": "string",
+            "description": "Page ID string within the deck spec (e.g. 'p01', 'p17')."
           },
           "width": {
             "type": "integer",
@@ -70,7 +87,8 @@
             "maximum": 8192
           },
           "cycle": {
-            "type": "string"
+            "type": "string",
+            "description": "Path to existing cycle.json (required by raster_overlap, review_pack, review_view)."
           },
           "pack": {
             "type": "string",
@@ -314,7 +332,8 @@
             "type": "array",
             "items": {
               "type": "number"
-            }
+            },
+            "description": "[x, y, width, height] in pixels (NOT [x1, y1, x2, y2])."
           },
           "quad": {
             "type": "array",
@@ -360,14 +379,14 @@
             "items": {
               "type": "object"
             },
-            "description": "operations: ordered ordinary pptx_tool requests, stop at first failure; no nested operations."
+            "description": "For action=operations: ordered array of pptx_tool action objects to run sequentially in one call."
           },
           "images": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "operations: workspace image paths to attach after the steps."
+            "description": "For action=operations: workspace image paths to attach directly to this tool response so no separate read_file call is needed."
           },
           "index": {
             "type": "string",
@@ -389,7 +408,25 @@
           "artwork_layers": {
             "type": "array",
             "description": "patch: rows {page,layers} replace the complete local raster-layer array on selected pages. Each layer has id,image,box,optional rotation,basis; painted above background and below editable text. Relative images use the source spec directory. Included in the same checked cycle.",
-            "items": {"type":"object","required":["page","layers"],"properties":{"page":{"type":"string"},"layers":{"type":"array","items":{"type":"object"}}},"additionalProperties":false}
+            "items": {
+              "type": "object",
+              "required": [
+                "page",
+                "layers"
+              ],
+              "properties": {
+                "page": {
+                  "type": "string"
+                },
+                "layers": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
           },
           "reuse": {
             "type": "object",
@@ -397,7 +434,38 @@
               "path",
               "sha256"
             ],
-            "description": "crop: verified prior receipt binding; reuse only matching input bytes, algorithm and viewport. No visual verdict is reused."
+            "description": "crop (inside operations): verified prior receipt binding; reuse only matching input bytes, algorithm and viewport. No visual verdict is reused."
+          },
+          "items": {
+            "type": "array",
+            "items": {},
+            "description": "For review_sheet: 1..16 items, each either an image path string, {label, image, box?}, or a side-by-side comparison {label, left, middle?, right, box?, left_box?, middle_box?, right_box?}. box accepts [x,y,w,h] in 0..1 normalized fractions (auto-aligning mismatched resolutions) or left-image pixels."
+          },
+          "columns": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4,
+            "description": "For review_sheet grid mode (single-tile items): number of columns (1..4, auto-selected if omitted)."
+          },
+          "tile_width": {
+            "type": "integer",
+            "minimum": 160,
+            "maximum": 1600,
+            "description": "For review_sheet: width in pixels per tile (default 760 for pairs, 560 for triplets, 800 for grids)."
+          },
+          "attach": {
+            "type": "boolean",
+            "description": "For review_sheet (default true) and compare (default false): attach output image directly in model_media."
+          },
+          "attach_preview": {
+            "type": "boolean",
+            "description": "For cycle (default true): attach auto-generated compact review-overview.jpg directly in model_media."
+          },
+          "max_width": {
+            "type": "integer",
+            "minimum": 160,
+            "maximum": 4096,
+            "description": "For compare: optional maximum width in pixels for the 3-panel comparison output."
           }
         }
       },

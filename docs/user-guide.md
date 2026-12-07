@@ -57,7 +57,6 @@ octos serve (control plane + dashboard, ~140 REST endpoints)
        │     Full enabled tool set sent each turn; spawn_only auto-routes to background
        ├── Sandbox (bwrap / sandbox-exec / Docker / Windows AppContainer)
        ├── Pipeline Engine (DOT graphs, per-node model, bounded fan-out)
-       ├── Swarm Dispatcher (/api/swarm/dispatch — fan-out to N sub-agents)
        ├── Sub-agent Output Router (M8.7 — summarize + persist transcript)
        ├── Task Supervisor (bounded fan-out, orphan-task reaper, runtime recovery)
        ├── Session Store (JSONL, sticky thread_id, committed_seq, three-tier compaction)
@@ -1145,7 +1144,6 @@ There are three sub-agent surfaces:
 | `spawn` (`mode: "sync"`) | One child, parent blocks | Inline in same turn |
 | `spawn` (`mode: "background"`) | One child, parent continues | New inbound message via gateway |
 | `delegate` | One scoped child, parent blocks | Summary inline + transcript file (M8.7 sub-agent output router) |
-| `/api/swarm/dispatch` | N parallel sub-agents | Aggregated artifacts, validator-gated, per-dispatch ledger |
 
 ```
 User: Research this topic in depth using a sub-agent
@@ -1170,8 +1168,6 @@ Sub-agents can use different LLM models via `sub_providers`:
 ```
 
 **Sub-agent output router (M8.7)**: long sub-agent transcripts are summarized by `AgentSummaryGenerator` and the compact summary is surfaced in parent context, while the full transcript is persisted to disk for later inspection. This keeps parent context small even when delegating large research tasks.
-
-**Swarm dispatch**: for fan-out workloads use the swarm API instead of multiple spawns. A swarm dispatch fans a contract to N sub-agents, aggregates artifacts, runs them through a validator, and rolls cost up to the parent. State persisted at `crates/octos-swarm/src/persistence.rs`; ledger at `crates/octos-swarm/src/ledger.rs`.
 
 **`spawn_only` skill tools auto-route to background**: any plugin tool whose manifest declares `spawn_only: true` is intercepted at the execution layer (`crates/octos-agent/src/agent/execution.rs`) and forced into background mode regardless of caller intent. The agent gets an immediate "task started" acknowledgement, and the result is delivered later as a new inbound message. Sub-agents cannot spawn further sub-agents (deny-wins via `group:delegated`).
 
@@ -1213,6 +1209,39 @@ The heartbeat service reads `.octos/HEARTBEAT.md` every 30 minutes and sends its
 <!-- .octos/HEARTBEAT.md -->
 Check for new issues in the GitHub repo and summarize any urgent ones.
 ```
+
+### 11.10b Delivered Files: Outputs, Preview, Download and Recovery
+
+Tools that hand files back to you (`send_file`, and background tool results
+surfaced as `files_to_send`) produce **delivered files**. The server keeps a
+tenant-owned copy of each delivered file under per-profile retention-bounded
+storage, and the client's **Outputs** area lists them for preview and
+download (see the [Octoscode Web](https://github.com/octos-org/octoscode-web)
+client for the actual UI; this guide covers the server behaviour).
+
+**Download**: `GET /api/files/{filename}` (or the query variant) serves the
+file. Delivered files are profile-scoped: the server resolves them only when
+the requesting profile actually owns the delivered path — a file another
+profile delivered is never served (`403 access denied`), and there is no
+cross-profile fallback. Ordinary workspace files go through the same scoped
+resolution and are read with no-follow semantics.
+
+**Retention and eviction**: delivered copies are bounded per profile by
+total bytes — 50 GiB by default; the entry count is **unlimited by default**
+and only capped if you configure `max_entries` (no TTL or implicit count
+limit exists). When retention evicts a copy, the download endpoint answers
+`410` with `artifact_cleaned` — the copy is gone for good and the content
+must be regenerated from its source. Retention never touches your original
+workspace files, only the served copies.
+
+**Recovery after reopen/reconnect**: delivered copies persist on disk and do
+not depend on a live socket. The delivery event itself (`file/attached`,
+negotiated as `event.file_attached.v1`) is a durable ledger record: after a
+reconnect it is replayed as part of the event catch-up, and the client
+de-duplicates it against the manifest or you simply re-open the file from
+Outputs. Ownership stays profile- and exact-path-scoped — no cross-profile
+or cross-workspace sharing — and a copy remains recoverable until retention
+evicts it.
 
 ---
 

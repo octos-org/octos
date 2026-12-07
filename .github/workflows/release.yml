@@ -53,6 +53,10 @@ jobs:
           fi
 
   build-macos-arm:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     needs: check-version
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos-arm'
     runs-on: macos-15
@@ -92,6 +96,11 @@ jobs:
         shell: bash
         run: ./scripts/bundle-release.sh octos-bundle-aarch64-apple-darwin.tar.gz
 
+      # Attest build provenance for the bundle and its sidecar (pinned full SHA).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: octos-bundle-*
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-arm
@@ -103,6 +112,10 @@ jobs:
             octos-bundle-aarch64-apple-darwin.tar.gz.sha256
 
   build-linux-x86:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     needs: check-version
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux-x86'
     runs-on: ubuntu-latest
@@ -139,6 +152,11 @@ jobs:
         shell: bash
         run: ./scripts/bundle-release.sh octos-bundle-x86_64-unknown-linux-gnu.tar.gz
 
+      # Attest build provenance for the bundle and its sidecar (pinned full SHA).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: octos-bundle-*
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-x86
@@ -148,6 +166,10 @@ jobs:
             octos-bundle-x86_64-unknown-linux-gnu.tar.gz.sha256
 
   build-linux-arm:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     needs: check-version
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux-arm'
     runs-on: ubuntu-24.04-arm
@@ -186,6 +208,11 @@ jobs:
         shell: bash
         run: ./scripts/bundle-release.sh octos-bundle-aarch64-unknown-linux-gnu.tar.gz
 
+      # Attest build provenance for the bundle and its sidecar (pinned full SHA).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: octos-bundle-*
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-arm
@@ -195,6 +222,10 @@ jobs:
             octos-bundle-aarch64-unknown-linux-gnu.tar.gz.sha256
 
   build-windows:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     needs: check-version
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
@@ -233,6 +264,11 @@ jobs:
       - name: Bundle
         shell: bash
         run: ./scripts/bundle-release.sh octos-bundle-x86_64-pc-windows-msvc.zip
+
+      # Attest build provenance for the bundle and its sidecar (pinned full SHA).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: octos-bundle-*
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -276,9 +312,37 @@ jobs:
   #         cache-from: type=gha
   #         cache-to: type=gha,mode=max
 
+  verify-provenance:
+    name: Verify build provenance for all bundles
+    needs: [build-macos-arm, build-linux-x86, build-linux-arm, build-windows]
+    if: ${{ !failure() && !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: artifacts
+
+      - name: Verify attestations for every bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          found=0
+          while IFS= read -r bundle; do
+            found=1
+            echo "Verifying provenance for $bundle"
+            gh attestation verify "$bundle" --repo octos-org/octos
+          done < <(find artifacts -name 'octos-bundle-*' ! -name '*.sha256' | sort)
+          if [ "$found" -eq 0 ]; then
+            echo "::error::no bundle found to verify"
+            exit 1
+          fi
+
   publish:
     if: ${{ !failure() && !cancelled() && (github.event_name == 'push' || inputs.tag != '') }}
-    needs: [build-macos-arm, build-linux-x86, build-linux-arm, build-windows]
+    needs: [verify-provenance]
     runs-on: ubuntu-latest
     permissions:
       contents: write

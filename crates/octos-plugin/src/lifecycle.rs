@@ -34,7 +34,7 @@ use tokio::process::Command;
 
 /// Environment variables blocked inside lifecycle step execution.
 ///
-/// Mirrors `octos_core::BLOCKED_ENV_VARS`. The two lists MUST stay in sync —
+/// Mirrors `octos_runtime_support::BLOCKED_ENV_VARS`. The two lists MUST stay in sync —
 /// the `blocked_env_vars_match_core_canonical_list` test in
 /// `tests/lifecycle_sandbox.rs` compares the exported constants directly. If
 /// you add or remove a variable here, update the canonical core list too.

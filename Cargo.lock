@@ -81,6 +81,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aligned"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee4508988c62edf04abd8d92897fca0c2995d907ce1dfeaf369dac3716a40685"
+dependencies = [
+ "as-slice",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -115,6 +124,12 @@ checksum = "819e7219dbd41043ac279b19830f2efc897156490d7fd6ea916720117ee66311"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "anes"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b46cbb362ab8752921c97e041f5e366ee6297bd428a31275b9fcf1e380f7299"
 
 [[package]]
 name = "anndists"
@@ -246,6 +261,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "as-slice"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "516b6b4f0e40d50dcda9365d53964ec74560ad4284da2e7fc97122cd83174516"
+dependencies = [
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -727,6 +751,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cast"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
+
+[[package]]
 name = "cbc"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -925,6 +955,33 @@ name = "chunked_transfer"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
+
+[[package]]
+name = "ciborium"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42e69ffd6f0917f5c029256a24d0161db17cea3997d185db0d35926308770f0e"
+dependencies = [
+ "ciborium-io",
+ "ciborium-ll",
+ "serde",
+]
+
+[[package]]
+name = "ciborium-io"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05afea1e0a06c9be33d539b876f1ce3692f4afea2cb41f740e7743225ed1c757"
+
+[[package]]
+name = "ciborium-ll"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
+dependencies = [
+ "ciborium-io",
+ "half",
+]
 
 [[package]]
 name = "cipher"
@@ -1273,6 +1330,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "criterion"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2b12d017a929603d80db1831cd3a24082f8137ce19c69e6447f54f5fc8d692f"
+dependencies = [
+ "anes",
+ "cast",
+ "ciborium",
+ "clap",
+ "criterion-plot",
+ "is-terminal",
+ "itertools",
+ "num-traits",
+ "once_cell",
+ "oorandom",
+ "plotters",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "tinytemplate",
+ "walkdir",
+]
+
+[[package]]
+name = "criterion-plot"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b50826342786a51a89e2da3a28f1c32b06e387201bc2d19791f622c673706b1"
+dependencies = [
+ "cast",
+ "itertools",
+]
+
+[[package]]
 name = "cron"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1435,6 +1528,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.114",
+]
+
+[[package]]
+name = "cvt"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2ae9bf77fbf2d39ef573205d554d87e86c12f1994e9ea335b0651b9b278bcf1"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -2603,6 +2705,20 @@ checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
 dependencies = [
  "libc",
  "winapi",
+]
+
+[[package]]
+name = "fs_at"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14af6c9694ea25db25baa2a1788703b9e7c6648dcaeeebeb98f7561b5384c036"
+dependencies = [
+ "aligned",
+ "cfg-if",
+ "cvt",
+ "libc",
+ "nix 0.29.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4511,6 +4627,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "is-terminal"
+version = "0.4.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
+dependencies = [
+ "hermit-abi",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "is-wsl"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5602,6 +5729,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "oasp-sdk"
+version = "0.1.0"
+source = "git+https://github.com/OminiX-ai/oasp-sdk-rs.git?tag=v0.1.0#9324d8340cffd0cc1b971487db69647e9bb674dd"
+dependencies = [
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "oauth2"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5691,6 +5833,7 @@ dependencies = [
  "eyre",
  "flate2",
  "fs2",
+ "fs_at",
  "futures",
  "gix",
  "glob",
@@ -5709,6 +5852,9 @@ dependencies = [
  "octos-memory",
  "octos-plugin",
  "octos-research",
+ "octos-runtime-support",
+ "octos-store",
+ "octos-ui-protocol",
  "pdf-extract",
  "portable-pty",
  "redb",
@@ -5738,9 +5884,11 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "url",
+ "uuid",
  "walkdir",
  "webbrowser",
  "which 7.0.3",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5766,6 +5914,8 @@ dependencies = [
  "mailparse",
  "metrics",
  "octos-core",
+ "octos-runtime-support",
+ "octos-ui-protocol",
  "reqwest 0.12.28",
  "rustix",
  "rustls",
@@ -5789,12 +5939,14 @@ name = "octos-cli"
 version = "2.1.0"
 dependencies = [
  "argon2",
+ "async-imap",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "cap-primitives",
  "chacha20poly1305",
  "chrono",
+ "chrono-tz",
  "clap",
  "clap_complete",
  "color-eyre",
@@ -5806,6 +5958,7 @@ dependencies = [
  "fs2",
  "futures",
  "getrandom 0.2.17",
+ "hmac 0.12.1",
  "hyper-util",
  "iana-time-zone",
  "image",
@@ -5824,8 +5977,11 @@ dependencies = [
  "octos-llm",
  "octos-memory",
  "octos-plugin",
+ "octos-runtime-support",
+ "octos-server",
  "octos-services",
  "octos-store",
+ "octos-ui-protocol",
  "octos-workflows",
  "office",
  "open",
@@ -5851,6 +6007,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
  "tokio-util",
  "toml",
@@ -5868,9 +6025,7 @@ dependencies = [
 name = "octos-core"
 version = "2.1.0"
 dependencies = [
- "base64 0.22.1",
  "chrono",
- "eyre",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5884,7 +6039,7 @@ name = "octos-diagnostics"
 version = "2.1.0"
 dependencies = [
  "eyre",
- "octos-core",
+ "octos-ui-protocol",
  "reqwest 0.12.28",
  "serde_json",
 ]
@@ -5949,6 +6104,7 @@ dependencies = [
  "octos-fleet",
  "octos-llm",
  "octos-memory",
+ "octos-runtime-support",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -5969,6 +6125,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "metrics",
+ "oasp-sdk",
  "octos-core",
  "redb",
  "reqwest 0.12.28",
@@ -5978,6 +6135,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tracing",
 ]
 
@@ -5987,12 +6145,15 @@ version = "2.1.0"
 dependencies = [
  "bincode",
  "chrono",
+ "criterion",
  "eyre",
  "fs2",
  "hnsw_rs",
  "octos-core",
+ "octos-llm",
  "redb",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6068,6 +6229,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "octos-runtime-support"
+version = "2.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "eyre",
+ "octos-core",
+ "serde",
+ "serde_json",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "octos-sandbox"
 version = "0.1.0"
 dependencies = [
@@ -6082,25 +6256,115 @@ dependencies = [
 ]
 
 [[package]]
+name = "octos-server"
+version = "2.1.0"
+dependencies = [
+ "argon2",
+ "async-imap",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "cap-primitives",
+ "chacha20poly1305",
+ "chrono",
+ "chrono-tz",
+ "colored 2.2.0",
+ "dirs",
+ "dunce",
+ "eyre",
+ "flate2",
+ "fs2",
+ "futures",
+ "getrandom 0.2.17",
+ "hmac 0.12.1",
+ "hyper-util",
+ "iana-time-zone",
+ "image",
+ "lettre",
+ "libc",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "oauth2",
+ "octos-agent",
+ "octos-bus",
+ "octos-core",
+ "octos-diagnostics",
+ "octos-embed-llama",
+ "octos-fleet",
+ "octos-fleet-worker",
+ "octos-llm",
+ "octos-memory",
+ "octos-plugin",
+ "octos-runtime-support",
+ "octos-sandbox",
+ "octos-services",
+ "octos-store",
+ "octos-ui-protocol",
+ "octos-workflows",
+ "office",
+ "open",
+ "percent-encoding",
+ "psl",
+ "qrcode",
+ "quick-xml 0.37.5",
+ "rand 0.8.8",
+ "regex",
+ "reqwest 0.12.28",
+ "rmcp",
+ "rusqlite",
+ "rustix",
+ "rustls",
+ "rustls-native-certs",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2 0.10.9",
+ "subtle",
+ "sysinfo",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.26.2",
+ "tokio-util",
+ "toml",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "octos-services"
 version = "2.1.0"
 dependencies = [
  "async-trait",
+ "cap-primitives",
  "chrono",
+ "colored 2.2.0",
  "dirs",
  "eyre",
  "flate2",
+ "fs2",
  "futures",
  "octos-agent",
  "octos-bus",
  "octos-core",
  "octos-llm",
  "octos-memory",
+ "octos-plugin",
+ "octos-runtime-support",
  "octos-store",
+ "regex",
  "reqwest 0.12.28",
  "rustix",
  "serde",
  "serde_json",
+ "serde_norway",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -6109,6 +6373,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wiremock",
+ "zip",
 ]
 
 [[package]]
@@ -6122,6 +6387,7 @@ dependencies = [
  "fs2",
  "getrandom 0.2.17",
  "octos-core",
+ "octos-ui-protocol",
  "redb",
  "rusqlite",
  "serde",
@@ -6133,19 +6399,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "octos-swarm"
+name = "octos-ui-protocol"
 version = "2.1.0"
 dependencies = [
- "async-trait",
- "eyre",
- "metrics",
- "octos-agent",
- "redb",
+ "chrono",
+ "octos-core",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -6178,11 +6439,18 @@ dependencies = [
 name = "office"
 version = "1.0.0"
 dependencies = [
+ "chrono",
+ "colored 2.2.0",
+ "dirs",
  "eyre",
  "image",
+ "octos-core",
+ "octos-runtime-support",
  "quick-xml 0.37.5",
+ "regex",
  "serde",
  "serde_json",
+ "tempfile",
  "zip",
 ]
 
@@ -6197,6 +6465,12 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "oorandom"
+version = "11.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "opaque-debug"
@@ -6601,6 +6875,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
+name = "plotters"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5aeb6f403d7a4911efb1e33402027fc44f29b5bf6def3effcc22d7bb75f2b747"
+dependencies = [
+ "num-traits",
+ "plotters-backend",
+ "plotters-svg",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
+name = "plotters-backend"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df42e13c12958a16b3f7f4386b9ab1f3e7933914ecea48da7139435263a4172a"
+
+[[package]]
+name = "plotters-svg"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51bae2ac328883f7acdfea3d66a7c35751187f870bc81f94563733a154d7a670"
+dependencies = [
+ "plotters-backend",
+]
+
+[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6788,6 +7090,21 @@ checksum = "962200e2d7d551451297d9fdce85138374019ada198e30ea9ede38034e27604c"
 dependencies = [
  "parking_lot",
 ]
+
+[[package]]
+name = "psl"
+version = "2.1.272"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70b928ade224b9bfe37560c36d45ebbb2bfc8aaa4dcd408b3fa7dbf1ad13cb9f"
+dependencies = [
+ "psl-types",
+]
+
+[[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "psm"
@@ -9018,6 +9335,16 @@ checksum = "42d3e9c45c09de15d06dd8acf5f4e0e399e85927b7f00711024eb7ae10fa4869"
 dependencies = [
  "displaydoc",
  "zerovec",
+]
+
+[[package]]
+name = "tinytemplate"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be4d6b5f19ff7664e8c98d03e2139cb510db9b0a60b55f8e8709b689d939b6bc"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

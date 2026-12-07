@@ -130,7 +130,10 @@ impl Entry {
 
     /// Publish a loose Git object by linking a complete read-only file.
     pub fn install_object(&self, bytes: &[u8]) -> io::Result<()> {
-        let tmp = format!(".octos-{}.tmp", octos_core::ui_protocol::TurnId::new().0);
+        let tmp = format!(
+            ".octos-{}.tmp",
+            octos_ui_protocol::ui_protocol::TurnId::new().0
+        );
         let mut f = File::from(openat(
             &self.parent,
             tmp.as_str(),

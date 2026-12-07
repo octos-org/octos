@@ -12,7 +12,7 @@
 /// trained so prefixes stay meaningful). Vectors already shorter than `out`
 /// pass through unchanged.
 pub fn mrl_truncate(v: &[f32], out: usize) -> Vec<f32> {
-    let head = if out >= v.len() { v } else { &v[..out] };
+    let head = &v[..out.min(v.len())];
     let norm = head.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm < f32::EPSILON {
         return head.to_vec();
@@ -38,11 +38,14 @@ impl QuantizedVector {
             };
         }
         let scale = absmax / 127.0;
-        let data = v
-            .iter()
-            .map(|x| (x / scale).round().clamp(-127.0, 127.0) as i8)
-            .collect();
-        Self { scale, data }
+        let inv = 1.0 / scale;
+        Self {
+            scale,
+            data: v
+                .iter()
+                .map(|x| (x * inv).round().clamp(-127.0, 127.0) as i8)
+                .collect(),
+        }
     }
 
     pub(crate) fn to_f32(&self) -> Vec<f32> {
@@ -51,6 +54,16 @@ impl QuantizedVector {
 
     pub fn dimension(&self) -> usize {
         self.data.len()
+    }
+
+    /// Zero-allocation header validation: returns the encoded dimension when
+    /// `bytes` has a valid `[dim: u16 LE][scale: f32 LE][int8 × dim]` layout.
+    pub(crate) fn header_dim(bytes: &[u8]) -> Option<usize> {
+        if bytes.len() < 6 {
+            return None;
+        }
+        let dim = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+        (bytes.len() - 6 == dim).then_some(dim)
     }
 
     /// Compact on-disk form: `[dim: u16 LE][scale: f32 LE][int8 × dim]`.
@@ -63,18 +76,11 @@ impl QuantizedVector {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 6 {
-            return None;
-        }
-        let dim = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+        Self::header_dim(bytes)?;
         let scale = f32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
-        let data = &bytes[6..];
-        if data.len() != dim {
-            return None;
-        }
         Some(Self {
             scale,
-            data: data.iter().map(|&b| b as i8).collect(),
+            data: bytes[6..].iter().map(|&b| b as i8).collect(),
         })
     }
 }

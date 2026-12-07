@@ -9,15 +9,15 @@ use std::collections::HashSet;
 use tokio::process::Command;
 
 // The provider-secret machinery (the injection denylist, the heuristic, AND the
-// runtime-registered-secret registry) lives in `octos_core::env_hygiene` (the
+// runtime-registered-secret registry) lives in `octos_runtime_support::env_hygiene` (the
 // bottom crate), so it is the SINGLE source consulted by BOTH this subprocess
 // sanitiser AND octos-core's controller-side git sanitiser. A name registered
 // via `register_secret_env_names` (re-exported unchanged at
 // `octos_agent::register_secret_env_names`) is therefore stripped from EVERY
 // spawned subprocess — sandboxed worker git ops AND controller-side git ops.
 use crate::sandbox::BLOCKED_ENV_VARS;
-pub use octos_core::register_secret_env_names;
-use octos_core::{
+pub use octos_runtime_support::register_secret_env_names;
+use octos_runtime_support::{
     is_registered_secret_env_name, is_secret_env_name, sanitize_git_config_group_env,
 };
 
@@ -87,12 +87,22 @@ fn is_always_retain_env_name(name: &str) -> bool {
     upper.starts_with("LC_")
 }
 
-/// Names the harness itself injects into plugin processes; the strict
-/// allowlist gate must not strip these because the wrapper later sets
-/// them to plumb harness identity (session id, work dir, event sink).
+/// Exact names the harness itself injects into plugin processes; the strict
+/// allowlist gate retains only these explicit plumbing vars rather than a
+/// blanket `OCTOS_*` prefix (which could leak internal host config vars).
+const HARNESS_ENV_NAMES: &[&str] = &[
+    "OCTOS_EVENT_SINK",
+    "OCTOS_SESSION_ID",
+    "OCTOS_TASK_ID",
+    "OCTOS_HARNESS_SESSION_ID",
+    "OCTOS_HARNESS_TASK_ID",
+    "OCTOS_WORK_DIR",
+    "OCTOS_SESSION_WORKSPACE",
+];
+
 fn is_harness_env_name(name: &str) -> bool {
     let upper = normalize_env_name(name);
-    upper.starts_with("OCTOS_")
+    HARNESS_ENV_NAMES.iter().any(|&n| upper == n)
 }
 
 /// Strict variant of [`should_forward_env_name`] for plugin tools that
