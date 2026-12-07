@@ -89,18 +89,9 @@ if number:
         if "how to revert" not in body.lower():
             errors.append("deletes code; body needs a 'How to Revert / Restore' section")
     # core-review-ok counts only when BH3GEI added it, and only for trusted authors.
-    events = gh(f"repos/{REPO}/issues/{number}/events?per_page=100")
-
-    def labeled_by_bh3gei(name):
-        return author in TRUSTED and name in labels and any(
-            e["event"] == "labeled" and e["label"]["name"] == name and e["actor"]["login"] == "BH3GEI"
-            for e in events)
-
-    core_ok = labeled_by_bh3gei("core-review-ok")
-    # One-off exemption from the Gate/Receipt/Evidence naming rule, for landing
-    # #3346, #3348 and #3450 per Yao's 12-07 rule (land every open PR, fix after).
-    # Only BH3GEI can grant it; the slimming line removes this exemption afterwards.
-    ceremony_ok = labeled_by_bh3gei("ceremony-ok")
+    core_ok = author in TRUSTED and "core-review-ok" in labels and any(
+        e["event"] == "labeled" and e["label"]["name"] == "core-review-ok" and e["actor"]["login"] == "BH3GEI"
+        for e in gh(f"repos/{REPO}/issues/{number}/events?per_page=100"))
     if sum(f["additions"] - f["deletions"] for f in files if f["filename"].endswith(".md")) > 100 and not core_ok:
         errors.append("more than 100 new lines of Markdown")
     if "allow-lint-ok" not in labels:
@@ -133,11 +124,11 @@ if number:
                 if re.search(SELF_CHECK, line, re.I) and not re.search(HASH_OK_PATHS, path, re.I):
                     errors.append(f"{path}: adds an inode or confirm/marker-file self-check: {line[1:].strip()[:100]}")
                 m = re.search(r"\b(struct|enum|trait|mod)\s+(\w+)", line)
-                if m and words(m.group(2)) & CEREMONY and not ceremony_ok:
+                if m and words(m.group(2)) & CEREMONY:
                     errors.append(f"{path}: new {m.group(1)} {m.group(2)}; no Gate/Receipt/Evidence/Proof-style wrappers")
             if f["status"] == "added" and "smoke" in path.lower():
                 errors.append(f"new file {path}; no smoke tests (Yao 12-01)")
-            if f["status"] == "added" and words(os.path.basename(path)) & CEREMONY and not ceremony_ok:
+            if f["status"] == "added" and words(os.path.basename(path)) & CEREMONY:
                 errors.append(f"new file {path}; no Gate/Receipt/Evidence/Proof-style modules")
             if f["status"] == "added" and path.startswith(("scripts/", ".github/")) and author not in REVIEWERS:
                 errors.append(f"new file {path}; only core maintainers add scripts or CI files")
