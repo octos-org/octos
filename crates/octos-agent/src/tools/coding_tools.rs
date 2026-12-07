@@ -26,7 +26,7 @@ use super::{
     ConcurrencyClass, TOOL_APPROVAL_CTX, TOOL_CTX, Tool, ToolApprovalDecision, ToolApprovalRequest,
     ToolContext, ToolResult,
 };
-use crate::policy::{ApprovalPolicy, CommandPolicy, Decision, FileAccessMode, FilesystemScope};
+use crate::policy::{ApprovalPolicy, CommandPolicy, Decision, FilesystemScope};
 use crate::sandbox::Sandbox;
 use crate::subprocess_env::{EnvAllowlist, sanitize_command_env};
 use crate::task_supervisor::TaskStatus;
@@ -2867,7 +2867,6 @@ struct ViewImageInput {
 pub struct ViewImageTool {
     base_dir: PathBuf,
     filesystem_scope: FilesystemScope,
-    file_access: FileAccessMode,
 }
 
 impl ViewImageTool {
@@ -2875,17 +2874,11 @@ impl ViewImageTool {
         Self {
             base_dir: base_dir.into(),
             filesystem_scope: FilesystemScope::Workspace,
-            file_access: FileAccessMode::ReadWrite,
         }
     }
 
     pub fn with_filesystem_scope(mut self, filesystem_scope: FilesystemScope) -> Self {
         self.filesystem_scope = filesystem_scope;
-        self
-    }
-
-    pub fn with_file_access(mut self, file_access: FileAccessMode) -> Self {
-        self.file_access = file_access;
         self
     }
 }
@@ -2957,10 +2950,6 @@ impl Tool for ViewImageTool {
     }
 
     async fn execute_with_context(&self, _ctx: &ToolContext, args: &Value) -> Result<ToolResult> {
-        // `view_image` is read-only; both ReadOnly and ReadWrite modes permit
-        // reads. The field is held for symmetry with other file tools and so
-        // a future write-only mode can deny here without an API break.
-        let _ = self.file_access;
         let input: ViewImageInput =
             serde_json::from_value(args.clone()).wrap_err("invalid view_image input")?;
         let Some(path) = input

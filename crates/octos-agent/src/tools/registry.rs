@@ -1850,11 +1850,8 @@ impl ToolRegistry {
         //
         // `view_image` inherits the workspace filesystem scope so it can only
         // read images inside the active project.
-        registry.register(
-            ViewImageTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
+        registry
+            .register(ViewImageTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
         // `view_video`: the same scope rules, for the models that take video.
         registry.register(
             super::coding_tools::ViewVideoTool::new(cwd)
@@ -2079,11 +2076,8 @@ impl ToolRegistry {
         // #972 / M14-B P1: re-register cwd-bound `view_image` and refresh the
         // dynamic-discovery catalog so `tool_search` / `tool_suggest` reflect
         // the rebound workspace's tool surface.
-        registry.register(
-            ViewImageTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
+        registry
+            .register(ViewImageTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
         // `view_video`: the same scope rules, for the models that take video.
         registry.register(
             super::coding_tools::ViewVideoTool::new(cwd)
