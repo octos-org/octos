@@ -306,11 +306,6 @@ pub(super) const APPUI_METHOD_PEER_GATHER: &str = "peer/gather";
 /// UPCR-2026-034 `peer/model/set`: the ORIGINATOR changes (or clears) an
 /// existing peer's configured model lane; applies from the peer's next turn.
 pub(super) const APPUI_METHOD_PEER_MODEL_SET: &str = "peer/model/set";
-/// Issue #3494 (UPCR-2026-071) `peer/host/rotate`: the authenticated owner
-/// of a host-owned app peer rotates its host token. The old token is
-/// validated before minting; the new token appears in the result ONCE and
-/// is never logged; the old digest is invalidated atomically.
-pub(super) const APPUI_METHOD_PEER_HOST_ROTATE: &str = "peer/host/rotate";
 /// UPCR-2026-034 `peer/context/open`: open (idempotently) a bound request
 /// context of a host-owned app peer — a separate transcript, workspace and
 /// child memory namespace under the peer, with a kernel-derived session key.

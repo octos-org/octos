@@ -6,6 +6,12 @@ use super::*;
 /// old token fails closed with the previous digest intact. The new token is
 /// returned once in the result and never written to tool args, logs, events
 /// or approvals.
+/// Issue #3494 (UPCR-2026-071) `peer/host/rotate`: the authenticated owner
+/// of a host-owned app peer rotates its host token. The old token is
+/// validated before minting; the new token appears in the result ONCE and
+/// is never logged; the old digest is invalidated atomically.
+pub(super) const APPUI_METHOD_PEER_HOST_ROTATE: &str = "peer/host/rotate";
+
 pub(super) async fn raw_peer_host_rotate(
     state: &Arc<AppState>,
     request: &RpcRequest<Value>,
