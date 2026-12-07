@@ -2038,6 +2038,10 @@ pub(super) async fn run_standalone_turn(
         //     drain), rendered verbatim as the peer's next user turn.
         if peer_handoff_allowed_for_session(&session_id) {
             let send_profile_id = session_runtime.profile.profile_id.clone();
+            // Issue #3494: the authenticated connection that owns this turn —
+            // a host-owned peer accepts peer/input only from its CURRENT
+            // host connection, not from a spoofed originator string.
+            let caller_connection_id = ws.connection_id().0;
             let send_peers_root = session_runtime.profile.data_dir.join("peers");
             // #436 P1 #6 — the ORIGINATOR identity of THIS calling session,
             // captured at wire time. Only the session that staged the peer may
@@ -2078,6 +2082,7 @@ pub(super) async fn run_standalone_turn(
                         &send_turn_id,
                         req,
                         input_scope,
+                        caller_connection_id,
                     )
                 });
             let answer = peer_send_input_answer_callback(
