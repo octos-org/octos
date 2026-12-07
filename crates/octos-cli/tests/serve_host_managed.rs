@@ -301,4 +301,35 @@ mod serve_host_managed {
             "host: {host:?}"
         );
     }
+
+    #[test]
+    fn disable_query_token_rejects_url_token_but_bearer_works() {
+        let _serial = serial_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = command(dir.path())
+            .arg("--disable-query-token")
+            .spawn()
+            .unwrap();
+        send_tokens(&mut child, EXTERNAL);
+        let port = announced_port(&mut child);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let url_token = format!("ws://127.0.0.1:{port}/api/ui-protocol/ws?token={HOST}");
+        let refused = runtime.block_on(tokio_tungstenite::connect_async(&url_token));
+        assert!(
+            refused.is_err(),
+            "URL token must be refused with the flag on"
+        );
+        let mut req = format!("ws://127.0.0.1:{port}/api/ui-protocol/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {HOST}").parse().unwrap());
+        let mut socket = runtime
+            .block_on(tokio_tungstenite::connect_async(req))
+            .unwrap()
+            .0;
+        let hello = runtime.block_on(rpc(&mut socket, "hello", "client_hello", json!({})));
+        assert!(hello.get("error").is_none(), "{hello}");
+        stop_child(&mut child);
+    }
 }
