@@ -480,22 +480,11 @@ impl OupConnectionDispatchCtx<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(super) static TEST_WORKFLOW_EVENTS_ONLY: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// Periodic recovery for continuations; ready workflow events are delivered
 /// immediately through the orchestrator's ready channel.
 pub(super) fn appui_recovery_tick() -> tokio::time::Interval {
     let period = Duration::from_secs(2);
     let first = tokio::time::Instant::now();
-    // The isolated WebSocket fixture must succeed using only ready events.
-    #[cfg(test)]
-    let first = if TEST_WORKFLOW_EVENTS_ONLY.load(Ordering::Relaxed) {
-        first + Duration::from_secs(3600)
-    } else {
-        first
-    };
     let mut timer = tokio::time::interval_at(first, period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     timer

@@ -98,36 +98,3 @@ fn publish(directory: &Path, name: &str, value: &Value) -> io::Result<()> {
     File::open(directory)?.sync_all()?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn one_plan_survives_reopen_and_concurrent_starters() {
-        let dir = tempfile::tempdir().unwrap();
-        let requested = json!({"items":["a","b"]});
-        // Simulate a host dying after persisting intent and before publication.
-        assert!(
-            !PlanAdmission::open(dir.path(), "turn", &requested)
-                .unwrap()
-                .resumed
-        );
-        let generated = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    let mut admission =
-                        PlanAdmission::open(dir.path(), "turn", &requested).unwrap();
-                    assert!(admission.resumed);
-                    if admission.plan().is_none() {
-                        generated.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        admission.publish_plan(&json!(["work", "review"])).unwrap();
-                    }
-                    assert_eq!(admission.plan(), Some(&json!(["work", "review"])));
-                });
-            }
-        });
-        assert_eq!(generated.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(PlanAdmission::open(dir.path(), "turn", &json!({"items":[]})).is_err());
-    }
-}

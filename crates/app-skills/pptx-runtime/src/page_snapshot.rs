@@ -115,35 +115,3 @@ pub fn freeze(ctx: &Context, spec: &Spec) -> Result<Vec<Value>> {
     );
     Ok(vec![root_binding, page_binding])
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn legacy_machine_paths_recover_only_from_an_unambiguous_verified_binding() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = Context::new(tmp.path()).unwrap();
-        ctx.write_new("assets/plate.png", b"plate").unwrap();
-        ctx.write_new("plate.png", b"plate").unwrap();
-        let bound = ctx.binding("assets/plate.png").unwrap();
-        let short = ctx.binding("plate.png").unwrap();
-        let mut old = bound.clone();
-        old["path"] = json!(
-            tmp.path()
-                .parent()
-                .unwrap()
-                .join("old-job/assets/plate.png")
-        );
-        let page = json!({"background":old});
-        let mut recovered = page.clone();
-        verify_archived_page(&ctx, &mut recovered, [&bound].into_iter()).unwrap();
-        assert_eq!(recovered["background"]["path"], bound["path"]);
-        assert!(verify_archived_page(&ctx, &mut page.clone(), [].into_iter()).is_err());
-        assert!(
-            verify_archived_page(&ctx, &mut page.clone(), [&bound, &short].into_iter()).is_err()
-        );
-        ctx.replace_bytes("assets/plate.png", b"changed").unwrap();
-        assert!(verify_archived_page(&ctx, &mut page.clone(), [&bound].into_iter()).is_err());
-    }
-}

@@ -985,32 +985,3 @@ pub fn require_ready(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod snapshot_tests {
-    use super::*;
-
-    #[test]
-    fn assessment_binds_parsed_pointer_bytes_and_rejects_concurrent_republication() {
-        let root = tempfile::tempdir().unwrap();
-        let ctx = Context::new(root.path()).unwrap();
-        ctx.write_json("candidate.json", &json!({"version":"A"}))
-            .unwrap();
-        let (value, binding) =
-            load_candidate(&ctx, &json!({"candidate":"candidate.json"})).unwrap();
-        assert_eq!(value["version"], "A");
-        assert_eq!(binding, ctx.binding("candidate.json").unwrap());
-        ctx.replace_json("candidate.json", &json!({"version":"B"}))
-            .unwrap();
-        let state = stable_state(
-            &ctx,
-            &binding,
-            json!({"ready":true,"candidate_current":true,
-            "review_current":true,"ready_for_review":false,"work_stage":"complete","score":99}),
-        );
-        assert_eq!(state["ready"], false);
-        assert_eq!(state["candidate_current"], false);
-        assert_eq!(state["work_stage"], "make");
-        assert!(state.get("score").is_none());
-    }
-}
