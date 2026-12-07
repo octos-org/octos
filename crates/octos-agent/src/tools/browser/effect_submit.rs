@@ -326,7 +326,11 @@ pub(super) async fn run_managed_submit(
         return Ok(fail(&format!("Form submission refused ({reason})")));
     }
     let rechecked = match inspect_submit_target(&snap.page, selector, &browser.config).await {
-        Ok(t) if t.origin == target.origin && t.destination_origin == target.destination_origin => {
+        Ok(t)
+            if t.origin == target.origin
+                && t.destination_origin == target.destination_origin
+                && t.http_method == target.http_method =>
+        {
             t
         }
         _ => {

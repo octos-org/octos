@@ -429,26 +429,48 @@ impl Tool for BrowserTool {
                     "Session browser is paused for owner handoff; wait for the owner to resume",
                 ));
             }
-            if input.action == "click"
-                && let Some(sel) = input.selector.as_deref()
+            if browser.config.effects_enabled && input.action == "evaluate" {
+                return Ok(failed_action(
+                    "Arbitrary JavaScript evaluation is disabled when browser effects approval is enabled",
+                ));
+            }
+            if browser.config.effects_enabled
+                && input.action == "type"
+                && input
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| t.contains('\n') || t.contains('\r'))
             {
-                let kind = {
-                    let _action = browser.action.lock().await;
-                    if browser.is_paused_for_human() {
-                        return Ok(failed_action(
-                            "Session browser is paused for owner handoff; wait for the owner to resume",
-                        ));
+                return Ok(failed_action(
+                    "Newlines in browser type are disabled when browser effects approval is enabled; use 'submit' to submit forms",
+                ));
+            }
+            let _action = browser.action.lock().await;
+            if browser.is_paused_for_human() {
+                return Ok(failed_action(
+                    "Session browser is paused for owner handoff; wait for the owner to resume",
+                ));
+            }
+            if input.action == "click" {
+                let Some(sel) = input.selector.as_deref() else {
+                    return Ok(failed_action("'selector' parameter is required for click"));
+                };
+                let page = browser.tool_page().await?;
+                let kind = match effects::classify_click_target(&page, sel).await {
+                    Ok(kind) => kind,
+                    Err(err) => {
+                        return Ok(failed_action(&format!(
+                            "Click refused: failed to verify click target ({err})"
+                        )));
                     }
-                    let page = browser.tool_page().await?;
-                    effects::classify_click_target(&page, sel)
-                        .await
-                        .unwrap_or(effects::ClickEffectKind::Normal)
                 };
                 match kind {
                     effects::ClickEffectKind::Submit => {
+                        drop(_action);
                         return effect_submit::run_managed_submit(browser, Some(sel)).await;
                     }
                     effects::ClickEffectKind::Download => {
+                        drop(_action);
                         return effect_download::run_managed_download(
                             browser,
                             Some(sel),
@@ -459,12 +481,24 @@ impl Tool for BrowserTool {
                     }
                     effects::ClickEffectKind::Normal => {}
                 }
-            }
-            let _action = browser.action.lock().await;
-            if browser.is_paused_for_human() {
-                return Ok(failed_action(
-                    "Session browser is paused for owner handoff; wait for the owner to resume",
-                ));
+            } else if browser.config.effects_enabled && input.action == "type" {
+                let Some(sel) = input.selector.as_deref() else {
+                    return Ok(failed_action("'selector' parameter is required for type"));
+                };
+                let page = browser.tool_page().await?;
+                match effects::classify_click_target(&page, sel).await {
+                    Ok(effects::ClickEffectKind::Normal) => {}
+                    Ok(_) => {
+                        return Ok(failed_action(
+                            "Type refused: selector targets a form submit or download control",
+                        ));
+                    }
+                    Err(err) => {
+                        return Ok(failed_action(&format!(
+                            "Type refused: failed to verify target ({err})"
+                        )));
+                    }
+                }
             }
             let run = async {
                 let page = browser.tool_page().await?;
