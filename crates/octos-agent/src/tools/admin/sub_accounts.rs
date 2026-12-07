@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 
-use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, format_duration};
+use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, gateway_status};
 
 // ── admin_list_sub_accounts ───────────────────────────────────────────
 
@@ -66,21 +66,7 @@ impl Tool for ListSubAccountsTool {
                         .get("enabled")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let status = item.get("status").unwrap_or(&serde_json::Value::Null);
-                    let running = status
-                        .get("running")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let pid = status
-                        .get("pid")
-                        .and_then(|v| v.as_u64())
-                        .map(|p| format!("PID {p}"))
-                        .unwrap_or_default();
-                    let uptime = status
-                        .get("uptime_secs")
-                        .and_then(|v| v.as_i64())
-                        .map(format_duration)
-                        .unwrap_or_default();
+                    let (running, pid, uptime) = gateway_status(item);
 
                     let channels = item
                         .get("config")

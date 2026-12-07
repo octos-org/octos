@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use eyre::Result;
 use serde::Deserialize;
 
-use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, format_duration};
+use super::{AdminApiContext, ProfileIdInput, Tool, ToolResult, gateway_status};
 
 // ── admin_list_profiles ────────────────────────────────────────────────
 
@@ -61,21 +61,7 @@ impl Tool for ListProfilesTool {
                     let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("?");
                     let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                     let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let status = p.get("status").unwrap_or(&serde_json::Value::Null);
-                    let running = status
-                        .get("running")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let pid = status
-                        .get("pid")
-                        .and_then(|v| v.as_u64())
-                        .map(|p| format!("PID {p}"))
-                        .unwrap_or_default();
-                    let uptime = status
-                        .get("uptime_secs")
-                        .and_then(|v| v.as_i64())
-                        .map(format_duration)
-                        .unwrap_or_default();
+                    let (running, pid, uptime) = gateway_status(p);
 
                     // Apply filter
                     match input.filter.as_deref() {

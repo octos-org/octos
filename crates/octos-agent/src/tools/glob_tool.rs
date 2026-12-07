@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
-use globset::{GlobBuilder, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 use octos_runtime_support::{PathClassification, SessionScope};
 use serde::Deserialize;
@@ -214,6 +214,29 @@ impl Tool for GlobTool {
     }
 }
 
+/// Compile one glob (`*` does not cross `/`) into a matcher set.
+fn build_glob_set(glob_pattern: &str) -> Result<GlobSet> {
+    let glob = GlobBuilder::new(glob_pattern)
+        .literal_separator(true)
+        .build()
+        .wrap_err_with(|| format!("invalid glob pattern: {glob_pattern}"))?;
+    let mut builder = GlobSetBuilder::new();
+    builder.add(glob);
+    builder.build().wrap_err("globset build failed")
+}
+
+/// Walk `root` without following symlinks, pruning noisy/system trees during
+/// descent (FIX 2); the root itself is never pruned.
+fn pruned_walker(root: &std::path::Path) -> ignore::Walk {
+    let walk_root = root.to_path_buf();
+    WalkBuilder::new(root)
+        .follow_links(false)
+        .hidden(false)
+        .git_ignore(false)
+        .filter_entry(move |e| should_descend(e, &walk_root))
+        .build()
+}
+
 /// Split a glob pattern into the longest non-glob prefix and the
 /// remaining pattern. The prefix is the leading portion that contains
 /// no glob metacharacters (`*`, `?`, `[`); we walk back to the last `/`
@@ -317,13 +340,7 @@ fn run_glob_scoped(scope: &SessionScope, pattern: String, limit: usize) -> Resul
     let glob_set = if glob_pattern.is_empty() {
         None
     } else {
-        let glob = GlobBuilder::new(&glob_pattern)
-            .literal_separator(true)
-            .build()
-            .wrap_err_with(|| format!("invalid glob pattern: {glob_pattern}"))?;
-        let mut builder = GlobSetBuilder::new();
-        builder.add(glob);
-        Some(builder.build().wrap_err("globset build failed")?)
+        Some(build_glob_set(&glob_pattern)?)
     };
 
     let mut files: Vec<String> = Vec::new();
@@ -351,13 +368,7 @@ fn run_glob_scoped(scope: &SessionScope, pattern: String, limit: usize) -> Resul
     // `node_modules`, `target`) during DESCENT via `filter_entry` so a broad
     // glob stays fast. The walker root is never pruned (anchoring AT such a
     // dir still enumerates it).
-    let walk_root = root.clone();
-    let walker = WalkBuilder::new(&root)
-        .follow_links(false)
-        .hidden(false)
-        .git_ignore(false)
-        .filter_entry(move |e| should_descend(e, &walk_root))
-        .build();
+    let walker = pruned_walker(&root);
 
     for entry in walker {
         if files.len() >= limit {
@@ -486,21 +497,9 @@ fn run_glob_legacy(
         return Ok(files);
     }
 
-    let glob = GlobBuilder::new(&glob_pattern)
-        .literal_separator(true)
-        .build()
-        .wrap_err_with(|| format!("invalid glob pattern: {glob_pattern}"))?;
-    let mut builder = GlobSetBuilder::new();
-    builder.add(glob);
-    let glob_set = builder.build().wrap_err("globset build failed")?;
+    let glob_set = build_glob_set(&glob_pattern)?;
 
-    let walk_root = root.clone();
-    let walker = WalkBuilder::new(&root)
-        .follow_links(false)
-        .hidden(false)
-        .git_ignore(false)
-        .filter_entry(move |e| should_descend(e, &walk_root))
-        .build();
+    let walker = pruned_walker(&root);
 
     for entry in walker {
         if files.len() >= limit {

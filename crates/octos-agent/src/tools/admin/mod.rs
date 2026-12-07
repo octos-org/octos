@@ -77,6 +77,27 @@ impl AdminApiContext {
 
 // ── Shared helpers ──────────────────────────────────────────────────
 
+/// `(running, "PID <n>", "<uptime>")` from an admin API item's `status`
+/// object; missing fields read as stopped / empty.
+pub(crate) fn gateway_status(item: &serde_json::Value) -> (bool, String, String) {
+    let status = item.get("status").unwrap_or(&serde_json::Value::Null);
+    let running = status
+        .get("running")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let pid = status
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .map(|p| format!("PID {p}"))
+        .unwrap_or_default();
+    let uptime = status
+        .get("uptime_secs")
+        .and_then(|v| v.as_i64())
+        .map(format_duration)
+        .unwrap_or_default();
+    (running, pid, uptime)
+}
+
 pub(crate) fn format_duration(secs: i64) -> String {
     if secs < 60 {
         format!("{secs}s")

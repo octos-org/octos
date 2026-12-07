@@ -911,25 +911,13 @@ impl FleetKernelStore {
 
                 // ---- passes: settle terminal state + budget + outbox ----
                 let reserved = attempt.reserved_tokens;
-                // Settle with checked math: an underflow means a
-                // reservation was double-released — an invariant break, so
-                // fail loudly rather than mask it (P2-5).
-                let new_committed = fleet
-                    .budget
-                    .tokens_committed
-                    .checked_add(actual_tokens)
-                    .ok_or_else(|| eyre::eyre!("committed-token overflow completing {child_id}"))?;
-                let new_reserved = fleet
-                    .budget
-                    .tokens_reserved
-                    .checked_sub(reserved)
-                    .ok_or_else(|| {
-                        eyre::eyre!(
-                            "reservation underflow completing {child_id}: reserved {reserved} > \
-                             fleet.tokens_reserved {}",
-                            fleet.budget.tokens_reserved
-                        )
-                    })?;
+                let (new_committed, new_reserved) = settle_budget(
+                    &fleet.budget,
+                    actual_tokens,
+                    reserved,
+                    "completing",
+                    &child_id,
+                )?;
 
                 let accepted = matches!(verdict, AcceptanceVerdict::Accepted { .. });
                 child.status = if accepted {
@@ -1077,22 +1065,13 @@ impl FleetKernelStore {
 
                 // ---- passes: settle REAL tokens + Blocked (non-terminal) ----
                 let reserved = attempt.reserved_tokens;
-                let new_committed = fleet
-                    .budget
-                    .tokens_committed
-                    .checked_add(actual_tokens)
-                    .ok_or_else(|| eyre::eyre!("committed-token overflow escalating {child_id}"))?;
-                let new_reserved = fleet
-                    .budget
-                    .tokens_reserved
-                    .checked_sub(reserved)
-                    .ok_or_else(|| {
-                        eyre::eyre!(
-                            "reservation underflow escalating {child_id}: reserved {reserved} > \
-                             fleet.tokens_reserved {}",
-                            fleet.budget.tokens_reserved
-                        )
-                    })?;
+                let (new_committed, new_reserved) = settle_budget(
+                    &fleet.budget,
+                    actual_tokens,
+                    reserved,
+                    "escalating",
+                    &child_id,
+                )?;
 
                 // Blocked is NON-terminal: no verdict, but the yielded attempt's
                 // real token spend IS committed so the fresh attempt's budget is
@@ -2214,6 +2193,35 @@ fn ensure_key_safe(components: &[&str]) -> Result<()> {
 /// children, attempts, or budget. `goal_clear` cancels the fleet, and every
 /// racing keeper/pool/worker op must refuse against the terminal record
 /// inside its own write txn.
+/// Settle an attempt's real spend against the fleet budget: returns
+/// `(committed + actual, reserved_total - reserved)`. Checked math — an
+/// overflow, or an underflow meaning a reservation was double-released, is
+/// an invariant break, so fail loudly rather than mask it (P2-5). `verb`
+/// names the operation in the error ("completing", "escalating").
+fn settle_budget(
+    budget: &FleetBudget,
+    actual_tokens: u64,
+    reserved: u64,
+    verb: &str,
+    child_id: &str,
+) -> Result<(u64, u64)> {
+    let committed = budget
+        .tokens_committed
+        .checked_add(actual_tokens)
+        .ok_or_else(|| eyre::eyre!("committed-token overflow {verb} {child_id}"))?;
+    let remaining = budget
+        .tokens_reserved
+        .checked_sub(reserved)
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "reservation underflow {verb} {child_id}: reserved {reserved} > \
+             fleet.tokens_reserved {}",
+                budget.tokens_reserved
+            )
+        })?;
+    Ok((committed, remaining))
+}
+
 fn fleet_is_live(fleet: &FleetRecord) -> bool {
     matches!(fleet.status, FleetStatus::Active | FleetStatus::Draining)
 }

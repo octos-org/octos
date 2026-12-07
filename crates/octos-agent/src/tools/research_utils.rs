@@ -145,6 +145,11 @@ pub async fn extract_findings(
          Sources:\n\n{sources}"
     );
 
+    one_shot_chat(llm, prompt).await
+}
+
+/// Send one map-reduce prompt at temperature 0 and return the text and usage.
+async fn one_shot_chat(llm: &dyn LlmProvider, prompt: String) -> Result<(String, TokenUsage)> {
     let messages = vec![Message::user(prompt)];
 
     let config = ChatConfig {
@@ -206,26 +211,7 @@ pub async fn merge_findings(
         count = partials.len(),
     );
 
-    let messages = vec![Message::user(prompt)];
-
-    let config = ChatConfig {
-        max_tokens: Some(8192),
-        temperature: Some(0.0),
-        // One-shot: each map-reduce prompt is unique and sent exactly once —
-        // opt out of the 1.25x cache-write premium.
-        cache_retention: octos_llm::CacheRetention::None,
-        ..Default::default()
-    };
-
-    let response = llm.chat(&messages, &[], &config).await?;
-    let usage = TokenUsage {
-        input_tokens: response.usage.input_tokens,
-        output_tokens: response.usage.output_tokens,
-        cache_read_tokens: response.usage.cache_read_tokens,
-        cache_write_tokens: response.usage.cache_write_tokens,
-        ..Default::default()
-    };
-    Ok((response.content.unwrap_or_default(), usage))
+    one_shot_chat(llm, prompt).await
 }
 
 /// Resolve research directory from whatever the LLM provides.
