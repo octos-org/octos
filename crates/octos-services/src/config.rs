@@ -6,9 +6,6 @@ use std::time::Duration;
 use eyre::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
-/// Current config version.
-const CURRENT_CONFIG_VERSION: u32 = 1;
-
 /// Deployment mode determines how octos serve behaves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -1277,15 +1274,6 @@ impl std::fmt::Debug for CloudTtsConfig {
 /// (default http://localhost:8080), NOT per-profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceConfig {
-    /// Legacy field — ignored. OminiX URL is now platform-wide via OMINIX_API_URL env var.
-    #[serde(default, skip_serializing)]
-    pub api_url: Option<String>,
-    /// Auto-transcribe voice messages at gateway level. Default: true.
-    #[serde(default = "default_true")]
-    pub auto_asr: bool,
-    /// Auto-synthesize voice replies for voice conversations. Default: true.
-    #[serde(default = "default_true")]
-    pub auto_tts: bool,
     /// Default TTS voice preset. Default: "vivian".
     #[serde(default = "default_voice_preset")]
     pub default_voice: String,
@@ -1315,9 +1303,6 @@ pub struct VoiceConfig {
 impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
-            api_url: None,
-            auto_asr: true,
-            auto_tts: true,
             default_voice: default_voice_preset(),
             asr_language: None,
             tts_provider: default_tts_provider(),
@@ -1666,15 +1651,9 @@ impl Config {
     /// Directories to scan for plugins and skill packages with tools.
     ///
     /// Scans deployment-scoped dirs under `project_dir` (typically `octos_home`)
-    /// plus dirs added via `OCTOS_SKILLS_PATH`. The legacy HOME-rooted globals
-    /// (`~/.octos/skills`, `~/.octos/plugins`) are NO LONGER scanned — installs
-    /// are per-profile only under `<data_dir>/skills/`. The bundled platform
-    /// skills (`<octos_home>/platform-skills/`, admin-only) are loaded explicitly
-    /// in serve.rs.
-    ///
-    /// When this function detects that the legacy `~/.octos/skills` directory
-    /// still exists on disk it emits a one-shot `tracing::warn!` so operators
-    /// migrating from older deployments see a clear migration prompt.
+    /// plus dirs added via `OCTOS_SKILLS_PATH`. Per-profile skill installs live
+    /// under `<data_dir>/skills/`. Bundled platform skills (`<octos_home>/platform-skills/`,
+    /// admin-only) are loaded explicitly in serve.rs.
     ///
     /// The `project_dir` is typically `octos_home` (for managed gateways) or
     /// `cwd/.octos` (for standalone `octos chat`). This is intentionally decoupled
@@ -1695,12 +1674,6 @@ impl Config {
         if bundled.exists() {
             dirs.push(bundled);
         }
-        // Note: platform-skills/ (voice, etc.) are admin-only — loaded explicitly in serve.rs
-        // Legacy HOME-rooted globals (`~/.octos/skills`, `~/.octos/plugins`) are
-        // deprecated: all skill installs now live under `<data_dir>/skills/` for
-        // per-profile isolation. We still warn ONCE per process if the directory
-        // is present so operators migrating from older deployments notice it.
-        warn_once_if_legacy_global_skills_exist();
         // Extra dirs from OCTOS_SKILLS_PATH env var (colon-separated)
         if let Ok(extra) = std::env::var("OCTOS_SKILLS_PATH") {
             for p in extra.split(':') {
@@ -1804,32 +1777,6 @@ fn merge_env_plugin_policy(config: &mut Config) {
     }
 }
 
-/// One-shot warning when `~/.octos/skills` still exists on disk after we
-/// stopped scanning it. Emitted at most once per process so operators see
-/// a single migration hint rather than spamming every profile bootstrap.
-fn warn_once_if_legacy_global_skills_exist() {
-    use std::sync::Once;
-    static WARN_ONCE: Once = Once::new();
-    WARN_ONCE.call_once(|| {
-        let Some(home) = dirs::home_dir() else {
-            return;
-        };
-        let legacy_skills = home.join(".octos").join("skills");
-        let legacy_plugins = home.join(".octos").join("plugins");
-        for legacy in [&legacy_skills, &legacy_plugins] {
-            if legacy.exists() {
-                tracing::warn!(
-                    path = %legacy.display(),
-                    "legacy global skill directory is no longer scanned; \
-                     migrate contents into your profile's `<data_dir>/skills/` \
-                     (e.g. `~/.octos/profiles/<id>/data/skills/`) — installs \
-                     are per-profile only"
-                );
-            }
-        }
-    });
-}
-
 /// Message queue mode for handling messages arriving during active agent runs.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -1840,13 +1787,6 @@ pub enum QueueMode {
     #[default]
     Collect,
     /// Keep only the latest message, discard older queued messages.
-    ///
-    /// Renamed from `steer`: that word means mid-turn INJECTION everywhere
-    /// else in this codebase (`turn/steer`, the agent's `SteerBuffer`),
-    /// where nothing is dropped — the opposite of this variant. The serde
-    /// alias keeps existing configs parsing; the `/queue` chat command
-    /// accepts both spellings.
-    #[serde(alias = "steer")]
     Latest,
     /// Cancel the current run and process the new message immediately.
     Interrupt,
@@ -2119,8 +2059,7 @@ impl Config {
         // config.json still inherit the host's strict-signing policy.
         tracing::info!("no config.json found, using defaults");
         let mut config = Self::default();
-        merge_env_plugin_policy(&mut config);
-        merge_env_memory_policy(&mut config);
+        merge_env_plugin_policy_pub(&mut config);
         Ok((config, None))
     }
 
@@ -2129,14 +2068,8 @@ impl Config {
         let content = std::fs::read_to_string(path)
             .wrap_err_with(|| format!("failed to read config file: {}", path.display()))?;
 
-        // Parse as raw Value first for migration
-        let mut value: serde_json::Value = serde_json::from_str(&content)
+        let mut config: Self = serde_json::from_str(&content)
             .wrap_err_with(|| format!("failed to parse config file: {}", path.display()))?;
-
-        let migrated = migrate_config(&mut value);
-
-        let mut config: Self = serde_json::from_value(value)
-            .wrap_err_with(|| format!("failed to deserialize config: {}", path.display()))?;
 
         // Expand environment variables in config values
         config.expand_env_vars();
@@ -2150,18 +2083,7 @@ impl Config {
         // the new block still inherits the strict policy. The host memory
         // budget rides the same mechanism via
         // `OCTOS_MEMORY_MAX_INJECT_TOKENS`.
-        merge_env_plugin_policy(&mut config);
-        merge_env_memory_policy(&mut config);
-
-        // Log if migration changed something (don't silently rewrite user's config)
-        if migrated {
-            tracing::info!(
-                path = %path.display(),
-                version = CURRENT_CONFIG_VERSION,
-                "Config file needs migration to version {}. Run `octos init` to update.",
-                CURRENT_CONFIG_VERSION
-            );
-        }
+        merge_env_plugin_policy_pub(&mut config);
 
         Ok(config)
     }
@@ -2528,22 +2450,6 @@ impl Config {
 
         warnings
     }
-}
-
-/// Migrate config to current version. Returns true if anything changed.
-fn migrate_config(value: &mut serde_json::Value) -> bool {
-    let current = value.get("version").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-
-    if current >= CURRENT_CONFIG_VERSION {
-        return false;
-    }
-
-    // Future migrations go here:
-    // if current < 2 { ... }
-
-    // Set version to current
-    value["version"] = serde_json::json!(CURRENT_CONFIG_VERSION);
-    true
 }
 
 /// Check if a model name looks reasonable for a given provider.
