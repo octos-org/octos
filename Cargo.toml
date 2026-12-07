@@ -4,6 +4,7 @@ strip = "symbols"
 
 [workspace]
 resolver = "2"
+exclude = ["patches/chromiumoxide_types"]
 members = [
     "crates/octos-core",
     "crates/octos-ui-protocol",
@@ -222,6 +223,10 @@ publish = false
 # get no debug info, and incremental caches are disabled (they grow unbounded).
 [patch.crates-io]
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "c5a1cbfb5f9049f9270955caffb5bee5997aebf7", version = "=0.8.2" }
+# T-1165: decode CDP `Message<T>` via `serde_json::Value` instead of
+# `#[serde(untagged)]` so fractional timestamps (e.g. `Page.lifecycleEvent`)
+# keep decoding when `octoscript-schema` enables `serde_json/arbitrary_precision`.
+chromiumoxide_types = { path = "patches/chromiumoxide_types" }
 
 [profile.dev]
 debug = "line-tables-only"
