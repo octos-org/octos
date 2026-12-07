@@ -381,7 +381,10 @@ fn unavailable(r: &ResourceRule, p: &octos_agent::EffectivePermissions) -> Optio
     ) {
         return Some("No managed tool supports this operation");
     }
-    if matches!(r.selector, Selector::Command { .. }) {
+    // N180: the argv-whitelist executor ships only on unix; other platforms
+    // keep the honest "no executor" condition instead of saving a rule that
+    // can never run.
+    if matches!(r.selector, Selector::Command { .. }) && !cfg!(unix) {
         return Some("This workspace has no registered bounded command executor");
     }
     None

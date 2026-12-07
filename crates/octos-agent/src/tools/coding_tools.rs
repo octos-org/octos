@@ -448,6 +448,10 @@ impl Tool for ExecCommandTool {
         "exec_command"
     }
 
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn description(&self) -> &str {
         "Run a shell command. Set tty=true for a real terminal, or yield_time_ms for a pipe session; continue with write_stdin. Truncated output includes a full log path."
     }
@@ -541,6 +545,12 @@ impl ExecCommandTool {
         timeout_secs: u64,
         output_mode: ForegroundOutput,
     ) -> Result<ToolResult> {
+        #[cfg(unix)]
+        if let Some(result) =
+            super::resource_approval::run_if_managed(ctx, &command, self.name()).await?
+        {
+            return Ok(result);
+        }
         let max_output_tokens = match output_mode {
             ForegroundOutput::Exec { max_output_tokens } => max_output_tokens,
             ForegroundOutput::Bash => None,
