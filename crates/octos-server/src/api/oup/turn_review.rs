@@ -264,17 +264,7 @@ pub(super) async fn run_native_code_review_turn(
             return;
         }};
     }
-    if !announce_turn_started(
-        &ws,
-        &ledger,
-        &turn_state,
-        &session_id,
-        &turn_id,
-        None,
-        None,
-    )
-    .await
-    {
+    if !announce_turn_started(&ws, &ledger, &turn_state, &session_id, &turn_id, None, None).await {
         contracts.scopes.evict_turn(&session_id, &turn_id);
         return;
     }
