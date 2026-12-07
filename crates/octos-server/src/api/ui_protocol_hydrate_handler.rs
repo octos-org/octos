@@ -60,18 +60,12 @@ async fn handle_session_hydrate(
         return;
     }
 
-    let store = match ws.resolve_open_store(
+    let store = or_reply!(ws, id, ws.resolve_open_store(
         state,
         connection_profile_id,
         &params.session_id,
         params.session_ref.as_deref(),
-    ) {
-        Ok(store) => store,
-        Err(error) => {
-            let _ = send_rpc_error(ws, Some(id), error);
-            return;
-        }
-    };
+    ));
     if store.is_none()
         && (ledger.storage_session_id(&params.session_id) != params.session_id
             || ledger.has_recovered_scoped_history(&params.session_id))

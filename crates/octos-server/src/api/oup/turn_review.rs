@@ -243,6 +243,27 @@ pub(super) async fn run_native_code_review_turn(
     mut interrupt_rx: mpsc::Receiver<()>,
 ) {
     let session_id = params.session_id.clone();
+    // Errored terminal + scope eviction + early return, shared by every pre-dispatch failure below.
+    macro_rules! fail_turn {
+        ($code:expr, $message:expr, $steer:expr, $peers:expr) => {{
+            try_emit_terminal(
+                &turn_state,
+                TerminalReason::Errored,
+                &ws,
+                &ledger,
+                &session_id,
+                &turn_id,
+                Some(($code, $message)),
+                None,
+                $steer,
+                $peers,
+            )
+            .await
+            .unwrap_or_else(report_terminal_delivery_error);
+            contracts.scopes.evict_turn(&session_id, &turn_id);
+            return;
+        }};
+    }
     let started = UiNotification::TurnStarted(octos_ui_protocol::ui_protocol::TurnStartedEvent {
         session_id: session_id.clone(),
         turn_id: turn_id.clone(),
@@ -279,43 +300,11 @@ pub(super) async fn run_native_code_review_turn(
                     &state,
                     active_profile_id.as_deref().unwrap_or("<unset>"),
                 );
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("runtime_unavailable", message.as_str())),
-                    None,
-                    None,
-                    None,
-                    // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                fail_turn!("runtime_unavailable", message.as_str(), None, None);
             }
             Err(error) => {
                 let message = error.message.clone();
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("runtime_unavailable", message.as_str())),
-                    None,
-                    None,
-                    None,
-                    // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                fail_turn!("runtime_unavailable", message.as_str(), None, None);
             }
         };
     let workspace_profile_id = workspace_profile_scope(active_profile_id.as_deref(), &session_id);
@@ -331,23 +320,7 @@ pub(super) async fn run_native_code_review_turn(
             Ok(permissions) => permissions,
             Err(error) => {
                 let message = error.message.clone();
-                try_emit_terminal(
-                    &turn_state,
-                    TerminalReason::Errored,
-                    &ws,
-                    &ledger,
-                    &session_id,
-                    &turn_id,
-                    Some(("permission_denied", message.as_str())),
-                    None,
-                    None,
-                    None,
-                    // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-                )
-                .await
-                .unwrap_or_else(report_terminal_delivery_error);
-                contracts.scopes.evict_turn(&session_id, &turn_id);
-                return;
+                fail_turn!("permission_denied", message.as_str(), None, None);
             }
         };
     let session_runtime = match state
@@ -363,23 +336,7 @@ pub(super) async fn run_native_code_review_turn(
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            try_emit_terminal(
-                &turn_state,
-                TerminalReason::Errored,
-                &ws,
-                &ledger,
-                &session_id,
-                &turn_id,
-                Some(("runtime_unavailable", &error.to_string())),
-                None,
-                None,
-                None,
-                // Outer-loop #4 (§4.2): peer sessions release their held slot at the interrupted terminal; None = no peer context on this path.
-            )
-            .await
-            .unwrap_or_else(report_terminal_delivery_error);
-            contracts.scopes.evict_turn(&session_id, &turn_id);
-            return;
+            fail_turn!("runtime_unavailable", &error.to_string(), None, None);
         }
     };
     // Per-project ledger isolation (#1666): the review turn appends durable

@@ -2776,7 +2776,7 @@ pub(super) fn wake_master_and_record_park_escalation(
     // by then the `closed` marker is durable, `peer_respond` refuses the peer,
     // and peer_close's ledger resolve has ALREADY run, so a wake would point the
     // master at an unanswerable peer and a fresh escalation row would sit
-    // orphaned `open` forever. Since #1842 the requester's own [`PeerParkGate`]
+    // orphaned `open` forever. Since #1842 the requester's own [`peer_session_is_closed`]
     // refuses such a park outright (this is the belt to that suspenders — the
     // gate reads the SAME durable marker, and both must stay fail-closed).
     if peer_is_closed(&peers_root, slug) {
@@ -4190,7 +4190,7 @@ pub(super) async fn interrupt_closed_peer_turn(
 /// This sweep is one of THREE layers that make a close final (#1842); on its own
 /// it only covers the prompts visible at sweep time. The other two:
 /// [`interrupt_closed_peer_turn`] stops the peer's in-flight turn so it cannot
-/// reach another park point, and [`PeerParkGate`] refuses any park by a closed
+/// reach another park point, and [`peer_session_is_closed`] refuses any park by a closed
 /// `(profile, slug)` — including one that lands in the window between this sweep
 /// and the wire eviction, or one from a peer reopened under a fresh wire.
 pub(super) fn cancel_peer_pending_on_close(
