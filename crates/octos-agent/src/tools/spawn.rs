@@ -7,19 +7,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr};
 use metrics::counter;
-use octos_core::{AgentId, InboundMessage, SessionScope, Task, TaskContext, TaskKind, TaskResult};
+use octos_core::{AgentId, InboundMessage, Task, TaskContext, TaskKind, TaskResult};
 use octos_llm::{ContextWindowOverride, LlmProvider, ProviderRouter};
 use octos_memory::EpisodeStore;
+use octos_runtime_support::SessionScope;
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use super::mcp_agent::{
-    DispatchContextContract, DispatchRequest, SessionDispatchPermissions, SharedBackend,
-    build_dispatch_event_payload, dispatch_with_metrics, session_backend,
-};
 use super::{Tool, ToolPolicy, ToolRegistry, ToolResult};
 use crate::file_state_cache::FileStateCache;
-use crate::harness_events::{HarnessEvent, HarnessEventSink};
+use crate::harness_events::HarnessEventSink;
 use crate::prompt_context::PromptContextManager;
 use crate::role_template::RoleTemplate;
 use crate::sandbox::{SandboxConfig, create_sandbox};
@@ -28,13 +25,6 @@ use crate::subagent_summary::AgentSummaryGenerator;
 use crate::task_supervisor::{TaskSupervisor, TaskTerminalGuard};
 use crate::workspace_git::resolve_workspace_contract_artifact_paths;
 use crate::{Agent, AgentConfig, HookContext, HookExecutor, HookPayload, HookResult};
-
-/// Default MCP tool name dispatched on the remote agent. Chosen to match
-/// the `run_task` convention used by `claude mcp serve` and
-/// `codex mcp serve` — configurable via
-/// [`SpawnTool::with_mcp_agent_backend`] for runtimes that expose a
-/// different entry point.
-pub(crate) const DEFAULT_MCP_AGENT_TOOL_NAME: &str = "run_task";
 
 /// Metadata passed to the parent runtime when a spawned child needs its own
 /// caller-owned prompt context manager.
@@ -159,7 +149,7 @@ impl Drop for WorkerWorktreeGuard {
 fn prune_worker_worktree(repo_root: &Path, worktree: &WorkerWorktree) {
     // `--force` clears the untracked `.octos/worker-worktree.json` status
     // marker; the checkout is otherwise fresh.
-    match octos_core::agent_repo_git::agent_repo_git(repo_root)
+    match octos_runtime_support::agent_repo_git::agent_repo_git(repo_root)
         .args(["worktree", "remove", "--force"])
         .arg(&worktree.path)
         .output()
@@ -186,7 +176,7 @@ fn prune_worker_worktree(repo_root: &Path, worktree: &WorkerWorktree) {
             // worktree whose checkout is not on disk yet — the normal state
             // mid-`git worktree add` — so a refused spawn could destroy a
             // concurrently-created fleet checkout or peer fence in the same repo.
-            octos_core::clear_worktree_admin_entry(repo_root, &worktree.path);
+            octos_runtime_support::clear_worktree_admin_entry(repo_root, &worktree.path);
         }
         Err(error) => {
             warn!(
@@ -196,7 +186,7 @@ fn prune_worker_worktree(repo_root: &Path, worktree: &WorkerWorktree) {
             );
         }
     }
-    match octos_core::agent_repo_git::agent_repo_git(repo_root)
+    match octos_runtime_support::agent_repo_git::agent_repo_git(repo_root)
         .args(["branch", "-D"])
         .arg(&worktree.branch)
         .output()
@@ -242,7 +232,7 @@ fn validate_worker_worktree_slug(slug: &str) -> Result<(), String> {
 }
 
 fn git_stdout(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = octos_core::agent_repo_git::agent_repo_git(repo)
+    let output = octos_runtime_support::agent_repo_git::agent_repo_git(repo)
         .args(args)
         .output()
         .wrap_err_with(|| format!("failed to run git {}", args.join(" ")))?;
@@ -257,7 +247,7 @@ fn git_stdout(repo: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn git_ref_exists(repo: &Path, refname: &str) -> Result<bool> {
-    let status = octos_core::agent_repo_git::agent_repo_git(repo)
+    let status = octos_runtime_support::agent_repo_git::agent_repo_git(repo)
         .args(["show-ref", "--verify", "--quiet", refname])
         .status()
         .wrap_err("failed to run git show-ref")?;
@@ -290,7 +280,7 @@ fn git_ref_exists(repo: &Path, refname: &str) -> Result<bool> {
 /// message covers "not a git repository" as the actionable remedy, and a truly
 /// missing git surfaces its own error on the subsequent `git worktree add`.
 fn is_inside_git_work_tree(dir: &Path) -> bool {
-    octos_core::agent_repo_git::agent_repo_git(dir)
+    octos_runtime_support::agent_repo_git::agent_repo_git(dir)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
         .map(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true")
@@ -419,7 +409,7 @@ fn allocate_worker_worktree(
         // session-scope checks above already ran against the un-simplified
         // path, so containment guarantees are unaffected.
         let git_path = dunce::simplified(&path).to_path_buf();
-        let output = octos_core::agent_repo_git::agent_repo_git(&repo_root)
+        let output = octos_runtime_support::agent_repo_git::agent_repo_git(&repo_root)
             .args(["worktree", "add", "-b"])
             .arg(&branch)
             .arg(&git_path)
@@ -526,7 +516,7 @@ pub struct BackgroundResultPayload {
     pub task_id: Option<String>,
     /// Originating `tool_call_id` (the spawn_only tool invocation that
     /// produced this background task). Surfaced on the wire as
-    /// [`octos_core::ui_protocol::TurnSpawnCompleteEvent::tool_call_id`]
+    /// [`octos_ui_protocol::ui_protocol::TurnSpawnCompleteEvent::tool_call_id`]
     /// so the client can flip the in-flight chip from spinner to
     /// checkmark directly off the envelope, without a race against a
     /// `task/updated` watcher that builds `task_id → tool_call_id`
@@ -539,7 +529,7 @@ pub struct BackgroundResultPayload {
     /// [`crate::task_supervisor::BackgroundTask::originating_client_message_id`]
     /// and that the M8.9 recovery path threads onto its synthetic turn.
     /// Surfaces on the wire as
-    /// [`octos_core::ui_protocol::TurnSpawnCompleteEvent::response_to_client_message_id`]
+    /// [`octos_ui_protocol::ui_protocol::TurnSpawnCompleteEvent::response_to_client_message_id`]
     /// so the SPA reducer can anchor the new assistant bubble to the
     /// parent user prompt instead of falling back to thread-map heuristics
     /// (the bundle's `subSpawnComplete` handler bails when that lookup
@@ -1199,20 +1189,6 @@ pub struct SpawnTool {
     /// class of gap `RunPipelineTool::with_embedder` closed for
     /// pipeline workers).
     embedder: Option<Arc<dyn octos_llm::EmbeddingProvider>>,
-    /// Optional MCP-backed sub-agent used when callers pick
-    /// `backend == "agent_mcp"`. Parent context stays small because the
-    /// sub-agent's internal messages never leak back — only the final
-    /// contract-gated artifact flows through [`DispatchResponse`].
-    mcp_agent_backend: Option<SharedBackend>,
-    /// MCP `tools/call` name dispatched on the backend. Defaults to
-    /// [`DEFAULT_MCP_AGENT_TOOL_NAME`].
-    mcp_agent_tool_name: Option<String>,
-    /// Cost / provenance accountant (M7.4). When present, every
-    /// successful MCP sub-agent dispatch writes a
-    /// [`crate::cost_ledger::CostAttributionEvent`] to the ledger.
-    /// When combined with a budget policy, the dispatcher rejects
-    /// spawns whose projected spend breaches the ceiling.
-    cost_accountant: Option<Arc<crate::cost_ledger::CostAccountant>>,
     /// Parent cache policy template. Each worker receives an EMPTY cache
     /// with matching capacity; parent/sibling reads are not child knowledge.
     /// `None` preserves the host's choice to leave file-read caching disabled.
@@ -1235,9 +1211,6 @@ pub struct SpawnTool {
     /// starts, so child prompts are compacted and normalized by the same
     /// durable context path as top-level turns.
     child_prompt_context_manager_factory: Option<ChildPromptContextManagerFactory>,
-    /// Optional operator gates run before binding the caller's grant to
-    /// an external backend.
-    dispatch_policy: Option<crate::dispatch_policy::DispatchPolicy>,
     /// #1607 (codex-review follow-up): the session's sandbox config, carried
     /// so the spawn/agent_mcp child completion path can confine `Command`
     /// validators declared by an untrusted workspace `workspace_policy.toml`
@@ -1300,15 +1273,11 @@ impl SpawnTool {
             worker_config: None,
             host_max_iterations: spawn_host_max_iterations_from_env(),
             embedder: None,
-            mcp_agent_backend: None,
-            mcp_agent_tool_name: None,
-            cost_accountant: None,
             parent_file_state_cache: None,
             parent_subagent_output_router: None,
             child_stream_callback: None,
             parent_subagent_summary_generator: None,
             child_prompt_context_manager_factory: None,
-            dispatch_policy: None,
             sandbox: SandboxConfig::default(),
             deliverable_root: None,
             workspace_write_access: true,
@@ -1326,43 +1295,8 @@ impl SpawnTool {
         chat_id: impl Into<String>,
     ) -> Self {
         Self {
-            continuation: None,
-            llm,
-            memory,
-            working_dir,
-            inbound_tx,
             origin: std::sync::Mutex::new((channel.into(), chat_id.into())),
-            worker_count: AtomicU32::new(0),
-            provider_policy: None,
-            provider_router: None,
-            worker_prompt: None,
-            background_result_sender: None,
-            child_session_sender: None,
-            hooks: None,
-            hook_context_template: None,
-            plugin_dirs: Vec::new(),
-            plugin_extra_env: Vec::new(),
-            plugin_require_signed: false,
-            child_tool_factories: Vec::new(),
-            task_supervisor: None,
-            session_key: None,
-            task_ledger_path: None,
-            worker_config: None,
-            host_max_iterations: spawn_host_max_iterations_from_env(),
-            embedder: None,
-            mcp_agent_backend: None,
-            mcp_agent_tool_name: None,
-            cost_accountant: None,
-            parent_file_state_cache: None,
-            parent_subagent_output_router: None,
-            child_stream_callback: None,
-            parent_subagent_summary_generator: None,
-            child_prompt_context_manager_factory: None,
-            dispatch_policy: None,
-            sandbox: SandboxConfig::default(),
-            deliverable_root: None,
-            workspace_write_access: true,
-            require_shared_write_claims: super::output_claims::policy_from_env(),
+            ..Self::new(llm, memory, working_dir, inbound_tx)
         }
     }
 
@@ -1414,9 +1348,6 @@ impl SpawnTool {
             worker_config: self.worker_config.clone(),
             host_max_iterations: self.host_max_iterations.clone(),
             embedder: self.embedder.clone(),
-            mcp_agent_backend: self.mcp_agent_backend.clone(),
-            mcp_agent_tool_name: self.mcp_agent_tool_name.clone(),
-            cost_accountant: self.cost_accountant.clone(),
             parent_file_state_cache: self.parent_file_state_cache.clone(),
             parent_subagent_output_router: self.parent_subagent_output_router.clone(),
             child_stream_callback: self.child_stream_callback.clone(),
@@ -1431,7 +1362,6 @@ impl SpawnTool {
             // `subagent-0`, overwriting the child's own forked ledger. A
             // grandchild instead runs with a fresh context.
             child_prompt_context_manager_factory: None,
-            dispatch_policy: self.dispatch_policy.clone(),
             // NB: `task_supervisor` is carried from the parent here but the
             // caller MUST overwrite it with the child registry's own
             // `tools.supervisor()` before registering, so it matches the
@@ -1593,16 +1523,6 @@ impl SpawnTool {
         self
     }
 
-    /// Set an authoritative native-child iteration policy. Zero requires
-    /// unlimited iterations even when a model supplies a finite request;
-    /// a positive value is a ceiling the model cannot raise or disable.
-    /// Overrides the construction-time `OCTOS_SPAWN_MAX_ITERATIONS` setting.
-    /// Token/cost budgets, cancellation, tool policies and permissions are unchanged.
-    pub fn with_host_max_iterations(mut self, limit: u32) -> Self {
-        self.host_max_iterations = Ok(Some(limit));
-        self
-    }
-
     fn effective_worker_config(&self, requested: Option<u32>) -> Result<AgentConfig> {
         let host_limit = self
             .host_max_iterations
@@ -1617,32 +1537,6 @@ impl SpawnTool {
             None => requested,
         };
         Ok(config)
-    }
-
-    /// Configure an MCP-backed sub-agent for this tool instance. Callers
-    /// that invoke spawn with `backend: "agent_mcp"` dispatch their task
-    /// to `backend` and receive only the final contract-gated artifact in
-    /// response — the sub-agent's intermediate messages stay inside the
-    /// MCP call.
-    pub fn with_mcp_agent_backend(
-        mut self,
-        backend: SharedBackend,
-        tool_name: Option<String>,
-    ) -> Self {
-        self.mcp_agent_backend = Some(backend);
-        self.mcp_agent_tool_name = tool_name;
-        self
-    }
-
-    /// #714: wire a pre-dispatch policy gate for the `agent_mcp` spawn
-    /// branch. Mirrors
-    /// [`octos_swarm::SwarmBuilder::with_dispatch_policy`] so both
-    /// dispatch surfaces fail closed on the same shape of gates
-    /// ([`ToolPolicy`], env denylist / allowlist, approval,
-    /// `require_sandboxed`). Session permissions apply independently.
-    pub fn with_dispatch_policy(mut self, policy: crate::dispatch_policy::DispatchPolicy) -> Self {
-        self.dispatch_policy = Some(policy);
-        self
     }
 
     /// Preserve the parent's file-cache policy, with fresh read knowledge for
@@ -1702,51 +1596,6 @@ impl SpawnTool {
     ) -> Self {
         self.child_prompt_context_manager_factory = Some(factory);
         self
-    }
-
-    async fn session_backend_for_task(
-        &self,
-        backend: &SharedBackend,
-        target: crate::dispatch_policy::DispatchTarget<'_>,
-        ctx: &super::ToolContext,
-        allowed_tools: Option<Vec<String>>,
-        disallowed_tools: Vec<String>,
-    ) -> std::result::Result<SharedBackend, crate::dispatch_policy::GateDenial> {
-        use crate::dispatch_policy::GateDenial;
-        if let Some(policy) = &self.dispatch_policy {
-            crate::dispatch_policy::enforce_dispatch_gates(policy, backend.as_ref(), target)
-                .await?;
-        }
-        let deny = |reason| GateDenial {
-            last_dispatch_outcome: "policy_denied",
-            reason,
-        };
-        let effective = ctx
-            .effective_permissions
-            .as_deref()
-            .copied()
-            .ok_or_else(|| deny("external worker requires a parent permission binding".into()))?;
-        let mut sandbox = self.sandbox.clone();
-        effective.constrain_workspace_writes(&mut sandbox);
-        sandbox.workspace_write &= self.workspace_write_access;
-        let active_sandbox = ctx
-            .sandbox
-            .clone()
-            .unwrap_or_else(|| Arc::from(create_sandbox(&sandbox)));
-        let permissions = SessionDispatchPermissions {
-            effective,
-            workspace: ctx.session_scope.as_ref().map_or_else(
-                || self.working_dir.clone(),
-                |scope| scope.workspace().to_path_buf(),
-            ),
-            scope: ctx.session_scope.clone(),
-            sandbox,
-            active_sandbox,
-            tools: ctx.permissions.clone(),
-            allowed_tools,
-            disallowed_tools,
-        };
-        session_backend(backend, &permissions).map_err(|error| deny(error.to_string()))
     }
 
     /// Resolve the LLM provider for a sub-agent based on optional model and context_window.
@@ -1888,15 +1737,10 @@ struct Input {
     #[serde(default)]
     role: Option<String>,
     /// Which sub-agent backend services this request. Defaults to
-    /// `"builtin"` (in-process [`Agent`]). Set to `"agent_mcp"` to
-    /// dispatch via the configured [`super::mcp_agent::McpAgentBackend`].
+    /// `"builtin"` (in-process [`Agent`]); `"agent_mcp"` is refused because
+    /// no MCP agent backend is wired into this runtime.
     #[serde(default = "default_backend")]
     backend: String,
-    /// Optional override for the MCP tool name dispatched when
-    /// `backend == "agent_mcp"`. Falls back to the SpawnTool's configured
-    /// default and finally to [`DEFAULT_MCP_AGENT_TOOL_NAME`].
-    #[serde(default)]
-    agent_mcp_tool_name: Option<String>,
     /// Optional id of an [`crate::agents::AgentDefinition`] manifest to
     /// resolve from [`crate::tools::ToolContext::agent_definitions`]. When
     /// set, the manifest's fields become defaults for this spawn call;
@@ -2399,7 +2243,7 @@ fn deliverable_artifact_glob(deliverable: Option<&str>) -> Option<String> {
 /// files reported through a tracked write tool. The seeded policy is `Session`
 /// kind with no validators or git auto-init: we want the artifact-glob
 /// resolution, not the slides/sites content validators (which would reject a
-/// plain document) or `inspect_workspace_contract_at_root`'s project-kind gate.
+/// plain document) or a project-kind gate.
 fn seed_deliverable_contract(output_dir: &Path, artifact_glob: &str) -> Result<()> {
     use crate::workspace_policy::{
         ValidationPolicy, WorkspaceArtifactsPolicy, WorkspacePolicy, WorkspacePolicyKind,
@@ -2624,13 +2468,9 @@ impl Tool for SpawnTool {
                 },
                 "backend": {
                     "type": "string",
-                    "enum": ["builtin", "agent_mcp"],
-                    "description": "builtin: in-process agent (default). agent_mcp: configured MCP agent; its internal tool calls stay outside the parent context.",
+                    "enum": ["builtin"],
+                    "description": "builtin: in-process agent (the only backend in this runtime).",
                     "default": "builtin"
-                },
-                "agent_mcp_tool_name": {
-                    "type": "string",
-                    "description": "Override the MCP tool name dispatched on the remote agent when backend='agent_mcp'. Defaults to 'run_task'."
                 },
                 "agent_definition_id": {
                     "type": "string",
@@ -2667,11 +2507,9 @@ impl Tool for SpawnTool {
             .as_ref()
             .is_some_and(|c| c.cancel.is_cancelled())
         {
-            return Ok(ToolResult {
-                output: "native continuation cancelled before admission".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "native continuation cancelled before admission",
+            ));
         }
         // Guard C (issue #607): refuse deeply-nested spawn calls before
         // we touch any shared resource (worker counters, supervisor
@@ -2689,13 +2527,9 @@ impl Tool for SpawnTool {
                 "cap" => MAX_SPAWN_DEPTH.to_string()
             )
             .increment(1);
-            return Ok(ToolResult {
-                output: format!(
-                    "Status: FAILED\nspawn depth limit ({MAX_SPAWN_DEPTH}) exceeded; refusing further nesting"
-                ),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(format!(
+                "Status: FAILED\nspawn depth limit ({MAX_SPAWN_DEPTH}) exceeded; refusing further nesting"
+            )));
         }
 
         // #1690: surface the serde detail AND the schema so the model can
@@ -2725,11 +2559,9 @@ impl Tool for SpawnTool {
         let effective_worker_config = match self.effective_worker_config(input.max_iterations) {
             Ok(config) => config,
             Err(error) => {
-                return Ok(ToolResult {
-                    output: format!("spawn configuration error: {error}"),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(format!(
+                    "spawn configuration error: {error}"
+                )));
             }
         };
         // Bug A (reviewer-role preflight): capture whether the CALLER named the
@@ -2843,11 +2675,9 @@ impl Tool for SpawnTool {
             Err(error) => return Ok(error.result()),
         };
         if is_agent_mcp && input.isolation == WorkerIsolation::Worktree {
-            return Ok(ToolResult {
-                output: "Status: FAILED\nworktree isolation is currently supported only for builtin subagents".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Status: FAILED\nworktree isolation is currently supported only for builtin subagents",
+            ));
         }
         // `deliverable` already gives the child a dedicated, scanned output
         // directory. Combined with worktree isolation the child's session scope
@@ -2855,11 +2685,9 @@ impl Tool for SpawnTool {
         // so the scope would reject the very writes we want to collect. Reject
         // the combination rather than silently drop the deliverable.
         if input.deliverable.is_some() && input.isolation == WorkerIsolation::Worktree {
-            return Ok(ToolResult {
-                output: "Status: FAILED\n`deliverable` collection is not supported with worktree isolation; it already provides an isolated output directory".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "Status: FAILED\n`deliverable` collection is not supported with worktree isolation; it already provides an isolated output directory",
+            ));
         }
 
         info!(
@@ -2870,408 +2698,14 @@ impl Tool for SpawnTool {
             "spawning subagent"
         );
 
-        // MCP-backed sub-agent dispatch. Runs synchronously (request /
-        // response) — the sub-agent's internal tool calls stay inside the
-        // MCP call; only the contract-gated artifact flows back. That's
-        // the ~10x parent-context saving the M7 plan doc promises.
+        // No MCP agent backend is wired into this runtime, so an `agent_mcp`
+        // request fails here exactly as it did when the backend slot was
+        // empty.
         if is_agent_mcp {
-            let backend = self.mcp_agent_backend.as_ref().ok_or_else(|| {
-                eyre::eyre!(
-                    "spawn backend='agent_mcp' requires a configured MCP agent backend; \
-                     use SpawnTool::with_mcp_agent_backend() to attach one"
-                )
-            })?;
-            let tool_name = input
-                .agent_mcp_tool_name
-                .clone()
-                .or_else(|| self.mcp_agent_tool_name.clone())
-                .unwrap_or_else(|| DEFAULT_MCP_AGENT_TOOL_NAME.to_string());
-            let session_key_for_event = self
-                .session_key
-                .clone()
-                .unwrap_or_else(|| "sub-agent:unknown-session".to_string());
-            let task_id_for_event = worker_id.to_string();
-
-            let dispatch_payload = serde_json::json!({
-                "task": task_desc,
-                "label": label,
-                "role": input.role,
-                // The remote agent runs its own tool loop and never sees the
-                // local ToolPolicy, so hand it the already-pruned allow-list
-                // (deny-list applied) rather than the raw `allowed_tools`.
-                // Also forward `disallowed_tools` so a remote that honors an
-                // explicit deny-list can enforce it even if a role template
-                // there re-expands the allow-list.
-                "allowed_tools": effective_allowed_tools,
-                "disallowed_tools": manifest_disallowed_tools,
-                "additional_instructions": input.additional_instructions,
-            });
-
-            // Check the original transport policy and bind the session ceiling
-            // before reserving budget or entering the external executor.
-            let backend = match self
-                .session_backend_for_task(
-                    backend,
-                    crate::dispatch_policy::DispatchTarget {
-                        dispatch_id: &task_id_for_event,
-                        tool_name: &tool_name,
-                        task: &dispatch_payload,
-                    },
-                    ctx,
-                    (!allowed_tools.is_empty()).then_some(effective_allowed_tools),
-                    manifest_disallowed_tools,
-                )
-                .await
-            {
-                Ok(bound) => bound,
-                Err(denial) => {
-                    warn!(
-                        task_id = %task_id_for_event,
-                        outcome = %denial.last_dispatch_outcome,
-                        reason = %denial.reason,
-                        "rejecting MCP sub-agent dispatch by DispatchPolicy gate"
-                    );
-                    let message = format!(
-                        "Status: FAILED\nDispatch rejected by policy ({outcome}): {reason}",
-                        outcome = denial.last_dispatch_outcome,
-                        reason = denial.reason,
-                    );
-                    return Ok(ToolResult {
-                        output: message,
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            };
-
-            // Pre-dispatch budget reservation (F-003). Absent a
-            // configured accountant the reservation short-circuits to
-            // `None` and the dispatch proceeds unchanged — this keeps
-            // existing M7.1 dispatch tests passing when no policy is
-            // configured. With a policy, `reserve` closes the TOCTOU
-            // race on concurrent dispatches by inserting the projected
-            // amount into the accountant's in-memory map under the
-            // same lock as the historical-spend read.
-            let model_for_ledger = input
-                .model
-                .clone()
-                .unwrap_or_else(|| "unknown-model".to_string());
-            let contract_id_for_ledger = session_key_for_event.clone();
-            let reservation = if let Some(accountant) = self.cost_accountant.as_ref() {
-                if accountant.policy().is_some_and(|p| p.is_enforced()) {
-                    // Pre-spawn estimate: tokens_in ≈ UTF-8 length of
-                    // the outbound task description divided by 4
-                    // (the classic 1 token ≈ 4 chars rule of thumb).
-                    // Good enough for budget rejection — the ledger
-                    // replaces this with the real count on success.
-                    let tokens_in_estimate = task_desc.len().div_ceil(4) as u32;
-                    let projected_usd = crate::cost_ledger::project_cost_usd(
-                        &model_for_ledger,
-                        tokens_in_estimate,
-                        0,
-                    )
-                    .unwrap_or(0.0);
-                    match accountant
-                        .reserve(&contract_id_for_ledger, projected_usd)
-                        .await
-                    {
-                        Ok(handle) => Some(handle),
-                        Err(breach) => {
-                            let message = format!(
-                                "Status: FAILED\nDispatch rejected by cost budget policy: {breach}"
-                            );
-                            warn!(
-                                contract_id = %contract_id_for_ledger,
-                                reason = %breach,
-                                "rejecting MCP sub-agent dispatch before spawn"
-                            );
-                            return Ok(ToolResult {
-                                output: message,
-                                success: false,
-                                ..Default::default()
-                            });
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let (response, event) = {
-                let request = DispatchRequest::new(tool_name, dispatch_payload)
-                    .with_context_contract(
-                        // #1021 / M17-C — backend_kind/agent_id/risk
-                        // identify this unmanaged dispatch in the
-                        // evidence ledger. Same medium-risk tagging as
-                        // the direct dispatch path: external MCP
-                        // transport that never forks the Octos prompt
-                        // context manager.
-                        DispatchContextContract::external_unmanaged(
-                            "mcp_agent_backend_does_not_consume_octos_prompt_context_manager",
-                        )
-                        .with_parent_session_key(self.session_key.clone())
-                        .with_child_session_key(Some(task_id_for_event.clone()))
-                        .with_backend_kind("mcp")
-                        .with_agent_id(task_id_for_event.clone())
-                        .with_risk("medium"),
-                    );
-                let (response, _summary) = dispatch_with_metrics(backend.as_ref(), request).await;
-                let payload = build_dispatch_event_payload(
-                    session_key_for_event.clone(),
-                    task_id_for_event.clone(),
-                    backend.as_ref(),
-                    &response,
-                );
-                let event = HarnessEvent {
-                    schema: crate::harness_events::HARNESS_EVENT_SCHEMA_V1.to_string(),
-                    payload,
-                };
-                event.validate().map_err(|error| {
-                    eyre::eyre!("sub-agent dispatch event failed validation: {error}")
-                })?;
-                (response, event)
-            };
-
-            if let Some(supervisor) = self.task_supervisor.as_ref() {
-                if let Err(error) = supervisor.apply_harness_event(&task_id_for_event, &event) {
-                    // The dispatch event is observational; absence of a
-                    // tracked task is not a dispatch failure. Log and
-                    // continue.
-                    warn!(
-                        task_id = %task_id_for_event,
-                        error = %error,
-                        "dispatch event could not be applied to task supervisor"
-                    );
-                }
-            }
-
-            let success = response.outcome == super::mcp_agent::DispatchOutcome::Success;
-
-            // Post-dispatch cost attribution (M7.4 + F-003). Only
-            // record when the remote agent returned a ready artifact;
-            // failures and timeouts are already visible via the
-            // dispatch event and should not inflate the ledger. On the
-            // failure path the reservation handle is dropped below,
-            // auto-refunding the pre-dispatch projection.
-            if success {
-                if let Some(accountant) = self.cost_accountant.as_ref() {
-                    let tokens_in_est = task_desc.len().div_ceil(4) as u32;
-                    let tokens_out_est = response.output.len().div_ceil(4) as u32;
-                    let cost_usd = crate::cost_ledger::project_cost_usd(
-                        &model_for_ledger,
-                        tokens_in_est,
-                        tokens_out_est,
-                    )
-                    .unwrap_or(0.0);
-                    let attribution = crate::cost_ledger::CostAttributionEvent::new(
-                        session_key_for_event.clone(),
-                        contract_id_for_ledger.clone(),
-                        task_id_for_event.clone(),
-                        model_for_ledger.clone(),
-                        tokens_in_est,
-                        tokens_out_est,
-                        cost_usd,
-                    )
-                    .with_backend_outcome(
-                        Some(backend.as_ref().backend_label().to_string()),
-                        Some("success".to_string()),
-                    );
-                    let attribution_id_for_event = attribution.attribution_id.clone();
-
-                    // Commit through the reservation handle if we hold
-                    // one (policy-enforced path). Otherwise fall back
-                    // to the legacy direct-record path for the
-                    // no-policy configuration. Failure to persist is
-                    // non-fatal — we log and continue so a bad disk
-                    // does not mask a successful agent run.
-                    let record_result = if let Some(handle) = reservation.as_ref() {
-                        handle.commit(attribution).await
-                    } else {
-                        accountant.ledger().record(attribution).await
-                    };
-
-                    if let Err(error) = record_result {
-                        warn!(
-                            task_id = %task_id_for_event,
-                            error = %error,
-                            "failed to persist cost attribution; dispatch succeeded"
-                        );
-                    } else {
-                        // Emit the typed event so downstream sinks,
-                        // including the operator summary aggregator,
-                        // see the spend even without re-reading the
-                        // ledger.
-                        let cost_event = HarnessEvent::cost_attribution(
-                            crate::harness_events::HarnessCostAttributionEvent {
-                                schema_version: crate::abi_schema::COST_ATTRIBUTION_SCHEMA_VERSION,
-                                session_id: session_key_for_event.clone(),
-                                task_id: task_id_for_event.clone(),
-                                workflow: None,
-                                phase: None,
-                                attribution_id: attribution_id_for_event,
-                                contract_id: contract_id_for_ledger.clone(),
-                                model: model_for_ledger.clone(),
-                                tokens_in: tokens_in_est,
-                                tokens_out: tokens_out_est,
-                                cost_usd,
-                                outcome: "success".to_string(),
-                                extra: std::collections::HashMap::new(),
-                            },
-                        );
-                        if let Err(error) = cost_event.validate() {
-                            warn!(
-                                task_id = %task_id_for_event,
-                                error = %error,
-                                "cost attribution event failed validation; skipping emission"
-                            );
-                        } else if let Some(supervisor) = self.task_supervisor.as_ref() {
-                            if let Err(error) =
-                                supervisor.apply_harness_event(&task_id_for_event, &cost_event)
-                            {
-                                warn!(
-                                    task_id = %task_id_for_event,
-                                    error = %error,
-                                    "cost attribution event could not be applied"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            // On the failure path, drop the reservation explicitly so
-            // the auto-refund fires before we return the `Status: FAILED`
-            // result. The handle is scoped to this block — either
-            // `commit` above consumed it successfully, or Drop refunds.
-            drop(reservation);
-
-            // Review A F-004: for the agent_mcp dispatch path the child
-            // session runs inside the remote backend and never touches the
-            // parent's ValidatorRunner. Before, the parent trusted the
-            // remote `SUCCESS` label — if the remote skipped its own
-            // contract-gate, the parent happily forwarded a non-validated
-            // artifact. Running the declared completion-phase validators
-            // here, against the parent's workspace root, restores the
-            // invariant: any required validator failure demotes the
-            // response to a typed failure before it leaves the tool.
-            let mut mcp_success = success;
-            let mut mcp_output_override: Option<String> = None;
-            if mcp_success {
-                if let Ok(Some(policy)) =
-                    crate::workspace_policy::read_workspace_policy(&self.working_dir)
-                {
-                    if !policy.validation.validators.is_empty() {
-                        // #1607 (codex-review follow-up): build this
-                        // session-scope validator registry with the session's
-                        // sandbox so a workspace-authored `Command` validator
-                        // runs confined, not directly on the host. `with_builtins`
-                        // hardcodes `NoSandbox`, so `tools.sandbox()` inside
-                        // `build_validator_runner` would be a no-op here even
-                        // when the parent session is sandboxed. A no-op backend
-                        // (no helper present) still runs the argv directly, so
-                        // hosts without a real sandbox are unaffected.
-                        let validator_sandbox: std::sync::Arc<dyn crate::sandbox::Sandbox> =
-                            std::sync::Arc::from(create_sandbox(&self.sandbox));
-                        let mut registry_for_validators = ToolRegistry::with_builtins_and_sandbox(
-                            &self.working_dir,
-                            create_sandbox(&self.sandbox),
-                        );
-                        // Honour the parent's provider tool policy in the validator
-                        // registry too, so a workspace `ToolCall` validator can't
-                        // invoke a tool the policy denies (#1607 codex round 2).
-                        if let Some(policy) = self.provider_policy.clone() {
-                            registry_for_validators.set_provider_policy(policy);
-                        }
-                        if let Err(reason) = crate::workspace_contract::run_declared_validators(
-                            &registry_for_validators,
-                            &self.working_dir,
-                            &policy.validation.validators,
-                            "spawn-agent-mcp",
-                            crate::validators::ValidatorPhase::Completion,
-                            None,
-                            validator_sandbox,
-                        )
-                        .await
-                        {
-                            mcp_success = false;
-                            mcp_output_override = Some(format!(
-                                "Status: FAILED\nremote_agent_mcp: completion validator rejected child artifact: {reason}"
-                            ));
-                        }
-                    }
-                }
-            }
-
-            // octos #997 (round-3 fix): the session-scope validator block above
-            // runs against `self.working_dir` (the session root) and writes the
-            // session ledger only. The project-scope contract gate
-            // (`inspect_workspace_contract`) reads
-            // `<session>/<kind>/<slug>/.octos/validator_outcomes.jsonl`. Without
-            // this run, an `agent_mcp` slides dispatch that produces a valid
-            // PPTX would leave the project ledger empty and a downstream
-            // contract gate would surface `ready = false`. Mirror the sync
-            // (`:2312`) and background (`:2680`) spawn fixes so the agent_mcp
-            // branch closes the same bypass.
-            if mcp_success {
-                // #1607 (codex-review follow-up): same rationale as the
-                // session-scope block above — the project-root validator pass
-                // runs `Command` validators declared by an untrusted
-                // `slides/<slug>` or `sites/<slug>` `workspace_policy.toml`, so
-                // it MUST inherit the session sandbox instead of `with_builtins`'
-                // hardcoded `NoSandbox`. This is the child mirror of the
-                // `build_validator_runner` chokepoint fix; without it the
-                // agent_mcp branch is a second unsandboxed construction site.
-                let validator_sandbox: std::sync::Arc<dyn crate::sandbox::Sandbox> =
-                    std::sync::Arc::from(create_sandbox(&self.sandbox));
-                let mut registry_for_validators = ToolRegistry::with_builtins_and_sandbox(
-                    &self.working_dir,
-                    create_sandbox(&self.sandbox),
-                );
-                // Honour the parent's provider tool policy in the validator
-                // registry too, so a workspace `ToolCall` validator can't invoke
-                // a tool the policy denies (#1607 codex round 2).
-                if let Some(policy) = self.provider_policy.clone() {
-                    registry_for_validators.set_provider_policy(policy);
-                }
-                let report = crate::workspace_contract::run_project_root_validators(
-                    &registry_for_validators,
-                    &self.working_dir,
-                    None,
-                    &response.files_to_send,
-                    validator_sandbox,
-                )
-                .await;
-                if let Some(reason) = report.first_failure_reason() {
-                    mcp_success = false;
-                    mcp_output_override = Some(format!(
-                        "Status: FAILED\nremote_agent_mcp: project-scope validator rejected child artifact: {reason}"
-                    ));
-                }
-            }
-
-            return Ok(ToolResult {
-                output: mcp_output_override.unwrap_or_else(|| {
-                    if mcp_success {
-                        format!("Status: SUCCESS\n\n{}", response.output)
-                    } else {
-                        format!(
-                            "Status: FAILED\n{}",
-                            response
-                                .error
-                                .clone()
-                                .unwrap_or_else(|| response.output.clone())
-                        )
-                    }
-                }),
-                success: mcp_success,
-                files_to_send: if mcp_success {
-                    response.files_to_send
-                } else {
-                    Vec::new()
-                },
-                ..Default::default()
-            });
+            return Err(eyre::eyre!(
+                "spawn backend='agent_mcp' requires a configured MCP agent backend, \
+                 and none is available in this runtime"
+            ));
         }
 
         let child_permissions = ctx.native_worker_permissions()?;
@@ -3302,11 +2736,9 @@ impl Tool for SpawnTool {
                 WorkerIsolation::Shared => (None, ctx.session_scope.clone()),
                 WorkerIsolation::Worktree => {
                     if !workspace_write {
-                        return Ok(ToolResult {
-                        output: "Status: FAILED\nworktree isolation is unavailable in a read-only workspace; use shared isolation for a review-only worker".to_string(),
-                        success: false,
-                        ..Default::default()
-                    });
+                        return Ok(ToolResult::fail(
+                            "Status: FAILED\nworktree isolation is unavailable in a read-only workspace; use shared isolation for a review-only worker",
+                        ));
                     }
                     match allocate_worker_worktree(
                         &self.working_dir,
@@ -3315,13 +2747,9 @@ impl Tool for SpawnTool {
                     ) {
                         Ok((guard, scope)) => (Some(guard), scope),
                         Err(error) => {
-                            return Ok(ToolResult {
-                                output: format!(
-                                    "Status: FAILED\nfailed to allocate worker git worktree: {error}"
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(format!(
+                                "Status: FAILED\nfailed to allocate worker git worktree: {error}"
+                            )));
                         }
                     }
                 }
@@ -3352,11 +2780,7 @@ impl Tool for SpawnTool {
                     let out = match self.deliverable_output_dir(&worker_id, workspace_write) {
                         Ok(out) => out,
                         Err(error) => {
-                            return Ok(ToolResult {
-                                output: format!("Status: FAILED\n{error}"),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(format!("Status: FAILED\n{error}")));
                         }
                     };
                     // worker_id ("subagent-N") can repeat across turns, so start
@@ -3365,13 +2789,9 @@ impl Tool for SpawnTool {
                     // baseline because it is meant to be fresh).
                     let _ = std::fs::remove_dir_all(&out);
                     if let Err(error) = seed_deliverable_contract(&out, glob) {
-                        return Ok(ToolResult {
-                            output: format!(
-                                "Status: FAILED\nfailed to seed deliverable output dir: {error}"
-                            ),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(format!(
+                            "Status: FAILED\nfailed to seed deliverable output dir: {error}"
+                        )));
                     }
                     out
                 }
@@ -3660,7 +3080,7 @@ impl Tool for SpawnTool {
                 Ok(r) => {
                     // Review A F-004: run declared completion-phase validators
                     // against the child's artifacts before surfacing success.
-                    // Matches `enforce_spawn_task_contract`'s gating for
+                    // Matches the workspace contract's gating for
                     // spawn-only tools and closes the "vacuous pass" hole in
                     // `contract_failure_summary` (which only reads the ledger).
                     let mut output = r.output;
@@ -3725,11 +3145,7 @@ impl Tool for SpawnTool {
                         ..Default::default()
                     }
                 }
-                Err(e) => ToolResult {
-                    output: format!("Subagent failed: {e}"),
-                    success: false,
-                    ..Default::default()
-                },
+                Err(e) => ToolResult::fail(format!("Subagent failed: {e}")),
             };
             if let Some(worktree) = worker_worktree.as_ref() {
                 worktree.mark_status(if tool_result.success {
@@ -3759,11 +3175,9 @@ impl Tool for SpawnTool {
                 .as_ref()
                 .is_some_and(|c| c.cancel.is_cancelled())
             {
-                return Ok(ToolResult {
-                    output: "native continuation cancelled before registration".into(),
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(
+                    "native continuation cancelled before registration",
+                ));
             }
             let tracked_task_id = match self
                 .task_supervisor
@@ -3789,13 +3203,9 @@ impl Tool for SpawnTool {
                     } else {
                         "[TASK REGISTRATION FAILED]"
                     };
-                    return Ok(ToolResult {
-                        output: format!(
-                            "{prefix} Cannot spawn background subagent '{label}': {error}. No worker was started; do not retry immediately."
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(format!(
+                        "{prefix} Cannot spawn background subagent '{label}': {error}. No worker was started; do not retry immediately."
+                    )));
                 }
             };
             if let (Some(continuation), Some(supervisor), Some(task_id)) =

@@ -689,7 +689,7 @@ impl<'a> Scanner<'a> {
     fn try_at(&mut self, offset: usize) -> Option<Hit> {
         let dispatched = match self.bytes[offset] {
             b'-' => self.try_pem_block(offset),
-            b's' | b'A' | b'g' | b'x' | b'e' => self.try_known_token(offset),
+            b's' | b'A' | b'g' | b'x' | b'e' | b'y' => self.try_known_token(offset),
             b':' => self.try_url_userinfo(offset),
             _ => None,
         };
@@ -947,7 +947,7 @@ impl<'a> Scanner<'a> {
         let rest = &bytes[offset..];
         let end = if rest.starts_with(b"sk-") {
             self.run_at_least(offset + 3, 16, is_ident_byte)?
-        } else if rest.starts_with(b"AKIA") {
+        } else if rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA") {
             let body_ok = rest.len() >= 20
                 && rest[4..20]
                     .iter()
@@ -956,6 +956,8 @@ impl<'a> Scanner<'a> {
                 return None;
             }
             offset + 20
+        } else if rest.starts_with(b"ya29.") {
+            self.run_at_least(offset + 5, 10, |b| is_ident_byte(b) || b == b'.')?
         } else if matches!(
             rest,
             [b'g', b'h', b'p' | b'o' | b'u' | b's' | b'r', b'_', ..]

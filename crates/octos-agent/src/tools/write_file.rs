@@ -83,6 +83,9 @@ struct WriteFileInput {
 
 #[async_trait]
 impl Tool for WriteFileTool {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
     fn records_turn_writes(&self) -> bool {
         true
     }
@@ -174,11 +177,9 @@ impl WriteFileTool {
             super::args::parse_tool_args(self.name(), &self.input_schema(), args)?;
 
         if !self.file_access.allows_write() {
-            return Ok(ToolResult {
-                output: "write_file is not permitted by read-only filesystem access".to_string(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "write_file is not permitted by read-only filesystem access",
+            ));
         }
 
         // Phase 2-C of the SessionScope migration: when the host has
@@ -192,41 +193,21 @@ impl WriteFileTool {
         // fixes the path asymmetry that #1189 worked around:
         // write_file now writes under `scope.workspace()` — the same
         // directory plugin tools run in.
-        let path = match ctx.session_scope.as_ref() {
-            Some(scope) => match super::resolve_path_for_session_scope_write(scope, &input.path) {
-                Ok(p) => p,
-                Err(reason) => {
-                    return Ok(ToolResult {
-                        output: format!("{reason}: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            },
-            None => match super::resolve_path_with_scope(
-                &self.base_dir,
-                &input.path,
-                self.filesystem_scope,
-            ) {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        output: format!("Path outside working directory: {}", input.path),
-                        success: false,
-                        ..Default::default()
-                    });
-                }
-            },
+        let path = match super::resolve_tool_path(
+            ctx,
+            &self.base_dir,
+            self.filesystem_scope,
+            &input.path,
+            /*for_write=*/ true,
+        ) {
+            Ok(p) => p,
+            Err(r) => return Ok(r),
         };
 
         // Never let a file tool touch a `.git` directory: its config/hooks
         // decide what the kernel's own git invocations execute.
         if let Err(reason) = super::refuse_git_internal_path(&path) {
-            return Ok(ToolResult {
-                output: reason,
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(reason));
         }
 
         // #1638 (c): armed FAIL-CLOSED overwrite guard. write_file
@@ -373,15 +354,41 @@ impl WriteFileTool {
                     octos_core::tool_output_limit("write_file"),
                     "",
                 );
-                return Ok(ToolResult {
-                    output,
-                    success: false,
-                    ..Default::default()
-                });
+                return Ok(ToolResult::fail(output));
             }
         }
 
         let created = !path.exists();
+        #[cfg(unix)]
+        if let Ok(managed) = super::resource_approval::APPROVAL.try_with(std::sync::Arc::clone) {
+            let file = managed.file_at(&path)?;
+            if let Some(grant) = &self.write_grant {
+                if let Err(msg) = grant.check_write(&file.root, &path, &input.path, self.name()) {
+                    return Ok(ToolResult::fail(msg));
+                }
+                if grant.create_only() && !file.is_new() {
+                    return Ok(ToolResult::fail("write grant permits only file creation"));
+                }
+            }
+            let created = file.is_new();
+            let dest = path.clone();
+            let content = input.content.into_bytes();
+            super::spawn_file_write(move || {
+                managed.file_at(&dest)?.write(&content, authorized_epoch)
+            })
+            .await??;
+            super::turn_write::unsupported(ctx);
+            if let Some(cache) = ctx.file_state_cache.as_ref() {
+                cache.invalidate(&path);
+            }
+            return Ok(ToolResult {
+                success: true,
+                output: format!("Wrote {}", input.path),
+                file_modified: Some(path),
+                structured_metadata: Some(serde_json::json!({"file_created":created})),
+                ..Default::default()
+            });
+        }
         // A fenced write must never reopen its lexical path for preview
         // bytes: O_NOFOLLOW on the leaf cannot stop an ancestor swap. Keep
         // its confined-write authority intact and omit overwrite baselines.
@@ -410,11 +417,7 @@ impl WriteFileTool {
             let rel = match grant.check_write(&workspace_root, &path, &input.path, self.name()) {
                 Ok(rel) => rel,
                 Err(denied) => {
-                    return Ok(ToolResult {
-                        output: denied,
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(ToolResult::fail(denied));
                 }
             };
             // #2193 R4: an armed, AUTHORIZED over-window overwrite must bind the
@@ -435,36 +438,15 @@ impl WriteFileTool {
                     {
                         Ok(super::CheckedWrite::Written) => {}
                         Ok(super::CheckedWrite::EpochChanged { found }) => {
-                            if let Some(session) =
-                                ctx.parent_session_key.as_deref().filter(|s| !s.is_empty())
-                            {
-                                super::read_window::forget(session, &path);
-                            }
-                            let shown_path = octos_core::truncated_utf8(&input.path, 200, "...");
-                            return Ok(ToolResult {
-                                output: format!(
-                                    "{} write_file refused: {} changed on disk between your read \
-                                     and this write ({} bytes now), so the overwrite was not \
-                                     applied. Re-read it with read_file, then retry.",
-                                    super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
-                                    shown_path,
-                                    found.size,
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(epoch_changed(ctx, &path, &input.path, found.size));
                         }
                         Err(e) => {
-                            return Ok(ToolResult {
-                                output: grant.map_confined_error(
-                                    &e,
-                                    &workspace_root,
-                                    &input.path,
-                                    self.name(),
-                                ),
-                                success: false,
-                                ..Default::default()
-                            });
+                            return Ok(ToolResult::fail(grant.map_confined_error(
+                                &e,
+                                &workspace_root,
+                                &input.path,
+                                self.name(),
+                            )));
                         }
                     }
                 }
@@ -477,16 +459,12 @@ impl WriteFileTool {
                     )
                     .await
                     {
-                        return Ok(ToolResult {
-                            output: grant.map_confined_error(
-                                &e,
-                                &workspace_root,
-                                &input.path,
-                                self.name(),
-                            ),
-                            success: false,
-                            ..Default::default()
-                        });
+                        return Ok(ToolResult::fail(grant.map_confined_error(
+                            &e,
+                            &workspace_root,
+                            &input.path,
+                            self.name(),
+                        )));
                     }
                 }
             }
@@ -519,25 +497,7 @@ impl WriteFileTool {
             {
                 Ok(super::CheckedWrite::Written) => {}
                 Ok(super::CheckedWrite::EpochChanged { found }) => {
-                    // The authorized file changed. Clear its read coverage.
-                    if let Some(session) =
-                        ctx.parent_session_key.as_deref().filter(|s| !s.is_empty())
-                    {
-                        super::read_window::forget(session, &path);
-                    }
-                    let shown_path = octos_core::truncated_utf8(&input.path, 200, "...");
-                    return Ok(ToolResult {
-                        output: format!(
-                            "{} write_file refused: {} changed on disk between your read \
-                                     and this write ({} bytes now), so the overwrite was not \
-                                     applied. Re-read it with read_file, then retry.",
-                            super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
-                            shown_path,
-                            found.size,
-                        ),
-                        success: false,
-                        ..Default::default()
-                    });
+                    return Ok(epoch_changed(ctx, &path, &input.path, found.size));
                 }
                 Err(e) => return Ok(super::file_io_error(e, &input.path)),
             }
@@ -622,4 +582,26 @@ impl WriteFileTool {
             ..Default::default()
         })
     }
+}
+
+/// The authorized overwrite target changed on disk after it was read: clear
+/// its read coverage and refuse the write.
+fn epoch_changed(
+    ctx: &ToolContext,
+    path: &std::path::Path,
+    user_path: &str,
+    size_now: u64,
+) -> ToolResult {
+    if let Some(session) = ctx.parent_session_key.as_deref().filter(|s| !s.is_empty()) {
+        super::read_window::forget(session, path);
+    }
+    let shown_path = octos_core::truncated_utf8(user_path, 200, "...");
+    ToolResult::fail(format!(
+        "{} write_file refused: {} changed on disk between your read \
+                                     and this write ({} bytes now), so the overwrite was not \
+                                     applied. Re-read it with read_file, then retry.",
+        super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
+        shown_path,
+        size_now,
+    ))
 }

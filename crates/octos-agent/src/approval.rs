@@ -21,7 +21,7 @@
 //! - responses are bound to the originating room and validated against the
 //!   rule's `authorized_approvers` snapshot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Utc};
 use octos_llm::canonical_object_keys;
@@ -128,9 +128,12 @@ impl HumanApprovalRules {
     }
 
     pub(crate) fn matching_rule(&self, tool_name: &str) -> Option<&ApprovalRule> {
-        self.rules
-            .iter()
-            .find(|rule| rule.tools.iter().any(|tool| tool == tool_name))
+        let equivalents = crate::tools::registry::policy_equivalent_tool_names(tool_name);
+        self.rules.iter().find(|rule| {
+            rule.tools
+                .iter()
+                .any(|tool| equivalents.iter().any(|eq| tool == eq))
+        })
     }
 
     pub(crate) fn draft_for_tool_call(
@@ -264,14 +267,37 @@ pub enum ApprovalValidationError {
     DigestMismatch,
 }
 
+const MAX_PENDING_APPROVALS: usize = 1024;
+const MAX_CONSUMED_APPROVALS: usize = 4096;
+
 #[derive(Debug, Default)]
 pub struct PendingApprovalStore {
     pending: HashMap<String, PendingApproval>,
     consumed: HashSet<String>,
+    consumed_order: VecDeque<String>,
 }
 
 impl PendingApprovalStore {
+    /// Remove all pending approvals whose expiry timestamp is at or before `now`.
+    pub fn prune_expired(&mut self, now: DateTime<Utc>) {
+        self.pending.retain(|_, entry| !entry.is_expired(now));
+    }
+
     pub fn insert(&mut self, pending: PendingApproval) {
+        self.prune_expired(Utc::now());
+        while self.pending.len() >= MAX_PENDING_APPROVALS {
+            let oldest = self
+                .pending
+                .iter()
+                .min_by_key(|(_, entry)| entry.request.expires_at)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(key) => {
+                    self.pending.remove(&key);
+                }
+                None => break,
+            }
+        }
         self.pending
             .insert(pending.request.request_id.clone(), pending);
     }
@@ -285,7 +311,16 @@ impl PendingApprovalStore {
     }
 
     pub(crate) fn mark_consumed(&mut self, request_id: &str) {
-        self.consumed.insert(request_id.to_string());
+        if self.consumed.insert(request_id.to_string()) {
+            self.consumed_order.push_back(request_id.to_string());
+            while self.consumed.len() > MAX_CONSUMED_APPROVALS {
+                if let Some(evicted) = self.consumed_order.pop_front() {
+                    self.consumed.remove(&evicted);
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     pub(crate) fn is_consumed(&self, request_id: &str) -> bool {

@@ -46,6 +46,36 @@ mod wecom_bot;
 ))]
 pub(crate) use super::prompt::settings_str;
 
+#[cfg(any(
+    feature = "telegram",
+    feature = "discord",
+    feature = "feishu",
+    feature = "wecom",
+    feature = "wecom-bot"
+))]
+fn require_env_setting(
+    settings: &serde_json::Value,
+    key: &str,
+    default_var: &str,
+) -> eyre::Result<String> {
+    use eyre::WrapErr;
+    let var = settings_str(settings, key, default_var);
+    std::env::var(&var).wrap_err_with(|| format!("{var} environment variable not set"))
+}
+
+#[cfg(any(
+    feature = "api",
+    feature = "email",
+    feature = "feishu",
+    feature = "wecom"
+))]
+fn settings_u64(settings: &serde_json::Value, key: &str, default: u64) -> u64 {
+    settings
+        .get(key)
+        .and_then(|v| v.as_u64())
+        .unwrap_or(default)
+}
+
 pub type TaskQueryFn = Arc<dyn Fn(&str) -> serde_json::Value + Send + Sync>;
 pub type SessionDeletedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 /// M7.9 / W2: cancel callback signature shared with the api adapter.

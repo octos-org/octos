@@ -26,17 +26,17 @@ use super::{
 };
 use crate::sandbox::{NoSandbox, Sandbox};
 
-fn policy_equivalent_tool_names(name: &str) -> Vec<&str> {
+pub(crate) fn policy_equivalent_tool_names(name: &str) -> Vec<&str> {
     match name {
-        "spawn_agent" => vec!["spawn_agent", "spawn"],
-        "wait_agent" => vec!["wait_agent", "read_task_output"],
-        // #1607 (codex round 2): `shell`/`bash`/`exec_command` are the same
-        // command capability (the `bash`/`exec_command` names are codex-compat
-        // aliases that share the shell policy — see `register`). A provider
-        // policy naming any one must apply to all three: otherwise `deny=["shell"]`
-        // is trivially bypassed via `bash`, and `allow=["shell"]` wrongly drops a
-        // `ToolCall` validator that uses `bash`/`exec_command`.
-        "shell" | "bash" | "exec_command" => vec!["shell", "bash", "exec_command"],
+        "spawn" | "spawn_agent" | "delegate" => vec!["spawn", "spawn_agent", "delegate"],
+        "wait_agent" | "read_task_output" => vec!["wait_agent", "read_task_output"],
+        // #1607 / T-07: `shell`/`bash`/`exec_command`/`write_stdin` share the
+        // command-execution capability surface. A policy or approval rule
+        // naming any one must apply symmetrically to all four so `deny=["shell"]`
+        // cannot be bypassed via `bash`, `exec_command`, or `write_stdin`.
+        "shell" | "bash" | "exec_command" | "write_stdin" => {
+            vec!["shell", "bash", "exec_command", "write_stdin"]
+        }
         _ => vec![name],
     }
 }
@@ -189,10 +189,17 @@ pub const RESERVED_BUILTIN_TOOL_NAMES: &[&str] = &[
     "run_tool",
 ];
 
+type WorkspaceWriteAuthorization = dyn Fn() -> futures::future::BoxFuture<'static, Result<tokio::sync::OwnedMutexGuard<()>>>
+    + Send
+    + Sync;
+
 /// Registry of available tools.
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
+    workspace_write_authorization: Option<Arc<WorkspaceWriteAuthorization>>,
     workspace_root: Option<PathBuf>,
+    #[cfg(unix)]
+    resource_policy: Option<super::resource_approval::LoadPolicy>,
     #[cfg(unix)]
     private_chat_writers: bool,
     /// Shared by per-turn snapshots. Rebinding the tools or sandbox creates a
@@ -335,7 +342,10 @@ impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: HashMap::new(),
+            workspace_write_authorization: None,
             workspace_root: None,
+            #[cfg(unix)]
+            resource_policy: None,
             #[cfg(unix)]
             private_chat_writers: false,
             provider_policy: None,
@@ -365,6 +375,14 @@ impl ToolRegistry {
             sandbox: Arc::new(NoSandbox),
             host_tool_allowlist: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Keep the returned permit through the native writer invocation.
+    pub fn set_workspace_write_authorization(
+        &mut self,
+        authorize: Arc<WorkspaceWriteAuthorization>,
+    ) {
+        self.workspace_write_authorization = Some(authorize);
     }
 
     /// #1607: the session sandbox stored on this registry. Threaded into the
@@ -540,6 +558,11 @@ impl ToolRegistry {
     #[cfg(unix)]
     pub fn coordinate_chat_writes(&mut self) {
         self.private_chat_writers = true;
+    }
+
+    #[cfg(unix)]
+    pub fn set_workspace_resource_policy(&mut self, policy: super::resource_approval::LoadPolicy) {
+        self.resource_policy = Some(policy);
     }
 
     /// Root workspace path associated with this registry, if any.
@@ -950,12 +973,25 @@ impl ToolRegistry {
         self.specs_shared().as_slice().to_vec()
     }
 
+    fn managed_workspace(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(lookup) = &self.resource_policy {
+            return self.workspace_root().is_none_or(|root| {
+                lookup(root).map_or(true, |value| {
+                    value.is_some_and(|(_, policy)| policy.managed)
+                })
+            });
+        }
+        false
+    }
+
     /// Return the immutable, fully authorized RFC-0 tool list without deep
     /// cloning every schema. Cache artifacts are tied to this exact Arc and
     /// invalidated by every existing registry/policy/filter mutation.
     pub fn specs_shared(&self) -> Arc<SharedToolSpecs> {
+        let managed = self.managed_workspace();
         let mut cache = self.cached_specs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref specs) = *cache {
+        if !managed && let Some(ref specs) = *cache {
             return specs.clone();
         }
         let allowlist = self.host_tool_allowlist_snapshot();
@@ -985,7 +1021,16 @@ impl ToolRegistry {
                 })
             })
             .filter(|t| self.active_context_allows(t.as_ref()))
-            .filter(|t| self.dispatch_surface_includes(t.name()))
+            .filter(|t| {
+                if managed {
+                    self.origin(t.name()) == Some(ToolOrigin::Builtin)
+                        && (t.as_any().is::<ReadFileTool>()
+                            || t.as_any().is::<WriteFileTool>()
+                            || t.as_any().is::<WebFetchTool>())
+                } else {
+                    self.dispatch_surface_includes(t.name())
+                }
+            })
             .map(|t| ToolSpec {
                 name: t.name().to_string(),
                 description: t.description().to_string(),
@@ -1010,7 +1055,9 @@ impl ToolRegistry {
                 octos_llm::context::estimate_request_tokens_base(&[], specs.as_slice());
             octos_llm::register_tool_spec_cache(&specs, segments, estimated_context_tokens);
         }
-        *cache = Some(specs.clone());
+        if !managed {
+            *cache = Some(specs.clone());
+        }
         specs
     }
 
@@ -1159,27 +1206,12 @@ impl ToolRegistry {
     pub fn filter_by_profile(&mut self, tools: &crate::profile::ProfileTools) {
         use crate::profile::ProfileTools;
 
-        let preserved: HashSet<String> = self
-            .spawn_only
-            .iter()
-            .filter(|name| {
-                self.tools
-                    .get(*name)
-                    .is_some_and(|tool| tool.preserve_background_registration())
-            })
-            .cloned()
-            .collect();
         match tools {
             ProfileTools::Default => {
                 // No-op — the default mode is the behaviour-parity path.
             }
             ProfileTools::AllowList { tools: allow } => {
                 if allow.is_empty() {
-                    // Empty allow list would evict the entire registry
-                    // minus spawn_only tools; that is a surprising outcome
-                    // for profile authors, so treat it as a pass-through
-                    // with a warning. Authors who really want to kill
-                    // every tool should use an explicit `deny_list`.
                     tracing::warn!(
                         "profile declares empty allow_list — skipping filter; use deny_list to \
                          blacklist tools"
@@ -1188,10 +1220,9 @@ impl ToolRegistry {
                 }
                 let allow_entries: Vec<String> = allow.clone();
                 self.retain(|name| {
-                    preserved.contains(name)
-                        || allow_entries
-                            .iter()
-                            .any(|entry| policy::allow_entry_matches(entry, name))
+                    allow_entries
+                        .iter()
+                        .any(|entry| policy::allow_entry_matches(entry, name))
                 });
             }
             ProfileTools::DenyList { tools: deny } => {
@@ -1200,10 +1231,9 @@ impl ToolRegistry {
                 }
                 let deny_entries: Vec<String> = deny.clone();
                 self.retain(|name| {
-                    preserved.contains(name)
-                        || !deny_entries
-                            .iter()
-                            .any(|entry| policy::entry_matches(entry, name))
+                    !deny_entries
+                        .iter()
+                        .any(|entry| policy::entry_matches(entry, name))
                 });
             }
         }
@@ -1286,11 +1316,14 @@ impl ToolRegistry {
 
         let mut snapshot = Self {
             tools,
+            workspace_write_authorization: self.workspace_write_authorization.clone(),
             // Carried, not reset: a snapshot that EXCLUDES the MCP tools would
             // otherwise replace the last owner and let the transport die when
             // the original registry drops. Cheap — one Arc per server.
             mcp_services: self.mcp_services.clone(),
             workspace_root: self.workspace_root.clone(),
+            #[cfg(unix)]
+            resource_policy: self.resource_policy.clone(),
             #[cfg(unix)]
             private_chat_writers: self.private_chat_writers,
             effective_permissions: self.effective_permissions.clone(),
@@ -1458,17 +1491,23 @@ impl ToolRegistry {
             (name, args)
         };
         if name == "discover_tools" && self.is_dispatch_gateway(name) {
+            eyre::ensure!(
+                !self.managed_workspace(),
+                "managed tools are listed directly"
+            );
             return self.discover_tools(args, &ctx.permissions);
         }
         if !self.host_tool_allowlist_permits(name) {
             eyre::bail!("tool '{}' is not in this session's tool list", name);
         }
-        if let Some(ref policy) = self.provider_policy {
-            if let policy::PolicyDecision::Deny { reason } =
-                evaluate_provider_policy_equivalent(policy, name)
-            {
-                eyre::bail!("tool '{}' denied by provider policy ({})", name, reason);
-            }
+        if self.internal_hidden.contains(name) {
+            eyre::bail!(
+                "tool '{}' is internal-only and cannot be invoked directly",
+                name
+            );
+        }
+        if !ctx.permissions.is_tool_allowed(name) {
+            eyre::bail!("tool '{}' is denied by tool permissions", name);
         }
 
         // Reject oversized arguments (1 MB limit).
@@ -1487,6 +1526,33 @@ impl ToolRegistry {
             .tools
             .get(name)
             .ok_or_else(|| eyre::eyre!("unknown tool: {}", name))?;
+
+        if let Some(ref policy) = self.provider_policy {
+            if let policy::PolicyDecision::Deny { reason } =
+                evaluate_provider_policy_equivalent(policy, name)
+            {
+                eyre::bail!("tool '{}' denied by provider policy ({})", name, reason);
+            }
+            if !provider_policy_allows_equivalent_with_tags(policy, name, tool.tags()) {
+                eyre::bail!(
+                    "tool '{}' denied by provider policy (required tag not matched)",
+                    name
+                );
+            }
+        }
+        if let Some(ref tags) = self.context_filter {
+            let tool_tags = tool.tags();
+            if !tool_tags.is_empty()
+                && !tool_tags
+                    .iter()
+                    .any(|tag| tags.iter().any(|allowed| allowed == tag))
+            {
+                eyre::bail!("tool '{}' is outside the active context filter", name);
+            }
+        }
+        if !self.active_context_allows(tool.as_ref()) {
+            eyre::bail!("tool '{}' is not available in the active context", name);
+        }
 
         // Layer 2 (mini5 soak): isolate a tool panic at this single dispatch
         // boundary. A panic inside a tool used to unwind through the session
@@ -1517,16 +1583,39 @@ impl ToolRegistry {
             (None, None) => ctx,
             _ => eyre::bail!("tool context belongs to a different permission binding"),
         };
+        #[cfg(unix)]
+        let managed = super::resource_approval::authorize(
+            self.resource_policy.as_ref(),
+            self.workspace_root(),
+            ctx,
+            tool.as_ref(),
+            self.origin(name) == Some(ToolOrigin::Builtin),
+            args,
+        )
+        .await?;
         let sink = ctx.reporter.turn_write_sink();
-        if let Some(sink) = sink {
-            if !super::turn_write::accounts_for_builtin(name, tool.as_ref())
+        if let Some(sink) = sink
+            && (!super::turn_write::accounts_for_builtin(name, tool.as_ref())
                 || self.origin(name) != Some(ToolOrigin::Builtin)
-                || self.is_spawn_only(name)
-            {
-                sink.invalidate();
-            }
+                || self.is_spawn_only(name))
+        {
+            sink.invalidate();
         }
         let invocation = async {
+            let _write = match &self.workspace_write_authorization {
+                Some(authorize) if tool.records_turn_writes() => Some(authorize().await?),
+                _ => None,
+            };
+            #[cfg(unix)]
+            let result = match managed {
+                Some((native, guard)) => {
+                    super::resource_approval::APPROVAL
+                        .scope(guard, native.execute_with_context(ctx, args))
+                        .await?
+                }
+                None => tool.execute_with_context(ctx, args).await?,
+            };
+            #[cfg(not(unix))]
             let result = tool.execute_with_context(ctx, args).await?;
             if result.file_modified.is_some()
                 && !tool.records_turn_writes()
@@ -1603,11 +1692,9 @@ impl ToolRegistry {
                     "tool execution timed out — degraded to a failed tool error; \
                      caller turn preserved"
                 );
-                Ok(ToolResult {
-                    output: format!("Tool '{name}' timed out after {timeout_secs}s"),
-                    success: false,
-                    ..Default::default()
-                })
+                Ok(ToolResult::fail(format!(
+                    "Tool '{name}' timed out after {timeout_secs}s"
+                )))
             }
         }
     }
@@ -1628,11 +1715,7 @@ fn panic_to_failed_result(name: &str, panic: Box<dyn std::any::Any + Send>) -> T
         panic = %detail,
         "tool execution panicked — isolated to a tool error; session actor preserved"
     );
-    ToolResult {
-        output: format!("tool '{name}' failed (internal error): {detail}"),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(format!("tool '{name}' failed (internal error): {detail}"))
 }
 
 impl ToolRegistry {
@@ -1650,6 +1733,61 @@ impl ToolRegistry {
         let exec = Arc::new(exec);
         self.register_arc(exec.clone());
         self.register(super::coding_tools::BashTool(exec));
+        self.register(
+            WriteStdinTool::new()
+                .with_policy(permissions.shell_command_policy())
+                .with_approval_policy(permissions.approval_policy)
+                .with_bash_file_writes(permissions.bash_file_writes),
+        );
+    }
+
+    /// Register the scoped file tools (read/patch/edit/write/glob/grep/list)
+    /// bound to `cwd` and the session's filesystem scope and file access.
+    fn register_file_tools(&mut self, cwd: &Path, permissions: EffectivePermissions) {
+        self.register(ReadFileTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        self.register(
+            ApplyPatchTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope)
+                .with_file_access(permissions.file_access),
+        );
+        self.register(
+            DiffEditTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope)
+                .with_file_access(permissions.file_access),
+        );
+        self.register(
+            EditFileTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope)
+                .with_file_access(permissions.file_access),
+        );
+        self.register(
+            WriteFileTool::new(cwd)
+                .with_filesystem_scope(permissions.filesystem_scope)
+                .with_file_access(permissions.file_access),
+        );
+        self.register(GlobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        self.register(GrepTool::new(cwd));
+        self.register(ListDirTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+    }
+
+    /// Register the workspace inspection tools bound to `cwd`.
+    ///
+    /// #1772 (lite): `check` is a project static-check with compact
+    /// diagnostics. It detects the project type from the workspace root, so
+    /// it must follow `rebind_cwd` like the other cwd-bound tools, and it
+    /// shares the registry's session sandbox with shell/exec/bash — `cargo
+    /// check` executes build.rs/proc-macros (project-controlled code), so it
+    /// must be confined like any shell command (#1607).
+    fn register_workspace_tools(&mut self, cwd: &Path) {
+        self.register(CheckWorkspaceContractTool::new(cwd));
+        self.register(WorkspaceLogTool::new(cwd));
+        self.register(WorkspaceShowTool::new(cwd));
+        self.register(WorkspaceDiffTool::new(cwd));
+        self.register(super::CheckTool::new(cwd).with_shared_sandbox(self.sandbox.clone()));
+        #[cfg(feature = "git")]
+        self.register(super::GitTool::new(cwd));
+        #[cfg(feature = "ast")]
+        self.register(CodeStructureTool::new(cwd));
     }
 
     /// Create a registry with built-in tools for the given working directory.
@@ -1686,7 +1824,6 @@ impl ToolRegistry {
                 .with_approval_policy(permissions.approval_policy),
         );
         registry.register_exec_tools(cwd, sandbox, permissions);
-        registry.register(WriteStdinTool);
         registry.register(
             WatchExternalJobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope),
         );
@@ -1710,32 +1847,7 @@ impl ToolRegistry {
         registry.register(ResumeAgentTool);
         registry.register(WaitAgentTool);
         registry.register(CloseAgentTool);
-        registry
-            .register(ReadFileTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
-        registry.register(
-            ApplyPatchTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            DiffEditTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            EditFileTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            WriteFileTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(GlobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
-        registry.register(GrepTool::new(cwd));
-        registry
-            .register(ListDirTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        registry.register_file_tools(cwd, permissions);
         registry.register(WebSearchTool::new());
         registry.register(WebFetchTool::new());
         registry.register(
@@ -1745,28 +1857,13 @@ impl ToolRegistry {
                 .with_registry_credentials(permissions.permission_profile.is_dangerous()),
         );
         registry.register(BrowserTool::new());
-        registry.register(CheckWorkspaceContractTool::new(cwd));
-        registry.register(WorkspaceLogTool::new(cwd));
-        registry.register(WorkspaceShowTool::new(cwd));
-        registry.register(WorkspaceDiffTool::new(cwd));
-        // #1772 (lite): project static-check with compact diagnostics.
-        // Shares the session sandbox with shell/exec/bash — `cargo check`
-        // executes build.rs/proc-macros (project-controlled code), so it
-        // must be confined like any shell command (#1607).
-        registry.register(super::CheckTool::new(cwd).with_shared_sandbox(registry.sandbox.clone()));
-        #[cfg(feature = "git")]
-        registry.register(super::GitTool::new(cwd));
-        #[cfg(feature = "ast")]
-        registry.register(CodeStructureTool::new(cwd));
+        registry.register_workspace_tools(cwd);
         // #972 / M14-B P1: `view_image`, `tool_search`, `tool_suggest`.
         //
         // `view_image` inherits the workspace filesystem scope so it can only
         // read images inside the active project.
-        registry.register(
-            ViewImageTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
+        registry
+            .register(ViewImageTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
         // `view_video`: the same scope rules, for the models that take video.
         registry.register(
             super::coding_tools::ViewVideoTool::new(cwd)
@@ -1941,32 +2038,7 @@ impl ToolRegistry {
                 .with_approval_policy(permissions.approval_policy),
         );
         registry.register_exec_tools(cwd, sandbox, permissions);
-        registry
-            .register(ReadFileTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
-        registry.register(
-            ApplyPatchTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            DiffEditTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            EditFileTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(
-            WriteFileTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
-        registry.register(GlobTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
-        registry.register(GrepTool::new(cwd));
-        registry
-            .register(ListDirTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
+        registry.register_file_tools(cwd, permissions);
         if self.get("cargo_fetch").is_some() {
             registry.register(
                 CargoFetchTool::new(cwd)
@@ -1975,27 +2047,14 @@ impl ToolRegistry {
                     .with_registry_credentials(permissions.permission_profile.is_dangerous()),
             );
         }
-        registry.register(CheckWorkspaceContractTool::new(cwd));
-        registry.register(WorkspaceLogTool::new(cwd));
-        registry.register(WorkspaceShowTool::new(cwd));
-        registry.register(WorkspaceDiffTool::new(cwd));
-        // #1772 (lite): `check` detects the project type from the workspace
-        // root, so it must follow `rebind_cwd` like the other cwd-bound
-        // tools — and it re-binds to the NEW session sandbox stored just
-        // above, in lockstep with the shell/exec/bash re-registrations.
-        registry.register(super::CheckTool::new(cwd).with_shared_sandbox(registry.sandbox.clone()));
-        #[cfg(feature = "git")]
-        registry.register(super::GitTool::new(cwd));
-        #[cfg(feature = "ast")]
-        registry.register(CodeStructureTool::new(cwd));
+        // `check` re-binds to the NEW session sandbox stored just above, in
+        // lockstep with the shell/exec/bash re-registrations.
+        registry.register_workspace_tools(cwd);
         // #972 / M14-B P1: re-register cwd-bound `view_image` and refresh the
         // dynamic-discovery catalog so `tool_search` / `tool_suggest` reflect
         // the rebound workspace's tool surface.
-        registry.register(
-            ViewImageTool::new(cwd)
-                .with_filesystem_scope(permissions.filesystem_scope)
-                .with_file_access(permissions.file_access),
-        );
+        registry
+            .register(ViewImageTool::new(cwd).with_filesystem_scope(permissions.filesystem_scope));
         // `view_video`: the same scope rules, for the models that take video.
         registry.register(
             super::coding_tools::ViewVideoTool::new(cwd)

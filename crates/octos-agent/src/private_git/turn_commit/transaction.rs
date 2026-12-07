@@ -195,7 +195,7 @@ pub(super) fn prepare(workspace: &Path, dir: &Path, images: &Images) -> Result<V
     let repo = Repository::open(workspace, state.dir)?;
     let candidate = repo.candidate(images)?;
     let review = Review {
-        id: octos_core::ui_protocol::TurnId::new().0.to_string(),
+        id: octos_ui_protocol::ui_protocol::TurnId::new().0.to_string(),
         binding: repo.binding.clone(),
         tree: candidate.tree,
         confirmed: None,

@@ -147,6 +147,21 @@ pub struct MofaMakeTool {
     registry: Mutex<Option<Weak<ToolRegistry>>>,
 }
 
+/// Insert (or replace, keyed on `content_type`) a catalog entry, keeping
+/// insertion order for new content types.
+fn upsert_entry(catalog: &Mutex<CatalogInner>, entry: MakeTypeEntry) {
+    let mut catalog = catalog.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = catalog
+        .entries
+        .iter_mut()
+        .find(|e| e.content_type == entry.content_type)
+    {
+        *existing = entry;
+    } else {
+        catalog.entries.push(entry);
+    }
+}
+
 impl Default for MofaMakeTool {
     fn default() -> Self {
         Self::new()
@@ -177,16 +192,7 @@ impl MofaMakeTool {
     /// by re-registering the same content_type with a different
     /// `target_tool`.
     pub fn register_or_replace(&self, entry: MakeTypeEntry) {
-        let mut catalog = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = catalog
-            .entries
-            .iter_mut()
-            .find(|e| e.content_type == entry.content_type)
-        {
-            *existing = entry;
-        } else {
-            catalog.entries.push(entry);
-        }
+        upsert_entry(&self.catalog, entry);
     }
 
     /// Snapshot the catalog — used by tests and by the describe tool.
@@ -357,11 +363,10 @@ impl Tool for MofaMakeTool {
             // foreground, but defend in depth — the dispatcher might be
             // invoked from a context that bypasses pre-flight (tests,
             // future internal callers).
-            return Ok(ToolResult {
-                output: unknown_content_type_msg(content_type, &entries),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(unknown_content_type_msg(
+                content_type,
+                &entries,
+            )));
         };
 
         let forwarded_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
@@ -373,23 +378,17 @@ impl Tool for MofaMakeTool {
             .as_ref()
             .and_then(|w| w.upgrade());
         let Some(registry) = registry else {
-            return Ok(ToolResult {
-                output: "[DISPATCHER_ERROR] tool registry is not available — mofa_make cannot resolve its forwarding target.".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "[DISPATCHER_ERROR] tool registry is not available — mofa_make cannot resolve its forwarding target.",
+            ));
         };
 
         let Some(target) = registry.get(&entry.target_tool).cloned() else {
-            return Ok(ToolResult {
-                output: format!(
-                    "[DISPATCHER_ERROR] content_type {:?} resolves to tool {:?} (from skill {:?}), \
+            return Ok(ToolResult::fail(format!(
+                "[DISPATCHER_ERROR] content_type {:?} resolves to tool {:?} (from skill {:?}), \
                      but that tool is not in the registry. Re-check skill installation.",
-                    content_type, entry.target_tool, entry.skill_id
-                ),
-                success: false,
-                ..Default::default()
-            });
+                content_type, entry.target_tool, entry.skill_id
+            )));
         };
 
         tracing::info!(
@@ -441,16 +440,7 @@ impl MofaDescribeContentTypeTool {
     }
 
     pub fn register_or_replace(&self, entry: MakeTypeEntry) {
-        let mut catalog = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = catalog
-            .entries
-            .iter_mut()
-            .find(|e| e.content_type == entry.content_type)
-        {
-            *existing = entry;
-        } else {
-            catalog.entries.push(entry);
-        }
+        upsert_entry(&self.catalog, entry);
     }
 
     /// Snapshot the catalog. Mirrors [`MofaMakeTool::entries`].
@@ -502,19 +492,16 @@ impl Tool for MofaDescribeContentTypeTool {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if content_type.is_empty() {
-            return Ok(ToolResult {
-                output: "missing required field `content_type` (string)".into(),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(
+                "missing required field `content_type` (string)",
+            ));
         }
         let entries = self.entries();
         let Some(entry) = entries.iter().find(|e| e.content_type == content_type) else {
-            return Ok(ToolResult {
-                output: unknown_content_type_msg(content_type, &entries),
-                success: false,
-                ..Default::default()
-            });
+            return Ok(ToolResult::fail(unknown_content_type_msg(
+                content_type,
+                &entries,
+            )));
         };
 
         // Look up the target tool's input_schema directly from the
@@ -528,15 +515,11 @@ impl Tool for MofaDescribeContentTypeTool {
             .as_ref()
             .and_then(|w| w.upgrade());
         let Some(registry) = registry else {
-            return Ok(ToolResult {
-                output: format!(
-                    "[DESCRIBE_ERROR] tool registry unavailable; can only \
+            return Ok(ToolResult::fail(format!(
+                "[DESCRIBE_ERROR] tool registry unavailable; can only \
                      report static blurb for content_type {:?}: {}",
-                    entry.content_type, entry.description
-                ),
-                success: false,
-                ..Default::default()
-            });
+                entry.content_type, entry.description
+            )));
         };
 
         let mut out = format!(
@@ -564,11 +547,7 @@ impl Tool for MofaDescribeContentTypeTool {
             );
         }
 
-        Ok(ToolResult {
-            output: out,
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(out))
     }
 }
 

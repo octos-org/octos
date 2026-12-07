@@ -25,9 +25,6 @@ zip = { version = "9.2.2", default-features = false, features = ["deflate"] }
 quick-xml = "0.41"
 fs2 = "0.4"
 
-[lints.rust]
-unsafe_code = "deny"
-
 [package.metadata.release]
 release = false
 
@@ -35,3 +32,6 @@ release = false
 objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSString", "NSURL", "NSError"] }
 objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNObservation", "VNTypes", "objc2-core-foundation"] }
+
+[lints]
+workspace = true

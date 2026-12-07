@@ -7,7 +7,9 @@ use std::{
 };
 
 use eyre::{Result, eyre};
-use octos_core::ui_protocol::background_runs::{ResumeParams, RunDelivery, RunSnapshot, RunState};
+use octos_ui_protocol::ui_protocol::background_runs::{
+    ResumeParams, RunDelivery, RunSnapshot, RunState,
+};
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

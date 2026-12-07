@@ -18,7 +18,7 @@ pub(crate) type ContinueChild = Arc<
 #[derive(Clone)]
 pub(crate) struct NativeAuthority {
     pub owner: Option<String>,
-    pub scope: Option<Arc<octos_core::SessionScope>>,
+    pub scope: Option<Arc<octos_runtime_support::SessionScope>>,
     pub permissions: crate::tools::ToolPermissions,
     pub(crate) binding: Option<Arc<crate::EffectivePermissions>>,
 }

@@ -101,10 +101,6 @@ impl WeComBotChannel {
         }
     }
 
-    fn check_allowed(&self, sender_id: &str) -> bool {
-        self.allowed_senders.is_empty() || self.allowed_senders.contains(sender_id)
-    }
-
     /// Store a `req_id` for a chat so streaming replies can reference it.
     fn store_req_id(&self, chat_id: &str, req_id: &str) {
         let mut map = self.req_id_map.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,7 +142,7 @@ impl WeComBotChannel {
             return None;
         }
 
-        if !self.check_allowed(from_user) {
+        if !self.is_allowed(from_user) {
             debug!(from_user, "WeComBot: sender not allowed");
             return None;
         }
@@ -716,7 +712,7 @@ impl Channel for WeComBotChannel {
     }
 
     fn is_allowed(&self, sender_id: &str) -> bool {
-        self.check_allowed(sender_id)
+        self.allowed_senders.is_empty() || self.allowed_senders.contains(sender_id)
     }
 
     fn max_message_length(&self) -> usize {

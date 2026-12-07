@@ -371,16 +371,26 @@ impl Tool for DeepSearchTool {
                     // otherwise a failed (or all-failed) crawl hands the agent
                     // an index that silently omits the source, with no path
                     // or reason to inspect.
-                    let err_content = format!("---\nurl: {url}\nerror: {e}\n---\n");
+                    let display = {
+                        use octos_research::ReadFailure::{Robots, RobotsUnreachable};
+                        if matches!(e.reason, Robots | RobotsUnreachable) {
+                            format!("skipped: {e} (robots.txt)")
+                        } else {
+                            e.to_string()
+                        }
+                    };
+                    let err_content = format!("---\nurl: {url}\nerror: {display}\n---\n");
                     write_research_artifact(&filepath, &err_content, "fetch error artifact")
                         .await?;
-                    failed_files.push(format!("  - {} ({url}): {e}", filepath.display()));
+                    failed_files.push(format!("  - {} ({url}): {display}", filepath.display()));
                     output.push_str(&format!("## Source [{}]: {url} — FETCH FAILED\n", i + 1));
                     output.push_str(&format!(
-                        "_Error: {e}. Saved error artifact: {}_\n\n---\n\n",
+                        "_Error: {display}. Saved error artifact: {}_\n\n---\n\n",
                         filepath.display()
                     ));
-                    skipped.push(skip(url, &e.to_string()));
+                    // Same skipped-row shape as the app skill: structured
+                    // reason and the redirect's final_url survive.
+                    skipped.push(octos_research::SkippedUrl::read_failed(url, e));
                 }
             }
         }
@@ -406,11 +416,7 @@ impl Tool for DeepSearchTool {
 
         emit_deep_research_progress("completion", "Deep search complete", Some(1.0));
 
-        Ok(ToolResult {
-            output: if items_mode { items_json } else { output },
-            success: true,
-            ..Default::default()
-        })
+        Ok(ToolResult::ok(if items_mode { items_json } else { output }))
     }
 }
 
@@ -435,11 +441,7 @@ async fn persist_page_content(
 }
 
 fn invalid_input(msg: &str) -> ToolResult {
-    ToolResult {
-        output: format!("Invalid search input: {msg}"),
-        success: false,
-        ..Default::default()
-    }
+    ToolResult::fail(format!("Invalid search input: {msg}"))
 }
 
 fn skip(url: &str, reason: &str) -> octos_research::SkippedUrl {
@@ -562,15 +564,8 @@ async fn read_page(
     reader: &octos_research::reader::Reader,
     url: &str,
     max_chars: usize,
-) -> Result<PageRead> {
-    let page = reader.read(url).await.map_err(|err| {
-        use octos_research::ReadFailure::{Robots, RobotsUnreachable};
-        if matches!(err.reason, Robots | RobotsUnreachable) {
-            eyre::eyre!("skipped: {err} (robots.txt)")
-        } else {
-            eyre::eyre!("{err}")
-        }
-    })?;
+) -> Result<PageRead, octos_research::ReadError> {
+    let page = reader.read(url).await?;
     // Characters, not bytes: a byte cap gives CJK pages a third of the room.
     let content = octos_research::text::truncate_chars(&page.text, max_chars, "\n... (truncated)");
     Ok(PageRead {
@@ -599,7 +594,7 @@ const RENDER_BOUND: Duration = Duration::from_secs(45);
 /// is extracted.
 #[cfg(feature = "browser")]
 async fn render_page(url: &str, bound: Duration) -> Result<octos_research::reader::Rendered> {
-    use chromiumoxide::browser::{Browser, BrowserConfig};
+    use chromiumoxide::browser::Browser;
     use chromiumoxide::cdp::browser_protocol::fetch::{
         ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams, RequestPattern,
         RequestStage,
@@ -611,23 +606,8 @@ async fn render_page(url: &str, bound: Duration) -> Result<octos_research::reade
 
     let executable = super::web_search::detect_browser_executable()
         .ok_or_else(|| eyre::eyre!("no Chrome/Chromium executable detected"))?;
-    let temp_dir = tempfile::Builder::new()
-        .prefix("octos-research-render-")
-        .tempdir()
-        .wrap_err("failed to create temp dir for Chrome")?;
-    let mut builder = BrowserConfig::builder()
-        .chrome_executable(&executable)
-        .user_data_dir(temp_dir.path())
-        .arg("--headless=new")
-        .arg("--disable-dev-shm-usage")
-        .arg("--disable-extensions")
-        .arg("--disable-background-networking");
-    for var in crate::sandbox::BLOCKED_ENV_VARS {
-        builder = builder.env(*var, "");
-    }
-    let config = builder
-        .build()
-        .map_err(|e| eyre::eyre!("failed to build browser config: {e}"))?;
+    let (config, _temp_dir) =
+        super::web_search::headless_browser_config(&executable, "octos-research-render-")?;
 
     let fut = async {
         let (mut browser, mut handler) = Browser::launch(config)

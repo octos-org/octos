@@ -227,19 +227,39 @@ async fn run_reindex(dry_run: bool, data_dir: Option<PathBuf>) -> Result<()> {
         );
     };
     let dimension = embedder.dimension();
+    let provenance =
+        crate::runtime::profile::episode_embedding_provenance(&config, Some(embedder.as_ref()));
 
     // Strict open: this needs the writer lock. `octos serve` holds it in the
     // normal fleet, so say that plainly instead of surfacing redb's
     // "Database already open" — the operator's next action is to stop serve.
-    let store = octos_memory::EpisodeStore::open_with_dimension(&data_dir, dimension)
-        .await
-        .wrap_err_with(|| {
-            format!(
-                "failed to open the episode store at {} — if `octos serve` (or a gateway) is \
-                 running it holds the writer lock; stop it and retry",
-                data_dir.display()
-            )
-        })?;
+    let store = match provenance.clone() {
+        Some(prov) => octos_memory::EpisodeStore::open_with_provenance(&data_dir, prov).await,
+        None => octos_memory::EpisodeStore::open_with_dimension(&data_dir, dimension).await,
+    }
+    .wrap_err_with(|| {
+        format!(
+            "failed to open the episode store at {} — if `octos serve` (or a gateway) is \
+             running it holds the writer lock; stop it and retry",
+            data_dir.display()
+        )
+    })?;
+
+    if let (Some(prov), Some(mismatch)) = (provenance, store.provenance_mismatch()) {
+        println!(
+            "  {}  embedding provenance changed ({}/{} dim {} -> {}/{} dim {})",
+            "mismatch".yellow(),
+            mismatch.stored.provider,
+            mismatch.stored.model,
+            mismatch.stored.dimension,
+            mismatch.active.provider,
+            mismatch.active.model,
+            mismatch.active.dimension,
+        );
+        if !dry_run {
+            store.reset_embedding_provenance(prov).await?;
+        }
+    }
 
     let before = store.vector_coverage();
     let pending = store.episodes_needing_vectors().await?;
@@ -335,6 +355,20 @@ async fn run_reindex(dry_run: bool, data_dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+async fn open_memory_store(data_dir: &std::path::Path) -> Result<Arc<octos_memory::MemoryStore>> {
+    Ok(Arc::new(
+        octos_memory::MemoryStore::open(data_dir)
+            .await
+            .wrap_err("failed to open memory store")?,
+    ))
+}
+
+async fn resolve_embedder(config: &Config) -> Option<Arc<dyn octos_llm::EmbeddingProvider>> {
+    crate::commands::chat::create_embedder_async(config)
+        .await
+        .map(|e| e as Arc<dyn octos_llm::EmbeddingProvider>)
+}
+
 /// Open the profile's Recall store the way the runtime does (dimension and
 /// embedder id from the config); strict open — stop `octos serve` first.
 async fn open_recall(
@@ -365,9 +399,7 @@ async fn run_search(
         eyre::bail!("empty query");
     }
     let (data_dir, config) = resolve(data_dir).await?;
-    let embedder = crate::commands::chat::create_embedder_async(&config)
-        .await
-        .map(|e| e as Arc<dyn octos_llm::EmbeddingProvider>);
+    let embedder = resolve_embedder(&config).await;
     let recall = open_recall(&data_dir, &config, embedder.as_deref()).await?;
     let kinds = match kind.as_deref() {
         Some(k) => vec![
@@ -521,28 +553,31 @@ async fn run_ingest(file: PathBuf, data_dir: Option<PathBuf>) -> Result<()> {
         records.push(r);
     }
     let (data_dir, config) = resolve(data_dir).await?;
-    let embedder = crate::commands::chat::create_embedder_async(&config)
-        .await
-        .map(|e| e as Arc<dyn octos_llm::EmbeddingProvider>);
+    let embedder = resolve_embedder(&config).await;
     let recall = open_recall(&data_dir, &config, embedder.as_deref()).await?;
     let total = records.len();
     let mut report = octos_memory::UpsertReport::default();
-    for chunk in records.chunks(REINDEX_BATCH * 4) {
+    let mut rest = records.into_iter();
+    loop {
+        let chunk: Vec<_> = rest.by_ref().take(REINDEX_BATCH * 4).collect();
+        if chunk.is_empty() {
+            break;
+        }
         let vectors: Vec<Option<Vec<f32>>> = match &embedder {
             Some(e) => {
                 // Embed only what the store would actually use: new or
                 // changed records, or ones with no usable vector yet.
-                let needs = recall.needs_vectors(chunk)?;
+                let needs = recall.needs_vectors(&chunk)?;
                 let wanted: Vec<usize> = (0..chunk.len()).filter(|i| needs[*i]).collect();
                 let mut out: Vec<Option<Vec<f32>>> = vec![None; chunk.len()];
                 for batch in wanted.chunks(REINDEX_BATCH) {
                     let texts: Vec<String> = batch.iter().map(|i| chunk[*i].index_text()).collect();
                     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-                    if let Ok(v) = e.embed(&refs).await {
-                        if v.len() == batch.len() {
-                            for (i, vec) in batch.iter().zip(v) {
-                                out[*i] = Some(vec);
-                            }
+                    if let Ok(v) = e.embed(&refs).await
+                        && v.len() == batch.len()
+                    {
+                        for (i, vec) in batch.iter().zip(v) {
+                            out[*i] = Some(vec);
                         }
                     }
                 }
@@ -550,7 +585,7 @@ async fn run_ingest(file: PathBuf, data_dir: Option<PathBuf>) -> Result<()> {
             }
             None => vec![None; chunk.len()],
         };
-        let r = recall.upsert(chunk.to_vec(), vectors)?;
+        let r = recall.upsert(chunk, vectors)?;
         report.inserted += r.inserted;
         report.updated += r.updated;
         report.unchanged += r.unchanged;
@@ -577,13 +612,9 @@ async fn run_promote(
     let (data_dir, config) = resolve(data_dir).await?;
     // Same geometry as the runtime, or a narrower configured embedder would
     // make every stored vector look foreign.
-    let embedder = crate::commands::chat::create_embedder_async(&config)
-        .await
-        .map(|e| e as Arc<dyn octos_llm::EmbeddingProvider>);
+    let embedder = resolve_embedder(&config).await;
     let recall = open_recall(&data_dir, &config, embedder.as_deref()).await?;
-    let memory_store = octos_memory::MemoryStore::open(&data_dir)
-        .await
-        .wrap_err("failed to open memory store")?;
+    let memory_store = open_memory_store(&data_dir).await?;
     if dry_run {
         let candidates = recall.nominate(min_visits, limit)?;
         if candidates.is_empty() {
@@ -633,11 +664,7 @@ async fn write_host_note(
         eyre::bail!("empty request — provide the text to remember/forget");
     }
     let (data_dir, _config) = resolve(data_dir).await?;
-    let memory_store = Arc::new(
-        octos_memory::MemoryStore::open(&data_dir)
-            .await
-            .wrap_err("failed to open memory store")?,
-    );
+    let memory_store = open_memory_store(&data_dir).await?;
     let note = octos_memory::StagingNote {
         origin: octos_memory::NoteOrigin::Host,
         kind,
@@ -671,11 +698,7 @@ async fn resolve(data_dir: Option<PathBuf>) -> Result<(PathBuf, Config)> {
 
 async fn run_refresh(data_dir: Option<PathBuf>) -> Result<()> {
     let (data_dir, config) = resolve(data_dir).await?;
-    let memory_store = Arc::new(
-        octos_memory::MemoryStore::open(&data_dir)
-            .await
-            .wrap_err("failed to open memory store")?,
-    );
+    let memory_store = open_memory_store(&data_dir).await?;
 
     // Manual runs work with the flag off (this is the operator/testing
     // path); the background service still requires `enabled`.
@@ -699,12 +722,16 @@ async fn run_refresh(data_dir: Option<PathBuf>) -> Result<()> {
         "octos memory refresh".cyan().bold(),
         provider.model_id()
     );
-    let report = crate::memory_refresh::run_once(
+    let report = crate::memory_refresh::run_once_with_filter(
         &data_dir,
         &memory_store,
         provider.as_ref(),
         consolidate_provider,
         &knobs,
+        Some(Arc::new(|peers_root, key| {
+            crate::peers::app_binding::resolve_session_app_binding(peers_root, key)
+                .is_bound_or_refused()
+        })),
     )
     .await?;
     println!(
@@ -721,11 +748,7 @@ async fn run_refresh(data_dir: Option<PathBuf>) -> Result<()> {
 
 async fn run_status(data_dir: Option<PathBuf>) -> Result<()> {
     let (data_dir, _config) = resolve(data_dir).await?;
-    let memory_store = Arc::new(
-        octos_memory::MemoryStore::open(&data_dir)
-            .await
-            .wrap_err("failed to open memory store")?,
-    );
+    let memory_store = open_memory_store(&data_dir).await?;
     println!("{}", "octos memory status".cyan().bold());
     println!(
         "{}",

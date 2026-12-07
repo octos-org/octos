@@ -1176,7 +1176,7 @@ pub(crate) async fn populate_worktree(
     checkout: &Path,
     deadline: Duration,
 ) -> Option<String> {
-    let cmd = octos_core::worktree_populate_command();
+    let cmd = octos_runtime_support::worktree_populate_command();
     match run_sandboxed_git(sandbox, checkout, &cmd, deadline).await {
         Ok(()) => None,
         Err(err) => Some(format!("worktree populate failed: {err}")),

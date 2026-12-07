@@ -13,15 +13,16 @@
 //! matching: a repeat of the same bytes points at the earlier copy instead of
 //! attaching it again, and a changed image is new bytes attached as new.
 //! Pixels leave only in bulk — when the images kept since the last drop would
-//! pass [`MAX_RETAINED_IMAGES`], or when compaction summarizes the rows — so a
-//! long task rebuilds its prefix once per drop, not once per image read.
+//! pass [`MAX_RETAINED_IMAGES`] or [`MAX_RETAINED_IMAGE_BYTES`], or when
+//! compaction summarizes the rows — so a long task rebuilds its prefix once
+//! per drop, not once per image read.
 //!
 //! This module is the one place that decides which rows render and what the
 //! notes say, so the four builders agree.
 use octos_core::{Message, MessageRole};
 
 use crate::vision;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Most distinct images one request keeps. When a new tool batch would pass
 /// it, every image before that batch is dropped together and the count starts
@@ -31,27 +32,47 @@ use std::collections::HashSet;
 /// one batch alone returns more.
 pub(crate) const MAX_RETAINED_IMAGES: usize = 20;
 
+/// Most raw image bytes one request keeps across retained tool batches.
+/// Base64 expands raw bytes by ~4/3 (12 MiB raw ≈ 16 MiB base64), staying
+/// safely under provider HTTP request-body caps (Gemini 20 MiB, Anthropic
+/// 32 MiB, DeepSeek/OpenAI gateways) with headroom for text and tool schemas.
+/// Uses the same bulk-drop rule as [`MAX_RETAINED_IMAGES`].
+pub(crate) const MAX_RETAINED_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+
 /// Start of the rows whose images may still render: the first row of the
-/// batch that last pushed the kept count past [`MAX_RETAINED_IMAGES`]. It
-/// moves only forward and only when a batch crosses the cap, so between drops
-/// every earlier row renders the same bytes.
+/// batch that last pushed the kept set past [`MAX_RETAINED_IMAGES`] or
+/// [`MAX_RETAINED_IMAGE_BYTES`]. It moves only forward and only when a batch
+/// crosses a cap, so between drops every earlier row renders the same bytes.
 fn image_floor(messages: &[Message]) -> usize {
     fn close(
         start: usize,
-        batch: &mut HashSet<String>,
+        batch: &mut HashMap<String, u64>,
         floor: &mut usize,
-        kept: &mut HashSet<String>,
+        kept: &mut HashMap<String, u64>,
     ) {
-        let new = batch.iter().filter(|id| !kept.contains(*id)).count();
-        if new > 0 && kept.len() + new > MAX_RETAINED_IMAGES {
+        let mut new_count = 0usize;
+        let mut new_bytes = 0u64;
+        for (id, size) in batch.iter() {
+            if !kept.contains_key(id) {
+                new_count += 1;
+                new_bytes = new_bytes.saturating_add(*size);
+            }
+        }
+        let kept_bytes = kept.values().copied().fold(0u64, u64::saturating_add);
+        if new_count > 0
+            && (kept.len() + new_count > MAX_RETAINED_IMAGES
+                || kept_bytes.saturating_add(new_bytes) > MAX_RETAINED_IMAGE_BYTES)
+        {
             *floor = start;
             *kept = std::mem::take(batch);
         } else {
-            kept.extend(batch.drain());
+            for (id, size) in batch.drain() {
+                kept.entry(id).or_insert(size);
+            }
         }
     }
     let (mut floor, mut batch_start) = (0, 0);
-    let (mut kept, mut batch) = (HashSet::new(), HashSet::new());
+    let (mut kept, mut batch) = (HashMap::new(), HashMap::new());
     for (i, message) in messages.iter().enumerate() {
         if message.role == MessageRole::Assistant
             && message.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
@@ -60,11 +81,27 @@ fn image_floor(messages: &[Message]) -> usize {
             batch_start = i + 1;
         }
         if message.role == MessageRole::Tool {
-            batch.extend(image_ids(message));
+            for (id, size) in image_entries(message) {
+                batch
+                    .entry(id)
+                    .and_modify(|existing| *existing = (*existing).max(size))
+                    .or_insert(size);
+            }
         }
     }
     close(batch_start, &mut batch, &mut floor, &mut kept);
     floor
+}
+
+fn image_entries(message: &Message) -> impl Iterator<Item = (String, u64)> + '_ {
+    message
+        .media
+        .iter()
+        .filter(|p| vision::is_image(p))
+        .map(|p| {
+            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            (vision::image_identity(p), size)
+        })
 }
 
 fn image_ids(message: &Message) -> impl Iterator<Item = String> + '_ {
@@ -73,6 +110,17 @@ fn image_ids(message: &Message) -> impl Iterator<Item = String> + '_ {
         .iter()
         .filter(|p| vision::is_image(p))
         .map(|p| vision::image_identity(p))
+}
+
+/// Whether this transcript has at least one tool-returned image from an
+/// earlier batch that `retain_images = true` would currently inline.
+pub(crate) fn has_retained_historical_images(messages: &[Message]) -> bool {
+    let floor = image_floor(messages);
+    messages.iter().enumerate().skip(floor).any(|(i, message)| {
+        message.role == MessageRole::Tool
+            && !is_current(messages, i)
+            && message.media.iter().any(|p| vision::is_image(p))
+    })
 }
 
 fn names(paths: &[String]) -> String {
@@ -98,12 +146,17 @@ pub(crate) struct ToolMedia {
 impl ToolMedia {}
 
 /// Index of the assistant row whose tool calls the transcript's trailing
-/// tool rows answer: the last assistant row carrying tool calls. Tool rows
-/// after it are the batch the model is about to see for the first time.
+/// tool rows answer. A later user or non-calling assistant closes the batch;
+/// looking backwards for any historical call would resend its images on a
+/// resumed turn even with current-batch-only media explicitly selected.
 pub(crate) fn current_batch_start(messages: &[Message]) -> Option<usize> {
-    messages.iter().rposition(|m| {
-        m.role == MessageRole::Assistant && m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
-    })
+    let boundary = messages
+        .iter()
+        .rposition(|m| !matches!(m.role, MessageRole::Tool | MessageRole::System))?;
+    let message = &messages[boundary];
+    (message.role == MessageRole::Assistant
+        && message.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()))
+    .then_some(boundary)
 }
 
 /// Whether the tool row at `idx` belongs to the current batch.

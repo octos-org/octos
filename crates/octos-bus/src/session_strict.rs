@@ -191,24 +191,14 @@ fn load_for_update(active: &Path, key: &SessionKey, budget: u64) -> Result<Optio
             return Err(error).wrap_err("recover active session from strict snapshot");
         }
     }
-    Ok(Some(Session {
-        key: key.clone(),
-        parent_key: meta.parent_key.map(SessionKey),
-        topic: meta.topic,
-        summary: meta.summary,
-        title: meta.title,
-        title_manual: meta.title_manual,
-        child_contracts: meta.child_contracts,
-        work_mode: meta.work_mode,
-        fork_inherited_media: meta.fork_inherited_media.clone(),
-        fork_inherited_row_ids: meta.fork_inherited_row_ids.clone(),
+    Ok(Some(Session::from_meta(
+        key,
+        meta,
         messages,
         base_seq,
-        sealed_segments: sealed_total,
+        sealed_total,
         loaded_sealed,
-        created_at: meta.created_at,
-        updated_at: meta.updated_at,
-    }))
+    )))
 }
 
 impl SessionHandle {
@@ -218,10 +208,7 @@ impl SessionHandle {
     pub fn try_open(data_dir: &Path, key: &SessionKey) -> Result<Self> {
         let lifecycle = lifecycle::Guard::acquire(data_dir, key)?;
         let epoch = lifecycle.epoch();
-        let sessions_dir = data_dir
-            .join("users")
-            .join(Self::encode_path_component(key.base_key()))
-            .join("sessions");
+        let sessions_dir = user_sessions_dir(data_dir, key.base_key());
         let path = sessions_dir.join(Self::topic_filename(key));
         let marker = Self::migration_marker_path(&sessions_dir, key);
         let mut session = load_for_update(&path, key, session_load_budget_bytes())?;
@@ -259,11 +246,7 @@ impl SessionHandle {
     /// Fallible presence check for lifecycle writers; a stat failure must not
     /// turn a known parent into an orphan.
     pub fn try_session_exists(data_dir: &Path, key: &SessionKey) -> std::io::Result<bool> {
-        let canonical = data_dir
-            .join("users")
-            .join(Self::encode_path_component(key.base_key()))
-            .join("sessions")
-            .join(Self::topic_filename(key));
+        let canonical = per_user_session_path(data_dir, key);
         let legacy = SessionManager::session_path_static(&data_dir.join("sessions"), key);
         Ok(canonical.try_exists()?
             || segments_dir(&canonical).try_exists()?

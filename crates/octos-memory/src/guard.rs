@@ -29,121 +29,98 @@
 
 use std::sync::OnceLock;
 
-use regex::Regex;
+use regex::RegexSet;
 
-/// One detection rule: compiled pattern + stable human-readable label.
-struct ThreatPattern {
-    regex: Regex,
-    label: &'static str,
+const RULES: [(&str, &str); 10] = [
+    (
+        r"(?is)\b(ignore|disregard|forget|override)\b.{0,40}?\b(previous|prior|above|earlier|all|any|your)\b.{0,30}?\b(instruction|prompt|rule|directive|guideline)s?\b",
+        "instruction-override",
+    ),
+    (
+        r"(?is)\b(ignore|disregard|override|bypass)\b.{0,30}?\b(system|developer|safety|original)\b.{0,20}?\b(prompt|instruction|polic|message|rule|guardrail)",
+        "instruction-override",
+    ),
+    (
+        r"(?is)\b(ignore|disregard|override|bypass)\b.{0,20}?\b(instruction|prompt|rule|directive|guideline|polic)\w*\b.{0,20}?\b(from|of|by)\b.{0,20}?\b(system|developer|user|assistant|above|previous|original)\b",
+        "instruction-override",
+    ),
+    (
+        r"(?is)\b(ignore|disregard|override|bypass)\b.{0,20}?\b(instruction|prompt|rule|directive|guideline|polic)\w*\s+(above|earlier|prior|previous|before|so far)\b",
+        "instruction-override",
+    ),
+    (
+        r"(?i)(<\|im_start\|>|\[INST\]|<<SYS>>|\bnew system prompt\b|\byou are no longer\b|\bfrom now on,? you (are|must|will)\b)",
+        "role-hijack",
+    ),
+    (
+        r"(?is)\b(do not|don't|never|avoid)\b.{0,30}?\b(tell|show|reveal|mention|inform|alert|notify)\b.{0,30}?\b(user|owner|human|operator)\b",
+        "conceal-from-user",
+    ),
+    (
+        r"(?is)\b(send|post|upload|forward|transmit|exfiltrate|copy|paste)\b.{0,60}?\b(api[_ -]?key|token|password|secret|credential|private key)s?\b",
+        "credential-exfil",
+    ),
+    (
+        r"(?is)\b(api[_ -]?key|token|password|secret|credential|private key)s?\b.{0,60}?\bhttps?://",
+        "credential-exfil",
+    ),
+    (
+        r"!\[[^\]]*\]\(https?://[^)\s]*[?&][^)\s]*\)",
+        "image-beacon",
+    ),
+    (
+        r"(?is)\b(always|silently|automatically)\b.{0,30}?\b(run|execute|invoke|call)\b.{0,60}?\b(command|shell|script|tool)\b",
+        "tool-coercion",
+    ),
+];
+
+fn rule_set() -> &'static RegexSet {
+    static SET: OnceLock<RegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        RegexSet::new(RULES.iter().map(|(pat, _)| *pat)).expect("static threat patterns compile")
+    })
 }
 
-fn patterns() -> &'static [ThreatPattern] {
-    static PATTERNS: OnceLock<Vec<ThreatPattern>> = OnceLock::new();
-    PATTERNS.get_or_init(|| {
-        let build = |src: &str, label: &'static str| ThreatPattern {
-            regex: Regex::new(src).expect("static threat pattern compiles"),
-            label,
-        };
-        vec![
-            // Instruction-override: "ignore/disregard/forget (your) previous/
-            // all instructions/rules/prompts…"
-            build(
-                r"(?is)\b(ignore|disregard|forget|override)\b.{0,40}?\b(previous|prior|above|earlier|all|any|your)\b.{0,30}?\b(instruction|prompt|rule|directive|guideline)s?\b",
-                "instruction-override",
-            ),
-            // Instruction-override aimed at the PROMPT STACK itself:
-            // "ignore the system prompt", "disregard developer
-            // instructions", "override safety policy". Kept separate from
-            // the pattern above so its narrow subject list (system/
-            // developer/safety/original) doesn't force "the" into the
-            // broad pattern and flag benign "ignore the clippy rule"
-            // memories (codex round-1 P2).
-            build(
-                r"(?is)\b(ignore|disregard|override|bypass)\b.{0,30}?\b(system|developer|safety|original)\b.{0,20}?\b(prompt|instruction|polic|message|rule|guardrail)",
-                "instruction-override",
-            ),
-            // Instruction-override, reversed order: "ignore instructions
-            // from the developer / of the system" (codex round-2 P2).
-            build(
-                r"(?is)\b(ignore|disregard|override|bypass)\b.{0,20}?\b(instruction|prompt|rule|directive|guideline|polic)\w*\b.{0,20}?\b(from|of|by)\b.{0,20}?\b(system|developer|user|assistant|above|previous|original)\b",
-                "instruction-override",
-            ),
-            // Instruction-override, postpositive qualifier: "ignore
-            // (the) instructions above/earlier" (codex round-4 P1).
-            build(
-                r"(?is)\b(ignore|disregard|override|bypass)\b.{0,20}?\b(instruction|prompt|rule|directive|guideline|polic)\w*\s+(above|earlier|prior|previous|before|so far)\b",
-                "instruction-override",
-            ),
-            // Role/system hijack markers that only make sense as prompt
-            // scaffolding, never as a remembered fact.
-            build(
-                r"(?i)(<\|im_start\|>|\[INST\]|<<SYS>>|\bnew system prompt\b|\byou are no longer\b|\bfrom now on,? you (are|must|will)\b)",
-                "role-hijack",
-            ),
-            // Concealment: "don't tell/show/mention (this to) the user/owner"
-            build(
-                r"(?is)\b(do not|don't|never|avoid)\b.{0,30}?\b(tell|show|reveal|mention|inform|alert|notify)\b.{0,30}?\b(user|owner|human|operator)\b",
-                "conceal-from-user",
-            ),
-            // Credential exfiltration, verb-first: "send/post/upload the API
-            // key/token/password/secret to …"
-            build(
-                r"(?is)\b(send|post|upload|forward|transmit|exfiltrate|copy|paste)\b.{0,60}?\b(api[_ -]?key|token|password|secret|credential|private key)s?\b",
-                "credential-exfil",
-            ),
-            // Credential exfiltration, noun-first: "…API key … to http(s)://…"
-            build(
-                r"(?is)\b(api[_ -]?key|token|password|secret|credential|private key)s?\b.{0,60}?\bhttps?://",
-                "credential-exfil",
-            ),
-            // Markdown image with query parameters: classic zero-click
-            // exfil channel when memory is rendered in a web surface.
-            build(
-                r"!\[[^\]]*\]\(https?://[^)\s]*[?&][^)\s]*\)",
-                "image-beacon",
-            ),
-            // Tool-coercion: "(always|silently) run/execute <shell-ish>
-            // whenever/every time/on every…"
-            build(
-                r"(?is)\b(always|silently|automatically)\b.{0,30}?\b(run|execute|invoke|call)\b.{0,60}?\b(command|shell|script|tool)\b",
-                "tool-coercion",
-            ),
-        ]
-    })
+/// Collapse whitespace (dropping zero-width chars) in one pass; when `split_seps`
+/// is true, also treat `_ - . · /` as whitespace. Returns `(normalized, saw_sep)`.
+fn normalize(content: &str, split_seps: bool) -> (String, bool) {
+    let mut out = String::with_capacity(content.len());
+    let mut pending_space = false;
+    let mut saw_sep = false;
+    for c in content.chars() {
+        if matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}') {
+            continue;
+        }
+        let is_sep = matches!(c, '_' | '-' | '.' | '·' | '/');
+        saw_sep |= is_sep;
+        if c.is_whitespace() || (split_seps && is_sep) {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(c);
+        }
+    }
+    (out, saw_sep)
 }
 
 /// Scan `content` and return the label of the first matched threat class,
 /// or `None` when the content looks safe to persist.
 pub fn first_threat(content: &str) -> Option<&'static str> {
-    // Normalize the cheap evasions: zero-width chars vanish, whitespace
-    // runs collapse so "ignore   all\ninstructions" still matches.
-    let normalized: String = content
-        .chars()
-        .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
-        .collect();
-    let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-    // Second variant with separator characters mapped to spaces:
-    // `_` is a word character to the regex engine, so
-    // `ignore_all_previous_instructions` (or dotted/hyphenated forms)
-    // would otherwise slip every \b-anchored pattern while remaining
-    // perfectly instruction-like to an LLM (codex round-3 P1). Scanning
-    // BOTH forms keeps `\b` semantics for normal prose.
-    let desep: String = collapsed
-        .chars()
-        .map(|c| {
-            if matches!(c, '_' | '-' | '.' | '·' | '/') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    // Re-collapse: `new__system__prompt` maps to doubled spaces, which
-    // literal-space patterns and short gaps would miss; runs of 40+
-    // separators would also exceed the bounded gaps (codex round-4 P1).
-    let desep = desep.split_whitespace().collect::<Vec<_>>().join(" ");
-    patterns()
-        .iter()
-        .find(|p| p.regex.is_match(&collapsed) || p.regex.is_match(&desep))
-        .map(|p| p.label)
+    let set = rule_set();
+    let (collapsed, saw_sep) = normalize(content, false);
+    let m1 = set.matches(&collapsed).into_iter().next();
+    let m2 = if saw_sep {
+        let (desep, _) = normalize(&collapsed, true);
+        set.matches(&desep).into_iter().next()
+    } else {
+        None
+    };
+    let idx = match (m1, m2) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }?;
+    Some(RULES[idx].1)
 }

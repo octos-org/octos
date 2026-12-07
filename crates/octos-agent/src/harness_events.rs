@@ -470,7 +470,7 @@ pub struct HarnessFailureEvent {
     pub extra: HashMap<String, Value>,
 }
 
-/// Typed payload emitted when the `octos-swarm` primitive dispatches a
+/// Typed payload emitted when a swarm dispatcher (formerly `octos-swarm`) dispatches a
 /// batch of contracts to MCP-backed sub-agents. Supervisors consume
 /// these events to render live swarm state and drive re-dispatch on
 /// partial failure.
@@ -805,28 +805,6 @@ impl HarnessEvent {
         Self {
             schema: HARNESS_EVENT_SCHEMA_V1.to_string(),
             payload: HarnessEventPayload::CostAttribution { data },
-        }
-    }
-
-    pub(crate) fn phase_event(
-        session_id: impl Into<String>,
-        task_id: impl Into<String>,
-        workflow: Option<impl Into<String>>,
-        phase: impl Into<String>,
-        message: Option<impl Into<String>>,
-    ) -> Self {
-        Self {
-            schema: HARNESS_EVENT_SCHEMA_V1.to_string(),
-            payload: HarnessEventPayload::Phase {
-                data: HarnessPhaseEvent {
-                    session_id: session_id.into(),
-                    task_id: task_id.into(),
-                    workflow: workflow.map(Into::into),
-                    phase: phase.into(),
-                    message: message.map(Into::into),
-                    extra: HashMap::new(),
-                },
-            },
         }
     }
 

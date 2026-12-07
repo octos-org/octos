@@ -7,13 +7,33 @@ use eyre::{Result, bail};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct BrowserViewConfig {
     pub enabled: bool,
+    pub handoff_enabled: bool,
+    pub profile_storage_dir: Option<PathBuf>,
+    pub control_lease_seconds: u64,
+    pub remembered_login_ttl_days: u64,
     pub allowed_origins: Vec<String>,
     #[serde(flatten)]
     pub limits: BrowserViewLimits,
+}
+
+impl Default for BrowserViewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            handoff_enabled: false,
+            profile_storage_dir: None,
+            control_lease_seconds: 60,
+            remembered_login_ttl_days: 7,
+            allowed_origins: Vec::new(),
+            limits: BrowserViewLimits::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -50,8 +70,17 @@ impl Default for BrowserViewLimits {
 
 impl BrowserViewConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.handoff_enabled && !self.enabled {
+            bail!("browser_view.handoff_enabled requires browser_view.enabled");
+        }
         if !self.enabled {
             return Ok(());
+        }
+        if self.control_lease_seconds == 0 || self.control_lease_seconds > 60 {
+            bail!("browser_view.control_lease_seconds must be between 1 and 60");
+        }
+        if self.remembered_login_ttl_days == 0 || self.remembered_login_ttl_days > 7 {
+            bail!("browser_view.remembered_login_ttl_days must be between 1 and 7");
         }
         if self.allowed_origins.is_empty()
             || self
@@ -102,9 +131,29 @@ impl BrowserViewConfig {
     pub(super) fn allows(&self, url: &str) -> bool {
         display_origin(url).is_some_and(|origin| self.allowed_origins.contains(&origin))
     }
+
+    pub fn isolated_profile_root(&self) -> Option<PathBuf> {
+        let dir = self.profile_storage_dir.as_ref()?;
+        if !self.handoff_enabled || !dir.is_absolute() {
+            return None;
+        }
+        let tmp =
+            dunce::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let resolved = dunce::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if resolved == tmp || resolved.starts_with(&tmp) || tmp.starts_with(&resolved) {
+            return None;
+        }
+        Some(resolved)
+    }
 }
 
-fn display_origin(address: &str) -> Option<String> {
+pub fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ca = dunce::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = dunce::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
+}
+
+pub fn display_origin(address: &str) -> Option<String> {
     let url = Url::parse(address).ok()?;
     matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
 }

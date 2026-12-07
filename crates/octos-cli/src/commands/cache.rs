@@ -206,11 +206,7 @@ impl CacheCommand {
         }
 
         println!("{}", "octos cache status".cyan().bold());
-        println!(
-            "{} {}",
-            "Pool root".dimmed(),
-            payload_root_display(&pool_root)
-        );
+        println!("{} {}", "Pool root".dimmed(), pool_root.display());
         match free {
             Some(bytes) => println!("{} {}", "Free space".dimmed(), format_gib(bytes)),
             None => println!(
@@ -220,11 +216,11 @@ impl CacheCommand {
             ),
         }
         println!();
-        if pool_root_status_empty(&pool_root) {
+        if repos.is_empty() {
             println!("{}", "No build-cache pools yet.".dimmed());
             return Ok(());
         }
-        for repo in &collect_pool_status(&pool_root, &config) {
+        for repo in &repos {
             println!("{} {}", "repo".green(), repo.repo_key.bold());
             if repo.slots.is_empty() {
                 println!("  {}", "(no slots)".dimmed());
@@ -307,12 +303,11 @@ impl CacheCommand {
                 ReclaimOutcome::NoLock => "no_lock".yellow(),
                 ReclaimOutcome::Skipped => "skipped".yellow(),
             };
-            let rel = pool_root
-                .join(&row.slot_path)
+            let rel = row
+                .slot_path
                 .strip_prefix(&pool_root)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| row.slot_path.display().to_string());
-            println!("  {:<32} {}", mark, rel);
+                .unwrap_or(&row.slot_path);
+            println!("  {:<32} {}", mark, rel.display());
         }
         println!();
         if apply {
@@ -382,7 +377,7 @@ impl CacheCommand {
                 if json {
                     // D5: available bytes come straight from the typed
                     // error (measured u64), never re-derived from rounded GB.
-                    let payload = GateJson::build(min_free_gb, &Err(&err));
+                    let payload = GateJson::failed(min_free_gb, &err);
                     println!("{}", serde_json::to_string_pretty(&payload)?);
                 }
                 // The refusal reason goes to stderr so stdout stays clean
@@ -699,45 +694,31 @@ struct GateJson {
 }
 
 impl GateJson {
-    /// The exact payload `octos cache gate --json` prints (D3). The fail
-    /// arm mirrors run_gate's error mapping: the raw measured bytes come
-    /// from the typed `FreeSpaceLow`, never re-derived from rounded GB.
-    fn build(min_free_gb: u64, outcome: &Result<&BuildCacheError, &BuildCacheError>) -> Self {
-        match outcome {
-            // `Ok` carries no measurement here — the pass arm is built by
-            // `passed_with` after (re)measuring. Only the mapping from a
-            // typed refusal to json fields lives in this fn.
-            Ok(_) => Self {
-                passed: true,
-                min_free_gb,
-                available_bytes: None,
-                available_gb: None,
-            },
-            Err(BuildCacheError::FreeSpaceLow {
-                available_bytes, ..
-            }) => Self {
-                passed: false,
-                min_free_gb,
-                available_bytes: Some(*available_bytes),
-                available_gb: Some(available_bytes / GIB),
-            },
-            Err(_) => Self {
-                passed: false,
-                min_free_gb,
-                available_bytes: None,
-                available_gb: None,
-            },
-        }
-    }
-
-    /// Pass-arm payload with the (re)measured free bytes.
-    fn passed_with(min_free_gb: u64, available: Option<u64>) -> Self {
+    fn new(passed: bool, min_free_gb: u64, available: Option<u64>) -> Self {
         Self {
-            passed: true,
+            passed,
             min_free_gb,
             available_bytes: available,
             available_gb: available.map(|b| b / GIB),
         }
+    }
+
+    /// The exact failure payload `octos cache gate --json` prints (D3):
+    /// the raw measured bytes come from the typed `FreeSpaceLow`, never
+    /// re-derived from rounded GB.
+    fn failed(min_free_gb: u64, err: &BuildCacheError) -> Self {
+        let available = match err {
+            BuildCacheError::FreeSpaceLow {
+                available_bytes, ..
+            } => Some(*available_bytes),
+            _ => None,
+        };
+        Self::new(false, min_free_gb, available)
+    }
+
+    /// Pass-arm payload with the (re)measured free bytes.
+    fn passed_with(min_free_gb: u64, available: Option<u64>) -> Self {
+        Self::new(true, min_free_gb, available)
     }
 }
 
@@ -779,12 +760,6 @@ fn collect_pool_status(pool_root: &Path, config: &BuildCacheConfig) -> Vec<RepoS
     }
     repos.sort_by(|a, b| a.repo_key.cmp(&b.repo_key));
     repos
-}
-
-/// True when there is nothing at all to report (root missing or empty of
-/// repo-key dirs) — drives the human "no pools yet" line.
-fn pool_root_status_empty(pool_root: &Path) -> bool {
-    collect_pool_status(pool_root, &BuildCacheConfig::default()).is_empty()
 }
 
 /// Directory-tree byte size, best-effort (unreadable entries skipped,
@@ -860,7 +835,7 @@ fn format_gib(bytes: u64) -> String {
 
 fn format_bytes(bytes: u64) -> String {
     if bytes >= GIB {
-        format!("{:.1} GB", bytes as f64 / GIB as f64)
+        format_gib(bytes)
     } else if bytes >= 1024 * 1024 {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     } else if bytes >= 1024 {
@@ -868,8 +843,4 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
-}
-
-fn payload_root_display(pool_root: &Path) -> String {
-    pool_root.display().to_string()
 }

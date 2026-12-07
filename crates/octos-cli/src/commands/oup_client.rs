@@ -72,7 +72,7 @@ impl OupClient {
                     Ok(None) => break "OUP connection closed".to_owned(),
                     Err(error) => break format!("OUP read failed: {error}"),
                 };
-                let frame: Value = match serde_json::from_str(&line) {
+                let mut frame: Value = match serde_json::from_str(&line) {
                     Ok(frame) => frame,
                     Err(error) => break format!("invalid OUP frame: {error}"),
                 };
@@ -80,9 +80,12 @@ impl OupClient {
                     if let Some(reply) = reader_pending.lock().unwrap().remove(id) {
                         let result = match frame.get("error") {
                             Some(error) => Err(format!("OUP RPC error: {error}")),
-                            None => frame.get("result").cloned().ok_or_else(|| {
-                                "OUP reply contains neither result nor error".to_owned()
-                            }),
+                            None => frame
+                                .as_object_mut()
+                                .and_then(|obj| obj.remove("result"))
+                                .ok_or_else(|| {
+                                    "OUP reply contains neither result nor error".to_owned()
+                                }),
                         };
                         let _ = reply.send(result);
                     }

@@ -2,10 +2,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use eyre::WrapErr;
 use octos_bus::ChannelManager;
 
-use super::{BotOwners, settings_str};
+use super::{BotOwners, require_env_setting, settings_str, settings_u64};
 use crate::bot_owner::BotOwner;
 use crate::config::ChannelEntry;
 
@@ -16,13 +15,9 @@ pub fn register(
     media_dir: &Path,
     owners: &mut BotOwners<'_>,
 ) -> eyre::Result<()> {
-    let id_env = settings_str(&entry.settings, "app_id_env", "FEISHU_APP_ID");
-    let secret_env = settings_str(&entry.settings, "app_secret_env", "FEISHU_APP_SECRET");
     let region = settings_str(&entry.settings, "region", "cn");
-    let app_id = std::env::var(&id_env)
-        .wrap_err_with(|| format!("{id_env} environment variable not set"))?;
-    let app_secret = std::env::var(&secret_env)
-        .wrap_err_with(|| format!("{secret_env} environment variable not set"))?;
+    let app_id = require_env_setting(&entry.settings, "app_id_env", "FEISHU_APP_ID")?;
+    let app_secret = require_env_setting(&entry.settings, "app_secret_env", "FEISHU_APP_SECRET")?;
     let dir = owners
         .dir
         .ok_or_else(|| eyre::eyre!("feishu channel refused: no home directory for bot lock"))?;
@@ -30,11 +25,7 @@ pub fn register(
         .map_err(|why| eyre::eyre!("feishu channel refused: {why}"))?;
     owners.held.push(owner);
     let mode = settings_str(&entry.settings, "mode", "ws");
-    let webhook_port: u16 = entry
-        .settings
-        .get("webhook_port")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(9321) as u16;
+    let webhook_port: u16 = settings_u64(&entry.settings, "webhook_port", 9321) as u16;
     let encrypt_key = entry.settings.get("encrypt_key").and_then(|v| v.as_str());
     // An empty encrypt_key must not arm the channel: sha256("") is publicly
     // known, so signature verification and event decryption would both accept

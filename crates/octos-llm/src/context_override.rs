@@ -48,6 +48,14 @@ impl LlmProvider for ContextWindowOverride {
         self.inner.ensure_ready().await;
     }
 
+    fn probed_model_limits(&self) -> (Option<u32>, Option<u32>) {
+        (Some(self.window), self.inner.probed_model_limits().1)
+    }
+
+    fn max_output_tokens(&self) -> u32 {
+        self.inner.max_output_tokens()
+    }
+
     fn context_window(&self) -> u32 {
         self.window
     }
