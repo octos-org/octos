@@ -6082,7 +6082,6 @@ version = "2.1.0"
 dependencies = [
  "eyre",
  "octos-core",
- "redb",
  "rusqlite",
  "serde",
  "serde_json",
