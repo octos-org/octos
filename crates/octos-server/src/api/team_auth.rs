@@ -102,7 +102,7 @@ pub fn is_team_storage_path(data_dir: &Path, path: &Path) -> bool {
 }
 
 pub fn is_method(method: &str) -> bool {
-    TEAM_METHODS.contains(&method)
+    TEAM_METHODS.contains(&method) || super::team_scope::is_method(method)
 }
 
 pub fn available(
@@ -131,7 +131,10 @@ pub fn advertise(capabilities: &mut UiProtocolCapabilities) {
             .supported_features
             .push(TEAM_FEATURE.to_owned());
     }
-    for method in TEAM_METHODS {
+    for method in TEAM_METHODS
+        .iter()
+        .chain(super::team_scope::TEAM_SCOPE_METHODS)
+    {
         if !capabilities.supported_methods.iter().any(|m| m == method) {
             capabilities.supported_methods.push((*method).to_owned());
         }
