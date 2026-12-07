@@ -646,14 +646,12 @@ struct GoalStatusError {
 fn latest_goal_ledger_id(dir: &Path) -> Option<String> {
     let mut best: Option<(std::time::SystemTime, String)> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
         let Some(id) = name.strip_suffix(".db") else {
             continue;
         };
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let Ok(mtime) = meta.modified() else {
+        let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
             continue;
         };
         if best.as_ref().is_none_or(|(b, _)| mtime > *b) {
@@ -818,25 +816,19 @@ fn locate_goal(
 }
 
 fn cmd_list(goals_by_id: &std::collections::HashMap<String, SupervisedGroupRecord>) -> Result<()> {
-    let mut rows: Vec<(String, String, String, String)> = goals_by_id
+    let mut rows: Vec<(&str, &str, &str, &str)> = goals_by_id
         .values()
         .filter(|group| metadata_str(group, "autonomy_record_kind") == Some("goal"))
         .map(|group| {
             (
-                metadata_str(group, "goal_id")
-                    .unwrap_or("<none>")
-                    .to_owned(),
-                metadata_str(group, "profile_id")
-                    .unwrap_or("<none>")
-                    .to_owned(),
-                metadata_str(group, "session_id")
-                    .unwrap_or("<none>")
-                    .to_owned(),
-                metadata_str(group, "status").unwrap_or("<none>").to_owned(),
+                metadata_str(group, "goal_id").unwrap_or("<none>"),
+                metadata_str(group, "profile_id").unwrap_or("<none>"),
+                metadata_str(group, "session_id").unwrap_or("<none>"),
+                metadata_str(group, "status").unwrap_or("<none>"),
             )
         })
         .collect();
-    rows.sort();
+    rows.sort_unstable();
     if rows.is_empty() {
         println!("no goal records in the supervisor event stream");
         return Ok(());

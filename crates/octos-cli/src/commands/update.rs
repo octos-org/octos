@@ -157,10 +157,10 @@ fn render_check(
     if matches!(
         plan,
         UpdatePlan::UpdateAvailable { .. } | UpdatePlan::SelfUpdateAllowed
-    ) {
-        if let Some(hint) = method.upgrade_hint(spec) {
-            text.push_str(&format!("  upgrade with: {hint}\n"));
-        }
+    ) && let Some(hint) = method.upgrade_hint(spec)
+    {
+        use std::fmt::Write as _;
+        let _ = writeln!(text, "  upgrade with: {hint}");
     }
 
     let latest = match plan {

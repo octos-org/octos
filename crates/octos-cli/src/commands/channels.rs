@@ -118,45 +118,25 @@ fn is_channel_compiled(channel_type: &str) -> bool {
     }
 }
 
+fn env_var_status(settings: &serde_json::Value, key: &str, default_env: &str) -> String {
+    let env = settings
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_env);
+    let state = if std::env::var(env).is_ok() {
+        "set"
+    } else {
+        "not set"
+    };
+    format!("{env}: {state}")
+}
+
 fn channel_config_summary(channel_type: &str, settings: &serde_json::Value) -> String {
     match channel_type {
         "cli" => "built-in".into(),
-        "telegram" => {
-            let env = settings
-                .get("token_env")
-                .and_then(|v| v.as_str())
-                .unwrap_or("TELEGRAM_BOT_TOKEN");
-            let set = std::env::var(env).is_ok();
-            if set {
-                format!("{env}: set")
-            } else {
-                format!("{env}: not set")
-            }
-        }
-        "discord" => {
-            let env = settings
-                .get("token_env")
-                .and_then(|v| v.as_str())
-                .unwrap_or("DISCORD_BOT_TOKEN");
-            let set = std::env::var(env).is_ok();
-            if set {
-                format!("{env}: set")
-            } else {
-                format!("{env}: not set")
-            }
-        }
-        "feishu" | "lark" => {
-            let id_env = settings
-                .get("app_id_env")
-                .and_then(|v| v.as_str())
-                .unwrap_or("FEISHU_APP_ID");
-            let set = std::env::var(id_env).is_ok();
-            if set {
-                format!("{id_env}: set")
-            } else {
-                format!("{id_env}: not set")
-            }
-        }
+        "telegram" => env_var_status(settings, "token_env", "TELEGRAM_BOT_TOKEN"),
+        "discord" => env_var_status(settings, "token_env", "DISCORD_BOT_TOKEN"),
+        "feishu" | "lark" => env_var_status(settings, "app_id_env", "FEISHU_APP_ID"),
         other => format!("unknown: {other}"),
     }
 }
