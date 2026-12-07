@@ -137,24 +137,31 @@ pub fn sanitize_download_filename(raw: &str) -> String {
 pub async fn classify_click_target(page: &Page, selector: &str) -> Result<ClickEffectKind> {
     let sel = serde_json::to_string(selector)?;
     let script = format!(
-        "(()=>{{const e=document.querySelector({sel});if(!e)return'normal';\
+        "(()=>{{const e=document.querySelector({sel});if(!e)return'missing';\
         if(e.closest('a[download]'))return'download';\
-        const t=(e.tagName||'').toUpperCase(),ty=(e.getAttribute('type')||'').toLowerCase();\
+        const b=e.closest('button,input[type=\"submit\"],input[type=\"image\"],[formaction]');\
+        if(b){{\
+        const t=(b.tagName||'').toUpperCase(),ty=(b.getAttribute('type')||'').toLowerCase();\
         if(t==='INPUT'&&(ty==='submit'||ty==='image'))return'submit';\
-        if(t==='BUTTON'&&(ty===''||ty==='submit')&&(e.form||e.hasAttribute('formaction')))return'submit';\
-        if(e.hasAttribute&&e.hasAttribute('formaction'))return'submit';\
+        if(t==='BUTTON'&&(ty===''||ty==='submit')&&(b.form||b.closest('form')||b.hasAttribute('formaction')))return'submit';\
+        if(b.hasAttribute&&b.hasAttribute('formaction'))return'submit';}}\
         return'normal';}})()"
     );
     let kind = page
         .evaluate(script)
-        .await?
+        .await
+        .wrap_err("failed to evaluate click target classification")?
         .into_value::<String>()
-        .unwrap_or_else(|_| "normal".to_owned());
-    Ok(match kind.as_str() {
-        "submit" => ClickEffectKind::Submit,
-        "download" => ClickEffectKind::Download,
-        _ => ClickEffectKind::Normal,
-    })
+        .wrap_err("failed to decode click target classification")?;
+    match kind.as_str() {
+        "submit" => Ok(ClickEffectKind::Submit),
+        "download" => Ok(ClickEffectKind::Download),
+        "normal" => Ok(ClickEffectKind::Normal),
+        "missing" => Err(eyre::eyre!("element not found for selector: {selector}")),
+        other => Err(eyre::eyre!(
+            "unexpected click target classification: {other}"
+        )),
+    }
 }
 
 #[derive(Deserialize)]
@@ -242,6 +249,8 @@ pub async fn inspect_submit_target(
 #[derive(Deserialize)]
 struct RawDownloadInfo {
     found: bool,
+    is_submit: bool,
+    is_link: bool,
     href: String,
     dl: String,
     label: String,
@@ -262,11 +271,18 @@ pub async fn inspect_download_target(
         let sel = serde_json::to_string(sel_raw)?;
         let script = format!(
             "(()=>{{const e=document.querySelector({sel});\
-            if(!e)return{{found:false,href:'',dl:'',label:''}};\
-            const a=e.closest('a[href]')||e;\
-            return{{found:true,href:a.href||a.getAttribute('href')||'',\
-            dl:a.getAttribute('download')||'',\
-            label:a.innerText||a.getAttribute('aria-label')||''}};}})()"
+            if(!e)return{{found:false,is_submit:false,is_link:false,href:'',dl:'',label:''}};\
+            const b=e.closest('button,input[type=\"submit\"],input[type=\"image\"],[formaction]');\
+            let is_submit=false;\
+            if(b){{const t=(b.tagName||'').toUpperCase(),ty=(b.getAttribute('type')||'').toLowerCase();\
+            is_submit=(t==='INPUT'&&(ty==='submit'||ty==='image'))\
+            ||(t==='BUTTON'&&(ty===''||ty==='submit')&&!!(b.form||b.closest('form')||b.hasAttribute('formaction')))\
+            ||b.hasAttribute('formaction');}}\
+            const a=e.closest('a[href]');\
+            return{{found:true,is_submit,is_link:!!a,\
+            href:a?(a.href||a.getAttribute('href')||''):'',\
+            dl:a?(a.getAttribute('download')||''):'',\
+            label:a?(a.innerText||a.getAttribute('aria-label')||''):''}};}})()"
         );
         let info: RawDownloadInfo = page
             .evaluate(script)
@@ -276,15 +292,18 @@ pub async fn inspect_download_target(
         if !info.found {
             bail!("element not found for selector: {sel_raw}");
         }
+        if info.is_submit {
+            bail!("selector targets a form submit control, not a download link: {sel_raw}");
+        }
+        if !info.is_link {
+            bail!("selector does not target a download link: {sel_raw}");
+        }
         let base = Url::parse(&doc.address).wrap_err("invalid active page URL")?;
-        let raw_href = if info.href.trim().is_empty() {
-            explicit_url.ok_or_else(|| eyre::eyre!("download target has no resolvable URL"))?
-        } else {
-            info.href.trim()
-        };
-        let resolved = base
-            .join(raw_href.trim())
-            .wrap_err("invalid download URL")?;
+        let raw_href = info.href.trim();
+        if raw_href.is_empty() {
+            bail!("download target has no resolvable URL");
+        }
+        let resolved = base.join(raw_href).wrap_err("invalid download URL")?;
         (
             resolved.to_string(),
             (!info.dl.trim().is_empty()).then_some(info.dl),

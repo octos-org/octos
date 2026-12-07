@@ -16,7 +16,9 @@ use super::effect_submit::{
     audit_effect, await_approval, capture_snapshot, check_preconditions, fail, finish_effect,
     handle_not_approved, verify_pre_dispatch,
 };
-use super::effects::{BrowserEffectOutcome, inspect_download_target};
+use super::effects::{
+    BrowserEffectOutcome, ClickEffectKind, classify_click_target, inspect_download_target,
+};
 use super::managed::SessionBrowser;
 use crate::tools::{BROWSER_EFFECT_CTX, ToolResult};
 
@@ -119,6 +121,44 @@ pub(super) async fn run_managed_download(
         );
         return Ok(fail(&format!("File download refused ({reason})")));
     }
+    let rechecked = match inspect_download_target(&snap.page, selector, url, &browser.config).await
+    {
+        Ok(t)
+            if t.origin == target.origin
+                && t.destination_origin == target.destination_origin
+                && t.download_url == target.download_url
+                && t.suggested_filename == target.suggested_filename =>
+        {
+            t
+        }
+        _ => {
+            finish_effect(browser, BrowserEffectOutcome::Cancelled, "target_changed");
+            audit_effect(
+                "download",
+                &target.origin,
+                &target.destination_origin,
+                None,
+                "target_changed",
+            );
+            return Ok(fail("File download refused (target_changed)"));
+        }
+    };
+    if let Some(sel) = selector {
+        match classify_click_target(&snap.page, sel).await {
+            Ok(ClickEffectKind::Submit) | Err(_) => {
+                finish_effect(browser, BrowserEffectOutcome::Cancelled, "target_changed");
+                audit_effect(
+                    "download",
+                    &target.origin,
+                    &target.destination_origin,
+                    None,
+                    "target_changed",
+                );
+                return Ok(fail("File download refused (target_changed)"));
+            }
+            Ok(ClickEffectKind::Download | ClickEffectKind::Normal) => {}
+        }
+    }
     let Some(dest_now) = bridge.download_destination().filter(|d| d.can_write) else {
         audit_effect(
             "download",
@@ -212,6 +252,7 @@ pub(super) async fn run_managed_download(
         StagedDownloadWatch {
             staging_dir: staging.path(),
             config: &browser.config,
+            expected_origin: Some(rechecked.destination_origin.as_str()),
             max_bytes,
             timeout: timeout.min(Duration::from_secs(120)),
             will_begin,

@@ -1,9 +1,9 @@
 //! CDP download staging, streaming size enforcement, and canonical workspace
 //! persistence for approved session browser downloads (UPCR-2026-R9B3E5C12).
 
-use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chromiumoxide::browser::Browser;
@@ -13,11 +13,11 @@ use chromiumoxide::cdp::browser_protocol::browser::{
 };
 use chromiumoxide::listeners::EventStream;
 use eyre::{Result, WrapErr, bail};
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use tokio::sync::watch;
 
 use super::effects::sanitize_download_filename;
-use super::view::BrowserViewConfig;
+use super::view::{BrowserViewConfig, display_origin};
 
 const STAGED_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 
@@ -46,13 +46,18 @@ pub enum StagedDownloadOutcome {
     },
 }
 
-pub struct StagedDownloadWatch<'a> {
+pub struct StagedDownloadWatch<
+    'a,
+    B = EventStream<EventDownloadWillBegin>,
+    P = EventStream<EventDownloadProgress>,
+> {
     pub staging_dir: &'a Path,
     pub config: &'a BrowserViewConfig,
+    pub expected_origin: Option<&'a str>,
     pub max_bytes: u64,
     pub timeout: Duration,
-    pub will_begin: EventStream<EventDownloadWillBegin>,
-    pub progress: EventStream<EventDownloadProgress>,
+    pub will_begin: B,
+    pub progress: P,
     pub cancel_rx: watch::Receiver<Option<String>>,
 }
 
@@ -94,18 +99,26 @@ fn staging_dir_max_file_bytes(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-pub async fn monitor_staged_download<F>(
-    mut watch: StagedDownloadWatch<'_>,
+pub async fn monitor_staged_download<B, P, F>(
+    mut watch: StagedDownloadWatch<'_, B, P>,
     mut on_progress: F,
 ) -> StagedDownloadOutcome
 where
+    B: Stream<Item = Arc<EventDownloadWillBegin>> + Unpin,
+    P: Stream<Item = Arc<EventDownloadProgress>> + Unpin,
     F: FnMut(Option<&str>, u64, Option<u64>),
 {
     let deadline = tokio::time::sleep(watch.timeout);
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval(STAGED_CHECK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (mut guid, mut name): (Option<String>, Option<String>) = (None, None);
+    let mut guid: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut begin_verified = false;
+    let mut last_received = 0u64;
+    let mut last_total: Option<u64> = None;
+    let mut completed_staged: Option<(PathBuf, u64)> = None;
+    let mut progress_closed = false;
     let max_bytes = watch.max_bytes;
     let staging_dir = watch.staging_dir;
     loop {
@@ -114,9 +127,14 @@ where
         }
         tokio::select! {
             _ = &mut deadline => {
+                let reason = if completed_staged.is_some() {
+                    "Download origin could not be verified before timeout"
+                } else {
+                    "Download timed out"
+                };
                 return StagedDownloadOutcome::Interrupted {
                     guid,
-                    reason: "Download timed out".into(),
+                    reason: reason.into(),
                 };
             }
             changed = watch.cancel_rx.changed() => {
@@ -141,18 +159,39 @@ where
                         reason: "Browser download stream closed".into(),
                     };
                 };
-                if guid.is_none() {
-                    guid = Some(ev.guid.clone());
-                    let safe = sanitize_download_filename(&ev.suggested_filename);
-                    name = Some(safe.clone());
-                    if !watch.config.allows(&ev.url) {
-                        return StagedDownloadOutcome::DisallowedOrigin { guid };
+                if guid.as_deref() != Some(ev.guid.as_str()) {
+                    if guid.is_none() {
+                        guid = Some(ev.guid.clone());
+                    } else {
+                        continue;
                     }
-                    on_progress(Some(&safe), 0, None);
+                }
+                let origin_ok = watch.config.allows(&ev.url)
+                    && watch
+                        .expected_origin
+                        .is_none_or(|exp| display_origin(&ev.url).as_deref() == Some(exp));
+                if !origin_ok {
+                    return StagedDownloadOutcome::DisallowedOrigin { guid };
+                }
+                begin_verified = true;
+                let safe = sanitize_download_filename(&ev.suggested_filename);
+                name = Some(safe.clone());
+                on_progress(Some(&safe), last_received, last_total);
+                if let Some((staged_path, bytes)) = completed_staged.take() {
+                    return StagedDownloadOutcome::Completed {
+                        guid: ev.guid.clone(),
+                        suggested_filename: safe,
+                        staged_path,
+                        bytes,
+                    };
                 }
             }
-            ev = watch.progress.next() => {
+            ev = watch.progress.next(), if !progress_closed => {
                 let Some(ev) = ev else {
+                    if completed_staged.is_some() {
+                        progress_closed = true;
+                        continue;
+                    }
                     return StagedDownloadOutcome::Interrupted {
                         guid,
                         reason: "Browser download progress closed".into(),
@@ -178,6 +217,8 @@ where
                         limit: max_bytes,
                     };
                 }
+                last_received = received;
+                last_total = total;
                 on_progress(name.as_deref(), received, total);
                 match ev.state {
                     DownloadProgressState::InProgress => {}
@@ -206,12 +247,16 @@ where
                                 limit: max_bytes,
                             };
                         }
-                        return StagedDownloadOutcome::Completed {
-                            guid: ev.guid.clone(),
-                            suggested_filename: name.unwrap_or_else(|| "download.bin".into()),
-                            staged_path: path,
-                            bytes: meta.len(),
-                        };
+                        if begin_verified {
+                            return StagedDownloadOutcome::Completed {
+                                guid: ev.guid.clone(),
+                                suggested_filename: name
+                                    .unwrap_or_else(|| "download.bin".into()),
+                                staged_path: path,
+                                bytes: meta.len(),
+                            };
+                        }
+                        completed_staged = Some((path, meta.len()));
                     }
                 }
             }
@@ -225,7 +270,10 @@ pub fn persist_staged_download(
     filename: &str,
     max_bytes: u64,
 ) -> Result<(PathBuf, String, u64)> {
-    let meta = std::fs::metadata(staged_path).wrap_err("staged download missing")?;
+    let src_file = std::fs::File::open(staged_path).wrap_err("staged download missing")?;
+    let meta = src_file
+        .metadata()
+        .wrap_err("staged download metadata unavailable")?;
     if !meta.is_file() || meta.len() > max_bytes {
         bail!("download exceeds maximum allowed size of {max_bytes} bytes");
     }
@@ -247,51 +295,53 @@ pub fn persist_staged_download(
         .and_then(|e| e.to_str())
         .map(|e| format!(".{e}"))
         .unwrap_or_default();
-    let (dest_path, final_name, mut dst) = (0u32..1000)
-        .find_map(|i| {
-            let name = if i == 0 {
-                safe.clone()
-            } else {
-                format!("{stem}-{i}{ext}")
-            };
-            let path = canonical_dir.join(&name);
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .ok()
-                .map(|f| (path, name, f))
-        })
-        .ok_or_else(|| eyre::eyre!("could not allocate unique download filename"))?;
-    let mut limited = std::fs::File::open(staged_path)
-        .wrap_err("failed to open staged download")?
-        .take(max_bytes.saturating_add(1));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".octos-dl-tmp-")
+        .tempfile_in(&canonical_dir)
+        .wrap_err("failed to create temporary download file")?;
+    let mut limited = src_file.take(max_bytes.saturating_add(1));
     let mut buf = [0u8; 32 * 1024];
     let mut copied = 0u64;
-    let res: Result<()> = (|| {
-        loop {
-            let n = limited.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            copied = copied.saturating_add(n as u64);
-            if copied > max_bytes {
-                bail!("download exceeds maximum allowed size of {max_bytes} bytes");
-            }
-            dst.write_all(&buf[..n])?;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
-        dst.flush()?;
-        Ok(())
-    })();
-    if let Err(err) = res {
-        drop(dst);
-        let _ = std::fs::remove_file(&dest_path);
-        return Err(err);
+        copied = copied.saturating_add(n as u64);
+        if copied > max_bytes {
+            bail!("download exceeds maximum allowed size of {max_bytes} bytes");
+        }
+        tmp.as_file_mut().write_all(&buf[..n])?;
     }
+    tmp.as_file_mut().flush()?;
+    tmp.as_file_mut().sync_all()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dest_path, std::fs::Permissions::from_mode(0o644));
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o644))
+            .wrap_err("failed to set non-executable download permissions")?;
     }
-    Ok((dest_path, final_name, copied))
+    let mut pending = Some(tmp);
+    for i in 0u32..1000 {
+        let name = if i == 0 {
+            safe.clone()
+        } else {
+            format!("{stem}-{i}{ext}")
+        };
+        let dest_path = canonical_dir.join(&name);
+        match pending
+            .take()
+            .expect("temporary download file present")
+            .persist_noclobber(&dest_path)
+        {
+            Ok(_) => return Ok((dest_path, name, copied)),
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                pending = Some(err.file);
+            }
+            Err(err) => {
+                return Err(err.error).wrap_err("failed to atomically persist download");
+            }
+        }
+    }
+    bail!("could not allocate unique download filename")
 }
