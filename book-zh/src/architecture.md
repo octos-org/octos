@@ -28,7 +28,7 @@ octos 是一个 Rust 工作区（Edition 2024，rust-version 1.85.0），提供�
 
 {{#include ../../docs/ARCHITECTURE.md:arch-octos-core-a}}
 
-该 tagged enum 是**子 agent** 的协作频道。**Peers** 的协作方式不同——通过主权会话和文件黑板，而非带内消息；见[子 Agent 与 Peers](#sub-agents--peers)。
+关于多 Agent 协作——当前轮次内派生的**子 Agent**，以及通过文件黑板（而非带内消息）协作的自治**对等 Agent（Peers）**——见[子 Agent 与对等 Agent](#子-agent-与对等-agent)。
 
 {{#include ../../docs/ARCHITECTURE.md:arch-octos-core-b}}
 
@@ -1113,7 +1113,8 @@ wecom    = ["octos-bus/wecom"]
 ```
 crates/
 ├── octos-core/src/
-│   ├── lib.rs, task.rs, types.rs, error.rs, gateway.rs, message.rs, utils.rs
+│   └── lib.rs, task.rs, types.rs, gateway.rs, utils.rs, abort.rs, bounded_read.rs,
+│       media.rs, resource_rules.rs, resume.rs, secret_redaction.rs, spend.rs, task_inputs.rs
 ├── octos-llm/src/
 │   ├── lib.rs, provider.rs, config.rs, types.rs, retry.rs, failover.rs, sse.rs
 │   ├── embedding.rs, pricing.rs, context.rs, transcription.rs, vision.rs

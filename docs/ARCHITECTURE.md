@@ -34,7 +34,7 @@ octos-cli ──→ octos-agent ──→ octos-bus ──→ octos-core
 <!-- ANCHOR: arch-octos-core-a -->
 ## octos-core — Foundation Types
 
-Shared types with no internal dependencies. Only depends on serde, chrono, uuid, eyre.
+Shared types with no internal dependencies. Only depends on `serde`, `serde_json`, `chrono`, `uuid`, and `sha2`.
 
 `MessageRole` implements `as_str() -> &'static str` and `Display` for consistent string conversion across providers (system/user/assistant/tool).
 
@@ -43,39 +43,27 @@ Shared types with no internal dependencies. Only depends on serde, chrono, uuid,
 ```rust
 pub struct Task {
     pub id: TaskId,                   // UUID v7 (temporal ordering)
-    pub parent_id: Option<TaskId>,    // For subtasks
-    pub status: TaskStatus,
     pub kind: TaskKind,
     pub context: TaskContext,
-    pub result: Option<TaskResult>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
 }
 ```
 
 **TaskId**: Newtype over `Uuid`. Generates UUID v7 via `Uuid::now_v7()`. Implements Display, FromStr, Default.
 
-**TaskStatus** (tagged enum, `"state"` discriminant):
-- `Pending` — awaiting assignment
-- `InProgress { agent_id: AgentId }` — executing
-- `Blocked { reason: String }` — waiting for dependency
-- `Completed` — success
-- `Failed { error: String }` — failure with message
-
 **TaskKind** (tagged enum, `"type"` discriminant):
-- `Plan { goal: String }`
 - `Code { instruction: String, files: Vec<PathBuf> }`
-- `Review { diff: String }`
-- `Test { command: String }`
 - `Custom { name: String, params: serde_json::Value }`
 
 **TaskContext**:
-- `working_dir: PathBuf`, `git_state: Option<GitState>`, `working_memory: Vec<Message>`, `episodic_refs: Vec<EpisodeRef>`, `files_in_scope: Vec<PathBuf>`
+- `working_dir: PathBuf`, `working_memory: Vec<Message>`
 
-**TaskResult**:
-- `success: bool`, `output: String`, `files_modified: Vec<PathBuf>`, `subtasks: Vec<TaskId>`, `token_usage: TokenUsage`
+**TaskResult** (durable v1 ABI, `TASK_RESULT_SCHEMA_VERSION = 1`):
+- `schema_version: u32`, `success: bool`, `output: String`, `files_modified: Vec<PathBuf>`, `files_to_send: Vec<PathBuf>`, `subtasks: Vec<TaskId>`, `token_usage: TokenUsage`
 
-**TokenUsage**: `input_tokens: u32`, `output_tokens: u32` (defaults to 0/0)
+**SessionSummary** (durable v1 ABI, `SESSION_SUMMARY_SCHEMA_VERSION = 1`):
+- `schema_version: u32`, `goal: String`, `constraints: Vec<String>`, `progress_done: Vec<String>`, `progress_in_progress: Vec<String>`, `decisions: Vec<DecisionRecord>`, `files: Vec<FileRecord>`, `next_steps: Vec<String>` (validated via `validate_schema_version() -> Result<(), UnsupportedSessionSummaryVersion>`)
+
+**TokenUsage**: `input_tokens: u32`, `output_tokens: u32`, plus optional `reasoning_tokens: u32`, `cache_read_tokens: u32`, `cache_write_tokens: u32` (all default to 0)
 
 ### Message Types
 
@@ -120,18 +108,6 @@ pub struct OutboundMessage {      // agent → channel
 ```
 
 `InboundMessage::session_key()` derives `SessionKey::new(channel, chat_id)` — format `"{channel}:{chat_id}"`.
-
-### Inter-Agent Coordination
-
-```rust
-pub enum AgentMessage {           // tagged: "type", snake_case
-    TaskAssign { task: Box<Task> },
-    TaskUpdate { task_id: TaskId, status: TaskStatus },
-    TaskComplete { task_id: TaskId, result: TaskResult },
-    ContextRequest { task_id: TaskId, query: String },
-    ContextResponse { task_id: TaskId, context: Vec<Message> },
-}
-```
 
 <!-- ANCHOR_END: arch-octos-core-a -->
 
@@ -1469,7 +1445,8 @@ wecom    = ["octos-bus/wecom"]
 ```
 crates/
 ├── octos-core/src/
-│   └── lib.rs, task.rs, types.rs, error.rs, gateway.rs, message.rs, utils.rs
+│   └── lib.rs, task.rs, types.rs, gateway.rs, utils.rs, abort.rs, bounded_read.rs,
+│       media.rs, resource_rules.rs, resume.rs, secret_redaction.rs, spend.rs, task_inputs.rs
 ├── octos-llm/src/
 │   ├── lib.rs, provider.rs, config.rs, types.rs, retry.rs, failover.rs, sse.rs
 │   ├── embedding.rs, pricing.rs, context.rs, transcription.rs, vision.rs
