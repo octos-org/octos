@@ -14,7 +14,7 @@ pub struct HybridIndex {
     total_len: usize,
     /// Average document length
     avg_dl: f64,
-    /// Episode IDs in insertion order
+    /// Episode IDs in insertion order (empty string = tombstoned slot)
     ids: Vec<String>,
     /// O(1) lookup from live episode ID -> slot index in `ids`/`doc_lengths`/`has_embedding`.
     id_to_slot: HashMap<String, usize>,
@@ -28,27 +28,12 @@ pub struct HybridIndex {
     vector_weight: f32,
     /// Weight for BM25 text relevance in hybrid scoring (0.0-1.0).
     bm25_weight: f32,
-    /// Vectors rejected because their width did not match [`Self::dimension`].
-    ///
-    /// Counted rather than logged per occurrence: the store's open path
-    /// re-inserts EVERY persisted episode, so after an embedding-model change a
-    /// per-episode warning meant one line per episode at boot. Thousands of
-    /// identical warnings are easier to miss than one, and log truncation can
-    /// eat the lot. [`Self::insert`] warns once, then counts.
     dimension_mismatches: usize,
-    /// Whether the first mismatch has already been logged.
     mismatch_logged: bool,
-    /// Vector-bearing entries tombstoned by [`Self::remove`]. Their HNSW
-    /// points stay in the graph (hnsw_rs cannot delete), so capacity checks
-    /// count `hnsw_points - tombstoned_vectors` and the owner compacts by
-    /// rebuilding once tombstones pile up.
     tombstoned_vectors: usize,
-    /// All entries tombstoned by [`Self::remove`] (with or without a vector);
-    /// their BM25 postings stay until a rebuild.
     tombstoned_docs: usize,
 }
 
-/// How much of the index is actually reachable by vector search.
 ///
 /// The failure this exists to surface is invisible at query time: a vector
 /// whose width does not match the index is dropped and that episode silently
@@ -57,13 +42,9 @@ pub struct HybridIndex {
 /// report it instead of leaving it to be inferred from log archaeology.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VectorCoverage {
-    /// Documents in the index (including BM25-only ones).
     pub total: usize,
-    /// Documents that made it into the HNSW vector index.
     pub vectorized: usize,
-    /// Vectors rejected for a width mismatch since this index was built.
     pub dimension_mismatches: usize,
-    /// The width this index accepts.
     pub dimension: usize,
 }
 
@@ -72,9 +53,10 @@ impl VectorCoverage {
     /// An empty index reports `1.0` — nothing is missing.
     pub fn ratio(&self) -> f64 {
         if self.total == 0 {
-            return 1.0;
+            1.0
+        } else {
+            self.vectorized as f64 / self.total as f64
         }
-        self.vectorized as f64 / self.total as f64
     }
 
     /// True when at least one vector was rejected for a width mismatch, i.e.
@@ -87,18 +69,15 @@ impl VectorCoverage {
 
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
-
 /// Switch [`HybridIndex::bm25_score`] to a dense score accumulator once a query
 /// walks at least `corpus_size / DENSE_ACCUM_DIVISOR` postings. Below that the
 /// dense buffer's O(n) clear costs more than the hashing it saves.
 const DENSE_ACCUM_DIVISOR: usize = 8;
-
 /// Default weight for vector similarity in hybrid scoring.
 const DEFAULT_VECTOR_WEIGHT: f32 = 0.7;
 /// Default weight for BM25 text relevance in hybrid scoring.
 const DEFAULT_BM25_WEIGHT: f32 = 0.3;
 
-/// Per-modality score breakdown returned by [`HybridIndex::search_scored`].
 ///
 /// `combined` is the same weighted-sum score [`HybridIndex::search`] would
 /// return — preserved here so the caller can keep using the existing
@@ -110,15 +89,8 @@ const DEFAULT_BM25_WEIGHT: f32 = 0.3;
 /// down-weight below the gate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HybridScore {
-    /// Weighted-sum score in `[0, 1]`, matching the documented
-    /// semantics of [`HybridIndex::search`].
     pub combined: f32,
-    /// Normalized BM25 score in `[0, 1]`. `0.0` means the document did
-    /// not match any query keyword.
     pub bm25: f32,
-    /// Cosine similarity in `[0, 1]`. `0.0` means either the document
-    /// has no embedding, the query has no embedding, or the embeddings
-    /// are orthogonal.
     pub vector: f32,
 }
 
@@ -141,6 +113,10 @@ const HNSW_CAPACITY: usize = 10_000;
 const HNSW_EF_CONSTRUCTION: usize = 200;
 /// HNSW max_layer: maximum graph layers.
 const HNSW_MAX_LAYER: usize = 16;
+/// Minimum tombstones before automatic index compaction is recommended.
+const COMPACT_MIN_TOMBSTONES: usize = 64;
+/// Minimum HNSW `ef_search` floor for small candidate pools.
+const HNSW_MIN_EF_SEARCH: usize = 30;
 
 /// Per-modality candidate pool size when a `min_best_modality` floor is
 /// supplied to [`HybridIndex::search_scored_filtered`].
@@ -186,19 +162,6 @@ fn bm25_fetch_count(limit: usize, min_best_modality: Option<f32>) -> usize {
     }
 }
 
-/// Compute the vector per-modality candidate pool size for a single
-/// `search_scored_filtered` call. Always saturated at `HNSW_CAPACITY`
-/// because the HNSW index can never hold more docs than that —
-/// asking for more is wasted work (codex P2 round 5).
-fn vector_fetch_count(limit: usize, min_best_modality: Option<f32>) -> usize {
-    bm25_fetch_count(limit, min_best_modality).min(HNSW_CAPACITY)
-}
-
-/// Minimum tombstones before automatic index compaction is recommended.
-const COMPACT_MIN_TOMBSTONES: usize = 64;
-/// Minimum HNSW `ef_search` floor for small candidate pools.
-const HNSW_MIN_EF_SEARCH: usize = 30;
-
 /// Compute dynamic HNSW `ef_search` scaled to the requested candidate pool `k`,
 /// floored at [`HNSW_MIN_EF_SEARCH`] and bounded by the live vector count and
 /// [`HNSW_CAPACITY`].
@@ -239,14 +202,25 @@ impl HybridIndex {
         };
     }
 
+    fn ensure_hnsw(&mut self) -> &mut Hnsw<'static, f32, DistCosine> {
+        self.hnsw.get_or_insert_with(|| {
+            Hnsw::new(
+                HNSW_MAX_NB_CONNECTION,
+                HNSW_CAPACITY,
+                HNSW_MAX_LAYER,
+                HNSW_EF_CONSTRUCTION,
+                DistCosine,
+            )
+        })
+    }
+
     /// True when tombstones have accumulated past the compaction threshold
     /// (at least 64 tombstones and >25% of live vectors or live docs).
     pub fn needs_compaction(&self) -> bool {
-        let vectors_bloated = self.tombstoned_vectors >= COMPACT_MIN_TOMBSTONES
-            && self.tombstoned_vectors * 4 > self.live_vector_points().max(1);
-        let postings_bloated = self.tombstoned_docs >= COMPACT_MIN_TOMBSTONES
-            && self.tombstoned_docs * 4 > self.live_docs().max(1);
-        vectors_bloated || postings_bloated
+        (self.tombstoned_vectors >= COMPACT_MIN_TOMBSTONES
+            && self.tombstoned_vectors * 4 > self.live_vector_points().max(1))
+            || (self.tombstoned_docs >= COMPACT_MIN_TOMBSTONES
+                && self.tombstoned_docs * 4 > self.live_docs().max(1))
     }
 
     /// Returns true if no documents have been indexed.
@@ -271,12 +245,12 @@ impl HybridIndex {
     /// model and the index disagree.
     pub fn vector_coverage(&self) -> VectorCoverage {
         VectorCoverage {
-            total: self.ids.iter().filter(|id| !id.is_empty()).count(),
+            total: self.live_docs(),
             vectorized: self
                 .has_embedding
                 .iter()
                 .zip(&self.ids)
-                .filter(|(has, id)| **has && !id.is_empty())
+                .filter(|&(&has, id)| has && !id.is_empty())
                 .count(),
             dimension_mismatches: self.dimension_mismatches,
             dimension: self.dimension,
@@ -294,26 +268,71 @@ impl HybridIndex {
         self
     }
 
+    /// Index a document's BM25 tokens using caller-owned scratch buffers.
+    fn index_bm25_doc(
+        &mut self,
+        episode_id: &str,
+        text: &str,
+        lower_buf: &mut String,
+        token_spans: &mut Vec<(usize, usize)>,
+    ) -> usize {
+        let doc_idx = self.ids.len();
+        self.ids.push(episode_id.to_owned());
+        self.id_to_slot.insert(episode_id.to_owned(), doc_idx);
+
+        lowercase_into(text, lower_buf);
+        token_spans.clear();
+        let bytes = lower_buf.as_bytes();
+        let mut start: Option<usize> = None;
+        for (i, ch) in lower_buf.char_indices() {
+            if ch.is_alphanumeric() {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            } else if let Some(s) = start.take() {
+                if i - s >= 2 {
+                    token_spans.push((s, i));
+                }
+            }
+        }
+        if let Some(s) = start
+            && bytes.len() - s >= 2
+        {
+            token_spans.push((s, bytes.len()));
+        }
+        let len = token_spans.len();
+        self.doc_lengths.push(len);
+        self.total_len += len;
+
+        token_spans
+            .sort_unstable_by(|&(a0, a1), &(b0, b1)| lower_buf[a0..a1].cmp(&lower_buf[b0..b1]));
+        let mut i = 0;
+        while i < len {
+            let (s, e) = token_spans[i];
+            let term = &lower_buf[s..e];
+            let mut j = i + 1;
+            while j < len && &lower_buf[token_spans[j].0..token_spans[j].1] == term {
+                j += 1;
+            }
+            let count = (j - i) as u32;
+            if let Some(postings) = self.inverted.get_mut(term) {
+                postings.push((doc_idx, count));
+            } else {
+                self.inverted
+                    .insert(term.to_owned(), vec![(doc_idx, count)]);
+            }
+            i = j;
+        }
+        doc_idx
+    }
+
     /// Insert a document with optional embedding.
     pub fn insert(&mut self, episode_id: &str, text: &str, embedding: Option<&[f32]>) {
-        // O(1) dedup: skip if already indexed (#110)
         if self.id_to_slot.contains_key(episode_id) {
-            return; // Already indexed
+            return;
         }
-
-        // HNSW capacity gate. Count actual HNSW points (parity with
-        // `add_embedding`), not total indexed docs: BM25-only and tombstoned
-        // docs occupy `ids` without occupying HNSW slots, so a doc-count gate
-        // would silently stop vectorizing every new episode once the store
-        // passes 10k docs even with an empty vector index.
-        // Live points only: a tombstoned entry's point stays in the graph
-        // but must not count against the budget, or every update of an
-        // existing record would burn a slot for good.
         let hnsw_points = self.live_vector_points();
         let at_capacity = hnsw_points >= HNSW_CAPACITY;
-        // Capacity warnings only concern inserts that would actually touch
-        // HNSW — a BM25-only insert neither consumes nor is affected by
-        // vector-slot pressure.
         if embedding.is_some() {
             if at_capacity {
                 tracing::warn!(
@@ -329,40 +348,14 @@ impl HybridIndex {
             }
         }
 
-        let doc_idx = self.ids.len();
-        self.ids.push(episode_id.to_string());
-        self.id_to_slot.insert(episode_id.to_string(), doc_idx);
-
-        // Tokenize and build inverted index
-        let tokens = tokenize(text);
-        self.doc_lengths.push(tokens.len());
-
-        // Update avg_dl incrementally over live documents only (O(1))
-        self.total_len += tokens.len();
+        let mut lower_buf = String::new();
+        let mut token_spans = Vec::new();
+        let doc_idx = self.index_bm25_doc(episode_id, text, &mut lower_buf, &mut token_spans);
         self.recompute_avg_dl();
 
-        // Count term frequencies (store raw counts for BM25, #101)
-        let mut tf_map: HashMap<&str, u32> = HashMap::new();
-        for token in &tokens {
-            *tf_map.entry(token.as_str()).or_default() += 1;
-        }
-
-        for (term, count) in tf_map {
-            self.inverted
-                .entry(term.to_string())
-                .or_default()
-                .push((doc_idx, count));
-        }
-
-        // Insert embedding into HNSW if provided, dimension matches, and not at capacity
         if let Some(e) = embedding
             && e.len() != self.dimension
         {
-            // Warn on the FIRST mismatch only, then count. The store's open
-            // path re-inserts every persisted episode, so warning per
-            // occurrence produced one line per episode after a model change.
-            // `vector_coverage()` reports the total; the store logs a summary
-            // once its rebuild finishes.
             self.dimension_mismatches += 1;
             if !self.mismatch_logged {
                 self.mismatch_logged = true;
@@ -375,35 +368,23 @@ impl HybridIndex {
                 );
             }
         }
-        let valid_emb = embedding.filter(|e| e.len() == self.dimension);
-        let normalized = valid_emb.and_then(l2_normalize);
-        let can_insert_hnsw = normalized.is_some() && !at_capacity;
-        self.has_embedding.push(can_insert_hnsw);
-        if can_insert_hnsw {
-            let normalized = normalized.unwrap();
-            let hnsw = self.hnsw.get_or_insert_with(|| {
-                Hnsw::new(
-                    HNSW_MAX_NB_CONNECTION,
-                    HNSW_CAPACITY,
-                    HNSW_MAX_LAYER,
-                    HNSW_EF_CONSTRUCTION,
-                    DistCosine,
-                )
-            });
-            hnsw.insert((&normalized, doc_idx));
+        let normalized = embedding
+            .filter(|e| e.len() == self.dimension)
+            .and_then(l2_normalize)
+            .filter(|_| !at_capacity);
+        self.has_embedding.push(normalized.is_some());
+        if let Some(normalized) = normalized {
+            self.ensure_hnsw().insert((&normalized, doc_idx));
         }
     }
 
-    /// Whether `id` is indexed (not tombstoned) and carries a vector.
-    pub(crate) fn has_vector(&self, id: &str) -> bool {
-        self.id_to_slot
-            .get(id)
-            .is_some_and(|&i| self.has_embedding[i])
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.id_to_slot.contains_key(id)
     }
 
     /// Points currently held by the HNSW graph (tombstones included).
     pub(crate) fn hnsw_points(&self) -> usize {
-        self.hnsw.as_ref().map(|h| h.get_nb_point()).unwrap_or(0)
+        self.hnsw.as_ref().map_or(0, Hnsw::get_nb_point)
     }
 
     /// Graph points that still belong to a live (non-tombstoned) entry.
@@ -473,26 +454,51 @@ impl HybridIndex {
         layout: &[(String, bool)],
         text_of: impl Fn(&str) -> Option<String>,
     ) -> eyre::Result<()> {
+        self.attach_hnsw_with(hnsw, layout, |id, out| {
+            out.clear();
+            if let Some(text) = text_of(id) {
+                out.push_str(&text);
+            }
+        })
+    }
+
+    pub(crate) fn attach_hnsw_with(
+        &mut self,
+        hnsw: Hnsw<'static, f32, DistCosine>,
+        layout: &[(String, bool)],
+        mut write_text: impl FnMut(&str, &mut String),
+    ) -> eyre::Result<()> {
         if !self.ids.is_empty() {
             eyre::bail!("attach_hnsw requires an empty index");
         }
+        let n = layout.len();
+        self.ids.reserve(n);
+        self.doc_lengths.reserve(n);
+        self.has_embedding.reserve(n);
+        self.id_to_slot.reserve(n);
+        self.inverted.reserve(n.saturating_mul(4));
+        let mut text_buf = String::with_capacity(256);
+        let mut lower_buf = String::with_capacity(256);
+        let mut token_spans = Vec::with_capacity(64);
         for (id, has_vector) in layout {
+            let has_vector = *has_vector;
             if id.is_empty() {
-                // Tombstone: keep the slot so later positions still line up,
-                // and keep counting its graph point as dead capacity.
                 self.ids.push(String::new());
                 self.doc_lengths.push(0);
-                self.has_embedding.push(*has_vector);
+                self.has_embedding.push(has_vector);
                 self.tombstoned_docs += 1;
-                if *has_vector {
+                if has_vector {
                     self.tombstoned_vectors += 1;
                 }
                 continue;
             }
-            let text = text_of(id).unwrap_or_default();
-            self.insert(id, &text, None);
-            let idx = self.ids.len() - 1;
-            self.has_embedding[idx] = *has_vector;
+            if !self.id_to_slot.contains_key(id.as_str()) {
+                write_text(id, &mut text_buf);
+                self.index_bm25_doc(id, &text_buf, &mut lower_buf, &mut token_spans);
+                self.has_embedding.push(has_vector);
+            } else if let Some(&idx) = self.id_to_slot.get(id.as_str()) {
+                self.has_embedding[idx] = has_vector;
+            }
         }
         self.recompute_avg_dl();
         self.hnsw = Some(hnsw);
@@ -503,19 +509,18 @@ impl HybridIndex {
     /// BM25 `doc_lengths`/`total_len`/`avg_dl` over the remaining live docs.
     /// Returns true if the episode was found and removed.
     pub fn remove(&mut self, episode_id: &str) -> bool {
-        if let Some(pos) = self.id_to_slot.remove(episode_id) {
-            self.ids[pos].clear(); // tombstone — HNSW indices stay stable
-            self.total_len = self.total_len.saturating_sub(self.doc_lengths[pos]);
-            self.doc_lengths[pos] = 0;
-            self.tombstoned_docs += 1;
-            if self.has_embedding[pos] {
-                self.tombstoned_vectors += 1;
-            }
-            self.recompute_avg_dl();
-            true
-        } else {
-            false
+        let Some(pos) = self.id_to_slot.remove(episode_id) else {
+            return false;
+        };
+        self.ids[pos].clear();
+        self.total_len = self.total_len.saturating_sub(self.doc_lengths[pos]);
+        self.doc_lengths[pos] = 0;
+        self.tombstoned_docs += 1;
+        if self.has_embedding[pos] {
+            self.tombstoned_vectors += 1;
         }
+        self.recompute_avg_dl();
+        true
     }
 
     /// Add an embedding to an existing document (by episode_id).
@@ -530,51 +535,23 @@ impl HybridIndex {
             );
             return false;
         }
-
         let Some(&doc_idx) = self.id_to_slot.get(episode_id) else {
             return false;
         };
-
         if self.has_embedding[doc_idx] {
-            return true; // already has one
+            return true;
         }
-
         let Some(normalized) = l2_normalize(embedding) else {
-            return false; // zero vector cannot be indexed
+            return false;
         };
-
-        // Enforce HNSW_CAPACITY here too (parity with `insert`).
-        // Without this, `add_embedding` could grow the HNSW past its
-        // nominal capacity (the underlying `hnsw_rs` treats
-        // max_elements as a reservation hint, not a hard cap), which
-        // codex P2 round 6 flagged as a regression vector for the new
-        // `vector_fetch_count.min(HNSW_CAPACITY)` saturation: if HNSW
-        // contained more than HNSW_CAPACITY points, the saturated
-        // fetch would silently omit them. The strict cap restores the
-        // invariant `hnsw.get_nb_point() <= HNSW_CAPACITY` so the
-        // saturation rule is correct.
-        let hnsw_full = self.live_vector_points() >= HNSW_CAPACITY;
-        if hnsw_full {
+        if self.live_vector_points() >= HNSW_CAPACITY {
             tracing::warn!(
                 "HNSW index at capacity ({HNSW_CAPACITY}), skipping vector insert for {episode_id} (BM25 retained)"
             );
-            // Leave `has_embedding[doc_idx]` as false so BM25-only
-            // recall still works and a future rebuild can pick this
-            // doc up.
             return false;
         }
-
         self.has_embedding[doc_idx] = true;
-        let hnsw = self.hnsw.get_or_insert_with(|| {
-            Hnsw::new(
-                HNSW_MAX_NB_CONNECTION,
-                HNSW_CAPACITY,
-                HNSW_MAX_LAYER,
-                HNSW_EF_CONSTRUCTION,
-                DistCosine,
-            )
-        });
-        hnsw.insert((&normalized, doc_idx));
+        self.ensure_hnsw().insert((&normalized, doc_idx));
         true
     }
 
@@ -585,61 +562,10 @@ impl HybridIndex {
         query_embedding: Option<&[f32]>,
         limit: usize,
     ) -> Vec<(String, f32)> {
-        if self.ids.is_empty() {
-            return Vec::new();
-        }
-
-        let fetch_count = limit * 4;
-
-        // BM25 scores
-        let bm25_scores = self.bm25_score(query_text, fetch_count);
-
-        // Vector scores (skip if dimension mismatches)
-        let valid_query_emb = query_embedding
-            .filter(|e| e.len() == self.dimension)
-            .and_then(l2_normalize);
-        let vector_scores: HashMap<usize, f32> = match (&valid_query_emb, &self.hnsw) {
-            (Some(normalized), Some(hnsw)) => {
-                let ef = hnsw_ef_search(fetch_count, self.live_vector_points());
-                let neighbors = hnsw.search(normalized, fetch_count, ef);
-                let mut scores: HashMap<usize, f32> = HashMap::new();
-                for n in neighbors {
-                    // DistCosine returns 1 - cos_sim, so similarity = 1 - distance
-                    let sim: f32 = 1.0 - n.distance;
-                    scores.insert(n.d_id, sim.max(0.0));
-                }
-                scores
-            }
-            _ => HashMap::new(),
-        };
-
-        // Merge scores
-        let has_vectors = !vector_scores.is_empty();
-        let mut combined: HashMap<usize, f32> = HashMap::new();
-
-        if has_vectors {
-            for (&idx, &score) in &vector_scores {
-                *combined.entry(idx).or_default() += self.vector_weight * score;
-            }
-            for (&idx, &score) in &bm25_scores {
-                *combined.entry(idx).or_default() += self.bm25_weight * score;
-            }
-        } else {
-            // BM25 only
-            for (&idx, &score) in &bm25_scores {
-                combined.insert(idx, score);
-            }
-        }
-
-        let mut results: Vec<(String, f32)> = combined
+        self.search_scored_filtered(query_text, query_embedding, limit, None)
             .into_iter()
-            .filter(|(idx, _)| !self.ids[*idx].is_empty()) // skip tombstoned
-            .map(|(idx, score)| (self.ids[idx].clone(), score))
-            .collect();
-
-        results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        results.truncate(limit);
-        results
+            .map(|(id, s)| (id, s.combined))
+            .collect()
     }
 
     /// Search the index and return per-modality score breakdowns.
@@ -698,221 +624,175 @@ impl HybridIndex {
         if self.ids.is_empty() {
             return Vec::new();
         }
-
-        // When a floor is supplied, decouple the per-modality
-        // candidate pool from `limit` so the floor isn't restricted
-        // to the top-`limit*4` of either modality. Codex P2 round 3
-        // flagged that the standard `limit * 4` pool can still hide a
-        // hybrid-strong candidate (moderate-but-floor-passing in both
-        // BM25 and vector) outside both per-modality top-N pools.
-        // See `FLOOR_PREFILTER_POOL` for the structural rationale.
-        //
-        // Per-modality candidate pool sizes — see free helpers above
-        // for the per-channel rationale (BM25 may need >10_000 for
-        // large-`limit` floored exports; HNSW is always saturated at
-        // HNSW_CAPACITY because it cannot hold more docs).
         let bm25_pool = bm25_fetch_count(limit, min_best_modality);
-        let vector_pool = vector_fetch_count(limit, min_best_modality);
-
+        let vector_pool = bm25_pool.min(HNSW_CAPACITY);
         let bm25_scores = self.bm25_score(query_text, bm25_pool);
 
         let valid_query_emb = query_embedding
             .filter(|e| e.len() == self.dimension)
             .and_then(l2_normalize);
-        let vector_scores: HashMap<usize, f32> = match (&valid_query_emb, &self.hnsw) {
+        let mut vector_scores: HashMap<usize, f32> = match (&valid_query_emb, &self.hnsw) {
             (Some(normalized), Some(hnsw)) => {
                 let ef = hnsw_ef_search(vector_pool, self.live_vector_points());
-                let neighbors = hnsw.search(normalized, vector_pool, ef);
-                let mut scores: HashMap<usize, f32> = HashMap::new();
-                for n in neighbors {
-                    let sim: f32 = 1.0 - n.distance;
-                    scores.insert(n.d_id, sim.max(0.0));
-                }
-                scores
+                hnsw.search(normalized, vector_pool, ef)
+                    .into_iter()
+                    .map(|n| (n.d_id, (1.0 - n.distance).max(0.0)))
+                    .collect()
             }
             _ => HashMap::new(),
         };
 
         let has_vectors = !vector_scores.is_empty();
-        // Collect every doc that contributed in either modality.
-        let mut docs: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        docs.extend(bm25_scores.keys().copied());
-        docs.extend(vector_scores.keys().copied());
+        let make_score = |bm25: f32, vector: f32| HybridScore {
+            combined: if has_vectors {
+                self.vector_weight * vector + self.bm25_weight * bm25
+            } else {
+                bm25
+            },
+            bm25,
+            vector,
+        };
+        let mut scored = Vec::with_capacity(bm25_scores.len() + vector_scores.len());
+        let mut push_if_ok = |idx: usize, score: HybridScore| {
+            if !self.ids[idx].is_empty()
+                && min_best_modality.is_none_or(|floor| score.best_modality() >= floor)
+            {
+                scored.push((idx, score));
+            }
+        };
+        for (idx, bm25) in bm25_scores {
+            let vector = if has_vectors {
+                vector_scores.remove(&idx).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            push_if_ok(idx, make_score(bm25, vector));
+        }
+        for (idx, vector) in vector_scores {
+            push_if_ok(idx, make_score(0.0, vector));
+        }
 
-        let mut results: Vec<(String, HybridScore)> = docs
-            .into_iter()
-            .filter(|idx| !self.ids[*idx].is_empty()) // skip tombstoned
-            .map(|idx| {
-                let bm25 = bm25_scores.get(&idx).copied().unwrap_or(0.0);
-                let vector = vector_scores.get(&idx).copied().unwrap_or(0.0);
-                // The "combined" score below preserves the documented
-                // weighted-sum ranking semantics from `search()` so
-                // operator-configured `with_weights` still controls
-                // ranking. BM25-only candidates are skipped from the
-                // combined score when no vector results exist so the
-                // BM25-only branch (`has_vectors == false`) matches
-                // `search()` exactly.
-                let combined = if has_vectors {
-                    self.vector_weight * vector + self.bm25_weight * bm25
-                } else {
-                    bm25
-                };
-                (
-                    self.ids[idx].clone(),
-                    HybridScore {
-                        combined,
-                        bm25,
-                        vector,
-                    },
-                )
-            })
-            // Modality-aware floor — applied BEFORE truncation so a
-            // high-`best_modality` low-`combined` candidate isn't
-            // crowded out by sub-threshold combined-rank hits.
-            .filter(|(_, score)| match min_best_modality {
-                Some(floor) => score.best_modality() >= floor,
-                None => true,
-            })
-            .collect();
-
-        results.sort_by(|a, b| {
+        scored.sort_by(|a, b| {
             b.1.combined
                 .partial_cmp(&a.1.combined)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        results.truncate(limit);
-        results
+        scored.truncate(limit);
+        scored
+            .into_iter()
+            .map(|(idx, score)| (self.ids[idx].clone(), score))
+            .collect()
     }
 
     /// Compute BM25 scores for a query, returning top candidates.
-    fn bm25_score(&self, query: &str, limit: usize) -> HashMap<usize, f32> {
+    fn bm25_score(&self, query: &str, limit: usize) -> Vec<(usize, f32)> {
         let live_docs = self.live_docs();
         if limit == 0 || live_docs == 0 || self.avg_dl <= 0.0 {
-            return HashMap::new();
+            return Vec::new();
         }
-        let query_tokens = tokenize(query);
+        let mut lower_buf = String::new();
+        lowercase_into(query, &mut lower_buf);
+        let mut postings_list: Vec<&[(usize, u32)]> = Vec::new();
+        let mut matched_postings = 0usize;
+        for token in lower_buf
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| s.len() >= 2)
+        {
+            if let Some(postings) = self.inverted.get(token) {
+                matched_postings += postings.len();
+                postings_list.push(postings.as_slice());
+            }
+        }
+        if matched_postings == 0 {
+            return Vec::new();
+        }
         let n = live_docs as f64;
-
-        // How many postings this query will walk. Drives both the accumulator
-        // strategy below and its pre-sizing.
-        let matched_postings: usize = query_tokens
-            .iter()
-            .filter_map(|t| self.inverted.get(t.as_str()))
-            .map(Vec::len)
-            .sum();
         let n_docs = self.doc_lengths.len();
-
-        // Per-posting BM25 term contribution. Always strictly positive: the idf
-        // log argument exceeds 1 for every df <= n, and tf >= 1. The dense path
-        // relies on that to detect first touch.
-        let contribution = |doc_idx: usize, raw_tf: u32, idf: f64| -> f64 {
-            let dl = self.doc_lengths[doc_idx] as f64;
-            let tf_d = raw_tf as f64;
-            let numerator = tf_d * (BM25_K1 + 1.0);
-            let denominator = tf_d + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / self.avg_dl);
-            idf * numerator / denominator
-        };
-
-        // Choose the accumulator by how much of the corpus the query touches.
-        //
-        // Hashing every posting dominates once a query hits a large share of the
-        // corpus — which this tokenizer makes routine, since it strips no
-        // stopwords and so `the` carries df ~= n. A dense buffer removes hashing
-        // entirely at the cost of one O(n) clear. For a selective query that
-        // clear would be pure overhead (it can exceed the whole search), so
-        // sparse queries stay on the map.
         let mut result: Vec<(usize, f64)> = if matched_postings >= n_docs / DENSE_ACCUM_DIVISOR {
             let mut acc = vec![0.0f64; n_docs];
-            let mut touched: Vec<usize> = Vec::with_capacity(matched_postings.min(n_docs));
-            for token in &query_tokens {
-                if let Some(postings) = self.inverted.get(token.as_str()) {
-                    let df = postings
-                        .iter()
-                        .filter(|&&(idx, _)| !self.ids[idx].is_empty())
-                        .count() as f64;
-                    if df == 0.0 {
-                        continue;
-                    }
-                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                    for &(doc_idx, raw_tf) in postings {
-                        if self.ids[doc_idx].is_empty() {
-                            continue;
-                        }
-                        if acc[doc_idx] == 0.0 {
-                            touched.push(doc_idx);
-                        }
-                        acc[doc_idx] += contribution(doc_idx, raw_tf, idf);
-                    }
+            let mut touched = Vec::with_capacity(matched_postings.min(n_docs));
+            self.walk_bm25_postings(&postings_list, n, |idx, delta| {
+                if acc[idx] == 0.0 {
+                    touched.push(idx);
                 }
-            }
+                acc[idx] += delta;
+            });
             touched.into_iter().map(|idx| (idx, acc[idx])).collect()
         } else {
-            let mut scores: HashMap<usize, f64> =
-                HashMap::with_capacity(matched_postings.min(n_docs));
-            for token in &query_tokens {
-                if let Some(postings) = self.inverted.get(token.as_str()) {
-                    let df = postings
-                        .iter()
-                        .filter(|&&(idx, _)| !self.ids[idx].is_empty())
-                        .count() as f64;
-                    if df == 0.0 {
-                        continue;
-                    }
-                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-                    for &(doc_idx, raw_tf) in postings {
-                        if self.ids[doc_idx].is_empty() {
-                            continue;
-                        }
-                        *scores.entry(doc_idx).or_default() += contribution(doc_idx, raw_tf, idf);
-                    }
-                }
-            }
+            let mut scores = HashMap::with_capacity(matched_postings.min(n_docs));
+            self.walk_bm25_postings(&postings_list, n, |idx, delta| {
+                *scores.entry(idx).or_default() += delta;
+            });
             scores.into_iter().collect()
         };
 
-        // Normalize to [0, 1]. Use epsilon to avoid amplifying noise from near-zero scores.
         let max_score = result.iter().map(|&(_, s)| s).fold(0.0f64, f64::max);
         if max_score < 1e-10 {
-            return HashMap::new();
+            return Vec::new();
         }
-
-        // Partition the top `limit` in O(matches) instead of sorting every matched
-        // document. A single high-df term can match the whole corpus, which made
-        // the old full sort the dominant cost of a lexical query. The return type
-        // is a `HashMap`, so ordering within the retained set is not part of the
-        // contract — only *which* candidates survive — and no sort is needed.
         if result.len() > limit {
-            result.select_nth_unstable_by(limit - 1, by_score_desc);
+            result.select_nth_unstable_by(limit - 1, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
             result.truncate(limit);
         }
-
+        let inv_max = 1.0 / max_score;
         result
             .into_iter()
-            .map(|(idx, score)| (idx, (score / max_score) as f32))
+            .map(|(idx, score)| (idx, (score * inv_max) as f32))
             .collect()
+    }
+
+    #[inline(always)]
+    fn walk_bm25_postings(
+        &self,
+        postings_list: &[&[(usize, u32)]],
+        n: f64,
+        mut add: impl FnMut(usize, f64),
+    ) {
+        let no_tombstones = self.tombstoned_docs == 0;
+        let k1_one_minus_b = BM25_K1 * (1.0 - BM25_B);
+        let k1_b_inv_avg = BM25_K1 * BM25_B / self.avg_dl;
+        for &postings in postings_list {
+            let df = if no_tombstones {
+                postings.len()
+            } else {
+                postings
+                    .iter()
+                    .filter(|&&(idx, _)| !self.ids[idx].is_empty())
+                    .count()
+            } as f64;
+            if df == 0.0 {
+                continue;
+            }
+            let idf_k = ((n - df + 0.5) / (df + 0.5) + 1.0).ln() * (BM25_K1 + 1.0);
+            for &(doc_idx, raw_tf) in postings {
+                if !no_tombstones && self.ids[doc_idx].is_empty() {
+                    continue;
+                }
+                let tf_d = raw_tf as f64;
+                let denom = tf_d + k1_one_minus_b + k1_b_inv_avg * self.doc_lengths[doc_idx] as f64;
+                add(doc_idx, idf_k * tf_d / denom);
+            }
+        }
     }
 }
 
-/// Descending order by BM25 score, with NaN treated as equal.
-fn by_score_desc(a: &(usize, f64), b: &(usize, f64)) -> std::cmp::Ordering {
-    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-}
-
-/// Tokenize text: lowercase, split on non-alphanumeric, filter tokens < 2 chars.
-fn tokenize(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| s.len() >= 2)
-        .map(String::from)
-        .collect()
+pub(crate) fn lowercase_into(text: &str, buf: &mut String) {
+    buf.clear();
+    if text.is_ascii() {
+        buf.push_str(text);
+        buf.make_ascii_lowercase();
+    } else {
+        for c in text.chars() {
+            buf.extend(c.to_lowercase());
+        }
+    }
 }
 
 /// L2-normalize a vector (required for cosine distance).
 /// Returns `None` for zero/near-zero vectors that cannot be meaningfully normalized.
 fn l2_normalize(v: &[f32]) -> Option<Vec<f32>> {
     let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm < f32::EPSILON {
-        return None;
-    }
-    Some(v.iter().map(|x| x / norm).collect())
+    (norm >= f32::EPSILON).then(|| v.iter().map(|x| x / norm).collect())
 }

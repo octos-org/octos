@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hybrid_search::HybridIndex;
 use crate::quant::{QuantizedVector, mrl_truncate};
-use crate::record::{Record, RecordKind, Trust};
+use crate::record::{Record, RecordKind, Trust, heat_from_parts};
 
 mod management;
 pub use management::RecordDeleteOutcome;
@@ -36,10 +36,11 @@ pub use management::RecordDeleteOutcome;
 const RECORDS_TABLE: TableDefinition<&str, &str> = TableDefinition::new("records");
 const VECTORS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("vectors");
 const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("meta");
-
 const INDEX_DIR: &str = "recall-index";
 const GRAPH_BASENAME: &str = "recall";
 const MANIFEST_FILE: &str = "manifest.json";
+/// Tombstones tolerated in the graph before a compaction rebuild.
+const COMPACT_MIN_TOMBSTONES: usize = 1_000;
 
 /// Default stored/resident vector width (Matryoshka-truncated).
 pub const DEFAULT_RECALL_DIMENSION: usize = 256;
@@ -47,20 +48,11 @@ pub const DEFAULT_RECALL_DIMENSION: usize = 256;
 /// Tunables. Defaults follow the ADR budget.
 #[derive(Debug, Clone)]
 pub struct RecallConfig {
-    /// Vector width kept at rest and in the graph (MRL truncation target).
     pub dimension: usize,
-    /// Identifier of the embedder producing vectors (`provider/model`).
-    /// Vectors and the persisted graph are only reused when it matches.
     pub embedder_id: String,
-    /// Records newer than this keep their vector resident in the graph;
-    /// older ones are BM25-only until touched.
     pub hot_days: i64,
-    /// Heat recency half-life.
     pub half_life_days: f32,
-    /// Upper bound on resident vectors (the HNSW graph capacity).
     pub max_resident_vectors: usize,
-    /// Upper bound on records per source; the coldest beyond it are deleted
-    /// by [`RecallStore::age`].
     pub max_records_per_source: usize,
 }
 
@@ -83,13 +75,55 @@ struct Meta {
     kind: RecordKind,
     source: String,
     timestamp: DateTime<Utc>,
-    /// A vector exists at rest.
+    size_bytes: usize,
     stored_vector: bool,
-    /// The vector is in the graph.
     resident: bool,
     visits: u32,
     last_visit: Option<DateTime<Utc>>,
     promoted: bool,
+}
+
+impl Meta {
+    fn from_record(r: &Record, stored_vector: bool, resident: bool) -> Self {
+        Self {
+            kind: r.kind,
+            source: r.source.clone(),
+            timestamp: r.timestamp,
+            size_bytes: r.size_bytes(),
+            stored_vector,
+            resident,
+            visits: r.visits,
+            last_visit: r.last_visit,
+            promoted: r.promoted,
+        }
+    }
+
+    fn heat(&self, now: DateTime<Utc>, half_life_days: f32) -> f32 {
+        heat_from_parts(
+            self.timestamp,
+            self.last_visit,
+            self.visits,
+            self.size_bytes,
+            now,
+            half_life_days,
+        )
+    }
+}
+
+/// Coherent in-memory index, metadata, and generation state under a single lock.
+struct RecallState {
+    index: HybridIndex,
+    meta: HashMap<String, Meta>,
+    generation: u64,
+    graph_persisted: bool,
+}
+
+impl RecallState {
+    fn bump_generation(&mut self) -> u64 {
+        self.generation += 1;
+        self.graph_persisted = false;
+        self.generation
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,40 +190,45 @@ pub struct RecallStore {
     db: Arc<Database>,
     dir: PathBuf,
     config: RecallConfig,
-    /// Deferred models adopt their real id only once ready; startup keyword
-    /// mode must not permanently label vectors as foreign on the next run.
     embedder_override: RwLock<Option<String>>,
-    /// In-memory fallback (lock held elsewhere): never persists the graph.
     degraded: bool,
-    index: RwLock<HybridIndex>,
-    meta: RwLock<HashMap<String, Meta>>,
-    /// Bumped on every vector-affecting change; the persisted graph is only
-    /// reused when its manifest carries the same value.
-    generation: RwLock<u64>,
-    /// In-process upsert epoch, including BM25-only text changes. It does not
-    /// invalidate an otherwise reusable persisted vector graph.
+    state: RwLock<RecallState>,
     index_mutations: AtomicU64,
-    graph_persisted: RwLock<bool>,
-    /// Serialises graph dumps so two callers never interleave writes to the
-    /// same graph files and manifest.
     persist_lock: std::sync::Mutex<()>,
 }
 
-/// Tombstones tolerated in the graph before a compaction rebuild.
-const COMPACT_MIN_TOMBSTONES: usize = 1_000;
+fn read_record(
+    rt: &impl ReadableTable<&'static str, &'static str>,
+    id: &str,
+) -> Result<Option<Record>> {
+    Ok(rt
+        .get(id)?
+        .and_then(|v| serde_json::from_str::<Record>(v.value()).ok()))
+}
+
+fn read_qvec(
+    vt: &impl ReadableTable<&'static str, &'static [u8]>,
+    id: &str,
+) -> Result<Option<QuantizedVector>> {
+    Ok(vt
+        .get(id)?
+        .and_then(|b| QuantizedVector::from_bytes(b.value())))
+}
+
+fn read_u64_meta(mt: &impl ReadableTable<&'static str, &'static str>, key: &str) -> Result<u64> {
+    Ok(mt
+        .get(key)?
+        .and_then(|v| v.value().parse().ok())
+        .unwrap_or(0))
+}
 
 impl RecallStore {
-    /// Open or create the store under `data_dir`. Fails when another
-    /// process holds the redb lock (the owner of the canonical store).
+    /// Open or create the store under `data_dir`.
     pub fn open(data_dir: impl AsRef<Path>, config: RecallConfig) -> Result<Self> {
         Self::open_inner(data_dir.as_ref(), config, false)
     }
 
-    /// Like [`Self::open`], but when another process already owns
-    /// `recall.redb` (an `octos gateway` beside `octos serve`) fall back to
-    /// an in-memory store: searches work over what this process ingests,
-    /// nothing is persisted, and the graph is never dumped. Mirrors
-    /// `EpisodeStore::open_or_degraded`.
+    /// Like [`Self::open`], falling back to an in-memory store when locked elsewhere.
     pub fn open_or_degraded(data_dir: impl AsRef<Path>, config: RecallConfig) -> Result<Self> {
         Self::open_inner(data_dir.as_ref(), config, true)
     }
@@ -207,8 +246,7 @@ impl RecallStore {
             Err(redb::DatabaseError::DatabaseAlreadyOpen) if allow_degraded => {
                 tracing::warn!(
                     path = %dir.join("recall.redb").display(),
-                    "recall store already held by another process; using an in-memory \
-                     fallback (nothing ingested by this process is persisted)"
+                    "recall store already held by another process; using an in-memory fallback"
                 );
                 let db = Database::builder()
                     .create_with_backend(redb::backends::InMemoryBackend::new())
@@ -219,11 +257,9 @@ impl RecallStore {
         };
         {
             let txn = db.begin_write()?;
-            {
-                let _ = txn.open_table(RECORDS_TABLE)?;
-                let _ = txn.open_table(VECTORS_TABLE)?;
-                let _ = txn.open_table(META_TABLE)?;
-            }
+            let _ = txn.open_table(RECORDS_TABLE)?;
+            let _ = txn.open_table(VECTORS_TABLE)?;
+            let _ = txn.open_table(META_TABLE)?;
             txn.commit()?;
         }
         let mut store = Self {
@@ -233,11 +269,13 @@ impl RecallStore {
             config,
             embedder_override: RwLock::new(None),
             degraded,
-            index: RwLock::new(HybridIndex::new(0)),
-            meta: RwLock::new(HashMap::new()),
-            generation: RwLock::new(0),
+            state: RwLock::new(RecallState {
+                index: HybridIndex::new(0),
+                meta: HashMap::new(),
+                generation: 0,
+                graph_persisted: false,
+            }),
             index_mutations: AtomicU64::new(0),
-            graph_persisted: RwLock::new(false),
             persist_lock: std::sync::Mutex::new(()),
         };
         store.load()?;
@@ -255,13 +293,9 @@ impl RecallStore {
     /// The embedder this store's vectors come from (`provider/model`), empty
     /// when none is configured.
     pub fn embedder_id(&self) -> String {
-        self.effective_embedder_id()
-    }
-
-    fn effective_embedder_id(&self) -> String {
         self.embedder_override
             .read()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .unwrap_or_else(|| self.config.embedder_id.clone())
     }
@@ -279,7 +313,7 @@ impl RecallStore {
         *self
             .embedder_override
             .write()
-            .unwrap_or_else(|error| error.into_inner()) = Some(embedder_id.to_string());
+            .unwrap_or_else(|e| e.into_inner()) = Some(embedder_id.to_string());
         Ok(())
     }
 
@@ -287,142 +321,168 @@ impl RecallStore {
         self.dir.join(INDEX_DIR)
     }
 
-    // ------------------------------------------------------------ open
+    fn is_hot(&self, timestamp: DateTime<Utc>, visits: u32, now: DateTime<Utc>) -> bool {
+        visits > 0 || (now - timestamp).num_days() <= self.config.hot_days
+    }
+
+    /// Commit the generation (and geometry) with the same transaction that
+    /// changed vectors, so a crash before the next dump is detected on open
+    /// as a manifest/database mismatch rather than accepted silently.
+    fn write_meta(&self, txn: &redb::WriteTransaction, generation: u64) -> Result<()> {
+        let mut mt = txn.open_table(META_TABLE)?;
+        mt.insert("embedder", self.embedder_id().as_str())?;
+        mt.insert("dimension", self.config.dimension.to_string().as_str())?;
+        mt.insert("generation", generation.to_string().as_str())?;
+        Ok(())
+    }
+
+    fn read_vectors(
+        txn: &redb::ReadTransaction,
+        dim: usize,
+    ) -> Result<HashMap<String, QuantizedVector>> {
+        let vt = txn.open_table(VECTORS_TABLE)?;
+        let mut out = HashMap::new();
+        for entry in vt.iter()? {
+            let (k, v) = entry?;
+            if let Some(q) = QuantizedVector::from_bytes(v.value())
+                && q.dimension() == dim
+            {
+                out.insert(k.value().to_string(), q);
+            }
+        }
+        Ok(out)
+    }
+
+    fn build_index(
+        &self,
+        records: &[Record],
+        vectors: &HashMap<String, QuantizedVector>,
+        now: DateTime<Utc>,
+    ) -> (HybridIndex, Vec<bool>) {
+        let mut index = HybridIndex::new(self.config.dimension);
+        let mut is_resident = Vec::with_capacity(records.len());
+        let mut resident = 0usize;
+        let mut text_buf = String::with_capacity(256);
+        for r in records {
+            let vec = (self.is_hot(r.timestamp, r.visits, now)
+                && resident < self.config.max_resident_vectors)
+                .then(|| vectors.get(&r.id).map(QuantizedVector::to_f32))
+                .flatten();
+            resident += usize::from(vec.is_some());
+            r.write_index_text(&mut text_buf);
+            index.insert(&r.id, &text_buf, vec.as_deref());
+            is_resident.push(vec.is_some());
+        }
+        (index, is_resident)
+    }
 
     fn load(&mut self) -> Result<()> {
         let now = Utc::now();
-        let (records, vectors, stored_embedder, generation) = {
+        let embedder_cfg = self.embedder_id();
+        let (records, valid_vec_ids, total_vectors, stored_embedder, generation) = {
             let txn = self.db.begin_read()?;
             let records = Self::records_from_snapshot(&txn)?;
             let vt = txn.open_table(VECTORS_TABLE)?;
             let mt = txn.open_table(META_TABLE)?;
-            let mut vectors: HashMap<String, QuantizedVector> = HashMap::new();
-            for entry in vt.iter()? {
-                let (k, v) = entry?;
-                if let Some(q) = QuantizedVector::from_bytes(v.value()) {
-                    vectors.insert(k.value().to_string(), q);
-                }
-            }
-            let embedder = mt
+            let stored_embedder = mt
                 .get("embedder")?
                 .map(|v| v.value().to_string())
                 .unwrap_or_default();
-            let generation: u64 = mt
-                .get("generation")?
-                .and_then(|v| v.value().parse().ok())
-                .unwrap_or(0);
-            (records, vectors, embedder, generation)
+            let generation = read_u64_meta(&mt, "generation")?;
+            let embedder_ok = stored_embedder == embedder_cfg;
+            let (mut valid_ids, mut total) = (HashSet::with_capacity(records.len()), 0usize);
+            for entry in vt.iter()? {
+                let (k, v) = entry?;
+                if let Some(dim) = QuantizedVector::header_dim(v.value()) {
+                    total += 1;
+                    if embedder_ok && dim == self.config.dimension {
+                        valid_ids.insert(k.value().to_string());
+                    }
+                }
+            }
+            (records, valid_ids, total, stored_embedder, generation)
         };
 
-        // Stored vectors from another embedder or width are unusable HERE,
-        // but they are never deleted: a CLI opened with a different geometry
-        // must not destroy vectors the runtime can still use. They are
-        // simply ignored (records show as needing vectors) and overwritten
-        // by the next embedding.
-        let embedder_ok = stored_embedder == self.effective_embedder_id();
-        let total_vectors = vectors.len();
-        let vectors: HashMap<String, QuantizedVector> = vectors
-            .into_iter()
-            .filter(|(_, q)| embedder_ok && q.dimension() == self.config.dimension)
-            .collect();
-        let vectors_valid = vectors.len() == total_vectors;
+        let vectors_valid = valid_vec_ids.len() == total_vectors;
         if !vectors_valid {
             tracing::warn!(
                 stored = %stored_embedder,
-                configured = %self.effective_embedder_id(),
-                usable = vectors.len(),
+                configured = %embedder_cfg,
+                usable = valid_vec_ids.len(),
                 total = total_vectors,
-                "recall vectors from another embedder/width are ignored until re-embedded \
-                 (`octos memory reindex`)"
+                "recall vectors from another embedder/width are ignored until re-embedded (`octos memory reindex`)"
             );
-        }
-        // Only a process that will WRITE vectors with a new embedder adopts
-        // the store: it purges the foreign vectors (they are about to be
-        // re-embedded) and records its geometry. A handle without an
-        // embedder — `octos memory promote`, a keyless CLI — leaves both the
-        // vectors and the recorded geometry untouched.
-        if !vectors_valid && !self.effective_embedder_id().is_empty() && !self.degraded {
-            let txn = self.db.begin_write()?;
-            {
-                let mut vt = txn.open_table(VECTORS_TABLE)?;
-                let mut mt = txn.open_table(META_TABLE)?;
-                let foreign: Vec<String> = {
-                    let mut ids = Vec::new();
-                    for entry in vt.iter()? {
-                        let (k, _) = entry?;
-                        if !vectors.contains_key(k.value()) {
-                            ids.push(k.value().to_string());
-                        }
+            if !embedder_cfg.is_empty() && !self.degraded {
+                let txn = self.db.begin_write()?;
+                {
+                    let mut vt = txn.open_table(VECTORS_TABLE)?;
+                    let mut mt = txn.open_table(META_TABLE)?;
+                    let foreign: Vec<String> = vt
+                        .iter()?
+                        .filter_map(|e| {
+                            let (k, _) = e.ok()?;
+                            (!valid_vec_ids.contains(k.value())).then(|| k.value().to_string())
+                        })
+                        .collect();
+                    for id in &foreign {
+                        vt.remove(id.as_str())?;
                     }
-                    ids
-                };
-                for id in &foreign {
-                    vt.remove(id.as_str())?;
+                    mt.insert("embedder", embedder_cfg.as_str())?;
+                    mt.insert("dimension", self.config.dimension.to_string().as_str())?;
+                    tracing::info!(
+                        purged = foreign.len(),
+                        "recall: adopted the store for a new embedder"
+                    );
                 }
-                mt.insert("embedder", self.effective_embedder_id().as_str())?;
-                mt.insert("dimension", self.config.dimension.to_string().as_str())?;
-                tracing::info!(
-                    purged = foreign.len(),
-                    "recall: adopted the store for a new embedder"
-                );
+                txn.commit()?;
             }
-            txn.commit()?;
         }
 
-        let by_id: HashMap<String, &Record> = records.iter().map(|r| (r.id.clone(), r)).collect();
         let mut meta: HashMap<String, Meta> = HashMap::with_capacity(records.len());
         for r in &records {
             meta.insert(
                 r.id.clone(),
-                Meta {
-                    kind: r.kind,
-                    source: r.source.clone(),
-                    timestamp: r.timestamp,
-                    stored_vector: vectors.contains_key(&r.id),
-                    resident: false,
-                    visits: r.visits,
-                    last_visit: r.last_visit,
-                    promoted: r.promoted,
-                },
+                Meta::from_record(r, valid_vec_ids.contains(&r.id), false),
             );
         }
-
-        // Try the persisted graph first.
-        let manifest_path = self.index_dir().join(MANIFEST_FILE);
-        let manifest: Option<Manifest> = std::fs::read(&manifest_path)
+        let manifest: Option<Manifest> = std::fs::read(self.index_dir().join(MANIFEST_FILE))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok());
         let mut index = HybridIndex::new(self.config.dimension);
         let mut reloaded = false;
+        let mut by_id: HashMap<&str, &Record> = HashMap::with_capacity(records.len());
+        for r in &records {
+            by_id.insert(r.id.as_str(), r);
+        }
         if let Some(m) = manifest.filter(|m| {
             vectors_valid
-                && m.embedder_id == self.effective_embedder_id()
+                && m.embedder_id == embedder_cfg
                 && m.dimension == self.config.dimension
                 && m.generation == generation
                 && m.layout
                     .iter()
-                    .all(|(id, _)| id.is_empty() || by_id.contains_key(id))
+                    .all(|(id, _)| id.is_empty() || by_id.contains_key(id.as_str()))
         }) {
             match HybridIndex::load_hnsw(&self.index_dir(), GRAPH_BASENAME) {
                 Ok(hnsw) => {
-                    index
-                        .attach_hnsw(hnsw, &m.layout, |id| by_id.get(id).map(|r| r.index_text()))?;
+                    index.attach_hnsw_with(hnsw, &m.layout, |id, buf| {
+                        buf.clear();
+                        if let Some(r) = by_id.get(id) {
+                            r.write_index_text(buf);
+                        }
+                    })?;
+                    let mut laid_out = HashSet::with_capacity(m.layout.len());
                     for (id, has_vector) in &m.layout {
+                        laid_out.insert(id.as_str());
                         if let Some(mm) = meta.get_mut(id) {
                             mm.resident = *has_vector;
                         }
                     }
-                    // Records written after the dump (same generation ⇒ no
-                    // vectors involved) are indexed BM25-only. The layout set
-                    // is built once: a linear walk per record is
-                    // O(records × layout) — ~1.5×10⁸ comparisons at the
-                    // ADR's 15k × 10k scale — and threatens the <1 s
-                    // cold-start budget (#2390).
-                    let mut laid_out: HashSet<&str> = HashSet::with_capacity(m.layout.len());
-                    laid_out.extend(m.layout.iter().map(|(id, _)| id.as_str()));
+                    let mut text_buf = String::with_capacity(256);
                     for r in &records {
                         if !laid_out.contains(r.id.as_str()) {
-                            index.insert(&r.id, &r.index_text(), None);
+                            r.write_index_text(&mut text_buf);
+                            index.insert(&r.id, &text_buf, None);
                         }
                     }
                     reloaded = true;
@@ -431,47 +491,39 @@ impl RecallStore {
             }
         }
         if !reloaded {
-            index = HybridIndex::new(self.config.dimension);
-            let mut resident = 0usize;
-            for r in &records {
-                let hot = self.is_hot(r.timestamp, r.visits, now);
-                let vec = if hot && resident < self.config.max_resident_vectors {
-                    vectors.get(&r.id).map(QuantizedVector::to_f32)
-                } else {
-                    None
-                };
-                if vec.is_some() {
-                    resident += 1;
-                }
-                index.insert(&r.id, &r.index_text(), vec.as_deref());
+            let vectors = if stored_embedder == embedder_cfg {
+                Self::read_vectors(&self.db.begin_read()?, self.config.dimension)?
+            } else {
+                HashMap::new()
+            };
+            let (built, residents) = self.build_index(&records, &vectors, now);
+            index = built;
+            for (r, is_res) in records.iter().zip(residents) {
                 if let Some(mm) = meta.get_mut(&r.id) {
-                    mm.resident = vec.is_some();
+                    mm.resident = is_res;
                 }
             }
         }
 
-        *self.index.write().unwrap() = index;
-        *self.meta.write().unwrap() = meta;
-        *self.generation.write().unwrap() = generation;
-        *self.graph_persisted.write().unwrap() = reloaded;
+        *self.state.write().unwrap() = RecallState {
+            index,
+            meta,
+            generation,
+            graph_persisted: reloaded,
+        };
         if !reloaded {
             self.persist_index()?;
         }
         tracing::debug!(
             records = records.len(),
-            vectors = vectors.len(),
+            vectors = valid_vec_ids.len(),
             reloaded,
             "opened recall store"
         );
         Ok(())
     }
 
-    fn is_hot(&self, timestamp: DateTime<Utc>, visits: u32, now: DateTime<Utc>) -> bool {
-        visits > 0 || (now - timestamp).num_days() <= self.config.hot_days
-    }
-
-    /// Dump the graph and write the manifest. Called after ingest batches
-    /// and by `close`; cheap to call when nothing changed.
+    /// Dump the graph and write the manifest.
     pub fn persist_index(&self) -> Result<()> {
         if self.degraded {
             return Ok(());
@@ -479,25 +531,21 @@ impl RecallStore {
         let _serial = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.index_dir();
         std::fs::create_dir_all(&dir)?;
-        // Graph, layout and generation are read under one index lock:
-        // mutations bump the generation while holding the write lock, so
-        // this triple is always coherent.
         let (dumped, layout, generation) = {
-            let index = self.index.read().unwrap();
-            let generation = *self.generation.read().unwrap();
+            let st = self.state.read().unwrap();
             (
-                index.dump_hnsw(&dir, GRAPH_BASENAME)?,
-                index.layout(),
-                generation,
+                st.index.dump_hnsw(&dir, GRAPH_BASENAME)?,
+                st.index.layout(),
+                st.generation,
             )
         };
         if !dumped {
             let _ = std::fs::remove_file(dir.join(MANIFEST_FILE));
-            *self.graph_persisted.write().unwrap() = false;
+            self.state.write().unwrap().graph_persisted = false;
             return Ok(());
         }
         let manifest = Manifest {
-            embedder_id: self.effective_embedder_id().clone(),
+            embedder_id: self.embedder_id(),
             dimension: self.config.dimension,
             generation,
             layout,
@@ -505,67 +553,26 @@ impl RecallStore {
         let tmp = dir.join(format!("{MANIFEST_FILE}.{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_vec(&manifest)?)?;
         std::fs::rename(&tmp, dir.join(MANIFEST_FILE))?;
-        // The generation and embedder also live in redb so a manifest from
-        // a stale copy of the directory cannot pass. A mutation that committed
-        // a NEWER generation between the dump and this write must win: then
-        // the manifest describes a stale graph and the mismatch forces a
-        // rebuild on the next open, which is the correct outcome.
         let txn = self.db.begin_write()?;
-        let mut stale = false;
-        {
-            let mut mt = txn.open_table(META_TABLE)?;
-            let stored: u64 = mt
-                .get("generation")?
-                .and_then(|v| v.value().parse().ok())
-                .unwrap_or(0);
-            if stored > generation {
-                stale = true;
-            } else {
-                mt.insert("embedder", self.effective_embedder_id().as_str())?;
-                mt.insert("dimension", self.config.dimension.to_string().as_str())?;
-                mt.insert("generation", generation.to_string().as_str())?;
-            }
+        let stale = read_u64_meta(&txn.open_table(META_TABLE)?, "generation")? > generation;
+        if !stale {
+            self.write_meta(&txn, generation)?;
         }
         txn.commit()?;
-        *self.graph_persisted.write().unwrap() = !stale;
-        Ok(())
-    }
-
-    /// Advance the generation (call while holding the index write lock so
-    /// [`Self::persist_index`] never pairs a graph with the wrong number).
-    fn next_generation(&self) -> u64 {
-        let mut g = self.generation.write().unwrap();
-        *g += 1;
-        *self.graph_persisted.write().unwrap() = false;
-        *g
-    }
-
-    /// Commit the generation (and geometry) with the same transaction that
-    /// changed vectors, so a crash before the next dump is detected on open
-    /// as a manifest/database mismatch rather than accepted silently.
-    fn write_meta(&self, txn: &redb::WriteTransaction, generation: u64) -> Result<()> {
-        let mut mt = txn.open_table(META_TABLE)?;
-        mt.insert("embedder", self.effective_embedder_id().as_str())?;
-        mt.insert("dimension", self.config.dimension.to_string().as_str())?;
-        mt.insert("generation", generation.to_string().as_str())?;
+        self.state.write().unwrap().graph_persisted = !stale;
         Ok(())
     }
 
     /// Rebuild when tombstoned vectors outgrow a quarter of the live graph.
     fn compact_if_needed(&self) -> Result<()> {
-        let (tomb_vec, live_vec, tomb_docs, live_docs) = {
-            let index = self.index.read().unwrap();
-            (
-                index.tombstoned_vectors(),
-                index.live_vector_points(),
-                index.tombstoned_docs(),
-                index.live_docs(),
-            )
+        let should = {
+            let idx = &self.state.read().unwrap().index;
+            (idx.tombstoned_vectors() >= COMPACT_MIN_TOMBSTONES
+                && idx.tombstoned_vectors() * 4 > idx.live_vector_points().max(1))
+                || (idx.tombstoned_docs() >= COMPACT_MIN_TOMBSTONES
+                    && idx.tombstoned_docs() * 4 > idx.live_docs().max(1))
         };
-        let vectors_bloated = tomb_vec >= COMPACT_MIN_TOMBSTONES && tomb_vec * 4 > live_vec.max(1);
-        let postings_bloated =
-            tomb_docs >= COMPACT_MIN_TOMBSTONES && tomb_docs * 4 > live_docs.max(1);
-        if vectors_bloated || postings_bloated {
+        if should {
             self.rebuild()?;
         }
         Ok(())
@@ -577,27 +584,20 @@ impl RecallStore {
     pub fn needs_vectors(&self, records: &[Record]) -> Result<Vec<bool>> {
         let txn = self.db.begin_read()?;
         let rt = txn.open_table(RECORDS_TABLE)?;
-        let meta = self.meta.read().unwrap();
+        let st = self.state.read().unwrap();
         let mut out = Vec::with_capacity(records.len());
         for r in records {
-            let old = rt
-                .get(r.id.as_str())?
-                .and_then(|v| serde_json::from_str::<Record>(v.value()).ok());
-            let has_vector = meta.get(&r.id).is_some_and(|m| m.stored_vector);
-            let changed = match &old {
-                None => true,
-                Some(old) => {
-                    r.fingerprint.is_empty()
-                        || old.fingerprint != r.fingerprint
-                        || old.index_text() != r.index_text()
-                }
-            };
+            let old = read_record(&rt, &r.id)?;
+            let has_vector = st.meta.get(&r.id).is_some_and(|m| m.stored_vector);
+            let changed = old.is_none_or(|o| {
+                r.fingerprint.is_empty()
+                    || o.fingerprint != r.fingerprint
+                    || o.index_text() != r.index_text()
+            });
             out.push(changed || !has_vector);
         }
         Ok(out)
     }
-
-    // ------------------------------------------------------------ write
 
     /// Insert or update records. `vectors[i]` (any width ≥ `dimension`) is
     /// truncated and quantised; records whose `fingerprint` is unchanged
@@ -614,10 +614,8 @@ impl RecallStore {
             let rt = txn.open_table(RECORDS_TABLE)?;
             let mut m = HashMap::new();
             for r in &records {
-                if let Some(v) = rt.get(r.id.as_str())? {
-                    if let Ok(old) = serde_json::from_str::<Record>(v.value()) {
-                        m.insert(r.id.clone(), old);
-                    }
+                if let Some(old) = read_record(&rt, &r.id)? {
+                    m.insert(r.id.clone(), old);
                 }
             }
             m
@@ -626,34 +624,33 @@ impl RecallStore {
         {
             let mut rt = txn.open_table(RECORDS_TABLE)?;
             let mut vt = txn.open_table(VECTORS_TABLE)?;
-            let mut index = self.index.write().unwrap();
-            let mut meta = self.meta.write().unwrap();
+            let mut st_guard = self.state.write().unwrap();
+            let st = &mut *st_guard;
+            let mut text_buf = String::with_capacity(256);
             for (i, r) in records.iter_mut().enumerate() {
                 r.clamp();
                 if r.id.trim().is_empty() {
                     continue;
                 }
-                let vector = vectors.get(i).and_then(|v| v.as_ref());
+                let vector = vectors.get(i).and_then(Option::as_ref);
                 let old = existing.get(&r.id);
-                // Preserve usage counters across re-ingest.
                 if let Some(old) = old {
                     r.visits = r.visits.max(old.visits);
                     r.last_visit = r.last_visit.or(old.last_visit);
                     r.promoted = r.promoted || old.promoted;
                 }
-                let unchanged = old.is_some_and(|old| {
-                    !r.fingerprint.is_empty()
-                        && old.fingerprint == r.fingerprint
-                        && old.index_text() == r.index_text()
+                r.write_index_text(&mut text_buf);
+                let text_changed = old.is_some_and(|o| o.index_text() != text_buf);
+                let unchanged = old.is_some_and(|o| {
+                    !r.fingerprint.is_empty() && o.fingerprint == r.fingerprint && !text_changed
                 });
-                let mut had_vector = meta.get(&r.id).is_some_and(|m| m.stored_vector);
+                let mut had_vector = st.meta.get(&r.id).is_some_and(|m| m.stored_vector);
                 if unchanged && (vector.is_none() || had_vector) {
                     report.unchanged += 1;
                     continue;
                 }
                 r.updated_at = now;
                 rt.insert(r.id.as_str(), serde_json::to_string(&*r)?.as_str())?;
-                let text_changed = old.is_some_and(|old| old.index_text() != r.index_text());
                 let stored_q = match vector {
                     Some(v) if v.len() >= self.config.dimension => {
                         let q = QuantizedVector::from_f32(&mrl_truncate(v, self.config.dimension));
@@ -667,43 +664,24 @@ impl RecallStore {
                     }
                     None => None,
                 };
-                // A stale vector must not rank new text: when the indexed
-                // text changed and no replacement arrived, drop the old
-                // vector so the record is BM25-only until re-embedded.
                 if stored_q.is_none() && text_changed && had_vector {
                     vt.remove(r.id.as_str())?;
                     had_vector = false;
                 }
-                // Re-index: tombstone the old entry (if any), insert fresh.
-                let was_resident = meta.get(&r.id).is_some_and(|m| m.resident);
-                index.remove(&r.id);
-                let resident_capacity =
-                    index.live_vector_points() < self.config.max_resident_vectors;
-                let hot = self.is_hot(r.timestamp, r.visits, now);
-                let resident_vec: Option<Vec<f32>> = match (&stored_q, had_vector) {
-                    (Some(q), _) if hot && resident_capacity => Some(q.to_f32()),
-                    (None, true) if hot && resident_capacity => vt
-                        .get(r.id.as_str())?
-                        .and_then(|b| QuantizedVector::from_bytes(b.value()))
-                        .map(|q| q.to_f32()),
+                let was_resident = st.meta.get(&r.id).is_some_and(|m| m.resident);
+                st.index.remove(&r.id);
+                let can_reside = self.is_hot(r.timestamp, r.visits, now)
+                    && st.index.live_vector_points() < self.config.max_resident_vectors;
+                let resident_vec = match (&stored_q, had_vector) {
+                    (Some(q), _) if can_reside => Some(q.to_f32()),
+                    (None, true) if can_reside => read_qvec(&vt, &r.id)?.map(|q| q.to_f32()),
                     _ => None,
                 };
-                index.insert(&r.id, &r.index_text(), resident_vec.as_deref());
-                if stored_q.is_some() || was_resident || resident_vec.is_some() {
-                    vector_changes = true;
-                }
-                meta.insert(
+                st.index.insert(&r.id, &text_buf, resident_vec.as_deref());
+                vector_changes |= stored_q.is_some() || was_resident || resident_vec.is_some();
+                st.meta.insert(
                     r.id.clone(),
-                    Meta {
-                        kind: r.kind,
-                        source: r.source.clone(),
-                        timestamp: r.timestamp,
-                        stored_vector: stored_q.is_some() || had_vector,
-                        resident: resident_vec.is_some(),
-                        visits: r.visits,
-                        last_visit: r.last_visit,
-                        promoted: r.promoted,
-                    },
+                    Meta::from_record(r, stored_q.is_some() || had_vector, resident_vec.is_some()),
                 );
                 if old.is_some() {
                     report.updated += 1;
@@ -712,8 +690,8 @@ impl RecallStore {
                 }
             }
             if vector_changes {
-                let generation = self.next_generation();
-                self.write_meta(&txn, generation)?;
+                let g = st.bump_generation();
+                self.write_meta(&txn, g)?;
             }
             if report.inserted + report.updated > 0 {
                 self.index_mutations.fetch_add(1, Ordering::Relaxed);
@@ -756,32 +734,17 @@ impl RecallStore {
             txn.commit()?;
             return Ok(0);
         }
-        // Publish index changes only after redb commits. Holding the index
-        // lock pairs the persisted generation with the exact graph contents.
-        let mut index = self
-            .index
+        let mut st = self
+            .state
             .write()
-            .map_err(|_| eyre::eyre!("Recall index lock poisoned"))?;
-        let mut meta = self
-            .meta
-            .write()
-            .map_err(|_| eyre::eyre!("Recall metadata lock poisoned"))?;
-        let mut generation = self
-            .generation
-            .write()
-            .map_err(|_| eyre::eyre!("Recall generation lock poisoned"))?;
-        let mut persisted = self
-            .graph_persisted
-            .write()
-            .map_err(|_| eyre::eyre!("Recall graph state lock poisoned"))?;
-        self.write_meta(&txn, *generation + 1)?;
+            .map_err(|_| eyre::eyre!("Recall state lock poisoned"))?;
+        self.write_meta(&txn, st.generation + 1)?;
         txn.commit()?;
         for id in &removed {
-            index.remove(id);
-            meta.remove(*id);
+            st.index.remove(id);
+            st.meta.remove(*id);
         }
-        *generation += 1;
-        *persisted = false;
+        st.bump_generation();
         Ok(removed.len())
     }
 
@@ -791,43 +754,32 @@ impl RecallStore {
         let txn = self.db.begin_write()?;
         {
             let mut rt = txn.open_table(RECORDS_TABLE)?;
-            // Read-modify-write inside ONE write transaction: redb serialises
-            // writers, so a concurrent ingest can neither be overwritten by
-            // this bump nor lose it.
-            let Some(mut record) = rt
-                .get(id)?
-                .and_then(|v| serde_json::from_str::<Record>(v.value()).ok())
-            else {
+            let Some(mut record) = read_record(&rt, id)? else {
                 return Ok(false);
             };
             record.visits = record.visits.saturating_add(1);
             record.last_visit = Some(Utc::now());
             rt.insert(id, serde_json::to_string(&record)?.as_str())?;
             let vt = txn.open_table(VECTORS_TABLE)?;
-            // Lock order everywhere: index, then meta.
-            let mut index = self.index.write().unwrap();
-            let mut meta = self.meta.write().unwrap();
+            let mut st_guard = self.state.write().unwrap();
+            let st = &mut *st_guard;
             let mut revived = false;
-            if let Some(m) = meta.get_mut(id) {
+            if let Some(m) = st.meta.get_mut(id) {
                 m.visits = record.visits;
                 m.last_visit = record.last_visit;
-                if m.stored_vector && !m.resident {
-                    if let Some(q) = vt
-                        .get(id)?
-                        .and_then(|b| QuantizedVector::from_bytes(b.value()))
-                    {
-                        if index.live_vector_points() < self.config.max_resident_vectors
-                            && index.add_embedding(id, &q.to_f32())
-                        {
-                            m.resident = true;
-                            revived = true;
-                        }
-                    }
+                if m.stored_vector
+                    && !m.resident
+                    && st.index.live_vector_points() < self.config.max_resident_vectors
+                    && let Some(q) = read_qvec(&vt, id)?
+                    && st.index.add_embedding(id, &q.to_f32())
+                {
+                    m.resident = true;
+                    revived = true;
                 }
             }
             if revived {
-                let generation = self.next_generation();
-                self.write_meta(&txn, generation)?;
+                let g = st.bump_generation();
+                self.write_meta(&txn, g)?;
             }
         }
         txn.commit()?;
@@ -841,113 +793,80 @@ impl RecallStore {
     pub fn age(&self, now: DateTime<Utc>) -> Result<AgeReport> {
         let mut report = AgeReport::default();
         let half_life = self.config.half_life_days;
-        // Snapshot heats.
-        let snapshot: Vec<(String, String, f32, bool)> = {
-            let meta = self.meta.read().unwrap();
-            let records =
-                self.records_by_ids(meta.keys().cloned().collect::<Vec<_>>().as_slice())?;
-            records
-                .into_iter()
-                .map(|r| {
-                    let resident = meta.get(&r.id).is_some_and(|m| m.resident);
-                    (
-                        r.id.clone(),
-                        r.source.clone(),
-                        r.heat(now, half_life),
-                        resident,
-                    )
-                })
-                .collect()
-        };
-        // Per-source record cap.
-        let mut by_source: HashMap<String, Vec<(String, f32, bool)>> = HashMap::new();
-        for (id, source, heat, resident) in snapshot {
+        let mut by_source: HashMap<String, Vec<(String, f32)>> = HashMap::new();
+        for (id, m) in &self.state.read().unwrap().meta {
             by_source
-                .entry(source)
+                .entry(m.source.clone())
                 .or_default()
-                .push((id, heat, resident));
+                .push((id.clone(), m.heat(now, half_life)));
         }
         let mut to_delete = Vec::new();
         for list in by_source.values_mut() {
             list.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
             if list.len() > self.config.max_records_per_source {
                 let excess = list.len() - self.config.max_records_per_source;
-                to_delete.extend(list.drain(..excess).map(|(id, _, _)| id));
+                to_delete.extend(list.drain(..excess).map(|(id, _)| id));
             }
         }
         report.records_deleted = self.delete(&to_delete)?;
-        // Residency by heat: the hottest `max_resident_vectors` records that
-        // have a stored vector belong in the graph; colder residents leave it
-        // and hotter non-residents (new ingests that found the graph full,
-        // aged-out records that were visited) enter it.
-        let (desired, resident_now): (Vec<String>, Vec<String>) = {
-            let meta = self.meta.read().unwrap();
-            let mut with_vectors: Vec<(String, f32)> = by_source
-                .values()
+        let (evict, admit) = {
+            let st = self.state.read().unwrap();
+            let mut with_vec: Vec<(String, f32)> = by_source
+                .into_values()
                 .flatten()
-                .filter(|(id, _, _)| meta.get(id).is_some_and(|m| m.stored_vector))
-                .map(|(id, heat, _)| (id.clone(), *heat))
+                .filter(|(id, _)| st.meta.get(id).is_some_and(|m| m.stored_vector))
                 .collect();
-            with_vectors.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            with_vectors.truncate(self.config.max_resident_vectors);
-            let desired: Vec<String> = with_vectors.into_iter().map(|(id, _)| id).collect();
-            let resident_now: Vec<String> = meta
+            with_vec.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            with_vec.truncate(self.config.max_resident_vectors);
+            let desired: HashSet<String> = with_vec.into_iter().map(|(id, _)| id).collect();
+            let resident: HashSet<String> = st
+                .meta
                 .iter()
                 .filter(|(_, m)| m.resident)
                 .map(|(id, _)| id.clone())
                 .collect();
-            (desired, resident_now)
+            (
+                resident.difference(&desired).cloned().collect::<Vec<_>>(),
+                desired.difference(&resident).cloned().collect::<Vec<_>>(),
+            )
         };
-        let desired_set: std::collections::HashSet<&String> = desired.iter().collect();
-        let evict: Vec<String> = resident_now
-            .iter()
-            .filter(|id| !desired_set.contains(id))
-            .cloned()
-            .collect();
-        let resident_set: std::collections::HashSet<&String> = resident_now.iter().collect();
-        let admit: Vec<String> = desired
-            .iter()
-            .filter(|id| !resident_set.contains(id))
-            .cloned()
-            .collect();
-        let mut vectors_admitted = 0usize;
+        let mut admitted = 0usize;
         if !evict.is_empty() || !admit.is_empty() {
             let evict_records = self.records_by_ids(&evict)?;
             let txn = self.db.begin_write()?;
             {
                 let vt = txn.open_table(VECTORS_TABLE)?;
-                let mut index = self.index.write().unwrap();
-                let mut meta = self.meta.write().unwrap();
+                let mut st_guard = self.state.write().unwrap();
+                let st = &mut *st_guard;
+                let mut text_buf = String::with_capacity(256);
                 for r in evict_records {
-                    index.remove(&r.id);
-                    index.insert(&r.id, &r.index_text(), None);
-                    if let Some(m) = meta.get_mut(&r.id) {
+                    r.write_index_text(&mut text_buf);
+                    st.index.remove(&r.id);
+                    st.index.insert(&r.id, &text_buf, None);
+                    if let Some(m) = st.meta.get_mut(&r.id) {
                         m.resident = false;
                     }
                     report.vectors_evicted += 1;
                 }
                 for id in &admit {
-                    if index.live_vector_points() >= self.config.max_resident_vectors {
+                    if st.index.live_vector_points() >= self.config.max_resident_vectors {
                         break;
                     }
-                    if let Some(q) = vt
-                        .get(id.as_str())?
-                        .and_then(|b| QuantizedVector::from_bytes(b.value()))
+                    if let Some(q) = read_qvec(&vt, id)?
+                        && st.index.add_embedding(id, &q.to_f32())
                     {
-                        if index.add_embedding(id, &q.to_f32()) {
-                            if let Some(m) = meta.get_mut(id) {
-                                m.resident = true;
-                            }
-                            vectors_admitted += 1;
+                        if let Some(m) = st.meta.get_mut(id) {
+                            m.resident = true;
                         }
+                        admitted += 1;
                     }
                 }
-                let generation = self.next_generation();
-                self.write_meta(&txn, generation)?;
+                let g = st.bump_generation();
+                self.write_meta(&txn, g)?;
             }
             txn.commit()?;
         }
-        if report.vectors_evicted > 0 || vectors_admitted > 0 {
+        if report.vectors_evicted > 0 || admitted > 0 {
             self.compact_if_needed()?;
         }
         Ok(report)
@@ -956,7 +875,7 @@ impl RecallStore {
     /// Rebuild the graph from stored vectors (after aging, an embedder
     /// change or a crash) and persist it.
     pub fn rebuild(&self) -> Result<()> {
-        for _attempt in 0..4 {
+        for _ in 0..4 {
             if self.try_rebuild()? {
                 return Ok(());
             }
@@ -968,84 +887,42 @@ impl RecallStore {
     /// One rebuild attempt: install only if neither vector generation nor
     /// the BM25 upsert epoch changed since the database snapshot.
     fn try_rebuild(&self) -> Result<bool> {
-        self.try_rebuild_after_snapshot(|| {})
-    }
-
-    fn try_rebuild_after_snapshot(&self, after_snapshot: impl FnOnce()) -> Result<bool> {
         let now = Utc::now();
-        // Writers update the live index before committing redb. Briefly take
-        // the writer slot so counters cannot describe an uncommitted change
-        // while our read transaction still sees the old rows. Release it as
-        // soon as the MVCC snapshot exists, before parsing/building anything.
         let (started_at, mutations, txn) = {
             let _writer = self.db.begin_write()?;
             (
-                *self.generation.read().unwrap(),
+                self.state.read().unwrap().generation,
                 self.index_mutations.load(Ordering::Relaxed),
                 self.db.begin_read()?,
             )
         };
         let records = Self::records_from_snapshot(&txn)?;
-        let vectors: HashMap<String, QuantizedVector> = {
-            let vt = txn.open_table(VECTORS_TABLE)?;
-            let mut m = HashMap::new();
-            for entry in vt.iter()? {
-                let (k, v) = entry?;
-                if let Some(q) = QuantizedVector::from_bytes(v.value()) {
-                    m.insert(k.value().to_string(), q);
-                }
-            }
-            m
-        };
+        let vectors = Self::read_vectors(&txn, self.config.dimension)?;
         drop(txn);
-        after_snapshot();
-        let mut index = HybridIndex::new(self.config.dimension);
-        let mut residency = Vec::with_capacity(records.len());
-        let mut resident = 0usize;
-        for r in &records {
-            let hot = self.is_hot(r.timestamp, r.visits, now);
-            let vec = if hot && resident < self.config.max_resident_vectors {
-                vectors.get(&r.id).map(QuantizedVector::to_f32)
-            } else {
-                None
-            };
-            if vec.is_some() {
-                resident += 1;
-            }
-            index.insert(&r.id, &r.index_text(), vec.as_deref());
-            residency.push((&r.id, vec.is_some(), vectors.contains_key(&r.id)));
-        }
+        let (index, residents) = self.build_index(&records, &vectors, now);
         {
-            let mut slot = self.index.write().unwrap();
-            if *self.generation.read().unwrap() != started_at
+            let mut st_guard = self.state.write().unwrap();
+            let st = &mut *st_guard;
+            if st.generation != started_at
                 || self.index_mutations.load(Ordering::Relaxed) != mutations
             {
                 return Ok(false);
             }
-            // Residency belongs to the same accepted snapshot as the index;
-            // a rejected rebuild must not overwrite concurrent ingest metadata.
-            let mut meta = self.meta.write().unwrap();
-            for (id, resident, stored_vector) in residency {
-                if let Some(m) = meta.get_mut(id) {
-                    m.resident = resident;
-                    m.stored_vector = stored_vector;
+            for (r, is_res) in records.iter().zip(residents) {
+                if let Some(m) = st.meta.get_mut(&r.id) {
+                    m.resident = is_res;
+                    m.stored_vector = vectors.contains_key(&r.id);
                 }
             }
-            *slot = index;
-            let _ = self.next_generation();
+            st.index = index;
+            st.bump_generation();
         }
         self.persist_index()?;
         Ok(true)
     }
 
-    // ------------------------------------------------------------ read
-
     pub fn get(&self, id: &str) -> Result<Option<Record>> {
-        let txn = self.db.begin_read()?;
-        let rt = txn.open_table(RECORDS_TABLE)?;
-        Ok(rt
-            .get(id)?
-            .and_then(|v| serde_json::from_str::<Record>(v.value()).ok()))
+        read_record(&self.db.begin_read()?.open_table(RECORDS_TABLE)?, id)
     }
 
     fn records_by_ids(&self, ids: &[String]) -> Result<Vec<Record>> {
@@ -1053,18 +930,15 @@ impl RecallStore {
         let rt = txn.open_table(RECORDS_TABLE)?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(v) = rt.get(id.as_str())? {
-                if let Ok(r) = serde_json::from_str::<Record>(v.value()) {
-                    out.push(r);
-                }
+            if let Some(r) = read_record(&rt, id)? {
+                out.push(r);
             }
         }
         Ok(out)
     }
 
     pub fn all_records(&self) -> Result<Vec<Record>> {
-        let txn = self.db.begin_read()?;
-        Self::records_from_snapshot(&txn)
+        Self::records_from_snapshot(&self.db.begin_read()?)
     }
 
     fn records_from_snapshot(txn: &redb::ReadTransaction) -> Result<Vec<Record>> {
@@ -1083,10 +957,14 @@ impl RecallStore {
     /// (input to `octos memory reindex` and the ingest backfill).
     pub fn records_needing_vectors(&self, limit: usize) -> Result<Vec<(String, String)>> {
         let ids: Vec<String> = {
-            let meta = self.meta.read().unwrap();
-            let mut ids: Vec<(&String, &Meta)> =
-                meta.iter().filter(|(_, m)| !m.stored_vector).collect();
-            ids.sort_by_key(|(_, m)| std::cmp::Reverse(m.timestamp));
+            let st = self.state.read().unwrap();
+            let mut ids: Vec<(&String, DateTime<Utc>)> = st
+                .meta
+                .iter()
+                .filter(|(_, m)| !m.stored_vector)
+                .map(|(id, m)| (id, m.timestamp))
+                .collect();
+            ids.sort_by_key(|&(_, ts)| std::cmp::Reverse(ts));
             ids.into_iter()
                 .take(limit)
                 .map(|(id, _)| id.clone())
@@ -1095,7 +973,10 @@ impl RecallStore {
         Ok(self
             .records_by_ids(&ids)?
             .into_iter()
-            .map(|r| (r.id.clone(), r.index_text()))
+            .map(|r| {
+                let text = r.index_text();
+                (r.id, text)
+            })
             .collect())
     }
 
@@ -1117,23 +998,20 @@ impl RecallStore {
         {
             let mut vt = txn.open_table(VECTORS_TABLE)?;
             vt.insert(id, q.to_bytes().as_slice())?;
-            // Lock order everywhere: index, then meta.
-            let mut index = self.index.write().unwrap();
-            let mut meta = self.meta.write().unwrap();
-            let hot = self.is_hot(record.timestamp, record.visits, now);
-            // A record whose old vector was tombstoned needs a fresh entry.
-            if !index.has_vector(id) && index.layout().iter().all(|(i, _)| i != id) {
-                index.insert(id, &record.index_text(), None);
+            let mut st_guard = self.state.write().unwrap();
+            let st = &mut *st_guard;
+            if !st.index.contains(id) {
+                st.index.insert(id, &record.index_text(), None);
             }
-            let resident = hot
-                && index.live_vector_points() < self.config.max_resident_vectors
-                && index.add_embedding(id, &q.to_f32());
-            if let Some(m) = meta.get_mut(id) {
+            let resident = self.is_hot(record.timestamp, record.visits, now)
+                && st.index.live_vector_points() < self.config.max_resident_vectors
+                && st.index.add_embedding(id, &q.to_f32());
+            if let Some(m) = st.meta.get_mut(id) {
                 m.stored_vector = true;
                 m.resident = resident;
             }
-            let generation = self.next_generation();
-            self.write_meta(&txn, generation)?;
+            let g = st.bump_generation();
+            self.write_meta(&txn, g)?;
         }
         txn.commit()?;
         Ok(true)
@@ -1154,52 +1032,49 @@ impl RecallStore {
             || !filter.sources.is_empty()
             || filter.since.is_some()
             || filter.until.is_some();
-        // Widen the candidate pool until the filter is satisfied or the whole
-        // index has been considered, so a selective filter (one calendar
-        // among thousands of mails) never comes back empty by truncation.
-        let index = self.index.read().unwrap();
-        let meta = self.meta.read().unwrap();
-        let total = index.len().max(1);
-        let mut pool = limit * 6;
-        let filtered: Vec<(String, f32)> = loop {
-            let candidates = index.search_scored(query, truncated.as_deref(), pool);
-            let considered = candidates.len();
-            let filtered: Vec<(String, f32)> = candidates
-                .into_iter()
-                .filter(|(id, _)| {
-                    let Some(m) = meta.get(id) else { return false };
-                    (filter.kinds.is_empty() || filter.kinds.contains(&m.kind))
-                        && (filter.sources.is_empty()
-                            || filter.sources.iter().any(|s| s == &m.source))
-                        && filter.since.is_none_or(|t| m.timestamp >= t)
-                        && filter.until.is_none_or(|t| m.timestamp <= t)
-                })
-                .map(|(id, s)| (id, s.combined))
-                .take(limit)
-                .collect();
-            if !has_filter || filtered.len() >= limit || pool >= total || considered < pool {
-                break filtered;
+        let filtered: Vec<(String, f32)> = {
+            let st = self.state.read().unwrap();
+            let total = st.index.len().max(1);
+            let mut pool = limit * 6;
+            loop {
+                let candidates = st.index.search_scored(query, truncated.as_deref(), pool);
+                let considered = candidates.len();
+                let matched: Vec<(String, f32)> = candidates
+                    .into_iter()
+                    .filter(|(id, _)| {
+                        st.meta.get(id).is_some_and(|m| {
+                            (filter.kinds.is_empty() || filter.kinds.contains(&m.kind))
+                                && (filter.sources.is_empty() || filter.sources.contains(&m.source))
+                                && filter.since.is_none_or(|t| m.timestamp >= t)
+                                && filter.until.is_none_or(|t| m.timestamp <= t)
+                        })
+                    })
+                    .map(|(id, s)| (id, s.combined))
+                    .take(limit)
+                    .collect();
+                if !has_filter || matched.len() >= limit || pool >= total || considered < pool {
+                    break matched;
+                }
+                pool = (pool * 4).min(total);
             }
-            pool = (pool * 4).min(total);
         };
-        drop(meta);
-        drop(index);
-        let ids: Vec<String> = filtered.iter().map(|(id, _)| id.clone()).collect();
-        let records = self.records_by_ids(&ids)?;
-        let scores: HashMap<&str, f32> = filtered.iter().map(|(id, s)| (id.as_str(), *s)).collect();
-        let mut hits: Vec<Hit> = records
-            .into_iter()
-            .map(|r| Hit {
-                score: scores.get(r.id.as_str()).copied().unwrap_or(0.0),
-                id: r.id,
-                kind: r.kind,
-                source: r.source,
-                title: r.title,
-                abstract_: r.abstract_,
-                timestamp: r.timestamp,
-                trust: r.trust,
-            })
-            .collect();
+        let txn = self.db.begin_read()?;
+        let rt = txn.open_table(RECORDS_TABLE)?;
+        let mut hits = Vec::with_capacity(filtered.len());
+        for (id, score) in filtered {
+            if let Some(r) = read_record(&rt, &id)? {
+                hits.push(Hit {
+                    score,
+                    id: r.id,
+                    kind: r.kind,
+                    source: r.source,
+                    title: r.title,
+                    abstract_: r.abstract_,
+                    timestamp: r.timestamp,
+                    trust: r.trust,
+                });
+            }
+        }
         hits.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -1229,42 +1104,50 @@ impl RecallStore {
         sources: &[String],
     ) -> Result<Vec<Record>> {
         let now = Utc::now();
+        let half_life = self.config.half_life_days;
         let ids: Vec<String> = {
-            let meta = self.meta.read().unwrap();
-            meta.iter()
+            let st = self.state.read().unwrap();
+            let mut scored: Vec<(&String, f32)> = st
+                .meta
+                .iter()
                 .filter(|(_, m)| {
                     m.kind == RecordKind::Document
                         && !m.promoted
                         && m.visits >= min_visits.max(1)
                         && (sources.is_empty() || sources.contains(&m.source))
                 })
+                .map(|(id, m)| (id, m.heat(now, half_life)))
+                .collect();
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            scored
+                .into_iter()
+                .take(limit)
                 .map(|(id, _)| id.clone())
                 .collect()
         };
         let mut records = self.records_by_ids(&ids)?;
         records.sort_by(|a, b| {
-            b.heat(now, self.config.half_life_days)
-                .partial_cmp(&a.heat(now, self.config.half_life_days))
+            b.heat(now, half_life)
+                .partial_cmp(&a.heat(now, half_life))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        records.truncate(limit);
         Ok(records)
     }
 
     pub fn mark_promoted(&self, ids: &[String]) -> Result<usize> {
         let txn = self.db.begin_write()?;
         let mut records = self.records_by_ids(ids)?;
-        let mut n = 0;
+        let n = records.len();
         {
             let mut rt = txn.open_table(RECORDS_TABLE)?;
-            let mut meta = self.meta.write().unwrap();
-            for r in records.iter_mut() {
+            let mut st_guard = self.state.write().unwrap();
+            let st = &mut *st_guard;
+            for r in &mut records {
                 r.promoted = true;
                 rt.insert(r.id.as_str(), serde_json::to_string(&*r)?.as_str())?;
-                if let Some(m) = meta.get_mut(&r.id) {
+                if let Some(m) = st.meta.get_mut(&r.id) {
                     m.promoted = true;
                 }
-                n += 1;
             }
         }
         txn.commit()?;
@@ -1272,42 +1155,40 @@ impl RecallStore {
     }
 
     pub fn stats(&self) -> RecallStats {
-        let meta = self.meta.read().unwrap();
+        let st = self.state.read().unwrap();
         let mut s = RecallStats {
-            records: meta.len(),
+            records: st.meta.len(),
             dimension: self.config.dimension,
-            embedder_id: self.effective_embedder_id().clone(),
-            graph_persisted: *self.graph_persisted.read().unwrap(),
+            embedder_id: self.embedder_id(),
+            graph_persisted: st.graph_persisted,
             ..Default::default()
         };
-        for m in meta.values() {
-            if m.stored_vector {
-                s.vectors_stored += 1;
-            }
-            if m.resident {
-                s.vectors_resident += 1;
-            }
+        for m in st.meta.values() {
+            s.vectors_stored += usize::from(m.stored_vector);
+            s.vectors_resident += usize::from(m.resident);
             *s.by_kind.entry(m.kind.as_str().to_string()).or_default() += 1;
             *s.by_source.entry(m.source.clone()).or_default() += 1;
         }
-        s.disk_bytes = std::fs::metadata(self.dir.join("recall.redb"))
-            .map(|m| m.len())
-            .unwrap_or(0)
-            + std::fs::read_dir(self.index_dir())
-                .map(|d| {
-                    d.flatten()
-                        .filter_map(|e| e.metadata().ok())
-                        .map(|m| m.len())
-                        .sum()
-                })
-                .unwrap_or(0);
+        s.disk_bytes = std::fs::metadata(self.dir.join("recall.redb")).map_or(0, |m| m.len())
+            + std::fs::read_dir(self.index_dir()).map_or(0, |d| {
+                d.flatten()
+                    .filter_map(|e| e.metadata().ok())
+                    .map(|m| m.len())
+                    .sum()
+            });
         s
     }
 
     /// Kinds/sources present, for tool descriptions and status output.
     pub fn sources(&self) -> Vec<String> {
-        let meta = self.meta.read().unwrap();
-        let mut v: Vec<String> = meta.values().map(|m| m.source.clone()).collect();
+        let mut v: Vec<String> = self
+            .state
+            .read()
+            .unwrap()
+            .meta
+            .values()
+            .map(|m| m.source.clone())
+            .collect();
         v.sort();
         v.dedup();
         v
@@ -1317,22 +1198,16 @@ impl RecallStore {
 /// Mirror an episode as a Recall record (`episode:<id>`).
 pub fn record_from_episode(ep: &crate::Episode) -> Record {
     let summary = ep.summary.trim();
-    let title = summary.lines().next().unwrap_or("").trim().to_string();
+    let title = summary.lines().next().unwrap_or("").trim();
     let mut r = Record::new(
         format!("episode:{}", ep.id),
         RecordKind::Episode,
         "episodes",
         ep.created_at,
-        if title.is_empty() {
-            "(episode)".to_string()
-        } else {
-            title
-        },
+        if title.is_empty() { "(episode)" } else { title },
         summary,
     );
-    r.parent = Some(ep.working_dir.to_string_lossy().to_string());
-    // The abstract is capped; keep the whole summary so `memory_load` returns
-    // more than the search row already showed.
+    r.parent = Some(ep.working_dir.to_string_lossy().into_owned());
     if summary.len() > r.abstract_.len() {
         r.body = Some(summary.to_string());
     }
