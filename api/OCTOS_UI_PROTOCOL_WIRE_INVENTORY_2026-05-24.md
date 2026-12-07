@@ -132,6 +132,7 @@ spec and UPCR documents. The authoritative source remains code:
 | `skill/action/invoke` | shipped AppUI extra, UPCR-2026-044 |
 | `skill/action/job/list` | shipped AppUI extra, UPCR-2026-045 |
 | `skill/action/job/read` | shipped AppUI extra, UPCR-2026-045 |
+| `skill/action/job/dismiss` | authenticated AppUI WebSocket, UPCR-2026-R9E28B0DC |
 | `voice/admit` | shipped AppUI extra, gate `voice.asr_admission.v1`; ASR-only preflight for uploaded audio, never starts an LLM turn |
 | `voice/commit_admission` | shipped AppUI extra, gate `voice.asr_admission.v1`; consumes a speech admission and starts the admitted turn |
 | `onboarding/workspace_probe` | shipped local-solo AppUI extra |

@@ -47,6 +47,8 @@ pub(crate) struct SkillActionProjectionMetadata {
     pub materialized_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at: Option<DateTime<Utc>>,
 }
 
 impl SkillActionProjectionMetadata {
@@ -72,6 +74,7 @@ impl SkillActionProjectionMetadata {
             filename,
             materialized_path,
             result: None,
+            dismissed_at: None,
         }
     }
 
@@ -109,6 +112,8 @@ pub(crate) struct SkillActionJobRecord {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -146,6 +151,7 @@ pub(crate) fn project_skill_action_job(task: &BackgroundTask) -> Option<SkillAct
         output: task.final_output.clone(),
         error: task.error.clone(),
         result: metadata.result,
+        dismissed_at: metadata.dismissed_at,
         created_at: task.started_at,
         updated_at: task.updated_at,
     })
@@ -172,6 +178,7 @@ pub(crate) fn with_skill_action_result(task: &BackgroundTask, result: Value) -> 
 /// shared observer pair BEFORE the enable makes this path reconcile like every
 /// other restore. `profile_id` is threaded in for exactly that.
 pub(crate) fn load_skill_action_jobs(
+    sessions_root: &Path,
     data_dir: &Path,
     profile_id: &str,
     session_id: &SessionKey,
@@ -185,21 +192,35 @@ pub(crate) fn load_skill_action_jobs(
     );
     crate::peers::enable_peer_task_persistence(
         &supervisor,
-        task_state_path(data_dir, session_id),
+        task_state_path(sessions_root, session_id),
         &data_dir.join("peers"),
         profile_id,
         &session_id.0,
     )?;
     Ok(project_skill_action_jobs(
         supervisor.get_tasks_for_session(&session_id.0),
+        profile_id,
+        session_id,
     ))
 }
 
-pub(crate) fn project_skill_action_jobs(tasks: Vec<BackgroundTask>) -> Vec<SkillActionJobRecord> {
-    let mut jobs = tasks
+pub(crate) fn project_skill_action_jobs(
+    tasks: Vec<BackgroundTask>,
+    profile: &str,
+    session: &SessionKey,
+) -> Vec<SkillActionJobRecord> {
+    tasks
         .into_iter()
+        .filter(|task| task.session_key.as_deref() == Some(&session.0))
         .filter_map(|task| project_skill_action_job(&task))
-        .collect::<Vec<_>>();
+        .filter(|job| job.profile_id == profile && &job.session_id == session)
+        .collect()
+}
+
+pub(crate) fn visible_skill_action_jobs(
+    mut jobs: Vec<SkillActionJobRecord>,
+) -> Vec<SkillActionJobRecord> {
+    jobs.retain(|job| job.dismissed_at.is_none());
     jobs.sort_by(|left, right| {
         left.updated_at
             .cmp(&right.updated_at)
@@ -221,4 +242,48 @@ pub(crate) fn project_skill_action_jobs(tasks: Vec<BackgroundTask>) -> Vec<Skill
         }
     }
     jobs
+}
+
+pub(crate) enum DismissError {
+    Missing,
+    NotTerminal,
+    Store(std::io::Error),
+}
+
+impl From<std::io::Error> for DismissError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+pub(crate) fn dismiss_skill_action_job(
+    supervisor: &TaskSupervisor,
+    path: &Path,
+    id: &str,
+    profile: &str,
+    session: &SessionKey,
+) -> Result<SkillActionJobRecord, DismissError> {
+    let snapshot = supervisor.update_persisted_projection(path, id, |task| {
+        let metadata = SkillActionProjectionMetadata::from_task(task)
+            .filter(|m| m.profile_id == profile && &m.session_id == session)
+            .filter(|_| task.session_key.as_deref() == Some(&session.0))
+            .ok_or(DismissError::Missing)?;
+        if !task.status.is_terminal() {
+            return Err(DismissError::NotTerminal);
+        }
+        if metadata.dismissed_at.is_some() {
+            return Ok(None);
+        }
+        // Preserve fields written by newer skill hosts when amending old jobs.
+        let mut value = task
+            .projection_metadata
+            .clone()
+            .ok_or(DismissError::Missing)?;
+        value["dismissed_at"] = serde_json::json!(Utc::now());
+        Ok(Some(value))
+    })?;
+    snapshot
+        .as_ref()
+        .and_then(project_skill_action_job)
+        .ok_or(DismissError::Missing)
 }

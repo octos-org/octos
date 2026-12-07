@@ -1451,18 +1451,30 @@ pub(crate) fn resolve_sessions_root_from_hint(
     if let Some(root) = &profile.session_store_root {
         return root.clone();
     }
+    persisted_sessions_root(
+        &profile.profile_id,
+        &profile.data_dir,
+        workspace_hint,
+        sessions_in_cwd,
+    )
+}
+
+pub(crate) fn persisted_sessions_root(
+    profile_id: &str,
+    data_dir: &Path,
+    workspace_hint: Option<&Path>,
+    sessions_in_cwd: bool,
+) -> PathBuf {
     // A chat's transcript stays in the profile store (UPCR-2026-R1EFC56A3).
-    if workspace_hint
-        .is_some_and(|hint| super::chat_workspace::is_in_chat_folder(&profile.data_dir, hint))
-    {
-        return profile.data_dir.clone();
+    if workspace_hint.is_some_and(|hint| super::chat_workspace::is_in_chat_folder(data_dir, hint)) {
+        return data_dir.to_path_buf();
     }
     match (sessions_in_cwd, workspace_hint) {
         (true, Some(hint)) => {
             let canonical = std::fs::canonicalize(hint).unwrap_or_else(|_| hint.to_path_buf());
-            project_sessions_root(&canonical, &profile.profile_id)
+            project_sessions_root(&canonical, profile_id)
         }
-        _ => profile.data_dir.clone(),
+        _ => data_dir.to_path_buf(),
     }
 }
 

@@ -1142,6 +1142,7 @@ pub(crate) struct ActiveTurn {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ConnectionUiFeatures {
     pub(super) notification_access: bool,
+    pub(super) job_dismiss_access: bool,
     pub(super) spend_access: bool,
     pub(super) snapshot_sharing: bool,
     pub(super) background_runs: bool,
@@ -1488,6 +1489,7 @@ impl ConnectionUiFeatures {
                 octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1,
             ),
             notification_access: false,
+            job_dismiss_access: false,
             spend_access: false,
             snapshot_sharing: false,
             background_runs: has_ui_feature(headers, query, background_run_rpc::FEATURE),
@@ -1562,6 +1564,7 @@ impl ConnectionUiFeatures {
             mcp_connector_manage_v1: true,
             mcp_oauth_v1: true,
             notification_access: false,
+            job_dismiss_access: false,
             spend_access: false,
             snapshot_sharing: false,
             background_runs: false,
@@ -1656,6 +1659,7 @@ impl ConnectionUiFeatures {
             ),
             mcp_oauth_v1: has(octos_ui_protocol::ui_protocol::UI_PROTOCOL_FEATURE_MCP_OAUTH_V1),
             notification_access: false,
+            job_dismiss_access: false,
             spend_access: false,
             snapshot_sharing: false,
             background_runs: !stdio_transport && has(background_run_rpc::FEATURE),
@@ -2051,18 +2055,7 @@ impl ConnectionUiFeatures {
             if is_profile_skill_appui_method(method) && state.profile_store.is_none() {
                 continue;
             }
-            if matches!(
-                *method,
-                APPUI_METHOD_SKILL_ACTION_LIST | APPUI_METHOD_SKILL_ACTION_INVOKE
-            ) && !self.skill_actions_available()
-            {
-                continue;
-            }
-            if matches!(
-                *method,
-                APPUI_METHOD_SKILL_ACTION_JOB_LIST | APPUI_METHOD_SKILL_ACTION_JOB_READ
-            ) && !self.skill_action_jobs_available()
-            {
+            if skill_action_method_available(method, self) == Some(false) {
                 continue;
             }
             if voice_admission_method_available(method, self) == Some(false) {
@@ -2324,6 +2317,7 @@ pub(super) fn is_profile_skill_appui_method(method: &str) -> bool {
             | APPUI_METHOD_SKILL_ACTION_INVOKE
             | APPUI_METHOD_SKILL_ACTION_JOB_LIST
             | APPUI_METHOD_SKILL_ACTION_JOB_READ
+            | APPUI_METHOD_SKILL_ACTION_JOB_DISMISS
     )
 }
 
@@ -2334,6 +2328,9 @@ pub(super) fn skill_action_method_available(
     match method {
         APPUI_METHOD_SKILL_ACTION_LIST | APPUI_METHOD_SKILL_ACTION_INVOKE => {
             Some(features.skill_actions_available())
+        }
+        APPUI_METHOD_SKILL_ACTION_JOB_DISMISS => {
+            Some(features.job_dismiss_access && features.skill_action_jobs_available())
         }
         APPUI_METHOD_SKILL_ACTION_JOB_LIST | APPUI_METHOD_SKILL_ACTION_JOB_READ => {
             Some(features.skill_action_jobs_available())

@@ -942,6 +942,9 @@ pub(super) async fn handle_raw_appui_rpc_with_identity(
         APPUI_METHOD_SKILL_ACTION_JOB_LIST => {
             raw_skill_action_job_list(state, ledger, request, connection_profile_id).await
         }
+        APPUI_METHOD_SKILL_ACTION_JOB_DISMISS => {
+            raw_skill_action_job_dismiss(state, ledger, request, connection_profile_id).await
+        }
         APPUI_METHOD_SKILL_ACTION_JOB_READ => {
             raw_skill_action_job_read(state, ledger, request, connection_profile_id).await
         }
@@ -1371,11 +1374,13 @@ pub(super) fn handle_client_hello_rpc(
     };
     if !params.supported_features.is_empty() {
         let local_model_operator = features.local_model_operator;
+        let job_dismiss_access = features.job_dismiss_access;
         *features = ConnectionUiFeatures::from_requested_feature_tokens(
             params.supported_features.iter().map(String::as_str),
             features.stdio_transport,
         );
         features.local_model_operator = local_model_operator;
+        features.job_dismiss_access = job_dismiss_access;
     }
     // Codex #1336 round-2 BLOCKER 1: keep the per-connection feature
     // snapshot on WsConnection in lockstep with the local `features`
@@ -1618,7 +1623,11 @@ pub(super) fn raw_method_is_dispatched(method: &str, stdio_transport: bool) -> b
         || snapshot_toggle::is_method(method)
         || matches!(
             method,
-            spend_rpc::GET | spend_rpc::SET | SAMPLE_PREPARE | workspace_diff::METHOD
+            spend_rpc::GET
+                | spend_rpc::SET
+                | SAMPLE_PREPARE
+                | workspace_diff::METHOD
+                | APPUI_METHOD_SKILL_ACTION_JOB_DISMISS
         )
         || notification_rpc::METHODS.contains(&method)
         || crate::api::snapshot_sharing::METHODS.contains(&method)

@@ -984,7 +984,7 @@ Runtime, auth, profile, and onboarding inspection (server-handled
   branch following on update)
 - `skill/action/list`, `skill/action/invoke` (gate `skill.actions.v1`,
   accepted `UPCR-2026-044`; manifest-declared skill actions only)
-- `skill/action/job/list`, `skill/action/job/read` (gate
+- `skill/action/job/list`, `skill/action/job/read`, `skill/action/job/dismiss` (gate
   `skill.action_jobs.v1`, accepted `UPCR-2026-045`; persisted background skill
   action jobs only)
 - `mcp/status/list`, `tool/status/list` (accepted `UPCR-2026-017`)
@@ -2407,7 +2407,7 @@ Clients must use that method list to enable or disable slash commands.
 - requires `session_id`; accepts optional `profile_id`, `batch_id`, and
   `action_id`
 - returns `{ profile_id, session_id, count, jobs }`
-- each job is the latest persisted snapshot for that `job_id`
+- each job is the latest persisted snapshot for that `job_id`; dismissed jobs are excluded before applying the history limit and optional filters
 - job status is one of `queued`, `running`, `succeeded`, `failed`,
   `cancelled`, or `abandoned`
 - queued/running jobs from a previous server process are surfaced as
@@ -2420,7 +2420,15 @@ Clients must use that method list to enable or disable slash commands.
 
 - requires `session_id` and `job_id`; accepts optional `profile_id`
 - returns `{ job }` with the latest persisted snapshot
+- dismissed jobs remain readable by ID, including their original status, result or error and UTC RFC 3339 `dismissed_at`
 - missing jobs return a typed AppUI error rather than an empty success payload
+
+`skill/action/job/dismiss`:
+
+- discover the method in `supported_methods` on an authenticated WebSocket with job access; it takes the same parameters and returns the same `{ job }` shape as read
+- records the first dismissal in the existing task ledger and emits one job update; repeat requests return the same timestamp, including after reconnect or server restart
+- only completed, failed and cancelled supervisor tasks qualify; a parked task projected as `abandoned` can still resume and is rejected with `skill_action_job_not_terminal`
+- a job outside the selected profile/session is not found; dismissing a job never runs its action or changes its outcome
 
 `skill/action/job/updated`:
 
