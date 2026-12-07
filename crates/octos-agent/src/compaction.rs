@@ -21,7 +21,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use octos_core::{Message, MessageRole};
 use octos_llm::ChatConfig;
 use octos_llm::LlmProvider;
@@ -31,8 +30,8 @@ use tracing::{debug, warn};
 
 pub use crate::summarizer::Summarizer;
 use crate::summarizer::default_summarizer_for_with_provider;
+use crate::workspace_policy::WorkspacePolicy;
 pub use crate::workspace_policy::{CompactionPolicy, CompactionSummarizerKind};
-use crate::workspace_policy::{WorkspaceArtifactsPolicy, WorkspacePolicy};
 
 // ---------------------------------------------------------------------------
 // Legacy extractive helpers (preserved verbatim from M0).
@@ -57,6 +56,11 @@ pub(crate) const TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION: u32 = 1;
 pub(crate) const TOOL_RESULT_PLACEHOLDER_PREFIX: &str = "[OCTOS_TOOL_RESULT_PLACEHOLDER]";
 
 const TOOL_RESULT_PLACEHOLDER_SCHEMA_V1: &str = "octos.tool_result_placeholder.v1";
+
+/// Sum estimated tokens across a slice of messages.
+pub(crate) fn estimate_messages_tokens(messages: &[Message]) -> u32 {
+    messages.iter().map(estimate_message_tokens).sum()
+}
 
 /// Find the boundary between old (compactable) and recent (kept verbatim) messages.
 ///
@@ -366,9 +370,6 @@ fn find_tool_name(tool_msg: &Message, messages: &[Message]) -> String {
 // M6.3 typed compaction API.
 // ---------------------------------------------------------------------------
 
-/// Re-export of the policy type for ergonomic call sites.
-pub use crate::workspace_policy::CompactionPolicy as CompactionPolicyRef;
-
 /// Declared artifact that must survive a compaction pass.
 ///
 /// Carries the stable `name` (matches a key in `WorkspacePolicy.artifacts`) plus
@@ -406,8 +407,6 @@ pub enum CompactionPhase {
     Preflight,
     /// Compaction fires at the top of a loop iteration after the first.
     TurnEnd,
-    /// On-demand compaction requested by a caller (e.g. tests).
-    OnDemand,
 }
 
 impl CompactionPhase {
@@ -415,7 +414,6 @@ impl CompactionPhase {
         match self {
             Self::Preflight => "preflight",
             Self::TurnEnd => "turn_end",
-            Self::OnDemand => "on_demand",
         }
     }
 }
@@ -445,8 +443,6 @@ pub struct CompactionOutcome {
 /// dropped during compaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PreservationLedger {
-    /// Declared artifacts that remain referenced in the compacted messages.
-    pub preserved: Vec<PreservedArtifact>,
     /// Declared artifacts or invariants that are no longer referenced.
     pub missing: Vec<PreservedArtifact>,
 }
@@ -466,10 +462,8 @@ pub(crate) struct ToolPruneReport {
 
 /// Typed placeholder persisted in place of a pruned tool result.
 ///
-/// Survives JSON round-trip via [`to_placeholder_content`] /
-/// [`from_placeholder_content`]. Prefixed with
-/// [`TOOL_RESULT_PLACEHOLDER_PREFIX`] so the runtime can detect old
-/// placeholders during replay without misidentifying legitimate tool output
+/// Prefixed with [`TOOL_RESULT_PLACEHOLDER_PREFIX`] so the runtime can detect
+/// already-pruned placeholders without misidentifying legitimate tool output
 /// that happens to parse as JSON.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ToolResultPlaceholder {
@@ -578,27 +572,6 @@ pub(crate) fn elision_hint(
     )
 }
 
-#[derive(Debug)]
-pub(crate) enum ToolResultPlaceholderError {
-    NotAPlaceholder,
-    InvalidJson(serde_json::Error),
-    UnsupportedSchema(String),
-}
-
-impl std::fmt::Display for ToolResultPlaceholderError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotAPlaceholder => f.write_str("not a tool-result placeholder"),
-            Self::InvalidJson(err) => write!(f, "invalid tool-result placeholder JSON: {err}"),
-            Self::UnsupportedSchema(name) => {
-                write!(f, "unsupported tool-result placeholder schema: {name}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ToolResultPlaceholderError {}
-
 impl ToolResultPlaceholder {
     /// Serialize into a marker-prefixed JSON string suitable for storage in a
     /// `Message.content` field.
@@ -625,35 +598,19 @@ impl ToolResultPlaceholder {
         )
     }
 
-    /// Parse a placeholder back from message content. Returns
-    /// [`ToolResultPlaceholderError::NotAPlaceholder`] when the content does
-    /// not carry the prefix.
-    pub(crate) fn from_placeholder_content(
-        content: &str,
-    ) -> Result<Self, ToolResultPlaceholderError> {
-        let rest = content
-            .strip_prefix(TOOL_RESULT_PLACEHOLDER_PREFIX)
-            .ok_or(ToolResultPlaceholderError::NotAPlaceholder)?;
-        let value: serde_json::Value =
-            serde_json::from_str(rest).map_err(ToolResultPlaceholderError::InvalidJson)?;
-        let schema = value
-            .get("schema")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if schema != TOOL_RESULT_PLACEHOLDER_SCHEMA_V1 {
-            return Err(ToolResultPlaceholderError::UnsupportedSchema(
-                schema.to_string(),
-            ));
+    /// Return `true` when `content` is already a valid v1 tool-result placeholder.
+    fn is_placeholder_content(content: &str) -> bool {
+        let Some(rest) = content.strip_prefix(TOOL_RESULT_PLACEHOLDER_PREFIX) else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(rest) else {
+            return false;
+        };
+        if value.get("schema").and_then(|v| v.as_str()) != Some(TOOL_RESULT_PLACEHOLDER_SCHEMA_V1) {
+            return false;
         }
-        let placeholder = serde_json::from_value::<ToolResultPlaceholder>(value)
-            .map_err(ToolResultPlaceholderError::InvalidJson)?;
-        if placeholder.schema_version > TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION {
-            return Err(ToolResultPlaceholderError::UnsupportedSchema(format!(
-                "v{}",
-                placeholder.schema_version
-            )));
-        }
-        Ok(placeholder)
+        serde_json::from_value::<ToolResultPlaceholder>(value)
+            .is_ok_and(|p| p.schema_version <= TOOL_RESULT_PLACEHOLDER_SCHEMA_VERSION)
     }
 }
 
@@ -661,7 +618,6 @@ impl ToolResultPlaceholder {
 pub struct CompactionRunner {
     policy: CompactionPolicy,
     summarizer: Arc<dyn Summarizer>,
-    artifacts: WorkspaceArtifactsPolicy,
     /// Overrides the preserved_artifacts patterns when the caller wires a
     /// workspace-policy-bound runner via `with_workspace_policy`.
     resolved_preserved: Vec<PreservedArtifact>,
@@ -678,62 +634,34 @@ impl std::fmt::Debug for CompactionRunner {
 }
 
 impl CompactionRunner {
-    /// Build a runner from a typed policy. Defaults the summarizer to the
-    /// extractive fallback.
-    pub fn new(policy: CompactionPolicy) -> Self {
-        let summarizer: Arc<dyn Summarizer> = default_summarizer_for(policy.summarizer);
+    fn build(policy: CompactionPolicy, provider: Option<Arc<dyn LlmProvider>>) -> Self {
+        let summarizer = default_summarizer_for_with_provider(policy.summarizer, provider);
         Self {
             policy,
             summarizer,
-            artifacts: WorkspaceArtifactsPolicy::default(),
             resolved_preserved: Vec::new(),
         }
+    }
+
+    /// Build a runner from a typed policy. Defaults the summarizer to the
+    /// extractive fallback.
+    pub fn new(policy: CompactionPolicy) -> Self {
+        Self::build(policy, None)
     }
 
     /// Build a runner from a typed policy, enabling the LLM-iterative
     /// summarizer when the policy declares
     /// [`CompactionSummarizerKind::LlmIterative`].
-    ///
-    /// This is the wiring seam used by `octos-cli` when a workspace policy
-    /// requests the M6.4 iterative flavour: the caller hands in the agent's
-    /// [`LlmProvider`] and this constructor selects the matching summarizer
-    /// via [`default_summarizer_for_with_provider`]. Extractive policies
-    /// behave identically to [`Self::new`].
     pub fn with_provider(policy: CompactionPolicy, provider: Arc<dyn LlmProvider>) -> Self {
-        let summarizer: Arc<dyn Summarizer> =
-            default_summarizer_for_with_provider(policy.summarizer, Some(provider));
-        Self {
-            policy,
-            summarizer,
-            artifacts: WorkspaceArtifactsPolicy::default(),
-            resolved_preserved: Vec::new(),
-        }
+        Self::build(policy, Some(provider))
     }
 
     /// Resolve `preserved_artifacts` names against a [`WorkspacePolicy`] so the
     /// runner knows which raw path/glob patterns to look for in messages.
     pub fn with_workspace_policy(mut self, workspace: &WorkspacePolicy) -> Self {
-        self.artifacts = workspace.artifacts.clone();
-        self.resolved_preserved = self
-            .policy
-            .preserved_artifacts
-            .iter()
-            .map(|name| {
-                let pattern = workspace
-                    .artifacts
-                    .entries
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_else(|| name.clone());
-                PreservedArtifact::new(name.clone(), pattern)
-            })
-            .collect();
+        self.resolved_preserved =
+            resolve_preserved_artifacts(&self.policy.preserved_artifacts, workspace);
         self
-    }
-
-    /// Access the underlying policy.
-    pub fn policy(&self) -> &CompactionPolicy {
-        &self.policy
     }
 
     /// Decide whether preflight compaction should fire for `messages`.
@@ -743,7 +671,7 @@ impl CompactionRunner {
     /// preflight is disabled).
     pub(crate) fn needs_preflight(&self, messages: &[Message]) -> Option<u32> {
         let threshold = self.policy.preflight_threshold?;
-        let total: u32 = messages.iter().map(estimate_message_tokens).sum();
+        let total = estimate_messages_tokens(messages);
         if total > threshold { Some(total) } else { None }
     }
 
@@ -752,7 +680,7 @@ impl CompactionRunner {
     /// conversation already fits under the token budget. `_phase` is kept for
     /// callers; the pass itself does not depend on it.
     pub fn run(&self, messages: &mut Vec<Message>, _phase: CompactionPhase) -> CompactionOutcome {
-        let tokens_before: u32 = messages.iter().map(estimate_message_tokens).sum();
+        let tokens_before = estimate_messages_tokens(messages);
 
         let prune = self.prune_tool_results(messages);
 
@@ -772,101 +700,60 @@ impl CompactionRunner {
         // old messages would discard context for no budget reason.
         // `tokens_before` (pre-prune) is preserved on the outcome for
         // reporting.
-        let tokens_after_prune: u32 = messages.iter().map(estimate_message_tokens).sum();
-        if tokens_after_prune <= budget {
-            // Nothing to summarise — only the pruning step ran.
+        let tokens_after_prune = estimate_messages_tokens(messages);
+        if tokens_after_prune <= budget || messages.len() < 2 {
             outcome.tokens_after = tokens_after_prune;
             return outcome;
         }
 
         // Compute the recent boundary against the policy budget (not the
         // provider context window — the policy owns its own budget).
-        let system_tokens = if messages.is_empty() {
-            0
-        } else {
-            estimate_message_tokens(&messages[0])
-        };
+        let system_tokens = estimate_message_tokens(&messages[0]);
         if system_tokens >= budget {
             warn!(
                 system_tokens,
                 budget, "compaction: system prompt exceeds policy budget; skipping summary"
             );
-            let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
-            outcome.tokens_after = tokens_after;
-            return outcome;
-        }
-
-        if messages.len() < 2 {
-            let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
-            outcome.tokens_after = tokens_after;
+            outcome.tokens_after = tokens_after_prune;
             return outcome;
         }
 
         let split = find_recent_boundary(messages, budget, system_tokens);
-        if split <= 1 {
-            // Too few messages for the recent-boundary heuristic, but we
-            // still exceed the budget — fall back to oldest-first trim so
-            // preflight actually makes progress.
+        let recent_tokens = if split > 1 {
+            estimate_messages_tokens(&messages[split..])
+        } else {
+            0
+        };
+        if split <= 1 || system_tokens + recent_tokens >= budget {
+            // Either too few messages for the recent-boundary heuristic or
+            // recent+system already exceeds the budget; fall back to
+            // oldest-first trim so compaction still makes progress.
             let dropped = fallback_trim(messages, budget);
             outcome.performed = outcome.performed || dropped > 0;
             outcome.messages_dropped = dropped;
-            let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
-            outcome.tokens_after = tokens_after;
-            return outcome;
-        }
-
-        let recent_tokens: u32 = messages[split..].iter().map(estimate_message_tokens).sum();
-        if system_tokens + recent_tokens >= budget {
-            // Recent+system already exceeds the budget; trim oldest messages
-            // (excluding the system prompt) until we fit.
-            let dropped = fallback_trim(messages, budget);
-            outcome.performed = outcome.performed || dropped > 0;
-            outcome.messages_dropped = dropped;
-            let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
-            outcome.tokens_after = tokens_after;
+            outcome.tokens_after = estimate_messages_tokens(messages);
             return outcome;
         }
 
         let summary_budget = budget.saturating_sub(system_tokens + recent_tokens);
-        let old_messages: Vec<Message> = messages[1..split].to_vec();
-        if old_messages.is_empty() {
-            let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
-            outcome.tokens_after = tokens_after;
-            return outcome;
-        }
-
-        let dropped = old_messages.len();
-        let summary_text = match self.summarizer.summarize(&old_messages, summary_budget) {
+        let dropped = split - 1;
+        let summary_text = match self
+            .summarizer
+            .summarize(&messages[1..split], summary_budget)
+        {
             Ok(s) => s,
             Err(err) => {
                 warn!(error = %err, "compaction: summarizer failed, falling back to extractive");
-                compact_messages(&old_messages, summary_budget)
+                compact_messages(&messages[1..split], summary_budget)
             }
         };
 
         outcome.summary = Some(summary_text.clone());
         messages.drain(1..split);
-        messages.insert(
-            1,
-            Message {
-                role: MessageRole::System,
-                content: summary_text,
-                media: vec![],
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                client_message_id: None,
-                thread_id: None,
-                timestamp: Utc::now(),
-                source: None,
-                participant: None,
-            },
-        );
+        messages.insert(1, Message::system(summary_text));
         outcome.performed = true;
         outcome.messages_dropped = dropped;
-
-        let tokens_after: u32 = messages.iter().map(estimate_message_tokens).sum();
-        outcome.tokens_after = tokens_after;
+        outcome.tokens_after = estimate_messages_tokens(messages);
         outcome
     }
 
@@ -935,7 +822,7 @@ impl CompactionRunner {
             if msg.role != MessageRole::Tool {
                 continue;
             }
-            if ToolResultPlaceholder::from_placeholder_content(&msg.content).is_ok() {
+            if ToolResultPlaceholder::is_placeholder_content(&msg.content) {
                 // Already pruned on an earlier pass.
                 continue;
             }
@@ -970,7 +857,6 @@ impl CompactionRunner {
         messages: &[Message],
         workspace: &WorkspacePolicy,
     ) -> eyre::Result<PreservationLedger> {
-        let mut preserved = Vec::new();
         let mut missing = Vec::new();
 
         // Concatenate message text once for substring matching; cheaper than a
@@ -981,39 +867,23 @@ impl CompactionRunner {
             haystack.push('\n');
         }
 
-        let artifact_list: Vec<PreservedArtifact> = if !self.resolved_preserved.is_empty() {
-            self.resolved_preserved.clone()
+        let fallback_artifacts;
+        let artifact_list = if !self.resolved_preserved.is_empty() {
+            &self.resolved_preserved
         } else {
-            self.policy
-                .preserved_artifacts
-                .iter()
-                .map(|name| {
-                    let pattern = workspace
-                        .artifacts
-                        .entries
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| name.clone());
-                    PreservedArtifact::new(name.clone(), pattern)
-                })
-                .collect()
+            fallback_artifacts =
+                resolve_preserved_artifacts(&self.policy.preserved_artifacts, workspace);
+            &fallback_artifacts
         };
 
-        for artifact in &artifact_list {
-            if matches_artifact(&haystack, artifact) {
-                preserved.push(artifact.clone());
-            } else {
+        for artifact in artifact_list {
+            if !matches_artifact(&haystack, artifact) {
                 missing.push(artifact.clone());
             }
         }
 
         for invariant in &self.policy.preserved_invariants {
-            if haystack.contains(invariant) {
-                preserved.push(PreservedArtifact::new(
-                    format!("invariant:{invariant}"),
-                    invariant.clone(),
-                ));
-            } else {
+            if !haystack.contains(invariant) {
                 missing.push(PreservedArtifact::new(
                     format!("invariant:{invariant}"),
                     invariant.clone(),
@@ -1021,15 +891,26 @@ impl CompactionRunner {
             }
         }
 
-        Ok(PreservationLedger { preserved, missing })
+        Ok(PreservationLedger { missing })
     }
 }
 
-fn default_summarizer_for(kind: CompactionSummarizerKind) -> Arc<dyn Summarizer> {
-    // Delegate to the summarizer module so provider-aware wiring
-    // (`default_summarizer_for_with_provider`) and the plain extractive
-    // default live in one place.
-    crate::summarizer::default_summarizer_for(kind)
+fn resolve_preserved_artifacts(
+    names: &[String],
+    workspace: &WorkspacePolicy,
+) -> Vec<PreservedArtifact> {
+    names
+        .iter()
+        .map(|name| {
+            let pattern = workspace
+                .artifacts
+                .entries
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.clone());
+            PreservedArtifact::new(name.clone(), pattern)
+        })
+        .collect()
 }
 
 fn matches_artifact(haystack: &str, artifact: &PreservedArtifact) -> bool {
@@ -1051,7 +932,7 @@ fn matches_artifact(haystack: &str, artifact: &PreservedArtifact) -> bool {
     haystack.contains(pattern)
 }
 
-fn fallback_trim(messages: &mut Vec<Message>, budget: u32) -> usize {
+pub(crate) fn fallback_trim(messages: &mut Vec<Message>, budget: u32) -> usize {
     if messages.is_empty() {
         return 0;
     }

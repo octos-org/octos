@@ -43,7 +43,9 @@ impl Agent {
     }
 
     pub(super) fn trim_to_context_window(&self, messages: &mut Vec<Message>) -> bool {
-        use crate::compaction::{MIN_RECENT_MESSAGES, compact_messages, find_recent_boundary};
+        use crate::compaction::{
+            MIN_RECENT_MESSAGES, compact_messages, estimate_messages_tokens, find_recent_boundary,
+        };
         use octos_llm::context::{estimate_message_tokens, estimate_tokens};
 
         if self.prompt_context_manager.is_some() {
@@ -57,7 +59,7 @@ impl Agent {
         let window = self.llm.context_window();
         let budget = (window as f64 * 0.8 / crate::compaction::SAFETY_MARGIN) as u32;
 
-        let total: u32 = messages.iter().map(estimate_message_tokens).sum();
+        let total = estimate_messages_tokens(messages);
         if total <= budget {
             return false;
         }
@@ -72,7 +74,7 @@ impl Agent {
         }
 
         let split = find_recent_boundary(messages, budget, system_tokens);
-        let recent_tokens: u32 = messages[split..].iter().map(estimate_message_tokens).sum();
+        let recent_tokens = estimate_messages_tokens(&messages[split..]);
 
         // If recent messages alone exceed budget, fall back to simple truncation
         if system_tokens + recent_tokens >= budget {
@@ -149,15 +151,10 @@ impl Agent {
         Ok(outcome.summary)
     }
 
-    /// Run declarative compaction per-iteration (after M0 message prep). Only
-    /// active when a [`crate::compaction::CompactionRunner`] is wired; a
-    /// no-op otherwise so every caller that does not wire the contract keeps
-    /// the existing behaviour byte-for-byte.
-    /// Run the per-turn declarative compaction pass. Returns the summary
-    /// text a pass folded in (when any), so the conversational loop can
-    /// persist it as a searchable episode (#1587 write side). `None` when
-    /// no pass ran (context-manager-owned prompt, no runner, iteration 1,
-    /// or nothing to compact).
+    /// Run the per-turn declarative compaction pass (after M0 message prep).
+    /// Only active when a [`crate::compaction::CompactionRunner`] is wired;
+    /// returns the summary text a pass folded in (when any) so the
+    /// conversational loop can persist it as a searchable episode (#1587).
     pub(super) fn maybe_run_turn_compaction(
         &self,
         messages: &mut Vec<Message>,
@@ -295,33 +292,8 @@ impl Agent {
 
     /// Simple truncation fallback when even recent messages exceed budget.
     pub(super) fn fallback_truncate(&self, messages: &mut Vec<Message>, limit: u32) -> bool {
-        let system_tokens = octos_llm::context::estimate_message_tokens(&messages[0]);
-        let mut kept_tokens = system_tokens;
-        let mut keep_from = messages.len();
-
-        for i in (1..messages.len()).rev() {
-            let msg_tokens = octos_llm::context::estimate_message_tokens(&messages[i]);
-            if kept_tokens + msg_tokens > limit {
-                break;
-            }
-            kept_tokens += msg_tokens;
-            keep_from = i;
-        }
-
-        // Keep at least 2 non-system messages
-        let max_keep_from = messages.len().saturating_sub(2);
-        if keep_from > max_keep_from {
-            keep_from = max_keep_from;
-        }
-
-        // Don't split inside a tool-call group
-        while keep_from > 1 && messages[keep_from].role == MessageRole::Tool {
-            keep_from -= 1;
-        }
-
-        if keep_from > 1 {
-            let dropped = keep_from - 1;
-            messages.drain(1..keep_from);
+        let dropped = crate::compaction::fallback_trim(messages, limit);
+        if dropped > 0 {
             self.invalidate_compacted_file_reads();
             warn!(
                 messages_dropped = dropped,
@@ -329,7 +301,7 @@ impl Agent {
                 "fallback truncation ({} token limit)",
                 limit
             );
-            return dropped > 0;
+            return true;
         }
         false
     }

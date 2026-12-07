@@ -65,13 +65,6 @@ pub trait Summarizer: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ExtractiveSummarizer;
 
-impl ExtractiveSummarizer {
-    /// Construct a new extractive summarizer.
-    pub fn new() -> Self {
-        Self
-    }
-}
-
 impl Summarizer for ExtractiveSummarizer {
     fn kind(&self) -> &'static str {
         "extractive"
@@ -362,16 +355,19 @@ rather than appending duplicates.\n\n",
         for prior_decision in &prior.decisions {
             let prior_body = prior_decision
                 .summary
-                .trim_start_matches(stale_decision_prefix())
+                .trim_start_matches(octos_core::STALE_DECISION_PREFIX)
                 .trim();
             let still_present = merged.decisions.iter().any(|d| {
                 d.at_turn == prior_decision.at_turn
-                    && d.summary.trim_start_matches(stale_decision_prefix()).trim() == prior_body
+                    && d.summary
+                        .trim_start_matches(octos_core::STALE_DECISION_PREFIX)
+                        .trim()
+                        == prior_body
             });
             if !still_present {
                 merged.decisions.push(DecisionRecord {
                     at_turn: prior_decision.at_turn,
-                    summary: format!("{} {}", stale_decision_prefix(), prior_body),
+                    summary: format!("{} {}", octos_core::STALE_DECISION_PREFIX, prior_body),
                     rationale: prior_decision.rationale.clone(),
                 });
             }
@@ -513,47 +509,20 @@ impl Summarizer for LlmIterativeSummarizer {
     }
 }
 
-/// Helper so crate modules can reference the stale-decision prefix without
-/// importing the constant from `octos_core` in every call site.
-pub(crate) fn stale_decision_prefix() -> &'static str {
-    octos_core::STALE_DECISION_PREFIX
-}
-
-/// Map a declared [`CompactionSummarizerKind`] to a concrete `Summarizer`
-/// instance. The LLM-iterative variant requires a provider and is wired via
-/// [`default_summarizer_for_with_provider`]; this shim exists so existing
-/// callers that only consume the extractive strategy keep compiling.
-///
-/// With `LlmIterative`, the returned summarizer is the extractive fallback
-/// — the LLM-iterative implementation is only enabled when the caller also
-/// supplies an [`LlmProvider`].
-pub(crate) fn default_summarizer_for(kind: CompactionSummarizerKind) -> Arc<dyn Summarizer> {
-    match kind {
-        CompactionSummarizerKind::Extractive => Arc::new(ExtractiveSummarizer::new()),
-        CompactionSummarizerKind::LlmIterative => {
-            // Fallback: the iterative summarizer cannot run without a
-            // provider. Callers that want the LLM path must use
-            // `default_summarizer_for_with_provider`.
-            Arc::new(ExtractiveSummarizer::new())
-        }
-    }
-}
-
 /// Provider-aware factory: map a declared [`CompactionSummarizerKind`] to
 /// the concrete summarizer, enabling the LLM-iterative variant when a
 /// provider is wired.
 ///
 /// When `provider` is `None` the LLM-iterative variant falls back to the
-/// extractive summarizer (same behaviour as [`default_summarizer_for`]).
+/// extractive summarizer.
 pub(crate) fn default_summarizer_for_with_provider(
     kind: CompactionSummarizerKind,
     provider: Option<Arc<dyn LlmProvider>>,
 ) -> Arc<dyn Summarizer> {
-    match kind {
-        CompactionSummarizerKind::Extractive => Arc::new(ExtractiveSummarizer::new()),
-        CompactionSummarizerKind::LlmIterative => match provider {
-            Some(p) => Arc::new(LlmIterativeSummarizer::new(p)),
-            None => Arc::new(ExtractiveSummarizer::new()),
-        },
+    match (kind, provider) {
+        (CompactionSummarizerKind::LlmIterative, Some(p)) => {
+            Arc::new(LlmIterativeSummarizer::new(p))
+        }
+        _ => Arc::new(ExtractiveSummarizer),
     }
 }
