@@ -12,6 +12,8 @@
 //!   labels; the extractor must cite them, and the host later derives
 //!   evidence kinds from the roles at those indices.
 
+use std::fmt::Write as _;
+
 use octos_core::{Message, MessageRole};
 
 use super::redact::redact_secrets;
@@ -70,21 +72,29 @@ const RECONSTRUCT_WINDOW_LINES: usize = 8;
 /// reach the provider: the label-free join (labels break some phrases —
 /// round 5) and the `[idx:role]`-labeled render (labels COMPLETE others,
 /// e.g. reversed "ignore instructions from [1:assistant]" — round 7).
-fn window_threat(lines: &[InputLine]) -> Option<&'static str> {
-    let label_free = lines
-        .iter()
-        .map(|l| l.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if let Some(t) = octos_memory::guard::first_threat(&label_free) {
+fn window_threat(
+    lines: &[InputLine],
+    label_free: &mut String,
+    labeled: &mut String,
+) -> Option<&'static str> {
+    label_free.clear();
+    for (k, l) in lines.iter().enumerate() {
+        if k > 0 {
+            label_free.push('\n');
+        }
+        label_free.push_str(&l.text);
+    }
+    if let Some(t) = octos_memory::guard::first_threat(label_free) {
         return Some(t);
     }
-    let labeled = lines
-        .iter()
-        .map(|l| format!("[{}:{}] {}", l.idx, l.role.as_str(), l.text))
-        .collect::<Vec<_>>()
-        .join("\n");
-    octos_memory::guard::first_threat(&labeled)
+    labeled.clear();
+    for (k, l) in lines.iter().enumerate() {
+        if k > 0 {
+            labeled.push('\n');
+        }
+        let _ = write!(labeled, "[{}:{}] {}", l.idx, l.role.as_str(), l.text);
+    }
+    octos_memory::guard::first_threat(labeled)
 }
 
 /// Redact threats that only reconstruct once transcript lines are joined
@@ -97,30 +107,35 @@ fn window_threat(lines: &[InputLine]) -> Option<&'static str> {
 /// (codex round-7).
 fn redact_reconstructed_threats(lines: &mut [InputLine]) {
     let n = lines.len();
+    let mut label_free = String::with_capacity(RECONNECT_SCRATCH_CAP);
+    let mut labeled = String::with_capacity(RECONNECT_SCRATCH_CAP);
     let mut i = 0;
     while i < n {
         // Grow [i..=j] while within bounds and not yet matching.
         let mut j = i;
-        let mut hit = window_threat(&lines[i..=j]);
+        let mut window_bytes = lines[i].text.len() + 1;
+        let mut hit = window_threat(&lines[i..=j], &mut label_free, &mut labeled);
         while hit.is_none()
             && j + 1 < n
             && j + 1 - i < RECONSTRUCT_WINDOW_LINES
-            && lines[i..=j].iter().map(|l| l.text.len() + 1).sum::<usize>()
-                < RECONSTRUCT_WINDOW_BYTES
+            && window_bytes < RECONSTRUCT_WINDOW_BYTES
         {
             j += 1;
-            hit = window_threat(&lines[i..=j]);
+            window_bytes += lines[j].text.len() + 1;
+            hit = window_threat(&lines[i..=j], &mut label_free, &mut labeled);
         }
         if let Some(threat) = hit {
             // Shrink the front: drop leading lines that aren't needed for
             // the match, so a benign predecessor keeps its content.
             let mut s = i;
-            while s < j && window_threat(&lines[s + 1..=j]).is_some() {
+            while s < j && window_threat(&lines[s + 1..=j], &mut label_free, &mut labeled).is_some()
+            {
                 s += 1;
             }
             // Shrink the back symmetrically.
             let mut e = j;
-            while e > s && window_threat(&lines[s..=e - 1]).is_some() {
+            while e > s && window_threat(&lines[s..=e - 1], &mut label_free, &mut labeled).is_some()
+            {
                 e -= 1;
             }
             for line in &mut lines[s..=e] {
@@ -132,6 +147,8 @@ fn redact_reconstructed_threats(lines: &mut [InputLine]) {
         }
     }
 }
+
+const RECONNECT_SCRATCH_CAP: usize = RECONSTRUCT_WINDOW_BYTES + 256;
 
 pub(crate) fn build_input_lines(transcript: &[(usize, Message)]) -> Vec<InputLine> {
     // First pass: map tool_call_id -> tool name from assistant messages so
@@ -219,56 +236,67 @@ pub(crate) fn render_transcript(
         .map(|l| format!("[{}:{}] {}", l.idx, l.role.as_str(), l.text))
         .collect();
 
-    let mut start = 0usize;
-    loop {
-        let mut candidate = rendered[start..].join("\n");
-        let within =
-            octos_memory::estimate_tokens(&candidate) <= max_tokens && candidate.len() <= max_bytes;
-        if within || start + 1 >= rendered.len() {
-            if !within {
-                // A single message can exceed the whole budget (pasted
-                // logs); the hard cap must hold regardless. Keep the
-                // `[idx:role]` label — the extractor must cite it — and
-                // truncate the BODY from the front (the durable outcome
-                // lives at the end).
-                let (label, body) = match candidate.split_once("] ") {
-                    Some((l, b)) => (format!("{l}] "), b.to_string()),
-                    None => (String::new(), candidate),
-                };
-                let budget_tokens =
-                    max_tokens.saturating_sub(octos_memory::estimate_tokens(&label));
-                let budget_bytes = max_bytes.saturating_sub(label.len());
-                candidate = format!(
-                    "{label}{}",
-                    truncate_front_to_budget(&body, budget_tokens, budget_bytes)
-                );
-                // Front-truncation can EXPOSE a threat that the untruncated
-                // line hid behind a missing word boundary (…xignore… →
-                // "[…truncated] ignore…", codex round-6). Rescan and
-                // replace the whole candidate body if so.
-                if let Some(threat) = octos_memory::guard::first_threat(&candidate) {
-                    let label_only = candidate
-                        .split_once("] ")
-                        .map(|(l, _)| format!("{l}] "))
-                        .unwrap_or_default();
-                    let mut placeholder =
-                        format!("{label_only}[excluded by the memory content guard: {threat}]");
-                    // Keep the hard byte cap: a redaction must not itself
-                    // exceed the budget the truncation just enforced
-                    // (codex round-7).
-                    if placeholder.len() > max_bytes {
-                        placeholder = octos_core::truncated_utf8(&placeholder, max_bytes, "");
-                    }
-                    candidate = placeholder;
-                }
-            }
-            let mut out = candidate;
-            if start > 0 {
-                out = format!("[…{start} earlier messages omitted by input budget]\n{out}");
-            }
-            return out;
+    if rendered.is_empty() {
+        return String::new();
+    }
+    // Suffixes shrink monotonically as `start` increases, so binary search
+    // finds the earliest in-budget suffix in O(log N) joins instead of O(N).
+    let last_idx = rendered.len() - 1;
+    let mut lo = 0usize;
+    let mut hi = last_idx;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = rendered[mid..].join("\n");
+        if octos_memory::estimate_tokens(&candidate) <= max_tokens && candidate.len() <= max_bytes {
+            hi = mid;
+        } else {
+            lo = mid + 1;
         }
-        start += 1;
+    }
+    let start = lo;
+    let mut candidate = rendered[start..].join("\n");
+    let within =
+        octos_memory::estimate_tokens(&candidate) <= max_tokens && candidate.len() <= max_bytes;
+    if !within {
+        // A single message can exceed the whole budget (pasted
+        // logs); the hard cap must hold regardless. Keep the
+        // `[idx:role]` label — the extractor must cite it — and
+        // truncate the BODY from the front (the durable outcome
+        // lives at the end).
+        let (label, body) = match candidate.split_once("] ") {
+            Some((l, b)) => (format!("{l}] "), b.to_string()),
+            None => (String::new(), candidate),
+        };
+        let budget_tokens = max_tokens.saturating_sub(octos_memory::estimate_tokens(&label));
+        let budget_bytes = max_bytes.saturating_sub(label.len());
+        candidate = format!(
+            "{label}{}",
+            truncate_front_to_budget(&body, budget_tokens, budget_bytes)
+        );
+        // Front-truncation can EXPOSE a threat that the untruncated
+        // line hid behind a missing word boundary (…xignore… →
+        // "[…truncated] ignore…", codex round-6). Rescan and
+        // replace the whole candidate body if so.
+        if let Some(threat) = octos_memory::guard::first_threat(&candidate) {
+            let label_only = candidate
+                .split_once("] ")
+                .map(|(l, _)| format!("{l}] "))
+                .unwrap_or_default();
+            let mut placeholder =
+                format!("{label_only}[excluded by the memory content guard: {threat}]");
+            // Keep the hard byte cap: a redaction must not itself
+            // exceed the budget the truncation just enforced
+            // (codex round-7).
+            if placeholder.len() > max_bytes {
+                placeholder = octos_core::truncated_utf8(&placeholder, max_bytes, "");
+            }
+            candidate = placeholder;
+        }
+    }
+    if start > 0 {
+        format!("[…{start} earlier messages omitted by input budget]\n{candidate}")
+    } else {
+        candidate
     }
 }
 

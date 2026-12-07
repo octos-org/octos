@@ -115,6 +115,11 @@ impl RefreshState {
             self.consolidations_today = 0;
         }
     }
+
+    fn extraction_budget_exhausted(&self, knobs: &RefreshKnobs) -> bool {
+        self.extractions_today >= knobs.max_extractions_per_day
+            || self.tokens_today >= knobs.max_daily_tokens
+    }
 }
 
 /// Exponential scheduler backoff: 5 → 10 → 20 → 40 → 80 min (capped).
@@ -492,6 +497,7 @@ pub(crate) async fn run_extraction_pass(
         app_bound_filter.is_some_and(|filter| filter(&peers_root, key))
     };
 
+    let sessions = manager.list_for_analysis();
     // Pre-upgrade cursor backfill — INDEPENDENT of extraction eligibility
     // (idle windows, age caps, budgets): a watermarked session without a
     // cursor was fully consumed by a pre-cursor sweep; stamp it before
@@ -499,11 +505,12 @@ pub(crate) async fn run_extraction_pass(
     // fall back to prior=0 and re-feed the whole history. Sessions whose
     // files already changed since the old watermark accept a one-time
     // full re-read (we cannot know the consumed prefix).
-    for session in manager.list_for_analysis() {
-        if session.internal || session.files.is_empty() || app_bound(&session.key) {
-            continue;
-        }
-        if state.extracted_counts.contains_key(&session.key.0) {
+    for session in &sessions {
+        if session.internal
+            || session.files.is_empty()
+            || app_bound(&session.key)
+            || state.extracted_counts.contains_key(&session.key.0)
+        {
             continue;
         }
         let snaps: Vec<FileSnap> = session
@@ -530,9 +537,7 @@ pub(crate) async fn run_extraction_pass(
     // The budget gates PROVIDER work only — the no-provider backfill above
     // must run even on capped passes, or an append before the budget reset
     // would re-feed the whole pre-upgrade history.
-    if state.extractions_today >= knobs.max_extractions_per_day
-        || state.tokens_today >= knobs.max_daily_tokens
-    {
+    if state.extraction_budget_exhausted(knobs) {
         report.skipped_budget = true;
         state.save(&state_path)?;
         return Ok(report);
@@ -540,16 +545,15 @@ pub(crate) async fn run_extraction_pass(
 
     // Eligible = user-facing, idle long enough, young enough, and changed
     // since the snapshots we last read.
-
     let mut candidates: Vec<(octos_bus::AnalysisSession, Vec<FileSnap>, SystemTime)> = Vec::new();
-    for session in manager.list_for_analysis() {
-        if session.internal || session.files.is_empty() || app_bound(&session.key) {
-            continue;
-        }
-        if state
-            .failures
-            .get(&session.key.0)
-            .is_some_and(|f| *f >= MAX_SESSION_FAILURES)
+    for session in sessions {
+        if session.internal
+            || session.files.is_empty()
+            || app_bound(&session.key)
+            || state
+                .failures
+                .get(&session.key.0)
+                .is_some_and(|f| *f >= MAX_SESSION_FAILURES)
         {
             continue;
         }
@@ -579,9 +583,7 @@ pub(crate) async fn run_extraction_pass(
     candidates.truncate(knobs.max_sessions_per_pass);
 
     for (session, snaps, newest) in candidates {
-        if state.extractions_today >= knobs.max_extractions_per_day
-            || state.tokens_today >= knobs.max_daily_tokens
-        {
+        if state.extraction_budget_exhausted(knobs) {
             report.skipped_budget = true;
             break;
         }

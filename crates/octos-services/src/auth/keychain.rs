@@ -527,15 +527,7 @@ fn macos_unlock(password: &str) -> Result<()> {
 #[cfg(target_os = "macos")]
 fn macos_set_secret(name: &str, secret: &str) -> Result<()> {
     // Delete all existing entries for this name
-    loop {
-        let out = std::process::Command::new("security")
-            .args(["delete-generic-password", "-s", SERVICE, "-a", name])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => continue,
-            _ => break,
-        }
-    }
+    let _ = macos_delete_secret(name);
 
     // Add new entry
     let out = std::process::Command::new("security")

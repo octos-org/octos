@@ -101,6 +101,18 @@ pub struct PersonaService {
     timer_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
+fn one_shot_chat_config(max_tokens: u32, temperature: f32) -> ChatConfig {
+    ChatConfig {
+        max_tokens: Some(max_tokens),
+        temperature: Some(temperature),
+        tool_choice: ToolChoice::None,
+        // One-shot background generation; never replayed within a cache TTL,
+        // so skip cache writes.
+        cache_retention: octos_llm::CacheRetention::None,
+        ..ChatConfig::default()
+    }
+}
+
 impl PersonaService {
     pub fn new(data_dir: PathBuf, llm: Arc<dyn LlmProvider>, interval_secs: u64) -> Self {
         Self {
@@ -194,21 +206,7 @@ impl PersonaService {
             Message::user(user_content),
         ];
 
-        let config = ChatConfig {
-            max_tokens: Some(1024),
-            temperature: Some(0.7),
-            tool_choice: ToolChoice::None,
-            stop_sequences: vec![],
-            reasoning_effort: None,
-            response_format: None,
-            context_management: None,
-            sampling_params: None,
-            // One-shot persona generation; the prompt is never replayed
-            // within a cache TTL, so skip cache writes.
-            cache_retention: octos_llm::CacheRetention::None,
-            prompt_cache_context: None,
-            media_scope_root: None,
-        };
+        let config = one_shot_chat_config(1024, 0.7);
 
         match self.llm.chat(&messages, &[], &config).await {
             Ok(response) => {
@@ -284,20 +282,23 @@ impl PersonaService {
                 Err(_) => continue,
             };
 
-            // Parse last N messages from JSONL (skip header line)
-            let lines: Vec<&str> = content.lines().collect();
-            let start = if lines.len() > MAX_MSGS_PER_SESSION + 1 {
-                lines.len() - MAX_MSGS_PER_SESSION
-            } else {
-                1
-            };
+            // Parse last N messages from JSONL (skip header line) using a
+            // bounded ring buffer so large transcripts don't allocate a full
+            // `Vec<&str>` of every line.
+            let mut tail: std::collections::VecDeque<&str> =
+                std::collections::VecDeque::with_capacity(MAX_MSGS_PER_SESSION);
+            for line in content.lines().skip(1) {
+                if tail.len() == MAX_MSGS_PER_SESSION {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+            }
 
-            for line in &lines[start..] {
+            for line in tail {
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
                     continue;
                 };
-                let role_str = val.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                let role_label = match role_str {
+                let role_label = match val.get("role").and_then(|r| r.as_str()).unwrap_or("") {
                     "user" => "User",
                     "assistant" => "Assistant",
                     _ => continue,
@@ -310,11 +311,7 @@ impl PersonaService {
                 out.push_str(role_label);
                 out.push_str(": ");
                 if msg_content.len() > 500 {
-                    // Find a valid UTF-8 char boundary at or before byte 500
-                    let mut end = 500;
-                    while end > 0 && !msg_content.is_char_boundary(end) {
-                        end -= 1;
-                    }
+                    let end = msg_content.floor_char_boundary(500);
                     out.push_str(&msg_content[..end]);
                     out.push_str("...");
                 } else {
@@ -342,21 +339,7 @@ impl PersonaService {
             Message::user(STATUS_WORDS_META_PROMPT),
         ];
 
-        let config = ChatConfig {
-            max_tokens: Some(2048),
-            temperature: Some(0.9),
-            tool_choice: ToolChoice::None,
-            stop_sequences: vec![],
-            reasoning_effort: None,
-            response_format: None,
-            context_management: None,
-            sampling_params: None,
-            // One-shot status-words generation; never replayed within a
-            // cache TTL, so skip cache writes.
-            cache_retention: octos_llm::CacheRetention::None,
-            prompt_cache_context: None,
-            media_scope_root: None,
-        };
+        let config = one_shot_chat_config(2048, 0.9);
 
         match self.llm.chat(&messages, &[], &config).await {
             Ok(response) => {

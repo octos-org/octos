@@ -106,6 +106,15 @@ pub fn downloads_allowed(config_flag: Option<bool>) -> bool {
     config_flag.unwrap_or(true)
 }
 
+fn active_downloads() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ACTIVE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
 /// Start a background download of the default model without blocking a
 /// session/profile bootstrap. Existing fetch locking and SHA verification are
 /// shared with the synchronous path, and duplicate first-use callers coalesce.
@@ -113,17 +122,9 @@ pub fn spawn_default_model_download(data_dir: &Path, download: bool) {
     if !downloads_allowed(Some(download)) || model_status(data_dir).complete {
         return;
     }
-    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-        std::sync::OnceLock::new();
     let key = data_dir.to_path_buf();
-    {
-        let mut active = ACTIVE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !active.insert(key.clone()) {
-            return;
-        }
+    if !active_downloads().insert(key.clone()) {
+        return;
     }
     if let Err(error) = std::thread::Builder::new()
         .name("octos-model-download-background".into())
@@ -131,19 +132,11 @@ pub fn spawn_default_model_download(data_dir: &Path, download: bool) {
             if let Err(error) = ensure_default_model(&key, true) {
                 tracing::warn!(%error, "background default embedding model download failed");
             }
-            ACTIVE
-                .get_or_init(Default::default)
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&key);
+            active_downloads().remove(&key);
         })
     {
         tracing::warn!(%error, "failed to spawn background model download");
-        ACTIVE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(data_dir);
+        active_downloads().remove(data_dir);
     }
 }
 

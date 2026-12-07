@@ -391,7 +391,8 @@ pub fn cmd_list(skills_dir: &Path) -> Result<()> {
     println!("{}", "=".repeat(50));
     println!();
 
-    if !skills_dir.exists() {
+    let entries = list_skills(skills_dir)?;
+    if entries.is_empty() {
         println!("  {}", "No skills installed.".dimmed());
         println!();
         println!(
@@ -402,67 +403,29 @@ pub fn cmd_list(skills_dir: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let mut count = 0;
-    // Dot-directories are never installed skills: they are the in-flight
-    // reviewed-install staging and rollback trees (UPCR-2026-R48CB467B) and
-    // platform metadata droppings.
-    let mut entries: Vec<_> = std::fs::read_dir(skills_dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .filter(|e| e.path().join("SKILL.md").exists())
-        .collect();
-    entries.sort_by_key(|e| e.file_name());
-
     for entry in &entries {
-        let name = entry.file_name().to_string_lossy().to_string();
         let mut extras = Vec::new();
-
-        // Show version from frontmatter if available
-        if let Ok(content) = std::fs::read_to_string(entry.path().join("SKILL.md")) {
-            if let Some(ver) = extract_fm_value(&content, "version") {
-                extras.push(format!("v{ver}"));
-            }
+        if let Some(ver) = &entry.version {
+            extras.push(format!("v{ver}"));
         }
-        // Show tools indicator if manifest.json exists
-        if entry.path().join("manifest.json").exists() {
-            if let Ok(manifest) = std::fs::read_to_string(entry.path().join("manifest.json")) {
-                let tool_count = manifest.matches("\"name\"").count().saturating_sub(1);
-                if tool_count > 0 {
-                    extras.push(format!("[{tool_count} tool(s)]"));
-                }
-            }
+        if entry.tool_count > 0 {
+            extras.push(format!("[{} tool(s)]", entry.tool_count));
         }
-        // Show source
-        if entry.path().join(".source").exists() {
-            if let Ok(source_str) = std::fs::read_to_string(entry.path().join(".source")) {
-                if let Ok(source) = serde_json::from_str::<SourceInfo>(&source_str) {
-                    extras.push(format!("from {}", source.repo));
-                }
-            }
+        if let Some(repo) = &entry.source_repo {
+            extras.push(format!("from {repo}"));
         }
-        if let Ok(Some(dev)) = source_runtime::read_dev_marker(&entry.path()) {
+        if let Ok(Some(dev)) = source_runtime::read_dev_marker(&skills_dir.join(&entry.name)) {
             extras.push(match &dev.pinned_from {
                 Some(origin) => format!("dev, pinned copy of {}", origin.display()),
                 None => format!("dev, runs from {}", dev.source.display()),
             });
         }
-
         let extras_str = if extras.is_empty() {
             String::new()
         } else {
             format!("  {}", extras.join("  "))
         };
-        println!("  {} {}", name.cyan(), extras_str.dimmed());
-        count += 1;
-    }
-
-    if count == 0 {
-        println!("  {}", "No skills installed.".dimmed());
-        println!();
-        println!(
-            "  Install system skills: {}",
-            "octos skills install octos-org/system-skills".cyan()
-        );
+        println!("  {} {}", entry.name.cyan(), extras_str.dimmed());
     }
 
     println!();
@@ -670,21 +633,12 @@ impl RepoSpec {
             .filter(|segment| !segment.is_empty())
             .collect();
         match segments.len() {
-            2 => Ok(Self {
+            2.. => Ok(Self {
                 source: format!("{}/{}", segments[0], segments[1]),
                 requested_source: trimmed.to_string(),
                 clone_url: github_clone_url(segments[0], segments[1]),
                 repo_name: segments[1].to_string(),
-                subdir: None,
-                github_shorthand: true,
-                github_user: Some(segments[0].to_string()),
-            }),
-            3.. => Ok(Self {
-                source: format!("{}/{}", segments[0], segments[1]),
-                requested_source: trimmed.to_string(),
-                clone_url: github_clone_url(segments[0], segments[1]),
-                repo_name: segments[1].to_string(),
-                subdir: Some(segments[2..].join("/")),
+                subdir: (segments.len() > 2).then(|| segments[2..].join("/")),
                 github_shorthand: true,
                 github_user: Some(segments[0].to_string()),
             }),
@@ -731,16 +685,20 @@ pub fn cmd_install(skills_dir: &Path, repo: &str, force: bool, branch: &str) -> 
     Ok(())
 }
 
+fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .wrap_err("failed to create HTTP client")
+}
+
 fn fetch_registry() -> Result<Vec<RegistryEntry>> {
     fetch_registry_from(None)
 }
 
 fn fetch_registry_from(registry_url: Option<&str>) -> Result<Vec<RegistryEntry>> {
     let url = resolve_registry_url(registry_url);
-    reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .wrap_err("failed to create HTTP client")?
+    http_client(15)?
         .get(&url)
         .send()
         .wrap_err_with(|| format!("failed to fetch registry from {url}"))?
@@ -857,6 +815,22 @@ pub fn cmd_install_all(skills_dir: &Path, force: bool, branch: &str) -> Result<(
     Ok(())
 }
 
+/// Stage and install one skill tree from a cloned repo into `dest`.
+fn install_cloned_tree(src: &Path, dest: &Path) -> Result<()> {
+    // Remote proof/build happens in the temp clone before touching
+    // any existing live install.
+    maybe_install_binary(src, false)?;
+    source_runtime::clear_for_installed_tree(dest)?;
+    copy_dir_recursive(src, dest)
+}
+
+fn print_skip_existing(label: &str) {
+    println!(
+        "  {} {label} already exists (use --force to overwrite)",
+        "SKIP".yellow()
+    );
+}
+
 fn install_via_git_result(
     skills_dir: &Path,
     spec: &RepoSpec,
@@ -924,152 +898,97 @@ fn install_via_git_result(
         if will_copy_target {
             validate_skill_manifest(&src)?;
         }
-        let shared_deps: Vec<String> = {
-            let skill_md_path = src.join("SKILL.md");
-            if skill_md_path.exists() {
-                let content = std::fs::read_to_string(&skill_md_path)?;
-                find_shared_deps(&content, &clone_dir, &name)
-            } else {
-                Vec::new()
-            }
-        };
+        let shared_deps: Vec<String> = std::fs::read_to_string(src.join("SKILL.md"))
+            .ok()
+            .map(|content| find_shared_deps(&content, &clone_dir, &name))
+            .unwrap_or_default();
         // Validate only the deps the copy loop will actually touch.
         for dep in &shared_deps {
-            let dep_dest = skills_dir.join(dep);
-            let will_copy = !dep_dest.exists() || force;
-            if will_copy {
+            if !skills_dir.join(dep).exists() || force {
                 validate_skill_manifest(&clone_dir.join(dep))?;
             }
         }
 
         // Install the target skill/dir
         if !will_copy_target {
-            println!(
-                "  {} '{}' already exists (use --force to overwrite)",
-                "SKIP".yellow(),
-                name
-            );
-            skipped.push(name.clone());
+            print_skip_existing(&format!("'{name}'"));
+            skipped.push(name);
         } else {
-            // Remote proof/build happens in the temp clone before touching
-            // any existing live install.
-            maybe_install_binary(&src, false)?;
-            source_runtime::clear_for_installed_tree(&dest)?;
-            copy_dir_recursive(&src, &dest)?;
+            install_cloned_tree(&src, &dest)?;
             if src.join("SKILL.md").exists() {
-                installed.push(name.clone());
+                installed.push(name);
             } else {
-                deps_installed.push(name.clone());
+                deps_installed.push(name);
             }
         }
 
         // Now copy every shared dep we already validated above.
         for dep in shared_deps {
-            let dep_src = clone_dir.join(&dep);
             let dep_dest = skills_dir.join(&dep);
             if dep_dest.exists() && !force {
-                println!(
-                    "  {} dependency '{}' already exists (use --force to overwrite)",
-                    "SKIP".yellow(),
-                    dep
-                );
+                print_skip_existing(&format!("dependency '{dep}'"));
             } else {
-                maybe_install_binary(&dep_src, false)?;
-                source_runtime::clear_for_installed_tree(&dep_dest)?;
-                copy_dir_recursive(&dep_src, &dep_dest)?;
+                install_cloned_tree(&clone_dir.join(&dep), &dep_dest)?;
                 deps_installed.push(dep);
             }
         }
-    } else {
-        // Whole-repo install: check if root is a single skill or multi-skill
-        if clone_dir.join("SKILL.md").exists() {
-            // Single-skill repo: install as repo_name/
-            let dest = skills_dir.join(&spec.repo_name);
-            let will_copy = !dest.exists() || force;
-            // RFC-2: validate only when we'll actually copy — a
-            // skip path preserves the user's existing install.
-            if will_copy {
-                validate_skill_manifest(&clone_dir)?;
-            }
-            if !will_copy {
-                println!(
-                    "  {} '{}' already exists (use --force to overwrite)",
-                    "SKIP".yellow(),
-                    spec.repo_name
-                );
-                skipped.push(spec.repo_name.clone());
-            } else {
-                maybe_install_binary(&clone_dir, false)?;
-                source_runtime::clear_for_installed_tree(&dest)?;
-                copy_dir_recursive(&clone_dir, &dest)?;
-                installed.push(spec.repo_name.clone());
-            }
+    } else if clone_dir.join("SKILL.md").exists() {
+        // Single-skill repo: install as repo_name/
+        let dest = skills_dir.join(&spec.repo_name);
+        // RFC-2: validate only when we'll actually copy — a
+        // skip path preserves the user's existing install.
+        if dest.exists() && !force {
+            print_skip_existing(&format!("'{}'", spec.repo_name));
+            skipped.push(spec.repo_name.clone());
         } else {
-            // Multi-skill repo: pre-flight validate every subdir we
-            // intend to copy before touching the skills dir. Skip-
-            // only subdirs are NOT validated so a malformed sibling
-            // in the cloned repo doesn't block users whose existing
-            // installs are unrelated.
-            let mut multi_copies: Vec<(PathBuf, String)> = Vec::new();
-            for entry in std::fs::read_dir(&clone_dir)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let dest = skills_dir.join(&name);
-                let will_copy = !dest.exists() || force;
-                if will_copy {
-                    validate_skill_manifest(&entry.path())?;
-                    multi_copies.push((entry.path(), name));
-                } else {
-                    println!(
-                        "  {} '{}' already exists (use --force to overwrite)",
-                        "SKIP".yellow(),
-                        name
-                    );
-                    skipped.push(name);
-                }
+            validate_skill_manifest(&clone_dir)?;
+            install_cloned_tree(&clone_dir, &dest)?;
+            installed.push(spec.repo_name.clone());
+        }
+    } else {
+        // Multi-skill repo: pre-flight validate every subdir we
+        // intend to copy before touching the skills dir. Skip-
+        // only subdirs are NOT validated so a malformed sibling
+        // in the cloned repo doesn't block users whose existing
+        // installs are unrelated.
+        let mut multi_copies: Vec<(PathBuf, String)> = Vec::new();
+        for entry in std::fs::read_dir(&clone_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
             }
-            // Now actually copy the validated subdirs.
-            for (src_path, name) in multi_copies {
-                maybe_install_binary(&src_path, false)?;
-                let dest = skills_dir.join(&name);
-                source_runtime::clear_for_installed_tree(&dest)?;
-                copy_dir_recursive(&src_path, &dest)?;
-
-                if src_path.join("SKILL.md").exists() {
-                    installed.push(name);
-                } else {
-                    deps_installed.push(name);
-                }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            if !skills_dir.join(&name).exists() || force {
+                validate_skill_manifest(&entry.path())?;
+                multi_copies.push((entry.path(), name));
+            } else {
+                print_skip_existing(&format!("'{name}'"));
+                skipped.push(name);
+            }
+        }
+        // Now actually copy the validated subdirs.
+        for (src_path, name) in multi_copies {
+            install_cloned_tree(&src_path, &skills_dir.join(&name))?;
+            if src_path.join("SKILL.md").exists() {
+                installed.push(name);
+            } else {
+                deps_installed.push(name);
             }
         }
     }
 
-    // Run npm install only after the existing explicit environment opt-in;
-    // package postinstall scripts are arbitrary third-party code.
+    // Run npm install (explicit opt-in only — package postinstall scripts are
+    // arbitrary third-party code), write `.source`, and run hardware lifecycle
+    // phases for each installed skill/dep.
+    let npm_opted_in = std::env::var("OCTOS_SKILLS_NPM_INSTALL").as_deref() == Ok("1");
     for name in installed.iter().chain(deps_installed.iter()) {
         let dir = skills_dir.join(name);
-        let opted_in = std::env::var("OCTOS_SKILLS_NPM_INSTALL").as_deref() == Ok("1");
-        maybe_npm_install(&dir, opted_in)?;
-    }
-
-    // Write .source tracking file for each installed skill
-    for name in installed.iter().chain(deps_installed.iter()) {
-        let dest = skills_dir.join(name);
-        write_source_info(&dest, spec, branch)?;
-    }
-
-    // Run hardware lifecycle phases for each installed skill that has a
-    // manifest.json. Skills without manifest.json (SKILL.md-only, shared dep
-    // dirs) are silently skipped inside `run_activate_lifecycle`.
-    for name in installed.iter().chain(deps_installed.iter()) {
-        let dest = skills_dir.join(name);
-        run_activate_lifecycle(&dest, name, false)?;
+        maybe_npm_install(&dir, npm_opted_in)?;
+        write_source_info(&dir, spec, branch)?;
+        run_activate_lifecycle(&dir, name, false)?;
     }
 
     Ok(InstallResult {
@@ -1099,10 +1018,7 @@ fn install_via_http(skills_dir: &Path, spec: &RepoSpec, force: bool, branch: &st
     );
     println!("Fetching {}...", url.dimmed());
 
-    let body = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .wrap_err("failed to create HTTP client")?
+    let body = http_client(15)?
         .get(&url)
         .send()
         .wrap_err_with(|| format!("failed to fetch {url}"))?;
@@ -1149,23 +1065,21 @@ fn github_user(spec: &RepoSpec) -> Result<&str> {
         .ok_or_else(|| eyre::eyre!("raw HTTP fallback only supports GitHub shorthand sources"))
 }
 
+/// Slice the raw frontmatter text between leading `---` fences.
+fn frontmatter_block(content: &str) -> Option<&str> {
+    let after_first = content
+        .trim_start()
+        .strip_prefix("---")?
+        .trim_start_matches(['\r', '\n']);
+    Some(&after_first[..after_first.find("\n---")?])
+}
+
 /// Extract a frontmatter value from raw SKILL.md content (simple helper for display).
 fn extract_fm_value(content: &str, key: &str) -> Option<String> {
-    let trimmed = content.trim_start();
-    if !trimmed.starts_with("---") {
-        return None;
-    }
-    let after_first = trimmed[3..].trim_start_matches(['\r', '\n']);
-    let end = after_first.find("\n---")?;
-    let fm_text = &after_first[..end];
-    let prefix = format!("{key}:");
+    let fm_text = frontmatter_block(content)?;
     fm_text.lines().find_map(|line| {
-        let line = line.trim();
-        if line.starts_with(&prefix) {
-            Some(line[prefix.len()..].trim().to_string())
-        } else {
-            None
-        }
+        let (k, v) = line.trim().split_once(':')?;
+        (k == key).then(|| v.trim().to_string())
     })
 }
 
@@ -1202,23 +1116,17 @@ pub fn cmd_info(skills_dir: &Path, name: &str) -> Result<()> {
 
     // Frontmatter fields
     println!("  {}    {}", "Name:".dimmed(), name.cyan());
-    if let Some(desc) = extract_fm_value(&content, "description") {
-        println!("  {}    {}", "Desc:".dimmed(), desc);
-    }
-    if let Some(ver) = extract_fm_value(&content, "version") {
-        println!("  {} {}", "Version:".dimmed(), ver);
-    }
-    if let Some(author) = extract_fm_value(&content, "author") {
-        println!("  {}  {}", "Author:".dimmed(), author);
-    }
-    if let Some(always) = extract_fm_value(&content, "always") {
-        println!("  {}  {}", "Always:".dimmed(), always);
-    }
-    if let Some(bins) = extract_fm_value(&content, "requires_bins") {
-        println!("  {}    {}", "Bins:".dimmed(), bins);
-    }
-    if let Some(envs) = extract_fm_value(&content, "requires_env") {
-        println!("  {}     {}", "Env:".dimmed(), envs);
+    for (key, label) in [
+        ("description", "Desc:   "),
+        ("version", "Version:"),
+        ("author", "Author: "),
+        ("always", "Always: "),
+        ("requires_bins", "Bins:   "),
+        ("requires_env", "Env:    "),
+    ] {
+        if let Some(val) = extract_fm_value(&content, key) {
+            println!("  {} {}", label.dimmed(), val);
+        }
     }
 
     // Tools (manifest.json)
@@ -1400,9 +1308,7 @@ fn lookup_registry_binaries(
     let url = resolve_registry_url(registry_url);
     // Transport absence keeps the existing local/source-development path;
     // a registry response that did arrive but is corrupt/stale must fail.
-    let response = match reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?
+    let response = match http_client(15)?
         .get(url)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
@@ -1437,36 +1343,21 @@ fn lookup_registry_binaries(
     }))
 }
 
-/// Verify downloaded remote bytes before any file is written. The public key
-/// comes from the operator, never from the registry response itself.
-fn verify_downloaded_binary(
+/// Verify remote binary bytes before any file is written. The public key
+/// comes from the operator environment, never from the registry response itself.
+fn verify_skill_binary(
     dir: &Path,
     bytes: &[u8],
     sha256: Option<&str>,
     signature: Option<&str>,
-) -> Result<()> {
-    verify_downloaded_binary_with_trust(
-        dir,
-        bytes,
-        sha256,
-        signature,
-        std::env::var(octos_plugin::integrity::HUB_TRUST_PUBLIC_KEY_ENV)
-            .ok()
-            .as_deref(),
-    )
-}
-
-fn verify_downloaded_binary_with_trust(
-    dir: &Path,
-    bytes: &[u8],
-    sha256: Option<&str>,
-    signature: Option<&str>,
-    trusted_public_key: Option<&str>,
+    source_commit: Option<&str>,
+    reviewed_at: Option<&str>,
 ) -> Result<()> {
     let package = dir
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| eyre::eyre!("skill install directory has no valid package name"))?;
+    let trusted_public_key = std::env::var(octos_plugin::integrity::HUB_TRUST_PUBLIC_KEY_ENV).ok();
     octos_plugin::integrity::verify_remote_binary(
         bytes,
         octos_plugin::integrity::RemoteBinaryProof {
@@ -1474,143 +1365,58 @@ fn verify_downloaded_binary_with_trust(
             signature,
             package,
             platform: &platform_key(),
-            source_commit: None,
-            reviewed_at: None,
-            trusted_public_key,
+            source_commit,
+            reviewed_at,
+            trusted_public_key: trusted_public_key.as_deref(),
         },
     )
 }
 
-/// Download a pre-built binary from registry binary info.
-/// Returns true only after a trusted signature and matching digest verify.
-fn download_binary(dir: &Path, registry: &RegistryBinarySet) -> Result<bool> {
-    let key = platform_key();
-    let info = match registry.binaries.get(&key) {
-        Some(info) => info,
-        None => {
-            println!(
-                "  {} No pre-built binary for {} (available: {})",
-                "WARN".yellow(),
-                key,
-                registry
-                    .binaries
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            return Ok(false);
-        }
-    };
-
-    if info.url.trim().is_empty() {
-        eyre::bail!("registry binary entry has an empty URL");
+/// Extract the first regular file from a `.tar.gz`/`.tgz` archive (capped by
+/// `ARCHIVE_ENTRY_CAP_BYTES`), or return the raw bytes for non-archive URLs.
+/// Member names are never used as paths, preventing archive traversal.
+fn extract_binary_payload(url: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    if !(url.ends_with(".tar.gz") || url.ends_with(".tgz")) {
+        return Ok(Some(bytes.to_vec()));
     }
-    println!("  Downloading binary for {}...", key.cyan());
-
-    let response = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .wrap_err("failed to create HTTP client")?
-        .get(&info.url)
-        .send()
-        .wrap_err_with(|| format!("failed to download binary from {}", info.url))?;
-
-    if !response.status().is_success() {
-        println!(
-            "  {} Download failed (HTTP {})",
-            "WARN".yellow(),
-            response.status()
-        );
-        return Ok(false);
-    }
-
-    // R-24: cap the download — the 120s timeout bounds time, not bytes.
-    let bytes = octos_core::bounded_read::read_to_end_capped(
-        response,
-        octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES,
-    )
-    .wrap_err_with(|| {
-        format!(
-            "failed to read binary response (exceeded {} byte cap)",
-            octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES
-        )
-    })?;
-
-    let package = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| eyre::eyre!("skill install directory has no valid package name"))?;
-    octos_plugin::integrity::verify_remote_binary(
-        &bytes,
-        octos_plugin::integrity::RemoteBinaryProof {
-            sha256: info.sha256.as_deref(),
-            signature: info.signature.as_deref(),
-            package,
-            platform: &key,
-            source_commit: Some(&registry.source_commit),
-            reviewed_at: Some(&registry.reviewed_at),
-            trusted_public_key: std::env::var(octos_plugin::integrity::HUB_TRUST_PUBLIC_KEY_ENV)
-                .ok()
-                .as_deref(),
-        },
-    )?;
-    println!("  {} Signature and hash verified", "OK".green());
-
-    let dest = dir.join("main");
-
-    if info.url.ends_with(".tar.gz") || info.url.ends_with(".tgz") {
-        let gz = flate2::read::GzDecoder::new(&bytes[..]);
-        let mut archive = tar::Archive::new(gz);
-        let mut found = false;
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            if entry.header().entry_type().is_file() {
-                // R-24: cap the decompressed member before writing anything.
-                let buf = octos_core::bounded_read::read_to_end_capped(
-                    &mut entry,
-                    octos_core::bounded_read::ARCHIVE_ENTRY_CAP_BYTES,
-                )
-                .wrap_err("archive member exceeded the extraction byte cap")?;
-                std::fs::write(&dest, &buf)?;
-                found = true;
-                break;
-            }
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_file() {
+            // R-24: cap the decompressed member before writing anything.
+            let buf = octos_core::bounded_read::read_to_end_capped(
+                &mut entry,
+                octos_core::bounded_read::ARCHIVE_ENTRY_CAP_BYTES,
+            )
+            .wrap_err("archive member exceeded the extraction byte cap")?;
+            return Ok(Some(buf));
         }
-        if !found {
-            println!("  {} No file found in archive", "WARN".yellow());
-            return Ok(false);
-        }
-    } else {
-        std::fs::write(&dest, &bytes)?;
     }
+    Ok(None)
+}
 
+fn set_executable_mode(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
-
-    println!(
-        "  {} Downloaded binary ({} bytes)",
-        "OK".green(),
-        bytes.len()
-    );
-    Ok(true)
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
-/// Download a binary from a direct URL with mandatory signed SHA-256 proof.
-/// Supports both raw binaries and `.tar.gz` archives (auto-detected from URL).
+/// Download a pre-built binary from `url`, verify its signature and SHA-256
+/// proof, extract if archived, and install it as `dir/main`.
+/// Returns true only after a trusted signature and matching digest verify.
 fn download_binary_from_url(
     dir: &Path,
     url: &str,
     sha256: Option<&str>,
     signature: Option<&str>,
+    provenance: Option<(&str, &str)>,
 ) -> Result<bool> {
-    let response = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .wrap_err("failed to create HTTP client")?
+    let response = http_client(120)?
         .get(url)
         .send()
         .wrap_err_with(|| format!("failed to download binary from {url}"))?;
@@ -1636,42 +1442,17 @@ fn download_binary_from_url(
         )
     })?;
 
-    verify_downloaded_binary(dir, &bytes, sha256, signature)?;
+    let (source_commit, reviewed_at) = provenance.unzip();
+    verify_skill_binary(dir, &bytes, sha256, signature, source_commit, reviewed_at)?;
     println!("  {} Signature and hash verified", "OK".green());
 
+    let Some(payload) = extract_binary_payload(url, &bytes)? else {
+        println!("  {} No file found in archive", "WARN".yellow());
+        return Ok(false);
+    };
     let dest = dir.join("main");
-
-    if url.ends_with(".tar.gz") || url.ends_with(".tgz") {
-        let gz = flate2::read::GzDecoder::new(&bytes[..]);
-        let mut archive = tar::Archive::new(gz);
-        let mut found = false;
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            if entry.header().entry_type().is_file() {
-                // R-24: cap the decompressed member before writing anything.
-                let buf = octos_core::bounded_read::read_to_end_capped(
-                    &mut entry,
-                    octos_core::bounded_read::ARCHIVE_ENTRY_CAP_BYTES,
-                )
-                .wrap_err("archive member exceeded the extraction byte cap")?;
-                std::fs::write(&dest, &buf)?;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            println!("  {} No file found in archive", "WARN".yellow());
-            return Ok(false);
-        }
-    } else {
-        std::fs::write(&dest, &bytes)?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
-    }
+    std::fs::write(&dest, &payload)?;
+    set_executable_mode(&dest)?;
 
     println!(
         "  {} Downloaded binary ({} bytes)",
@@ -1679,6 +1460,37 @@ fn download_binary_from_url(
         bytes.len()
     );
     Ok(true)
+}
+
+/// Download a pre-built binary from registry binary info.
+/// Returns true only after a trusted signature and matching digest verify.
+fn download_binary(dir: &Path, registry: &RegistryBinarySet) -> Result<bool> {
+    let key = platform_key();
+    let Some(info) = registry.binaries.get(&key) else {
+        println!(
+            "  {} No pre-built binary for {} (available: {})",
+            "WARN".yellow(),
+            key,
+            registry
+                .binaries
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return Ok(false);
+    };
+    if info.url.trim().is_empty() {
+        eyre::bail!("registry binary entry has an empty URL");
+    }
+    println!("  Downloading binary for {}...", key.cyan());
+    download_binary_from_url(
+        dir,
+        &info.url,
+        info.sha256.as_deref(),
+        info.signature.as_deref(),
+        Some((&registry.source_commit, &registry.reviewed_at)),
+    )
 }
 
 /// Install binary for skill package.
@@ -1739,6 +1551,7 @@ fn maybe_install_binary(dir: &Path, trusted_local: bool) -> Result<()> {
                 &info.url,
                 info.sha256.as_deref(),
                 info.signature.as_deref(),
+                None,
             )? {
                 // Log installation
                 install_main_to_cargo_bin(dir, &manifest.name);
@@ -1827,18 +1640,9 @@ fn maybe_cargo_build_with(dir: &Path, opted_in: bool) -> Result<()> {
                     };
                     let bin_path = target_dir.join(&bin_name);
                     if bin_path.exists() {
-                        std::fs::copy(
-                            &bin_path,
-                            dir.join(if cfg!(windows) { "main.exe" } else { "main" }),
-                        )?;
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            std::fs::set_permissions(
-                                dir.join("main"),
-                                std::fs::Permissions::from_mode(0o755),
-                            )?;
-                        }
+                        let dest_main = dir.join(if cfg!(windows) { "main.exe" } else { "main" });
+                        std::fs::copy(&bin_path, &dest_main)?;
+                        set_executable_mode(&dest_main)?;
                         // Log installation
                         install_main_to_cargo_bin(dir, name);
                         println!("  {} Built and installed binary '{}'", "OK".green(), name);
@@ -1863,23 +1667,13 @@ fn verify_bundled_remote_binary(
         octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES,
     )
     .wrap_err("bundled remote executable exceeded the size cap")?;
-    let package = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| eyre::eyre!("skill install directory has no valid package name"))?;
-    octos_plugin::integrity::verify_remote_binary(
+    verify_skill_binary(
+        dir,
         &bytes,
-        octos_plugin::integrity::RemoteBinaryProof {
-            sha256: manifest.sha256.as_deref(),
-            signature: manifest.signature.as_deref(),
-            package,
-            platform: &platform_key(),
-            source_commit: None,
-            reviewed_at: None,
-            trusted_public_key: std::env::var(octos_plugin::integrity::HUB_TRUST_PUBLIC_KEY_ENV)
-                .ok()
-                .as_deref(),
-        },
+        manifest.sha256.as_deref(),
+        manifest.signature.as_deref(),
+        None,
+        None,
     )
 }
 
@@ -1917,8 +1711,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 /// Scan SKILL.md for references to sibling directories (shared deps).
 /// Looks for patterns like `~/.octos/skills/XXX/` where XXX is a sibling dir in the clone.
 fn find_shared_deps(skill_md: &str, clone_dir: &Path, self_name: &str) -> Vec<String> {
+    static DEP_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re =
+        DEP_RE.get_or_init(|| regex::Regex::new(r"~/.octos/skills/([a-zA-Z0-9_-]+)/").unwrap());
     let mut deps = Vec::new();
-    let re = regex::Regex::new(r"~/.octos/skills/([a-zA-Z0-9_-]+)/").unwrap();
     for cap in re.captures_iter(skill_md) {
         let dep_name = cap[1].to_string();
         if dep_name == self_name {
@@ -2132,6 +1928,23 @@ fn reviewed_err(kind: &'static str, message: impl Into<String>) -> eyre::Report 
 }
 
 #[cfg(feature = "api")]
+trait ReviewedResultExt<T> {
+    fn rev_err(self, kind: &'static str, context: &str) -> Result<T>;
+    fn rev_err_alt(self, kind: &'static str, context: &str) -> Result<T>;
+}
+
+#[cfg(feature = "api")]
+impl<T, E: std::fmt::Display> ReviewedResultExt<T> for std::result::Result<T, E> {
+    fn rev_err(self, kind: &'static str, context: &str) -> Result<T> {
+        self.map_err(|error| reviewed_err(kind, format!("{context}: {error}")))
+    }
+
+    fn rev_err_alt(self, kind: &'static str, context: &str) -> Result<T> {
+        self.map_err(|error| reviewed_err(kind, format!("{context}: {error:#}")))
+    }
+}
+
+#[cfg(feature = "api")]
 fn is_hex_string(value: &str, len: usize) -> bool {
     value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -2299,12 +2112,9 @@ fn resolve_reviewed_install(
 /// must equal the reviewed commit or the install fails.
 #[cfg(feature = "api")]
 fn checkout_source_at_commit(repo: &str, commit: &str, dest: &Path) -> Result<()> {
-    let spec = RepoSpec::parse(repo).map_err(|error| {
-        reviewed_err(
-            "reviewed_install_invalid_params",
-            format!("repo is not installable: {error:#}"),
-        )
-    })?;
+    const FETCH_ERR: &str = "reviewed_install_fetch_failed";
+    let spec = RepoSpec::parse(repo)
+        .rev_err_alt("reviewed_install_invalid_params", "repo is not installable")?;
     let run = |args: &[&str]| -> Result<std::process::Output> {
         std::process::Command::new("git")
             .arg("-C")
@@ -2313,36 +2123,25 @@ fn checkout_source_at_commit(repo: &str, commit: &str, dest: &Path) -> Result<()
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
-            .map_err(|error| {
-                reviewed_err(
-                    "reviewed_install_fetch_failed",
-                    format!("git not available: {error}"),
-                )
-            })
+            .rev_err(FETCH_ERR, "git not available")
     };
-    std::fs::create_dir_all(dest).map_err(|error| {
-        reviewed_err(
-            "reviewed_install_fetch_failed",
-            format!("failed to create the clone directory: {error}"),
-        )
-    })?;
-    let init = run(&["init", "-q"])?;
-    if !init.status.success() {
-        return Err(reviewed_err(
-            "reviewed_install_fetch_failed",
-            format!("git init failed: {}", String::from_utf8_lossy(&init.stderr)),
-        ));
-    }
-    let remote = run(&["remote", "add", "origin", &spec.clone_url])?;
-    if !remote.status.success() {
-        return Err(reviewed_err(
-            "reviewed_install_fetch_failed",
-            format!(
-                "git remote add failed: {}",
-                String::from_utf8_lossy(&remote.stderr)
-            ),
-        ));
-    }
+    let run_checked = |args: &[&str], label: &str| -> Result<()> {
+        let out = run(args)?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(reviewed_err(
+                FETCH_ERR,
+                format!("{label}: {}", String::from_utf8_lossy(&out.stderr)),
+            ))
+        }
+    };
+    std::fs::create_dir_all(dest).rev_err(FETCH_ERR, "failed to create the clone directory")?;
+    run_checked(&["init", "-q"], "git init failed")?;
+    run_checked(
+        &["remote", "add", "origin", &spec.clone_url],
+        "git remote add failed",
+    )?;
     // Preferred path: fetch exactly the reviewed object. The full-fetch
     // fallback is NOT a different object — the rev-parse gate below still
     // pins HEAD to the reviewed commit.
@@ -2352,23 +2151,17 @@ fn checkout_source_at_commit(repo: &str, commit: &str, dest: &Path) -> Result<()
         && !run(&["fetch", "-q", "origin"])?.status.success()
     {
         return Err(reviewed_err(
-            "reviewed_install_fetch_failed",
+            FETCH_ERR,
             format!(
                 "the reviewed commit {commit} is not fetchable from {}",
                 spec.clone_url
             ),
         ));
     }
-    let checkout = run(&["checkout", "-q", "--detach", commit])?;
-    if !checkout.status.success() {
-        return Err(reviewed_err(
-            "reviewed_install_fetch_failed",
-            format!(
-                "failed to check out the reviewed commit {commit}: {}",
-                String::from_utf8_lossy(&checkout.stderr)
-            ),
-        ));
-    }
+    run_checked(
+        &["checkout", "-q", "--detach", commit],
+        &format!("failed to check out the reviewed commit {commit}"),
+    )?;
     let head = run(&["rev-parse", "HEAD"])?;
     let head = String::from_utf8_lossy(&head.stdout).trim().to_lowercase();
     if !head.is_empty() && head == commit.to_lowercase() {
@@ -2388,36 +2181,20 @@ fn checkout_source_at_commit(repo: &str, commit: &str, dest: &Path) -> Result<()
 /// traverse out of the staging directory).
 #[cfg(feature = "api")]
 fn copy_reviewed_tree(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst).map_err(|error| {
-        reviewed_err(
-            "reviewed_install_publish_failed",
-            format!("failed to create the staging directory: {error}"),
-        )
-    })?;
-    for entry in std::fs::read_dir(src).map_err(|error| {
-        reviewed_err(
-            "reviewed_install_fetch_failed",
-            format!("failed to read the reviewed tree: {error}"),
-        )
-    })? {
-        let entry = entry.map_err(|error| {
-            reviewed_err(
-                "reviewed_install_fetch_failed",
-                format!("failed to read the reviewed tree: {error}"),
-            )
-        })?;
+    const FETCH_ERR: &str = "reviewed_install_fetch_failed";
+    const PUB_ERR: &str = "reviewed_install_publish_failed";
+    std::fs::create_dir_all(dst).rev_err(PUB_ERR, "failed to create the staging directory")?;
+    for entry in std::fs::read_dir(src).rev_err(FETCH_ERR, "failed to read the reviewed tree")? {
+        let entry = entry.rev_err(FETCH_ERR, "failed to read the reviewed tree")?;
         let name = entry.file_name();
         if name == ".git" || name == "node_modules" || name == "target" {
             continue;
         }
         // `file_type` does not follow symlinks: a symlink is caught here
         // before any read of its target.
-        let file_type = entry.file_type().map_err(|error| {
-            reviewed_err(
-                "reviewed_install_fetch_failed",
-                format!("failed to stat a reviewed tree entry: {error}"),
-            )
-        })?;
+        let file_type = entry
+            .file_type()
+            .rev_err(FETCH_ERR, "failed to stat a reviewed tree entry")?;
         if file_type.is_symlink() || (!file_type.is_dir() && !file_type.is_file()) {
             return Err(reviewed_err(
                 "reviewed_install_unsafe_tree",
@@ -2432,12 +2209,8 @@ fn copy_reviewed_tree(src: &Path, dst: &Path) -> Result<()> {
         if file_type.is_dir() {
             copy_reviewed_tree(&src_path, &dst_path)?;
         } else {
-            std::fs::copy(&src_path, &dst_path).map_err(|error| {
-                reviewed_err(
-                    "reviewed_install_publish_failed",
-                    format!("failed to stage {}: {error}", src_path.display()),
-                )
-            })?;
+            std::fs::copy(&src_path, &dst_path)
+                .rev_err(PUB_ERR, &format!("failed to stage {}", src_path.display()))?;
         }
     }
     Ok(())
@@ -2450,55 +2223,44 @@ fn copy_reviewed_tree(src: &Path, dst: &Path) -> Result<()> {
 /// fallback.
 #[cfg(feature = "api")]
 fn download_reviewed_artifact(url: &str) -> Result<Vec<u8>> {
-    let bytes = if let Some(path) = url.strip_prefix("file://") {
-        let file = std::fs::File::open(path).map_err(|error| {
-            reviewed_err(
-                "reviewed_install_fetch_failed",
-                format!("failed to open the reviewed artifact {url}: {error}"),
-            )
-        })?;
-        octos_core::bounded_read::read_to_end_capped(
+    const FETCH_ERR: &str = "reviewed_install_fetch_failed";
+    if let Some(path) = url.strip_prefix("file://") {
+        let file = std::fs::File::open(path).rev_err(
+            FETCH_ERR,
+            &format!("failed to open the reviewed artifact {url}"),
+        )?;
+        return octos_core::bounded_read::read_to_end_capped(
             file,
             octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES,
         )
-        .map_err(|error| {
-            reviewed_err(
-                "reviewed_install_fetch_failed",
-                format!("failed to read the reviewed artifact within the byte cap: {error}"),
-            )
-        })?
-    } else {
-        let response = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .and_then(|client| client.get(url).send())
-            .map_err(|error| {
-                reviewed_err(
-                    "reviewed_install_fetch_failed",
-                    format!("failed to download the reviewed artifact from {url}: {error}"),
-                )
-            })?;
-        if !response.status().is_success() {
-            return Err(reviewed_err(
-                "reviewed_install_fetch_failed",
-                format!(
-                    "the reviewed artifact download failed with HTTP {}",
-                    response.status()
-                ),
-            ));
-        }
-        octos_core::bounded_read::read_to_end_capped(
-            response,
-            octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES,
-        )
-        .map_err(|error| {
-            reviewed_err(
-                "reviewed_install_fetch_failed",
-                format!("the reviewed artifact exceeded the download byte cap: {error}"),
-            )
-        })?
-    };
-    Ok(bytes)
+        .rev_err(
+            FETCH_ERR,
+            "failed to read the reviewed artifact within the byte cap",
+        );
+    }
+    let response = http_client(120)
+        .and_then(|client| client.get(url).send().map_err(Into::into))
+        .rev_err(
+            FETCH_ERR,
+            &format!("failed to download the reviewed artifact from {url}"),
+        )?;
+    if !response.status().is_success() {
+        return Err(reviewed_err(
+            FETCH_ERR,
+            format!(
+                "the reviewed artifact download failed with HTTP {}",
+                response.status()
+            ),
+        ));
+    }
+    octos_core::bounded_read::read_to_end_capped(
+        response,
+        octos_core::bounded_read::SKILL_DOWNLOAD_CAP_BYTES,
+    )
+    .rev_err(
+        FETCH_ERR,
+        "the reviewed artifact exceeded the download byte cap",
+    )
 }
 
 /// Extract the executable payload from the VERIFIED bytes. Archives are
@@ -2507,41 +2269,17 @@ fn download_reviewed_artifact(url: &str) -> Result<Vec<u8>> {
 /// so archive path traversal has no target.
 #[cfg(feature = "api")]
 fn extract_reviewed_binary(url: &str, bytes: &[u8]) -> Result<Vec<u8>> {
-    if !(url.ends_with(".tar.gz") || url.ends_with(".tgz")) {
-        return Ok(bytes.to_vec());
-    }
-    let gz = flate2::read::GzDecoder::new(bytes);
-    let mut archive = tar::Archive::new(gz);
-    let entries = archive.entries().map_err(|error| {
-        reviewed_err(
+    extract_binary_payload(url, bytes)
+        .rev_err_alt(
             "reviewed_install_fetch_failed",
-            format!("the reviewed archive is unreadable: {error}"),
-        )
-    })?;
-    for entry in entries {
-        let mut entry = entry.map_err(|error| {
+            "failed to extract the reviewed archive",
+        )?
+        .ok_or_else(|| {
             reviewed_err(
                 "reviewed_install_fetch_failed",
-                format!("the reviewed archive is corrupt: {error}"),
+                "the reviewed archive contains no regular file",
             )
-        })?;
-        if entry.header().entry_type().is_file() {
-            return octos_core::bounded_read::read_to_end_capped(
-                &mut entry,
-                octos_core::bounded_read::ARCHIVE_ENTRY_CAP_BYTES,
-            )
-            .map_err(|error| {
-                reviewed_err(
-                    "reviewed_install_fetch_failed",
-                    format!("an archive member exceeded the extraction byte cap: {error}"),
-                )
-            });
-        }
-    }
-    Err(reviewed_err(
-        "reviewed_install_fetch_failed",
-        "the reviewed archive contains no regular file",
-    ))
+        })
 }
 
 /// Core of AppUI `profile/skills/install_reviewed` with the registry
@@ -2556,6 +2294,7 @@ pub fn install_reviewed_skill_with_registry(
     registry: Vec<RegistryEntry>,
     trusted_public_key: Option<&str>,
 ) -> Result<ReviewedInstallOutcome> {
+    const PUB_ERR: &str = "reviewed_install_publish_failed";
     validate_reviewed_install_request(request)?;
     let resolved = resolve_reviewed_install(registry, request)?;
     let skill_name = resolved
@@ -2572,12 +2311,8 @@ pub fn install_reviewed_skill_with_registry(
         ));
     }
 
-    std::fs::create_dir_all(skills_dir).map_err(|error| {
-        reviewed_err(
-            "reviewed_install_publish_failed",
-            format!("failed to create the skills directory: {error}"),
-        )
-    })?;
+    std::fs::create_dir_all(skills_dir)
+        .rev_err(PUB_ERR, "failed to create the skills directory")?;
     let dest = skills_dir.join(&skill_name);
     if dest.exists() && !request.force {
         return Err(reviewed_err(
@@ -2593,12 +2328,7 @@ pub fn install_reviewed_skill_with_registry(
     let staging = tempfile::Builder::new()
         .prefix(".reviewed-staging-")
         .tempdir_in(skills_dir)
-        .map_err(|error| {
-            reviewed_err(
-                "reviewed_install_publish_failed",
-                format!("failed to create the staging directory: {error}"),
-            )
-        })?;
+        .rev_err(PUB_ERR, "failed to create the staging directory")?;
     let clone_dir = staging.path().join("clone");
     checkout_source_at_commit(&resolved.entry.repo, &request.source_commit, &clone_dir)?;
     // Locate the reviewed skill inside the pinned tree: the repository root
@@ -2620,12 +2350,10 @@ pub fn install_reviewed_skill_with_registry(
     let staged_skill = staging.path().join(&skill_name);
     copy_reviewed_tree(&payload_src, &staged_skill)?;
     // RFC-2 schema validation runs on the staged tree, before publish.
-    validate_skill_manifest(&staged_skill).map_err(|error| {
-        reviewed_err(
-            "reviewed_install_unsupported_layout",
-            format!("the reviewed skill manifest is invalid: {error:#}"),
-        )
-    })?;
+    validate_skill_manifest(&staged_skill).rev_err_alt(
+        "reviewed_install_unsupported_layout",
+        "the reviewed skill manifest is invalid",
+    )?;
 
     let mut artifact_sha256 = None;
     let mut artifact_bytes = None;
@@ -2649,33 +2377,16 @@ pub fn install_reviewed_skill_with_registry(
                 trusted_public_key,
             },
         )
-        .map_err(|error| {
-            reviewed_err(
-                "reviewed_install_verification_failed",
-                format!("the downloaded artifact failed verification: {error:#}"),
-            )
-        })?;
+        .rev_err_alt(
+            "reviewed_install_verification_failed",
+            "the downloaded artifact failed verification",
+        )?;
         let payload = extract_reviewed_binary(&binary.url, &bytes)?;
-        std::fs::write(staged_skill.join("main"), &payload).map_err(|error| {
-            reviewed_err(
-                "reviewed_install_publish_failed",
-                format!("failed to stage the reviewed binary: {error}"),
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                staged_skill.join("main"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .map_err(|error| {
-                reviewed_err(
-                    "reviewed_install_publish_failed",
-                    format!("failed to mark the reviewed binary executable: {error}"),
-                )
-            })?;
-        }
+        let main_path = staged_skill.join("main");
+        std::fs::write(&main_path, &payload)
+            .rev_err(PUB_ERR, "failed to stage the reviewed binary")?;
+        set_executable_mode(&main_path)
+            .rev_err(PUB_ERR, "failed to mark the reviewed binary executable")?;
         artifact_sha256 = Some(actual);
         artifact_bytes = Some(bytes.len() as u64);
     }
@@ -2691,22 +2402,13 @@ pub fn install_reviewed_skill_with_registry(
         artifact_bytes,
         installed_at: chrono::Utc::now().to_rfc3339(),
     };
-    let receipt_json = serde_json::to_string_pretty(&receipt).map_err(|error| {
-        reviewed_err(
-            "reviewed_install_publish_failed",
-            format!("failed to encode the install receipt: {error}"),
-        )
-    })?;
+    let receipt_json = serde_json::to_string_pretty(&receipt)
+        .rev_err(PUB_ERR, "failed to encode the install receipt")?;
     std::fs::write(
         staged_skill.join(REVIEWED_INSTALL_RECEIPT_FILE),
         receipt_json,
     )
-    .map_err(|error| {
-        reviewed_err(
-            "reviewed_install_publish_failed",
-            format!("failed to stage the install receipt: {error}"),
-        )
-    })?;
+    .rev_err(PUB_ERR, "failed to stage the install receipt")?;
 
     // Publish: preserve the current install by rename, then atomically move
     // the verified staging tree into place. A failed swap restores the
@@ -2716,12 +2418,8 @@ pub fn install_reviewed_skill_with_registry(
             ".reviewed-rollback-{skill_name}-{}",
             uuid::Uuid::now_v7().simple()
         ));
-        std::fs::rename(&dest, &backup).map_err(|error| {
-            reviewed_err(
-                "reviewed_install_publish_failed",
-                format!("failed to preserve the existing install: {error}"),
-            )
-        })?;
+        std::fs::rename(&dest, &backup)
+            .rev_err(PUB_ERR, "failed to preserve the existing install")?;
         // A dev registration of the old folder stays with that folder. The
         // reviewed tree must not inherit it, and a rollback restores both.
         // A registration that cannot be moved stops the install: the old
@@ -2729,7 +2427,7 @@ pub fn install_reviewed_skill_with_registry(
         if let Err(error) = source_runtime::move_dev_registration(&dest, &backup) {
             let _ = std::fs::rename(&backup, &dest);
             return Err(reviewed_err(
-                "reviewed_install_publish_failed",
+                PUB_ERR,
                 format!("failed to set the existing dev skill aside: {error:#}"),
             ));
         }
@@ -2748,7 +2446,7 @@ pub fn install_reviewed_skill_with_registry(
             tracing::warn!(%error, "the restored skill lost its dev registration");
         }
         return Err(reviewed_err(
-            "reviewed_install_publish_failed",
+            PUB_ERR,
             format!("failed to publish the reviewed skill: {error:#}"),
         ));
     }
@@ -2769,12 +2467,10 @@ pub fn install_reviewed_skill(
     request: &ReviewedInstallRequest,
 ) -> Result<ReviewedInstallOutcome> {
     validate_reviewed_install_request(request)?;
-    let registry = fetch_registry_from(None).map_err(|error| {
-        reviewed_err(
-            "reviewed_install_fetch_failed",
-            format!("failed to fetch the skill registry: {error:#}"),
-        )
-    })?;
+    let registry = fetch_registry_from(None).rev_err_alt(
+        "reviewed_install_fetch_failed",
+        "failed to fetch the skill registry",
+    )?;
     let trusted_public_key = std::env::var(octos_plugin::integrity::HUB_TRUST_PUBLIC_KEY_ENV).ok();
     install_reviewed_skill_with_registry(
         skills_dir,
