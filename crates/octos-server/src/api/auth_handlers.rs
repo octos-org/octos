@@ -3075,6 +3075,73 @@ impl ContentPreviewService {
     }
 }
 
+/// Resolve the caller's profile and open its content catalog. Backs the
+/// `/api/my/content/:id/*` file routes and the WS `content/delete` and
+/// `content/bulk_delete` RPC methods.
+pub(super) async fn my_content_catalog(
+    state: &AppState,
+    headers: &HeaderMap,
+    identity: &AuthIdentity,
+) -> Result<Arc<tokio::sync::RwLock<crate::content_catalog::ContentCatalog>>, (StatusCode, String)>
+{
+    let ps = state
+        .profile_store
+        .as_ref()
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "not configured".into()))?;
+    let mgr = state.content_catalog_mgr.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "content catalog not configured".into(),
+    ))?;
+    let profile = resolve_my_profile(identity, ps, state, headers)
+        .map_err(|s| (s, "profile not found".into()))?;
+    mgr.get_catalog(&profile.id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Read a catalog entry's thumbnail (`thumbnail = true`) or body file.
+async fn my_content_file(
+    state: &AppState,
+    headers: &HeaderMap,
+    identity: &AuthIdentity,
+    id: &str,
+    thumbnail: bool,
+) -> Result<axum::response::Response, StatusCode> {
+    use crate::content_catalog::ContentCategory;
+    use axum::body::Body;
+    use axum::http::header;
+    use axum::response::IntoResponse;
+
+    let catalog = my_content_catalog(state, headers, identity)
+        .await
+        .map_err(|(status, _)| status)?;
+    let cat = catalog.read().await;
+    let entry = cat.get(id).ok_or(StatusCode::NOT_FOUND)?;
+    let (path, content_type) = if thumbnail {
+        let thumb = entry.thumbnail_path.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+        (thumb, "image/jpeg")
+    } else {
+        // Determine content type from the category.
+        let content_type = match entry.category {
+            ContentCategory::Report if entry.filename.ends_with(".md") => {
+                "text/markdown; charset=utf-8"
+            }
+            ContentCategory::Report => "text/plain; charset=utf-8",
+            ContentCategory::Image => "image/png",
+            ContentCategory::Audio => "audio/mpeg",
+            ContentCategory::Video => "video/mp4",
+            _ => "application/octet-stream",
+        };
+        (&entry.path, content_type)
+    };
+
+    let data = tokio::fs::read(path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    Ok(([(header::CONTENT_TYPE, content_type)], Body::from(data)).into_response())
+}
+
 /// GET /api/my/content/:id/thumbnail
 pub async fn my_content_thumbnail(
     State(state): State<Arc<AppState>>,
@@ -3082,30 +3149,7 @@ pub async fn my_content_thumbnail(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Path(id): Path<String>,
 ) -> Result<axum::response::Response, StatusCode> {
-    use axum::body::Body;
-    use axum::http::header;
-    use axum::response::IntoResponse;
-
-    let ps = state.profiles_or_503()?;
-    let mgr = state
-        .content_catalog_mgr
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let profile = resolve_my_profile(&identity, ps, &state, &headers)?;
-
-    let catalog = mgr
-        .get_catalog(&profile.id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let cat = catalog.read().await;
-    let entry = cat.get(&id).ok_or(StatusCode::NOT_FOUND)?;
-    let thumb_path = entry.thumbnail_path.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-
-    let data = tokio::fs::read(thumb_path)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-
-    Ok(([(header::CONTENT_TYPE, "image/jpeg")], Body::from(data)).into_response())
+    my_content_file(&state, &headers, &identity, &id, true).await
 }
 
 /// GET /api/my/content/:id/body
@@ -3115,128 +3159,7 @@ pub async fn my_content_body(
     axum::Extension(identity): axum::Extension<AuthIdentity>,
     Path(id): Path<String>,
 ) -> Result<axum::response::Response, StatusCode> {
-    use axum::body::Body;
-    use axum::http::header;
-    use axum::response::IntoResponse;
-
-    let ps = state.profiles_or_503()?;
-    let mgr = state
-        .content_catalog_mgr
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let profile = resolve_my_profile(&identity, ps, &state, &headers)?;
-
-    let catalog = mgr
-        .get_catalog(&profile.id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let cat = catalog.read().await;
-    let entry = cat.get(&id).ok_or(StatusCode::NOT_FOUND)?;
-    let path = &entry.path;
-
-    let data = tokio::fs::read(path)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?;
-
-    // Determine content type from extension.
-    let content_type = match entry.category {
-        crate::content_catalog::ContentCategory::Report => {
-            if entry.filename.ends_with(".md") {
-                "text/markdown; charset=utf-8"
-            } else {
-                "text/plain; charset=utf-8"
-            }
-        }
-        crate::content_catalog::ContentCategory::Image => "image/png",
-        crate::content_catalog::ContentCategory::Audio => "audio/mpeg",
-        crate::content_catalog::ContentCategory::Video => "video/mp4",
-        _ => "application/octet-stream",
-    };
-
-    Ok(([(header::CONTENT_TYPE, content_type)], Body::from(data)).into_response())
-}
-
-// Helper for `ui_protocol_transport::handle_content_delete` (M12 Phase D-5).
-// The REST route `DELETE /api/my/content/{id}` was retired in this
-// milestone; the function survives as a private helper backing the
-// `content/delete` WS RPC method.
-/// Helper backing the WS `content/delete` RPC method (formerly `DELETE /api/my/content/{id}`).
-pub(super) async fn delete_my_content(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    axum::Extension(identity): axum::Extension<AuthIdentity>,
-    Path(id): Path<String>,
-) -> Result<Json<ActionResponse>, (StatusCode, String)> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "not configured".into()))?;
-    let mgr = state.content_catalog_mgr.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "content catalog not configured".into(),
-    ))?;
-    let profile = resolve_my_profile(&identity, ps, &state, &headers)
-        .map_err(|s| (s, "profile not found".into()))?;
-
-    let catalog = mgr
-        .get_catalog(&profile.id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut cat = catalog.write().await;
-    let deleted = cat
-        .delete(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    Ok(Json(ActionResponse {
-        ok: deleted,
-        message: if deleted {
-            Some("Content deleted.".into())
-        } else {
-            Some("Content not found.".into())
-        },
-    }))
-}
-
-#[derive(Deserialize)]
-pub(super) struct BulkDeleteRequest {
-    pub ids: Vec<String>,
-}
-
-// Helper for `ui_protocol_transport::handle_content_bulk_delete` (M12 Phase D-5).
-// The REST route `POST /api/my/content/bulk-delete` was retired in this
-// milestone; the function survives as a private helper backing the
-// `content/bulk_delete` WS RPC method.
-/// Helper backing the WS `content/bulk_delete` RPC method (formerly `POST /api/my/content/bulk-delete`).
-pub(super) async fn bulk_delete_my_content(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    axum::Extension(identity): axum::Extension<AuthIdentity>,
-    Json(req): Json<BulkDeleteRequest>,
-) -> Result<Json<ActionResponse>, (StatusCode, String)> {
-    let ps = state
-        .profile_store
-        .as_ref()
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "not configured".into()))?;
-    let mgr = state.content_catalog_mgr.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "content catalog not configured".into(),
-    ))?;
-    let profile = resolve_my_profile(&identity, ps, &state, &headers)
-        .map_err(|s| (s, "profile not found".into()))?;
-
-    let catalog = mgr
-        .get_catalog(&profile.id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut cat = catalog.write().await;
-    let deleted = cat
-        .bulk_delete(&req.ids)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    Ok(Json(ActionResponse {
-        ok: true,
-        message: Some(format!("{deleted} item(s) deleted.")),
-    }))
+    my_content_file(&state, &headers, &identity, &id, false).await
 }
 
 /// POST /api/my/profile/start
@@ -3888,7 +3811,7 @@ fn build_portal_state(
     let mut all_profiles = ps.list().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     all_profiles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
-    match identity {
+    let (self_id, kind) = match identity {
         AuthIdentity::Admin => {
             ensure_admin_profile(ps)?;
             if !all_profiles
@@ -3900,92 +3823,18 @@ fn build_portal_state(
                 }
             }
             all_profiles.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-
-            let accessible_profiles = all_profiles
-                .into_iter()
-                .map(|profile| {
-                    let is_self_profile = profile.id == ADMIN_PROFILE_ID;
-                    AccessibleProfileSummary {
-                        id: profile.id.clone(),
-                        name: profile.name,
-                        parent_id: profile.parent_id.clone(),
-                        relationship: if is_self_profile {
-                            ProfileRelationship::SelfProfile
-                        } else {
-                            ProfileRelationship::AdminManaged
-                        },
-                        api_scope: if is_self_profile {
-                            ProfileApiScope::SelfService
-                        } else {
-                            ProfileApiScope::Admin
-                        },
-                        route_base: if is_self_profile {
-                            "/my".into()
-                        } else {
-                            format!("/profile/{}", profile.id)
-                        },
-                        can_manage_sub_accounts: profile.parent_id.is_none(),
-                    }
-                })
-                .collect();
-
-            Ok(PortalState {
-                kind: if is_login_ready_email(&user.email) {
-                    PortalKind::Admin
-                } else {
-                    PortalKind::BootstrapAdmin
-                },
-                home_profile_id: ADMIN_PROFILE_ID.into(),
-                home_route: "/my".into(),
-                can_access_admin_portal: true,
-                can_manage_users: true,
-                sub_account_limit: crate::profiles::MAX_SUB_ACCOUNTS_PER_PARENT,
-                accessible_profiles,
-            })
+            let kind = if is_login_ready_email(&user.email) {
+                PortalKind::Admin
+            } else {
+                PortalKind::BootstrapAdmin
+            };
+            (ADMIN_PROFILE_ID.to_string(), kind)
         }
         AuthIdentity::User {
             id,
             role: UserRole::Admin,
             ..
-        } => {
-            let accessible_profiles = all_profiles
-                .into_iter()
-                .map(|profile| {
-                    let is_self_profile = profile.id == *id;
-                    AccessibleProfileSummary {
-                        id: profile.id.clone(),
-                        name: profile.name,
-                        parent_id: profile.parent_id.clone(),
-                        relationship: if is_self_profile {
-                            ProfileRelationship::SelfProfile
-                        } else {
-                            ProfileRelationship::AdminManaged
-                        },
-                        api_scope: if is_self_profile {
-                            ProfileApiScope::SelfService
-                        } else {
-                            ProfileApiScope::Admin
-                        },
-                        route_base: if is_self_profile {
-                            "/my".into()
-                        } else {
-                            format!("/profile/{}", profile.id)
-                        },
-                        can_manage_sub_accounts: profile.parent_id.is_none(),
-                    }
-                })
-                .collect();
-
-            Ok(PortalState {
-                kind: PortalKind::Admin,
-                home_profile_id: id.clone(),
-                home_route: "/my".into(),
-                can_access_admin_portal: true,
-                can_manage_users: true,
-                sub_account_limit: crate::profiles::MAX_SUB_ACCOUNTS_PER_PARENT,
-                accessible_profiles,
-            })
-        }
+        } => (id.clone(), PortalKind::Admin),
         AuthIdentity::User {
             id,
             role: UserRole::User,
@@ -4025,7 +3874,7 @@ fn build_portal_state(
                 }));
             }
 
-            Ok(PortalState {
+            return Ok(PortalState {
                 kind: if is_sub_account {
                     PortalKind::SubAccount
                 } else {
@@ -4037,7 +3886,46 @@ fn build_portal_state(
                 can_manage_users: false,
                 sub_account_limit: crate::profiles::MAX_SUB_ACCOUNTS_PER_PARENT,
                 accessible_profiles,
-            })
+            });
         }
-    }
+    };
+
+    // Admin portals list every profile; the caller's own is the self-service one.
+    let accessible_profiles = all_profiles
+        .into_iter()
+        .map(|profile| {
+            let is_self_profile = profile.id == self_id;
+            AccessibleProfileSummary {
+                id: profile.id.clone(),
+                name: profile.name,
+                parent_id: profile.parent_id.clone(),
+                relationship: if is_self_profile {
+                    ProfileRelationship::SelfProfile
+                } else {
+                    ProfileRelationship::AdminManaged
+                },
+                api_scope: if is_self_profile {
+                    ProfileApiScope::SelfService
+                } else {
+                    ProfileApiScope::Admin
+                },
+                route_base: if is_self_profile {
+                    "/my".into()
+                } else {
+                    format!("/profile/{}", profile.id)
+                },
+                can_manage_sub_accounts: profile.parent_id.is_none(),
+            }
+        })
+        .collect();
+
+    Ok(PortalState {
+        kind,
+        home_profile_id: self_id,
+        home_route: "/my".into(),
+        can_access_admin_portal: true,
+        can_manage_users: true,
+        sub_account_limit: crate::profiles::MAX_SUB_ACCOUNTS_PER_PARENT,
+        accessible_profiles,
+    })
 }

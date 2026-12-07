@@ -1795,14 +1795,6 @@ pub(super) fn send_aux_rpc_result(ws: &WsConnection, id: String, method: &str, b
     }
 }
 
-/// Build a synthetic `Path<String>` extractor from the session id in
-/// the WS params. Axum's `Path` is a tuple wrapper so we construct it
-/// directly via `Path(...)` — the REST handler treats it like an
-/// already-extracted route segment.
-pub(super) fn axum_path(value: String) -> axum::extract::Path<String> {
-    axum::extract::Path(value)
-}
-
 pub(super) fn session_query_error_to_rpc(
     method: &str,
     error: &crate::api::handlers::SessionQueryError,
@@ -2251,31 +2243,25 @@ pub(super) async fn handle_content_delete(
     let Some(identity) = auth_or_error(ws, identity, close_on_auth_unavailable, &id, method) else {
         return;
     };
-    let content_id = params.id.clone();
-    let result = crate::api::auth_handlers::delete_my_content(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-        axum_path(params.id),
-    )
-    .await;
+    let result =
+        match crate::api::auth_handlers::my_content_catalog(state, headers, &identity).await {
+            Ok(catalog) => catalog
+                .write()
+                .await
+                .delete(&params.id)
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Err(e) => Err(e),
+        };
     match result {
-        Ok(axum::Json(action)) => {
-            send_aux_rpc_result(
-                ws,
-                id,
-                method,
-                json!({
-                    "deleted": action.ok,
-                }),
-            );
+        Ok(deleted) => {
+            send_aux_rpc_result(ws, id, method, json!({ "deleted": deleted }));
         }
         Err((status, message)) => {
             // Content row miss → `RESOURCE_NOT_FOUND` with the content
             // id echoed in `data.identifier`. Previously this funnelled
             // through `UNKNOWN_SESSION` and stuffed the method name in
             // the `session_id` slot (codex review 2026-05-12).
-            let context = RestResourceContext::resource("content", content_id);
+            let context = RestResourceContext::resource("content", params.id);
             let _ = send_rpc_error(
                 ws,
                 Some(id),
@@ -2320,24 +2306,17 @@ pub(super) async fn handle_content_bulk_delete(
         );
         return;
     }
-    let result = crate::api::auth_handlers::bulk_delete_my_content(
-        State(state.clone()),
-        headers.clone(),
-        Extension(identity),
-        axum::Json(crate::api::auth_handlers::BulkDeleteRequest { ids: params.ids }),
-    )
-    .await;
+    let result =
+        match crate::api::auth_handlers::my_content_catalog(state, headers, &identity).await {
+            Ok(catalog) => catalog
+                .write()
+                .await
+                .bulk_delete(&params.ids)
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+            Err(e) => Err(e),
+        };
     match result {
-        Ok(axum::Json(action)) => {
-            // The REST handler stuffs the count into the user-facing
-            // message ("N item(s) deleted."). Parse it back out so the
-            // WS shape can return a typed integer per the ADR.
-            let deleted = action
-                .message
-                .as_deref()
-                .and_then(|msg| msg.split_whitespace().next())
-                .and_then(|first| first.parse::<usize>().ok())
-                .unwrap_or(0);
+        Ok(deleted) => {
             send_aux_rpc_result(ws, id, method, json!({ "deleted": deleted }));
         }
         Err((status, message)) => {
