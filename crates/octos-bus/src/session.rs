@@ -15,6 +15,9 @@ use tracing::{debug, warn};
 #[cfg(unix)]
 #[path = "session_delivery.rs"]
 pub mod delivery;
+#[path = "session_legacy_recovery.rs"]
+mod legacy_recovery;
+pub use legacy_recovery::OCTOS_SESSION_FROZEN_STATE_TOTAL;
 #[path = "session_lifecycle.rs"]
 mod lifecycle;
 #[path = "session_listing.rs"]
@@ -671,6 +674,7 @@ fn load_session_window(active: &Path, key: &SessionKey, budget: u64) -> Option<S
     let sealed_total = active_file.meta.sealed_segments;
     let on_disk = sealed_segment_count(&dir);
     if on_disk > sealed_total {
+        legacy_recovery::record_frozen_load(active);
         warn!(
             key = %key,
             owned = sealed_total,
@@ -1046,7 +1050,7 @@ fn append_row_rolling(
     next_seq: usize,
     meta_for: impl FnOnce(u32, usize) -> SessionMeta,
     row: &str,
-) -> Result<bool> {
+) -> Result<legacy_recovery::AppendOutcome> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -1059,6 +1063,36 @@ fn append_row_rolling(
     let dir = segments_dir(active);
     let mut rolled = false;
     let mut base_seq = next_seq;
+    let mut recovered = None;
+    let mut frozen_refused = false;
+    if file_len > 0
+        && std::fs::symlink_metadata(&dir).is_ok()
+        && !active_meta_records_sealed_segments(active)
+    {
+        drop(file);
+        let session_key = SessionKey(key.to_owned());
+        match legacy_recovery::recover_for_append(active, &session_key)? {
+            legacy_recovery::AppendLegacyState::NotFrozen => {}
+            legacy_recovery::AppendLegacyState::Recovered {
+                sealed_segments,
+                base_seq: recovered_base_seq,
+            } => {
+                let pre_append_seq = visible_len_from_active(active, &session_key)?;
+                recovered = Some(legacy_recovery::RecoveredLegacy {
+                    sealed_segments,
+                    base_seq: recovered_base_seq,
+                    pre_append_seq,
+                });
+            }
+            legacy_recovery::AppendLegacyState::Refused => frozen_refused = true,
+        }
+        file = std::fs::OpenOptions::new()
+            .read(true)
+            .create(true)
+            .append(true)
+            .open(active)?;
+        file_len = file.metadata()?.len();
+    }
     let mut manual_title = None;
     let mut stored_work_mode = None;
     // A fresh file continues whatever segments already exist (none for a new
@@ -1081,14 +1115,8 @@ fn append_row_rolling(
             .unwrap_or(sealed);
         let next_index = owned + 1;
         let sealed_path = segment_path(&dir, next_index);
-        // A meta line that never names its sealed count cannot prove the
-        // file at `next_index` is residue: a build that predates segments
-        // rewrites the count away (#2481), so the file in the way is real
-        // history and replacing it would destroy it. Refuse the seal and
-        // keep the row in the active file. A meta that names its count may
-        // still be short of the directory — the residue of an interrupted
-        // rewrite, which the replacement below exists for.
-        if sealed_path.exists() && !active_meta_records_sealed_segments(active) {
+        if frozen_refused || (sealed_path.exists() && !active_meta_records_sealed_segments(active))
+        {
             warn!(
                 key,
                 segment = next_index,
@@ -1098,7 +1126,10 @@ fn append_row_rolling(
             // Count before the rename while the persist lock still excludes
             // other writers. A stale handle must never stamp its own offset
             // over the durable global sequence, including rollback markers.
-            base_seq = visible_len_from_active(active, &SessionKey(key.to_owned()))?;
+            base_seq = match recovered {
+                Some(info) => info.pre_append_seq,
+                None => visible_len_from_active(active, &SessionKey(key.to_owned()))?,
+            };
             drop(file);
             std::fs::create_dir_all(&dir)?;
             if sealed_path.exists() {
@@ -1146,7 +1177,7 @@ fn append_row_rolling(
         }
     }
     writeln!(file, "{row}")?;
-    Ok(rolled)
+    Ok(legacy_recovery::AppendOutcome { rolled, recovered })
 }
 
 /// Rewrite the active file from a session's loaded window: meta plus every
@@ -1158,30 +1189,19 @@ fn append_row_rolling(
 /// rewrite. Returns the sealed count the rewritten file records.
 fn rewrite_active_from_window(active: &Path, session: &Session, meta: SessionMeta) -> Result<u32> {
     use std::io::Write;
-    // A meta line that does not name its sealed count may be hiding segments
-    // the loader ignored (#2481). Stamping this window's count over it would
-    // make the unnamed state look trusted, and the next seal would then
-    // replace the files the count does not name — real history. Refuse while
-    // the unnamed state stands. A session with no segments on disk is just a
-    // pre-segments file and rewrites normally.
-    if !active_meta_records_sealed_segments(active)
-        && sealed_segment_count(&segments_dir(active)) > 0
-    {
-        warn!(
-            key = %session.key,
-            "refusing to rewrite: the active meta does not name its sealed count while sealed segments are on disk"
-        );
-        return Err(eyre::eyre!(
-            "session {} has sealed segments its meta line does not name; reconcile the segments directory before rewriting",
-            session.key
-        ));
-    }
-    let remaining_sealed = session
+    let mut remaining_sealed = session
         .sealed_segments
         .saturating_sub(session.loaded_sealed);
+    let mut base_seq = session.base_seq;
+    let recovered_legacy = legacy_recovery::reconcile_for_rewrite(
+        active,
+        session,
+        &mut remaining_sealed,
+        &mut base_seq,
+    )?;
     let mut meta = SessionMeta {
         sealed_segments: remaining_sealed,
-        base_seq: session.base_seq,
+        base_seq,
         ..meta
     };
     // Title mutations update only disk metadata. An actor may still hold the
@@ -1216,6 +1236,15 @@ fn rewrite_active_from_window(active: &Path, session: &Session, meta: SessionMet
     if write_result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
         return write_result.map(|_| remaining_sealed);
+    }
+    if recovered_legacy {
+        warn!(
+            key = %session.key,
+            sealed_segments = remaining_sealed,
+            base_seq,
+            "recovered legacy frozen session metadata during rewrite"
+        );
+        legacy_recovery::record_frozen_state("rewrite", "recovered");
     }
     if session.loaded_sealed > 0 {
         // The rewritten meta already owns only `remaining_sealed` segments,
@@ -1511,8 +1540,9 @@ struct SessionMeta {
     #[serde(default)]
     sealed_segments: u32,
     /// Visible (rollback-folded) messages held by the segments before this
-    /// file: the seq of this file's first row. Zero when nothing precedes it.
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    /// file: the seq of this file's first row. Always serialized so a genuine
+    /// zero stays distinct from an omitted legacy field (#2599).
+    #[serde(default)]
     base_seq: usize,
 }
 
@@ -1940,10 +1970,6 @@ fn sealed_segment_count(dir: &Path) -> u32 {
         n += 1;
     }
     n
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
 }
 
 /// Manages sessions with in-memory LRU cache and JSONL disk persistence.
@@ -2551,11 +2577,11 @@ impl SessionManager {
         }
 
         let next_seq = self.get_or_create(key).await.next_seq();
-        let rolled = match self
+        let outcome = match self
             .append_to_disk(key, &message, next_seq, delivery_workspace)
             .await
         {
-            Ok(rolled) => rolled,
+            Ok(outcome) => outcome,
             Err(error) => {
                 record_session_persist("failed");
                 return Err(error);
@@ -2563,12 +2589,7 @@ impl SessionManager {
         };
         let observer_root = self.data_dir();
         let session = self.get_or_create(key).await;
-        if rolled {
-            // The rows that were just sealed are all in memory, so the new
-            // segment counts as loaded: a later rewrite folds it back.
-            session.sealed_segments += 1;
-            session.loaded_sealed += 1;
-        }
+        outcome.apply_to_session(session);
         session.messages.push(message);
         session.updated_at = Utc::now();
         record_session_persist("committed");
@@ -3107,7 +3128,7 @@ impl SessionManager {
         message: &Message,
         next_seq: usize,
         _delivery_workspace: Option<DeliveryWorkspaceHandle>,
-    ) -> Result<bool> {
+    ) -> Result<legacy_recovery::AppendOutcome> {
         let path = self.session_write_path(key);
 
         // Prepare metadata outside spawn_blocking (needs cache access)
@@ -3140,7 +3161,7 @@ impl SessionManager {
                 base_seq,
                 ..template
             };
-            let rolled = append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)?;
+            let outcome = append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)?;
             lifecycle.committed(&message)?;
             #[cfg(unix)]
             if let Some(workspace) = _delivery_workspace
@@ -3150,12 +3171,12 @@ impl SessionManager {
                     &root,
                     workspace,
                     &message,
-                    next_seq,
+                    outcome.committed_seq(next_seq),
                 )
             {
                 warn!(%error, "file delivery committed without an editable source receipt");
             }
-            Ok(rolled)
+            Ok(outcome)
         })
         .await
         .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
@@ -3749,7 +3770,7 @@ pub struct SessionHandle {
 /// entries with no live lock owner, while the map mutex makes check/upgrade/
 /// insert atomic so two writers can never receive different locks for one key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ActiveFileFingerprint {
+struct ActiveFileStamp {
     path: PathBuf,
     len: u64,
     modified: Option<std::time::SystemTime>,
@@ -3767,7 +3788,7 @@ struct ActiveFileFingerprint {
     last_write_time: u64,
 }
 
-impl ActiveFileFingerprint {
+impl ActiveFileStamp {
     fn capture(path: &Path) -> std::io::Result<Self> {
         let metadata = std::fs::metadata(path)?;
         #[cfg(unix)]
@@ -3798,7 +3819,7 @@ impl ActiveFileFingerprint {
 struct CommittedWatermark {
     /// The next visible sequence, not merely the last physical row index.
     next_seq: usize,
-    fingerprint: ActiveFileFingerprint,
+    stamp: ActiveFileStamp,
 }
 
 #[derive(Default)]
@@ -4477,13 +4498,13 @@ impl SessionHandle {
                 }
                 visible_len_after_interrupted_seal(&path, &key)
             };
-            match ActiveFileFingerprint::capture(&path) {
+            match ActiveFileStamp::capture(&path) {
                 Ok(current) => {
                     if current.len == 0 {
                         return recover();
                     }
                     if let Some(cached) = cached
-                        && cached.fingerprint == current
+                        && cached.stamp == current
                     {
                         return Ok(cached.next_seq);
                     }
@@ -4558,17 +4579,15 @@ impl SessionHandle {
                 return Err(error);
             }
         };
-        let (rolled, fingerprint) = match self.append_to_disk(&message, next_seq).await {
+        let (outcome, file_stamp) = match self.append_to_disk(&message, next_seq).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 record_session_persist("failed");
                 return Err(error);
             }
         };
-        if rolled {
-            self.session.sealed_segments += 1;
-            self.session.loaded_sealed += 1;
-        }
+        let committed_seq = outcome.committed_seq(next_seq);
+        outcome.apply_to_session(&mut self.session);
         self.session.messages.push(message.clone());
         self.session.updated_at = Utc::now();
         record_session_persist("committed");
@@ -4579,12 +4598,11 @@ impl SessionHandle {
         // If post-commit metadata cannot be read, leave no watermark: this
         // call still returns the already-committed seq, and the next append
         // must establish a fresh one from disk before writing.
-        persist_state.watermark = fingerprint.map(|fingerprint| CommittedWatermark {
-            next_seq: next_seq.saturating_add(1),
-            fingerprint,
+        persist_state.watermark = file_stamp.map(|stamp| CommittedWatermark {
+            next_seq: committed_seq.saturating_add(1),
+            stamp,
         });
         persist_watermark_checkpoint(&self.session.key, persist_state.watermark.clone());
-        let committed_seq = next_seq;
         // Post-commit observer fan-out: fires AFTER the disk write
         // returned Ok AND after the in-memory mirror was updated. A
         // commit failure (`append_to_disk` Err) returns above without
@@ -4771,7 +4789,7 @@ impl SessionHandle {
         &self,
         message: &Message,
         next_seq: usize,
-    ) -> Result<(bool, Option<ActiveFileFingerprint>)> {
+    ) -> Result<(legacy_recovery::AppendOutcome, Option<ActiveFileStamp>)> {
         let path = self.session_path();
         let template = SessionMeta::from_session(&self.session);
         let key_str = self.session.key.0.clone();
@@ -4790,16 +4808,16 @@ impl SessionHandle {
                 base_seq,
                 ..template
             };
-            let rolled = append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)?;
+            let outcome = append_row_rolling(&path, &key_str, next_seq, meta_for, &msg_json)?;
             lifecycle.committed(&message)?;
-            let fingerprint = match ActiveFileFingerprint::capture(&path) {
-                Ok(fingerprint) => Some(fingerprint),
+            let file_stamp = match ActiveFileStamp::capture(&path) {
+                Ok(stamp) => Some(stamp),
                 Err(error) => {
                     warn!(path = %path.display(), %error, "committed session watermark unavailable; the next append will reread");
                     None
                 }
             };
-            Ok((rolled, fingerprint))
+            Ok((outcome, file_stamp))
         })
         .await
         .map_err(|e| eyre::eyre!("spawn_blocking join error: {e}"))?
