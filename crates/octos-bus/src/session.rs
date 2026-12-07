@@ -17,7 +17,7 @@ use tracing::{debug, warn};
 pub mod delivery;
 #[path = "session_legacy_recovery.rs"]
 mod legacy_recovery;
-pub use legacy_recovery::OCTOS_SESSION_FROZEN_STATE_TOTAL;
+pub use legacy_recovery::{LegacyFrozenSessionError, OCTOS_SESSION_FROZEN_STATE_TOTAL};
 #[path = "session_lifecycle.rs"]
 mod lifecycle;
 #[path = "session_listing.rs"]
@@ -1052,6 +1052,28 @@ fn append_row_rolling(
     row: &str,
 ) -> Result<legacy_recovery::AppendOutcome> {
     use std::io::Write;
+    let dir = segments_dir(active);
+    let mut rolled = false;
+    let mut base_seq = next_seq;
+    let mut recovered = None;
+    let active_non_empty = std::fs::symlink_metadata(active)
+        .is_ok_and(|meta| !meta.file_type().is_file() || meta.len() > 0);
+    if active_non_empty
+        && std::fs::symlink_metadata(&dir).is_ok()
+        && !active_meta_records_sealed_segments(active)
+    {
+        let session_key = SessionKey(key.to_owned());
+        if let Some((sealed_segments, recovered_base_seq)) =
+            legacy_recovery::recover_for_append(active, &session_key)?
+        {
+            let pre_append_seq = visible_len_from_active(active, &session_key)?;
+            recovered = Some(legacy_recovery::RecoveredLegacy {
+                sealed_segments,
+                base_seq: recovered_base_seq,
+                pre_append_seq,
+            });
+        }
+    }
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .create(true)
@@ -1060,39 +1082,6 @@ fn append_row_rolling(
     let mut file_len = file.metadata()?.len();
     seal_torn_tail(&mut file, file_len)?;
     file_len = file.metadata()?.len();
-    let dir = segments_dir(active);
-    let mut rolled = false;
-    let mut base_seq = next_seq;
-    let mut recovered = None;
-    let mut frozen_refused = false;
-    if file_len > 0
-        && std::fs::symlink_metadata(&dir).is_ok()
-        && !active_meta_records_sealed_segments(active)
-    {
-        drop(file);
-        let session_key = SessionKey(key.to_owned());
-        match legacy_recovery::recover_for_append(active, &session_key)? {
-            legacy_recovery::AppendLegacyState::NotFrozen => {}
-            legacy_recovery::AppendLegacyState::Recovered {
-                sealed_segments,
-                base_seq: recovered_base_seq,
-            } => {
-                let pre_append_seq = visible_len_from_active(active, &session_key)?;
-                recovered = Some(legacy_recovery::RecoveredLegacy {
-                    sealed_segments,
-                    base_seq: recovered_base_seq,
-                    pre_append_seq,
-                });
-            }
-            legacy_recovery::AppendLegacyState::Refused => frozen_refused = true,
-        }
-        file = std::fs::OpenOptions::new()
-            .read(true)
-            .create(true)
-            .append(true)
-            .open(active)?;
-        file_len = file.metadata()?.len();
-    }
     let mut manual_title = None;
     let mut stored_work_mode = None;
     // A fresh file continues whatever segments already exist (none for a new
@@ -1115,8 +1104,7 @@ fn append_row_rolling(
             .unwrap_or(sealed);
         let next_index = owned + 1;
         let sealed_path = segment_path(&dir, next_index);
-        if frozen_refused || (sealed_path.exists() && !active_meta_records_sealed_segments(active))
-        {
+        if sealed_path.exists() && !active_meta_records_sealed_segments(active) {
             warn!(
                 key,
                 segment = next_index,
@@ -3201,8 +3189,11 @@ impl SessionManager {
 
     pub async fn rewrite(&self, key: &SessionKey) -> Result<()> {
         let lock = persist_lock_for(key);
-        let _guard = lock.lock().await;
-        self.rewrite_unlocked(key).await
+        let mut guard = lock.lock().await;
+        self.rewrite_unlocked(key).await?;
+        guard.watermark = None;
+        persist_watermark_checkpoint(key, None);
+        Ok(())
     }
 
     async fn rewrite_unlocked(&self, key: &SessionKey) -> Result<()> {
@@ -3899,6 +3890,12 @@ fn persist_lock_for(key: &SessionKey) -> PersistLock {
 /// Mirror the latest watermark into the Weak lock index while the caller
 /// still owns the strong lock. A later handle can rebuild the mutex with this
 /// state instead of losing the fast path whenever the previous writer exits.
+fn committed_watermark_for(key: &SessionKey) -> Option<CommittedWatermark> {
+    let map = PERSIST_LOCK_MAP.get()?;
+    let guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get(&key.0).and_then(|entry| entry.watermark.clone())
+}
+
 fn persist_watermark_checkpoint(key: &SessionKey, watermark: Option<CommittedWatermark>) {
     let Some(map) = PERSIST_LOCK_MAP.get() else {
         return;
@@ -4639,8 +4636,11 @@ impl SessionHandle {
     /// lock across the fresh open as well.
     pub async fn upsert_child_contract(&mut self, contract: ChildSessionContract) -> Result<bool> {
         let lock = persist_lock_for(&self.session.key);
-        let _guard = lock.lock().await;
-        self.upsert_child_contract_unlocked(contract).await
+        let mut guard = lock.lock().await;
+        let existed = self.upsert_child_contract_unlocked(contract).await?;
+        guard.watermark = None;
+        persist_watermark_checkpoint(&self.session.key, None);
+        Ok(existed)
     }
 
     /// Mutate + rewrite without taking the persist lock — the caller must
@@ -4681,8 +4681,11 @@ impl SessionHandle {
     /// erased by the rename.
     pub async fn rewrite(&self) -> Result<()> {
         let lock = persist_lock_for(&self.session.key);
-        let _guard = lock.lock().await;
-        self.rewrite_unlocked().await
+        let mut guard = lock.lock().await;
+        self.rewrite_unlocked().await?;
+        guard.watermark = None;
+        persist_watermark_checkpoint(&self.session.key, None);
+        Ok(())
     }
 
     /// Snapshot-and-rename without taking the persist lock — the caller
