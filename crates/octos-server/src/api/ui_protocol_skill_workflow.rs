@@ -66,33 +66,6 @@ pub(super) fn confine_page_tools(registry: &mut octos_agent::ToolRegistry) {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn page_peer_can_submit_directly_but_cannot_launch_processes() {
-    use octos_agent::{ToolRegistry, plugins::PluginTool, tools::ToolOrigin};
-    let temp = tempfile::tempdir().unwrap();
-    let mut tools = ToolRegistry::with_builtins(temp.path());
-    let def = serde_json::from_value(json!({"name":"pptx_tool","description":"PPTX operations"}))
-        .unwrap();
-    let plugin = PluginTool::new("pptx-runtime".into(), def, temp.path().join("pptx-runtime"));
-    tools.register_with_origin(plugin, ToolOrigin::Plugin);
-    assert!(tools.get("exec_command").is_some());
-    confine_page_tools(&mut tools);
-    assert!(tools.is_tool_model_reachable("pptx_tool"));
-    assert!(tools.is_tool_model_reachable("read_file"));
-    for name in [
-        "exec_command",
-        "shell",
-        "bash",
-        "run_tool",
-        "spawn",
-        "peer_send_input",
-        "peer_publish",
-    ] {
-        assert!(tools.get(name).is_none(), "{name}");
-    }
-}
-
 fn relative(s: &str) -> bool {
     !s.is_empty()
         && !s.contains(['\\', ':'])

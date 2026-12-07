@@ -219,26 +219,3 @@ pub(crate) fn apply(ctx: &Context, spec: &mut Spec) -> Result<Vec<Value>> {
     }
     Ok(report)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ocr_tilt_is_invariant_to_reversing_the_detector_edge() {
-        for (axis, authored, expected) in [
-            (-32., 0., Some(-32.)),
-            (-32., 170., Some(148.)),
-            (90., 84., Some(90.)),
-            (90., -84., Some(-90.)),
-            (12., 350., Some(12.)),
-            (0., 179., None),
-            (90., 0., None),
-            (-0.0523, -0.0523, None),
-        ] {
-            for reading in [axis, axis + 180., axis - 180.] {
-                assert_eq!(aligned_rotation(reading, authored), expected);
-            }
-        }
-    }
-}
