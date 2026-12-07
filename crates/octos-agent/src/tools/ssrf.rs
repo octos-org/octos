@@ -7,25 +7,6 @@
 //! fleet allowlist gate ([`check_host_allowlist`]) from here and its URL
 //! safety directly from `octos_research::net`.
 
-/// Validate a URL against SSRF protections: checks scheme, hostname, and DNS resolution.
-/// Returns `Ok(())` if the URL is safe, `Err(error_message)` if blocked.
-///
-/// A thin adapter over [`octos_research::net::check_url`], keeping this
-/// module's agent-facing contract: the legacy error messages the tools
-/// surface (and their tests pin). Fails closed: DNS lookup failures are treated as blocked (prevents
-/// bypass by causing DNS resolution to fail at check time but succeed at
-/// fetch time).
-pub(crate) async fn check_ssrf_with_addrs(url: &str) -> Result<(), String> {
-    let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid URL".to_string())?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "URL has no host".to_string())?;
-    octos_research::net::check_url(url)
-        .await
-        .map(|_| ())
-        .map_err(|e| map_check_url_error(&e, host))
-}
-
 /// Map [`octos_research::net::check_url`]'s errors onto this module's
 /// agent-facing messages — the strings the tools surface to the model and
 /// their tests pin. `check_url` has a closed error vocabulary, so the
@@ -57,11 +38,26 @@ fn map_check_url_error(err: &str, host: &str) -> String {
 
 /// Validate a URL against SSRF protections: checks scheme, hostname, and DNS resolution.
 /// Returns `Some(error_message)` if the URL should be blocked, `None` if it's safe.
+/// Validate a URL against SSRF protections: checks scheme, hostname, and DNS resolution.
+/// Returns `Some(error_message)` if the URL should be blocked, `None` if it's safe.
 ///
-/// This is the simple API for callers that don't need resolved addresses (e.g.
-/// browser/crawl tools where a separate process handles the actual connection).
+/// A thin adapter over [`octos_research::net::check_url`], keeping this
+/// module's agent-facing contract: the legacy error messages the tools
+/// surface (and their tests pin). Fails closed: DNS lookup failures are treated as blocked (prevents
+/// bypass by causing DNS resolution to fail at check time but succeed at
+/// fetch time).
 pub(crate) async fn check_ssrf(url: &str) -> Option<String> {
-    check_ssrf_with_addrs(url).await.err()
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return Some("Invalid URL".to_string());
+    };
+    let Some(host) = parsed.host_str() else {
+        return Some("URL has no host".to_string());
+    };
+    octos_research::net::check_url(url)
+        .await
+        .map(|_| ())
+        .map_err(|e| map_check_url_error(&e, host))
+        .err()
 }
 
 /// Enforce a per-host allowlist (PR A fleet worker grant).
@@ -77,7 +73,7 @@ pub(crate) async fn check_ssrf(url: &str) -> Option<String> {
 ///   nothing, never "unrestricted". So a `Hosts([])` grant that somehow bypassed
 ///   [`WorkerGrant::validate`] still fails closed here.
 ///
-/// This is layered ON TOP of the private-IP block in [`check_ssrf_with_addrs`],
+/// This is layered ON TOP of the private-IP block in [`check_ssrf`],
 /// so a fleet worker granted `Hosts([example.com])` can reach only those hosts
 /// over HTTP(S) via the web tools and nothing else.
 ///
