@@ -543,7 +543,6 @@ impl Agent {
             subagent_summary_generator: self.subagent_summary_generator.clone(),
             llm_provider: self.llm.clone(),
             task_supervisor: Some(self.tools.supervisor()),
-            cost_accountant: None,
             parent_session_key: self.parent_session_key.clone(),
             spawn_depth: self.spawn_depth,
             session_scope: self.session_scope.clone(),
@@ -1144,7 +1143,6 @@ impl Agent {
                         subagent_output_router: bg_subagent_output_router.clone(),
                         subagent_summary_generator: bg_subagent_summary_generator.clone(),
                         task_supervisor: bg_task_supervisor.clone(),
-                        cost_accountant: None,
                         parent_session_key: bg_parent_session_key.clone(),
                         // Guard C (issue #607): inherit the parent
                         // agent's spawn nesting depth so spawn-only
@@ -2049,7 +2047,6 @@ impl Agent {
                 subagent_output_router: subagent_output_router.clone(),
                 subagent_summary_generator: subagent_summary_generator.clone(),
                 task_supervisor: Some(tools.supervisor()),
-                cost_accountant: None,
                 parent_session_key: parent_session_key.clone(),
                 // Guard C (issue #607): stamp the agent's spawn
                 // nesting depth onto every foreground tool's
