@@ -438,20 +438,7 @@ impl WriteFileTool {
                     {
                         Ok(super::CheckedWrite::Written) => {}
                         Ok(super::CheckedWrite::EpochChanged { found }) => {
-                            if let Some(session) =
-                                ctx.parent_session_key.as_deref().filter(|s| !s.is_empty())
-                            {
-                                super::read_window::forget(session, &path);
-                            }
-                            let shown_path = octos_core::truncated_utf8(&input.path, 200, "...");
-                            return Ok(ToolResult::fail(format!(
-                                "{} write_file refused: {} changed on disk between your read \
-                                     and this write ({} bytes now), so the overwrite was not \
-                                     applied. Re-read it with read_file, then retry.",
-                                super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
-                                shown_path,
-                                found.size,
-                            )));
+                            return Ok(epoch_changed(ctx, &path, &input.path, found.size));
                         }
                         Err(e) => {
                             return Ok(ToolResult::fail(grant.map_confined_error(
@@ -510,21 +497,7 @@ impl WriteFileTool {
             {
                 Ok(super::CheckedWrite::Written) => {}
                 Ok(super::CheckedWrite::EpochChanged { found }) => {
-                    // The authorized file changed. Clear its read coverage.
-                    if let Some(session) =
-                        ctx.parent_session_key.as_deref().filter(|s| !s.is_empty())
-                    {
-                        super::read_window::forget(session, &path);
-                    }
-                    let shown_path = octos_core::truncated_utf8(&input.path, 200, "...");
-                    return Ok(ToolResult::fail(format!(
-                        "{} write_file refused: {} changed on disk between your read \
-                                     and this write ({} bytes now), so the overwrite was not \
-                                     applied. Re-read it with read_file, then retry.",
-                        super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
-                        shown_path,
-                        found.size,
-                    )));
+                    return Ok(epoch_changed(ctx, &path, &input.path, found.size));
                 }
                 Err(e) => return Ok(super::file_io_error(e, &input.path)),
             }
@@ -609,4 +582,26 @@ impl WriteFileTool {
             ..Default::default()
         })
     }
+}
+
+/// The authorized overwrite target changed on disk after it was read: clear
+/// its read coverage and refuse the write.
+fn epoch_changed(
+    ctx: &ToolContext,
+    path: &std::path::Path,
+    user_path: &str,
+    size_now: u64,
+) -> ToolResult {
+    if let Some(session) = ctx.parent_session_key.as_deref().filter(|s| !s.is_empty()) {
+        super::read_window::forget(session, path);
+    }
+    let shown_path = octos_core::truncated_utf8(user_path, 200, "...");
+    ToolResult::fail(format!(
+        "{} write_file refused: {} changed on disk between your read \
+                                     and this write ({} bytes now), so the overwrite was not \
+                                     applied. Re-read it with read_file, then retry.",
+        super::read_window::PARTIAL_VIEW_OVERWRITE_PREFIX,
+        shown_path,
+        size_now,
+    ))
 }
