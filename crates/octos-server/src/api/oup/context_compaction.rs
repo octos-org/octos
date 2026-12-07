@@ -3738,6 +3738,18 @@ impl UiProtocolApprovalRequester {
         let decision = response_rx.await.unwrap_or(ApprovalDecision::Deny);
         // Clean resolution — disarm so the guard does not re-cancel.
         waiter_guard.disarm();
+        // N117: an approval answered while the binding was being revoked must
+        // not authorize anything. Recheck under the group admission lock —
+        // the workspace-write gate rechecks again before every write, so a
+        // revoke landing after this check is still refused there.
+        if matches!(decision, ApprovalDecision::Approve)
+            && let Some(group) = self.ws.group()
+        {
+            let _permit = self.ledger.group_admission.lock().await;
+            if !group.current(&self.state, &self.ledger).await {
+                return ToolApprovalDecision::Deny;
+            }
+        }
         match decision {
             ApprovalDecision::Approve => ToolApprovalDecision::Approve,
             ApprovalDecision::Deny => ToolApprovalDecision::Deny,
