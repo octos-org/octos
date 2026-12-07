@@ -19,62 +19,42 @@ use std::path::{Path, PathBuf};
 use chrono::NaiveDate;
 use eyre::{Result, WrapErr};
 
-use super::entry::{Entry, render_memory_md, sha256_hex, split_blocks};
+use super::entry::{Entry, content_folded_lines, render_memory_md, sha256_hex, split_blocks};
 use super::staging::{NoteFile, list_md_files};
 
 /// One hard-deleted entry's scrub set.
 #[derive(Debug, Clone)]
 pub struct ScrubTarget {
     pub entry_id: String,
-    /// Whitespace-folded lines of the entry's own stored text (LINE-EXACT
-    /// matching only — never tokens or substrings).
     pub folded_lines: Vec<String>,
-    /// The id-bound host forget note that authorized this delete.
     pub authorizing_note: PathBuf,
-    /// Pending notes resolved by this delete (confirmations).
     pub originating_pending: Vec<PathBuf>,
 }
 
 impl ScrubTarget {
     fn line_matches(&self, line: &str) -> bool {
-        if line.contains(&self.entry_id) {
-            return true;
-        }
-        // Content-level comparison: the candidate line is stripped of
-        // bookkeeping exactly like the stored scrub lines, so the same
-        // fact under another id/stamp still matches.
-        super::entry::content_folded_lines(line)
-            .first()
-            .is_some_and(|folded| self.folded_lines.contains(folded))
+        line.contains(&self.entry_id)
+            || content_folded_lines(line)
+                .first()
+                .is_some_and(|folded| self.folded_lines.contains(folded))
     }
 }
 
 /// The full validated plan, resolved down to file operations.
 #[derive(Debug, Default)]
 pub struct ApplyPlan {
-    /// MEMORY.md content after every op, restore and interim archive.
     pub final_entries: Vec<Entry>,
-    /// Blocks to append to this month's archive file (archive ops, superseded
-    /// texts, interim-archived pending candidates). Real stamps preserved.
     pub archive_appends: Vec<String>,
-    /// Hard-delete scrub sets (empty on merges without hard deletes).
     pub hard_deletes: Vec<ScrubTarget>,
-    /// Exact archive blocks to remove because they were restored into
-    /// MEMORY.md (confirmation path).
     pub archive_block_removals: Vec<String>,
-    /// Consumed staging files to delete in step 4.
     pub consumed_files: Vec<PathBuf>,
-    /// Pending-note rewrites (path → full new content) in step 4.
     pub pending_rewrites: Vec<(PathBuf, String)>,
-    /// Resolved pending notes to delete.
     pub pending_deletes: Vec<PathBuf>,
 }
 
 /// What the apply pass actually did (informational).
 #[derive(Debug, Default)]
 pub struct ApplyReport {
-    /// Staging files whole-file-deleted because they contained an exact line
-    /// of a hard-deleted entry.
     pub scrub_deleted_staging: Vec<PathBuf>,
 }
 
@@ -113,6 +93,10 @@ pub(super) fn remove_file_if_exists(path: &Path) -> Result<bool> {
     }
 }
 
+fn read_text(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).wrap_err_with(|| format!("failed to read {}", path.display()))
+}
+
 fn delete_backups(dir: &Path) -> Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -120,11 +104,7 @@ fn delete_backups(dir: &Path) -> Result<()> {
         Err(e) => return Err(e).wrap_err_with(|| format!("failed to list {}", dir.display())),
     };
     for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        // symlink_metadata: the scrub must stay scoped to the profile's
-        // memory tree — following a symlinked directory would delete
-        // backups elsewhere on the filesystem.
+        let path = entry?.path();
         let file_type = std::fs::symlink_metadata(&path)
             .wrap_err_with(|| format!("failed to stat {}", path.display()))?
             .file_type();
@@ -152,9 +132,7 @@ pub fn find_archive_block_by_hash(
     content_hash: &str,
 ) -> Result<Option<(PathBuf, String)>> {
     for path in archive_files(memory_dir)? {
-        let content = std::fs::read_to_string(&path)
-            .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-        for block in split_blocks(&content) {
+        for block in split_blocks(&read_text(&path)?) {
             if sha256_hex(&block) == content_hash {
                 return Ok(Some((path, block)));
             }
@@ -179,14 +157,12 @@ fn rewrite_block_file(
     scrubs: &[ScrubTarget],
     drop_blocks_naming_id: bool,
 ) -> Result<()> {
-    let content = std::fs::read_to_string(path)
-        .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-    let mut kept_blocks: Vec<String> = Vec::new();
+    let content = read_text(path)?;
+    let mut kept_blocks = Vec::new();
     for block in split_blocks(&content) {
-        if block_removals.contains(&block) {
-            continue;
-        }
-        if drop_blocks_naming_id && scrubs.iter().any(|s| block.contains(&s.entry_id)) {
+        if block_removals.contains(&block)
+            || (drop_blocks_naming_id && scrubs.iter().any(|s| block.contains(&s.entry_id)))
+        {
             continue;
         }
         let kept: Vec<&str> = block
@@ -212,33 +188,30 @@ fn rewrite_block_file(
 /// Injectable daily-note files (`YYYY-MM-DD.md`) in the memory root —
 /// they feed `get_injectable_context` and must honor hard-delete scrubs.
 fn daily_note_files(memory_dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
     let entries = match std::fs::read_dir(memory_dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).wrap_err("failed to read memory dir"),
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let is_date = stem.len() == 10
-            && stem.chars().enumerate().all(|(i, c)| match i {
-                4 | 7 => c == '-',
-                _ => c.is_ascii_digit(),
-            });
-        if is_date && path.extension().is_some_and(|e| e == "md") {
-            out.push(path);
-        }
-    }
-    Ok(out)
+    Ok(entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| {
+            path.extension().is_some_and(|e| e == "md")
+                && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                    s.len() == 10
+                        && s.bytes().enumerate().all(|(i, b)| match i {
+                            4 | 7 => b == b'-',
+                            _ => b.is_ascii_digit(),
+                        })
+                })
+        })
+        .collect())
 }
 
 /// Line-scrub one daily-note file; delete it when nothing is left.
 fn scrub_daily_note(path: &Path, scrubs: &[ScrubTarget]) -> Result<()> {
-    let content = std::fs::read_to_string(path)
-        .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+    let content = read_text(path)?;
     let kept: Vec<&str> = content
         .lines()
         .filter(|line| !scrubs.iter().any(|s| s.line_matches(line)))
@@ -259,12 +232,9 @@ fn scrub_daily_note(path: &Path, scrubs: &[ScrubTarget]) -> Result<()> {
 /// fenced header counts — untrusted note bodies could contain the literal
 /// and must not gain scrub immunity.
 pub(super) fn frontmatter_declares_host(content: &str) -> bool {
-    let Some(after) = content.strip_prefix("---") else {
-        return false;
-    };
-    let Some(rest) = after
-        .strip_prefix("\r\n")
-        .or_else(|| after.strip_prefix('\n'))
+    let Some(rest) = content
+        .strip_prefix("---")
+        .and_then(|s| s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')))
     else {
         return false;
     };
@@ -286,6 +256,46 @@ fn staging_file_matches(content: &str, scrubs: &[ScrubTarget]) -> bool {
     content
         .lines()
         .any(|line| scrubs.iter().any(|s| s.line_matches(line)))
+}
+
+/// Shared hard-delete scrub across backups, archives, bank entities, daily
+/// notes, and untrusted staging files. Returns whole-file-deleted staging paths.
+fn scrub_surfaces(
+    memory_dir: &Path,
+    targets: &[ScrubTarget],
+    skip_request_notes: bool,
+) -> Result<Vec<PathBuf>> {
+    delete_backups(memory_dir)?;
+    for path in archive_files(memory_dir)? {
+        rewrite_block_file(&path, &[], targets, true)?;
+    }
+    for path in list_md_files(&memory_dir.join("bank").join("entities"))? {
+        rewrite_block_file(&path, &[], targets, false)?;
+    }
+    for path in daily_note_files(memory_dir)? {
+        scrub_daily_note(&path, targets)?;
+    }
+    let mut deleted_staging = Vec::new();
+    for dir in ["notes", "extract"] {
+        for path in list_md_files(&memory_dir.join("staging").join(dir))? {
+            if skip_request_notes
+                && targets
+                    .iter()
+                    .any(|t| t.authorizing_note == path || t.originating_pending.contains(&path))
+            {
+                continue;
+            }
+            let content = read_text(&path)?;
+            if dir == "notes" && frontmatter_declares_host(&content) {
+                continue;
+            }
+            if staging_file_matches(&content, targets) {
+                remove_file_if_exists(&path)?;
+                deleted_staging.push(path);
+            }
+        }
+    }
+    Ok(deleted_staging)
 }
 
 /// Execute the apply order.
@@ -311,64 +321,13 @@ pub fn apply_plan(memory_dir: &Path, today: NaiveDate, plan: &ApplyPlan) -> Resu
     let mut report = ApplyReport::default();
     let has_hard_deletes = !plan.hard_deletes.is_empty();
     if !has_hard_deletes && !plan.archive_block_removals.is_empty() {
-        // Restores can only originate from confirmations (which imply hard
-        // deletes) — reaching here is a plan-construction bug.
         eyre::bail!("archive block removals without hard deletes");
     }
 
-    // --- step 1: hard-delete content scrub -------------------------------
-    // (Content copies only. The authorizing/pending NOTE files are the
-    // durable record of the request and are deleted in step 4, after the
-    // new MEMORY.md is published.)
     if has_hard_deletes {
-        // Backups deleted outright — a .bak must never outlive the entry it
-        // preserves.
-        delete_backups(memory_dir)?;
-
-        for path in archive_files(memory_dir)? {
-            // Whole-block removal for blocks naming the deleted id: an
-            // archived OLDER version's lines differ from the current entry
-            // text, so line-exact scrubbing would leave remnants.
-            rewrite_block_file(&path, &[], &plan.hard_deletes, true)?;
-        }
-        for path in list_md_files(&memory_dir.join("bank").join("entities"))? {
-            rewrite_block_file(&path, &[], &plan.hard_deletes, false)?;
-        }
-        // Daily notes are injected into prompts too — scrub them.
-        for path in daily_note_files(memory_dir)? {
-            scrub_daily_note(&path, &plan.hard_deletes)?;
-        }
-
-        for dir in ["notes", "extract"] {
-            for path in list_md_files(&memory_dir.join("staging").join(dir))? {
-                // The request notes themselves survive until step 4.
-                let is_request_note = plan
-                    .hard_deletes
-                    .iter()
-                    .any(|t| t.authorizing_note == path || t.originating_pending.contains(&path));
-                if is_request_note {
-                    continue;
-                }
-                let content = std::fs::read_to_string(&path)
-                    .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-                // ALL host notes are durable asks with their own lifecycle
-                // (consumption / pending-confirm / expiry) — whole-file
-                // scrub-deleting one that merely quotes a deleted line
-                // would orphan its parked candidates (binding written in
-                // step 2.5) or silently drop the ask. FRONTMATTER decides:
-                // an untrusted body containing the literal gains nothing.
-                if dir == "notes" && frontmatter_declares_host(&content) {
-                    continue;
-                }
-                if staging_file_matches(&content, &plan.hard_deletes) {
-                    remove_file_if_exists(&path)?;
-                    report.scrub_deleted_staging.push(path);
-                }
-            }
-        }
+        report.scrub_deleted_staging = scrub_surfaces(memory_dir, &plan.hard_deletes, true)?;
     }
 
-    // --- step 2: archive appends (before MEMORY.md loses the entries) ----
     if !plan.archive_appends.is_empty() {
         let dir = memory_dir.join("archive");
         std::fs::create_dir_all(&dir)
@@ -377,15 +336,10 @@ pub fn apply_plan(memory_dir: &Path, today: NaiveDate, plan: &ApplyPlan) -> Resu
         let existing = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                return Err(e).wrap_err_with(|| format!("failed to read {}", path.display()));
-            }
+            Err(e) => return Err(e).wrap_err_with(|| format!("failed to read {}", path.display())),
         };
         let mut blocks = split_blocks(&existing);
         for block in &plan.archive_appends {
-            // A merge can contain BOTH a hard_delete and archive/supersede
-            // ops; appended blocks must honor the scrub set or step 2 would
-            // write hard-deleted content right back into the archive.
             if plan
                 .hard_deletes
                 .iter()
@@ -401,8 +355,6 @@ pub fn apply_plan(memory_dir: &Path, today: NaiveDate, plan: &ApplyPlan) -> Resu
                 continue;
             }
             let cleaned = cleaned.join("\n");
-            // Duplicate guard: a crash between append and the MEMORY.md
-            // write re-plans the same append on the next run.
             if !blocks.contains(&cleaned) {
                 blocks.push(cleaned);
             }
@@ -412,26 +364,14 @@ pub fn apply_plan(memory_dir: &Path, today: NaiveDate, plan: &ApplyPlan) -> Resu
         atomic_write(&path, &out)?;
     }
 
-    // --- step 2.5: persist pending bindings -------------------------------
-    // AFTER the archive copies exist (the confirmation path resolves
-    // interim candidates by hash in the archive) and BEFORE MEMORY.md
-    // hides the entries (a binding must never be orphaned).
     let scrubbed_so_far: HashSet<&PathBuf> = report.scrub_deleted_staging.iter().collect();
     for (path, content) in &plan.pending_rewrites {
-        // A pending note that quoted a hard-deleted entry line was already
-        // whole-file-deleted in step 1 — do not resurrect it.
-        if scrubbed_so_far.contains(path) {
-            continue;
+        if !scrubbed_so_far.contains(path) {
+            atomic_write(path, content)?;
         }
-        atomic_write(path, content)?;
     }
 
-    // --- step 3: MEMORY.md -------------------------------------------------
-    // The scrub set applies to the PRIMARY file too: another live/restored
-    // entry can carry an exact line of the deleted entry (shared facts) —
-    // publishing final_entries unfiltered would keep the sensitive line in
-    // MEMORY.md after the confirmation.
-    let final_entries: Vec<super::entry::Entry> = if has_hard_deletes {
+    let final_entries: Vec<Entry> = if has_hard_deletes {
         plan.final_entries
             .iter()
             .filter_map(|entry| {
@@ -444,8 +384,7 @@ pub fn apply_plan(memory_dir: &Path, today: NaiveDate, plan: &ApplyPlan) -> Resu
                     return None;
                 }
                 let mut text = kept.join("\n");
-                // An entry reduced to bookkeeping only carries no content.
-                if super::pending::strippable_entry_text(&super::entry::Entry {
+                if super::pending::strippable_entry_text(&Entry {
                     id: entry.id.clone(),
                     text: text.clone(),
                 })
@@ -454,9 +393,6 @@ pub fn apply_plan(memory_dir: &Path, today: NaiveDate, plan: &ApplyPlan) -> Resu
                 {
                     return None;
                 }
-                // The scrub may have removed the id-bearing line; an id-less
-                // block would parse as mixed/legacy next run and brick the
-                // engine. Re-stamp the survivor.
                 if !text.contains(&entry.id) {
                     text.push_str(&format!(
                         "\n(updated: {}) {}",
@@ -464,7 +400,7 @@ pub fn apply_plan(memory_dir: &Path, today: NaiveDate, plan: &ApplyPlan) -> Resu
                         entry.id
                     ));
                 }
-                Some(super::entry::Entry {
+                Some(Entry {
                     id: entry.id.clone(),
                     text,
                 })
@@ -475,7 +411,6 @@ pub fn apply_plan(memory_dir: &Path, today: NaiveDate, plan: &ApplyPlan) -> Resu
     };
     write_memory_md(memory_dir, &final_entries, !has_hard_deletes)?;
 
-    // --- step 4: consume request notes + restored archive blocks ---------
     if has_hard_deletes {
         for target in &plan.hard_deletes {
             remove_file_if_exists(&target.authorizing_note)?;
@@ -492,24 +427,18 @@ pub fn apply_plan(memory_dir: &Path, today: NaiveDate, plan: &ApplyPlan) -> Resu
     for path in &plan.pending_deletes {
         remove_file_if_exists(path)?;
     }
-
-    // --- step 5: staging cleanup ----------------------------------------
-    let scrubbed: HashSet<&PathBuf> = report.scrub_deleted_staging.iter().collect();
     for path in &plan.consumed_files {
-        if !scrubbed.contains(path) {
+        if !scrubbed_so_far.contains(path) {
             remove_file_if_exists(path)?;
         }
     }
-
     Ok(report)
 }
 
 /// Does any archive block name this entry id?
 pub(super) fn archive_names_id(memory_dir: &Path, entry_id: &str) -> Result<bool> {
     for path in archive_files(memory_dir)? {
-        let content = std::fs::read_to_string(&path)
-            .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-        if content.contains(entry_id) {
+        if read_text(&path)?.contains(entry_id) {
             return Ok(true);
         }
     }
@@ -528,71 +457,32 @@ pub(super) fn scrub_archived_only_target(
     memory_dir: &Path,
     entry_id: &str,
 ) -> Result<(bool, Vec<PathBuf>)> {
-    // Collect the folded lines of every archived version first — they form
-    // the scrub set for bank/staging copies.
-    let mut folded_lines: Vec<String> = Vec::new();
+    let mut folded_lines = Vec::new();
     let mut found = false;
     for path in archive_files(memory_dir)? {
-        let content = std::fs::read_to_string(&path)
-            .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-        for block in split_blocks(&content) {
+        for block in split_blocks(&read_text(&path)?) {
             if block.contains(entry_id) {
                 found = true;
-                // Content-stripped shape (same as live-entry scrub sets):
-                // copies in daily notes / bank pages differ by bookkeeping.
-                folded_lines.extend(super::entry::content_folded_lines(&block));
+                folded_lines.extend(content_folded_lines(&block));
             }
         }
     }
     if !found {
         return Ok((false, Vec::new()));
     }
-    let target = ScrubTarget {
+    let targets = [ScrubTarget {
         entry_id: entry_id.to_string(),
         folded_lines,
         authorizing_note: PathBuf::new(),
         originating_pending: Vec::new(),
-    };
-    let targets = [target];
-
-    let mut deleted_staging: Vec<PathBuf> = Vec::new();
-    delete_backups(memory_dir)?;
-    for path in archive_files(memory_dir)? {
-        rewrite_block_file(&path, &[], &targets, true)?;
-    }
-    for path in list_md_files(&memory_dir.join("bank").join("entities"))? {
-        rewrite_block_file(&path, &[], &targets, false)?;
-    }
-    for path in daily_note_files(memory_dir)? {
-        scrub_daily_note(&path, &targets)?;
-    }
-    for dir in ["notes", "extract"] {
-        for path in list_md_files(&memory_dir.join("staging").join(dir))? {
-            let content = std::fs::read_to_string(&path)
-                .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-            // Same host-ask immunity as the main scrub: a mixed forget note
-            // naming this archived id AND a live id must survive until the
-            // merge honors the live part — deleting it here would lose the
-            // request if that merge fails.
-            if dir == "notes" && frontmatter_declares_host(&content) {
-                continue;
-            }
-            if staging_file_matches(&content, &targets) {
-                remove_file_if_exists(&path)?;
-                deleted_staging.push(path);
-            }
-        }
-    }
-    Ok((true, deleted_staging))
+    }];
+    Ok((true, scrub_surfaces(memory_dir, &targets, false)?))
 }
 
 /// Outcome of processing one expired pending note.
 #[derive(Debug, Default)]
 pub struct ExpiryResult {
-    /// Entry ids restored byte-identically from the archive.
     pub restored: Vec<String>,
-    /// Restore problems (hash not found / mismatch). When non-empty the note
-    /// file is KEPT so nothing is lost.
     pub errors: Vec<String>,
     pub note_deleted: bool,
 }
@@ -612,24 +502,26 @@ pub fn apply_expiry(
     entries: &mut Vec<Entry>,
 ) -> Result<ExpiryResult> {
     let mut result = ExpiryResult::default();
-    let candidates = note.candidates.clone().unwrap_or_default();
-
-    // Resolve first, mutate only if everything checks out.
-    let mut to_restore: Vec<Entry> = Vec::new();
-    let mut archive_removals: Vec<(PathBuf, String)> = Vec::new();
-    for cand in candidates.iter().filter(|c| c.interim_archived) {
+    let mut to_restore = Vec::new();
+    let mut archive_removals = Vec::new();
+    for cand in note
+        .candidates
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| c.interim_archived)
+    {
         if let Some(existing) = entries.iter().find(|e| e.id == cand.entry_id) {
             if existing.content_hash() == cand.content_hash {
-                // Already restored by a previous (crashed) run.
                 if let Some(found) = find_archive_block_by_hash(memory_dir, &cand.content_hash)? {
                     archive_removals.push(found);
                 }
-                continue;
+            } else {
+                result.errors.push(format!(
+                    "pending note {}: candidate {} exists with a different hash — not touching it",
+                    note.id, cand.entry_id
+                ));
             }
-            result.errors.push(format!(
-                "pending note {}: candidate {} exists with a different hash — not touching it",
-                note.id, cand.entry_id
-            ));
             continue;
         }
         match find_archive_block_by_hash(memory_dir, &cand.content_hash)? {
@@ -646,14 +538,9 @@ pub fn apply_expiry(
             )),
         }
     }
-
     if !result.errors.is_empty() {
-        // Fail closed: no restore, no note deletion — surface and retry.
         return Ok(result);
     }
-
-    // 1. MEMORY.md gains the restored entries and is persisted BEFORE the
-    //    archive copies disappear (no hard deletes here → .bak kept).
     if !to_restore.is_empty() {
         for entry in to_restore {
             result.restored.push(entry.id.clone());
@@ -661,12 +548,9 @@ pub fn apply_expiry(
         }
         write_memory_md(memory_dir, entries, true)?;
     }
-    // 2. Remove restored blocks from their archive files.
     for (path, block) in archive_removals {
         rewrite_block_file(&path, std::slice::from_ref(&block), &[], false)?;
     }
-    // 3. Delete the pending note (content scrubbed by deletion; the caller
-    //    surfaces only the note id for sensitive notes).
     remove_file_if_exists(&note.path)?;
     result.note_deleted = true;
     Ok(result)

@@ -13,31 +13,38 @@ use std::collections::{HashMap, HashSet};
 use chrono::NaiveDate;
 use serde::Deserialize;
 
-use super::entry::{Entry, UpdatedStamp};
+use super::entry::{Entry, UpdatedStamp, content_folded_lines};
 use super::staging::{EvidenceKind, ExtractionItem, NoteFile, NoteKind, NoteOrigin};
 
 /// One raw op proposed by the model.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Add {
+        #[serde(default)]
         section: Option<String>,
         text: String,
+        #[serde(default)]
         sources: Vec<String>,
     },
     Update {
         id: String,
         new_text: String,
+        #[serde(default)]
         sources: Vec<String>,
     },
     Supersede {
         id: String,
+        #[serde(default)]
         replacement: Option<String>,
         reason: String,
+        #[serde(default)]
         sources: Vec<String>,
     },
     Archive {
         id: String,
         reason: String,
+        #[serde(default)]
         sources: Vec<String>,
     },
     HardDelete {
@@ -46,8 +53,21 @@ pub enum Op {
     },
 }
 
+impl Op {
+    fn sources(&self) -> &[String] {
+        match self {
+            Op::Add { sources, .. }
+            | Op::Update { sources, .. }
+            | Op::Supersede { sources, .. }
+            | Op::Archive { sources, .. } => sources,
+            Op::HardDelete { .. } => &[],
+        }
+    }
+}
+
 /// A staging item the model dropped, with its reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Dropped {
     pub id: String,
     pub reason: String,
@@ -55,92 +75,25 @@ pub struct Dropped {
 
 /// Model-suggested extra candidates for a pending note (may only ADD
 /// candidates that also pass the Rust-side binding check).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingSuggestion {
     pub note_id: String,
+    #[serde(default)]
     pub entry_ids: Vec<String>,
 }
 
 /// Parsed model reply.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelOutput {
     pub ops: Vec<Op>,
+    #[serde(default)]
     pub consumed_ids: Vec<String>,
+    #[serde(default)]
     pub dropped: Vec<Dropped>,
+    #[serde(default)]
     pub pending: Vec<PendingSuggestion>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawOutput {
-    ops: Vec<serde_json::Value>,
-    #[serde(default)]
-    consumed_ids: Vec<String>,
-    #[serde(default)]
-    dropped: Vec<RawDropped>,
-    #[serde(default)]
-    pending: Vec<RawPending>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDropped {
-    id: String,
-    reason: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawPending {
-    note_id: String,
-    #[serde(default)]
-    entry_ids: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAdd {
-    #[serde(default)]
-    section: Option<String>,
-    text: String,
-    #[serde(default)]
-    sources: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawUpdate {
-    id: String,
-    new_text: String,
-    #[serde(default)]
-    sources: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawSupersede {
-    id: String,
-    #[serde(default)]
-    replacement: Option<String>,
-    reason: String,
-    #[serde(default)]
-    sources: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawArchive {
-    id: String,
-    reason: String,
-    #[serde(default)]
-    sources: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawHardDelete {
-    id: String,
-    authorized_by: String,
 }
 
 /// Strip one layer of markdown code fences if the reply is fenced.
@@ -149,106 +102,27 @@ fn strip_code_fences(raw: &str) -> &str {
     let Some(rest) = trimmed.strip_prefix("```") else {
         return trimmed;
     };
-    let rest = rest.strip_prefix("json").unwrap_or(rest);
-    let rest = rest.trim_start_matches(['\r', '\n']);
-    rest.strip_suffix("```").map(str::trim_end).unwrap_or(rest)
+    let rest = rest
+        .strip_prefix("json")
+        .unwrap_or(rest)
+        .trim_start_matches(['\r', '\n']);
+    rest.strip_suffix("```").map_or(rest, str::trim_end)
 }
 
 /// Parse the model reply into a [`ModelOutput`]. Errors are `String`s meant
 /// to be echoed back in the single corrective re-ask.
 pub fn parse_model_output(raw: &str) -> Result<ModelOutput, String> {
-    let cleaned = strip_code_fences(raw);
-    let parsed: RawOutput = serde_json::from_str(cleaned)
-        .map_err(|e| format!("reply is not the required JSON object: {e}"))?;
-
-    let mut ops = Vec::with_capacity(parsed.ops.len());
-    for (i, value) in parsed.ops.into_iter().enumerate() {
-        let serde_json::Value::Object(mut obj) = value else {
-            return Err(format!("ops[{i}] must be a JSON object"));
-        };
-        let tag = match obj.remove("op") {
-            Some(serde_json::Value::String(s)) => s,
-            _ => return Err(format!("ops[{i}] is missing the string 'op' tag")),
-        };
-        let rest = serde_json::Value::Object(obj);
-        let op = match tag.as_str() {
-            "add" => serde_json::from_value::<RawAdd>(rest)
-                .map(|r| Op::Add {
-                    section: r.section,
-                    text: r.text,
-                    sources: r.sources,
-                })
-                .map_err(|e| format!("ops[{i}] (add): {e}"))?,
-            "update" => serde_json::from_value::<RawUpdate>(rest)
-                .map(|r| Op::Update {
-                    id: r.id,
-                    new_text: r.new_text,
-                    sources: r.sources,
-                })
-                .map_err(|e| format!("ops[{i}] (update): {e}"))?,
-            "supersede" => serde_json::from_value::<RawSupersede>(rest)
-                .map(|r| Op::Supersede {
-                    id: r.id,
-                    replacement: r.replacement,
-                    reason: r.reason,
-                    sources: r.sources,
-                })
-                .map_err(|e| format!("ops[{i}] (supersede): {e}"))?,
-            "archive" => serde_json::from_value::<RawArchive>(rest)
-                .map(|r| Op::Archive {
-                    id: r.id,
-                    reason: r.reason,
-                    sources: r.sources,
-                })
-                .map_err(|e| format!("ops[{i}] (archive): {e}"))?,
-            "hard_delete" => serde_json::from_value::<RawHardDelete>(rest)
-                .map(|r| Op::HardDelete {
-                    id: r.id,
-                    authorized_by: r.authorized_by,
-                })
-                .map_err(|e| format!("ops[{i}] (hard_delete): {e}"))?,
-            other => return Err(format!("ops[{i}] has unknown op kind '{other}'")),
-        };
-        ops.push(op);
-    }
-
-    Ok(ModelOutput {
-        ops,
-        consumed_ids: parsed.consumed_ids,
-        dropped: parsed
-            .dropped
-            .into_iter()
-            .map(|d| Dropped {
-                id: d.id,
-                reason: d.reason,
-            })
-            .collect(),
-        pending: parsed
-            .pending
-            .into_iter()
-            .map(|p| PendingSuggestion {
-                note_id: p.note_id,
-                entry_ids: p.entry_ids,
-            })
-            .collect(),
-    })
+    serde_json::from_str(strip_code_fences(raw))
+        .map_err(|e| format!("reply is not the required JSON object: {e}"))
 }
 
 /// Everything `validate` needs to judge a [`ModelOutput`].
 pub struct ValidationCtx<'a> {
-    /// Current MEMORY.md entries (post-INIT if this run performed INIT).
     pub entries: &'a [Entry],
-    /// Interim-archived pending candidates: entry id → content hash. Valid
-    /// hard-delete targets even though they are not in `entries`.
     pub interim: &'a HashMap<String, String>,
-    /// Entry ids frozen by unresolved pending notes.
     pub frozen: &'a HashSet<String>,
-    /// Batch notes by id (pending notes are NOT here — not consumable).
     pub notes: &'a HashMap<String, &'a NoteFile>,
-    /// Extraction items by item id (`<stem>#<idx>`).
     pub items: &'a HashMap<String, &'a ExtractionItem>,
-    /// Usage stats by entry id / bank slug (#1586). A recently-used entry
-    /// is kept alive against age-based auto-archive.
     pub usage: &'a std::collections::BTreeMap<String, crate::UsageStat>,
     /// This run performed INIT — only `add` ops are allowed (0-loss).
     pub init_mode: bool,
@@ -331,13 +205,12 @@ impl<'a> ValidationCtx<'a> {
             // rewrite unrelated entries.
             return note.origin == NoteOrigin::Host && note.kind != NoteKind::Forget;
         }
-        if let Some(item) = self.items.get(source) {
-            return matches!(
+        self.items.get(source).is_some_and(|item| {
+            matches!(
                 item.evidence_kind,
                 EvidenceKind::UserSaid | EvidenceKind::ToolShowed
-            );
-        }
-        false
+            )
+        })
     }
 
     fn source_known(&self, source: &str) -> bool {
@@ -357,19 +230,11 @@ impl<'a> ValidationCtx<'a> {
     /// Age-based auto-archive eligibility: REAL `(updated:)` stamp strictly
     /// older than `unused_days`; `unknown` NEVER auto-archives.
     fn age_qualifies(&self, entry: &Entry) -> bool {
-        // A recently-USED entry is kept alive even when its `(updated:)`
-        // stamp is old — usage feedback extends the life of memories that
-        // keep proving useful (#1586). Explicit source-cited archive is
-        // unaffected; only the age path is gated.
-        if self.recently_used(entry) {
-            return false;
-        }
-        match entry.updated_stamp() {
-            Some(UpdatedStamp::Real(date)) => {
-                (self.today - date).num_days() > i64::from(self.unused_days)
-            }
-            Some(UpdatedStamp::Unknown) | None => false,
-        }
+        !self.recently_used(entry)
+            && matches!(
+                entry.updated_stamp(),
+                Some(UpdatedStamp::Real(date)) if (self.today - date).num_days() > i64::from(self.unused_days)
+            )
     }
 }
 
@@ -402,13 +267,9 @@ fn sanitize_text(kind: &str, text: &str) -> Result<String, String> {
 /// Strip a trailing echo of the target entry's own id token (models often
 /// copy the id back since they see it in the file). Only the entry's OWN id
 /// is stripped; the canonical token is re-appended at render time.
-fn strip_id_echo(text: &str, id: &str) -> String {
+fn strip_id_echo<'a>(text: &'a str, id: &str) -> &'a str {
     let trimmed = text.trim_end();
-    if let Some(stripped) = trimmed.strip_suffix(id) {
-        stripped.trim_end().to_string()
-    } else {
-        trimmed.to_string()
-    }
+    trimmed.strip_suffix(id).map_or(trimmed, str::trim_end)
 }
 
 /// Append engine-enforced markers and the id token to sanitized entry text:
@@ -422,14 +283,15 @@ pub fn finalize_entry_text(text: &str, unverified: bool, today: NaiveDate, id: &
     if !out.contains("(updated:") {
         out.push_str(&format!(" (updated: {})", today.format("%Y-%m-%d")));
     }
-    out.push_str(&format!(" {id}"));
+    out.push(' ');
+    out.push_str(id);
     out
 }
 
 /// Validate a parsed model output against the authority gates. Any failure
 /// rejects the whole merge — the error string is surfaced, never re-asked.
 pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOps, String> {
-    let mut checked: Vec<CheckedOp> = Vec::with_capacity(output.ops.len());
+    let mut checked = Vec::with_capacity(output.ops.len());
     let mut targeted: HashSet<&str> = HashSet::new();
     let mut removed_from_memory = 0usize;
 
@@ -440,16 +302,7 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                 "ops[{i}]: INIT runs are 0-loss — only 'add' ops are allowed"
             ));
         }
-
-        // Common source checks.
-        let sources: &[String] = match op {
-            Op::Add { sources, .. }
-            | Op::Update { sources, .. }
-            | Op::Supersede { sources, .. }
-            | Op::Archive { sources, .. } => sources,
-            Op::HardDelete { .. } => &[],
-        };
-        for src in sources {
+        for src in op.sources() {
             if !ctx.source_known(src) {
                 return Err(format!(
                     "ops[{i}]: unknown source id '{src}' (not a batch note or extraction item)"
@@ -475,9 +328,6 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                         ));
                     }
                 }
-                // Adds are otherwise always allowed, but weak sourcing
-                // (model notes / assistant_claimed only, or no sources at
-                // all) must be visible in the rendered entry.
                 let unverified = !sources.iter().any(|s| ctx.source_qualifies(s));
                 checked.push(CheckedOp::Add { text, unverified });
             }
@@ -493,7 +343,7 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                          note or user_said/tool_showed evidence)"
                     ));
                 }
-                let text = sanitize_text("update", &strip_id_echo(new_text, id))?;
+                let text = sanitize_text("update", strip_id_echo(new_text, id))?;
                 checked.push(CheckedOp::Update {
                     id: id.clone(),
                     new_text: text,
@@ -514,7 +364,7 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                 }
                 let replacement = replacement
                     .as_deref()
-                    .map(|r| sanitize_text("supersede replacement", &strip_id_echo(r, id)))
+                    .map(|r| sanitize_text("supersede replacement", strip_id_echo(r, id)))
                     .transpose()?;
                 if replacement.is_none() {
                     removed_from_memory += 1;
@@ -531,8 +381,7 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                 sources,
             } => {
                 let entry = ctx.claim(&mut targeted, i, id)?;
-                let source_ok = sources.iter().any(|s| ctx.source_qualifies(s));
-                if !source_ok && !ctx.age_qualifies(entry) {
+                if !sources.iter().any(|s| ctx.source_qualifies(s)) && !ctx.age_qualifies(entry) {
                     return Err(format!(
                         "ops[{i}]: archive of '{id}' lacks authority — needs validated \
                          sources or a real (updated:) stamp older than {} days",
@@ -559,6 +408,8 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                 // must be a HOST-authored forget note in THIS batch whose
                 // content names exactly this entry id. The model's claim is
                 // never sufficient.
+                // NOTE: a valid id-bound hard_delete is exempt from freezing
+                // — it IS the confirmation path for pending candidates.
                 let Some(note) = ctx.notes.get(authorized_by) else {
                     return Err(format!(
                         "ops[{i}]: hard_delete of '{id}' cites unknown authorizing note \
@@ -577,8 +428,6 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
                          '{authorized_by}' does not name id:{id}"
                     ));
                 }
-                // NOTE: a valid id-bound hard_delete is exempt from freezing
-                // — it IS the confirmation path for pending candidates.
                 if in_memory {
                     removed_from_memory += 1;
                 }
@@ -603,79 +452,38 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
     // hard delete by copying the deleted entry's text into an add/update/
     // supersede under a new id. Any folded line of new text matching a
     // hard-deleted target's folded lines rejects the whole merge.
-    // Compare CONTENT with bookkeeping stripped: the deleted line carries
-    // its `(updated:)` stamp and `^m` id while a re-added copy would not.
-    // Strip every `^m<6 of [a-z2-7]>` token: the prompt shows entry ids,
-    // so a verbatim-copied line can carry the OLD token — folding it
-    // un-stripped would defeat the equality check.
-    fn strip_all_id_tokens(text: &str) -> String {
-        let bytes = text.as_bytes();
-        let mut out = String::with_capacity(text.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'^'
-                && i + 7 < bytes.len() + 1
-                && bytes.get(i + 1) == Some(&b'm')
-                && bytes[i + 2..]
-                    .iter()
-                    .take(6)
-                    .filter(|c| matches!(c, b'a'..=b'z' | b'2'..=b'7'))
-                    .count()
-                    == 6
-            {
-                i += 8;
-                continue;
-            }
-            // Safe: we only skip full ASCII token bytes above.
-            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
-            out.push_str(&text[i..i + ch_len]);
-            i += ch_len;
-        }
-        out
-    }
-    let strip_fold = |id: &str, text: &str| -> Vec<String> {
-        let entry = super::entry::Entry {
-            id: id.to_string(),
-            text: text.to_string(),
-        };
-        strip_all_id_tokens(&super::pending::strippable_entry_text(&entry))
-            .lines()
-            .map(super::entry::fold_whitespace)
-            .filter(|l| !l.is_empty())
-            .collect()
-    };
     let mut deleted_lines: HashSet<String> = HashSet::new();
     for op in &checked {
         if let CheckedOp::HardDelete { id, .. } = op {
             if let Some(entry) = ctx.entry(id) {
-                deleted_lines.extend(strip_fold(&entry.id, &entry.text));
+                deleted_lines.extend(content_folded_lines(&entry.text));
             } else if let Some(text) = ctx.interim.get(id) {
-                deleted_lines.extend(strip_fold(id, text));
+                deleted_lines.extend(content_folded_lines(text));
             }
         }
     }
     if !deleted_lines.is_empty() {
         for (i, op) in checked.iter().enumerate() {
-            let new_text: Option<&str> = match op {
-                CheckedOp::Add { text, .. } => Some(text),
-                CheckedOp::Update { new_text, .. } => Some(new_text),
+            let new_text = match op {
+                CheckedOp::Add { text, .. } => Some(text.as_str()),
+                CheckedOp::Update { new_text, .. } => Some(new_text.as_str()),
                 CheckedOp::Supersede { replacement, .. } => replacement.as_deref(),
                 _ => None,
             };
-            let Some(new_text) = new_text else { continue };
-            for folded in strip_fold("", new_text) {
-                if deleted_lines.contains(&folded) {
-                    return Err(format!(
-                        "ops[{i}]: new text repeats a line of a hard-deleted entry — \
-                         deleted content may not be re-added in the same merge"
-                    ));
-                }
+            if let Some(new_text) = new_text
+                && content_folded_lines(new_text)
+                    .iter()
+                    .any(|f| deleted_lines.contains(f))
+            {
+                return Err(format!(
+                    "ops[{i}]: new text repeats a line of a hard-deleted entry — \
+                     deleted content may not be re-added in the same merge"
+                ));
             }
         }
     }
 
     validate_consumption(output, ctx)?;
-
     Ok(ValidatedOps {
         ops: checked,
         dropped: output.dropped.clone(),
@@ -687,7 +495,7 @@ pub fn validate(output: &ModelOutput, ctx: &ValidationCtx) -> Result<ValidatedOp
 /// with a reason; host asks can never be silently dropped; free-text host
 /// forget notes must stay pending.
 fn validate_consumption(output: &ModelOutput, ctx: &ValidationCtx) -> Result<(), String> {
-    let mut consumed: HashSet<&str> = HashSet::new();
+    let mut consumed = HashSet::new();
     for id in &output.consumed_ids {
         if !ctx.source_known(id) {
             return Err(format!("consumed_ids contains unknown id '{id}'"));
@@ -696,7 +504,7 @@ fn validate_consumption(output: &ModelOutput, ctx: &ValidationCtx) -> Result<(),
             return Err(format!("consumed_ids contains duplicate id '{id}'"));
         }
     }
-    let mut dropped: HashSet<&str> = HashSet::new();
+    let mut dropped = HashSet::new();
     for d in &output.dropped {
         if !ctx.source_known(&d.id) {
             return Err(format!("dropped contains unknown id '{}'", d.id));
@@ -709,11 +517,9 @@ fn validate_consumption(output: &ModelOutput, ctx: &ValidationCtx) -> Result<(),
         }
     }
 
-    for (id, note) in ctx.notes.iter() {
+    for (id, note) in ctx.notes {
         let id = id.as_str();
         if note.is_free_text_forget() {
-            // Free-text forget notes go pending — consuming or dropping one
-            // would fake a resolution that never happened.
             if consumed.contains(id) || dropped.contains(id) {
                 return Err(format!(
                     "free-text host forget note '{id}' must be left pending, not \
@@ -728,8 +534,7 @@ fn validate_consumption(output: &ModelOutput, ctx: &ValidationCtx) -> Result<(),
         // forget-phrased ask could otherwise never be validly consumed and
         // would spin the fast lane forever. Dropping it requires a reason,
         // which the outcome surfaces (the host CLI is the delete path).
-        let is_protected = note.origin == NoteOrigin::Host;
-        if is_protected {
+        if note.origin == NoteOrigin::Host {
             if !consumed.contains(id) {
                 return Err(format!(
                     "host/user_request note '{id}' was not consumed — a user ask may never \
@@ -740,13 +545,6 @@ fn validate_consumption(output: &ModelOutput, ctx: &ValidationCtx) -> Result<(),
             // the note in consumed_ids would delete the request file while
             // changing nothing — silently dropping an explicit user ask.
             let applied = output.ops.iter().any(|op| match op {
-                Op::Add { sources, .. } => sources.iter().any(|s| s == id),
-                Op::Update { sources, .. } => sources.iter().any(|s| s == id),
-                Op::Supersede { sources, .. } => sources.iter().any(|s| s == id),
-                Op::Archive { sources, .. } => sources.iter().any(|s| s == id),
-                // A hard_delete covering an id this forget note names
-                // applies it too (two notes can name the same id; one op
-                // honors both — only one can be the cited authorizer).
                 Op::HardDelete {
                     id: target,
                     authorized_by,
@@ -755,6 +553,7 @@ fn validate_consumption(output: &ModelOutput, ctx: &ValidationCtx) -> Result<(),
                         || (note.kind == NoteKind::Forget
                             && note.named_entry_ids().iter().any(|n| n == target))
                 }
+                other => other.sources().iter().any(|s| s == id),
             });
             if !applied {
                 return Err(format!(
@@ -768,18 +567,8 @@ fn validate_consumption(output: &ModelOutput, ctx: &ValidationCtx) -> Result<(),
             ));
         }
 
-        // Id-bound host forget notes must be honored by matching hard_delete
-        // ops — consuming the note without acting on it drops the ask.
-        // Two notes can name the SAME id (the user asked twice): one
-        // hard_delete honors both — requiring each note to be the cited
-        // authorizer would make the pair unsatisfiable (duplicate-target
-        // ops are rejected) and wedge consolidation.
         if note.origin == NoteOrigin::Host && note.kind == NoteKind::Forget {
             for named in note.named_entry_ids() {
-                // Ids that exist in neither MEMORY.md nor interim were
-                // already handled Rust-side (archived-only scrub /
-                // satisfied recovery) — the model cannot and need not
-                // hard_delete them.
                 if ctx.entry(&named).is_none() && !ctx.interim.contains_key(&named) {
                     continue;
                 }
@@ -809,6 +598,5 @@ fn validate_consumption(output: &ModelOutput, ctx: &ValidationCtx) -> Result<(),
             ));
         }
     }
-
     Ok(())
 }
