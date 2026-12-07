@@ -111,17 +111,8 @@ pub(crate) fn event_to_json(event: &ProgressEvent, thread_id: Option<&str>) -> s
             // because producers are not trustworthy about size (a failing
             // tool emits unbounded `e.to_string()`).
             if !output_preview.is_empty() {
-                // User-facing projection: media-view tool outputs keep their
-                // model-routing fields for the model, not the transcript.
-                let output_preview = if matches!(name.as_str(), "view_image" | "view_video") {
-                    std::borrow::Cow::Owned(
-                        crate::context_manager::strip_model_internal_media_fields(output_preview),
-                    )
-                } else {
-                    std::borrow::Cow::Borrowed(output_preview)
-                };
                 value["output_preview"] = serde_json::json!(octos_core::truncated_utf8(
-                    &output_preview,
+                    output_preview,
                     octos_ui_protocol::ui_protocol::ENVELOPE_TOOL_OUTPUT_PREVIEW_MAX,
                     "…",
                 ));

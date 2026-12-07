@@ -778,28 +778,27 @@ mod tests {
 
     /// T-0698: an explicit operator read list (or the derived system paths
     /// under strict) yields a restricted policy — the profile text has NO
-    /// bare global `(allow file-read*)` line, while the workspace and the
-    /// granted paths are covered. The legacy unconfigured empty list keeps
-    /// the documented global-read default for the raw CLI path.
+    /// bare global `(allow file-read*)` line. The legacy unconfigured empty
+    /// list keeps the documented global-read default for the raw CLI path.
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn should_never_widen_derived_read_grants_to_a_global_read() {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path();
         let bare_global = |profile: &str| profile.lines().any(|line| line == "(allow file-read*)");
-
-        let legacy = sbpl_profile(&[], false, cwd);
-        assert!(bare_global(&legacy));
-
-        let strict_empty = sbpl_profile(&[], true, cwd);
-        assert!(!bare_global(&strict_empty));
-
+        for (paths, strict, expect_global) in [
+            (&[][..], false, true), // legacy default keeps the global read
+            (&[][..], true, false), // strict derives system paths instead
+            (&["/usr", "/bin"][..], true, false),
+            (&["/usr"][..], false, false),
+        ] {
+            assert_eq!(
+                bare_global(&sbpl_profile(paths, strict, cwd)),
+                expect_global,
+                "{paths:?} strict={strict}"
+            );
+        }
         let derived = sbpl_profile(&["/usr", "/bin"], true, cwd);
-        assert!(!bare_global(&derived));
-        assert!(derived.contains("(allow file-read* (subpath "));
-        assert!(derived.contains("\"/usr\""));
-
-        let explicit = sbpl_profile(&["/usr"], false, cwd);
-        assert!(!bare_global(&explicit));
+        assert!(derived.contains("(allow file-read* (subpath ") && derived.contains("\"/usr\""));
     }
 }

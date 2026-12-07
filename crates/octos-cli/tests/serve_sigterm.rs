@@ -1,31 +1,9 @@
-//! Integration test: `octos serve` must reap its gateway children on SIGTERM.
-//!
-//! #2086 (comment "Separate finding"): killing `octos serve` with SIGTERM —
-//! what `pkill`/`systemctl stop`/supervisors send — left every auto-started
-//! `octos gateway` child orphaned (38 accumulated over ~15 restart cycles in
-//! the reporter's session), because the graceful-shutdown future only caught
-//! SIGINT (`tokio::signal::ctrl_c`), so SIGTERM fell through to the OS
-//! default disposition and `stop_all()` never ran. The fix installs a
-//! stop-signal watcher BEFORE the gateway auto-start loop and routes either
-//! signal into the same graceful-shutdown → `stop_all()` → exit(0) sequence
-//! ctrl-c already used. These tests drive the REAL octos binary:
-//!
-//! - `serve_sigterm_reaps_gateway_children` — steady state (HTTP serving),
-//!   one enabled profile → one spawned gateway, SIGTERM, assert the gateway
-//!   dies with the parent.
-//! - `serve_sigterm_during_startup_reaps_gateways` — SIGTERM landing inside
-//!   the auto-start window (two of four gateways up, loop held before the
-//!   third), which pins the handler-registration-before-auto-start ordering:
-//!   a handler installed only inside axum's shutdown future would still
-//!   orphan the gateways here — and that the loop stops STARTING the
-//!   remaining profiles once the signal latches.
-//!
-//! The `serve` subcommand exists under the `api` feature (a default of
-//! octos-cli). Process control needs libc setsid/kill — the module is
-//! unix-only by design, mirroring `serve_broken_pipe`. The dedicated serial
-//! CI step is:
-//! `cargo test -p octos-cli --features api --test serve_sigterm -- --test-threads=1`
-//! (the broad integration step skips it via `--skip serve_sigterm`).
+//! Integration test: `octos serve` must reap its gateway children on SIGTERM
+//! (#2086: a SIGINT-only shutdown watcher orphaned every auto-started gateway).
+//! Drives the REAL octos binary: steady state, and a SIGTERM landing inside
+//! the auto-start window (pins handler-registration-before-auto-start).
+//! Unix-only (libc setsid/kill); serial CI step:
+//! `cargo test -p octos-cli --features api --test serve_sigterm -- --test-threads=1`.
 
 #[cfg(unix)]
 #[path = "support/serve_process.rs"]
@@ -46,13 +24,8 @@ mod serve_sigterm {
     fn serve_command(port: u16, data_dir: &std::path::Path) -> Command {
         let mut cmd = base_serve_command(port, data_dir);
         cmd
-            // The gateway child constructs its LLM provider at boot and exits
-            // ("DEEPSEEK_API_KEY not set") when the env var is missing — the
-            // profile family below is deepseek, so seed a dummy value. It only
-            // needs to be non-empty; nothing connects anywhere before the parent
-            // receives SIGTERM. Without it the gateway would crash-loop and the test
-            // would at best sample a short-lived process instead of the stable
-            // long-running child the #2086 orphan bug is about.
+            // A dummy key keeps the deepseek gateway child from crash-looping
+            // before SIGTERM; nothing connects anywhere in this test.
             .env("DEEPSEEK_API_KEY", "sigterm-e2e-dummy")
             .env("OCTOS_HOME", data_dir)
             .env("RUST_LOG", "info")
@@ -60,11 +33,9 @@ mod serve_sigterm {
         cmd
     }
 
-    /// Assert every gateway for `marker` is gone — and stays gone. Two
-    /// phases: first wait out the drain window for the processes to die,
-    /// then keep sampling for 3s (longer than the 2s auto-restart sleep in
-    /// process_manager) so a restart blip cannot fake a pass by landing
-    /// between two samples.
+    /// Assert every gateway for `marker` is gone — and stays gone across a
+    /// 3s settle (longer than the 2s auto-restart sleep), so a restart blip
+    /// cannot fake a pass between two samples.
     fn assert_gateways_gone_and_stay_gone(marker: &str, phase: &str) {
         let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let mut orphans = gateway_orphan_pids(marker);
@@ -87,12 +58,9 @@ mod serve_sigterm {
         }
     }
 
-    /// Write `count` enabled deepseek profiles into `data_dir/profiles/`.
-    /// Each carries a concrete LLM selection — the exact precondition of
-    /// serve's auto-start loop (`enabled && config.has_llm_selection()`) —
-    /// so boot spawns one gateway child per profile. The dummy
-    /// DEEPSEEK_API_KEY seeded in `serve_command` lets each child finish
-    /// provider construction and stay up; nothing ever contacts the network.
+    /// Write `count` enabled deepseek profiles (with an LLM selection, the
+    /// auto-start precondition) into `data_dir/profiles/`; nothing contacts
+    /// the network.
     fn write_enabled_profiles(data_dir: &std::path::Path, prefix: &str, count: usize) {
         for i in 0..count {
             let profile_id = format!("{prefix}-{i}");
@@ -159,17 +127,10 @@ mod serve_sigterm {
         );
     }
 
-    /// Test: SIGTERM arriving DURING the gateway auto-start window must also
-    /// reap the gateways — and must not keep STARTING the remaining ones.
-    ///
-    /// The stop-signal watcher is registered before the auto-start loop.
-    /// A test-only barrier holds the loop after the second real gateway
-    /// startup and before the third, with no HTTP readiness barrier: the kill
-    /// must land before axum::serve is polling. This preserves the early-boot
-    /// orphan case without assuming that a 500ms sample leaves the loop in a
-    /// particular profile on a busy runner. The test also proves that the
-    /// existing latched-stop branch skips profiles 3–4 instead of continuing
-    /// to start children after the operator asked to stop.
+    /// SIGTERM DURING the gateway auto-start window must also reap the
+    /// gateways and stop starting the remaining ones. A test-only barrier
+    /// holds the loop after the second real gateway startup, so the kill
+    /// lands before axum::serve is polling.
     #[test]
     fn serve_sigterm_during_startup_reaps_gateways() {
         let _guard = serial_guard();
@@ -201,10 +162,9 @@ mod serve_sigterm {
         child: &mut std::process::Child,
         data_dir: &std::path::Path,
     ) {
-        // Boot barrier: the second gateway has completed its real startup and
-        // the auto-start loop is held before profile 3. Unlike the old
-        // first-PID-plus-500ms readiness check, this cannot slip into profile
-        // 3 or past the whole startup window on a descheduled runner.
+        // Boot barrier: the second gateway's real startup completed and the
+        // auto-start loop is held before profile 3 (cannot slip on a
+        // descheduled runner, unlike the old first-PID-plus-500ms check).
         let gate_dir = data_dir.join("test-gateway-auto-start-gate");
         let ready = gate_dir.join("ready");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
