@@ -78,6 +78,13 @@ impl AppState {
         ))
     }
 
+    pub(crate) fn tenants(&self) -> Result<&Arc<crate::tenant::TenantStore>, (StatusCode, String)> {
+        self.tenant_store.as_ref().ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tenant store not configured".into(),
+        ))
+    }
+
     pub(crate) fn profiles_or_503(&self) -> Result<&Arc<ProfileStore>, StatusCode> {
         self.profile_store
             .as_ref()
@@ -1037,26 +1044,8 @@ pub async fn test_provider(
     use octos_core::{Message, MessageRole};
     use octos_llm::{ChatConfig, LlmProvider};
 
-    // Resolve the API key: prefer raw api_key, fall back to reading from saved profile
     let keyless = octos_llm::registry::is_keyless(&req.provider);
-    let resolved = if let Some(ref key) = req.api_key {
-        if !key.is_empty() && !key.contains("***") {
-            Ok(key.clone())
-        } else {
-            resolve_saved_key(&state, &identity, &req)
-        }
-    } else {
-        resolve_saved_key(&state, &identity, &req)
-    };
-    // Keyless local families (local/ollama/vllm) construct without a key —
-    // both an EMPTY key and an UNRESOLVABLE key (no api_key/api_key_env in
-    // the request at all) are fine for them. Dead-ending here blocked the
-    // keyless onboarding flow entirely (red-team pass + live test).
-    let api_key = match resolved {
-        Ok(key) => key,
-        Err(_) if keyless => String::new(),
-        Err(error) => return Err(error),
-    };
+    let api_key = request_api_key(&state, &identity, &req)?;
 
     if api_key.is_empty() && !keyless {
         return Ok(Json(TestProviderResponse {
@@ -1184,22 +1173,9 @@ pub async fn provider_models(
     Json(req): Json<TestProviderRequest>,
 ) -> Result<Json<Vec<String>>, (StatusCode, String)> {
     let keyless = octos_llm::registry::is_keyless(&req.provider);
-    let resolved = if let Some(ref key) = req.api_key {
-        if !key.is_empty() && !key.contains("***") {
-            Ok(key.clone())
-        } else {
-            resolve_saved_key(&state, &identity, &req)
-        }
-    } else {
-        resolve_saved_key(&state, &identity, &req)
-    };
-    // Keyless local families (local/ollama/vllm) list models without a key —
-    // their /v1/models answers unauthenticated (octos#2096 review round).
-    let api_key = match resolved {
-        Ok(key) => key,
-        Err(_) if keyless => String::new(),
-        Err(error) => return Err(error),
-    };
+    // Keyless local families list models without a key — their /v1/models
+    // answers unauthenticated (octos#2096 review round).
+    let api_key = request_api_key(&state, &identity, &req)?;
     if api_key.is_empty() && !keyless {
         return Err((StatusCode::BAD_REQUEST, "No API key".into()));
     }
@@ -1351,6 +1327,27 @@ fn json_merge(target: &mut serde_json::Value, patch: &serde_json::Value) {
         }
     } else {
         *target = patch.clone();
+    }
+}
+
+/// The API key for a test request: the raw `api_key` unless it is empty or
+/// masked, otherwise the saved key named by `api_key_env`. Keyless local
+/// families (local/ollama/vllm) construct without a key, so for them an
+/// unresolvable key yields an empty string instead of an error — dead-ending
+/// here blocked the keyless onboarding flow (red-team pass + live test).
+fn request_api_key(
+    state: &AppState,
+    identity: &Option<axum::Extension<super::router::AuthIdentity>>,
+    req: &TestProviderRequest,
+) -> Result<String, (StatusCode, String)> {
+    let resolved = match req.api_key.as_deref() {
+        Some(key) if !key.is_empty() && !key.contains("***") => Ok(key.to_string()),
+        _ => resolve_saved_key(state, identity, req),
+    };
+    match resolved {
+        Ok(key) => Ok(key),
+        Err(_) if octos_llm::registry::is_keyless(&req.provider) => Ok(String::new()),
+        Err(error) => Err(error),
     }
 }
 
@@ -3313,38 +3310,7 @@ pub async fn platform_models_download(
     // Forward model_id directly to ominix-api — it knows its own repo_ids
     let download_body = serde_json::json!({ "model_id": model_id });
 
-    let url = format!(
-        "{}/v1/models/download",
-        ominix_api_url().trim_end_matches('/')
-    );
-    let resp = state
-        .http_client
-        .post(&url)
-        .json(&download_body)
-        .timeout(MODEL_BOOTSTRAP_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("ominix-api unreachable: {e}"),
-            )
-        })?;
-
-    let status = resp.status();
-    let resp_body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Invalid response: {e}")))?;
-
-    if status.is_success() {
-        Ok(Json(resp_body))
-    } else {
-        Err((
-            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            serde_json::to_string(&resp_body).unwrap_or_default(),
-        ))
-    }
+    post_ominix_api(&state, "download", &download_body, MODEL_BOOTSTRAP_TIMEOUT).await
 }
 
 /// POST /api/admin/platform-skills/ominix-api/models/remove — remove a downloaded model
@@ -3352,15 +3318,26 @@ pub async fn platform_models_remove(
     State(state): State<Arc<AppState>>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    post_ominix_api(&state, "remove", &body, std::time::Duration::from_secs(30)).await
+}
+
+/// POST `body` to ominix-api `/v1/models/{action}` and relay its JSON reply,
+/// mapping a non-2xx upstream status onto the error.
+async fn post_ominix_api(
+    state: &AppState,
+    action: &str,
+    body: &serde_json::Value,
+    timeout: std::time::Duration,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let url = format!(
-        "{}/v1/models/remove",
+        "{}/v1/models/{action}",
         ominix_api_url().trim_end_matches('/')
     );
     let resp = state
         .http_client
         .post(&url)
-        .json(&body)
-        .timeout(std::time::Duration::from_secs(30))
+        .json(body)
+        .timeout(timeout)
         .send()
         .await
         .map_err(|e| {
@@ -4374,10 +4351,7 @@ impl From<crate::tenant::TenantConfig> for TenantSummary {
 pub async fn list_tenants(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<TenantSummary>>, (StatusCode, String)> {
-    let store = state.tenant_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "tenant store not configured".into(),
-    ))?;
+    let store = state.tenants()?;
     let tenants = store
         .list()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -4389,10 +4363,7 @@ pub async fn get_tenant(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<crate::tenant::TenantConfig>, (StatusCode, String)> {
-    let store = state.tenant_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "tenant store not configured".into(),
-    ))?;
+    let store = state.tenants()?;
     let tenant = store
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -4416,20 +4387,9 @@ pub async fn create_tenant(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateTenantRequest>,
 ) -> Result<Json<crate::tenant::TenantConfig>, (StatusCode, String)> {
-    // Validate tenant name (must match TenantStore rules: lowercase alnum + hyphens,
-    // no leading/trailing hyphens, max 64 chars)
-    use std::sync::LazyLock;
-    static TENANT_NAME_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$|^[a-z0-9]$").unwrap()
-    });
-    if !TENANT_NAME_RE.is_match(&req.name) {
-        return Err((StatusCode::BAD_REQUEST, "Tenant name must be 1-64 lowercase alphanumeric characters or hyphens, cannot start or end with a hyphen".to_string()));
-    }
+    validate_tenant_name(&req.name)?;
 
-    let store = state.tenant_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "tenant store not configured".into(),
-    ))?;
+    let store = state.tenants()?;
 
     // Check for duplicate
     if store
@@ -4447,24 +4407,7 @@ pub async fn create_tenant(
         .next_ssh_port()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let now = chrono::Utc::now();
-    let tenant = crate::tenant::TenantConfig {
-        id: req.name.clone(),
-        name: req.name.clone(),
-        subdomain: req.name.clone(),
-        tunnel_token: uuid::Uuid::new_v4().to_string(),
-        ssh_port,
-        local_port: req.local_port,
-        auth_token: format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        ),
-        owner: String::new(),
-        status: crate::tenant::TenantStatus::Pending,
-        created_at: now,
-        updated_at: now,
-    };
+    let tenant = new_pending_tenant(&req.name, req.local_port, ssh_port, String::new());
 
     store
         .save(&tenant)
@@ -4478,10 +4421,7 @@ pub async fn delete_tenant(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<ActionResponse>, (StatusCode, String)> {
-    let store = state.tenant_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "tenant store not configured".into(),
-    ))?;
+    let store = state.tenants()?;
     let deleted = store
         .delete(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -4492,6 +4432,75 @@ pub async fn delete_tenant(
         ok: true,
         message: Some(format!("tenant '{id}' deleted")),
     }))
+}
+
+/// Tenant names follow the TenantStore rules: lowercase alnum + hyphens,
+/// no leading/trailing hyphens, max 64 chars.
+fn validate_tenant_name(name: &str) -> Result<(), (StatusCode, String)> {
+    use std::sync::LazyLock;
+    static TENANT_NAME_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$|^[a-z0-9]$").unwrap()
+    });
+    if !TENANT_NAME_RE.is_match(name) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Tenant name must be 1-64 lowercase alphanumeric characters or hyphens, cannot start or end with a hyphen".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A fresh `Pending` tenant with new tunnel and auth tokens.
+fn new_pending_tenant(
+    name: &str,
+    local_port: u16,
+    ssh_port: u16,
+    owner: String,
+) -> crate::tenant::TenantConfig {
+    let now = chrono::Utc::now();
+    crate::tenant::TenantConfig {
+        id: name.to_string(),
+        name: name.to_string(),
+        subdomain: name.to_string(),
+        tunnel_token: uuid::Uuid::new_v4().to_string(),
+        ssh_port,
+        local_port,
+        auth_token: format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        ),
+        owner,
+        status: crate::tenant::TenantStatus::Pending,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// The email on `user_id`'s account, or empty if unknown.
+fn user_email(state: &AppState, user_id: &str) -> String {
+    state
+        .user_store
+        .as_ref()
+        .and_then(|us| us.get(user_id).ok().flatten())
+        .map(|u| u.email)
+        .unwrap_or_default()
+}
+
+/// Tenants owned by `user_id`, also matching legacy tenants keyed by the
+/// user's email.
+fn tenants_owned_by(
+    store: &crate::tenant::TenantStore,
+    user_id: &str,
+    user_email: &str,
+) -> Result<Vec<crate::tenant::TenantConfig>, (StatusCode, String)> {
+    let owner_ids: Vec<&str> = [user_id, user_email]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    store
+        .find_by_owner(&owner_ids)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// The tunnel relay (frps) address this node hands out in setup scripts.
@@ -4515,10 +4524,7 @@ pub async fn tenant_setup_script(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<String, (StatusCode, String)> {
-    let store = state.tenant_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "tenant store not configured".into(),
-    ))?;
+    let store = state.tenants()?;
     let tenant = store
         .get(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -4589,40 +4595,14 @@ pub async fn register_tenant(
         super::router::AuthIdentity::User { id, .. } => id.clone(),
     };
 
-    // Validate tenant name (must match TenantStore rules: lowercase alnum + hyphens,
-    // no leading/trailing hyphens, max 64 chars)
-    use std::sync::LazyLock;
-    static TENANT_NAME_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$|^[a-z0-9]$").unwrap()
-    });
-    if !TENANT_NAME_RE.is_match(&req.name) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Tenant name must be 1-64 lowercase alphanumeric characters or hyphens, cannot start or end with a hyphen".into(),
-        ));
-    }
+    validate_tenant_name(&req.name)?;
 
-    let store = state.tenant_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "tenant store not configured".into(),
-    ))?;
-
-    // Resolve user's email for legacy tenant matching
-    let user_email = state
-        .user_store
-        .as_ref()
-        .and_then(|us| us.get(&user_id).ok().flatten())
-        .map(|u| u.email)
-        .unwrap_or_default();
-    let owner_ids: Vec<&str> = [user_id.as_str(), user_email.as_str()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
+    let store = state.tenants()?;
 
     // One tenant per user
-    let existing = store
-        .find_by_owner(&owner_ids)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Resolve user's email for legacy tenant matching
+    let user_email = user_email(&state, &user_id);
+    let existing = tenants_owned_by(store, &user_id, &user_email)?;
     if !existing.is_empty() {
         return Err((
             StatusCode::CONFLICT,
@@ -4654,24 +4634,7 @@ pub async fn register_tenant(
         .next_ssh_port()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let now = chrono::Utc::now();
-    let tenant = crate::tenant::TenantConfig {
-        id: req.name.clone(),
-        name: req.name.clone(),
-        subdomain: req.name.clone(),
-        tunnel_token: uuid::Uuid::new_v4().to_string(),
-        ssh_port,
-        local_port: req.local_port,
-        auth_token: format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        ),
-        owner: user_id.clone(),
-        status: crate::tenant::TenantStatus::Pending,
-        created_at: now,
-        updated_at: now,
-    };
+    let tenant = new_pending_tenant(&req.name, req.local_port, ssh_port, user_id.clone());
 
     store
         .save(&tenant)
@@ -4751,26 +4714,9 @@ pub async fn register_setup_script(
         super::router::AuthIdentity::User { id, .. } => id.clone(),
     };
 
-    let store = state.tenant_store.as_ref().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "tenant store not configured".into(),
-    ))?;
+    let store = state.tenants()?;
 
-    // Resolve user's email for legacy tenant matching
-    let user_email = state
-        .user_store
-        .as_ref()
-        .and_then(|us| us.get(&user_id).ok().flatten())
-        .map(|u| u.email)
-        .unwrap_or_default();
-    let owner_ids: Vec<&str> = [user_id.as_str(), user_email.as_str()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let tenants = store
-        .find_by_owner(&owner_ids)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let tenants = tenants_owned_by(store, &user_id, &user_email(&state, &user_id))?;
 
     let tenant = tenants.into_iter().next().ok_or((
         StatusCode::NOT_FOUND,
