@@ -4,6 +4,7 @@
 //! Feature-gated behind `browser`.
 
 pub mod downloads;
+mod effect_submit;
 pub mod effects;
 pub mod handoff;
 pub mod managed;
@@ -277,7 +278,7 @@ impl Tool for BrowserTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["navigate", "get_text", "get_html", "click", "type", "screenshot", "evaluate", "find_elements", "get_links", "close"],
+                    "enum": ["navigate", "get_text", "get_html", "click", "type", "screenshot", "evaluate", "find_elements", "get_links", "submit", "close"],
                     "description": "Action to perform"
                 },
                 "url": {
@@ -286,7 +287,7 @@ impl Tool for BrowserTool {
                 },
                 "selector": {
                     "type": "string",
-                    "description": "CSS selector (for 'click', 'type', and 'find_elements' actions)"
+                    "description": "CSS selector (for 'click', 'type', 'find_elements', and 'submit' actions)"
                 },
                 "text": {
                     "type": "string",
@@ -316,6 +317,7 @@ impl Tool for BrowserTool {
             "evaluate",
             "find_elements",
             "get_links",
+            "submit",
             "close",
         ];
         if !VALID_ACTIONS.contains(&input.action.as_str()) {
@@ -408,10 +410,32 @@ impl Tool for BrowserTool {
         // Wrap the entire session-holding section with a timeout to prevent
         // a stuck Chrome from blocking the agent indefinitely.
         if let Some(browser) = &self.managed {
+            if input.action == "submit" {
+                return effect_submit::run_managed_submit(browser, input.selector.as_deref()).await;
+            }
             if browser.is_paused_for_human() {
                 return Ok(failed_action(
                     "Session browser is paused for owner handoff; wait for the owner to resume",
                 ));
+            }
+            if input.action == "click"
+                && let Some(sel) = input.selector.as_deref()
+            {
+                let kind = {
+                    let _action = browser.action.lock().await;
+                    if browser.is_paused_for_human() {
+                        return Ok(failed_action(
+                            "Session browser is paused for owner handoff; wait for the owner to resume",
+                        ));
+                    }
+                    let page = browser.tool_page().await?;
+                    effects::classify_click_target(&page, sel)
+                        .await
+                        .unwrap_or(effects::ClickEffectKind::Normal)
+                };
+                if kind == effects::ClickEffectKind::Submit {
+                    return effect_submit::run_managed_submit(browser, Some(sel)).await;
+                }
             }
             let _action = browser.action.lock().await;
             if browser.is_paused_for_human() {
@@ -451,6 +475,11 @@ impl Tool for BrowserTool {
                     Ok(failed_action("Session browser action timed out"))
                 }
             };
+        }
+        if input.action == "submit" {
+            return Ok(failed_action(
+                "Browser submit requires a managed session browser",
+            ));
         }
         let session_arc = self.session.clone();
         match tokio::time::timeout(timeout, self.execute_action(input)).await {
