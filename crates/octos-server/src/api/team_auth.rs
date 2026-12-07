@@ -1,0 +1,535 @@
+//! Runtime authority, revocation broadcast, and management/invitation OUP RPCs for team workspaces (N175).
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use chrono::{DateTime, Utc};
+use eyre::Result;
+use octos_store::team_auth::{EffectiveGrant, TeamAuthError, TeamSeat, TeamStore};
+use octos_store::team_auth_ops::TeamActor;
+use octos_ui_protocol::ui_protocol::{RpcError, RpcRequest, UiProtocolCapabilities};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use super::AppState;
+use super::router::AuthIdentity;
+use crate::user_store::{User, UserRole};
+
+pub const TEAM_FEATURE: &str = "team.workspaces.v1";
+pub const TEAM_GRANT_REVOKED: &str = "team/grant/revoked";
+pub const TEAM_METHODS: &[&str] = &[
+    "team/owner/set",
+    "team/workspace/create",
+    "team/workspace/list",
+    "team/invitation/create",
+    "team/invitation/preview",
+    "team/invitation/accept",
+    "team/invitation/revoke",
+    "team/roster/get",
+    "team/member/seat/set",
+    "team/member/remove",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamAction {
+    Read,
+    Preview,
+    Download,
+    Write,
+    Run,
+    Approve,
+    Schedule,
+}
+
+impl TeamAction {
+    pub fn requires_write(self) -> bool {
+        matches!(
+            self,
+            Self::Write | Self::Run | Self::Approve | Self::Schedule
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamRevocationEvent {
+    pub membership_id: String,
+    pub user_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_seat: Option<String>,
+    pub member_revision: i64,
+    pub grant_revision: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TeamFileToken {
+    pub issuer_bearer: String,
+    pub user_id: String,
+    pub account_created_ms: i64,
+    pub membership_id: String,
+    pub member_revision: i64,
+    pub workspace_id: String,
+    pub grant_revision: i64,
+    pub rel_path: String,
+    pub expires_at: Instant,
+    pub expires_at_utc: DateTime<Utc>,
+}
+
+pub struct TeamRuntime {
+    store: TeamStore,
+    revocations: broadcast::Sender<TeamRevocationEvent>,
+    pub(crate) file_tokens: Mutex<HashMap<String, TeamFileToken>>,
+}
+
+fn env_team_enabled() -> bool {
+    std::env::var("OCTOS_TEAM_WORKSPACES").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub fn is_team_storage_path(data_dir: &Path, path: &Path) -> bool {
+    let base = data_dir.join("team-workspaces");
+    let canonical_base = std::fs::canonicalize(&base).unwrap_or(base);
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical.starts_with(&canonical_base)
+}
+
+pub fn is_method(method: &str) -> bool {
+    TEAM_METHODS.contains(&method)
+}
+
+pub fn available(
+    state: &AppState,
+    identity_present: bool,
+    is_external: bool,
+    session_ingress: bool,
+    stdio_transport: bool,
+) -> bool {
+    state.team_workspaces.is_some()
+        && !state.solo_login_enabled
+        && state.host_managed.is_none()
+        && !stdio_transport
+        && !is_external
+        && !session_ingress
+        && identity_present
+}
+
+pub fn advertise(capabilities: &mut UiProtocolCapabilities) {
+    if !capabilities
+        .supported_features
+        .iter()
+        .any(|f| f == TEAM_FEATURE)
+    {
+        capabilities
+            .supported_features
+            .push(TEAM_FEATURE.to_owned());
+    }
+    for method in TEAM_METHODS {
+        if !capabilities.supported_methods.iter().any(|m| m == method) {
+            capabilities.supported_methods.push((*method).to_owned());
+        }
+    }
+    if !capabilities
+        .supported_notifications
+        .iter()
+        .any(|n| n == TEAM_GRANT_REVOKED)
+    {
+        capabilities
+            .supported_notifications
+            .push(TEAM_GRANT_REVOKED.to_owned());
+    }
+}
+
+impl TeamRuntime {
+    pub fn open_if_enabled(
+        data_dir: &Path,
+        tenant_id: &str,
+        solo_login_enabled: bool,
+        host_managed: bool,
+        stdio: bool,
+    ) -> Result<Option<Arc<Self>>> {
+        if !env_team_enabled() || solo_login_enabled || host_managed || stdio {
+            return Ok(None);
+        }
+        Self::open_for_dir(data_dir, tenant_id).map(Some)
+    }
+
+    pub fn open_for_dir(data_dir: &Path, tenant_id: &str) -> Result<Arc<Self>> {
+        let store = TeamStore::open(&data_dir.join("team-workspaces"), tenant_id)?;
+        let (revocations, _) = broadcast::channel(256);
+        Ok(Arc::new(Self {
+            store,
+            revocations,
+            file_tokens: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub fn store(&self) -> &TeamStore {
+        &self.store
+    }
+
+    pub fn subscribe_revocations(&self) -> broadcast::Receiver<TeamRevocationEvent> {
+        self.revocations.subscribe()
+    }
+
+    pub fn notify_revocation(&self, event: TeamRevocationEvent) {
+        if let Ok(mut map) = self.file_tokens.lock() {
+            map.retain(|_, v| {
+                v.membership_id != event.membership_id
+                    || event
+                        .workspace_id
+                        .as_deref()
+                        .is_some_and(|ws| v.workspace_id != ws)
+            });
+        }
+        let _ = self.revocations.send(event);
+    }
+
+    pub fn resolve_named_user(
+        state: &AppState,
+        identity: Option<&AuthIdentity>,
+    ) -> Result<(User, i64), RpcError> {
+        let Some(AuthIdentity::User {
+            id,
+            account_created_at: Some(created_at),
+            ..
+        }) = identity
+        else {
+            return Err(
+                RpcError::permission_denied("verified named account required")
+                    .with_data(json!({ "kind": "named_account_required" })),
+            );
+        };
+        let store = state
+            .user_store
+            .as_ref()
+            .ok_or_else(|| RpcError::internal_error("user store unavailable"))?;
+        let Some(user) = store
+            .get(id)
+            .map_err(|_| RpcError::internal_error("failed to read user store"))?
+        else {
+            return Err(RpcError::permission_denied("account is no longer active")
+                .with_data(json!({ "kind": "team_access_revoked" })));
+        };
+        let created_ms = created_at.timestamp_millis();
+        if user.created_at.timestamp_millis() != created_ms {
+            return Err(RpcError::permission_denied("account lifecycle mismatch")
+                .with_data(json!({ "kind": "team_access_revoked" })));
+        }
+        Ok((user, created_ms))
+    }
+
+    pub fn authorize_workspace(
+        &self,
+        state: &AppState,
+        identity: Option<&AuthIdentity>,
+        workspace_id: &str,
+        action: TeamAction,
+    ) -> Result<EffectiveGrant, RpcError> {
+        let (user, created_ms) = Self::resolve_named_user(state, identity)?;
+        let Some(grant) = self
+            .store
+            .resolve_grant(&user.id, created_ms, workspace_id)
+            .map_err(team_err_to_rpc)?
+        else {
+            return Err(
+                RpcError::permission_denied("no active team workspace grant")
+                    .with_data(json!({ "kind": "team_access_revoked" })),
+            );
+        };
+        if action.requires_write() && !grant.seat.can_write() {
+            return Err(RpcError::permission_denied(
+                "read-only reviewer seat cannot run, write, approve, or schedule",
+            )
+            .with_data(json!({ "kind": "team_seat_read_only", "seat": grant.seat.as_str() })));
+        }
+        Ok(grant)
+    }
+
+    pub fn revoke_deleted_user(&self, user_id: &str) {
+        if let Ok(removed) = self.store.revoke_user_account(user_id) {
+            for item in removed {
+                self.notify_revocation(TeamRevocationEvent {
+                    membership_id: item.membership_id,
+                    user_id: item.user_id,
+                    workspace_id: None,
+                    new_seat: None,
+                    member_revision: item.member_revision,
+                    grant_revision: 0,
+                    reason: "account_deleted".into(),
+                });
+            }
+        }
+    }
+}
+
+pub fn team_err_to_rpc(err: TeamAuthError) -> RpcError {
+    let kind = match &err {
+        TeamAuthError::NotOwner => Some("team_owner_required"),
+        TeamAuthError::WrongAccount => Some("team_wrong_account"),
+        TeamAuthError::Expired => Some("team_invitation_expired"),
+        TeamAuthError::Revoked => Some("team_invitation_revoked"),
+        TeamAuthError::AlreadyAccepted => Some("team_invitation_already_accepted"),
+        TeamAuthError::NotFound(_) => Some("not_found"),
+        _ => None,
+    };
+    let rpc = match err {
+        TeamAuthError::NotOwner
+        | TeamAuthError::WrongAccount
+        | TeamAuthError::Expired
+        | TeamAuthError::Revoked => RpcError::permission_denied(err.to_string()),
+        TeamAuthError::InvalidInput(m) => RpcError::invalid_params(m),
+        TeamAuthError::Internal(m) => RpcError::internal_error(m),
+        other => RpcError::invalid_request(other.to_string()),
+    };
+    kind.map_or(rpc.clone(), |k| rpc.with_data(json!({ "kind": k })))
+}
+
+fn to_json<T: Serialize>(value: T) -> Result<Value, RpcError> {
+    serde_json::to_value(value).map_err(|e| RpcError::internal_error(e.to_string()))
+}
+
+#[derive(Default, Deserialize)]
+struct TeamRpcParams {
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    seat: Option<TeamSeat>,
+    #[serde(default)]
+    expires_in_secs: Option<i64>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    invitation_id: Option<String>,
+    #[serde(default)]
+    membership_id: Option<String>,
+}
+
+fn req_field<T>(opt: Option<T>, name: &str) -> Result<T, RpcError> {
+    opt.ok_or_else(|| RpcError::invalid_params(format!("{name} is required")))
+}
+
+pub async fn rpc(
+    state: &Arc<AppState>,
+    enabled_on_conn: bool,
+    identity: Option<&AuthIdentity>,
+    request: &RpcRequest<Value>,
+) -> Result<Value, RpcError> {
+    let Some(team) = state.team_workspaces.as_ref().filter(|_| enabled_on_conn) else {
+        return Err(
+            RpcError::permission_denied("team workspaces are not enabled")
+                .with_data(json!({ "kind": "team_disabled" })),
+        );
+    };
+    let p: TeamRpcParams = if request.params.is_null() {
+        TeamRpcParams::default()
+    } else {
+        serde_json::from_value(request.params.clone())
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?
+    };
+    match request.method.as_str() {
+        "team/owner/set" => {
+            if !matches!(
+                identity,
+                Some(
+                    AuthIdentity::Admin
+                        | AuthIdentity::User {
+                            role: UserRole::Admin,
+                            ..
+                        }
+                )
+            ) {
+                return Err(RpcError::permission_denied(
+                    "deployment admin authority required",
+                ));
+            }
+            let uid = req_field(p.user_id, "user_id")?;
+            let us = state
+                .user_store
+                .as_ref()
+                .ok_or_else(|| RpcError::internal_error("user store unavailable"))?;
+            let user = us
+                .get(&uid)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?
+                .ok_or_else(|| RpcError::invalid_request("target user not found"))?;
+            let (mid, rev) = team
+                .store
+                .designate_owner(&user.id, user.created_at.timestamp_millis(), &user.email)
+                .map_err(team_err_to_rpc)?;
+            Ok(
+                json!({ "membership_id": mid, "user_id": user.id, "email": user.email, "revision": rev }),
+            )
+        }
+        "team/workspace/create" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let ws = team
+                .store
+                .create_workspace(&u.id, ms, &req_field(p.label, "label")?)
+                .map_err(team_err_to_rpc)?;
+            to_json(ws)
+        }
+        "team/workspace/list" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let grants = team
+                .store
+                .list_grants_for_account(&u.id, ms)
+                .map_err(team_err_to_rpc)?;
+            let workspaces: Vec<_> = grants
+                .into_iter()
+                .map(|g| {
+                    json!({
+                        "workspace_id": g.workspace_id, "label": g.workspace_label,
+                        "seat": g.seat, "revision": g.grant_revision, "root": g.workspace_root,
+                    })
+                })
+                .collect();
+            Ok(json!({ "workspaces": workspaces }))
+        }
+        "team/invitation/create" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let inv = team
+                .store
+                .create_invitation(
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &req_field(p.email, "email")?,
+                    &req_field(p.workspace_id, "workspace_id")?,
+                    req_field(p.seat, "seat")?,
+                    p.expires_in_secs,
+                )
+                .map_err(team_err_to_rpc)?;
+            to_json(inv)
+        }
+        "team/invitation/preview" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let prev = team
+                .store
+                .preview_invitation(
+                    &req_field(p.token, "token")?,
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &u.email,
+                )
+                .map_err(team_err_to_rpc)?;
+            to_json(prev)
+        }
+        "team/invitation/accept" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let acc = team
+                .store
+                .accept_invitation(
+                    &req_field(p.token, "token")?,
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &u.email,
+                )
+                .map_err(team_err_to_rpc)?;
+            to_json(acc)
+        }
+        "team/invitation/revoke" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let inv_id = req_field(p.invitation_id, "invitation_id")?;
+            team.store
+                .revoke_invitation(
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &inv_id,
+                )
+                .map_err(team_err_to_rpc)?;
+            Ok(json!({ "invitation_id": inv_id, "state": "revoked" }))
+        }
+        "team/roster/get" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            to_json(
+                team.store
+                    .roster(TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    })
+                    .map_err(team_err_to_rpc)?,
+            )
+        }
+        "team/member/seat/set" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let out = team
+                .store
+                .set_member_seat(
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &req_field(p.membership_id, "membership_id")?,
+                    &req_field(p.workspace_id, "workspace_id")?,
+                    p.seat,
+                )
+                .map_err(team_err_to_rpc)?;
+            if out.revoked_or_downgraded {
+                team.notify_revocation(TeamRevocationEvent {
+                    membership_id: out.membership_id.clone(),
+                    user_id: out.user_id.clone(),
+                    workspace_id: Some(out.workspace_id.clone()),
+                    new_seat: out.seat.map(|s| s.as_str().to_owned()),
+                    member_revision: out.member_revision,
+                    grant_revision: out.grant_revision,
+                    reason: if out.seat.is_none() {
+                        "grant_revoked"
+                    } else {
+                        "downgraded"
+                    }
+                    .into(),
+                });
+            }
+            Ok(json!({
+                "membership_id": out.membership_id, "workspace_id": out.workspace_id,
+                "seat": out.seat, "member_revision": out.member_revision, "grant_revision": out.grant_revision,
+            }))
+        }
+        "team/member/remove" => {
+            let (u, ms) = TeamRuntime::resolve_named_user(state, identity)?;
+            let out = team
+                .store
+                .remove_member(
+                    TeamActor {
+                        user_id: &u.id,
+                        created_ms: ms,
+                    },
+                    &req_field(p.membership_id, "membership_id")?,
+                )
+                .map_err(team_err_to_rpc)?;
+            team.notify_revocation(TeamRevocationEvent {
+                membership_id: out.membership_id.clone(),
+                user_id: out.user_id.clone(),
+                workspace_id: None,
+                new_seat: None,
+                member_revision: out.member_revision,
+                grant_revision: 0,
+                reason: "removed".into(),
+            });
+            Ok(
+                json!({ "membership_id": out.membership_id, "removed": true, "member_revision": out.member_revision }),
+            )
+        }
+        _ => Err(RpcError::method_not_found(request.method.clone())),
+    }
+}

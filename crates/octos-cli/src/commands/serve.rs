@@ -1846,6 +1846,14 @@ impl ServeCommand {
             mcp_stdio_allowlist: config.mcp_stdio_allowlist.clone(),
             pairing: pairing.clone(),
             solo_login_enabled: solo_login_enabled_flag,
+            team_workspaces: crate::api::team_auth::TeamRuntime::open_if_enabled(
+                &data_dir,
+                "default",
+                solo_login_enabled_flag,
+                host_managed.is_some(),
+                self.stdio,
+            )
+            .wrap_err("failed to initialize team workspaces store")?,
             host_managed: host_managed.clone(),
             // Only the HTTP serve has a loop to stop; see AppState::serve_shutdown.
             serve_shutdown: (!self.stdio).then(|| serve_shutdown_tx.clone()),

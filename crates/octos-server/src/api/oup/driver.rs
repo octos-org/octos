@@ -1587,6 +1587,13 @@ pub(super) async fn ui_protocol_connection(
         crate::api::snapshot_sharing::connection_owner(&state, ws.notification_identity.as_ref())
             .map(Arc::new);
     features.snapshot_sharing = ws.snapshot_owner.is_some();
+    features.team_workspaces = crate::api::team_auth::available(
+        &state,
+        ws.notification_identity.is_some(),
+        connection_is_external,
+        ws.session_ingress,
+        features.stdio_transport,
+    );
     ws.set_external(connection_is_external);
     if !ws.server_owns_turns() {
         features.chat_connector_consent = false;

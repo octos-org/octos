@@ -378,6 +378,9 @@ pub async fn delete_user(
     } else {
         0
     };
+    if let Some(ref team) = state.team_workspaces {
+        team.revoke_deleted_user(&id);
+    }
 
     match us.delete(&id) {
         Ok(true) => {
