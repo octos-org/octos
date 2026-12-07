@@ -248,6 +248,13 @@ pub(super) async fn handle_session_open_with_mode(
         outcome.result.opened.work_mode,
         &mut outcome.result.opened.capabilities,
     );
+    snapshot_toggle::advertise(
+        ws,
+        state,
+        &outcome.store,
+        outcome.result.opened.work_mode,
+        &mut outcome.result.opened.capabilities,
+    );
     let spend_profile = pinned_profile_id
         .map(str::to_owned)
         .or_else(|| outcome.result.opened.active_profile_id.clone());

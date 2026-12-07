@@ -62,6 +62,9 @@ const FIXED_OVERRIDES: &[(&str, &str)] = &[
     ("pager.rev-parse", "false"),
     ("pager.config", "false"),
     ("protocol.ext.allow", "never"),
+    ("trace2.normalTarget", "false"),
+    ("trace2.perfTarget", "false"),
+    ("trace2.eventTarget", "false"),
 ];
 
 #[derive(Debug, Deserialize)]
@@ -167,6 +170,17 @@ pub(in super::super) async fn dispatch(
         .map_err(|err| RpcError::internal_error(format!("workspace Git diff task failed: {err}")))?
 }
 
+fn is_stripped_git_env(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"git_") {
+        return true;
+    }
+    matches!(
+        name.to_str().map(str::to_ascii_uppercase).as_deref(),
+        Some("SSH_ASKPASS" | "SSH_ASKPASS_REQUIRE" | "VISUAL" | "EDITOR" | "PAGER")
+    )
+}
+
 fn base_git_cmd(root: &Path, overrides: &[(String, String)]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("--no-pager")
@@ -175,24 +189,8 @@ fn base_git_cmd(root: &Path, overrides: &[(String, String)]) -> Command {
         .arg(dunce::simplified(root))
         .stdin(Stdio::null());
     octos_runtime_support::sanitize_git_command_env(&mut cmd);
-    for key in [
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_SSH_COMMAND",
-        "GIT_SSH",
-        "GIT_ASKPASS",
-        "SSH_ASKPASS",
-        "GIT_EDITOR",
-        "GIT_SEQUENCE_EDITOR",
-    ] {
-        cmd.env_remove(key);
-    }
     for (name, _) in std::env::vars_os() {
-        if let Some(s) = name.to_str()
-            && (s.eq_ignore_ascii_case("GIT_CONFIG_COUNT")
-                || s.to_ascii_uppercase().starts_with("GIT_CONFIG_KEY_")
-                || s.to_ascii_uppercase().starts_with("GIT_CONFIG_VALUE_"))
-        {
+        if is_stripped_git_env(&name) {
             cmd.env_remove(&name);
         }
     }
