@@ -722,7 +722,7 @@ fn issue_work_secret(
     Ok(())
 }
 
-fn open_work_secret_store(data_dir: Option<PathBuf>) -> Result<WorkSecretGrantStore> {
+fn open_grant_store(data_dir: Option<PathBuf>) -> Result<WorkSecretGrantStore> {
     Ok(WorkSecretGrantStore::new(&super::resolve_data_dir(
         data_dir,
     )?))
@@ -735,7 +735,7 @@ fn create_work_secret(
     profile: Option<String>,
     data_dir: Option<PathBuf>,
 ) -> Result<(WorkSecret, WorkSecretGrantRecord)> {
-    let store = open_work_secret_store(data_dir)?;
+    let store = open_grant_store(data_dir)?;
     let ttl = parse_ttl(ttl)?;
     let token = generate_ingress_token()?;
     let grant = store.issue(session, &token, api_base_url, ttl, profile)?;
@@ -743,7 +743,7 @@ fn create_work_secret(
 }
 
 fn revoke_work_secret(token_or_secret: &str, data_dir: Option<PathBuf>) -> Result<()> {
-    let store = open_work_secret_store(data_dir)?;
+    let store = open_grant_store(data_dir)?;
     let token = WorkSecret::decode(token_or_secret)
         .map(|secret| secret.session_ingress_token)
         .unwrap_or_else(|_| token_or_secret.to_string());
@@ -756,7 +756,7 @@ fn revoke_work_secret(token_or_secret: &str, data_dir: Option<PathBuf>) -> Resul
 }
 
 fn list_work_secrets(data_dir: Option<PathBuf>) -> Result<()> {
-    let store = open_work_secret_store(data_dir)?;
+    let store = open_grant_store(data_dir)?;
     let grants = store.list()?;
     if grants.is_empty() {
         println!("No work secret grants in {}.", store.path().display());

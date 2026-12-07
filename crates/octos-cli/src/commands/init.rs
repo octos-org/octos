@@ -297,9 +297,12 @@ fn prompt_api_key_env(default: &str) -> Result<String> {
     let mut invalid_attempts = 0usize;
     loop {
         println!();
-        let input = prompt_line(&format!(
+        print!(
             "Environment variable NAME that holds the API key (not the key value itself) [{default}]: "
-        ))?;
+        );
+        io::stdout().flush()?;
+        let mut input = String::new();
+        io::stdin().read_line(&mut input)?;
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Ok(default.to_string());
