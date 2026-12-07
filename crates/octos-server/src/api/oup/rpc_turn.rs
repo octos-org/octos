@@ -3020,20 +3020,7 @@ pub(super) async fn handle_approval_scopes_list(
     let result = octos_ui_protocol::ui_protocol::ApprovalScopesListResult {
         scopes: scopes.list_for_session(&params.session_id),
     };
-    match serde_json::to_value(result) {
-        Ok(result) => {
-            let _ = send_rpc_result(ws, id, result);
-        }
-        Err(error) => {
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                RpcError::internal_error(format!(
-                    "failed to serialize approval/scopes/list result: {error}"
-                )),
-            );
-        }
-    }
+    send_serialized_rpc_result(ws, id, "approval/scopes/list", result);
 }
 
 /// `approval/scopes/revoke` (UPCR-2026-R3F8ED0A0): remove one remembered
@@ -3073,20 +3060,7 @@ pub(super) async fn handle_approval_scopes_revoke(
     let result = octos_ui_protocol::ui_protocol::ApprovalScopesRevokeResult {
         revoked: scopes.revoke(&params.session_id, kind, &match_key),
     };
-    match serde_json::to_value(result) {
-        Ok(result) => {
-            let _ = send_rpc_result(ws, id, result);
-        }
-        Err(error) => {
-            let _ = send_rpc_error(
-                ws,
-                Some(id),
-                RpcError::internal_error(format!(
-                    "failed to serialize approval/scopes/revoke result: {error}"
-                )),
-            );
-        }
-    }
+    send_serialized_rpc_result(ws, id, "approval/scopes/revoke", result);
 }
 
 pub(super) async fn handle_diff_preview_get(
@@ -3107,20 +3081,7 @@ pub(super) async fn handle_diff_preview_get(
     }
 
     match diff_previews.get(params) {
-        Ok(result) => match serde_json::to_value(result) {
-            Ok(result) => {
-                let _ = send_rpc_result(ws, id, result);
-            }
-            Err(error) => {
-                let _ = send_rpc_error(
-                    ws,
-                    Some(id),
-                    RpcError::internal_error(format!(
-                        "failed to serialize diff/preview/get result: {error}"
-                    )),
-                );
-            }
-        },
+        Ok(result) => send_serialized_rpc_result(ws, id, "diff/preview/get", result),
         Err(error) => {
             let _ = send_rpc_error(ws, Some(id), error);
         }
@@ -3156,20 +3117,7 @@ pub(super) async fn handle_task_output_read(
     };
     let data_dir = sessions.lock().await.data_dir();
     match ui_protocol_task_output::read_task_output_from_data_dir(&data_dir, params) {
-        Ok(result) => match serde_json::to_value(result) {
-            Ok(result) => {
-                let _ = send_rpc_result(ws, id, result);
-            }
-            Err(error) => {
-                let _ = send_rpc_error(
-                    ws,
-                    Some(id),
-                    RpcError::internal_error(format!(
-                        "failed to serialize task/output/read result: {error}"
-                    )),
-                );
-            }
-        },
+        Ok(result) => send_serialized_rpc_result(ws, id, "task/output/read", result),
         Err(error) => {
             let _ = send_rpc_error(ws, Some(id), error);
         }
