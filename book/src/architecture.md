@@ -4,12 +4,9 @@
 
 octos is a Rust workspace (Edition 2024, rust-version 1.85.0) providing both a coding agent CLI and a multi-channel messaging gateway. Pure Rust TLS via rustls (no OpenSSL). Error handling via `eyre`/`color-eyre`.
 
-**Workspace members** (from `Cargo.toml`):
-- **Layered core** (6): `octos-core` (shared types) → `octos-memory` + `octos-llm` → `octos-agent` (agent loop, tools, sandbox, MCP, compaction) → `octos-cli` (commands, config, serve/API), plus `octos-bus` (14 channels, sessions, coalescing, cron) and `octos-diagnostics` (powers `octos doctor`).
-- **Agent-adjacent** (2): `octos-plugin` (plugin/skill SDK), `octos-sandbox`.
-- **Bundled skill crates** (5): each app skill under `crates/app-skills/` is its own crate — `deep-search`, `deep-crawl`, `weather`, and `smart-home` — plus `platform-skills/voice` (ASR/TTS).
+The workspace member list lives in the [root Cargo manifest](https://github.com/octos-org/octos/blob/main/Cargo.toml).
 
-(The web SPA and terminal client live in the separate `octos-web` and `octoscode` repositories and talk to `octos serve` over the UI Protocol.)
+[Octoscode Web](https://github.com/octos-org/octoscode-web) and the [Octoscode terminal client](https://github.com/octos-org/octoscode) connect to `octos serve` over the UI Protocol.
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -35,104 +32,7 @@ This tagged enum is the **sub-agent** coordination channel. **Peers** coordinate
 
 {{#include ../../docs/ARCHITECTURE.md:arch-octos-core-b}}
 
-## octos-llm — LLM Provider Abstraction
-
-### Provider Trait
-
-```rust
-#[async_trait]
-pub trait LlmProvider: Send + Sync {
-    async fn chat(&self, messages: &[Message], tools: &[ToolSpec], config: &ChatConfig) -> Result<ChatResponse>;
-    async fn chat_stream(&self, messages: &[Message], tools: &[ToolSpec], config: &ChatConfig) -> Result<ChatStream>;  // default: falls back to chat()
-    fn context_window(&self) -> u32;  // default: context_window_tokens(self.model_id())
-    fn model_id(&self) -> &str;
-    fn provider_name(&self) -> &str;
-}
-```
-
-### Configuration
-
-```rust
-pub struct ChatConfig {
-    pub max_tokens: Option<u32>,        // default: Some(4096)
-    pub temperature: Option<f32>,       // default: Some(0.0)
-    pub tool_choice: ToolChoice,        // Auto | Required | None | Specific { name }
-    pub stop_sequences: Vec<String>,
-}
-```
-
-### Response Types
-
-```rust
-pub struct ChatResponse {
-    pub content: Option<String>,
-    pub tool_calls: Vec<ToolCall>,
-    pub stop_reason: StopReason,       // EndTurn | ToolUse | MaxTokens | StopSequence
-    pub usage: TokenUsage,
-}
-
-pub enum StreamEvent {
-    TextDelta(String),
-    ToolCallDelta { index, id, name, arguments_delta },
-    Usage(TokenUsage),
-    Done(StopReason),
-    Error(String),
-}
-
-pub type ChatStream = Pin<Box<dyn Stream<Item = StreamEvent> + Send>>;
-```
-
-### Provider Registry (`registry/`)
-
-All providers are defined in `octos-llm/src/registry/` — one file per provider. Each file exports a `ProviderEntry` with metadata (name, aliases, default model, API key env var, base URL) and a `create()` factory function. Adding a new provider = one file + one line in `mod.rs`.
-
-```rust
-pub struct ProviderEntry {
-    pub name: &'static str,              // canonical name
-    pub aliases: &'static [&'static str], // e.g. ["google"] for gemini
-    pub default_model: Option<&'static str>,
-    pub api_key_env: Option<&'static str>,
-    pub default_base_url: Option<&'static str>,
-    pub requires_api_key: bool,
-    pub requires_base_url: bool,          // true for vllm
-    pub requires_model: bool,             // true for vllm
-    pub detect_patterns: &'static [&'static str], // model→provider auto-detect
-    pub create: fn(CreateParams) -> Result<Arc<dyn LlmProvider>>,
-}
-
-pub struct CreateParams {
-    pub api_key: Option<String>,
-    pub model: Option<String>,
-    pub base_url: Option<String>,
-    pub model_hints: Option<ModelHints>,  // config-level override
-}
-```
-
-**Lookup**: `registry::lookup(name)` — case-insensitive, matches canonical name or aliases.
-**Auto-detect**: `registry::detect_provider(model)` — infers provider from model name patterns.
-
-### Native Providers (4 protocol implementations)
-
-| Provider | Base URL | Auth Header | Image Format | Default Model |
-|----------|----------|-------------|--------------|---------------|
-| Anthropic | api.anthropic.com | x-api-key | Base64 blocks | claude-sonnet-4-20250514 |
-| OpenAI | api.openai.com/v1 | Authorization: Bearer | Data URI | gpt-4o |
-| Gemini | generativelanguage.googleapis.com/v1beta | x-goog-api-key | Base64 inline | gemini-2.5-flash |
-| OpenRouter | openrouter.ai/api/v1 | Authorization: Bearer | Data URI | anthropic/claude-sonnet-4-20250514 |
-
-### OpenAI-Compatible Providers (via `OpenAIProvider::with_base_url()`)
-
-| Provider | Aliases | Base URL | Default Model | API Key Env |
-|----------|---------|----------|---------------|-------------|
-| DeepSeek | — | api.deepseek.com/v1 | deepseek-chat | DEEPSEEK_API_KEY |
-| Groq | — | api.groq.com/openai/v1 | llama-3.3-70b-versatile | GROQ_API_KEY |
-| Moonshot | kimi | api.moonshot.ai/v1 | kimi-k2.5 | MOONSHOT_API_KEY |
-| DashScope | qwen | dashscope.aliyuncs.com/compatible-mode/v1 | qwen-max | DASHSCOPE_API_KEY |
-| MiniMax | — | api.minimax.io/v1 | MiniMax-Text-01 | MINIMAX_API_KEY |
-| Zhipu | glm | open.bigmodel.cn/api/paas/v4 | glm-4-plus | ZHIPU_API_KEY |
-| Nvidia | nim | integrate.api.nvidia.com/v1 | meta/llama-3.3-70b-instruct | NVIDIA_API_KEY |
-| Ollama | — | localhost:11434/v1 | llama3.2 | (none) |
-| vLLM | — | (user-provided) | (user-provided) | VLLM_API_KEY |
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-llm-providers}}
 
 ### Anthropic-Compatible Provider
 
@@ -140,46 +40,7 @@ pub struct CreateParams {
 |----------|---------|----------|---------------|-------------|
 | Z.AI | zai, z.ai | api.z.ai/api/paas/v4 | glm-5-turbo | ZAI_API_KEY |
 
-### ModelHints (OpenAI provider)
-
-Auto-detected from model name at construction, overridable via config `model_hints`:
-
-```rust
-pub struct ModelHints {
-    pub uses_completion_tokens: bool,  // o-series, gpt-5, gpt-4.1
-    pub fixed_temperature: bool,       // o-series, kimi-k2.5
-    pub lacks_vision: bool,            // deepseek, minimax, mistral, yi-
-    pub merge_system_messages: bool,   // default: true
-}
-```
-
-### SSE Streaming
-
-`parse_sse_response(response) -> impl Stream<Item = SseEvent>` — stateful unfold-based parser. Max buffer: 1 MB. Handles `\n\n` and `\r\n\r\n` separators. Each provider maps SSE events to `StreamEvent`:
-
-- **Anthropic**: `message_start` → input tokens, `content_block_start/delta` → text/tool chunks, `message_delta` → stop reason. Custom SSE state machine.
-- **OpenAI/OpenRouter**: Standard OpenAI SSE with `[DONE]` sentinel. `delta.content` for text, `delta.tool_calls[]` for tools. Shared parser: `parse_openai_sse_events()`.
-- **Gemini**: `alt=sse` endpoint. `candidates[0].content.parts[]` with function call data.
-
-### RetryProvider
-
-Wraps any `Arc<dyn LlmProvider>` with exponential backoff. Wrapped by `ProviderChain` for multi-provider failover.
-
-```rust
-pub struct RetryConfig {
-    pub max_retries: u32,           // default: 3
-    pub initial_delay: Duration,    // default: 1s
-    pub max_delay: Duration,        // default: 60s
-    pub backoff_multiplier: f64,    // default: 2.0
-}
-```
-
-**Delay formula**: `initial_delay * backoff_multiplier^attempt`, capped at max_delay.
-
-**Retryable errors** (three-tier detection):
-1. HTTP status: 429, 500, 502, 503, 504, 529
-2. reqwest: `is_connect()` or `is_timeout()`
-3. String fallback: "connection refused", "timed out", "overloaded"
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-llm-model-streaming}}
 
 ### Provider Failover Chain
 
@@ -247,78 +108,13 @@ pub struct ProviderRouter {
 
 Client for local ASR/TTS via Ominix runtime.
 
-### Token Estimation
-
-```rust
-pub fn estimate_tokens(text: &str) -> u32  // ~4 chars/token ASCII, ~1.5 chars/token CJK
-pub fn estimate_message_tokens(msg: &Message) -> u32  // content + tool_calls + 4 overhead
-```
-
-### Context Windows
-
-| Model Family | Tokens |
-|---|---|
-| Claude 3/4 | 200,000 |
-| GPT-4o/4-turbo | 128,000 |
-| o1/o3/o4 | 200,000 |
-| Gemini 2.0/1.5 | 1,000,000 |
-| Default (unknown) | 128,000 |
-
-### Pricing
-
-`model_pricing(model_id) -> Option<ModelPricing>` — case-insensitive substring match. Cost = `(input/1M) * input_rate + (output/1M) * output_rate`.
-
-| Model | Input $/1M | Output $/1M |
-|---|---|---|
-| claude-opus-4 | 15.00 | 75.00 |
-| claude-sonnet-4 | 3.00 | 15.00 |
-| claude-haiku | 0.80 | 4.00 |
-| gpt-4o | 2.50 | 10.00 |
-| gpt-4o-mini | 0.15 | 0.60 |
-| o3/o4 | 10.00 | 40.00 |
-
-### Embedding
-
-```rust
-pub trait EmbeddingProvider: Send + Sync {
-    async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
-    fn dimension(&self) -> usize;
-}
-```
-
-Two implementations:
-
-**OpenAIEmbedder** — remote, OpenAI-compatible (`provider = "openai"`). Default model `text-embedding-3-small` (1536 dims); `text-embedding-3-large` = 3072 dims. The optional `dimensions` request field pins providers whose native size differs (e.g. DashScope `text-embedding-v4` at 1024).
-
-**LlamaEmbedder** (`octos-embed-llama`) — in-process, any GGUF embedding model over llama.cpp (`provider = "llamacpp"` + `model_path`). Cross-platform, CPU by default; `metal` / `cuda` features offload. Off unless built with `--features embed-llama`.
-
-**The index is sized from the embedder.** `EpisodeStore` builds its HNSW index at one fixed width and `HybridIndex::insert` DROPS any vector that does not match, degrading that episode to BM25-only — so the store is opened with `embedder.dimension()`, not a constant. Two consequences: Matryoshka truncation only goes *down* (a 768-d model can never fill a 1536-d index), and changing provider or model invalidates a populated index. Embeddings from different backends are not interchangeable — measured agreement between the two above is 0.96–0.99 cosine, the same order as the gap between genuinely related documents — so stored episodes must be re-embedded after a switch.
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-llm-estimation-embedding}}
 
 ### Transcription
 
 **Voice platform skill** — audio is transcribed at the gateway layer, not in `octos-llm`. The gateway spawns the installed `voice` platform-skill binary (`platform-skills/voice/main` under the gateway home: `--octos-home`, else `<cwd>/.octos`) with the `voice_transcribe` subcommand, `{"audio_path", "language"?}` JSON on stdin and `{"success", "output"}` JSON on stdout; 120s timeout. Transcript text merges into the inbound message content (`voice_transcript` metadata), audio-only messages whose transcripts are all rejected skip agent dispatch, and the per-profile ASR language override is re-resolved per message (`octos-cli/src/commands/gateway/message_preprocessing.rs:515`, wiring at `octos-cli/src/commands/gateway/gateway_runtime.rs:613`).
 
-### Vision
-
-`encode_image(path) -> (mime_type, base64_data)` — JPEG/PNG/GIF/WebP. `is_image(path) -> bool`.
-
-### Typed Error Hierarchy (`error.rs`)
-
-`LlmError` with `LlmErrorKind` enum: Authentication, RateLimited, ContextOverflow, ModelNotFound, ServerError, Network, Timeout, InvalidRequest, ContentFiltered, StreamError, Provider. `is_retryable()` returns true for RateLimited, ServerError, Network, Timeout, StreamError. `from_status(code, body)` maps HTTP status codes to error kinds. Provider response bodies logged at debug level only (not exposed in error messages).
-
-### High-Level Client (`high_level.rs`)
-
-`LlmClient` wraps `Arc<dyn LlmProvider>` with ergonomic APIs: `generate(prompt)`, `generate_with(messages, tools, config)`, `generate_object(prompt, schema_name, schema)`, `generate_typed<T>(prompt, schema_name, schema)`, `stream(prompt)`, `stream_with(messages, tools, config)`. Configurable via `with_config(ChatConfig)`.
-
-### Middleware Pipeline (`middleware.rs`)
-
-`LlmMiddleware` trait with `before()`/`after()`/`on_error()` hooks. `MiddlewareStack` wraps `LlmProvider` and runs layers in insertion order. `before()` can short-circuit with cached responses. Built-in: `LoggingMiddleware` (tracing), `CostTracker` (AtomicU64 counters for input/output tokens and request count). Streaming bypasses middleware (logged as debug warning).
-
-### Model Catalog (`catalog.rs`)
-
-`ModelCatalog` with `ModelInfo` (id, name, provider, context_window, max_output_tokens, capabilities, cost, aliases). Lookup by ID or alias via HashMap index. `with_defaults()` pre-registers 4 models (Claude Sonnet 4, Claude Haiku 4.5, GPT-4o, Gemini 2.5 Flash). `by_provider()` and `with_capability()` for filtered queries.
-
----
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-llm-capabilities}}
 
 ## octos-memory — Persistence & Search
 
@@ -478,30 +274,7 @@ Compile-time embedded app-skill entries. Each app-skill crate (news, deep-search
 
 Bootstraps bundled skills at gateway startup. Ensures all bundled app-skills are registered and available.
 
-### Prompt Guard (`prompt_guard.rs`)
-
-Prompt injection detection. `ThreatKind` enum classifies detected threats. Scans user input before passing to the agent.
-
-### Tool System
-
-```rust
-pub trait Tool: Send + Sync {
-    fn name(&self) -> &str;
-    fn description(&self) -> &str;
-    fn tags(&self) -> &[&str];
-    fn input_schema(&self) -> serde_json::Value;
-    async fn execute(&self, args: &serde_json::Value) -> Result<ToolResult>;
-}
-
-pub struct ToolResult {
-    pub output: String,
-    pub success: bool,
-    pub file_modified: Option<PathBuf>,
-    pub tokens_used: Option<TokenUsage>,
-}
-```
-
-**ToolRegistry**: `HashMap<String, Arc<dyn Tool>>` with `provider_policy: Option<ToolPolicy>` for soft filtering.
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-agent-tools}}
 
 ### Built-in Tools (14)
 
@@ -564,104 +337,7 @@ pub enum SandboxMode { Auto, Bwrap, Macos, Docker, None }
 
 **Docker resource limits**: `--cpus`, `--memory`, `--pids-limit`. Mount modes: None (/tmp workdir), ReadOnly, ReadWrite.
 
-### Hooks System
-
-Lifecycle hooks run shell commands at agent events. Configured via `hooks` array in config.
-
-```rust
-pub enum HookEvent { BeforeToolCall, AfterToolCall, BeforeLlmCall, AfterLlmCall }
-
-pub struct HookConfig {
-    pub event: HookEvent,
-    pub command: Vec<String>,       // argv array (no shell interpretation)
-    pub timeout_ms: u64,            // default: 5000
-    pub tool_filter: Vec<String>,   // tool events only; empty = all
-}
-```
-
-**Shell protocol**: JSON payload on stdin. Exit code semantics: 0=allow, 1=deny (before-hooks only), 2+=error. Before-hooks can deny operations; after-hook exit codes only count as errors.
-
-**Circuit breaker**: `HookExecutor` auto-disables a hook after 3 consecutive failures (configurable via `with_threshold()`). Resets on success.
-
-**Environment**: Commands sanitized via `BLOCKED_ENV_VARS`. Tilde expansion supports `~/` and `~username/`.
-
-**Integration**: Wired into `chat.rs`, `gateway.rs`, `serve.rs`. Hook config changes trigger restart via config watcher.
-
-### MCP Integration
-
-JSON-RPC transport for Model Context Protocol servers. Two transport modes:
-
-**Transports**:
-1. **Stdio**: Spawns server as child process (command + args + env). Line limit: 1MB. Env sanitized via `BLOCKED_ENV_VARS`.
-2. **HTTP/SSE**: Connects to remote server via `url` field. POST JSON, SSE response handling.
-
-**Lifecycle** (stdio):
-1. Spawn server (command + args + env, filtering BLOCKED_ENV_VARS)
-2. Initialize: `protocolVersion: "2024-11-05"`
-3. Discover tools: `tools/list` RPC
-4. Validate input schemas (max depth 10, max size 64KB); reject tools with invalid schemas
-5. Register McpTool wrappers (30s timeout, 1MB max response)
-
-**McpTool execution**: `tools/call` with name + arguments. Extracts `content[].text` from response.
-
-### Skills System
-
-Skills are markdown instruction files that extend agent capabilities. Two sources: built-in (compiled into binary) and workspace (user-installed).
-
-#### Skill File Format (SKILL.md)
-
-```yaml
----
-name: skill_name
-description: What it does
-requires_bins: binary1, binary2    # comma-separated, checked via `which`
-requires_env: ENV_VAR1, ENV_VAR2   # comma-separated, checked via std::env::var()
-always: true|false                 # auto-load into system prompt when available
----
-Skill instructions here (markdown). This body is injected into the agent's
-system prompt when the skill is activated.
-```
-
-**Frontmatter parsing**: Simple `key: value` line matching (not full YAML). `split_frontmatter()` finds content between `---` delimiters. `strip_frontmatter()` returns body only.
-
-#### SkillInfo
-
-```rust
-pub struct SkillInfo {
-    pub name: String,
-    pub description: String,
-    pub path: PathBuf,          // filesystem path or "(built-in)/name/SKILL.md"
-    pub available: bool,        // bins_ok && env_ok
-    pub always: bool,           // auto-load into system prompt
-    pub builtin: bool,          // true if from BUILTIN_SKILLS, false if workspace
-}
-```
-
-**Availability check**: `available = requires_bins all found on PATH AND requires_env all set`. Missing requirements make the skill unavailable but still listed.
-
-#### SkillsLoader
-
-```rust
-pub struct SkillsLoader {
-    skills_dir: PathBuf,        // {data_dir}/skills/
-}
-```
-
-**Methods**:
-- `list_skills()` — scans workspace dir + built-ins. Workspace skills override built-ins with same name (checked via HashSet). Results sorted alphabetically.
-- `load_skill(name)` — returns body (frontmatter stripped). Checks workspace first, falls back to built-in.
-- `build_skills_summary()` — generates XML for system prompt injection:
-  ```xml
-  <skills>
-    <skill available="true">
-      <name>skill_name</name>
-      <description>What it does</description>
-      <location>/path/to/SKILL.md</location>
-    </skill>
-  </skills>
-  ```
-- `get_always_skills()` — filters skills where `always: true` AND `available: true`.
-- `load_skills_for_context(names)` — loads multiple skills, joins with `\n---\n`.
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-agent-hooks-skills}}
 
 #### Built-in Skills (3, compile-time `include_str!()`)
 
@@ -681,37 +357,7 @@ pub const BUILTIN_SKILLS: &[BuiltinSkill] = &[...];
 | tmux | Terminal multiplexer control |
 | weather | Weather information retrieval |
 
-#### CLI Management (`octos skills`)
-
-- `list` — shows built-in skills (with override status) + workspace skills
-- `install <user/repo/skill-name>` — fetches `SKILL.md` from `https://raw.githubusercontent.com/{repo}/main/SKILL.md` (15s timeout), saves to `.octos/skills/{name}/SKILL.md`. Fails if skill already exists.
-- `remove <name>` — deletes `.octos/skills/{name}/` directory
-
-#### Integration with Gateway
-
-In the gateway command, skills are loaded during system prompt construction:
-1. `get_always_skills()` — collects auto-load skill names
-2. `load_skills_for_context(names)` — loads and joins skill bodies
-3. `build_skills_summary()` — appends XML skill index to system prompt
-4. Always-on skill content is prepended to the system prompt
-
-### Plugin System
-
-Plugins extend the agent with external tools via standalone executables. Each plugin is a directory containing a `manifest.json` and an executable file.
-
-#### Directory Layout
-
-```
-<octos_home>/plugins/                 # deployment-scoped plugins
-<octos_home>/skills/                  # deployment-scoped skills
-<octos_home>/bundled-app-skills/      # bundled app skills
-~/.octos/profiles/<profile>/data/skills/
-  └── my-plugin/
-      ├── manifest.json  # plugin metadata + tool definitions
-      └── my-plugin      # executable (or "main" as fallback)
-```
-
-**Discovery order**: `Config::plugin_dirs_from_project()` scans deployment-scoped `<octos_home>/plugins`, `<octos_home>/skills`, `<octos_home>/bundled-app-skills`, and `OCTOS_SKILLS_PATH`; managed profile gateways then layer platform skills and the active profile's `data/skills/` directory on top. Legacy HOME-rooted globals (`~/.octos/plugins`, `~/.octos/skills`) are no longer scanned except for a one-shot migration warning.
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-agent-skill-integration}}
 
 #### PluginManifest
 
@@ -763,110 +409,9 @@ pub struct PluginLoader;  // stateless, all methods are associated functions
 7. Log warning: `"loaded unverified plugin (no signature check)"`
 8. Return total tool count. Failed plugins are skipped with warning, not fatal.
 
-#### PluginTool — Execution Protocol
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-agent-plugin-tool}}
 
-```rust
-pub struct PluginTool {
-    plugin_name: String,
-    tool_def: PluginToolDef,
-    executable: PathBuf,
-}
-```
-
-**Invocation**: `executable <tool_name>` (tool name passed as first argument).
-
-**stdin/stdout protocol**:
-1. Spawn executable with tool name as arg, piped stdin/stdout/stderr
-2. Write JSON-serialized arguments to stdin, close (EOF signals end of input)
-3. Wait for exit with 30s timeout (`PLUGIN_TIMEOUT`)
-4. Parse stdout as JSON:
-   - **Structured**: `{"output": "...", "success": true/false}` → use parsed values
-   - **Fallback**: raw stdout + stderr concatenated, success from exit code
-5. Return `ToolResult` (no `file_modified` tracking for plugins)
-
-**Error handling**:
-- Spawn failure → eyre error with plugin name and executable path
-- Timeout → eyre error with plugin name, tool name, and duration
-- JSON parse failure → graceful fallback to raw output
-
-### Progress Reporting
-
-The agent emits structured events during execution via a trait-based observer pattern. Consumers (CLI, REST API) implement the trait to render progress in their own format.
-
-#### ProgressReporter Trait
-
-```rust
-pub trait ProgressReporter: Send + Sync {
-    fn report(&self, event: ProgressEvent);
-}
-```
-
-Agent holds `reporter: Arc<dyn ProgressReporter>`. Events are fired synchronously during the execution loop (non-blocking — implementations must not block).
-
-#### ProgressEvent Enum
-
-```rust
-pub enum ProgressEvent {
-    TaskStarted { task_id: String },
-    Thinking { iteration: u32 },
-    Response { content: String, iteration: u32 },
-    ToolStarted { name: String, tool_id: String },
-    ToolCompleted { name: String, tool_id: String, success: bool,
-                    output_preview: String, duration: Duration },
-    FileModified { path: String },
-    TokenUsage { input_tokens: u32, output_tokens: u32 },
-    TaskCompleted { success: bool, iterations: u32, duration: Duration },
-    TaskInterrupted { iterations: u32 },
-    MaxIterationsReached { limit: u32 },
-    TokenBudgetExceeded { used: u32, limit: u32 },
-    StreamChunk { text: String, iteration: u32 },
-    StreamDone { iteration: u32 },
-    CostUpdate { session_input_tokens: u32, session_output_tokens: u32,
-                 response_cost: Option<f64>, session_cost: Option<f64> },
-}
-```
-
-#### Implementations (2)
-
-**SilentReporter** — no-op, used as default when no reporter is configured.
-
-**EventBroadcaster** (feature: `api`, `octos-cli/src/api/events.rs:32`) — process-wide broadcaster that converts progress events to JSON and publishes them on a `tokio::sync::broadcast` channel. No SSE wire path remains in the chat transport; the JSON frames feed the harness/admin `/api/events/harness` endpoint, the swarm event publishers, and the UI Protocol v1 WS bridge:
-
-```rust
-pub struct EventBroadcaster {
-    tx: broadcast::Sender<String>,  // JSON-serialized events
-}
-```
-
-| ProgressEvent | JSON `type` field | Additional fields |
-|---|---|---|
-| ToolStarted | `"tool_start"` | `tool` |
-| ToolCompleted | `"tool_end"` | `tool`, `success` |
-| StreamChunk | `"token"` | `text` |
-| StreamDone | `"stream_end"` | — |
-| CostUpdate | `"cost_update"` | `input_tokens`, `output_tokens`, `session_cost` |
-| Thinking | `"thinking"` | `iteration` |
-| Response | `"response"` | `iteration` |
-
-Subscribers receive events via `EventBroadcaster::subscribe() -> broadcast::Receiver<String>`. Send errors (no subscribers) are silently ignored.
-
-### Typed Turns (`turn.rs`)
-
-`Turn` wraps `Message` with `TurnKind` (UserInput, AssistantResponse, ToolResult, SteeringFollowUp, SystemReminder, RetrievedContext) and iteration number. `turns_to_messages()` converts back to `Vec<Message>` for LLM calls. Enables semantic analysis of conversation history.
-
-### Loop Detection (`loop_detect.rs`)
-
-Detects repetitive agent behavior (e.g., calling the same tool with same args). Configurable threshold and window. Returns early with diagnostic message when loop detected.
-
-### Session State (`session.rs`)
-
-`SessionState` with `SessionLimits` and `SessionUsage` tracking. `SessionStateHandle` for thread-safe access. Tracks token usage, iteration count, and wall-clock time against configured limits.
-
-### Steering (`steering.rs`)
-
-`SteerBuffer` (shared as `SharedSteerBuffer`) queues user input that arrives mid-turn; the agent loop drains it FIFO at the top of each iteration and appends the items as plain user messages. Steering is not an interrupt.
-
----
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-agent-progress}}
 
 ## octos-bus — Gateway Infrastructure
 
@@ -915,45 +460,7 @@ pub trait Channel: Send + Sync {
 
 **Transcription**: Voice/audio auto-transcribed by the voice platform skill before agent processing (see Transcription).
 
-### Message Coalescing
-
-Splits oversized messages into channel-safe chunks:
-
-| Channel | Max Chars |
-|---|---|
-| Telegram | 4000 |
-| Discord | 1900 |
-
-**Break preference**: paragraph (`\n\n`) > newline (`\n`) > sentence (`. `) > space (` `) > hard cut.
-
-MAX_CHUNKS = 50 (DoS limit). UTF-8 safe boundary detection via `char_indices()`.
-
-### Session Manager
-
-JSONL persistence at `.octos/sessions/{key}.jsonl`.
-
-- **In-memory cache**: LRU with disk sync on write
-- **Filenames**: Percent-encoded SessionKey, truncated to 183 chars with `_{hash:016X}` suffix on truncation to prevent collisions
-- **Rolling segments**: Files roll into `<name>.segments/NNNNNN.jsonl` at `OCTOS_SESSION_SEGMENT_BYTES` (8 MiB); loads read the newest segments up to `OCTOS_SESSION_LOAD_BUDGET_BYTES` (32 MiB, 0 = all)
-- **Crash safety**: Atomic write-then-rename
-- **Forking**: `fork()` creates child session with `parent_key` tracking, copies last N messages
-
-### Cron Service
-
-JSON persistence at `.octos/cron.json`.
-
-**Schedule types**:
-- `Every { seconds: u64 }` — recurring interval
-- `Cron { expr: String }` — cron expression via `cron` crate
-- `At { timestamp_ms: i64 }` — one-shot (auto-delete after run)
-
-**CronJob fields**: id (8-char hex from UUIDv7), name, enabled, schedule, payload (message + deliver flag + channel + chat_id), state (next_run_at_ms, run_count), delete_after_run.
-
-### Heartbeat Service
-
-Periodic check of `HEARTBEAT.md` (default: 30 min interval). Sends content to agent if non-empty.
-
----
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-bus-services}}
 
 ## octos-cli — CLI & Configuration
 
@@ -976,38 +483,7 @@ Periodic check of `HEARTBEAT.md` (default: 30 min interval). Sends content to ag
 | `docs` | Generate tool + provider documentation |
 | `serve` | REST API server (feature: api) — axum on 127.0.0.1:50080 (`--host` to override) |
 
-### Configuration
-
-Loaded from `.octos/config.json` (local) or `~/.config/octos/config.json` (global). Local takes precedence.
-
-- **`${VAR}` expansion**: Environment variable substitution in string values
-- **Versioned config**: Version field with automatic `migrate_config()` framework
-- **Provider auto-detect** (`registry::detect_provider(model)`): claude→anthropic, gpt/o1/o3/o4→openai, gemini→gemini, deepseek→deepseek, kimi/moonshot→moonshot, qwen→dashscope, glm→zhipu, llama/mixtral→groq. Patterns defined per-provider in `registry/`.
-
-**API key resolution order**: Auth store (`~/.octos/auth.json`) → environment variable.
-
-### Auth Module
-
-**OAuth PKCE** (OpenAI):
-1. Generate 64-char verifier (two UUIDv4 hex)
-2. SHA-256 challenge, base64-URL encode (no padding)
-3. TCP listener on port 1455
-4. Browser → `auth.openai.com` with PKCE + state
-5. Callback validates state (CSRF), exchanges code+verifier for tokens
-
-**Device Code Flow** (OpenAI): POST `deviceauth/usercode`, poll `deviceauth/token` every 5s+.
-
-**Paste Token**: Prompt for API key from stdin, store as `auth_method: "paste_token"`.
-
-**AuthStore**: `~/.octos/auth.json` (mode 0600). `{credentials: {provider: AuthCredential}}`.
-
-### Config Watcher
-
-Polls every 5 seconds. SHA-256 hash comparison of file contents.
-
-**Hot-reloadable**: system_prompt, max_history (applied live).
-
-**Restart-required**: provider, model, base_url, api_key_env, sandbox, mcp_servers, hooks, gateway.queue_mode, channels.
+{{#include ../../docs/ARCHITECTURE.md:arch-octos-cli-configuration}}
 
 ### REST API (feature: `api`)
 
@@ -1047,67 +523,7 @@ The unused `octos-pipeline` crate was removed in #3044; see git history.
 
 ---
 
-## Data Flows
-
-### Chat Mode
-
-```
-User Input → readline → Agent.process_message(input, history)
-                              │
-                              ├─ Build messages (system + history + memory + input)
-                              ├─ trim_to_context_window() if needed
-                              ├─ Call LLM via chat_stream() with tool specs
-                              ├─ Execute tools if ToolUse (loop)
-                              └─ Return ConversationResponse
-                                    │
-                              Print response, append to history
-```
-
-### Gateway Mode
-
-```
-Channel → InboundMessage → AgentHandle → [transcribe audio] → [load session]
-                                              │
-                                    Agent.process_message()
-                                              │
-                                        OutboundMessage
-                                              │
-                                   ChannelManager.dispatch()
-                                              │
-                                    coalesce() → Channel.send()
-```
-
-System messages (cron, heartbeat, spawn results) flow through the same bus with `channel: "system"` and metadata routing.
-
----
-
-## Feature Flags
-
-```toml
-# octos-bus
-telegram = ["teloxide"]
-discord  = ["serenity"]
-feishu   = ["tokio-tungstenite"]
-email    = ["async-imap", "tokio-rustls", "rustls", "webpki-roots", "lettre", "mailparse"]
-
-# octos-agent (browser is always compiled in, no longer feature-gated)
-git      = ["gix"]                  # git operations via gitoxide
-ast      = ["tree-sitter"]          # code_structure.rs AST analysis
-admin-bot = [...]                   # admin/ directory tools
-
-# octos-bus (additional)
-wecom    = [...]                    # WeCom/WeChat Work channel
-
-# octos-cli
-api      = ["axum", "tower-http", "futures"]
-telegram = ["octos-bus/telegram"]
-discord  = ["octos-bus/discord"]
-feishu   = ["octos-bus/feishu"]
-email    = ["octos-bus/email"]
-wecom    = ["octos-bus/wecom"]
-```
-
----
+{{#include ../../docs/ARCHITECTURE.md:arch-data-flows-features}}
 
 ## File Layout
 
@@ -1197,62 +613,7 @@ crates/
 
 ---
 
-## Concurrency Model
-
-### Why Rust
-
-octos uses Rust with the tokio async runtime, which provides significant advantages over Python (OpenClaw, etc.) and Node.js (NanoCloud, etc.) agent frameworks for concurrent session handling:
-
-**True parallelism** — Tokio tasks run across all CPU cores simultaneously. Python has the GIL, so even with asyncio, CPU-bound work (JSON parsing, context compaction, token counting) is single-core. Node.js is single-threaded entirely. In octos, 10 concurrent sessions doing context compaction actually execute in parallel across cores.
-
-**Memory efficiency** — No garbage collector, no runtime overhead per object. Agent sessions are compact structs on the heap. A Python agent session carries interpreter overhead, GC metadata on every object, and dict-based attribute lookup. This matters with hundreds of sessions and large conversation histories in memory.
-
-**No GC pauses** — Python and Node.js GC can cause latency spikes mid-response. Rust has deterministic deallocation — memory is freed exactly when the owning struct drops.
-
-**Single binary deployment** — No Python/Node runtime to install, no dependency hell, predictable resource usage. The gateway is one static binary.
-
-### Tokio Tasks vs OS Threads
-
-All concurrent session processing uses tokio tasks (green threads), not OS threads. A tokio task is a state machine on the heap (~few KB). An OS thread is ~8MB stack. Thousands of tasks multiplex across a handful of OS threads (defaults to CPU core count). Since agent sessions spend most of their time awaiting I/O (LLM API responses), they yield the thread to other tasks efficiently.
-
-### Gateway Concurrency
-
-```
-Inbound messages → main loop
-                      │
-                      ├─ tokio::spawn() per message
-                      │     │
-                      │     ├─ Semaphore (max_concurrent_sessions, default 10)
-                      │     │     bounds total concurrent agent runs
-                      │     │
-                      │     └─ Per-session Mutex
-                      │           serializes messages within same session
-                      │
-                      └─ Different sessions run concurrently
-                         Same session queues sequentially
-```
-
-- **Cross-session**: concurrent, bounded by `max_concurrent_sessions` semaphore (default 10)
-- **Within same session**: serialized via per-session mutex — prevents race conditions on conversation history
-- **Per-session locks**: pruned after completion (Arc strong_count == 1) to prevent unbounded HashMap growth
-
-### Tool Execution
-
-Within a single agent iteration, all tool calls from one LLM response execute concurrently via `join_all()`:
-
-```
-LLM response: [web_search, read_file, send_email]
-                   │            │           │
-                   └────────────┼───────────┘
-                          join_all()
-                   ┌────────────┼───────────┐
-                   │            │           │
-                 done         done        done
-                          ↓
-              All results appended to messages
-                          ↓
-                    Next LLM call
-```
+{{#include ../../docs/ARCHITECTURE.md:arch-concurrency}}
 
 ### Sub-Agents & Peers
 
