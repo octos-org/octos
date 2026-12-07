@@ -174,12 +174,6 @@ impl ToolPermissions {
         }
     }
 
-    /// Permission tier carried by the envelope. Reserved for future
-    /// per-tier rules; today purely informational.
-    pub fn mode(&self) -> crate::profile::PermissionMode {
-        self.mode
-    }
-
     /// Check whether the named tool is currently permitted.
     ///
     /// Returns `false` when:
@@ -242,12 +236,6 @@ impl Notifications {
     /// Create an empty notifications inbox.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Whether the inbox is empty (no pending notifications). Always `true`
-    /// until M8.2/M8.3 start enqueueing notifications.
-    pub fn is_empty(&self) -> bool {
-        true
     }
 }
 

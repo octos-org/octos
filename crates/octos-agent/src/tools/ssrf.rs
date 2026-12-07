@@ -3,51 +3,27 @@
 //! A thin agent-facing adapter over `octos_research::net` — the one SSRF
 //! implementation in the workspace (host/IP classification, fail-closed DNS
 //! validation, per-hop pinned fetching). Used by the `browser` and
-//! `site_crawl` tools and the MCP remote dispatcher; `web_fetch` takes its
+//! `site_crawl` tools; `web_fetch` takes its
 //! fleet allowlist gate ([`check_host_allowlist`]) from here and its URL
 //! safety directly from `octos_research::net`.
 
-use std::net::{IpAddr, SocketAddr};
-
-/// Result of a successful SSRF check: the URL is safe, and we optionally have
-/// the resolved addresses for DNS pinning (prevents DNS rebinding / TOCTOU).
-#[derive(Debug)]
-pub(crate) struct SsrfCheckResult {
-    /// Resolved socket addresses — empty ONLY when the host was a literal
-    /// IP (already validated, nothing to pin). A DNS-resolved host always
-    /// carries at least one pinned address: an empty DNS answer fails
-    /// closed in `octos_research::net` (`validate_answer_set`) instead of
-    /// skipping the pin.
-    pub resolved_addrs: Vec<SocketAddr>,
-}
-
 /// Validate a URL against SSRF protections: checks scheme, hostname, and DNS resolution.
-/// Returns `Ok(SsrfCheckResult)` if the URL is safe, `Err(error_message)` if blocked.
+/// Returns `Ok(())` if the URL is safe, `Err(error_message)` if blocked.
 ///
 /// A thin adapter over [`octos_research::net::check_url`], keeping this
 /// module's agent-facing contract: the legacy error messages the tools
-/// surface (and their tests pin), and an empty pin set for literal-IP
-/// hosts. Fails closed: DNS lookup failures are treated as blocked (prevents
+/// surface (and their tests pin). Fails closed: DNS lookup failures are treated as blocked (prevents
 /// bypass by causing DNS resolution to fail at check time but succeed at
 /// fetch time).
-pub(crate) async fn check_ssrf_with_addrs(url: &str) -> Result<SsrfCheckResult, String> {
+pub(crate) async fn check_ssrf_with_addrs(url: &str) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid URL".to_string())?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "URL has no host".to_string())?;
-
-    let (checked_host, resolved_addrs) = octos_research::net::check_url(url)
+    octos_research::net::check_url(url)
         .await
-        .map_err(|e| map_check_url_error(&e, host))?;
-
-    // Literal IPs connect directly — nothing to pin. A DNS-resolved host
-    // always pins: `check_url` fails closed on an empty answer set.
-    let resolved_addrs = if checked_host.parse::<IpAddr>().is_ok() {
-        Vec::new()
-    } else {
-        resolved_addrs
-    };
-    Ok(SsrfCheckResult { resolved_addrs })
+        .map(|_| ())
+        .map_err(|e| map_check_url_error(&e, host))
 }
 
 /// Map [`octos_research::net::check_url`]'s errors onto this module's

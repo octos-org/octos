@@ -16,7 +16,7 @@ use tracing::{info, warn};
 
 use super::{Tool, ToolPolicy, ToolRegistry, ToolResult};
 use crate::file_state_cache::FileStateCache;
-use crate::harness_events::{HarnessEvent, HarnessEventSink};
+use crate::harness_events::HarnessEventSink;
 use crate::prompt_context::PromptContextManager;
 use crate::role_template::RoleTemplate;
 use crate::sandbox::{SandboxConfig, create_sandbox};
@@ -2243,7 +2243,7 @@ fn deliverable_artifact_glob(deliverable: Option<&str>) -> Option<String> {
 /// files reported through a tracked write tool. The seeded policy is `Session`
 /// kind with no validators or git auto-init: we want the artifact-glob
 /// resolution, not the slides/sites content validators (which would reject a
-/// plain document) or `inspect_workspace_contract_at_root`'s project-kind gate.
+/// plain document) or a project-kind gate.
 fn seed_deliverable_contract(output_dir: &Path, artifact_glob: &str) -> Result<()> {
     use crate::workspace_policy::{
         ValidationPolicy, WorkspaceArtifactsPolicy, WorkspacePolicy, WorkspacePolicyKind,

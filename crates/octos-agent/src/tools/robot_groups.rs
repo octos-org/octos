@@ -52,15 +52,6 @@ impl RobotToolRegistry {
         self.by_tier.entry(tier).or_default().insert(name)
     }
 
-    /// Remove a tool from every tier. Returns `true` if anything was removed.
-    pub fn remove(&mut self, tool_name: &str) -> bool {
-        let mut removed = false;
-        for set in self.by_tier.values_mut() {
-            removed |= set.remove(tool_name);
-        }
-        removed
-    }
-
     /// Tier a tool is registered at, if any.
     pub(crate) fn tier_of(&self, tool_name: &str) -> Option<SafetyTier> {
         for (tier, set) in &self.by_tier {
@@ -69,11 +60,6 @@ impl RobotToolRegistry {
             }
         }
         None
-    }
-
-    /// True if any robot tool is registered.
-    pub fn is_empty(&self) -> bool {
-        self.by_tier.values().all(|set| set.is_empty())
     }
 
     /// True if `tool_name` is at `tier` or lower (i.e. permitted at `tier`).
