@@ -31,6 +31,27 @@ struct ConfiguringGuardState {
 static SNAPSHOT_CONFIGURING: LazyLock<StdMutex<ConfiguringGuardState>> =
     LazyLock::new(|| StdMutex::new(ConfiguringGuardState::default()));
 
+pub(in super::super) fn is_configuring_session_or_roots(
+    wire_id: &SessionKey,
+    store_id: &SessionKey,
+    roots: &[PathBuf],
+) -> bool {
+    let guard = SNAPSHOT_CONFIGURING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.sessions.contains_key(wire_id)
+        || (store_id != wire_id && guard.sessions.contains_key(store_id))
+    {
+        return true;
+    }
+    roots.iter().any(|r| {
+        guard
+            .workspaces
+            .keys()
+            .any(|w| super::session_worktree::paths_overlap(w, r))
+    })
+}
+
 pub(in super::super) fn blocking_turns(runtime: &ServerRuntime, session: &SessionKey) -> bool {
     let workspaces: Vec<PathBuf> = {
         let guard = SNAPSHOT_CONFIGURING
@@ -55,7 +76,9 @@ pub(in super::super) fn blocking_turns(runtime: &ServerRuntime, session: &Sessio
         }
         let canon =
             dunce::canonicalize(&entry.value.root).unwrap_or_else(|_| entry.value.root.clone());
-        workspaces.iter().any(|w| w == &canon)
+        workspaces
+            .iter()
+            .any(|w| super::session_worktree::paths_overlap(w, &canon))
     })
 }
 
@@ -67,12 +90,29 @@ struct SnapshotConfigureGuard {
 impl SnapshotConfigureGuard {
     async fn acquire(
         st: &AppState,
+        profile_id: &str,
+        parent_root: &Path,
         wire_id: &SessionKey,
         store_id: &SessionKey,
-        canon_root: &Path,
     ) -> Result<Self, RpcError> {
         let runtime = st.server_runtime();
         let active = runtime.active_turns.lock().await;
+        let canon_parent =
+            dunce::canonicalize(parent_root).unwrap_or_else(|_| parent_root.to_path_buf());
+        let effective_root =
+            super::session_worktree::effective_git_root(st, profile_id, parent_root, wire_id);
+        let canon_root = dunce::canonicalize(&effective_root).unwrap_or(effective_root);
+        let mut check_roots = vec![canon_root.clone()];
+        if canon_parent != canon_root {
+            check_roots.push(canon_parent);
+        }
+        if super::session_worktree::is_mutating_session_or_roots(wire_id, store_id, &check_roots) {
+            return Err(err(
+                -32004,
+                "worktree_transition_in_progress",
+                "Wait for the current worktree operation to finish before changing snapshots",
+            ));
+        }
         for (sid, turn) in active.iter() {
             if matches!(&*turn.state.lock().await, TurnState::Terminal(_)) {
                 continue;
@@ -90,7 +130,7 @@ impl SnapshotConfigureGuard {
                         );
                         dunce::canonicalize(&eff).unwrap_or(eff)
                     })
-                    .is_some_and(|root| root == canon_root);
+                    .is_some_and(|root| super::session_worktree::paths_overlap(&root, &canon_root));
             if same_session || same_workspace {
                 return Err(err(
                     -32004,
@@ -99,7 +139,9 @@ impl SnapshotConfigureGuard {
                 ));
             }
         }
-        if turn_commit::publishing(runtime, wire_id) {
+        if turn_commit::publishing(runtime, wire_id)
+            || (store_id != wire_id && turn_commit::publishing(runtime, store_id))
+        {
             return Err(err(
                 -32004,
                 "turn_in_progress",
@@ -117,15 +159,16 @@ impl SnapshotConfigureGuard {
             for k in &keys {
                 *guard.sessions.entry(k.clone()).or_insert(0) += 1;
             }
-            *guard
-                .workspaces
-                .entry(canon_root.to_path_buf())
-                .or_insert(0) += 1;
+            *guard.workspaces.entry(canon_root.clone()).or_insert(0) += 1;
         }
         Ok(Self {
             keys,
-            workspace: canon_root.to_path_buf(),
+            workspace: canon_root,
         })
+    }
+
+    fn workspace(&self) -> &Path {
+        &self.workspace
     }
 }
 
@@ -335,13 +378,17 @@ pub(in super::super) async fn dispatch(
         )
     })?;
     let (data_dir, profile_cfg) = resolve_profile_snapshot_storage(st, &op.profile)?;
-    let workspace_root =
-        super::session_worktree::effective_git_root(st, &op.profile, &parent_root, &op.wire_id);
-    let canon_root =
-        dunce::canonicalize(&workspace_root).unwrap_or_else(|_| workspace_root.clone());
 
     match req.method.as_str() {
         "snapshot/cancel" => {
+            let workspace_root = super::session_worktree::effective_git_root(
+                st,
+                &op.profile,
+                &parent_root,
+                &op.wire_id,
+            );
+            let canon_root =
+                dunce::canonicalize(&workspace_root).unwrap_or_else(|_| workspace_root.clone());
             let cancelled = {
                 let map = IN_FLIGHT_CANCELS.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(flag) = map.get(&canon_root) {
@@ -354,6 +401,14 @@ pub(in super::super) async fn dispatch(
             Ok(json!({ "status": "ok", "cancelled": cancelled }))
         }
         "snapshot/estimate" => {
+            let workspace_root = super::session_worktree::effective_git_root(
+                st,
+                &op.profile,
+                &parent_root,
+                &op.wire_id,
+            );
+            let canon_root =
+                dunce::canonicalize(&workspace_root).unwrap_or_else(|_| workspace_root.clone());
             let mut cfg = effective_snapshot_config(&data_dir, &canon_root, profile_cfg.as_ref());
             if let Some(limit) = p.max_bytes {
                 cfg.max_bytes = limit;
@@ -384,11 +439,20 @@ pub(in super::super) async fn dispatch(
             let Some(enabled) = p.enabled else {
                 return Err(RpcError::invalid_params("enabled (boolean) is required"));
             };
-            let lock = configure_lock(&canon_root);
+            let canon_parent =
+                dunce::canonicalize(&parent_root).unwrap_or_else(|_| parent_root.clone());
+            let lock = configure_lock(&canon_parent);
             let _guard = lock.lock().await;
             let storage_key = op.ledger.storage_session_id(&op.wire_id);
-            let _turn_guard =
-                SnapshotConfigureGuard::acquire(st, &op.wire_id, &storage_key, &canon_root).await?;
+            let turn_guard = SnapshotConfigureGuard::acquire(
+                st,
+                &op.profile,
+                &parent_root,
+                &op.wire_id,
+                &storage_key,
+            )
+            .await?;
+            let canon_root = turn_guard.workspace().to_path_buf();
             let mut cfg = effective_snapshot_config(&data_dir, &canon_root, profile_cfg.as_ref());
             if let Some(limit) = p.max_bytes {
                 cfg.max_bytes = limit;
@@ -424,6 +488,7 @@ pub(in super::super) async fn dispatch(
                         RpcError::internal_error(format!("save snapshot setting failed: {e}"))
                     })?;
             st.session_cache.invalidate_profile(&op.profile).await;
+            drop(turn_guard);
             let snapshots = if let Some(mgr) = mgr {
                 tokio::task::spawn_blocking(move || rpc_profile_llm::snapshot_rows(&mgr))
                     .await
