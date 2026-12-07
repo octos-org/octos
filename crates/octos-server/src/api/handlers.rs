@@ -1629,14 +1629,15 @@ async fn session_messages_response(
             if let Some(key) = chosen {
                 let session = sess.get_or_create(key).await;
                 let history = session.get_history(fetch_count);
-                let tool_names = tool_names_by_call_id(history.iter());
+                let tool_names = resolve_tool_names_positionally(history.iter());
                 let messages: Vec<MessageInfo> = history
                     .iter()
+                    .zip(&tool_names)
                     .skip(offset)
                     .take(limit)
-                    .map(|m| MessageInfo {
+                    .map(|(m, name)| MessageInfo {
                         role: m.role.to_string(),
-                        content: user_transcript_content(m, &tool_names),
+                        content: user_transcript_content(m, *name),
                         timestamp: m.timestamp.to_rfc3339(),
                         media: m.media.clone(),
                         thread_id: m.thread_id.clone(),
@@ -1701,32 +1702,51 @@ pub struct MessageInfo {
     pub source: Option<String>,
 }
 
-/// Resolve a history window's `tool_call_id → tool name` map from the
-/// assistant rows' declared tool calls, so tool-role rows can be projected
-/// with their REAL tool identity (never a payload-shape guess).
-fn tool_names_by_call_id<'a>(
+/// Position/owner-aware tool identity resolution: pair each tool-role row
+/// with the matching `tool_call` declared by an EARLIER assistant row, and
+/// CONSUME the pair — a reused call id (adjacent or across turns) binds each
+/// result to its own turn's declaration, never a global last-write-wins map
+/// and never a payload-shape guess. Returns one entry per input row: the
+/// resolved tool name for tool rows, `None` otherwise.
+fn resolve_tool_names_positionally<'a>(
     history: impl IntoIterator<Item = &'a octos_core::Message>,
-) -> std::collections::HashMap<String, String> {
-    let mut names = std::collections::HashMap::new();
+) -> Vec<Option<&'a str>> {
+    use std::collections::{HashMap, VecDeque};
+    let mut pending: HashMap<&'a str, VecDeque<&'a str>> = HashMap::new();
+    let mut out = Vec::new();
     for message in history {
-        if let Some(calls) = &message.tool_calls {
-            for call in calls {
-                names.insert(call.id.clone(), call.name.clone());
+        match message.role {
+            octos_core::MessageRole::Assistant => {
+                if let Some(calls) = &message.tool_calls {
+                    for call in calls {
+                        pending
+                            .entry(call.id.as_str())
+                            .or_default()
+                            .push_back(call.name.as_str());
+                    }
+                }
+                out.push(None);
             }
+            octos_core::MessageRole::Tool => {
+                let name = message
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| pending.get_mut(id))
+                    .and_then(|queue| queue.pop_front());
+                out.push(name);
+            }
+            _ => out.push(None),
         }
     }
-    names
+    out
 }
 
 /// Project one history row's content for the user transcript: media-view
 /// tool outputs lose their model-routing fields; everything else is
 /// byte-identical.
-fn user_transcript_content(
-    m: &octos_core::Message,
-    tool_names: &std::collections::HashMap<String, String>,
-) -> String {
+fn user_transcript_content(m: &octos_core::Message, tool_name: Option<&str>) -> String {
     if m.role == octos_core::MessageRole::Tool
-        && let Some(name) = m.tool_call_id.as_ref().and_then(|id| tool_names.get(id))
+        && let Some(name) = tool_name
     {
         return octos_agent::tools::coding_tools::strip_model_internal_media_fields(
             name, &m.content,
@@ -3993,14 +4013,17 @@ async fn read_profile_session_messages(
         }
         // Refs #2102: dedupe before the `MessageInfo` mapping (contract on
         // `dedupe_history_rows`).
-        let deduped = dedupe_history_rows(session.get_history(fetch_count));
-        let tool_names = tool_names_by_call_id(deduped.clone());
+        let deduped: Vec<&Message> =
+            dedupe_history_rows(session.get_history(fetch_count)).collect();
+        let tool_names = resolve_tool_names_positionally(deduped.iter().copied());
         let messages: Vec<MessageInfo> = deduped
+            .iter()
+            .zip(&tool_names)
             .skip(offset)
             .take(limit)
-            .map(|m| MessageInfo {
+            .map(|(m, name)| MessageInfo {
                 role: m.role.to_string(),
-                content: user_transcript_content(m, &tool_names),
+                content: user_transcript_content(m, *name),
                 timestamp: m.timestamp.to_rfc3339(),
                 media: m.media.clone(),
                 thread_id: m.thread_id.clone(),
