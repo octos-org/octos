@@ -26,6 +26,31 @@ const FLEET_BOOT_RECONCILE_MAX_ATTEMPTS: u32 = 3;
 /// Default idle lifetime of a cached per-session runtime (30 minutes).
 const SESSION_CACHE_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(1800);
 
+fn env_positive_u64(var: &str, default: u64) -> u64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+fn env_flag(var: &str) -> bool {
+    std::env::var(var)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn random_hex_u64s(words: usize) -> String {
+    use rand::Rng;
+    use std::fmt::Write;
+    let mut rng = rand::thread_rng();
+    let mut out = String::with_capacity(words * 16);
+    for _ in 0..words {
+        let _ = write!(out, "{:016x}", rng.r#gen::<u64>());
+    }
+    out
+}
+
 /// Idle lifetime of a cached per-session runtime.
 ///
 /// `OCTOS_SESSION_CACHE_IDLE_TTL_SECS` overrides it (minimum 1 s; a malformed
@@ -33,22 +58,20 @@ const SESSION_CACHE_IDLE_TTL: std::time::Duration = std::time::Duration::from_se
 /// but slow for a long session, so an operator on a big box may want it
 /// longer; tests want it short.
 fn session_cache_idle_ttl() -> std::time::Duration {
-    std::env::var("OCTOS_SESSION_CACHE_IDLE_TTL_SECS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|secs| *secs > 0)
-        .map_or(SESSION_CACHE_IDLE_TTL, std::time::Duration::from_secs)
+    std::time::Duration::from_secs(env_positive_u64(
+        "OCTOS_SESSION_CACHE_IDLE_TTL_SECS",
+        SESSION_CACHE_IDLE_TTL.as_secs(),
+    ))
 }
 
 /// Total heuristic weight budget for cached SessionRuntimes (default 256 MiB).
 /// `OCTOS_SESSION_CACHE_BYTE_BUDGET_BYTES` overrides it; malformed/zero values
 /// keep the default. This bounds cache-admission weight, not process RSS.
 fn session_cache_byte_budget() -> u64 {
-    std::env::var("OCTOS_SESSION_CACHE_BYTE_BUDGET_BYTES")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|bytes| *bytes > 0)
-        .unwrap_or(crate::runtime::cache::DEFAULT_BYTE_BUDGET_BYTES)
+    env_positive_u64(
+        "OCTOS_SESSION_CACHE_BYTE_BUDGET_BYTES",
+        crate::runtime::cache::DEFAULT_BYTE_BUDGET_BYTES,
+    )
 }
 
 /// #1857 PR 5a fix (HIGH 2) — reconcile the fleet store at boot with a bounded
@@ -95,23 +118,32 @@ async fn fleet_boot_reconcile(
     false
 }
 
-fn smtp_email_is_usable(email: &crate::profiles::EmailSettings) -> bool {
-    if !email.provider.eq_ignore_ascii_case("smtp") {
-        return false;
+fn scoped_profile(
+    profile: &crate::profiles::UserProfile,
+    host_scoped: bool,
+) -> std::borrow::Cow<'_, crate::profiles::UserProfile> {
+    if host_scoped {
+        let mut scoped = profile.clone();
+        // A profile may otherwise select an unrelated absolute data directory.
+        scoped.data_dir = None;
+        std::borrow::Cow::Owned(scoped)
+    } else {
+        std::borrow::Cow::Borrowed(profile)
     }
+}
 
-    let host = email
-        .smtp_host
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default();
-    let username = email.username.as_deref().map(str::trim).unwrap_or_default();
-    let from_address = email
-        .from_address
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default();
-    !host.is_empty() && !username.is_empty() && !from_address.is_empty()
+fn smtp_email_fields(email: &crate::profiles::EmailSettings) -> Option<(&str, &str, &str)> {
+    if !email.provider.eq_ignore_ascii_case("smtp") {
+        return None;
+    }
+    let host = email.smtp_host.as_deref()?.trim();
+    let username = email.username.as_deref()?.trim();
+    let from_address = email.from_address.as_deref()?.trim();
+    (!host.is_empty() && !username.is_empty() && !from_address.is_empty()).then_some((
+        host,
+        username,
+        from_address,
+    ))
 }
 
 fn profile_dashboard_auth_priority(profile: &crate::profiles::UserProfile) -> (u8, bool, &str) {
@@ -130,31 +162,26 @@ fn profile_dashboard_auth_priority(profile: &crate::profiles::UserProfile) -> (u
         .config
         .email
         .as_ref()
-        .is_some_and(smtp_email_is_usable);
+        .and_then(smtp_email_fields)
+        .is_some();
     (tier, !usable_email, &profile.id)
 }
 
 fn preferred_dashboard_auth_profiles(
-    profile_store: &crate::profiles::ProfileStore,
-) -> Vec<crate::profiles::UserProfile> {
-    let mut profiles = profile_store.list().unwrap_or_default();
-    profiles.sort_by(|a, b| {
+    profiles: &[crate::profiles::UserProfile],
+) -> Vec<&crate::profiles::UserProfile> {
+    let mut ordered: Vec<&crate::profiles::UserProfile> = profiles.iter().collect();
+    ordered.sort_by(|a, b| {
         profile_dashboard_auth_priority(a).cmp(&profile_dashboard_auth_priority(b))
     });
-    profiles
+    ordered
 }
 
 fn derive_dashboard_auth_from_profile(
     profile: &crate::profiles::UserProfile,
 ) -> Option<(crate::otp::DashboardAuthConfig, Option<String>)> {
     let email = profile.config.email.as_ref()?;
-    if !smtp_email_is_usable(email) {
-        return None;
-    }
-
-    let host = email.smtp_host.as_ref()?.trim();
-    let username = email.username.as_ref()?.trim();
-    let from_address = email.from_address.as_ref()?.trim();
+    let (host, username, from_address) = smtp_email_fields(email)?;
     let password = resolve_profile_email_secret(email, &profile.config.env_vars);
     let password_env = email
         .password_env
@@ -181,10 +208,10 @@ fn derive_dashboard_auth_from_profile(
 }
 
 fn derive_dashboard_auth_from_profiles(
-    profile_store: &crate::profiles::ProfileStore,
+    profiles: &[crate::profiles::UserProfile],
 ) -> Option<(crate::otp::DashboardAuthConfig, Option<String>)> {
-    for profile in preferred_dashboard_auth_profiles(profile_store) {
-        if let Some(derived) = derive_dashboard_auth_from_profile(&profile) {
+    for profile in preferred_dashboard_auth_profiles(profiles) {
+        if let Some(derived) = derive_dashboard_auth_from_profile(profile) {
             tracing::info!(profile = %profile.id, "derived dashboard_auth.smtp from profile email tool config");
             return Some(derived);
         }
@@ -192,29 +219,34 @@ fn derive_dashboard_auth_from_profiles(
     None
 }
 
+fn resolve_env_var_value(
+    env_vars: &HashMap<String, String>,
+    key: &str,
+    allow_empty_keychain: bool,
+) -> Option<(String, bool)> {
+    let value = env_vars.get(key)?;
+    if value == crate::auth::keychain::KEYCHAIN_MARKER {
+        crate::auth::keychain::get_secret(key)
+            .ok()
+            .flatten()
+            .filter(|secret| allow_empty_keychain || !secret.is_empty())
+            .map(|secret| (secret, true))
+    } else if value.is_empty() {
+        None
+    } else {
+        Some((value.clone(), false))
+    }
+}
+
 fn resolve_profile_email_secret(
     email: &crate::profiles::EmailSettings,
-    env_vars: &std::collections::HashMap<String, String>,
+    env_vars: &HashMap<String, String>,
 ) -> Option<String> {
     if let Some(password) = email.password.as_ref().filter(|value| !value.is_empty()) {
         return Some(password.clone());
     }
-
-    let password_env = email
-        .password_env
-        .as_ref()
-        .filter(|value| !value.is_empty())?;
-    let value = env_vars.get(password_env)?;
-    if value == crate::auth::keychain::KEYCHAIN_MARKER {
-        crate::auth::keychain::get_secret(password_env)
-            .ok()
-            .flatten()
-            .filter(|secret| !secret.is_empty())
-    } else if value.is_empty() {
-        None
-    } else {
-        Some(value.clone())
-    }
+    let password_env = email.password_env.as_deref().filter(|v| !v.is_empty())?;
+    resolve_env_var_value(env_vars, password_env, false).map(|(value, _)| value)
 }
 
 fn profile_email_matches_dashboard_smtp(
@@ -222,22 +254,13 @@ fn profile_email_matches_dashboard_smtp(
     smtp: &crate::otp::SmtpConfig,
 ) -> bool {
     email.provider.eq_ignore_ascii_case("smtp")
-        && email
-            .smtp_host
-            .as_deref()
-            .is_some_and(|host| host == smtp.host)
-        && email
-            .username
-            .as_deref()
-            .is_some_and(|username| username == smtp.username)
-        && email
-            .from_address
-            .as_deref()
-            .is_some_and(|from_address| from_address == smtp.from_address)
+        && email.smtp_host.as_deref() == Some(smtp.host.as_str())
+        && email.username.as_deref() == Some(smtp.username.as_str())
+        && email.from_address.as_deref() == Some(smtp.from_address.as_str())
 }
 
 fn resolve_dashboard_auth_smtp_password(
-    profile_store: &crate::profiles::ProfileStore,
+    profiles: &[crate::profiles::UserProfile],
     auth_config: &crate::otp::DashboardAuthConfig,
 ) -> Option<String> {
     // No SMTP block on disk → nothing to resolve.
@@ -246,40 +269,36 @@ fn resolve_dashboard_auth_smtp_password(
         return None;
     }
 
-    for profile in preferred_dashboard_auth_profiles(profile_store) {
-        if let Some(email) = profile.config.email.as_ref() {
-            if profile_email_matches_dashboard_smtp(email, smtp) {
-                if let Some(secret) = resolve_profile_email_secret(email, &profile.config.env_vars)
-                {
-                    tracing::info!(
-                        profile = %profile.id,
-                        "SMTP password resolved from matching profile email tool config"
-                    );
-                    return Some(secret);
-                }
-            }
+    for profile in preferred_dashboard_auth_profiles(profiles) {
+        if let Some(email) = profile.config.email.as_ref()
+            && profile_email_matches_dashboard_smtp(email, smtp)
+            && let Some(secret) = resolve_profile_email_secret(email, &profile.config.env_vars)
+        {
+            tracing::info!(
+                profile = %profile.id,
+                "SMTP password resolved from matching profile email tool config"
+            );
+            return Some(secret);
         }
     }
 
-    let profiles_for_smtp = profile_store.list().unwrap_or_default();
-    for profile in &profiles_for_smtp {
-        if let Some(password) = profile.config.env_vars.get(&smtp.password_env) {
-            if password == crate::auth::keychain::KEYCHAIN_MARKER {
-                if let Ok(Some(secret)) = crate::auth::keychain::get_secret(&smtp.password_env) {
-                    tracing::info!(
-                        var = %smtp.password_env,
-                        "SMTP password resolved from keychain"
-                    );
-                    return Some(secret);
-                }
-            } else if !password.is_empty() {
+    for profile in profiles {
+        if let Some((secret, from_keychain)) =
+            resolve_env_var_value(&profile.config.env_vars, &smtp.password_env, true)
+        {
+            if from_keychain {
+                tracing::info!(
+                    var = %smtp.password_env,
+                    "SMTP password resolved from keychain"
+                );
+            } else {
                 tracing::info!(
                     var = %smtp.password_env,
                     profile = %profile.id,
                     "SMTP password resolved from profile env_vars"
                 );
-                return Some(password.clone());
             }
+            return Some(secret);
         }
     }
 
@@ -893,9 +912,7 @@ impl ServeCommand {
         // Resolve the canonical config context once (data_dir for runtime
         // state; config_home/is_default for config; auth_home for global auth)
         // and run migrations.
-        let ctx = super::resolve_command_context(self.data_dir.clone())?;
-        let data_dir = ctx.data_dir.clone();
-
+        let ctx = super::resolve_command_context(self.data_dir)?;
         // Multi-instance stdio split. `state_home` is the SHARED, config-like
         // root that holds the profile REGISTRY and the model catalog — always
         // the normal resolution (`--data-dir`/`OCTOS_HOME`/`~/.octos`), never
@@ -908,16 +925,17 @@ impl ServeCommand {
         // The per-instance dir comes from `--instance-data-dir` (flag wins) or
         // `OCTOS_INSTANCE_DATA_DIR` (empty ⇒ unset). Env is read here because
         // the workspace `clap` build omits the `env` feature.
-        let state_home = data_dir.clone();
-        let instance_data_dir = self.instance_data_dir.clone().or_else(|| {
+        let state_home = ctx.data_dir.clone();
+        let instance_data_dir = self.instance_data_dir.or_else(|| {
             std::env::var("OCTOS_INSTANCE_DATA_DIR")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from)
         });
         let data_dir = instance_data_dir
-            .clone()
-            .unwrap_or_else(|| state_home.clone());
+            .as_deref()
+            .unwrap_or(&state_home)
+            .to_path_buf();
         if self.host_scoped_profile.is_some()
             && (!self.stdio
                 || instance_data_dir.is_none()
@@ -992,15 +1010,18 @@ impl ServeCommand {
             }
         };
 
+        let host_scoped = crate::runtime::host_scope::active();
+        let orchestrator = crate::autonomy::agent_orchestrator::default_agent_orchestrator();
+
         // #1973 fix A — load the persisted cwd-scope registry BEFORE the
         // supervisor store restores goals, so a goal stored under a scoped key
         // (`<wire>\0~cwd-<scope>`) resolves — and its restored continuation is
         // dispatchable — immediately at boot instead of only after a client
         // reopens the session. Failure is non-fatal: the registry starts empty
         // (the pre-sidecar behavior) and repopulates on session/open.
-        if !crate::runtime::host_scope::active() {
-            if let Err(error) = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                .configure_goal_scopes_sidecar(data_dir.join("goal-scopes.json"))
+        if !host_scoped {
+            if let Err(error) =
+                orchestrator.configure_goal_scopes_sidecar(data_dir.join("goal-scopes.json"))
             {
                 tracing::warn!(
                     %error,
@@ -1008,8 +1029,7 @@ impl ServeCommand {
                      invisible until their session reopens"
                 );
             }
-            if let Err(error) = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                .configure_supervisor_store(data_dir.join("supervisor"))
+            if let Err(error) = orchestrator.configure_supervisor_store(data_dir.join("supervisor"))
             {
                 tracing::warn!(
                     %error,
@@ -1021,10 +1041,7 @@ impl ServeCommand {
                 // Solo-boot loop safety: restored loops must not silently resume
                 // firing model turns on a single-operator box. Park them paused;
                 // `/loop resume <id>` re-arms, OCTOS_SOLO_RESUME_LOOPS=1 opts out.
-                for (loop_id, session_id) in
-                    crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                        .pause_restored_loops_for_solo_boot()
-                {
+                for (loop_id, session_id) in orchestrator.pause_restored_loops_for_solo_boot() {
                     tracing::info!(
                         loop_id = %loop_id,
                         session_id = %session_id.0,
@@ -1049,11 +1066,8 @@ impl ServeCommand {
                         let profile = registry.get(profile_id).ok().flatten()?;
                         Some(registry.resolve_data_dir(&profile))
                     };
-                    for (goal_id, session_id) in
-                        crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                            .pause_restored_goals_for_solo_boot_with_ledger_sync(
-                                &park_profile_data_dir,
-                            )
+                    for (goal_id, session_id) in orchestrator
+                        .pause_restored_goals_for_solo_boot_with_ledger_sync(&park_profile_data_dir)
                     {
                         tracing::info!(
                             goal_id = %goal_id,
@@ -1082,11 +1096,10 @@ impl ServeCommand {
         // is installed ONLY if the boot reconcile succeeded (a store that can't
         // reconcile a prior boot's stale leases must not accept new dispatch).
         let mut fleet_reconciled = false;
-        if !crate::runtime::host_scope::active() {
+        if !host_scoped {
             match octos_fleet::FleetKernelStore::open(data_dir.join("fleet-kernel")).await {
                 Ok(fleet_store) => {
-                    crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-                        .set_fleet_store(fleet_store.clone());
+                    orchestrator.set_fleet_store(fleet_store.clone());
                     // #1857 PR 5a — BOOT RECOVERY: interrupt any attempt still
                     // holding a stale (prior-epoch) lease, release its budget
                     // reservation, and return its child to `Ready` so this boot can
@@ -1184,15 +1197,7 @@ impl ServeCommand {
         };
 
         let auth_token = if self.shared {
-            use rand::Rng;
-            let mut rng = rand::thread_rng();
-            Some(format!(
-                "{:016x}{:016x}{:016x}{:016x}",
-                rng.r#gen::<u64>(),
-                rng.r#gen::<u64>(),
-                rng.r#gen::<u64>(),
-                rng.r#gen::<u64>()
-            ))
+            Some(random_hex_u64s(4))
         } else if let Some((host_token, _)) = &host_managed_tokens {
             Some(host_token.clone())
         } else if let Some((token, source)) = resolve_auth_token(
@@ -1216,11 +1221,7 @@ impl ServeCommand {
                 self.host
             );
             // Generate cryptographically random token
-            use rand::Rng;
-            let mut rng = rand::thread_rng();
-            let a: u64 = rng.r#gen();
-            let b: u64 = rng.r#gen();
-            let token = format!("{a:016x}{b:016x}");
+            let token = random_hex_u64s(2);
             println!(
                 "{}: {} (auto-generated, pass --auth-token to set your own)",
                 "Auth token".yellow(),
@@ -1251,13 +1252,7 @@ impl ServeCommand {
             .wrap_err("failed to list profiles while validating the server chats root")?;
         let profile_data_dirs = all_profiles
             .iter()
-            .map(|profile| {
-                let mut profile = profile.clone();
-                if crate::runtime::host_scope::active() {
-                    profile.data_dir = None;
-                }
-                profile_store.resolve_data_dir(&profile)
-            })
+            .map(|profile| profile_store.resolve_data_dir(&scoped_profile(profile, host_scoped)))
             .collect::<Vec<_>>();
         let workspace_allowed_roots = Self::workspace_allowed_roots(&cwd);
         let mut chats_root_workspace_roots = workspace_allowed_roots.clone();
@@ -1311,7 +1306,7 @@ impl ServeCommand {
         // deep-search) and zero platform skills (voice). Doing it once
         // at process startup matches the gateway flow and keeps the
         // per-profile loop free of redundant disk writes.
-        if !crate::runtime::host_scope::active() {
+        if !host_scoped {
             let report = octos_agent::bootstrap::bootstrap_bundled_skills(&data_dir)
                 .wrap_err("required bundled app-skill bootstrap failed")?;
             if report.ready > 0 {
@@ -1355,9 +1350,7 @@ impl ServeCommand {
             if crate::runtime::host_scope::profile().is_some_and(|id| id != profile.id) {
                 continue;
             }
-            if (!profile.enabled && !crate::runtime::host_scope::active())
-                || profile.parent_id.is_some()
-            {
+            if (!profile.enabled && !host_scoped) || profile.parent_id.is_some() {
                 continue;
             }
             if !profile.config.has_llm_selection() {
@@ -1367,11 +1360,7 @@ impl ServeCommand {
                 );
                 continue;
             }
-            let mut host_profile = profile.clone();
-            if crate::runtime::host_scope::active() {
-                // A profile may otherwise select an unrelated absolute data directory.
-                host_profile.data_dir = None;
-            }
+            let host_profile = scoped_profile(profile, host_scoped);
             let profile_data_dir = profile_store.resolve_data_dir(&host_profile);
             // Resolve the full runtime profile through the single shared
             // resolver: parent/sub-account inheritance THEN the store's global
@@ -1444,16 +1433,12 @@ impl ServeCommand {
         //
         // Fix (HIGH 2): gated on `fleet_reconciled` — a store that failed its
         // boot reconcile must not accept new dispatch, so no pool is installed.
-        if let Some(fleet_store) = crate::autonomy::agent_orchestrator::default_agent_orchestrator()
-            .fleet_store()
-            .filter(|_| fleet_reconciled)
-        {
+        if let Some(fleet_store) = orchestrator.fleet_store().filter(|_| fleet_reconciled) {
             // Configure the host-wide fleet pool factory (one shared host
             // concurrency semaphore across all profiles) so startup, lazily
             // bootstrapped, and reloaded profiles all receive an isolated pool
             // bound to their own LLM/memory/sandbox while preserving the single
             // host-wide concurrency ceiling.
-            let orchestrator = crate::autonomy::agent_orchestrator::default_agent_orchestrator();
             orchestrator.configure_fleet_pool_host(fleet_store, fleet_owner_epoch);
             if profile_runtimes.is_empty() {
                 tracing::warn!(
@@ -1483,19 +1468,14 @@ impl ServeCommand {
         // ~5s poll) picks them up on its next tick → PR-4b reseed pre-pass →
         // `run_standalone_turn` → the keeper's `goal_dispatch` re-launches the
         // ready set. Gated on a reconciled store AND at least one installed pool.
-        let boot_resume_orchestrator =
-            crate::autonomy::agent_orchestrator::default_agent_orchestrator();
-        let boot_resume_store = if fleet_reconciled && boot_resume_orchestrator.has_any_fleet_pool()
+        if let Some(store) = (fleet_reconciled && orchestrator.has_any_fleet_pool())
+            .then(|| orchestrator.fleet_store())
+            .flatten()
         {
-            boot_resume_orchestrator.fleet_store()
-        } else {
-            None
-        };
-        if let Some(store) = boot_resume_store {
             let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
             match crate::autonomy::fleet_wake::enqueue_fleet_boot_resume_wakes(
                 &store,
-                boot_resume_orchestrator,
+                orchestrator,
                 now_ms,
             )
             .await
@@ -1521,7 +1501,7 @@ impl ServeCommand {
         //
         // Peers live under the PROFILE data dir (not the serve `data_dir`), so
         // this walks the profile runtimes rather than a single root.
-        if !crate::runtime::host_scope::active() {
+        if !host_scoped {
             let boot_server_runtime = crate::api::ui_protocol_transport::ServerRuntime::new();
             for (profile_id, rt) in &profile_runtimes {
                 crate::api::ui_protocol_transport::enqueue_boot_owed_peer_fleet_synthesis(
@@ -1588,11 +1568,8 @@ impl ServeCommand {
         //
         // `--host-managed` never enables solo login (not even through
         // `OCTOS_SOLO_LOGIN`) but also runs its profiles in this process.
-        let solo_login_enabled_flag = !self.host_managed
-            && (self.solo
-                || std::env::var("OCTOS_SOLO_LOGIN")
-                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false));
+        let solo_login_enabled_flag =
+            !self.host_managed && (self.solo || env_flag("OCTOS_SOLO_LOGIN"));
         let solo_in_process = (solo_login_enabled_flag || self.host_managed)
             && config.mode == crate::config::DeploymentMode::Local;
 
@@ -1644,22 +1621,20 @@ impl ServeCommand {
         let auth_manager = {
             let (auth_config, derived_profile_password) = match config.dashboard_auth.clone() {
                 Some(auth) => (Some(auth), None),
-                None => {
-                    let derived = derive_dashboard_auth_from_profiles(&profile_store);
-                    if derived.is_some() {
+                None => match derive_dashboard_auth_from_profiles(&all_profiles) {
+                    Some((auth, password)) => {
                         tracing::info!(
                             "derived dashboard_auth.smtp from a profile email tool config"
                         );
-                    } else {
+                        (Some(auth), password)
+                    }
+                    None => {
                         tracing::warn!(
                             "no dashboard_auth.smtp configured and no usable profile SMTP email tool found — OTP codes will be logged to console only"
                         );
+                        (None, None)
                     }
-                    match derived {
-                        Some((auth, password)) => (Some(auth), password),
-                        None => (None, None),
-                    }
-                }
+                },
             };
             let mut mgr = crate::otp::AuthManager::new(auth_config.clone(), user_store.clone())
                 .with_sessions_path(data_dir.join("auth_sessions.json"))
@@ -1684,41 +1659,37 @@ impl ServeCommand {
 
             // Resolve SMTP password from profile email config / env_vars as fallback
             // (covers nohup startup where LaunchAgent env vars aren't available)
-            if let Some(ref auth_cfg) = auth_config {
-                if let Some(password) =
-                    resolve_dashboard_auth_smtp_password(&profile_store, auth_cfg)
-                {
-                    mgr = mgr.with_smtp_password(password);
-                }
+            if let Some(ref auth_cfg) = auth_config
+                && let Some(password) =
+                    resolve_dashboard_auth_smtp_password(&all_profiles, auth_cfg)
+            {
+                mgr = mgr.with_smtp_password(password);
             }
 
-            Some(Arc::new(mgr))
+            Arc::new(mgr)
         };
 
-        // Spawn auth cleanup task if auth manager is active
-        if let Some(ref am) = auth_manager {
-            let am_clone = am.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
-                loop {
-                    interval.tick().await;
-                    am_clone.cleanup().await;
-                }
-            });
-        }
+        // Spawn auth cleanup task
+        let am_clone = auth_manager.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+            loop {
+                interval.tick().await;
+                am_clone.cleanup().await;
+            }
+        });
 
         // Pre-create watchdog/alerts flags for both Monitor and AppState
-        let (watchdog_flag, alerts_flag) = {
-            let wf = config
-                .monitor
-                .as_ref()
-                .map(|m| Arc::new(std::sync::atomic::AtomicBool::new(m.watchdog_enabled)));
-            let af = config
-                .monitor
-                .as_ref()
-                .map(|m| Arc::new(std::sync::atomic::AtomicBool::new(m.alerts_enabled)));
-            (wf, af)
-        };
+        let (watchdog_flag, alerts_flag) = config
+            .monitor
+            .as_ref()
+            .map(|m| {
+                (
+                    Arc::new(std::sync::atomic::AtomicBool::new(m.watchdog_enabled)),
+                    Arc::new(std::sync::atomic::AtomicBool::new(m.alerts_enabled)),
+                )
+            })
+            .unzip();
 
         // F-005 / T-0549 / T-0553: each `ProfileRuntime::bootstrap` builds its
         // OWN pool/classifier once and attaches them to that profile's router.
@@ -1754,14 +1725,9 @@ impl ServeCommand {
             crate::api::DEFAULT_PREVIEW_SWEEP_INTERVAL,
         );
 
-        let dangerous_default_permissions_flag = self.danger_full_access
-            || std::env::var("OCTOS_DANGER_FULL_ACCESS")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-        let default_network_denied_flag = self.no_network
-            || std::env::var("OCTOS_NO_NETWORK")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
+        let dangerous_default_permissions_flag =
+            self.danger_full_access || env_flag("OCTOS_DANGER_FULL_ACCESS");
+        let default_network_denied_flag = self.no_network || env_flag("OCTOS_NO_NETWORK");
         // SECURITY KEYSTONE: the dangerous default rides the SAME solo
         // opt-in that gates selecting Full Access from the menu — a fleet
         // config that never sets --solo can reach neither surface.
@@ -1835,7 +1801,7 @@ impl ServeCommand {
             storage_cleanup_plans: std::sync::Mutex::new(
                 crate::api::storage_accounting::StorageCleanupPlans::new(),
             ),
-            auth_manager,
+            auth_manager: Some(auth_manager),
             http_client: reqwest::Client::new(),
             // If a config file was loaded, admin edits target that exact file.
             // If none existed at startup, fall back to THIS serve's resolved
@@ -1962,7 +1928,7 @@ impl ServeCommand {
         // restored goal/loop continuations now drain even while the stdio
         // client is idle or detached, instead of waiting for connection ticks.
         // Everything the drain needs (the full AppState) is constructed above.
-        if !crate::runtime::host_scope::active() {
+        if !host_scoped {
             crate::api::ui_protocol_transport::spawn_global_master_continuation_drain(
                 state.clone(),
             );
@@ -2041,43 +2007,43 @@ impl ServeCommand {
         let gateway_auto_start_enabled = !solo_in_process;
 
         // Auto-start enabled profiles
-        let profiles = profile_store.list().unwrap_or_default();
-        let enabled_count = profiles.iter().filter(|p| p.enabled).count();
+        let enabled_count = all_profiles.iter().filter(|p| p.enabled).count();
         tracing::info!(
-            total = profiles.len(),
+            total = all_profiles.len(),
             enabled = enabled_count,
             "loaded profiles"
         );
         if gateway_auto_start_enabled && enabled_count > 0 {
-            for p in &profiles {
-                if p.enabled {
-                    if !p.config.has_llm_selection() {
-                        tracing::warn!(
-                            profile = %p.id,
-                            "skipping auto-start: no LLM provider configured"
-                        );
-                        continue;
-                    }
-                    // A stop signal already latched must not START more
-                    // gateways: each `start()` spends ~2s in its startup
-                    // health check, so finishing the loop for every profile
-                    // would keep spawning children for N×2s after the
-                    // operator asked to stop — children `stop_all()` then
-                    // has to reap under the drain deadline. The in-flight
-                    // `start()` completes (it cannot be interrupted); the
-                    // loop just stops starting new ones.
-                    if *shutdown_rx.borrow() {
-                        tracing::info!(
-                            "stop signal latched during auto-start; skipping remaining gateways"
-                        );
-                        break;
-                    }
-                    tracing::info!(profile = %p.id, "auto-starting gateway");
-                    if let Err(e) = process_manager.start(p).await {
-                        tracing::warn!(profile = %p.id, error = %e, "failed to auto-start gateway");
-                    }
-                    hold_test_gateway_auto_start_gate(&data_dir, &p.id, &shutdown_rx).await;
+            for p in &all_profiles {
+                if !p.enabled {
+                    continue;
                 }
+                if !p.config.has_llm_selection() {
+                    tracing::warn!(
+                        profile = %p.id,
+                        "skipping auto-start: no LLM provider configured"
+                    );
+                    continue;
+                }
+                // A stop signal already latched must not START more
+                // gateways: each `start()` spends ~2s in its startup
+                // health check, so finishing the loop for every profile
+                // would keep spawning children for N×2s after the
+                // operator asked to stop — children `stop_all()` then
+                // has to reap under the drain deadline. The in-flight
+                // `start()` completes (it cannot be interrupted); the
+                // loop just stops starting new ones.
+                if *shutdown_rx.borrow() {
+                    tracing::info!(
+                        "stop signal latched during auto-start; skipping remaining gateways"
+                    );
+                    break;
+                }
+                tracing::info!(profile = %p.id, "auto-starting gateway");
+                if let Err(e) = process_manager.start(p).await {
+                    tracing::warn!(profile = %p.id, error = %e, "failed to auto-start gateway");
+                }
+                hold_test_gateway_auto_start_gate(&data_dir, &p.id, &shutdown_rx).await;
             }
         } else if solo_in_process && enabled_count > 0 {
             // Solo in-process serve runs the agent inside this process, so
@@ -2103,15 +2069,24 @@ impl ServeCommand {
             let pm = process_manager.clone();
             tokio::spawn(async move {
                 use crate::profiles::{ProfileChange, UserProfile, diff_profiles};
-                use std::collections::HashMap;
+
+                async fn start_gateway(
+                    pm: &crate::process_manager::ProcessManager,
+                    profile: &UserProfile,
+                    info_msg: &'static str,
+                    err_msg: &'static str,
+                ) {
+                    tracing::info!(profile = %profile.id, "{info_msg}");
+                    if let Err(e) = pm.start(profile).await {
+                        tracing::warn!(profile = %profile.id, error = %e, "{err_msg}");
+                    }
+                }
 
                 let mut known: HashMap<String, (Vec<u8>, UserProfile)> = HashMap::new();
-                // Seed with current profiles
-                if let Ok(list) = ps.list() {
-                    for p in list {
-                        if let Ok(bytes) = std::fs::read(ps.profile_path(&p.id)) {
-                            known.insert(p.id.clone(), (bytes, p));
-                        }
+                // Seed with startup profiles
+                for p in all_profiles {
+                    if let Ok(bytes) = std::fs::read(ps.profile_path(&p.id)) {
+                        known.insert(p.id.clone(), (bytes, p));
                     }
                 }
 
@@ -2121,14 +2096,12 @@ impl ServeCommand {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
                 loop {
                     interval.tick().await;
-                    let current = match ps.list() {
-                        Ok(list) => list,
-                        Err(_) => continue,
+                    let Ok(current) = ps.list() else {
+                        continue;
                     };
-                    for profile in &current {
-                        let bytes = match std::fs::read(ps.profile_path(&profile.id)) {
-                            Ok(b) => b,
-                            Err(_) => continue,
+                    for profile in current {
+                        let Ok(bytes) = std::fs::read(ps.profile_path(&profile.id)) else {
+                            continue;
                         };
 
                         if let Some((old_bytes, old_profile)) = known.get(&profile.id) {
@@ -2140,23 +2113,16 @@ impl ServeCommand {
                             // Handle enable/disable transitions
                             if !old_profile.enabled && profile.enabled && !status.running {
                                 // disabled → enabled: start gateway
-                                tracing::info!(
-                                    profile = %profile.id,
-                                    "profile enabled, starting gateway"
-                                );
-                                if let Err(e) = pm.start(profile).await {
-                                    tracing::warn!(
-                                        profile = %profile.id,
-                                        error = %e,
-                                        "failed to start gateway after enable"
-                                    );
-                                }
+                                start_gateway(
+                                    &pm,
+                                    &profile,
+                                    "profile enabled, starting gateway",
+                                    "failed to start gateway after enable",
+                                )
+                                .await;
                             } else if old_profile.enabled && !profile.enabled && status.running {
                                 // enabled → disabled: stop gateway
-                                tracing::info!(
-                                    profile = %profile.id,
-                                    "profile disabled, stopping gateway"
-                                );
+                                tracing::info!(profile = %profile.id, "profile disabled, stopping gateway");
                                 if let Err(e) = pm.stop(&profile.id).await {
                                     tracing::warn!(
                                         profile = %profile.id,
@@ -2166,14 +2132,14 @@ impl ServeCommand {
                                 }
                             } else if status.running {
                                 // Config changed while running — check if restart needed
-                                match diff_profiles(old_profile, profile) {
+                                match diff_profiles(old_profile, &profile) {
                                     ProfileChange::RestartRequired(fields) => {
                                         tracing::info!(
                                             profile = %profile.id,
                                             fields = ?fields,
                                             "profile changed (restart-required fields), restarting gateway"
                                         );
-                                        if let Err(e) = pm.restart(profile).await {
+                                        if let Err(e) = pm.restart(&profile).await {
                                             tracing::warn!(
                                                 profile = %profile.id,
                                                 error = %e,
@@ -2191,107 +2157,84 @@ impl ServeCommand {
                                 }
                             } else if profile.enabled && !status.running {
                                 // Profile changed & enabled but not running — start it
-                                tracing::info!(
-                                    profile = %profile.id,
-                                    "profile changed and enabled but not running, starting gateway"
-                                );
-                                if let Err(e) = pm.start(profile).await {
-                                    tracing::warn!(
-                                        profile = %profile.id,
-                                        error = %e,
-                                        "failed to start gateway"
-                                    );
-                                }
+                                start_gateway(
+                                    &pm,
+                                    &profile,
+                                    "profile changed and enabled but not running, starting gateway",
+                                    "failed to start gateway",
+                                )
+                                .await;
                             }
                         } else if profile.enabled {
                             // New profile detected — auto-start its gateway
-                            tracing::info!(
-                                profile = %profile.id,
-                                "new profile detected, starting gateway"
-                            );
-                            if let Err(e) = pm.start(profile).await {
-                                tracing::warn!(
-                                    profile = %profile.id,
-                                    error = %e,
-                                    "failed to auto-start gateway for new profile"
-                                );
-                            }
+                            start_gateway(
+                                &pm,
+                                &profile,
+                                "new profile detected, starting gateway",
+                                "failed to auto-start gateway for new profile",
+                            )
+                            .await;
                         }
-                        known.insert(profile.id.clone(), (bytes, profile.clone()));
+                        known.insert(profile.id.clone(), (bytes, profile));
                     }
                 }
             });
         }
 
         // Start monitor (watchdog + health checks + alerts)
-        {
+        if let Some(ref mon_cfg) = config.monitor {
             use crate::monitor::{FeishuAlertSender, Monitor, TelegramAlertSender};
             use std::sync::atomic::AtomicBool;
             use std::time::Duration;
 
-            let monitor_cfg = config.monitor.clone();
+            let (alert_tx, alert_rx) = tokio::sync::mpsc::channel(256);
+            process_manager.set_alert_sender(alert_tx);
 
-            if let Some(ref mon_cfg) = monitor_cfg {
-                let shutdown = Arc::new(AtomicBool::new(false));
-                let (alert_tx, alert_rx) = tokio::sync::mpsc::channel(256);
-
-                // Use shared flags from AppState
-                let watchdog_enabled = watchdog_flag
+            let mut monitor = Monitor::new(
+                profile_store.clone(),
+                process_manager.clone(),
+                alert_rx,
+                watchdog_flag
                     .clone()
-                    .unwrap_or_else(|| Arc::new(AtomicBool::new(mon_cfg.watchdog_enabled)));
-                let alerts_enabled = alerts_flag
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(mon_cfg.watchdog_enabled))),
+                alerts_flag
                     .clone()
-                    .unwrap_or_else(|| Arc::new(AtomicBool::new(mon_cfg.alerts_enabled)));
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(mon_cfg.alerts_enabled))),
+                mon_cfg.max_restart_attempts,
+                Duration::from_secs(mon_cfg.health_check_interval_secs),
+                Arc::new(AtomicBool::new(false)),
+            );
 
-                // Wire alert sender into process manager
-                process_manager.set_alert_sender(alert_tx);
-
-                let mut monitor = Monitor::new(
-                    profile_store.clone(),
-                    process_manager.clone(),
-                    alert_rx,
-                    watchdog_enabled.clone(),
-                    alerts_enabled.clone(),
-                    mon_cfg.max_restart_attempts,
-                    Duration::from_secs(mon_cfg.health_check_interval_secs),
-                    shutdown,
-                );
-
-                // Add Telegram alert sender if configured
-                if let Some(ref token_env) = mon_cfg.telegram_token_env {
-                    if let Ok(token) = std::env::var(token_env) {
-                        if !mon_cfg.telegram_alert_chat_ids.is_empty() {
-                            monitor.add_sender(Box::new(TelegramAlertSender::new(
-                                token,
-                                mon_cfg.telegram_alert_chat_ids.clone(),
-                            )));
-                        }
-                    }
-                }
-
-                // Add Feishu alert sender if configured
-                if let Some(ref app_id_env) = mon_cfg.feishu_app_id_env {
-                    if let Ok(app_id) = std::env::var(app_id_env) {
-                        let secret_env = mon_cfg
-                            .feishu_app_secret_env
-                            .as_deref()
-                            .unwrap_or("FEISHU_APP_SECRET");
-                        if let Ok(app_secret) = std::env::var(secret_env) {
-                            if !mon_cfg.feishu_alert_user_ids.is_empty() {
-                                monitor.add_sender(Box::new(FeishuAlertSender::new(
-                                    app_id,
-                                    app_secret,
-                                    mon_cfg.feishu_alert_user_ids.clone(),
-                                    "cn",
-                                )));
-                            }
-                        }
-                    }
-                }
-
-                tokio::spawn(async move { monitor.run().await });
-                tracing::info!("monitor started (watchdog + health checks + alerts)");
+            if let Some(ref token_env) = mon_cfg.telegram_token_env
+                && let Ok(token) = std::env::var(token_env)
+                && !mon_cfg.telegram_alert_chat_ids.is_empty()
+            {
+                monitor.add_sender(Box::new(TelegramAlertSender::new(
+                    token,
+                    mon_cfg.telegram_alert_chat_ids.clone(),
+                )));
             }
+
+            if let Some(ref app_id_env) = mon_cfg.feishu_app_id_env
+                && let Ok(app_id) = std::env::var(app_id_env)
+                && let Ok(app_secret) = std::env::var(
+                    mon_cfg
+                        .feishu_app_secret_env
+                        .as_deref()
+                        .unwrap_or("FEISHU_APP_SECRET"),
+                )
+                && !mon_cfg.feishu_alert_user_ids.is_empty()
+            {
+                monitor.add_sender(Box::new(FeishuAlertSender::new(
+                    app_id,
+                    app_secret,
+                    mon_cfg.feishu_alert_user_ids.clone(),
+                    "cn",
+                )));
+            }
+
+            tokio::spawn(async move { monitor.run().await });
+            tracing::info!("monitor started (watchdog + health checks + alerts)");
         }
 
         // (#1973 fix E — the global master-continuation drain used to be
@@ -2348,13 +2291,15 @@ impl ServeCommand {
         if let Some(ref pairing) = pairing {
             // An unusable `--web-url` is never fatal: warn once on stderr and
             // fall through to the two labelled lines below.
-            if let Some(raw) = self.web_url.as_deref() {
-                if crate::api::pairing::parse_web_url(raw).is_none() {
-                    let _ = serve_console::print_stderr(&format!(
-                        "{}: --web-url must be an http(s) URL; printing the origin and code instead",
-                        "warning".yellow()
-                    ));
-                }
+            if self
+                .web_url
+                .as_deref()
+                .is_some_and(|raw| crate::api::pairing::parse_web_url(raw).is_none())
+            {
+                let _ = serve_console::print_stderr(&format!(
+                    "{}: --web-url must be an http(s) URL; printing the origin and code instead",
+                    "warning".yellow()
+                ));
             }
             for line in crate::api::pairing::pairing_startup_lines(
                 self.web_url.as_deref(),
