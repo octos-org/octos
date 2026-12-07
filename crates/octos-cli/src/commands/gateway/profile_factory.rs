@@ -34,34 +34,6 @@ use crate::session_actor::{
     SnapshotToolRegistryFactory,
 };
 
-fn push_runtime_plugin_env(
-    plugin_env: &mut Vec<(String, String)>,
-    data_dir: &std::path::Path,
-    octos_home: &std::path::Path,
-    profile_id: &str,
-    ominix_url: Option<&str>,
-) {
-    plugin_env.push((
-        "OCTOS_DATA_DIR".to_string(),
-        data_dir.to_string_lossy().to_string(),
-    ));
-    plugin_env.push((
-        "OCTOS_HOME".to_string(),
-        octos_home.to_string_lossy().to_string(),
-    ));
-    plugin_env.push(("OCTOS_PROFILE_ID".to_string(), profile_id.to_string()));
-    plugin_env.push((
-        "OCTOS_VOICE_DIR".to_string(),
-        data_dir
-            .join("voice_profiles")
-            .to_string_lossy()
-            .to_string(),
-    ));
-    if let Some(ominix_url) = ominix_url {
-        plugin_env.push(("OMINIX_API_URL".to_string(), ominix_url.to_string()));
-    }
-}
-
 /// Provider + model name + optional adaptive router, returned by [`build_llm_stack`].
 /// (full LLM, provider name, adaptive router, strong-only LLM for slides)
 pub(crate) type LlmStack = (
@@ -226,11 +198,24 @@ pub(crate) fn build_strong_chain(
     Ok(Arc::new(ProviderChain::new(providers)))
 }
 
+fn secondary_provider_env_vars(provider_name: &str) -> Option<(&'static str, &'static str)> {
+    match provider_name {
+        "gemini" | "google" => Some(("GEMINI_API_KEY", "GEMINI_BASE_URL")),
+        "dashscope" | "qwen" => Some(("DASHSCOPE_API_KEY", "DASHSCOPE_BASE_URL")),
+        _ => None,
+    }
+}
+
 pub(crate) fn build_plugin_env(
     config: &crate::config::Config,
     provider_name: &str,
 ) -> Vec<(String, String)> {
     let mut env = Vec::new();
+    let push_if_absent = |env: &mut Vec<(String, String)>, var: &str, value: String| {
+        if !env.iter().any(|(k, _)| k == var) {
+            env.push((var.to_string(), value));
+        }
+    };
 
     // Resolve the provider's base URL (config override > registry default)
     let base_url = config.base_url.clone().or_else(|| {
@@ -250,20 +235,18 @@ pub(crate) fn build_plugin_env(
             env.push(("GEMINI_API_KEY".to_string(), api_key.clone()));
             env.push(("DASHSCOPE_API_KEY".to_string(), api_key.clone()));
             env.push(("OPENAI_API_KEY".to_string(), api_key));
-        } else {
-            let key_var = match provider_name {
-                "gemini" | "google" => Some("GEMINI_API_KEY"),
-                "dashscope" | "qwen" => Some("DASHSCOPE_API_KEY"),
+        } else if let Some(key_var) = secondary_provider_env_vars(provider_name)
+            .map(|(k, _)| k)
+            .or_else(|| {
                 // Vertex authenticates with a service-account JSON, not an API
                 // key. It is not a usable credential for any plugin, and must
                 // never be forwarded under the wrong `OPENAI_API_KEY` name —
                 // so inject nothing for it.
-                "vertex" | "vertex-ai" | "vertexai" => None,
-                _ => Some("OPENAI_API_KEY"),
-            };
-            if let Some(key_var) = key_var {
-                env.push((key_var.to_string(), api_key));
-            }
+                (!matches!(provider_name, "vertex" | "vertex-ai" | "vertexai"))
+                    .then_some("OPENAI_API_KEY")
+            })
+        {
+            env.push((key_var.to_string(), api_key));
         }
     }
 
@@ -284,11 +267,8 @@ pub(crate) fn build_plugin_env(
             ));
             env.push(("OPENAI_BASE_URL".to_string(), url.clone()));
         } else {
-            let url_var = match provider_name {
-                "gemini" | "google" => "GEMINI_BASE_URL",
-                "dashscope" | "qwen" => "DASHSCOPE_BASE_URL",
-                _ => "OPENAI_BASE_URL",
-            };
+            let url_var =
+                secondary_provider_env_vars(provider_name).map_or("OPENAI_BASE_URL", |(_, u)| u);
             env.push((url_var.to_string(), url.clone()));
         }
     }
@@ -297,35 +277,21 @@ pub(crate) fn build_plugin_env(
     // so skills that call multiple APIs (e.g. Gemini for image + Dashscope for OCR)
     // can access all configured keys.
     for fb in &config.fallback_models {
-        let fb_provider = fb.provider.as_str();
-        let fb_config = if fb.api_key_env.is_some() {
+        let Some((key_var, url_var)) = secondary_provider_env_vars(fb.provider.as_str()) else {
+            continue; // don't overwrite primary OPENAI_API_KEY
+        };
+        let fb_key = if fb.api_key_env.is_some() {
             let mut c = config.clone();
             c.api_key_env = fb.api_key_env.clone();
-            c
+            c.get_api_key(&fb.provider)
         } else {
-            config.clone()
+            config.get_api_key(&fb.provider)
         };
-
-        if let Ok(key) = fb_config.get_api_key(fb_provider) {
-            let key_var = match fb_provider {
-                "gemini" | "google" => "GEMINI_API_KEY",
-                "dashscope" | "qwen" => "DASHSCOPE_API_KEY",
-                _ => continue, // don't overwrite primary OPENAI_API_KEY
-            };
-            if !env.iter().any(|(k, _)| k == key_var) {
-                env.push((key_var.to_string(), key));
-            }
+        if let Ok(key) = fb_key {
+            push_if_absent(&mut env, key_var, key);
         }
-
         if let Some(ref url) = fb.base_url {
-            let url_var = match fb_provider {
-                "gemini" | "google" => "GEMINI_BASE_URL",
-                "dashscope" | "qwen" => "DASHSCOPE_BASE_URL",
-                _ => continue,
-            };
-            if !env.iter().any(|(k, _)| k == url_var) {
-                env.push((url_var.to_string(), url.clone()));
-            }
+            push_if_absent(&mut env, url_var, url.clone());
         }
     }
 
@@ -600,11 +566,11 @@ impl ProfileActorFactoryBuilder {
             let plugin_work_dir = profile_data_dir.join("skill-output");
             let mut plugin_env = build_plugin_env(&profile_config, &provider_name);
             plugin_env.extend(profile_plugin_env(&effective_profile));
-            push_runtime_plugin_env(
+            crate::skills_scope::push_runtime_plugin_env(
                 &mut plugin_env,
                 &profile_data_dir,
                 &self.project_dir,
-                profile_id,
+                Some(profile_id),
                 crate::skills_scope::discover_ominix_url().as_deref(),
             );
             let plugin_dirs = crate::skills_scope::build_account_plugin_dirs(&profile_data_dir);

@@ -41,6 +41,13 @@ struct ApiTypeSelection {
     base_url: Option<&'static str>,
 }
 
+const MINIMAX_ANTHROPIC_OPTION: ApiTypeOption = ApiTypeOption {
+    value: Some("anthropic"),
+    display: "Anthropic",
+    description: "Messages API (required for sk-cp- Coding-plan keys)",
+    base_url: Some("https://api.minimaxi.com/anthropic"),
+};
+
 const MINIMAX_API_TYPES: &[ApiTypeOption] = &[
     ApiTypeOption {
         value: None,
@@ -48,12 +55,7 @@ const MINIMAX_API_TYPES: &[ApiTypeOption] = &[
         description: "Chat Completions API",
         base_url: Some("https://api.minimax.io/v1"),
     },
-    ApiTypeOption {
-        value: Some("anthropic"),
-        display: "Anthropic",
-        description: "Messages API (required for sk-cp- Coding-plan keys)",
-        base_url: Some("https://api.minimaxi.com/anthropic"),
-    },
+    MINIMAX_ANTHROPIC_OPTION,
 ];
 
 const MINIMAX_CN_API_TYPES: &[ApiTypeOption] = &[
@@ -63,12 +65,7 @@ const MINIMAX_CN_API_TYPES: &[ApiTypeOption] = &[
         description: "Chat Completions API",
         base_url: Some("https://api.minimaxi.com/v1"),
     },
-    ApiTypeOption {
-        value: Some("anthropic"),
-        display: "Anthropic",
-        description: "Messages API (required for sk-cp- Coding-plan keys)",
-        base_url: Some("https://api.minimaxi.com/anthropic"),
-    },
+    MINIMAX_ANTHROPIC_OPTION,
 ];
 
 const PROVIDERS: &[ProviderInfo] = &[
@@ -183,26 +180,40 @@ fn select_api_type(info: &ProviderInfo, raw_input: &str) -> ApiTypeSelection {
     }
 }
 
+fn provider_config_json(
+    provider: &str,
+    model: &str,
+    api_key_env: &str,
+    base_url: Option<&str>,
+    api_type: Option<&str>,
+) -> Value {
+    let mut config = json!({
+        "provider": provider,
+        "model": model,
+        "api_key_env": api_key_env
+    });
+    if let Some(base_url) = base_url {
+        config["base_url"] = json!(base_url);
+    }
+    if let Some(api_type) = api_type {
+        config["api_type"] = json!(api_type);
+    }
+    config
+}
+
 fn build_config(
     info: &ProviderInfo,
     model: &str,
     api_key_env: &str,
     api_selection: ApiTypeSelection,
-) -> serde_json::Value {
-    let mut config = json!({
-        "provider": info.name,
-        "model": model,
-        "api_key_env": api_key_env
-    });
-
-    if let Some(base_url) = api_selection.base_url {
-        config["base_url"] = json!(base_url);
-    }
-    if let Some(api_type) = api_selection.api_type {
-        config["api_type"] = json!(api_type);
-    }
-
-    config
+) -> Value {
+    provider_config_json(
+        info.name,
+        model,
+        api_key_env,
+        api_selection.base_url,
+        api_selection.api_type,
+    )
 }
 
 /// A fully-resolved custom (self-hosted / proxy) provider selection.
@@ -221,19 +232,22 @@ struct SelectedProvider {
 
 impl SelectedProvider {
     fn to_json(&self) -> Value {
-        let mut config = json!({
-            "provider": self.provider,
-            "model": self.model,
-            "api_key_env": self.api_key_env
-        });
-        if let Some(base_url) = &self.base_url {
-            config["base_url"] = json!(base_url);
-        }
-        if let Some(api_type) = &self.api_type {
-            config["api_type"] = json!(api_type);
-        }
-        config
+        provider_config_json(
+            &self.provider,
+            &self.model,
+            &self.api_key_env,
+            self.base_url.as_deref(),
+            self.api_type.as_deref(),
+        )
     }
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    Ok(input)
 }
 
 fn validate_base_url(input: &str) -> Result<String> {
@@ -287,7 +301,6 @@ fn prompt_api_key_env(default: &str) -> Result<String> {
             "Environment variable NAME that holds the API key (not the key value itself) [{default}]: "
         );
         io::stdout().flush()?;
-
         let mut input = String::new();
         io::stdin().read_line(&mut input)?;
         let trimmed = input.trim();
@@ -380,11 +393,7 @@ fn prompt_api_type() -> Result<String> {
     println!("Available API types:");
     println!("  1. OpenAI (Chat Completions API)");
     println!("  2. Anthropic (Messages API)");
-    print!("Select API type [1]: ");
-    io::stdout().flush()?;
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+    let input = prompt_line("Select API type [1]: ")?;
     Ok(match input.trim() {
         "" | "1" | "openai" | "OpenAI" => "openai".to_string(),
         "2" | "anthropic" | "Anthropic" => "anthropic".to_string(),
@@ -397,20 +406,17 @@ fn prompt_api_type() -> Result<String> {
 
 fn prompt_model(default_model: &str, fetched_models: &[String]) -> Result<String> {
     println!();
-    if fetched_models.is_empty() {
-        print!("Custom Model Name [{default_model}]: ");
+    let prompt = if fetched_models.is_empty() {
+        format!("Custom Model Name [{default_model}]: ")
     } else {
         println!("Available models:");
         for (i, model) in fetched_models.iter().enumerate() {
             let rec = if i == 0 { " (default)" } else { "" };
             println!("  {}. {}{}", i + 1, model, rec);
         }
-        print!("Select model or enter custom name [1]: ");
-    }
-    io::stdout().flush()?;
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
+        "Select model or enter custom name [1]: ".to_string()
+    };
+    let input = prompt_line(&prompt)?;
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Ok(fetched_models
@@ -418,10 +424,11 @@ fn prompt_model(default_model: &str, fetched_models: &[String]) -> Result<String
             .cloned()
             .unwrap_or_else(|| default_model.to_string()));
     }
-    if let Ok(choice) = trimmed.parse::<usize>() {
-        if choice >= 1 && choice <= fetched_models.len() {
-            return Ok(fetched_models[choice - 1].clone());
-        }
+    if let Ok(choice) = trimmed.parse::<usize>()
+        && choice >= 1
+        && choice <= fetched_models.len()
+    {
+        return Ok(fetched_models[choice - 1].clone());
     }
     Ok(trimmed.to_string())
 }
@@ -431,10 +438,7 @@ fn prompt_custom_provider() -> Result<SelectedProvider> {
     println!("{}", "Custom provider configuration".green());
 
     let base_url = loop {
-        print!("Custom API Base URL: ");
-        io::stdout().flush()?;
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
+        let input = prompt_line("Custom API Base URL: ")?;
         match validate_base_url(&input) {
             Ok(url) => break url,
             Err(err) => println!("{} {err:#}", "Invalid base URL:".yellow()),
@@ -660,18 +664,12 @@ fn write_init_files(
         .to_string();
     offer_api_key_capture(&provider_name, &api_key_env, interactive);
 
-    // Create .gitignore if it doesn't exist
-    let gitignore_path = config_dir.join(".gitignore");
-    if !gitignore_path.exists() {
-        std::fs::write(
-            &gitignore_path,
-            "# Ignore task state and database files\ntasks/\nsessions/\n*.redb\n",
-        )?;
-        println!("{} {}", "Created:".green(), gitignore_path.display());
-    }
-
-    // Create bootstrap template files (skip existing)
+    // Create .gitignore and bootstrap template files (skip existing)
     let templates: &[(&str, &str)] = &[
+        (
+            ".gitignore",
+            "# Ignore task state and database files\ntasks/\nsessions/\n*.redb\n",
+        ),
         (
             "AGENTS.md",
             "# Agent Instructions\n\nCustomize agent behavior and guidelines here.\n",
@@ -740,19 +738,31 @@ use crate::qos_catalog::EMBEDDED_MODEL_CATALOG;
 
 /// Parse a model_catalog.json payload into provider → model-name lists.
 fn parse_catalog_content(content: &str) -> BTreeMap<String, Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Catalog<'a> {
+        #[serde(default, borrow)]
+        models: Vec<CatalogRow<'a>>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum CatalogRow<'a> {
+        Entry {
+            #[serde(borrow)]
+            provider: &'a str,
+        },
+        Other(serde::de::IgnoredAny),
+    }
+
     let mut result: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if let Ok(catalog) = serde_json::from_str::<serde_json::Value>(content) {
-        if let Some(models) = catalog.get("models").and_then(|m| m.as_array()) {
-            for model in models {
-                if let Some(provider_model) = model.get("provider").and_then(|p| p.as_str()) {
-                    let parts: Vec<&str> = provider_model.splitn(2, '/').collect();
-                    if parts.len() == 2 {
-                        result
-                            .entry(parts[0].to_string())
-                            .or_default()
-                            .push(parts[1].to_string());
-                    }
-                }
+    if let Ok(catalog) = serde_json::from_str::<Catalog<'_>>(content) {
+        for row in catalog.models {
+            if let CatalogRow::Entry { provider } = row
+                && let Some((prov, model)) = provider.split_once('/')
+            {
+                result
+                    .entry(prov.to_string())
+                    .or_default()
+                    .push(model.to_string());
             }
         }
     }
@@ -912,11 +922,7 @@ impl Executable for InitCommand {
                 ));
             }
             if !self.defaults && !self.force {
-                print!("Overwrite? [y/N] ");
-                io::stdout().flush()?;
-
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
+                let input = prompt_line("Overwrite? [y/N] ")?;
                 if !input.trim().eq_ignore_ascii_case("y") {
                     println!("Aborted.");
                     return Ok(());
@@ -989,11 +995,7 @@ impl Executable for InitCommand {
             println!();
 
             let default_idx = detect_from_env().unwrap_or(0);
-            print!("Select provider [{}]: ", default_idx + 1);
-            io::stdout().flush()?;
-
-            let mut input = String::new();
-            io::stdin().read_line(&mut input)?;
+            let input = prompt_line(&format!("Select provider [{}]: ", default_idx + 1))?;
             let idx = if input.trim().is_empty() {
                 default_idx
             } else {
@@ -1035,11 +1037,7 @@ impl Executable for InitCommand {
                     );
                 }
                 println!();
-                print!("Select API type [1]: ");
-                io::stdout().flush()?;
-
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
+                let input = prompt_line("Select API type [1]: ")?;
                 let selection = select_api_type(info, &input);
                 if let Some(api_type) = selection.api_type {
                     println!(
@@ -1072,11 +1070,7 @@ impl Executable for InitCommand {
                     }
                     let default_model = models[0].clone();
                     println!();
-                    print!("Model [{default_model}]: ");
-                    io::stdout().flush()?;
-
-                    let mut input = String::new();
-                    io::stdin().read_line(&mut input)?;
+                    let input = prompt_line(&format!("Model [{default_model}]: "))?;
                     if input.trim().is_empty() {
                         default_model
                     } else {
